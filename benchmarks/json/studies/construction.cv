@@ -1,0 +1,295 @@
+import .construction_variants using {
+    ConstructionVariant,
+    construction_name,
+    construction_variant,
+    edit_construction,
+    empty_object_witnesses
+}
+import .contracts using contract_gate;
+import .measurement using { checksum_text, fixtures, phases, truncate }
+import .pairing using { Arm, batch, paired_stages, verify_paired_release }
+import .product using build_product;
+import .support using {
+    Fixture,
+    JSONFailure,
+    arguments,
+    capture,
+    number,
+    option,
+    read_json,
+    replay_paths,
+    require,
+    save,
+    sha256,
+    share_xclang,
+    study_driver,
+    study_workspace,
+    tool
+}
+import runner.order using CaseOrder;
+import std::fs using {
+    FileError,
+    copy_file_if_different,
+    create_directories,
+    join,
+    parent,
+    read_bytes,
+    write_bytes
+}
+import std::json using { JSONValue, JSONValueError }
+import std::utf using { ends_with, split_char, starts_with }
+
+private const rejection_phases: [str] = ["reject"];
+private const fixture_sha256 = "ac9cad2b8450f83005d3d7ab81ddd1c3a42e96d06d36a933b399d8509c0e30c6";
+
+private const fn options(args: [String]) -> JSONValue throw JSONFailure {
+    var normalized: Vector<String> = [];
+    var index = 0usize;
+    while index < args.length() {
+        let argument = args[index];
+        index += 1;
+        normalized.push(argument);
+        if argument != "--variants" => continue;
+        var names = String {};
+        while index < args.length() && !starts_with(args[index], "--") {
+            if !names.is_empty() => names.append(",");
+            names.append(args[index]);
+            index += 1;
+        }
+        require(!names.is_empty(), "'--variants' requires at least one variant")?;
+        normalized.push(&&names);
+    }
+    return arguments(
+        normalized,
+        ["--compiler", "--cxx", "--output", "--rounds", "--variants"],
+        []
+    )?;
+}
+
+private const fn selected_variants(names: str) -> Vector<ConstructionVariant> throw JSONFailure {
+    var result: Vector<ConstructionVariant> = [.Baseline];
+    for name in split_char(names, ',') {
+        let variant = construction_variant(name)?;
+        if !result.contains(variant) => result.push(variant);
+    }
+    return result;
+}
+
+private fn variant_toolchain(
+    compiler: str,
+    work: str,
+    variant: ConstructionVariant
+) -> String throw JSONFailure + FileError {
+    if variant == .Baseline => return compiler;
+    let installed = parent(parent(compiler));
+    create_directories(join(work, "bin"))?;
+    let binary = join(work, "bin/carven");
+    copy_file_if_different(compiler, binary)?;
+    copy_file_if_different(join(installed, ".carven-toolchain"), join(work, ".carven-toolchain"))?;
+    capture(
+        "/bin/cp",
+        ["-R", join(installed, "crafts"), join(work, "crafts")],
+        join(work, "copy.log")
+    )?;
+    share_xclang(installed, work)?;
+    edit_construction(variant, join(work, "crafts/carven/std"))?;
+    return binary;
+}
+
+private fn cases_for(reference: str) -> Vector<Fixture> throw JSONFailure {
+    var result = fixtures(reference)?;
+    let directory = join(reference, "inputs");
+    var failures: Vector<Fixture> = [];
+    for name in ["events32", "narrow_tree", "mixed_strings"] {
+        for fixture in result {
+            if fixture.name != name => continue;
+            failures.push(truncate(fixture, directory)?);
+            break;
+        }
+    }
+    result.append(failures);
+    return result;
+}
+
+private fn contract_cases(
+    work: str,
+    cases: [Fixture],
+    variants: [ConstructionVariant]
+) -> Vector<Fixture> throw JSONFailure + FileError {
+    var result = Vector<Fixture>::from_slice(cases);
+    for variant in variants {
+        if variant != .EmptyObject && variant != .EmptyObjectInline => continue;
+        let directory = join(work, "empty-object-contracts");
+        create_directories(directory)?;
+        for witness in empty_object_witnesses() {
+            let path = join(directory, f"{witness.name}.json");
+            write_bytes(path, witness.bytes)?;
+            result.push({
+                name: f"empty_object_{witness.name}",
+                path: path
+            });
+        }
+        break;
+    }
+    return result;
+}
+
+private fn run_construction(args: [String]) throw JSONFailure + JSONValueError + FileError {
+    let parsed = options(args)?;
+    let source = option(parsed, "--compiler", "")?;
+    let native = option(parsed, "--cxx", "")?;
+    let output = option(parsed, "--output", "")?;
+    require(!source.is_empty() && !output.is_empty(), "--compiler and --output are required")?;
+    let rounds = number(option(parsed, "--rounds", "16")?)?;
+    require(
+        rounds > 0 && rounds <= ((~0usize - 2) as u64),
+        "rounds must be positive and representable"
+    )?;
+    let variants = selected_variants(option(parsed, "--variants", "close_event,completed_child")?)?;
+    let paths = replay_paths()?;
+    let compiler = tool(source)?;
+    let cxx = study_driver(compiler, native)?;
+    let work = study_workspace(output)?;
+    println(work);
+    let hash_log = join(work, "sha256.log");
+    require(
+        sha256(paths.events, hash_log)? == fixture_sha256,
+        "the pinned 8,238-byte input changed"
+    )?;
+
+    let reference = join(work, "baseline");
+    var receipt = JSONValue::object();
+    var arms: Vector<Arm> = [];
+    for variant in variants {
+        let name = construction_name(variant);
+        let product = join(work, name);
+        let trial = variant_toolchain(compiler, join(work, f"{name}-sdk"), variant)?;
+        println(f"Preparing {name}");
+        let cpp = if variant == .Baseline { "" } else { reference.as_str() };
+        receipt.set(
+            name,
+            build_product(
+                product,
+                trial,
+                cxx,
+                paths,
+                {
+                    cpp_reference: cpp,
+                    ...
+                }
+            )?
+        )?;
+        arms.push({
+            label: name,
+            work: product,
+            provider: "carven"
+        });
+    }
+    let cpp_receipt = receipt.get("baseline")?.get("C++_binaries_sha256")?.to_json()?;
+    for variant in variants {
+        require(
+            receipt.get(construction_name(variant))?.get(
+                "C++_binaries_sha256"
+            )?.to_json()? == cpp_receipt,
+            "all variants must use byte-identical C++ comparators"
+        )?;
+    }
+    arms.push({
+        label: "cpp",
+        work: reference,
+        provider: "cpp"
+    });
+    arms.push({
+        label: "repeat",
+        work: reference,
+        provider: "carven"
+    });
+
+    let cases = cases_for(reference)?;
+    require(
+        sha256(cases[0].path, hash_log)? == fixture_sha256,
+        "the staged events32 input differs from its historical copy"
+    )?;
+    let corpus = join(paths.replay, "corpus");
+    let contract_inputs = contract_cases(work, cases, variants)?;
+    let contract = contract_gate(reference, paths.baseline, corpus, contract_inputs)?;
+    let expected = contract.to_json()?;
+    for index in 1..variants.length() {
+        require(
+            contract_gate(
+                arms[index].work,
+                paths.baseline,
+                corpus,
+                contract_inputs
+            )?.to_json()? == expected,
+            f"{arms[index].label}: contract report differs from baseline"
+        )?;
+    }
+
+    var order = CaseOrder::seeded(20261121u32);
+    var results = JSONValue::object();
+    for fixture in cases {
+        let rejected = ends_with(fixture.name, "_missing_close");
+        let stages: [str] = if rejected { rejection_phases } else { phases };
+        let decoded = if rejected { 0u64 } else { checksum_text(read_json(fixture.path)?)? };
+        println(f"Measuring {fixture.name}");
+        var samples = JSONValue::object();
+        for phase in stages {
+            let checksum = if phase == "decode" { decoded } else { 1u64 };
+            let minimum_ns = if phase == "drop" { 3000000u64 } else { 25000000u64 };
+            samples.set(
+                phase,
+                paired_stages(arms, fixture, phase, checksum, rounds as usize, minimum_ns, &order)?
+            )?;
+        }
+        if !rejected {
+            for index in 0..(arms.length() - 1) {
+                verify_paired_release(samples, fixture.name, arms[index].label)?;
+            }
+        }
+        var result = JSONValue::object();
+        result.set("sha256", JSONValue::string(sha256(fixture.path, hash_log)?))?;
+        result.set(
+            "bytes",
+            JSONValue::unsigned_integer(read_bytes(fixture.path)?.length() as u64)
+        )?;
+        result.set("phases", &&samples)?;
+        results.set(fixture.name, &&result)?;
+    }
+    var report = JSONValue::object();
+    report.set("work_directory", JSONValue::string(work))?;
+    report.set("rounds", JSONValue::unsigned_integer(rounds))?;
+    report.set("batch", JSONValue::unsigned_integer(batch))?;
+    report.set("receipt", &&receipt)?;
+    report.set("contracts", &&contract)?;
+    report.set("cases", &&results)?;
+    save(output, report)?;
+    println(output);
+}
+
+private fn main(args) throw JSONFailure {
+    if args.length() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        println("Usage: carven interpret run.cv -- json construction --compiler PATH [--cxx PATH]");
+        println(
+            "       [--output FILE] [--rounds N]\n       [--variants close_event completed_child empty_object empty_object_inline]"
+        );
+        return;
+    }
+    try {
+        run_construction(args)?;
+    } catch {
+        JSONFailure(error) => {
+            eprintln(error.message);
+            rethrow;
+        },
+        FileError(error) => {
+            eprintln(error.message);
+            throw JSONFailure { message: error.message };
+        },
+        JSONValueError(_) => {
+            let message = "cannot construct JSON comparison report";
+            eprintln(message);
+            throw JSONFailure { message: message };
+        },
+    }
+}

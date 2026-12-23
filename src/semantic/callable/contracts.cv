@@ -1,0 +1,345 @@
+import frontend.parsing.tree using { Visibility, member_visibility }
+import semantic.program.access using {
+    ConflictView,
+    MutationEffect,
+    WriteBorrowEffect,
+    ReturnedBorrow,
+}
+import semantic.program.model using {
+    CallTarget,
+    CallableState,
+    failures_solved,
+    CallableHead,
+    CallableID,
+    CallableContract,
+    CheckedFunction,
+    Declaration,
+    DeclarationSource,
+    EntryPolicy,
+    DeclID,
+    LexicalOwner,
+    ParameterContract,
+    ConstructionRequest,
+}
+import semantic.type.canonical using TypeID;
+import semantic.type.forms using { TypeRef, FailureRef, same_failure_ref }
+import semantic.type.identity using same_ref;
+
+struct InterfaceView<T, F> {
+    parameters: [ParameterContract<T>],
+    result: T,
+    failures: [F],
+    failure_explicit: bool,
+    mutations: [MutationEffect],
+    writes: [WriteBorrowEffect],
+    returned_borrows: [ReturnedBorrow],
+    precise_returned_storage: bool,
+    conflicts: ConflictView,
+    stable_reads: [bool],
+    constant: bool,
+    asynchronous: bool,
+    stops_test: bool,
+}
+
+// Effects are read through either a completed interface or an explicit solver
+// equation scope. A SignatureView deliberately cannot provide these fields.
+struct EffectsView<F> {
+    failures: [F],
+    mutations: [MutationEffect],
+    writes: [WriteBorrowEffect],
+    returned_borrows: [ReturnedBorrow],
+    precise_returned_storage: bool,
+    conflicts: ConflictView,
+    stable_reads: [bool],
+    stops_test: bool,
+}
+
+const fn source_effects(
+    callables: [CallableHead<TypeRef, FailureRef>],
+    callable: CallableID
+) -> EffectsView<FailureRef> {
+    let interface = source_interface(callables, callable);
+    return {
+        failures: interface.failures,
+        mutations: interface.mutations,
+        writes: interface.writes,
+        returned_borrows: interface.returned_borrows,
+        precise_returned_storage: interface.precise_returned_storage,
+        conflicts: interface.conflicts,
+        stable_reads: interface.stable_reads,
+        stops_test: interface.stops_test,
+    };
+}
+
+private const fn contract_view<T, F>(
+    value: CallableContract<T, F>,
+    &&result: T
+) -> InterfaceView<T, F> {
+    assert(value.state == .Closed, "interface readers require complete callable admission");
+    return {
+        parameters: value.parameters,
+        result: &&result,
+        failures: value.failures,
+        failure_explicit: value.failure_explicit,
+        mutations: value.mutations,
+        writes: value.writes,
+        returned_borrows: value.returned_borrows,
+        precise_returned_storage: value.precise_returned_storage,
+        conflicts: value.conflicts.view(),
+        stable_reads: value.stable_reads,
+        constant: value.constant,
+        asynchronous: value.asynchronous,
+        stops_test: value.stops_test,
+    };
+}
+
+const fn contract(
+    callables: [CallableHead<TypeID, TypeID>],
+    callable: CallableID
+) -> InterfaceView<TypeID, TypeID> =>
+    match callables[callable.index].product {
+        .Ready(value) => {
+            let result = value.result;
+            contract_view(value, &&result)
+        },
+        .Unavailable | .Resolving => {
+            assert(false, "a callable reader requires a formed contract");
+        },
+    };
+
+const fn source_interface(
+    callables: [CallableHead<TypeRef, FailureRef>],
+    callable: CallableID
+) -> InterfaceView<TypeRef, FailureRef> =>
+    match callables[callable.index].product {
+        .Ready(value) => {
+            let result = value.result;
+            contract_view(value, &&result)
+        },
+        .Unavailable | .Resolving => {
+            assert(false, "a source callable reader requires a formed contract");
+        },
+    };
+
+const fn contract_parameters<T, F>(
+    callables: [CallableHead<T, F>],
+    callable: CallableID
+) -> [ ParameterContract<T> ] =>
+    match callables[callable.index].product {
+        .Ready(value) => value.parameters,
+        .Unavailable | .Resolving => {
+            assert(false, "call parameters require a formed contract");
+        },
+    };
+
+const fn callable_state<T, F>(
+    callables: [CallableHead<T, F>],
+    callable: CallableID
+) -> CallableState =>
+    match callables[callable.index].product {
+        .Unavailable => .Pending,
+        .Resolving => .Resolving,
+        .Ready(value) => value.state,
+    };
+
+// A signature is complete before its implementation or inferred effects exist.
+struct SignatureView<T, F> {
+    parameters: [ParameterContract<T>],
+    result: T,
+    declared_failures: [F],
+    failure_explicit: bool,
+    constant: bool,
+    asynchronous: bool,
+}
+
+const fn contract_signature(
+    value: CallableContract<TypeRef, FailureRef>
+) -> SignatureView<TypeRef, FailureRef> => {
+    parameters: value.parameters,
+    result: value.result,
+    declared_failures: if value.failure_explicit { value.failures } else { [] },
+    failure_explicit: value.failure_explicit,
+    constant: value.constant,
+    asynchronous: value.asynchronous,
+};
+
+const fn same_signature(
+    left: SignatureView<TypeRef, FailureRef>,
+    right: SignatureView<TypeRef, FailureRef>
+) -> bool {
+    if left.parameters.length() != right.parameters.length()
+        || left.declared_failures.length() != right.declared_failures.length()
+        || !same_ref(left.result, right.result)
+        || left.constant != right.constant
+        || left.asynchronous != right.asynchronous
+        || left.failure_explicit != right.failure_explicit =>
+        return false;
+    for index in 0..left.parameters.length() {
+        let a = left.parameters[index];
+        let b = right.parameters[index];
+        if a.access != b.access || a.stage != b.stage || !same_ref(a.value_type, b.value_type) =>
+            return false;
+    }
+    for index in 0..left.declared_failures.length() {
+        if !same_failure_ref(left.declared_failures[index], right.declared_failures[index]) =>
+            return false;
+    }
+    return true;
+}
+
+const fn signature(
+    callables: [CallableHead<TypeRef, FailureRef>],
+    callable: CallableID
+) -> SignatureView<TypeRef, FailureRef> =>
+    match callables[callable.index].product {
+        .Ready(value) => contract_signature(value),
+        .Unavailable | .Resolving => {
+            assert(false, "signature readers require a completed head");
+        },
+    };
+
+const fn require_signature(
+    callables: [CallableHead<TypeRef, FailureRef>],
+    callable: CallableID
+) -> SignatureView<TypeRef, FailureRef> throw ConstructionRequest {
+    match callable_state(callables, callable) {
+        .HeadReady | .Prepared | .FailuresOnly | .FailureSolved | .Closed => {},
+        .Pending | .Resolving => throw .Signature(callable),
+    }
+    return signature(callables, callable);
+}
+
+// An explicit failure head is independently stable; inferred failures require
+// the source solver's completed solution, before whole-contract admission.
+const fn failure_stable(
+    callables: [CallableHead<TypeRef, FailureRef>],
+    callable: CallableID
+) -> bool =>
+    match callables[callable.index].product {
+        .Unavailable | .Resolving => false,
+        .Ready(value) =>
+            failures_solved(value.state)
+            || (value.failure_explicit && (value.state == .HeadReady || value.state == .Prepared)),
+    };
+
+const fn function_contract(
+    callables: [CallableHead<TypeID, TypeID>],
+    function: CheckedFunction
+) -> InterfaceView<TypeID, TypeID> {
+    var view = contract(callables, function.callable);
+    if function.instance_stop => view.stops_test = true;
+    match function.instance_result {
+        .Found(type) => { view.result = type; },
+        .Missing => {},
+    }
+    return view;
+}
+
+const fn module_entry(
+    declarations: [Declaration],
+    definition: DeclID,
+    entries: EntryPolicy
+) -> bool {
+    if entries == .Hosted => return false;
+    return match declarations[definition.index].scope {
+        .Module => declarations[definition.index].name == "main",
+        .Associated(_) | .Receiver(_) => false,
+    };
+}
+
+const fn definition_source(declarations: [Declaration], definition: DeclID) -> DeclarationSource =>
+    match declarations[definition.index].origin {
+        .Source(source) => source,
+        .Provided => {
+            assert(false, "a provided declaration has no source origin");
+        },
+    };
+
+const fn function_source<T, F>(
+    declarations: [Declaration],
+    callables: [CallableHead<T, F>],
+    function: CheckedFunction
+) -> DeclarationSource =>
+    definition_source(declarations, callables[function.callable.index].definition);
+
+private const fn call_parameter_slice<T, F>(
+    callables: [CallableHead<T, F>],
+    functions: [CheckedFunction],
+    target: CallTarget,
+    index: usize
+) -> [ParameterContract<T>] =>
+    match target {
+        .Source(callable) => contract_parameters(callables, callable).slice(index, index + 1),
+        .Instance(id) => {
+            let parameter = functions[id.index].parameters[index];
+            contract_parameters(callables, functions[id.index].callable).slice(
+                parameter.source_index,
+                parameter.source_index + 1
+            )
+        },
+    };
+
+const fn call_parameter(
+    callables: [CallableHead<TypeID, TypeID>],
+    functions: [CheckedFunction],
+    target: CallTarget,
+    index: usize
+) -> ParameterContract<TypeID> => call_parameter_slice(callables, functions, target, index)[0];
+
+const fn source_call_parameter(
+    callables: [CallableHead<TypeRef, FailureRef>],
+    functions: [CheckedFunction],
+    target: CallTarget,
+    index: usize
+) -> ParameterContract<TypeRef> => call_parameter_slice(callables, functions, target, index)[0];
+
+// Runtime instances retain the source parameter domain, including erased statics.
+const fn call_stable_read<T, F>(
+    callables: [CallableHead<T, F>],
+    functions: [CheckedFunction],
+    target: CallTarget,
+    index: usize
+) -> bool {
+    let callable = match target {
+        .Source(callable) => callable,
+        .Instance(function) => functions[function.index].callable,
+    };
+    let source = match target {
+        .Source(_) => index,
+        .Instance(function) => functions[function.index].parameters[index].source_index,
+    };
+    return match callables[callable.index].product {
+        .Ready(value) => {
+            assert(value.state == .Closed, "storage readers require a completed interface");
+            source < value.stable_reads.length() && value.stable_reads[source]
+        },
+        .Unavailable | .Resolving => {
+            assert(false, "Read storage follows a formed callable contract");
+        },
+    };
+}
+
+const fn has_static_parameters<T>(parameters: [ParameterContract<T>]) -> bool {
+    for parameter in parameters {
+        if parameter.stage == .Static => return true;
+    }
+    return false;
+}
+
+const fn lexical_owner(declarations: [Declaration], definition: DeclID) -> LexicalOwner =>
+    match declarations[definition.index].scope {
+        .Module => .Module,
+        .Associated(owner) | .Receiver(owner) => .Class(owner),
+    };
+
+const fn callable_audience(declarations: [Declaration], definition: DeclID) -> Visibility {
+    let visibility = declarations[definition.index].visibility;
+    return match declarations[definition.index].scope {
+        .Module => visibility,
+        .Associated(owner) | .Receiver(owner) => member_visibility(
+            declarations[owner.index].visibility,
+            visibility
+        ),
+    };
+}
+

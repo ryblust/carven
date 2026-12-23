@@ -1,0 +1,151 @@
+import evaluation.execution.model using { BranchUse, State, observe_branch }
+import output.capture using CapturedOutput;
+import semantic.callable.product using SourceContracts;
+import semantic.program.model using { CallableID, CheckedBody, ProgramStorage }
+import semantic.type.forms using { TypeForms, UseSite, Validation }
+import source.text using Span;
+
+// A frozen initializer may disappear before runtime projection. Observe only
+// conditional type blocks, once per branch, while an actual value is requested.
+const fn watch(forms: TypeForms, &state: State, module: usize, span: Span) {
+    while state.watched < forms.checks.length() {
+        let task = forms.checks[state.watched];
+        state.watched += 1;
+        if task.predicate => continue;
+        match task.site {
+            .Conditional(branch) => state.branches.push({
+                source:task.module,
+                branch:branch,
+                ...
+            }),
+            _ => {},
+        }
+    }
+    observe_branch(&state.branches, module, span);
+}
+
+private struct WrittenBlock {
+    callable: CallableID,
+    output: CapturedOutput,
+}
+
+private struct Occurrence {
+    block: usize,
+    module: usize,
+    site: UseSite,
+}
+
+private const fn inside(where: Span, branch: Span) -> bool =>
+    where.start >= branch.start && where.end <= branch.end;
+
+private const fn retained<T,F>(body: CheckedBody<T,F>, branch: Span) -> bool {
+    for region in body.regions {
+        for statement in region.statements {
+            if inside(statement.span, branch) => return true;
+        }
+    }
+    for expression in body.expressions {
+        if inside(expression.span, branch) => return true;
+    }
+    return false;
+}
+
+private const fn selected(
+    program: ProgramStorage,
+    contracts: SourceContracts,
+    branches: [BranchUse],
+    module: usize,
+    branch: Span
+) -> bool {
+    for hit in branches {
+        if hit.reached
+            && hit.source == module
+            && hit.branch.start == branch.start
+            && hit.branch.end == branch.end =>
+            return true;
+    }
+    for function in program.functions {
+        let declaration = program.callables[function.callable.index].definition.index;
+        match program.declarations[declaration].origin {
+            .Source(source) if source.source == module => {},
+            _ => continue,
+        }
+        match function.body {
+            .Source(body) if retained(body, branch) => return true,
+            .Reserved => {
+                let source = addressof(contracts.products[function.callable.index]);
+                if source->demands.preparation => continue;
+                match source->implementation {
+                    .Source(body) if retained(body, branch) => return true,
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    for scenario in program.tests {
+        if scenario.origin.source == module && retained(scenario.body, branch) => return true;
+    }
+    return false;
+}
+
+// Validation is canonical. Publication follows the first selected use, never a
+// layout request issued while checking a discarded alternative.
+class Delivery {
+    blocks: Vector<WrittenBlock>,
+    uses: Vector<Occurrence>,
+    const fn new() -> Delivery => { ... };
+
+    const fn record(&self, id: CallableID, task: Validation, &output: CapturedOutput) {
+        if !output.is_empty() {
+            self.blocks.push({
+                callable: id,
+                output: output
+            });
+            output = CapturedOutput::new();
+        }
+        for i in 0..self.blocks.length() {
+            if self.blocks[i].callable.index != id.index => continue;
+            match task.site {
+                .Layout => {
+                    for occurrence in self.uses {
+                        if occurrence.block == i => return;
+                    }
+                },
+                _ => {},
+            }
+            self.uses.push({
+                block:i,
+                module:task.module,
+                site:task.site
+            });
+            return;
+        }
+    }
+
+    const fn publish(
+        &self,
+        program: ProgramStorage,
+        contracts: SourceContracts,
+        branches: [BranchUse],
+        &output: CapturedOutput
+    ) {
+        for occurrence in self.uses {
+            let i = occurrence.block;
+            if self.blocks[i].output.is_empty() => continue;
+            match occurrence.site {
+                .Conditional(branch) if !selected(
+                    program,
+                    contracts,
+                    branches,
+                    occurrence.module,
+                    branch
+                ) =>
+                    continue,
+                _ => {},
+            }
+            output.append(self.blocks[i].output);
+            self.blocks[i].output = CapturedOutput::new();
+        }
+    }
+}

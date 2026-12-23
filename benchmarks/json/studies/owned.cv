@@ -1,0 +1,269 @@
+import .contracts using contract_gate;
+import .measurement using {
+    checksum_text,
+    executable,
+    fixtures,
+    phases,
+    probe,
+    stats,
+    truncate,
+    verify_retain_release
+}
+import .product using build_product;
+import .support using {
+    Fixture,
+    JSONFailure,
+    arguments,
+    number,
+    option,
+    read_json,
+    replay_paths,
+    require,
+    save,
+    sha256,
+    study_driver,
+    study_workspace,
+    tool
+}
+import runner.order using CaseOrder;
+import std::fs using { FileError, join, read_bytes }
+import std::json using { JSONValue, JSONValueError }
+import std::utf using ends_with;
+
+private const labels: [str] = ["carven", "cpp", "repeat"];
+private const reject_phases: [str] = ["reject"];
+
+private const event_sha = "ac9cad2b8450f83005d3d7ab81ddd1c3a42e96d06d36a933b399d8509c0e30c6";
+
+private struct Settings {
+    batch: u64,
+    rounds: u64,
+    duration: u64,
+    allocations_only: bool,
+}
+
+private fn compare(
+    work: str,
+    fixture: Fixture,
+    phase: str,
+    expected: u64,
+    settings: Settings,
+    &order: CaseOrder
+) -> JSONValue throw JSONFailure + JSONValueError {
+    var allocations = JSONValue::object();
+    for label in ["carven", "cpp"] {
+        let observation = probe(
+            work,
+            label,
+            phase,
+            fixture.path,
+            expected,
+            settings.batch,
+            settings.batch,
+            true
+        )?;
+        let allocation = observation.allocations;
+        if phase != "build" && phase != "drop" {
+            require(
+                allocation.get_u64("new")? == allocation.get_u64("delete")?,
+                f"{phase}: {label} did not release all instrumented allocations"
+            )?;
+        }
+        allocations.set(label, &&allocation)?;
+    }
+    var result = JSONValue::object();
+    result.set("allocations", &&allocations)?;
+    if settings.allocations_only => return result;
+
+    let goal = if phase == "drop" && settings.duration > 3 { 3u64 } else { settings.duration };
+    var count = settings.batch * 8;
+    while probe(
+        work,
+        "carven",
+        phase,
+        fixture.path,
+        expected,
+        count,
+        settings.batch,
+        false
+    )?.elapsed
+    / 1000000 < goal {
+        require(count <= ((~0u64) / 2), f"{phase} could not calibrate")?;
+        count *= 2;
+    }
+    var rows: Vector<[u64; 3]> = [];
+    var report = JSONValue::array();
+    for round in 0..settings.rounds + 2 {
+        var numbers: [u64; 3] = [0; 3];
+        var row = JSONValue::object();
+        for index in order.shuffled(labels.length()) {
+            let label = if index == 2 { "carven" } else { labels[index] };
+            let elapsed = probe(
+                work,
+                label,
+                phase,
+                fixture.path,
+                expected,
+                count,
+                settings.batch,
+                false
+            )?.elapsed;
+            require(elapsed > 0, "stage clock reported zero")?;
+            numbers[index] = elapsed;
+            row.set(labels[index], JSONValue::unsigned_integer(elapsed))?;
+        }
+        if round >= 2 {
+            rows.push(numbers);
+            report.push(&&row)?;
+        }
+    }
+    var summary = JSONValue::object();
+    for index in 0..labels.length() {
+        var elapsed: Vector<f64> = [];
+        var ratios: Vector<f64> = [];
+        for row in rows {
+            elapsed.push((row[index] as f64) / (count as f64));
+            ratios.push((row[index] as f64) / (row[0] as f64));
+        }
+        summary.set(labels[index], stats(elapsed, ratios)?)?;
+    }
+    result.set("count", JSONValue::unsigned_integer(count))?;
+    result.set("checksum", JSONValue::unsigned_integer(count * expected))?;
+    result.set("rows_ns", &&report)?;
+    result.set("summary", &&summary)?;
+    return result;
+}
+
+private fn main(args) throw JSONFailure {
+    try {
+        let cli = arguments(
+            args,
+            [
+                "--compiler",
+                "--cxx",
+                "--replay",
+                "--baseline",
+                "--output",
+                "--rounds",
+                "--duration-ms",
+                "--batch"
+            ],
+            ["--allocations-only", "--contracts-only", "--help", "-h"]
+        )?;
+        if cli.has("--help")? || cli.has("-h")? {
+            println(
+                "usage: json owned --output FILE [--compiler PATH] [--cxx PATH] [--replay DIR] [--baseline FILE] [--rounds N] [--duration-ms N] [--batch N] [--allocations-only] [--contracts-only]"
+            );
+            return;
+        }
+        let output = option(cli, "--output", "")?;
+        require(!output.is_empty(), "--output is required")?;
+        let settings = Settings {
+            batch: number(option(cli, "--batch", "16")?)?,
+            rounds: number(option(cli, "--rounds", "16")?)?,
+            duration: number(option(cli, "--duration-ms", "25")?)?,
+            allocations_only: cli.has("--allocations-only")?,
+        };
+        require(
+            settings.batch > 0
+            && settings.batch <= (~0u64) / 8
+            && settings.rounds > 0
+            && settings.rounds <= (~0u64) - 2
+            && settings.duration > 0,
+            "rounds, duration and batch must be positive and representable"
+        )?;
+        var paths = replay_paths()?;
+        paths.replay = option(cli, "--replay", paths.replay)?;
+        paths.baseline = option(cli, "--baseline", paths.baseline)?;
+        let compiler = tool(option(cli, "--compiler", "carven")?)?;
+        let cxx = study_driver(compiler, option(cli, "--cxx", "")?)?;
+        let work = study_workspace(output)?;
+        eprintln(f"Build, corpus and measurements at {work}");
+        let hash_log = join(work, "sha256.log");
+        require(
+            sha256(paths.events, hash_log)? == event_sha,
+            "the pinned 8,238-byte input changed"
+        )?;
+        let receipt = build_product(work, compiler, cxx, paths, {})?;
+
+        var inputs: Vector<Fixture> = [];
+        if !cli.has("--contracts-only")? {
+            inputs = fixtures(work)?;
+            let originals = inputs;
+
+            for name in ["events32", "narrow_tree", "mixed_strings"] {
+                for fixture in originals {
+                    if fixture.name != name => continue;
+                    let truncated = truncate(fixture, join(work, "inputs"))?;
+                    inputs.push(&&truncated);
+                    break;
+                }
+            }
+        }
+        eprintln("Comparing canonical trees and exact failure offsets");
+        let contracts = contract_gate(work, paths.baseline, join(paths.replay, "corpus"), inputs)?;
+        var binaries = JSONValue::object();
+        for label in ["carven", "cpp"] {
+            var hashes = JSONValue::object();
+            hashes.set(
+                "timed",
+                JSONValue::string(sha256(executable(work, label, false), hash_log)?)
+            )?;
+            hashes.set(
+                "allocations",
+                JSONValue::string(sha256(executable(work, label, true), hash_log)?)
+            )?;
+            binaries.set(label, &&hashes)?;
+        }
+        var result = JSONValue::object();
+        result.set("work_directory", JSONValue::string(work))?;
+        result.set("batch", JSONValue::unsigned_integer(settings.batch))?;
+        result.set("rounds", JSONValue::unsigned_integer(settings.rounds))?;
+        result.set("receipt", &&receipt)?;
+        result.set("contracts", &&contracts)?;
+        result.set("binaries_sha256", &&binaries)?;
+        if !inputs.is_empty() {
+            var cases = JSONValue::object();
+            var order = CaseOrder::seeded(20261121u32);
+            for fixture in inputs {
+                eprintln(f"Measuring {fixture.name}");
+                let failure = ends_with(fixture.name, "_missing_close");
+                let selected: [str] = if failure { reject_phases } else { phases };
+                let decoded = if failure { 0u64 } else { checksum_text(read_json(fixture.path)?)? };
+                var measured = JSONValue::object();
+                for phase in selected {
+                    measured.set(
+                        phase,
+                        compare(
+                            work,
+                            fixture,
+                            phase,
+                            if phase == "decode" { decoded } else { 1u64 },
+                            settings,
+                            &order
+                        )?
+                    )?;
+                }
+                if !failure {
+                    for label in ["carven", "cpp"] {
+                        verify_retain_release(measured, fixture.name, label)?;
+                    }
+                }
+                var sample = JSONValue::object();
+                sample.set("sha256", JSONValue::string(sha256(fixture.path, hash_log)?))?;
+                sample.set(
+                    "bytes",
+                    JSONValue::unsigned_integer(read_bytes(fixture.path)?.length() as u64)
+                )?;
+                sample.set("phases", &&measured)?;
+                cases.set(fixture.name, &&sample)?;
+            }
+            result.set("cases", &&cases)?;
+        }
+        save(output, result)?;
+        println(output);
+    } catch {
+        FileError(error) => throw JSONFailure { message: error.message },
+        JSONValueError(_) => throw JSONFailure { message: "cannot record owned JSON comparison" },
+    }
+}

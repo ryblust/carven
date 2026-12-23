@@ -1,0 +1,37 @@
+import semantic.program.model using CheckedProgramView;
+import semantic.type.canonical using TypeID;
+
+private const fn append_enum_defaults(
+    program: CheckedProgramView,
+    type: TypeID,
+    &members: Vector<(TypeID, u64)>
+) {
+    match program.types[type.index].kind {
+        .Enum(index) => match program.enums[index].profile {
+            .Numeric(profile) => members.push((type, profile.values[0])),
+            .Payload => {
+                for field in program.enums[index].cases[0].payload {
+                    append_enum_defaults(program, field, &members);
+                }
+            },
+        },
+        .Record(index) => {
+            for field in program.records[index].fields {
+                append_enum_defaults(program, field.value_type, &members);
+            }
+        },
+        .Tuple(fields) => {
+            for field in fields {
+                append_enum_defaults(program, field, &members);
+            }
+        },
+        .Array(element, count) if count != 0 => append_enum_defaults(program, element, &members),
+        _ => {},
+    }
+}
+
+const fn enum_defaults(program: CheckedProgramView, type: TypeID) -> Vector<(TypeID, u64)> {
+    var members: Vector<(TypeID, u64)> = [];
+    append_enum_defaults(program, type, &members);
+    return members;
+}

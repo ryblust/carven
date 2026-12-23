@@ -1,0 +1,44 @@
+import std::build using { BuildProfile, TargetKind }
+import std::fs using join;
+
+// Product paths have one owner. Compiler/toolchain fingerprints stay in state,
+// while configurations coexist in visible, stable user-facing directories.
+struct ProductLayout {
+    scope: String,
+    product: String,
+    generated: String,
+    objects: String,
+    state: String,
+}
+
+private const fn at_scope(scope: str, product: str) -> ProductLayout => {
+    scope: scope,
+    product: product,
+    generated: join(scope, f"generated/{product}"),
+    objects: join(scope, f"objects/{product}"),
+    state: join(scope, f"state/{product}"),
+};
+
+const fn product_layout(root: str, profile: BuildProfile, product: str) -> ProductLayout {
+    let configuration: str = match profile {
+        .Debug => "debug",
+        .Release => "release"
+    };
+    return at_scope(join(root, configuration), product);
+}
+
+// The dot is reserved by target-name validation, so a test product cannot collide
+// with an independently declared user target such as `app-test`.
+const fn test_layout(original: ProductLayout) -> ProductLayout =>
+    at_scope(original.scope, f"{original.product}.test");
+
+const fn product_output(layout: ProductLayout, kind: TargetKind, windows: bool) -> String {
+    if kind == .SourceLibrary => return "";
+    let relative: String = match kind {
+        .Executable => if windows { f"bin/{layout.product}.exe" } else { f"bin/{layout.product}" },
+        .StaticLibrary =>
+            if windows { f"lib/{layout.product}.lib" } else { f"lib/lib{layout.product}.a" },
+        .SourceLibrary => "",
+    };
+    return join(layout.scope, relative);
+}

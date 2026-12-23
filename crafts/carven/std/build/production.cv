@@ -1,0 +1,363 @@
+import .artifacts using { claim_closed_storage, digest_name, production_marker }
+import .fingerprint using {
+    MetadataFrameError,
+    append_part,
+    file_fingerprint,
+    fingerprint,
+    read_part,
+    signature_key
+}
+import .generated using {
+    GeneratedReuse,
+    GeneratedWitness,
+    can_place_generated_main,
+    generated_contents,
+    generated_snapshot,
+    generated_witness,
+    same
+}
+import .lock using clean_root;
+import .objects using { ObjectFile, compile_options, object_dependencies, write_dependencies }
+import std::build using BuildError;
+import std::collections using { HashSet, Lookup }
+import std::fs using {
+    FileError,
+    FileLock,
+    canonical,
+    copy_file_if_different,
+    join,
+    link_status,
+    parent,
+    read_text,
+    write_text_new,
+}
+import std::json using { encode, JSONParseError, JSONValue, JSONValueError }
+import std::utf using { ends_with, starts_with }
+
+struct ProductionChoice {
+    key: String,
+    directory: String,
+    source: String,
+    content: String,
+    object: String,
+}
+
+struct ProductionProof {
+    contents: String,
+    witness: GeneratedWitness,
+    stamp: String,
+}
+
+struct ProductionJob {
+    choice: ProductionChoice,
+    action: ObjectFile,
+    proof: Lookup<ProductionProof>,
+    lease: Lookup<FileLock>,
+    source: String,
+}
+
+const fn production_choice(role: ObjectFile, cache: str, key: str) -> Lookup<ProductionChoice> {
+    if key.is_empty() => return .Missing;
+    let content = file_fingerprint(role.source);
+    if content.is_empty() => return .Missing;
+    try {
+        let id = fingerprint([], [production_marker, key, content]);
+        let root = join(clean_root(cache)?, id);
+        return .Found({
+            key: id,
+            directory: root,
+            source: join(root, "source.cpp"),
+            content: content,
+            object: join(root, "unit.o"),
+        });
+    } catch {
+        BuildError(_) => { return .Missing; },
+    }
+}
+
+private const fn depfile(choice: ProductionChoice) -> String => join(choice.directory, "unit.d");
+
+private const fn physical_file(path: str) -> bool throw FileError =>
+    link_status(path)? == .File && canonical(path)? == path;
+
+private const fn node_proof(choice: ProductionChoice) -> String =>
+    join(choice.directory, "production.state");
+
+private const fn node_stamp(choice: ProductionChoice, object: ObjectFile, payload: str) -> String {
+    let stamp = signature_key(
+        [choice.source, choice.object, depfile(choice), object.prefix],
+        [choice.key, payload]
+    );
+    return if stamp.is_empty() { "" } else { fingerprint([], [stamp]) };
+}
+
+private const fn read_strings(value: JSONValue) -> Vector<String> throw JSONValueError {
+    var result: Vector<String> = [];
+    for item in value.elements()? {
+        result.push(item.as_string()?);
+    }
+    return result;
+}
+
+private const fn load_proof(
+    choice: ProductionChoice,
+    role: ObjectFile
+) -> Lookup<ProductionProof> throw FileError + MetadataFrameError + JSONParseError + JSONValueError {
+    let proof = node_proof(choice);
+    if !physical_file(proof)?
+        || !physical_file(choice.object)?
+        || !physical_file(choice.source)?
+        || !physical_file(depfile(choice))? =>
+        return .Missing;
+    let text = read_text(proof)?;
+    if !starts_with(text, production_marker) => return .Missing;
+    var offset = production_marker.byte_length();
+    let payload = read_part(text, &offset)?;
+    let stamp = read_part(text, &offset)?;
+    if offset != text.byte_length() || !digest_name(stamp, "", "", 32) => return .Missing;
+    let json = JSONValue::parse(payload)?;
+    let contents = json.get_string("contents")?;
+    if !digest_name(contents, "", "", 32) => return .Missing;
+    let witness = GeneratedWitness {
+        files: read_strings(json.get("files")?)?,
+        entered: read_strings(json.get("entered")?)?,
+        dependencies: read_strings(json.get("dependencies")?)?,
+        external: [],
+    };
+    if node_stamp(choice, role, payload) != stamp => return .Missing;
+    return .Found({
+        contents: contents,
+        witness: witness,
+        stamp: stamp
+    });
+}
+
+// A node is immutable once its proof is published. The build-root lease
+// excludes cleanup until all consumers finish linking.
+const fn current_production(
+    choice: ProductionChoice,
+    role: ObjectFile
+) -> Lookup<ProductionProof> =>
+    try {
+        load_proof(choice, role)?
+    } catch {
+        FileError(_) | MetadataFrameError(_) | JSONParseError(_) | JSONValueError(_) => .Missing,
+    };
+
+const fn matching_production(
+    &reuse: GeneratedReuse,
+    base: ProductionChoice,
+    role: ObjectFile,
+    root: str,
+    inputs: HashSet<String>
+) -> Lookup<ProductionChoice> {
+    match current_production(base, role) {
+        .Missing => return .Found(base),
+        .Found(proof) => {
+            for name in proof.witness.files {
+                let path = join(root, name);
+                if path != role.source && !inputs.contains(path) => return .Missing;
+            }
+            let contents = generated_contents(&reuse, root, proof.witness.files);
+            if contents.is_empty() => return .Missing;
+            if contents == proof.contents => return .Found(base);
+            var variant = base;
+            variant.directory = join(base.directory, contents);
+            variant.object = join(variant.directory, "unit.o");
+            return .Found(&&variant);
+        },
+    }
+}
+
+private const fn snapshot(
+    &reuse: GeneratedReuse,
+    role: ObjectFile,
+    root: str,
+    files: [String]
+) -> String {
+    var paths: Vector<String> = [];
+    for name in files {
+        paths.push(join(root, name));
+    }
+    return generated_snapshot(&reuse, role, paths, "");
+}
+
+const fn prepare_production(
+    &reuse: GeneratedReuse,
+    choice: ProductionChoice,
+    role: ObjectFile,
+    root: str,
+    inputs: HashSet<String>,
+    logical: str,
+    trace: str,
+    cache: str,
+    sdk: str
+) -> Lookup<ProductionJob> {
+    if !can_place_generated_main(&reuse, role, choice.source, sdk) => return .Missing;
+    let proof = current_production(choice, role);
+    match proof {
+        .Found(prior) => {
+            let observed = snapshot(&reuse, role, root, prior.witness.files);
+            if observed.is_empty() => return .Missing;
+            return .Found({
+                choice: choice,
+                proof: proof,
+                source: observed,
+                ...
+            });
+        },
+        .Missing => {},
+    }
+    try {
+        if !claim_closed_storage(cache)
+            || !claim_closed_storage(parent(choice.source))
+            || !claim_closed_storage(choice.directory) =>
+            return .Missing;
+        match FileLock::acquire(join(choice.directory, ".lock"), true, false)? {
+            .Missing => return .Missing,
+            .Found(lease) => {
+                // Never overwrite a published generation even when its old
+                // physical input closure no longer matches this role.
+                if link_status(node_proof(choice))? != .Missing => return .Missing;
+                for path in [choice.source, choice.object, depfile(choice)] {
+                    let kind = link_status(path)?;
+                    if kind != .Missing && kind != .File => return .Missing;
+                }
+                copy_file_if_different(role.source, choice.source)?;
+                if file_fingerprint(choice.source) != choice.content => return .Missing;
+                let before = generated_snapshot(&reuse, role, inputs.values(), choice.source);
+                if before.is_empty() => return .Missing;
+                let unit = str::from_utf8_unchecked(
+                    role.source.bytes.slice(root.byte_length() + 1, role.source.byte_length())
+                );
+                var args = Vector<String>::from_slice(compile_options(role));
+                args.append(
+                    [
+                        f"-ffile-prefix-map={choice.source}={logical}/{unit}",
+                        "-Xclang",
+                        "-header-include-file",
+                        "-Xclang",
+                        trace,
+                        "-MD",
+                        "-MF",
+                        depfile(choice),
+                        "-MT",
+                        "object",
+                        "-c",
+                        choice.source,
+                        "-o",
+                        choice.object,
+                    ]
+                );
+                return .Found({
+                    choice: choice,
+                    action: {
+                        source: choice.source,
+                        path: choice.object,
+                        dependency_file: depfile(choice),
+                        command: &&args,
+                        prefix: role.prefix,
+                        ...
+                    },
+                    lease: .Found(lease),
+                    source: before,
+                    ...
+                });
+            },
+        }
+    } catch {
+        FileError(_) => { return .Missing; },
+    }
+}
+
+private const fn publish_production(
+    choice: ProductionChoice,
+    role: ObjectFile,
+    witness: GeneratedWitness,
+    contents: str
+) -> bool throw FileError + JSONValueError {
+    var value = JSONValue::object();
+    value.set("contents", JSONValue::string(contents))?;
+    value.set("entered", encode(witness.entered)?)?;
+    value.set("dependencies", encode(witness.dependencies)?)?;
+    value.set("files", encode(witness.files)?)?;
+    let payload = value.to_json()?;
+    let stamp = node_stamp(choice, role, payload);
+    if stamp.is_empty() => return false;
+    var record: String = production_marker;
+    append_part(&record, payload);
+    append_part(&record, stamp);
+    return write_text_new(node_proof(choice), record)?;
+}
+
+const fn finish_production(
+    &reuse: GeneratedReuse,
+    job: ProductionJob,
+    &role: ObjectFile,
+    root: str,
+    inputs: HashSet<String>,
+    trace: str,
+    dependencies: str
+) -> bool {
+    try {
+        match job.proof {
+            .Missing => {
+                if !can_place_generated_main(&reuse, role, job.choice.source, "") => return false;
+                match generated_witness(
+                    &reuse,
+                    role,
+                    root,
+                    inputs,
+                    trace,
+                    job.action.dependency_file,
+                    false,
+                    job.choice.source
+                ) {
+                    .Missing => return false,
+                    .Found(witness) => {
+                        let paths = object_dependencies(job.action);
+                        let contents = generated_contents(&reuse, root, witness.files);
+                        if contents.is_empty()
+                            || paths.is_empty()
+                            || generated_snapshot(&reuse, role, inputs.values(), job.choice.source)
+                            != job.source
+                            || !publish_production(job.choice, role, witness, contents)? =>
+                            return false;
+                        var local: Vector<String> = [];
+                        for path in paths {
+                            local.push(if path == job.choice.source { role.source } else { path });
+                        }
+                        write_dependencies(role.dependency_file, local)?;
+                    },
+                }
+            },
+            .Found(prior) => {
+                match generated_witness(&reuse, role, root, inputs, trace, dependencies, true, "") {
+                    .Missing => return false,
+                    .Found(witness) => {
+                        if !same(prior.witness.entered, witness.entered)
+                            || !same(prior.witness.dependencies, witness.dependencies) =>
+                            return false;
+                        if read_text(role.source)? != read_text(job.choice.source)? => return false;
+                        if generated_contents(
+                            &reuse,
+                            root,
+                            prior.witness.files
+                        ) != prior.contents =>
+                            return false;
+                    },
+                }
+                match current_production(job.choice, role) {
+                    .Found(now) if now.stamp == prior.stamp => {},
+                    _ => return false,
+                }
+                copy_file_if_different(dependencies, role.dependency_file)?;
+                if snapshot(&reuse, role, root, prior.witness.files) != job.source => return false;
+            },
+        }
+        role.path = job.choice.object;
+        return true;
+    } catch {
+        BuildError(_) | FileError(_) | JSONValueError(_) => { return false; },
+    }
+}

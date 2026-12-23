@@ -1,0 +1,444 @@
+import .request using { NativeRequest, native_access }
+import .value using {
+    complete_provider_failure,
+    describe_tuple,
+    lift,
+    lower_completion,
+    lower_provider_completion,
+    provider_result_shape,
+    result_shape
+}
+import evaluation.execution.model using {
+    ProgramView,
+    State,
+    Transfer,
+    admit_construction,
+    check_construction,
+    construction_allowance,
+    selected,
+    unavailable_error
+}
+import evaluation.native.model using limit_value;
+import evaluation.value.storage using {
+    Address,
+    Arguments,
+    ObjectID,
+    account_construction,
+    construction_sum,
+    store,
+    storage_address,
+    object_row,
+    object_type,
+}
+import semantic.callable.provider using project_provider;
+import semantic.program.model using FunctionID;
+import semantic.type.canonical using TypeID;
+import source.text using Span;
+import "execution.hpp" using carven::evaluation::native;
+import "completion.hpp";
+
+const fn construct_pending(
+    program: ProgramView,
+    request: NativeRequest,
+    operation_type: TypeID,
+    arguments: Arguments,
+    source: usize,
+    span: Span,
+    &state: State
+) -> ObjectID throw Transfer {
+    if !request.asynchronous || !request.failures.is_empty() || request.place {
+        throw unavailable_error(
+            source,
+            span,
+            "native cold execution needs an owned failure-free result"
+        );
+    }
+    if state.purpose == .TypeDependency => throw unavailable_error(
+        source,
+        span,
+        "native cold execution is unavailable in type dependencies"
+    );
+    let name = match request.operation {
+        .Function(name) => name,
+        _ => String {},
+    };
+    if name.is_empty() =>
+        throw unavailable_error(source, span, "native cold factory needs a registered identity");
+
+    match state.native {
+        .Empty => throw unavailable_error(
+            source,
+            span,
+            "native execution requires an execution provider"
+        ),
+        .Linked(catalog) => {
+            let (kind, width, signed) = result_shape(program, request.result);
+            var results: native::ResultTypes = native::result_types();
+            match program.types[request.result.index].kind {
+                .Tuple(elements) => describe_tuple(
+                    program,
+                    elements,
+                    true,
+                    source,
+                    span,
+                    &results
+                )?,
+                _ => {},
+            }
+            var inputs = native::arguments();
+            assert(
+                arguments.length() == request.parameters.length(),
+                "native operands retain checked parameter order"
+            );
+            for index in 0..arguments.length() {
+                let access = request.parameters[index].access;
+                if access == .Write => throw unavailable_error(
+                    source,
+                    span,
+                    "native cold factories cannot borrow mutable inputs"
+                );
+                if access == .Take {
+                    let type = request.parameters[index].value_type;
+                    if result_shape(program, type).0 != 4 => throw unavailable_error(
+                        source,
+                        span,
+                        "native cold Take needs an owned Vector<u8>"
+                    );
+                }
+                let object = selected(source, span, state.result.memory, arguments.held()[index])?;
+                let value = lift(program, object, source, span, &state)?;
+                (&inputs).add(value, native_access(access), false);
+            }
+            let factory = catalog.resolve(
+                4u8,
+                name.as_str(),
+                kind,
+                width,
+                signed,
+                "",
+                results,
+                inputs
+            );
+            if !(factory.available() as bool) =>
+                throw unavailable_error(source, span, factory.message());
+            if state.stage == .Static && !(factory.static_execution() as bool) =>
+                throw unavailable_error(source, span, "native cold execution is runtime only");
+            if factory.environment_effects() as bool
+                && !(catalog.permits_environment_effects() as bool) =>
+                throw unavailable_error(
+                    source,
+                    span,
+                    "native environment effects are not permitted by this host"
+                );
+            let work = factory.input_work(inputs) as usize;
+            admit_construction(source, span, work, state)?;
+            account_construction(&state.result.memory, work);
+            let pending: native::Pending = factory.construct(inputs);
+            return store(
+                &state.result.memory,
+                {
+                    value_type: operation_type,
+                    kind: .Pending(&&pending)
+                }
+            );
+        },
+    }
+}
+
+const fn construct_provider(
+    program: ProgramView,
+    function: FunctionID,
+    request: NativeRequest,
+    operation_type: TypeID,
+    arguments: Arguments,
+    source: usize,
+    span: Span,
+    &state: State
+) -> ObjectID throw Transfer {
+    if state.stage != .Interpreted || state.purpose == .TypeDependency {
+        throw unavailable_error(source, span, "native provider execution is runtime only");
+    }
+    match state.native {
+        .Empty => throw unavailable_error(
+            source,
+            span,
+            "native execution requires an execution provider"
+        ),
+        .Linked(catalog) => {
+            let provider = match project_provider(
+                program.callables,
+                {
+                    sources: program.sources,
+                    declarations: program.declarations,
+                    types: program.types,
+                    records: program.records,
+                    enums: program.enums,
+                    parameters: program.type_parameters,
+                },
+                program.functions,
+                function
+            ) {
+                .Found(entry) => entry,
+                .Missing => throw unavailable_error(
+                    source,
+                    span,
+                    "native provider has an unsupported Source contract"
+                ),
+            };
+            var inputs = native::arguments();
+            assert(
+                arguments.length() == request.parameters.length(),
+                "native provider operands retain checked parameter order"
+            );
+            for index in 0..arguments.length() {
+                let object = selected(source, span, state.result.memory, arguments.held()[index])?;
+                let is_native = match object_row(state.result.memory, object.index)[0].kind {
+                    .Native(_) => true,
+                    _ => false,
+                };
+                let value = lift(program, object, source, span, &state)?;
+                (&inputs).add(value, native_access(request.parameters[index].access), is_native);
+            }
+            let (kind, width, signed) = provider_result_shape(program, request.result);
+            let factory = catalog.resolve_provider(
+                provider.name.as_str(),
+                provider.signature.as_str(),
+                kind,
+                width,
+                signed,
+                inputs,
+                true
+            );
+            if !(factory.available() as bool) =>
+                throw unavailable_error(source, span, factory.message());
+            let work = factory.input_work(inputs) as usize;
+            admit_construction(source, span, work, state)?;
+            account_construction(&state.result.memory, work);
+            let pending: native::Pending = factory.construct(inputs);
+            return store(
+                &state.result.memory,
+                {
+                    value_type: operation_type,
+                    kind: .Pending(&&pending)
+                }
+            );
+        },
+    }
+}
+
+struct AwaitNative {
+    held: Address,
+    result: TypeID,
+    source: usize,
+    span: Span,
+}
+
+enum NativeProgress {
+    Runnable,
+    Waiting,
+    Finished,
+}
+
+private const fn action(wait: AwaitNative, state: State) -> native::Pending {
+    match object_row(state.result.memory, wait.held.object.index)[0].kind {
+        .Pending(value) => return value,
+        _ => assert(false, "a native await retains its pending action"),
+    }
+}
+
+const fn advance_pending(wait: AwaitNative, state: State) -> NativeProgress {
+    var pending = action(wait, state);
+    return native_progress((&pending).advance() as u8);
+}
+
+const fn external_wakeup(wait: AwaitNative, state: State) -> bool {
+    let pending = action(wait, state);
+    return pending.external_wakeup() as bool;
+}
+
+const fn poll_pending(wait: AwaitNative, state: State) -> NativeProgress {
+    var pending = action(wait, state);
+    return native_progress((&pending).poll() as u8);
+}
+
+private const fn native_progress(progress: u8) -> NativeProgress =>
+    match progress {
+        0u8 => .Runnable,
+        1u8 => .Waiting,
+        _ => .Finished,
+    };
+
+const fn wait_pending(wait: AwaitNative, state: State, limited: bool, deadline: i64) -> bool {
+    var pending = action(wait, state);
+    return (&pending).wait_until(limited, deadline) as bool;
+}
+
+const fn cancel_pending(wait: AwaitNative, state: State) {
+    var pending = action(wait, state);
+    (&pending).cancel();
+}
+
+const fn discard_pending(wait: AwaitNative, state: State) {
+    var pending = action(wait, state);
+    (&pending).take_completion();
+}
+
+const fn check_pending(
+    program: ProgramView,
+    wait: AwaitNative,
+    state: State
+) -> void throw Transfer {
+    if state.purpose == .TypeDependency
+        || (state.stage == .Static && !(action(wait, state).static_execution() as bool))
+    {
+        throw unavailable_error(wait.source, wait.span, "native cold execution is runtime only");
+    }
+    match program.types[wait.result.index].kind {
+        .Tuple(elements) => admit_construction(wait.source, wait.span, elements.length(), state)?,
+        _ => {
+            let (kind, _, _) = provider_result_shape(program, wait.result);
+            if kind != 1
+                && kind != 2
+                && kind != 3
+                && kind != 4
+                && kind != 7
+                && kind != 10
+                && kind != 16
+            {
+                throw unavailable_error(
+                    wait.source,
+                    wait.span,
+                    "native pending result has no owned carrier"
+                );
+            }
+            admit_construction(wait.source, wait.span, 0, state)?;
+        },
+    }
+}
+
+const fn complete_pending(
+    program: ProgramView,
+    wait: AwaitNative,
+    &state: State,
+    cancelled: bool
+) -> ObjectID throw Transfer {
+    var pending = action(wait, state);
+    var completion = (&pending).take_completion(limit_value(construction_allowance(state)));
+    if completion.construction_limited() as bool => throw .Interrupted({
+        source: wait.source,
+        span: wait.span,
+        limit: .Construction,
+    });
+    let count = match program.types[wait.result.index].kind {
+        .Tuple(elements) => elements.length(),
+        _ => 0usize,
+    };
+    let message = "native cold operation did not produce a matching success completion";
+    if completion.is_stopped() as bool {
+        let detail: String = (&completion).take_stop_message("");
+        if !detail.is_empty() => throw unavailable_error(wait.source, wait.span, detail);
+        if cancelled => throw .Cancelled(wait.source, wait.span);
+        throw unavailable_error(wait.source, wait.span, message);
+    }
+    if completion.failed() as bool {
+        let operation = object_type(state.result.memory, wait.held.object.index);
+        match program.types[operation.index].kind {
+            .Operation(_, failures) => complete_provider_failure(
+                program,
+                failures,
+                &completion,
+                wait.source,
+                wait.span,
+                &state
+            )?,
+            _ => throw unavailable_error(
+                wait.source,
+                wait.span,
+                "native provider returned an undeclared failure"
+            ),
+        }
+    }
+    if completion.element_count() as usize != count {
+        throw unavailable_error(wait.source, wait.span, message);
+    }
+    let work = completion.work() as usize;
+    let kind = provider_result_shape(program, wait.result).0;
+    if kind == 10 || kind == 16 {
+        admit_construction(wait.source, wait.span, work, state)?;
+        account_construction(&state.result.memory, work);
+        let result = lower_provider_completion(
+            program,
+            &completion,
+            wait.result,
+            wait.source,
+            wait.span,
+            &state
+        )?;
+        check_construction(wait.source, wait.span, state)?;
+        return result;
+    }
+    if count != 0 || work != 0 {
+        // A transferred native buffer incurs no new native allocation. Its
+        // VM representation still owns the complete capacity and tuple slots.
+        let delivery = construction_sum(count, completion.element_payload_work() as usize);
+        admit_construction(wait.source, wait.span, construction_sum(work, delivery), state)?;
+        account_construction(&state.result.memory, work);
+    }
+    let value = lower_completion(
+        program,
+        &completion,
+        wait.result,
+        wait.source,
+        wait.span,
+        &state
+    )?;
+    check_construction(wait.source, wait.span, state)?;
+    return value;
+}
+
+const fn timer(deadline: i64, type: TypeID, &state: State) -> Address =>
+    retain(&&native::timer(deadline), type, &state);
+
+const fn read_input(mode: u8, limit: usize, type: TypeID, &state: State) -> Address {
+    let allowance = limit_value(construction_allowance(state));
+    match state.input_channel {
+        .Open(channel) => {
+            let pending: native::Pending = channel.read(mode, limit, allowance);
+            return retain(&&pending, type, &state);
+        },
+        .Unopened => {
+            let channel = native::input_queue();
+            let pending: native::Pending = channel.read(mode, limit, allowance);
+            state.input_channel = .Open(&&channel);
+            return retain(&&pending, type, &state);
+        },
+    }
+}
+
+private const fn retain(&&pending: native::Pending, type: TypeID, &state: State) -> Address {
+    let object = store(
+        &state.result.memory,
+        {
+            value_type: type,
+            kind: .Pending(&&pending)
+        }
+    );
+    return storage_address(state.result.memory, object);
+}
+
+const fn monotonic(type: TypeID, &state: State) -> ObjectID =>
+    store(
+        &state.result.memory,
+        {
+            value_type: type,
+            kind: .Integer(native::monotonic() as i64 as u64)
+        }
+    );
+
+const fn wait_clock() -> i64 => native::monotonic();
+
+const fn permits_environment(state: State) -> bool =>
+    match state.native {
+        .Empty => false,
+        .Linked(catalog) => catalog.permits_ambient_effects() as bool,
+    };

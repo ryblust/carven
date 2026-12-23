@@ -1,0 +1,6 @@
+private const fn main(args) {
+    println(args.length());
+    for value in args {
+        println(f"[{value}]");
+    }
+}

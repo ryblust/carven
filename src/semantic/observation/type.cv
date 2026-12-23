@@ -1,0 +1,14 @@
+import .model using TypeFact;
+import semantic.type.display using { TypeSpelling, spell_type }
+import semantic.type.forms using TypeRef;
+import semantic.type.query using TypeModel;
+
+const fn type_fact(spelling: TypeSpelling) -> TypeFact =>
+    match spelling {
+        .Known(text) => .Known(text),
+        .Unavailable => .Unavailable,
+        .Limited => .Limited,
+    };
+
+const fn describe_type(model: TypeModel, value: TypeRef, budget: usize) -> TypeFact =>
+    type_fact(spell_type(model, value, budget));

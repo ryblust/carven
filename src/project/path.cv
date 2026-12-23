@@ -1,0 +1,300 @@
+import .model using { ModuleError, ParsedModule, project_error }
+import frontend.parsing.tree using { ImportReference, Visibility }
+import source.order using later_first;
+import std::compiler.path using module_identifier;
+import std::utf using { contains, ends_with, find, starts_with }
+
+private const fn part(text: str, start: usize, end: usize) -> str =>
+    str::from_utf8_unchecked(text.bytes.slice(start, end));
+
+// Snapshot origins use generic '/' paths. Keep header spelling lexical; native
+// file discovery and platform path normalization belong to the host loader.
+const fn anchor_header(source: str, header: str) -> String {
+    let bytes = header.bytes;
+    let absolute_drive = bytes.length() >= 3
+        && ((bytes[0] >= 0x41 && bytes[0] <= 0x5a) || (bytes[0] >= 0x61 && bytes[0] <= 0x7a))
+        && bytes[1] == 0x3a
+        && bytes[2] == 0x2f;
+    if starts_with(header, "/") || absolute_drive => return header;
+
+    var directory_end = 0usize;
+    for index in 0..source.byte_length() {
+        if source.bytes[index] == 0x2f => directory_end = index + 1;
+    }
+    var anchored: String = part(source, 0, directory_end);
+    anchored.append(header);
+    return anchored;
+}
+
+// A parent removes one preceding component. Resolve those pairs before checking
+// identifiers so a removed component never affects the resulting module.
+private const fn source_end(path: str, &removed: Vector<usize>) -> usize throw ModuleError {
+    let bytes = path.bytes;
+    if contains(path, "\\") {
+        throw project_error(path, "module source paths must use '/' separators");
+    }
+    if path.is_empty() || bytes[0] == 0x2f || (bytes.length() > 1 && bytes[1] == 0x3a) {
+        throw project_error(path, "a module source must have a project-relative path");
+    }
+
+    if ends_with(path, ".cv") && !contains(path, "..") => return bytes.length();
+    var last = 0usize;
+    var parents = 0usize;
+    var end = bytes.length();
+    while end != 0 {
+        var start = end;
+        while start != 0 && bytes[start - 1] != 0x2f {
+            start -= 1;
+        }
+        let component = part(path, start, end);
+        if component == ".." {
+            parents += 1;
+        } else if !component.is_empty() && component != "." {
+            if parents != 0 {
+                parents -= 1;
+                removed.push(start);
+            } else if last == 0 {
+                last = end;
+            }
+        }
+        if start == 0 => break;
+        end = start - 1;
+    }
+    if parents != 0 =>
+        throw project_error(path, "a module source path cannot leave the project root");
+    if !ends_with(part(path, 0, last), ".cv") =>
+        throw project_error(path, "a module source must name a .cv file");
+    return last;
+}
+
+// Only paths with parent traversal need scratch storage. Both spellings consume
+// the same surviving spans and write directly into their destination.
+private const fn spell(path: str, const logical: bool, &result: String) throw ModuleError {
+    var removed: Vector<usize> = [];
+    let last = source_end(path, &removed)?;
+    result.clear();
+    var skip = removed.length();
+    var count = 0usize;
+    var first = true;
+    var start = 0usize;
+    for end in 0..=last {
+        if end != last && path.bytes[end] != 0x2f => continue;
+        let from = start;
+        start = end + 1;
+        if skip != 0 && removed[skip - 1] == from {
+            skip -= 1;
+            continue;
+        }
+        let component = part(path, from, end);
+        if component.is_empty() || component == "." || component == ".." => continue;
+        const if logical {
+            let root = first;
+            first = false;
+            if root && component == "src" && end != last => continue;
+            count += 1;
+            let name = if end == last { part(path, from, end - 3) } else { component };
+            if !module_identifier(name) =>
+                throw project_error(path, "module path components must be identifiers");
+            if !result.is_empty() => result.append(".");
+            result.append(name);
+        } else {
+            if !result.is_empty() => result.append("/");
+            result.append(component);
+        }
+    }
+    const if logical {
+        if result == "crafts" || (starts_with(result, "crafts.") && count < 3) =>
+            throw project_error(path, "a craft module requires a craft name and module path");
+    }
+}
+
+const fn normalized_path(path: str) -> String throw ModuleError {
+    var result = String {};
+    spell(path, false, &result)?;
+    return result;
+}
+
+// Inventory construction owns the key slot and discards it on failure.
+const fn write_module_name(path: str, &name: String) throw ModuleError =>
+    spell(path, true, &name)?;
+
+const fn module_name(path: str) -> String throw ModuleError {
+    var name = String {};
+    write_module_name(path, &name)?;
+    return name;
+}
+
+const fn visible_from(visibility: Visibility, owner: str, importer: str) -> bool =>
+    match visibility {
+        .Private => owner == importer,
+        .Craft => domain(owner) == domain(importer),
+        .Export => true,
+    };
+
+const fn domain(name: str) -> str {
+    if !starts_with(name, "crafts.") => return "";
+    let start = "crafts.".byte_length();
+    return match find(part(name, start, name.byte_length()), ".") {
+        .Found(offset) => part(name, 0, start + offset),
+        .Missing => name,
+    };
+}
+
+// Match the emitted C++ spelling: quoted imports are relative to the
+// declaring Carven source, rather than to the generated including header.
+const fn quoted_header(source: str, path: str) -> String {
+    if path.is_empty() => return path;
+    if path.bytes[0] == 0x2f
+        || path.bytes[0] == 0x5c
+        || (path.byte_length() > 1 && path.bytes[1] == 0x3a) =>
+        return path;
+    var end = 0usize;
+    for index in 0..source.byte_length() {
+        if source.bytes[index] == 0x2f || source.bytes[index] == 0x5c => end = index + 1;
+    }
+    var result = String::from_utf8_unchecked(source.bytes.slice(0, end));
+    result.append(path);
+    return result;
+}
+
+const fn imported_module_name(importer: str, reference: ImportReference) -> String {
+    var name = String {};
+    match reference.origin {
+        .Root => {
+            name = domain(importer);
+            if !name.is_empty() => name.append(".");
+        },
+        .Relative => {
+            var directory_end = 0usize;
+            for index in 0..importer.byte_length() {
+                if importer.bytes[index] == 0x2e => directory_end = index + 1;
+            }
+            name.append(part(importer, 0, directory_end));
+        },
+        .Craft(craft) => {
+            name = if craft == "std" { "crafts.carven.std." } else { f"crafts.{craft}." };
+        },
+    }
+    for index in 0..reference.components.length() {
+        if index != 0 => name.append(".");
+        name.append(reference.components[index]);
+    }
+    return name;
+}
+
+const fn source_candidates(name: str) -> Vector<String> {
+    var stem = String {};
+    for character in name.chars {
+        stem.push(if character == '.' { '/' } else { character });
+    }
+
+    if !domain(name).is_empty() => return [f"{stem}.cv"];
+    let prefixes: [str; 2] = ["", "src/"];
+    var matching = Vector<String>::with_capacity(prefixes.length());
+    for prefix in prefixes {
+        let candidate = f"{prefix}{stem}.cv";
+        try {
+            if module_name(candidate)? == name => matching.push(&&candidate);
+        } catch {
+            ModuleError(_) => {},
+        }
+    }
+    return matching;
+}
+
+// Sort only names and positions. Each parsed syntax tree moves once from the tail
+// of the discovery vector into its final slot.
+const fn publish_modules(&modules: Vector<ParsedModule>) -> bool {
+    if modules.length() < 2 => return true;
+    var names = Vector<String>::with_capacity(modules.length());
+    var destination = Vector<usize>::with_capacity(modules.length());
+    var published = Vector<ParsedModule>::with_capacity(modules.length());
+    for module in modules {
+        names.push(module.name);
+        destination.push(0);
+        published.push({ ... });
+    }
+    // Recovery may publish duplicate names. Preserve which declaration is first.
+    let order = later_first(names);
+    var distinct = true;
+    for position in 0..order.length() {
+        destination[order[position]] = position;
+        if distinct && position != 0 && names[order[position - 1]] == names[order[position]] =>
+            distinct = false;
+    }
+    while !modules.is_empty() {
+        let last = modules.length() - 1;
+        let module = modules.pop();
+        published[destination[last]] = &&module;
+    }
+    modules = &&published;
+    return distinct;
+}
+
+private const fn check_paths() {
+    try {
+        check(module_name("frontend/lexer.cv")? == "frontend.lexer");
+        check(module_name("./src/frontend/lexer.cv")? == "frontend.lexer");
+        check(module_name("temporary/../src/frontend/lexer.cv")? == "frontend.lexer");
+        check(module_name("src/src/source.cv")? == "src.source");
+        check(module_name("src.cv")? == "src");
+        check(module_name("bad-name/../src//dir/./unit.cv/tmp/..")? == "dir.unit");
+        check(normalized_path("bad-name/../src//dir/./unit.cv/tmp/..")? == "src/dir/unit.cv");
+        check(module_name("src/a/b/../../c.cv")? == "c");
+
+        let ordinary = source_candidates("frontend.lexer");
+        check(ordinary.length() == 2);
+        check(ordinary[0] == "frontend/lexer.cv" && ordinary[1] == "src/frontend/lexer.cv");
+        let prefixed = source_candidates("src.source");
+        check(prefixed.length() == 1 && prefixed[0] == "src/src/source.cv");
+        let craft = source_candidates("crafts.carven.std.fs");
+        check(craft.length() == 1 && craft[0] == "crafts/carven/std/fs.cv");
+        check(
+            imported_module_name(
+                "frontend.parser",
+                {
+                    origin: .Relative,
+                    components: ["token"],
+                }
+            ) == "frontend.token"
+        );
+    } catch {
+        ModuleError(error) => fail(error.message),
+    }
+}
+
+const test "Modules: quoted headers retain their snapshot anchor and lexical spelling" {
+    check(
+        anchor_header("src/vendor/bridge.cv", "../detail/./io.hpp")
+        == "src/vendor/../detail/./io.hpp"
+    );
+    check(anchor_header("memory.cv", "detail/io.hpp") == "detail/io.hpp");
+    check(anchor_header("/workspace/src/bridge.cv", "/sdk/api.hpp") == "/sdk/api.hpp");
+    check(anchor_header("/bridge.cv", "api.hpp") == "/api.hpp");
+    check(anchor_header("C:/work/bridge.cv", "D:/sdk/api.hpp") == "D:/sdk/api.hpp");
+    check(anchor_header("C:/bridge.cv", "api.hpp") == "C:/api.hpp");
+}
+
+test "Modules: module paths share one source-root mapping" {
+    check_paths();
+}
+
+test "Modules: module source paths reject invalid identities" {
+    for path in [
+        "../escape.cv",
+        "src/../../escape.cv",
+        "src/crafts/./tool.cv",
+        "/absolute.cv",
+        "bad-name.cv",
+        "file.txt",
+        "crafts/tool.cv",
+        "frontend\\lexer.cv"
+    ] {
+        try {
+            module_name(path)?;
+            fail("an invalid module source path was accepted");
+        } catch {
+            ModuleError(_) => {},
+        }
+    }
+}

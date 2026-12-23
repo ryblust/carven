@@ -1,0 +1,1246 @@
+import .condition using known_boolean;
+import .coverage using { answer, pattern_outcomes, patterns_exhaustive }
+import .domain using CoverageInput;
+import semantic.body.context using BodyInput;
+import semantic.callable.contracts using signature;
+import semantic.failure.graph using {
+    append_reference,
+    append_term,
+    callable_failures,
+    failures_empty,
+    read_terms,
+    require_failures,
+    type_failures,
+}
+import semantic.program.catalog using declared_callable;
+import semantic.program.model using {
+    CallableID,
+    CatchID,
+    CheckedBinding,
+    CheckedControl,
+    CheckedExpression,
+    CheckedPattern,
+    CheckedPatternID,
+    CheckedRegion,
+    CheckedTry,
+    ControlID,
+    ExitSet,
+    RegionID,
+    ValueID,
+    CheckedBody,
+    CheckedCatchAlternativeKind,
+    ConstructionRequest,
+    terminal_assertion,
+}
+import semantic.type.canonical using intrinsic_failure;
+import semantic.type.enumeration using multiple_cases;
+import semantic.type.forms using { FailureRef, FailureTerm, Proof, TypeRef }
+import semantic.type.query using {
+    TypeModel,
+    body_type_model,
+    callable_shape,
+    operation_failures,
+    shape,
+    prove_same_type
+}
+import source.text using { CompileError, Span }
+import std::collections using { HashMap, Lookup }
+
+// This pass reads checked operations only. Failure recipes retain callable
+// dependencies; each worklist visit observes the same solver's current facts.
+struct FlowFact {
+    exits: ExitSet,
+    pending: Vector<FailureRef>,
+    failures: Vector<FailureRef>,
+}
+
+private struct PatternFlow {
+    fact: FlowFact,
+    accepted: bool,
+    rejected: bool,
+}
+
+struct FlowHandler {
+    id: CatchID,
+    failures: Vector<FailureRef>,
+}
+
+private struct ReflowState {
+    input: BodyInput,
+    bindings: [CheckedBinding<TypeRef>],
+    expressions: [CheckedExpression<TypeRef, Vector<FailureRef>>],
+    patterns: [CheckedPattern<TypeRef>],
+    controls: [CheckedControl<TypeRef, Vector<FailureRef>>],
+    regions: [CheckedRegion],
+    result: ReflowResult,
+    handlers: Vector<FlowHandler>,
+    diagnose_catches: bool,
+}
+
+private struct TryFlow {
+    control: ControlID,
+    failures: Vector<FailureRef>,
+    remaining: Vector<FailureRef>,
+    accepted: Vector<Vector<FailureRef>>,
+}
+
+private struct StatementFlow {
+    region: RegionID,
+    index: usize,
+    exits: ExitSet,
+}
+
+private struct ReflowTry {
+    fact: FlowFact,
+    failures: Vector<FailureRef>,
+    remaining: Vector<FailureRef>,
+    accepted: Vector<Vector<FailureRef>>,
+}
+
+private struct ReflowResult {
+    try_facts: Vector<TryFlow>,
+    statement_facts: Vector<StatementFlow>,
+    actual: Vector<FailureRef>,
+    expression_facts: HashMap<usize, FlowFact>,
+    region_facts: HashMap<usize, FlowFact>,
+    control_facts: HashMap<usize, FlowFact>,
+    unreachable_catch_alternatives: Vector<Span>,
+}
+
+private const fn may_fail(input: BodyInput, failures: [FailureRef]) -> bool =>
+    !failures.is_empty() && failures_empty(body_type_model(input), failures) != .Yes;
+
+private const fn remember(&facts: HashMap<usize, FlowFact>, index: usize, value: FlowFact) {
+    let key = index;
+    let stored = value;
+    facts.insert(&&key, &&stored);
+}
+
+private const fn normal_fact() -> FlowFact => {
+    exits: {
+        normal: true,
+        ...
+    },
+    ...
+};
+
+private const fn append_refs(&destination: Vector<FailureRef>, source: [FailureRef]) {
+    for reference in source {
+        append_reference(&destination, reference);
+    }
+}
+
+private const fn inherit_fact(&target: FlowFact, source: FlowFact) {
+    append_refs(&target.failures, source.failures);
+    target.exits.returned = target.exits.returned || source.exits.returned;
+    target.exits.broken = target.exits.broken || source.exits.broken;
+    target.exits.continued = target.exits.continued || source.exits.continued;
+}
+
+private const fn join_fact(&target: FlowFact, source: FlowFact) {
+    inherit_fact(&target, source);
+    target.exits.normal = target.exits.normal || source.exits.normal;
+    if source.exits.normal {
+        append_refs(&target.pending, source.pending);
+    }
+}
+
+private const fn reflow_sequence(
+    &state: ReflowState,
+    values: [ValueID]
+) -> FlowFact throw CompileError + ConstructionRequest {
+    var result = normal_fact();
+    for value in values {
+        if !result.exits.normal => break;
+        let child = reflow_expression(&state, value)?;
+        inherit_fact(&result, child);
+        append_refs(&result.pending, child.pending);
+        result.exits.normal = child.exits.normal;
+    }
+    return result;
+}
+
+private const fn operation_failure(
+    input: BodyInput,
+    expressions: [CheckedExpression<TypeRef, Vector<FailureRef>>],
+    value: ValueID
+) -> Lookup<FailureRef> throw ConstructionRequest =>
+    match expressions[value.index].kind {
+        .Call(target, _) => {
+            let callable = match target {
+                .Source(callable) => callable,
+                .Instance(function) => input.catalog.functions[function.index].callable,
+            };
+            input.catalog.inputs.read(.Callable(callable, .Signature), .Require);
+            if signature(input.catalog.callables, callable).asynchronous { .Missing }
+            else { .Found(callable_failures(callable)) }
+        },
+        .Invoke(target, _) => match callable_shape(
+            body_type_model(input),
+            expressions[target.index].value_type
+        )? {
+            .Found(view) => .Found(view.failures),
+            .Missing => {
+                assert(false, "a checked view invocation carries a callable signature");
+            },
+        },
+        .Await(operand) => .Found(
+            operation_failures(body_type_model(input), expressions[operand.index].value_type)?
+        ),
+        .Intrinsic(operation, operands) => match intrinsic_failure(operation) {
+            .Operand(index) => .Found(
+                type_failures(
+                    input.catalog.type_forms,
+                    expressions[operands[index].index].value_type
+                )?
+            ),
+            .None => .Missing,
+        },
+        _ => .Missing,
+    };
+
+// A static type branch rebuilds the body with its concrete arguments. A
+// parameter declared with throw E still permits propagation when E is empty.
+// Consult only the direct parameter's signature, never an unrelated throw E
+// on the enclosing function. This permission adds no failure to actual flow.
+const fn generic_propagation(
+    input: BodyInput,
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    value: ValueID
+) -> bool throw ConstructionRequest {
+    var target = ValueID {};
+    match body.expressions[value.index].kind {
+        .Call(.Source(selected), _) => {
+            let enclosing = match input.environment {
+                .Callable(id) => id,
+                .Instance(id) => input.catalog.functions[id.index].callable,
+                _ => selected,
+            };
+            let owner = declared_callable(
+                input.catalog,
+                input.catalog.callables[enclosing.index].definition
+            );
+            if owner.index == enclosing.index => return false;
+            let generic = declared_callable(
+                input.catalog,
+                input.catalog.callables[selected.index].definition
+            );
+            if generic.index == selected.index => return false;
+            input.catalog.inputs.read(.Callable(generic, .Signature), .Require);
+            let model = body_type_model(input);
+            for term in read_terms(
+                model.forms,
+                model.callables,
+                [callable_failures(generic)],
+                .Current,
+                model.inputs
+            ) {
+                match term.atom {
+                    .Parameter(_) => return true,
+                    _ => {},
+                }
+            }
+            return false;
+        },
+        .Invoke(callee, _) => { target = callee; },
+        .Await(operand) => {
+            target = match body.expressions[operand.index].kind {
+                .Take(owner) => owner,
+                _ => operand,
+            };
+        },
+        _ => return false,
+    }
+    var index = 0usize;
+    match body.expressions[target.index].kind {
+        .Local(local) => {
+            match body.bindings[local].origin {
+                .Parameter(position) => { index = position; },
+                _ => return false,
+            }
+        },
+        _ => return false,
+    }
+    var current = CallableID {};
+    match input.environment {
+        .Callable(id) => { current = id; },
+        .Instance(id) => { current = input.catalog.functions[id.index].callable; },
+        _ => return false,
+    }
+    let original = declared_callable(
+        input.catalog,
+        input.catalog.callables[current.index].definition
+    );
+    if original.index == current.index => return false;
+    input.catalog.inputs.read(.Callable(original, .Signature), .Require);
+    let parameter = signature(input.catalog.callables, original).parameters[index].value_type;
+    let model = body_type_model(input);
+    var references: Vector<FailureRef> = [];
+    match shape(model, parameter) {
+        .Operation(_) => references.push(operation_failures(model, parameter)?),
+        _ => {
+            match callable_shape(model, parameter)? {
+                .Found(view) => references.push(view.failures),
+                .Missing => return false,
+            }
+        },
+    }
+    for term in read_terms(model.forms, model.callables, references, .Current, model.inputs) {
+        match term.atom {
+            .Parameter(_) => return true,
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// A terminating operand can prevent the selected operation from running. Its
+// contract still admits '?', while flow includes only failures that can occur.
+const fn propagation_references(
+    input: BodyInput,
+    expressions: [CheckedExpression<TypeRef, Vector<FailureRef>>],
+    value: ValueID
+) -> Vector<FailureRef> throw ConstructionRequest {
+    var references = expressions[value.index].pending;
+    if !expressions[value.index].exits.normal {
+        match operation_failure(input, expressions, value)? {
+            .Found(failures) => append_reference(&references, failures),
+            .Missing => {},
+        }
+    }
+    return references;
+}
+
+private const fn reflow_expression(
+    &state: ReflowState,
+    id: ValueID
+) -> FlowFact throw CompileError + ConstructionRequest {
+    let cached = state.result.expression_facts.find(id.index);
+    if cached != nullptr => return *cached;
+    let expression = addressof(state.expressions[id.index]);
+    let fact = match expression->kind {
+        .Control(control) => reflow_control(&state, control)?,
+        .Invoke(target, arguments) => {
+            var result = reflow_expression(&state, target)?;
+            for argument in arguments {
+                if !result.exits.normal => break;
+                let child = reflow_expression(&state, argument.value)?;
+                inherit_fact(&result, child);
+                append_refs(&result.pending, child.pending);
+                result.exits.normal = child.exits.normal;
+            }
+            result
+        },
+        .Call(_, arguments) | .Intrinsic(_, arguments) => reflow_sequence(&state, arguments)?,
+        .Await(value) => reflow_expression(&state, value)?,
+        .Child(operation) => {
+            var result = normal_fact();
+            match operation {
+                .Await(local) => append_reference(
+                    &result.pending,
+                    operation_failures(
+                        body_type_model(state.input),
+                        state.bindings[local].value_type
+                    )?
+                ),
+                .Wait(_) | .Close(_) | .Cancel(_) => {},
+            }
+            result
+        },
+        .Propagate(value) => {
+            var result = reflow_expression(&state, value)?;
+            append_refs(&result.failures, result.pending);
+            result.pending.clear();
+            result
+        },
+        .Freeze(freeze) => {
+            let child = reflow_expression(&state, freeze.value)?;
+            FlowFact {
+                exits: {
+                    normal: child.exits.normal,
+                    ...
+                },
+                ...
+            }
+        },
+        .Report(report) => {
+            var result = match report.condition {
+                .Present(condition) => reflow_expression(&state, condition)?,
+                .Absent => normal_fact(),
+            };
+            let known = match report.condition {
+                .Present(condition) => known_boolean(
+                    state.expressions,
+                    condition,
+                    state.input.values
+                ),
+                .Absent => .False,
+            };
+            if result.exits.normal && known != .True {
+                match report.message {
+                    .Present(message) => {
+                        let child = reflow_expression(&state, message)?;
+                        inherit_fact(&result, child);
+                        append_refs(&result.pending, child.pending);
+                    },
+                    .Absent => {},
+                }
+            }
+            result.exits.normal = result.exits.normal
+                && expression->exits.normal
+                && !terminal_assertion(report, state.expressions);
+            result
+        },
+        .Binary(operation, left, right) => {
+            var result = reflow_expression(&state, left)?;
+            if result.exits.normal {
+                let child = reflow_expression(&state, right)?;
+                inherit_fact(&result, child);
+                append_refs(&result.pending, child.pending);
+                if operation != .And && operation != .Or {
+                    result.exits.normal = child.exits.normal;
+                }
+            }
+            result
+        },
+        .Unary(_, value)
+            | .ClosureView(_, value, _)
+            | .CallableWiden(value)
+            | .Metadata(.Value(value))
+            | .Cast(value, _)
+            | .Take(value)
+            | .AddressOf(value)
+            | .Dereference(value)
+            | .Field(value, _)
+            | .Index(value, .First)
+            | .Index(value, .Last) => reflow_expression(&state, value)?,
+        .Index(left, .At(right)) | .Range(left, right, _) => reflow_sequence(
+            &state,
+            [left, right]
+        )?,
+        .Format(form) => {
+            var result = match form.receiver {
+                .Present(value) => reflow_expression(&state, value)?,
+                .Absent => normal_fact(),
+            };
+            if result.exits.normal {
+                let child = reflow_sequence(&state, form.arguments)?;
+                inherit_fact(&result, child);
+                append_refs(&result.pending, child.pending);
+                result.exits.normal = child.exits.normal;
+            }
+            result
+        },
+        .Tuple(values)
+            | .Compose(_, values)
+            | .VectorLiteral(values)
+            | .Array(values)
+            | .EnumCase(_, values)
+            | .Print(values, _)
+            | .Cpp(values) => reflow_sequence(&state, values)?,
+        .Timeout(timeout) => reflow_sequence(&state, [timeout.operation, timeout.duration])?,
+        .Construct(fields) => {
+            var result = normal_fact();
+            for field in fields {
+                if !result.exits.normal => break;
+                let child = reflow_expression(&state, field.value)?;
+                inherit_fact(&result, child);
+                append_refs(&result.pending, child.pending);
+                result.exits.normal = child.exits.normal;
+            }
+            result
+        },
+        _ => normal_fact(),
+    };
+
+    var assembled = fact;
+    match expression->kind {
+        .Call(_, _) | .Invoke(_, _) | .Await(_) | .Intrinsic(_, _) if assembled.exits.normal => {
+            match operation_failure(state.input, state.expressions, id)? {
+                .Found(failures) => append_reference(&assembled.pending, failures),
+                .Missing => {},
+            }
+        },
+        _ => {},
+    }
+    assembled.exits.failed = may_fail(state.input, assembled.failures);
+    remember(&state.result.expression_facts, id.index, assembled);
+    return assembled;
+}
+
+private const fn reflow_statement(
+    &state: ReflowState,
+    region: RegionID,
+    index: usize
+) -> FlowFact throw CompileError + ConstructionRequest {
+    let statement = addressof(state.regions[region.index].statements[index]);
+    let fact = match statement->kind {
+        .StartChild(_, value) => reflow_expression(&state, value)?,
+        .Bind(_, value) | .RestoreOwner(_, value) | .Expression(value) => reflow_expression(
+            &state,
+            value
+        )?,
+        .Assign(target, _, value) => reflow_sequence(&state, [target, value])?,
+        .Return(value) => {
+            var result = reflow_expression(&state, value)?;
+            result.exits.returned = result.exits.returned || result.exits.normal;
+            result.exits.normal = false;
+            result
+        },
+        .ReturnVoid => {
+            exits: {
+                returned: true,
+                ...
+            },
+            ...
+        },
+        .Break => {
+            exits: {
+                broken: true,
+                ...
+            },
+            ...
+        },
+        .Continue => {
+            exits: {
+                continued: true,
+                ...
+            },
+            ...
+        },
+        .Throw(value) => {
+            var result = reflow_expression(&state, value)?;
+            if result.exits.normal {
+                append_reference(
+                    &result.failures,
+                    type_failures(
+                        state.input.catalog.type_forms,
+                        state.expressions[value.index].value_type
+                    )?
+                );
+            }
+            result.exits.normal = false;
+            result
+        },
+        .Rethrow(id) => {
+            var result = FlowFact {};
+            for handler in state.handlers {
+                if handler.id.index == id.index {
+                    append_refs(&result.failures, handler.failures);
+                }
+            }
+            result
+        },
+        .While(condition, region, steps) => {
+            var result = match condition {
+                .Present(value) => reflow_expression(&state, value)?,
+                .Absent => normal_fact(),
+            };
+            if result.exits.normal {
+                let child = reflow_region(&state, region)?;
+                inherit_fact(&result, child);
+                if child.exits.normal || child.exits.continued {
+                    match steps {
+                        .Present(id) => inherit_fact(&result, reflow_region(&state, id)?),
+                        .Absent => {},
+                    }
+                }
+                result.exits.normal = match condition {
+                    .Present(_) => true,
+                    .Absent => child.exits.broken
+                };
+                result.exits.broken = false;
+                result.exits.continued = false;
+            }
+            result
+        },
+        .For(form) => {
+            let header = reflow_expression(&state, form.iterable)?;
+            var result = if form.needs_preparation { normal_fact() } else { header };
+            if result.exits.normal {
+                let child = reflow_region(&state, form.body)?;
+                inherit_fact(&result, child);
+                result.exits.broken = false;
+                result.exits.continued = false;
+            }
+            result
+        },
+        .ExpandedLoop(regions) => {
+            var result = normal_fact();
+            var next = true;
+            var broken = false;
+            for region in regions {
+                if !next => break;
+                let child = reflow_region(&state, region)?;
+                inherit_fact(&result, child);
+                broken = broken || child.exits.broken;
+                next = child.exits.normal || child.exits.continued;
+            }
+            result.exits.normal = next || broken;
+            result.exits.broken = false;
+            result.exits.continued = false;
+            result
+        },
+        .Control(control) => reflow_control(&state, control)?,
+    };
+
+    var assembled = fact;
+    assembled.exits.failed = may_fail(state.input, assembled.failures);
+    state.result.statement_facts.push({
+        region: region,
+        index: index,
+        exits: assembled.exits,
+    });
+    return assembled;
+}
+
+private const fn reflow_region(
+    &state: ReflowState,
+    id: RegionID
+) -> FlowFact throw CompileError + ConstructionRequest {
+    let cached = state.result.region_facts.find(id.index);
+    if cached != nullptr => return *cached;
+    var result = normal_fact();
+    for index in 0..state.regions[id.index].statements.length() {
+        if !result.exits.normal => break;
+        let child = reflow_statement(&state, id, index)?;
+        inherit_fact(&result, child);
+        result.exits.normal = child.exits.normal;
+    }
+    if result.exits.normal {
+        match state.regions[id.index].result {
+            .Present(value) => {
+                let child = reflow_expression(&state, value)?;
+                inherit_fact(&result, child);
+                result.exits.normal = child.exits.normal;
+                result.pending = child.pending;
+            },
+            .Absent => {},
+        }
+    }
+    result.exits.failed = may_fail(state.input, result.failures);
+    remember(&state.result.region_facts, id.index, result);
+    return result;
+}
+
+private const fn reflow_control(
+    &state: ReflowState,
+    id: ControlID
+) -> FlowFact throw CompileError + ConstructionRequest {
+    let cached = state.result.control_facts.find(id.index);
+    if cached != nullptr => return *cached;
+    let source = addressof(state.controls[id.index]);
+    let result = match source->kind {
+        .Region(region) => reflow_region(&state, region)?,
+        .If(branches, otherwise) => {
+            var result = FlowFact {};
+            var reachable = true;
+            for branch in branches {
+                if !reachable => break;
+                let condition = reflow_expression(&state, branch.condition)?;
+                if !source->needs_preparation => inherit_fact(&result, condition);
+                reachable = source->needs_preparation || condition.exits.normal;
+                if reachable {
+                    join_fact(&result, reflow_region(&state, branch.body)?);
+                }
+            }
+            if reachable {
+                match otherwise {
+                    .Present(region) => join_fact(&result, reflow_region(&state, region)?),
+                    .Absent => { result.exits.normal = true; },
+                }
+            }
+            result
+        },
+        .Match(subject, arms) => {
+            let selected = reflow_expression(&state, subject)?;
+            var result = FlowFact {};
+            if !source->needs_preparation => inherit_fact(&result, selected);
+            var remaining = source->needs_preparation || selected.exits.normal;
+            for arm in arms {
+                if !remaining => break;
+                let attempt = reflow_pattern(&state, arm.pattern, source->span)?;
+                if !source->needs_preparation => inherit_fact(&result, attempt.fact);
+                let (accepted, rejected) = if source->needs_preparation {
+                    let outcomes = pattern_outcomes(
+                        pattern_coverage(state, source->span),
+                        arm.pattern
+                    )?;
+                    (outcomes.accepted, outcomes.rejected)
+                } else {
+                    (attempt.accepted, attempt.rejected)
+                };
+                remaining = rejected;
+                if accepted {
+                    var normal = true;
+                    match arm.guard {
+                        .Present(value) => {
+                            let guard = reflow_expression(&state, value)?;
+                            if !source->needs_preparation => inherit_fact(&result, guard);
+                            normal = source->needs_preparation || guard.exits.normal;
+                            remaining = remaining || normal;
+                        },
+                        .Absent => {},
+                    }
+                    if normal {
+                        join_fact(&result, reflow_region(&state, arm.body)?);
+                    }
+                }
+            }
+            result
+        },
+        .Try(checked) => {
+            let selected = reflow_try(&state, checked, source->span)?;
+            state.result.try_facts.push({
+                control: id,
+                failures: selected.failures,
+                accepted: selected.accepted,
+                remaining: selected.remaining
+            });
+            selected.fact
+        },
+    };
+
+    var assembled = result;
+    assembled.exits.failed = may_fail(state.input, assembled.failures);
+    remember(&state.result.control_facts, id.index, assembled);
+    return assembled;
+}
+
+private const fn pattern_coverage(state: ReflowState, span: Span) -> CoverageInput => {
+    model: body_type_model(state.input),
+    expressions: state.expressions,
+    patterns: state.patterns,
+    span: span,
+};
+
+private const fn reflow_alternatives(
+    &state: ReflowState,
+    subject: TypeRef,
+    ids: [CheckedPatternID],
+    span: Span
+) -> PatternFlow throw CompileError + ConstructionRequest {
+    var result = PatternFlow {
+        rejected: true,
+        ...
+    };
+    for id in ids {
+        if !result.rejected => break;
+        let child = reflow_pattern(&state, id, span)?;
+        inherit_fact(&result.fact, child.fact);
+        result.accepted = result.accepted || child.accepted;
+        result.rejected = child.rejected;
+    }
+    if result.rejected {
+        result.rejected = !patterns_exhaustive(pattern_coverage(state, span), subject, ids)?;
+    }
+    result.fact.exits.normal = result.accepted || result.rejected;
+    return result;
+}
+
+private const fn reflow_pattern(
+    &state: ReflowState,
+    id: CheckedPatternID,
+    span: Span
+) -> PatternFlow throw CompileError + ConstructionRequest {
+    let source = addressof(state.patterns[id.index]);
+    match source->kind {
+        .Or(children) => return reflow_alternatives(&state, source->value_type, children, span)?,
+        _ => {},
+    }
+    let outcomes = pattern_outcomes(pattern_coverage(state, span), id)?;
+    var result = PatternFlow {
+        fact: normal_fact(),
+        accepted: true,
+        rejected: false
+    };
+    match source->kind {
+        .Range(first, last, _) => {
+            match first {
+                .Present(value) => { result.fact = reflow_expression(&state, value)?; },
+                .Absent => {},
+            }
+            if result.fact.exits.normal {
+                match last {
+                    .Present(value) => {
+                        let child = reflow_expression(&state, value)?;
+                        inherit_fact(&result.fact, child);
+                        result.fact.exits.normal = child.exits.normal;
+                    },
+                    .Absent => {},
+                }
+            }
+            result.accepted = result.fact.exits.normal && outcomes.accepted;
+            result.rejected = result.fact.exits.normal && outcomes.rejected;
+        },
+        .Product(fields) => {
+            for field in fields {
+                if !result.accepted => break;
+                let child = reflow_pattern(&state, field.pattern, span)?;
+                inherit_fact(&result.fact, child.fact);
+                result.accepted = child.accepted;
+                result.rejected = result.rejected || child.rejected;
+            }
+            result.accepted = result.accepted && outcomes.accepted;
+            result.rejected = result.rejected && outcomes.rejected;
+        },
+        .EnumCase(_, children) => {
+            for child in children {
+                if !result.accepted => break;
+                let selected = reflow_pattern(&state, child, span)?;
+                inherit_fact(&result.fact, selected.fact);
+                result.accepted = selected.accepted;
+                result.rejected = result.rejected || selected.rejected;
+            }
+            result.accepted = result.accepted && outcomes.accepted;
+            // The unmatched tag bypasses all payload expressions.
+            let tag_rejected = multiple_cases(body_type_model(state.input), source->value_type);
+            result.rejected = result.rejected || tag_rejected;
+        },
+        _ => {
+            result.accepted = outcomes.accepted;
+            result.rejected = outcomes.rejected;
+        },
+    }
+
+    result.fact.exits.normal = result.accepted || result.rejected;
+    return result;
+}
+
+enum CatchCase {
+    Impossible,
+    Wildcard,
+    Typed(TypeRef, CheckedPatternID, Proof),
+}
+
+// The payload exists only on the selected branch. Its type is refined by the
+// typed alternative; an opaque failure-set parameter is never a payload type.
+const fn catch_case(
+    model: TypeModel,
+    alternative: CheckedCatchAlternativeKind<TypeRef>,
+    term: FailureTerm
+) -> CatchCase {
+    match term.atom {
+        .Type(type) => {
+            for excluded in term.excluded {
+                if prove_same_type(model, type, excluded) == .Yes => return .Impossible;
+            }
+        },
+        .Parameter(_) | .Callable(_) => {},
+    }
+    return match alternative {
+        .Wildcard => .Wildcard,
+        .Typed(expected, pattern) => {
+            var excluded = false;
+            for type in term.excluded {
+                if prove_same_type(model, expected, type) == .Yes => excluded = true;
+            }
+            if excluded {
+                .Impossible
+            } else {
+                match term.atom {
+                    .Type(type) => match prove_same_type(model, type, expected) {
+                        .No => .Impossible,
+                        .Yes => .Typed(expected, pattern, .Yes),
+                        .Pending => .Typed(expected, pattern, .Pending),
+                    },
+                    .Parameter(_) | .Callable(_) => .Typed(expected, pattern, .Pending),
+                }
+            }
+        },
+    };
+}
+
+private const fn exclude_case(model: TypeModel, &term: FailureTerm, type: TypeRef) {
+    for previous in term.excluded {
+        if prove_same_type(model, previous, type) == .Yes => return;
+    }
+    term.excluded.push(type);
+}
+
+private const fn failure_terms(
+    state: ReflowState,
+    terms: [FailureTerm]
+) -> Vector<FailureRef> throw ConstructionRequest {
+    if terms.is_empty() => return [];
+    let values = Vector<FailureTerm>::from_slice(terms);
+    return [require_failures(state.input.catalog.type_forms, { terms: &&values })?];
+}
+
+private const fn rejected_payload(
+    state: ReflowState,
+    subject: TypeRef,
+    previous: [CheckedPatternID],
+    history: [CheckedPatternID],
+    span: Span
+) -> bool throw CompileError {
+    let model = body_type_model(state.input);
+    // Only prove coverage here. Bound attempts already ran in source order.
+    var same: Vector<CheckedPatternID> = [];
+    for pattern in previous {
+        if prove_same_type(model, state.patterns[pattern.index].value_type, subject) == .Yes {
+            same.push(pattern);
+        }
+    }
+    for previous in history {
+        if prove_same_type(model, state.patterns[previous.index].value_type, subject) == .Yes {
+            same.push(previous);
+        }
+    }
+    return !patterns_exhaustive(pattern_coverage(state, span), subject, same)?;
+}
+
+private const fn known_failure(model: TypeModel, term: FailureTerm) -> bool {
+    match term.atom {
+        .Type(type) => {
+            for excluded in term.excluded {
+                if prove_same_type(model, type, excluded) != .No => return false;
+            }
+            return true;
+        },
+        .Parameter(_) | .Callable(_) => return false,
+    }
+}
+
+private const fn alternative_usefulness(
+    state: ReflowState,
+    subject: TypeRef,
+    previous: [CheckedPatternID],
+    history: [CheckedPatternID],
+    alternative: CheckedPatternID,
+    span: Span
+) -> Proof {
+    let model = body_type_model(state.input);
+    var preceding: Vector<CheckedPatternID> = [];
+    var unknown = false;
+    for group in [previous, history] {
+        for pattern in group {
+            match prove_same_type(model, state.patterns[pattern.index].value_type, subject) {
+                .Yes => preceding.push(pattern),
+                .Pending => { unknown = true; },
+                .No => {},
+            }
+        }
+    }
+    return try {
+        match answer(
+            pattern_coverage(state, span),
+            {
+                value_type: subject,
+                requirement: .Useful(&&preceding, alternative),
+                span: span,
+                inherited: false,
+            }
+        )? {
+            .No => .No,
+            .Yes => if unknown { .Pending } else { .Yes },
+            .Deferred | .Pending(_) => .Pending,
+        }
+    } catch {
+        CompileError(_) => .Pending,
+    };
+}
+
+private const fn reflow_try(
+    &state: ReflowState,
+    checked: CheckedTry<TypeRef, Vector<FailureRef>>,
+    span: Span
+) -> ReflowTry throw CompileError + ConstructionRequest {
+    let protected = reflow_region(&state, checked.body)?;
+    let model = body_type_model(state.input);
+    var result = protected;
+    result.failures.clear();
+    var remaining = protected.failures;
+    var incoming: Vector<Vector<FailureRef>> = [];
+    var previous: Vector<CheckedPatternID> = [];
+
+    for arm in checked.arms {
+        let available = read_terms(
+            state.input.catalog.type_forms,
+            state.input.catalog.callables,
+            remaining,
+            .Current,
+            state.input.catalog.inputs
+        );
+        var accepted_terms: Vector<FailureTerm> = [];
+        var rejected_terms: Vector<FailureTerm> = [];
+        var attempt = FlowFact {};
+        let diagnose = state.diagnose_catches && arm.alternatives.length() > 1;
+        var useful: Vector<Proof> = [];
+        if diagnose {
+            for _ in arm.alternatives {
+                useful.push(.No);
+            }
+        }
+        for source in available {
+            match catch_case(model, .Wildcard, source) {
+                .Impossible => { continue; },
+                _ => {},
+            }
+            var rejected = source;
+            var live = true;
+            var history: Vector<CheckedPatternID> = [];
+            for index in 0..arm.alternatives.length() {
+                if !live => break;
+                let alternative = arm.alternatives[index];
+                match catch_case(model, alternative.kind, rejected) {
+                    .Impossible => {},
+                    .Wildcard => {
+                        if diagnose && useful[index] != .Yes => useful[index] = if known_failure(
+                            model,
+                            rejected
+                        ) { .Yes } else { .Pending };
+                        append_term(&accepted_terms, rejected);
+                        live = false;
+                    },
+                    .Typed(subject, pattern, matched) => {
+                        let outcome = reflow_pattern(&state, pattern, span)?;
+                        inherit_fact(&attempt, outcome.fact);
+                        if outcome.accepted => append_term(&accepted_terms, rejected);
+                        if diagnose && outcome.accepted && useful[index] != .Yes {
+                            let proof = alternative_usefulness(
+                                state,
+                                subject,
+                                previous,
+                                history,
+                                pattern,
+                                alternative.span
+                            );
+                            if proof != .No => useful[index] = if proof == .Yes
+                                && matched == .Yes
+                                && known_failure(model, rejected)
+                            {
+                                .Yes
+                            } else {
+                                .Pending
+                            };
+                        }
+                        history.push(pattern);
+                        if !outcome.rejected
+                            || !rejected_payload(state, subject, previous, history, span)?
+                        {
+                            exclude_case(model, &rejected, subject);
+                            if matched == .Yes => live = false;
+                        }
+                    },
+                }
+            }
+            if live => append_term(&rejected_terms, rejected);
+        }
+        // Emit an alternative warning only for an arm with a proven match.
+        // An unresolved candidate can still become useful and is left alone.
+        var live_arm = false;
+        for proof in useful {
+            if proof == .Yes => live_arm = true;
+        }
+        if live_arm {
+            for index in 0..useful.length() {
+                if useful[index] == .No =>
+                    state.result.unreachable_catch_alternatives.push(arm.alternatives[index].span);
+            }
+        }
+        inherit_fact(&result, attempt);
+        let accepted = failure_terms(state, accepted_terms)?;
+        var next = failure_terms(state, rejected_terms)?;
+        if !accepted.is_empty() {
+            state.handlers.push({
+                id: arm.id,
+                failures: accepted
+            });
+            var guard_normal = true;
+            match arm.guard {
+                .Present(value) => {
+                    let guard = reflow_expression(&state, value)?;
+                    inherit_fact(&result, guard);
+                    guard_normal = guard.exits.normal;
+                },
+                .Absent => {},
+            }
+            if guard_normal {
+                join_fact(&result, reflow_region(&state, arm.body)?);
+            }
+            state.handlers.pop();
+            if guard_normal {
+                match arm.guard {
+                    .Present(_) => append_refs(&next, accepted),
+                    .Absent => {},
+                }
+            }
+        }
+        incoming.push(&&accepted);
+        remaining = &&next;
+        match arm.guard {
+            .Present(_) => {},
+            .Absent => {
+                for alternative in arm.alternatives {
+                    match alternative.kind {
+                        .Typed(_, pattern) => previous.push(pattern),
+                        .Wildcard => {},
+                    }
+                }
+            },
+        }
+    }
+
+    append_refs(&result.failures, remaining);
+    return {
+        fact: &&result,
+        failures: protected.failures,
+        accepted: &&incoming,
+        remaining: &&remaining
+    };
+}
+
+private const fn reflow_state(
+    input: BodyInput,
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    handlers: [FlowHandler],
+    diagnose_catches: bool,
+    const whole: bool
+) -> ReflowState {
+    var state = ReflowState {
+        input: input,
+        bindings: body.bindings,
+        expressions: body.expressions,
+        patterns: body.patterns,
+        controls: body.controls,
+        regions: body.regions,
+        diagnose_catches: diagnose_catches,
+        result: {
+            expression_facts: HashMap<usize, FlowFact>::with_capacity(
+                const if whole { body.expressions.length() } else { 0usize }
+            ),
+            region_facts: HashMap<usize, FlowFact>::with_capacity(
+                const if whole { body.regions.length() } else { 0usize }
+            ),
+            control_facts: HashMap<usize, FlowFact>::with_capacity(
+                const if whole { body.controls.length() } else { 0usize }
+            ),
+            ...
+        },
+        ...
+    };
+    for handler in handlers {
+        state.handlers.push({
+            id: handler.id,
+            failures: handler.failures
+        });
+    }
+    return state;
+}
+
+private const fn inspect_reflow(
+    input: BodyInput,
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    diagnose_catches: bool
+) -> ReflowResult throw CompileError + ConstructionRequest {
+    var state = reflow_state(input, body, [], diagnose_catches, true);
+    state.result.actual = reflow_region(&state, body.region)?.failures;
+    return (&&state).result;
+}
+
+private const fn publish_flow(
+    &body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    result: ReflowResult
+) {
+    for entry in result.expression_facts.entries() {
+        body.expressions[entry.key].pending = entry.value.pending;
+        body.expressions[entry.key].exits = entry.value.exits;
+    }
+    for entry in result.region_facts.entries() {
+        body.regions[entry.key].exits = entry.value.exits;
+    }
+    for entry in result.control_facts.entries() {
+        body.controls[entry.key].exits = entry.value.exits;
+    }
+    for fact in result.statement_facts {
+        body.regions[fact.region.index].statements[fact.index].exits = fact.exits;
+    }
+    for selected in result.try_facts {
+        match body.controls[selected.control.index].kind {
+            .Try(&checked) => {
+                checked.failures = selected.failures;
+                checked.remaining = selected.remaining;
+                for i in 0..checked.arms.length() {
+                    checked.arms[i].accepted = selected.accepted[i];
+                }
+            },
+            _ => {
+                assert(false, "try flow belongs to a checked try");
+            },
+        }
+    }
+}
+
+const fn refresh_actual(
+    input: BodyInput,
+    &body: CheckedBody<TypeRef, Vector<FailureRef>>
+) -> Vector<FailureRef> throw CompileError + ConstructionRequest {
+    let result = inspect_reflow(input, body, false)?;
+    publish_flow(&body, result);
+    return (&&result).actual;
+}
+
+const fn refresh_active(
+    input: BodyInput,
+    &body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    diagnose_catches: bool
+) -> (Vector<FailureRef>, Vector<bool>) throw CompileError + ConstructionRequest {
+    let result = inspect_reflow(input, body, diagnose_catches)?;
+    // Only outstanding obligations consume reachability. Keep their order,
+    // including multiple constraints on the same expression.
+    var active = Vector<bool>::with_capacity(body.failure_constraints.length());
+    for constraint in body.failure_constraints {
+        active.push(result.expression_facts.find(constraint.value.index) != nullptr);
+    }
+    publish_flow(&body, result);
+    if diagnose_catches =>
+        body.unreachable_catch_alternatives = result.unreachable_catch_alternatives;
+    return ((&&result).actual, &&active);
+}
+
+enum FlowTarget {
+    Control(ControlID),
+    Region(RegionID),
+    Statement(RegionID, usize),
+}
+
+const fn target_flow(
+    input: BodyInput,
+    &body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    target: FlowTarget,
+    handlers: [FlowHandler]
+) -> FlowFact throw CompileError + ConstructionRequest {
+    var state = reflow_state(input, body, handlers, false, false);
+    let fact = match target {
+        .Control(id) => reflow_control(&state, id)?,
+        .Region(id) => reflow_region(&state, id)?,
+        .Statement(region, index) => reflow_statement(&state, region, index)?,
+    };
+    let result = (&&state).result;
+    publish_flow(&body, result);
+    return fact;
+}
+
+// The context is derived by the same ordered Try analysis as the flow query.
+// It is an owned query result, independent of the working body's later growth.
+const fn catch_context(
+    input: BodyInput,
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    control: ControlID,
+    arm: usize,
+    outer: [FlowHandler]
+) -> FlowHandler throw CompileError + ConstructionRequest {
+    let id = match body.controls[control.index].kind {
+        .Try(form) => form.arms[arm].id,
+        _ => {
+            assert(false, "a catch context belongs to a checked try arm");
+        },
+    };
+    var state = reflow_state(input, body, outer, false, false);
+    reflow_control(&state, control)?;
+    for fact in state.result.try_facts {
+        if fact.control.index == control.index => return { id, fact.accepted[arm] };
+    }
+    assert(false, "Try analysis derives each arm's accepted failure context");
+}

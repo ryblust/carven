@@ -1,0 +1,937 @@
+import .request using native_name;
+import evaluation.execution.model using {
+    ExecutionRequest,
+    ProgramView,
+    State,
+    Transfer,
+    admit_construction,
+    check_construction,
+    check_depth,
+    require_codes,
+    unavailable_error
+}
+import evaluation.value.access using copy_bytes;
+import evaluation.value.codec using import_value;
+import evaluation.value.storage using {
+    ChildIDs,
+    Memory,
+    ObjectID,
+    Value,
+    ValueKind,
+    bits,
+    capacity,
+    element,
+    length,
+    store,
+    store_transferred,
+    account_construction,
+    construction_sum,
+    text,
+    truth,
+    value_real,
+    value_real32,
+    value_view,
+    object_row,
+    object_type,
+}
+import evaluation.value.tape using { Atom, ValueView }
+import semantic.callable.carrier using native_carrier_name;
+import semantic.callable.provider using provider_failure_visible;
+import semantic.program.model using DeclID;
+import semantic.type.canonical using { Type, TypeID, integer_info, is_c_string_name }
+import semantic.type.contents using has;
+import source.text using Span;
+import "execution.hpp" using carven::evaluation::native;
+import "completion.hpp";
+
+const fn leaf_shape(types: [Type], type: TypeID) -> (u8, usize, bool) {
+    match types[type.index].kind {
+        .Builtin(kind) => {
+            let integer = integer_info(kind);
+            if integer.width != 0 => return (1, integer.width, integer.signed);
+            return match kind {
+                .Void => (7, 0, false),
+                .Bool => (2, 0, false),
+                .String => (3, 0, false),
+                .F64 => (6, 0, false),
+                .F32 => (15, 0, false),
+                _ => (8, 0, false),
+            };
+        },
+        .Vector(element) => {
+            return match types[element.index].kind {
+                .Builtin(.U8) => (4, 0, false),
+                .Builtin(.String) => (5, 0, false),
+                _ => (13, 0, false),
+            };
+        },
+        _ => return (8, 0, false),
+    }
+}
+
+// Only carriers with an owned source representation can cross back into Memory.
+const fn result_shape(program: ProgramView, type: TypeID) -> (u8, usize, bool) =>
+    match program.types[type.index].kind {
+        .Tuple(elements) if !elements.is_empty() => (9, 0, false),
+        .Record(_) => (10, 0, false),
+        .Enum(index) => match program.enums[index].profile {
+            .Payload => (11, 0, false),
+            .Numeric(numeric) => {
+                let (_, width, signed) = result_shape(program, numeric.underlying);
+                (14, width, signed)
+            },
+        },
+        .CppNamed(_) | .CppQuery(_) => (0, 0, false),
+        _ => leaf_shape(program.types, type),
+    };
+
+const fn provider_opaque_name(program: ProgramView, type: TypeID) -> String =>
+    match program.types[type.index].kind {
+        .CppNamed(name) if !is_c_string_name(name) => native_carrier_name(
+            name,
+            {
+                sources: program.sources,
+                types: program.types,
+                declarations: program.declarations,
+                records: program.records,
+                enums: program.enums,
+                parameters: program.type_parameters,
+            }
+        ),
+        _ => String {},
+    };
+
+const fn provider_result_shape(program: ProgramView, type: TypeID) -> (u8, usize, bool) =>
+    match program.types[type.index].kind {
+        .CppNamed(name) if !is_c_string_name(name) => (16, 0, false),
+        _ => result_shape(program, type),
+    };
+
+const fn describe_tuple(
+    program: ProgramView,
+    elements: [TypeID],
+    const allow_bytes: bool,
+    source: usize,
+    span: Span,
+    &results: native::ResultTypes
+) throw Transfer {
+    for element in elements {
+        let (part, bits, negative) = result_shape(program, element);
+        let identity = match program.types[element.index].kind {
+            .CppNamed(name) => native_name(name),
+            _ => String {},
+        };
+        let fixed = (part == 0 && !identity.is_empty()) || part == 1 || part == 2 || part == 6;
+        if !fixed && !(allow_bytes && part == 4) {
+            let message = if allow_bytes {
+                "native cold tuple result has an unsupported owned leaf"
+            } else {
+                "native tuple result needs fixed owned leaves"
+            };
+            throw unavailable_error(source, span, message);
+        }
+        (&results).add(part, bits, negative, identity.as_str());
+    }
+}
+
+private enum Exposure {
+    Exported,
+    Operand,
+    Provider,
+}
+
+private const fn describe_source_value(
+    program: ProgramView,
+    type: TypeID,
+    label: str,
+    source: usize,
+    span: Span,
+    depth: usize,
+    exposure: Exposure,
+    &remaining: usize,
+    &results: native::ResultTypes
+) -> usize throw Transfer + ExecutionRequest {
+    check_depth(source, span, depth)?;
+    if remaining == 0 {
+        throw unavailable_error(source, span, "native Source value type exceeds the shape limit");
+    }
+    remaining -= 1;
+    match program.types[type.index].kind {
+        .Record(index) => {
+            let record = program.records[index];
+            if record.kind != .Struct
+                || has(program.type_contents, type, .View)
+                || has(program.type_contents, type, .MoveOnly)
+            {
+                throw unavailable_error(source, span, "native Source value needs an owned record");
+            }
+            let name = source_identity(
+                program,
+                record.declaration,
+                source,
+                span,
+                exposure,
+                &results
+            )?;
+            (&results).add_source(
+                10u8,
+                0usize,
+                false,
+                name.as_str(),
+                label,
+                record.fields.length()
+            );
+            var slots = record.fields.length();
+            for field in record.fields {
+                slots = construction_sum(
+                    slots,
+                    describe_source_value(
+                        program,
+                        field.value_type,
+                        field.name,
+                        source,
+                        span,
+                        depth + 1,
+                        if exposure == .Operand { .Operand } else { .Exported },
+                        &remaining,
+                        &results
+                    )?
+                );
+            }
+            return slots;
+        },
+        .Enum(index) => {
+            let enumeration = program.enums[index];
+            let name = source_identity(
+                program,
+                enumeration.declaration,
+                source,
+                span,
+                exposure,
+                &results
+            )?;
+            match enumeration.profile {
+                .Numeric(numeric) => {
+                    require_codes(program, index, source, span)?;
+                    let (_, width, signed) = result_shape(program, numeric.underlying);
+                    (&results).add_source(
+                        14u8,
+                        width,
+                        signed,
+                        name.as_str(),
+                        label,
+                        enumeration.cases.length()
+                    );
+                    for index in 0..enumeration.cases.length() {
+                        if remaining == 0 {
+                            throw unavailable_error(
+                                source,
+                                span,
+                                "native Source value type exceeds the shape limit"
+                            );
+                        }
+                        remaining -= 1;
+                        (&results).add_numeric_case(
+                            enumeration.cases[index].name.as_str(),
+                            numeric.values[index]
+                        );
+                    }
+                    return 0;
+                },
+                .Payload => {},
+            }
+            (&results).add_source(
+                11u8,
+                0usize,
+                false,
+                name.as_str(),
+                label,
+                enumeration.cases.length()
+            );
+            var largest = 0usize;
+            for item in enumeration.cases {
+                if remaining == 0 {
+                    throw unavailable_error(
+                        source,
+                        span,
+                        "native Source value type exceeds the shape limit"
+                    );
+                }
+                remaining -= 1;
+                (&results).add_source(
+                    12u8,
+                    0usize,
+                    false,
+                    "",
+                    item.name.as_str(),
+                    item.payload.length()
+                );
+                var slots = item.payload.length();
+                for field in item.payload {
+                    slots = construction_sum(
+                        slots,
+                        describe_source_value(
+                            program,
+                            field,
+                            "",
+                            source,
+                            span,
+                            depth + 1,
+                            if exposure == .Operand { .Operand } else { .Exported },
+                            &remaining,
+                            &results
+                        )?
+                    );
+                }
+                if slots > largest => largest = slots;
+            }
+            return largest;
+        },
+        .Vector(element) => {
+            let (kind, _, _) = result_shape(program, type);
+            (&results).add_source(kind, 0usize, false, "", label, 1usize);
+            describe_source_value(
+                program,
+                element,
+                "",
+                source,
+                span,
+                depth + 1,
+                if exposure == .Operand { .Operand } else { .Exported },
+                &remaining,
+                &results
+            )?;
+            return 0;
+        },
+        _ => {
+            let (kind, width, signed) = result_shape(program, type);
+            if kind != 1 && kind != 2 && kind != 3 && kind != 6 {
+                throw unavailable_error(
+                    source,
+                    span,
+                    "native Source value has an unsupported owned leaf"
+                );
+            }
+            (&results).add_source(kind, width, signed, "", label, 0usize);
+            return 0;
+        },
+    }
+}
+
+private const fn source_identity(
+    program: ProgramView,
+    id: DeclID,
+    source: usize,
+    span: Span,
+    exposure: Exposure,
+    &proof: native::ResultTypes
+) -> String throw Transfer {
+    let declaration = program.declarations[id.index];
+    if id.index >= program.type_parameters.length()
+        || !program.type_parameters[id.index].is_empty()
+    {
+        throw unavailable_error(source, span, "native Source value needs a non-generic type");
+    }
+    // Only ordinary external registrations require public input types.
+    // Record that restriction during the existing walk, before overload selection.
+    if declaration.visibility != .Export {
+        match exposure {
+            .Operand => (&proof).require_contract(),
+            .Provider if provider_failure_visible(declaration, source) => {},
+            _ => throw unavailable_error(
+                source,
+                span,
+                "native Source value needs an exported non-generic type"
+            ),
+        }
+    }
+    return f"{declaration.module}.{declaration.name}";
+}
+
+private const fn describe_boundary(
+    program: ProgramView,
+    type: TypeID,
+    source: usize,
+    span: Span,
+    exposure: Exposure,
+    &proof: native::ResultTypes
+) -> usize throw Transfer + ExecutionRequest {
+    // Bound the flattened type proof independently of the actual value length.
+    var remaining = 4096usize;
+    return describe_source_value(
+        program,
+        type,
+        "",
+        source,
+        span,
+        0usize,
+        exposure,
+        &remaining,
+        &proof
+    )?;
+}
+
+const fn describe_source(
+    program: ProgramView,
+    type: TypeID,
+    source: usize,
+    span: Span,
+    &proof: native::ResultTypes
+) -> usize throw Transfer + ExecutionRequest =>
+    describe_boundary(program, type, source, span, .Exported, &proof)?;
+
+const fn describe_operand(
+    program: ProgramView,
+    type: TypeID,
+    source: usize,
+    span: Span,
+    &proof: native::ResultTypes
+) -> usize throw Transfer + ExecutionRequest =>
+    describe_boundary(program, type, source, span, .Operand, &proof)?;
+
+// The checked provider contract may expose a record to the native descriptor
+// without adding the record to the Source module's exported names.
+const fn describe_provider_failure(
+    program: ProgramView,
+    type: TypeID,
+    source: usize,
+    span: Span,
+    &proof: native::ResultTypes
+) -> usize throw Transfer + ExecutionRequest =>
+    describe_boundary(program, type, source, span, .Provider, &proof)?;
+
+const fn describe_provider_result(
+    program: ProgramView,
+    type: TypeID,
+    source: usize,
+    span: Span,
+    &proof: native::ResultTypes
+) -> usize throw Transfer + ExecutionRequest {
+    match program.types[type.index].kind {
+        .Record(_) => return describe_boundary(program, type, source, span, .Provider, &proof)?,
+        .CppNamed(_) => {
+            let name = provider_opaque_name(program, type);
+            if name.is_empty() => throw unavailable_error(
+                source,
+                span,
+                "native provider result needs a closed C++ carrier name"
+            );
+            (&proof).add_source(16u8, 0usize, false, name.as_str(), "", 0usize);
+        },
+        _ => {},
+    }
+    return 0;
+}
+
+private const fn import_provider_record(
+    program: ProgramView,
+    type: TypeID,
+    &completion: native::Completion,
+    source: usize,
+    span: Span,
+    const failure: bool,
+    &state: State
+) -> ObjectID throw Transfer {
+    var atoms: Vector<Atom> = [];
+    if !((&completion).take_into(&atoms) as bool) => throw unavailable_error(
+        source,
+        span,
+        if failure { "native provider failure has no typed payload" }
+        else { "native provider returned no owned record" }
+    );
+    let values = ValueView {
+        sources: program.sources,
+        types: program.types,
+        declarations: program.declarations,
+        records: program.records,
+        enums: program.enums,
+        parameters: program.type_parameters,
+        native: state.native,
+    };
+    var position = 0usize;
+    match import_value(values, type, atoms, &position, &state.result.memory) {
+        .Found(value) if position == atoms.length() => {
+            check_construction(source, span, state)?;
+            return value;
+        },
+        _ => throw unavailable_error(
+            source,
+            span,
+            if failure { "native provider failure does not match its checked type" }
+            else { "native provider record does not match its checked type" }
+        ),
+    }
+}
+
+const fn complete_provider_failure(
+    program: ProgramView,
+    failures: [TypeID],
+    &completion: native::Completion,
+    source: usize,
+    span: Span,
+    &state: State
+) throw Transfer {
+    let index = completion.failure_index() as usize;
+    if index >= failures.length() =>
+        throw unavailable_error(source, span, "native provider returned an undeclared failure");
+    let work = completion.work() as usize;
+    admit_construction(source, span, work, state)?;
+    account_construction(&state.result.memory, work);
+    let value = import_provider_record(
+        program,
+        failures[index],
+        &completion,
+        source,
+        span,
+        true,
+        &state
+    )?;
+    throw .Failure({
+        source: source,
+        span: span,
+        value: value,
+        phase: .Pending,
+        ...
+    });
+}
+
+// Provider record/opaque results carry a checked Source type independently of their wire form.
+const fn lower_provider_completion(
+    program: ProgramView,
+    &completion: native::Completion,
+    type: TypeID,
+    source: usize,
+    span: Span,
+    &state: State
+) -> ObjectID throw Transfer {
+    match program.types[type.index].kind {
+        .Record(_) => return import_provider_record(
+            program,
+            type,
+            &completion,
+            source,
+            span,
+            false,
+            &state
+        )?,
+        .CppNamed(_) => {
+            let name = provider_opaque_name(program, type);
+            let carrier: native::Object = native::take_completion_value(&completion);
+            if name.is_empty() || !(carrier.matches_opaque(name.as_str()) as bool) =>
+                throw unavailable_error(
+                    source,
+                    span,
+                    "native provider returned a different C++ carrier"
+                );
+            return store_transferred(
+                &state.result.memory,
+                {
+                    value_type: type,
+                    kind: .Native(&&carrier),
+                }
+            );
+        },
+        _ => return lower_completion(program, &completion, type, source, span, &state)?,
+    }
+}
+
+// Source views are copied into a stable owner before the bridge creates a view.
+// The call frame retains that owner; no VM Vector address crosses this boundary.
+const fn lift(
+    program: ProgramView,
+    object: ObjectID,
+    source: usize,
+    span: Span,
+    &state: State
+) -> native::Object throw Transfer {
+    match object_row(state.result.memory, object.index)[0].kind {
+        .Native(value) => return value,
+        _ => {},
+    }
+
+    let type = object_type(state.result.memory, object.index);
+    match program.types[type.index].kind {
+        .Builtin(kind) => {
+            if kind == .Usize => return native::size(bits(state.result.memory, object));
+            if kind == .Isize => return native::signed_size(bits(state.result.memory, object));
+            let integer = integer_info(kind);
+            if integer.width != 0 => return native::integer(
+                bits(state.result.memory, object),
+                integer.width,
+                integer.signed
+            );
+
+            match kind {
+                .Bool => return native::boolean(truth(state.result.memory, object)),
+                .F64 => return native::real(
+                    value_real(value_view(state.result.memory.values), object)
+                ),
+                .F32 => return native::real32(
+                    value_real32(value_view(state.result.memory.values), object)
+                ),
+                .Str | .String => {
+                    let size = length(state.result.memory, object);
+                    admit_construction(source, span, size, state)?;
+                    let contents = text(state.result.memory, object);
+                    account_construction(&state.result.memory, size);
+                    return native::text(&&contents);
+                },
+                _ => {},
+            }
+        },
+        .Array(element_type, _) | .Vector(element_type) | .Slice(element_type) => {
+            let count = length(state.result.memory, object);
+            let reserved = match program.types[type.index].kind {
+                .Vector(_) => capacity(state.result.memory, object),
+                _ => count,
+            };
+            match program.types[element_type.index].kind {
+                .Builtin(.U8) => {
+                    admit_construction(source, span, reserved, state)?;
+                    let values = copy_bytes(state.result.memory, object, reserved);
+                    account_construction(&state.result.memory, reserved);
+                    return native::bytes(&&values);
+                },
+                .Builtin(.String) => {
+                    var work = reserved;
+                    for index in 0..count {
+                        let child = element(state.result.memory, object, index);
+                        work = construction_sum(work, length(state.result.memory, child));
+                    }
+
+                    admit_construction(source, span, work, state)?;
+                    var values = Vector<String>::with_capacity(reserved);
+                    for index in 0..count {
+                        let child = element(state.result.memory, object, index);
+                        values.push(text(state.result.memory, child));
+                    }
+                    account_construction(&state.result.memory, work);
+                    return native::texts(&&values);
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+
+    throw unavailable_error(source, span, "native argument has no supported owned carrier");
+}
+
+const fn lift_source(
+    program: ProgramView,
+    object: ObjectID,
+    carrier: native::CarrierType,
+    source: usize,
+    span: Span,
+    &state: State
+) -> native::Object throw Transfer {
+    let type = object_type(state.result.memory, object.index);
+    match object_row(state.result.memory, object.index)[0].kind {
+        .Native(_) => throw unavailable_error(
+            source,
+            span,
+            "native Source operand needs an owned Source value"
+        ),
+        _ => {},
+    }
+    var choice = 0usize;
+    var sequence = false;
+    var reserved = 0usize;
+    var children = carrier;
+    match program.types[type.index].kind {
+        .Record(_) => {
+            match object_row(state.result.memory, object.index)[0].kind {
+                .Elements(_) => {},
+                _ => throw unavailable_error(
+                    source,
+                    span,
+                    "native Source operand needs record fields"
+                ),
+            }
+        },
+        .Enum(_) => {
+            match object_row(state.result.memory, object.index)[0].kind {
+                .Enum(active, _) => { choice = active; },
+                _ => throw unavailable_error(
+                    source,
+                    span,
+                    "native Source operand needs an enum case"
+                ),
+            }
+            children = carrier.child(choice);
+        },
+        .Vector(element) => {
+            match object_row(state.result.memory, object.index)[0].kind {
+                .Vector(_) => {},
+                _ => throw unavailable_error(
+                    source,
+                    span,
+                    "native Source operand needs vector elements"
+                ),
+            }
+            reserved = capacity(state.result.memory, object);
+            let count = length(state.result.memory, object);
+            if reserved < count {
+                throw unavailable_error(
+                    source,
+                    span,
+                    "native Source vector capacity is below its length"
+                );
+            }
+            if reserved == count {
+                match program.types[element.index].kind {
+                    .Builtin(.U8 | .String) => {
+                        let value = lift(program, object, source, span, &state)?;
+                        if value.capacity() as usize != reserved {
+                            throw unavailable_error(
+                                source,
+                                span,
+                                "native Source vector did not preserve capacity"
+                            );
+                        }
+                        return value;
+                    },
+                    _ => {},
+                }
+            }
+            sequence = true;
+        },
+        _ => return lift(program, object, source, span, &state)?,
+    }
+
+    let count = length(state.result.memory, object);
+    let work = if sequence { reserved } else { count };
+    admit_construction(source, span, work, state)?;
+    // Charge the active owner before recursing, so its slots stay reserved
+    // when descendants admit and account for their bytes and capacity.
+    account_construction(&state.result.memory, work);
+    var fields = native::arguments();
+    for index in 0..count {
+        let child = element(state.result.memory, object, index);
+        let child_type = children.child(if sequence { 0usize } else { index });
+        let value = lift_source(program, child, child_type, source, span, &state)?;
+        (&fields).add(value, 0u8, false);
+    }
+    let value = carrier.source_value(&fields, choice, reserved);
+    if !(value.alive() as bool) {
+        throw unavailable_error(
+            source,
+            span,
+            "native Source operand does not match its exact carrier"
+        );
+    }
+    return value;
+}
+
+private const fn lower(
+    program: ProgramView,
+    value: native::Object,
+    type: TypeID,
+    transfer_owned: bool,
+    source: usize,
+    span: Span,
+    &state: State
+) -> ObjectID throw Transfer {
+    let (kind, width, signed) = result_shape(program, type);
+    if kind == 7 => return store(
+        &state.result.memory,
+        {
+            value_type: type,
+            kind: .Unit
+        }
+    );
+    if kind == 0 {
+        // C++ void is the existing stateless Unit representation, not an owner.
+        let contents: ValueKind = if value.alive() as bool { .Native(value) } else { .Unit };
+        return store_transferred(
+            &state.result.memory,
+            {
+                value_type: type,
+                kind: &&contents
+            }
+        );
+    }
+
+    if !(value.alive() as bool)
+        || kind != value.kind() as u8
+        || (kind == 1
+            && (width != value.width() as usize || signed != value.signed_integer() as bool))
+    {
+        throw unavailable_error(
+            source,
+            span,
+            "native result does not match its source result contract"
+        );
+    }
+
+    let value_kind: ValueKind = match kind {
+        1 => .Integer(value.integer() as u64),
+        2 => .Boolean(value.boolean() as bool),
+        3 => {
+            if transfer_owned {
+                var owner = value;
+                .Text((&owner).take_text())
+            } else {
+                admit_construction(source, span, value.clone_work() as usize, state)?;
+                .Text(value.text())
+            }
+        },
+        4 | 5 | 13 => {
+            let count = value.length() as usize;
+            let element_type = match program.types[type.index].kind {
+                .Vector(element) => element,
+                _ => {
+                    assert(false, "sequence output has a Vector type");
+                },
+            };
+
+            let reserved = value.capacity() as usize;
+            if reserved < count =>
+                throw unavailable_error(source, span, "native vector capacity is below its length");
+            if transfer_owned {
+                var owner = value;
+                var children = Vector<ObjectID>::with_capacity(count);
+                for index in 0..count {
+                    let child = (&owner).take_source_field(index);
+                    children.push(lower(program, child, element_type, true, source, span, &state)?);
+                }
+                .Vector({
+                    elements: &&children,
+                    capacity: reserved
+                })
+            } else {
+                assert(kind != 13, "generic vectors reach the owned Source result path");
+                let work = construction_sum(value.clone_work() as usize, reserved - count);
+                admit_construction(source, span, work, state)?;
+                var children = Vector<ObjectID>::with_capacity(count);
+                for index in 0..count {
+                    let child: ValueKind = if kind == 4 {
+                        .Integer(value.byte_at(index) as u8 as u64)
+                    } else {
+                        .Text(value.text_at(index))
+                    };
+                    children.push(
+                        store(
+                            &state.result.memory,
+                            {
+                                value_type: element_type,
+                                kind: &&child,
+                            }
+                        )
+                    );
+                }
+                .Vector({
+                    elements: &&children,
+                    capacity: reserved
+                })
+            }
+        },
+        6 => .Real(value.real() as f64),
+        15 => .Real32(value.real32() as f32),
+        10 => {
+            let record = match program.types[type.index].kind {
+                .Record(index) => program.records[index],
+                _ => {
+                    assert(false, "a matched Source record retains its layout");
+                },
+            };
+            let count = record.fields.length();
+            admit_construction(source, span, count, state)?;
+            account_construction(&state.result.memory, count);
+            var owner = value;
+            var fields = Vector<ObjectID>::with_capacity(count);
+            for index in 0..record.fields.length() {
+                let child = (&owner).take_source_field(index);
+                fields.push(
+                    lower(
+                        program,
+                        child,
+                        record.fields[index].value_type,
+                        transfer_owned,
+                        source,
+                        span,
+                        &state
+                    )?
+                );
+            }
+            .Elements(ChildIDs::listed(&&fields))
+        },
+        11 | 14 => {
+            let enumeration = match program.types[type.index].kind {
+                .Enum(index) => program.enums[index],
+                _ => {
+                    assert(false, "a matched Source enum retains its layout");
+                },
+            };
+            let selected = value.source_case() as usize;
+            if selected >= enumeration.cases.length() {
+                throw unavailable_error(source, span, "native Source enum has no declared case");
+            }
+            let payload = enumeration.cases[selected].payload;
+            let count = payload.length();
+            admit_construction(source, span, count, state)?;
+            account_construction(&state.result.memory, count);
+            var owner = value;
+            var fields = Vector<ObjectID>::with_capacity(count);
+            for index in 0..payload.length() {
+                let child = (&owner).take_source_field(index);
+                fields.push(
+                    lower(program, child, payload[index], transfer_owned, source, span, &state)?
+                );
+            }
+            .Enum(selected, ChildIDs::listed(&&fields))
+        },
+        _ => throw unavailable_error(
+            source,
+            span,
+            "native result has no source-owned representation"
+        ),
+    };
+    let result: Value = {
+        value_type: type,
+        kind: &&value_kind
+    };
+    if transfer_owned => return store_transferred(&state.result.memory, &&result);
+    return store(&state.result.memory, &&result);
+}
+
+// Only owned leaves admitted by the exact result matcher reach this path.
+const fn lower_completion(
+    program: ProgramView,
+    &completion: native::Completion,
+    type: TypeID,
+    source: usize,
+    span: Span,
+    &state: State
+) -> ObjectID throw Transfer {
+    match program.types[type.index].kind {
+        .Tuple(elements) => {
+            admit_construction(source, span, elements.length(), state)?;
+            var fields = Vector<ObjectID>::with_capacity(elements.length());
+            for index in 0..elements.length() {
+                let value = native::take_completion_element(&completion, index);
+                fields.push(lower(program, value, elements[index], false, source, span, &state)?);
+            }
+            return store(
+                &state.result.memory,
+                {
+                    value_type: type,
+                    kind: .Elements(ChildIDs::listed(&&fields))
+                }
+            );
+        },
+        _ => {
+            let (kind, _, _) = result_shape(program, type);
+            let transfer = kind == 10 || kind == 11 || kind == 13 || kind == 14;
+            return lower(
+                program,
+                native::take_completion_value(&completion),
+                type,
+                transfer,
+                source,
+                span,
+                &state
+            )?;
+        },
+    }
+}

@@ -1,0 +1,84 @@
+import .request using TestSelection;
+import project.names using ModuleIndex;
+import project.path using domain;
+import project.publication using { ModuleNames, PublishedProject }
+import std::collections using HashSet;
+
+enum TestEntry {
+    Default,
+    Runner,
+    Program,
+}
+
+private const fn path_set(paths: [String]) -> HashSet<String> {
+    var result = HashSet<String>::new();
+    for path in paths {
+        let value = path;
+        result.insert(&&value);
+    }
+    return result;
+}
+
+private const fn test_imports(
+    project: PublishedProject,
+    excluded: HashSet<String>
+) -> Vector<Vector<usize>> {
+    let dependencies = project.dependencies();
+    var indices = ModuleIndex::for_imports(ModuleNames::published(project), dependencies.length());
+    let modules = project.modules();
+    var imports: Vector<Vector<usize>> = [];
+    for _ in 0..modules.length() {
+        imports.push([]);
+    }
+    for dependency in dependencies {
+        if !dependency.source_required => continue;
+        match (indices.find_importer(dependency.importer), indices.find(dependency.imported)) {
+            (.Found(from), .Found(to)) => {
+                if domain(dependency.importer) != domain(dependency.imported) => continue;
+                if excluded.contains(modules[to].source.path) => continue;
+                imports[from].push(to);
+            },
+            _ => {},
+        }
+    }
+    return imports;
+}
+
+// Keep production imports loaded. Only owned modules can contribute tests.
+const fn apply_test_plan(&project: PublishedProject, plan: TestSelection) -> TestEntry {
+    let roots = path_set(plan.roots);
+    let excluded = path_set(plan.excluded);
+    var pending: Vector<usize> = [];
+    for index in 0..project.modules().length() {
+        let path = project.modules()[index].source.path;
+        let owned = roots.contains(path) && (plan.independent || !excluded.contains(path));
+        project.select_test(index, owned);
+        if owned => pending.push(index);
+    }
+    if plan.independent {
+        for index in pending {
+            if project.modules()[index].syntax.tests.is_empty() => continue;
+            project.select_entry(index);
+            return .Runner;
+        }
+        return .Program;
+    }
+
+    let imports = test_imports(project, excluded);
+    while !pending.is_empty() {
+        let index = pending.pop();
+        for imported in imports[index] {
+            if project.modules()[imported].test_owned => continue;
+            project.select_test(imported, true);
+            pending.push(imported);
+        }
+    }
+    if !plan.checked.is_empty() {
+        let checked = path_set(plan.checked);
+        for index in 0..project.modules().length() {
+            if checked.contains(project.modules()[index].source.path) =>
+                project.select_test(index, false);
+        }
+    }
+    return .Default;
+}

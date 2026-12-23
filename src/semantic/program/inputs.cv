@@ -1,0 +1,934 @@
+import .catalog using { CatalogView, append_type, builtin, catalog_view, signature_fact }
+import .heads using observe_catalog_heads;
+import .model using {
+    CallableID,
+    AnalysisError,
+    DeclarationScope,
+    DeclID,
+    ExpansionStep,
+    LexicalOwner,
+    LoadedConstant,
+    SourceOccurrence,
+    StaticEnvironment,
+    StaticPurpose,
+    StaticRootID,
+    StaticRootType,
+    StaticValues,
+    loaded_constant,
+}
+import evaluation.value.storage using { Memory, ObjectID, storage_address, store, value_view }
+import frontend.parsing.tree using SyntaxTypeID;
+import project.model using ParsedModule;
+import semantic.callable.contracts using { callable_state, failure_stable }
+import semantic.constant.roots using {
+    RootLookup,
+    StaticRootView,
+    lookup_root,
+    same_expansion,
+    same_occurrence,
+}
+import semantic.failure.graph using independent_failures;
+import semantic.product.fingerprint.input using { fingerprint_input, pending_enum_evidence }
+import semantic.product.fingerprint.query using structural_query;
+import semantic.product.proof.evidence using { ConstructionWitness, EvidenceSnapshot, subject_key }
+import semantic.type.contents using ContentProperty;
+import semantic.type.forms using { Proof, TypeRef }
+import semantic.type.identity using same_ref;
+import semantic.type.proof using TypeRequirement;
+import semantic.type.query using { query_ready, type_model }
+import std::collections using Lookup;
+
+enum ReadDemand {
+    Observe,
+    Require,
+}
+
+enum DeclarationFacet {
+    Identity,
+    Definition,
+    Layout,
+}
+
+enum CallableFacet {
+    Signature,
+    Failures,
+    Access,
+    Definition,
+}
+
+enum TypeUseFacet {
+    Source,
+    Concrete,
+}
+
+enum TypeFacet {
+    Shape,
+    Members,
+    CaseCount,
+    MultipleCases,
+    NumericEnum,
+    CaseAt(usize),
+    NamedCase(String),
+    MoreUnitCasesThan(usize),
+    NamedField(String),
+}
+
+struct TypeQueryContext {
+    environment: StaticEnvironment,
+    expansion: Vector<ExpansionStep>,
+}
+
+struct NameQuery {
+    module: usize,
+    lexical: LexicalOwner,
+    scope: DeclarationScope,
+    name: String,
+}
+
+// These identities belong to the current semantic owner. Product publication
+// relocates them through the same reference table as the checked definition.
+enum InputSubject {
+    Declaration(DeclID, DeclarationFacet),
+    Callable(CallableID, CallableFacet),
+    Type(TypeRef, TypeFacet),
+    Property(TypeRef, ContentProperty, TypeQueryContext),
+    Proof(TypeRef, TypeRequirement, TypeQueryContext),
+    Static(StaticRootID, StaticPurpose),
+    RootType(StaticRootID),
+    TypeSyntax(usize, SyntaxTypeID, TypeUseFacet),
+    RootLookup(SourceOccurrence, StaticPurpose),
+    Name(NameQuery),
+}
+
+enum InputEvidence {
+    Missing,
+    Known(u64, u64),
+}
+
+struct InputRead {
+    subject: InputSubject,
+    demand: ReadDemand,
+}
+
+struct ExpectedInput {
+    read: InputRead,
+    expected: InputEvidence,
+}
+
+private const fn same_scope(left: DeclarationScope, right: DeclarationScope) -> bool =>
+    match (left, right) {
+        (.Module, .Module) => true,
+        (.Associated(first), .Associated(second))
+            | (.Receiver(first), .Receiver(second)) => first.index == second.index,
+        _ => false,
+    };
+
+private const fn same_lexical(left: LexicalOwner, right: LexicalOwner) -> bool =>
+    match (left, right) {
+        (.Module, .Module) => true,
+        (.Class(first), .Class(second)) => first.index == second.index,
+        _ => false,
+    };
+
+private const fn same_context(left: TypeQueryContext, right: TypeQueryContext) -> bool {
+    let environment = match left.environment {
+        .Module => match right.environment {
+            .Module => true,
+            _ => false
+        },
+        .Callable(first) => match right.environment {
+            .Callable(second) => first.index == second.index,
+            _ => false,
+        },
+        .Instance(first) => match right.environment {
+            .Instance(second) => first.index == second.index,
+            _ => false,
+        },
+        .Test(first) => match right.environment {
+            .Test(second) => first.index == second.index,
+            _ => false,
+        },
+    };
+    return environment && same_expansion(left.expansion, right.expansion);
+}
+
+const fn same_input(left: InputSubject, right: InputSubject) -> bool =>
+    match left {
+        .Declaration(first, facet) => match right {
+            .Declaration(second, other) => first.index == second.index && facet == other,
+            _ => false,
+        },
+        .Callable(first, facet) => match right {
+            .Callable(second, other) => first.index == second.index && facet == other,
+            _ => false,
+        },
+        .Type(first, facet) => match right {
+            .Type(second, other) => same_ref(first, second) && facet == other,
+            _ => false,
+        },
+        .Property(first, property, context) => match right {
+            .Property(second, other, other_context) =>
+                same_ref(first, second)
+                && property == other
+                && same_context(context, other_context),
+            _ => false,
+        },
+        .Proof(first, requirement, context) => match right {
+            .Proof(second, other, other_context) =>
+                same_ref(first, second)
+                && requirement == other
+                && same_context(context, other_context),
+            _ => false,
+        },
+        .TypeSyntax(first_module, first, facet) => match right {
+            .TypeSyntax(second_module, second, other) =>
+                first_module == second_module && first.index == second.index && facet == other,
+            _ => false,
+        },
+        .RootType(first) => match right {
+            .RootType(second) => first.index == second.index,
+            _ => false,
+        },
+        .Static(first, purpose) => match right {
+            .Static(second, other) => first.index == second.index && purpose == other,
+            _ => false,
+        },
+        .RootLookup(first, purpose) => match right {
+            .RootLookup(second, other) => purpose == other && same_occurrence(first, second),
+            _ => false,
+        },
+        .Name(first) => match right {
+            .Name(second) =>
+                first.module == second.module
+                && same_lexical(first.lexical, second.lexical)
+                && same_scope(first.scope, second.scope)
+                && first.name == second.name,
+            _ => false,
+        },
+    };
+
+const fn property_evidence(value: bool) -> InputEvidence =>
+    .Known(0, if value { 1u64 } else { 0u64 });
+
+const fn proof_evidence(value: Proof) -> InputEvidence =>
+    .Known(
+        1,
+        match value {
+            .No => 0u64,
+            .Pending => 1u64,
+            .Yes => 2u64
+        }
+    );
+
+const fn same_evidence(left: InputEvidence, right: InputEvidence) -> bool =>
+    (left == right);
+
+// Declarations are fixed before construction starts. Completed source heads
+// and bound type syntax retain their structure while the session extends its
+// other products. They still participate in validation across source edits.
+const fn fixed_input(input: ExpectedInput) -> bool {
+    match input.expected {
+        .Missing => return false,
+        .Known(_, _) => {},
+    }
+    return fixed_subject(input.read.subject);
+}
+
+const fn fixed_subject(subject: InputSubject) -> bool =>
+    match subject {
+        .Name(_)
+            | .Declaration(_, _)
+            | .Callable(_, .Signature)
+            | .Callable(_, .Definition)
+            | .Type(_, _)
+            | .TypeSyntax(_, _, .Source) => true,
+        _ => false,
+    };
+
+// A shared catalog keeps these identities for its entire lifetime. A pending
+// observation still has to notice when its subject first becomes available.
+private const fn settled_in_catalog(
+    subject: InputSubject,
+    catalog: CatalogView,
+    values: StaticValues
+) -> bool =>
+    match subject {
+        .Name(_) | .Declaration(_, _) | .Callable(_, .Definition) => true,
+        .Callable(id, .Signature) => match signature_fact(catalog.signature_facts, id) {
+            .Known(_, _) => true,
+            .Missing => false,
+        },
+        // Closing a source contract freezes its access effects in this catalog.
+        .Callable(id, .Access) => callable_state(catalog.callables, id) == .Closed,
+        // Equation replay can replace inferred failures, but never an explicit
+        // signature. A recipe referring to another callable can still change.
+        .Callable(id, .Failures) => match catalog.callables[id.index].product {
+            .Ready(head) if head.state == .Closed
+                || (head.failure_explicit && failure_stable(catalog.callables, id)) =>
+                independent_failures(catalog.type_forms, head.failures),
+            _ => false,
+        },
+        .Type(value, facet) =>
+            !pending_enum_evidence(catalog, value, facet)
+            && query_ready(type_model(catalog, values), value),
+        .TypeSyntax(module, source, .Source) =>
+            match catalog.scopes[module].type_expressions[source.index] {
+                .Unbound => false,
+                _ => true,
+            },
+        _ => false,
+    };
+
+class Inputs {
+    observed: bool,
+    reads: Vector<ExpectedInput>,
+    construction: usize,
+    revisited: Vector<usize>,
+    changed_reads: bool,
+    construction_changed: bool,
+    proof: bool,
+    last_read: usize,
+    keys: Vector<u64>,
+
+    const fn new() -> Inputs => { ... };
+
+    const fn from_reads(&&reads: Vector<ExpectedInput>) -> Inputs {
+        var inputs = Inputs {
+            observed: true,
+            reads: &&reads,
+            ...
+        };
+        inputs.finish_construction();
+        return inputs;
+    }
+
+    const fn view(self) -> [ExpectedInput] => self.reads;
+
+    const fn copy(self) -> Inputs => {
+        observed: self.observed,
+        reads: self.reads,
+        construction: self.construction,
+        revisited: self.revisited,
+        changed_reads: self.changed_reads,
+        construction_changed: self.construction_changed,
+        proof: self.proof,
+        last_read: self.last_read,
+        keys: [],
+    };
+
+    const fn has_changed(self) -> bool => self.changed_reads;
+
+    // A reconstructed implementation may consume a subset of the completed
+    // proof's reads, including facts first consumed by its final proof pass.
+    // Matching the subject retains query context and static execution purpose.
+    const fn covers(self, observed: Inputs) -> bool => self.covers_reads(observed.reads);
+
+    const fn covers_reads(self, observed: [ExpectedInput]) -> bool {
+        for read in observed {
+            var found = false;
+            for proved in self.reads {
+                if same_input(proved.read.subject, read.read.subject)
+                    && same_evidence(proved.expected, read.expected)
+                {
+                    found = true;
+                    break;
+                }
+            }
+            if !found => return false;
+        }
+        return true;
+    }
+
+    const fn valid_construction(
+        self,
+        modules: [ParsedModule],
+        catalog: CatalogView,
+        values: StaticValues
+    ) -> bool {
+        if !self.observed || self.construction_changed => return false;
+        if self.revisited.is_empty() => return true;
+        let evidence = EvidenceSnapshot::new(modules, catalog, values);
+        return self.matches_construction(evidence);
+    }
+
+    const fn valid_construction_in(self, evidence: EvidenceSnapshot) -> bool =>
+        self.observed && !self.construction_changed && self.matches_construction(evidence);
+
+    const fn revisits_construction(self) -> bool => !self.revisited.is_empty();
+
+    const fn retain_construction(self, &witness: ConstructionWitness) {
+        for index in self.revisited {
+            let input = addressof(self.reads[index]);
+            witness.retain(input->read.subject, input->expected);
+        }
+    }
+
+    private const fn matches_construction(self, evidence: EvidenceSnapshot) -> bool {
+        for index in self.revisited {
+            if !same_evidence(
+                self.reads[index].expected,
+                evidence.fingerprint(self.reads[index].read.subject)
+            ) =>
+                return false;
+        }
+        return true;
+    }
+
+    const fn valid_all(
+        self,
+        modules: [ParsedModule],
+        catalog: CatalogView,
+        values: StaticValues
+    ) -> bool {
+        if !self.observed || self.changed_reads || self.construction_changed => return false;
+        let evidence = EvidenceSnapshot::new(modules, catalog, values);
+        for input in self.reads {
+            if !same_evidence(input.expected, evidence.fingerprint(input.read.subject)) =>
+                return false;
+        }
+        return true;
+    }
+
+    const fn record(&self, read: InputRead, expected: InputEvidence) {
+        let start = if self.proof { self.construction } else { 0usize };
+        let index = self.read_index(read.subject, start);
+        if index < self.reads.length() {
+            if !same_evidence(self.reads[index].expected, expected) => self.changed_reads = true;
+            if read.demand == .Require => self.reads[index].read.demand = .Require;
+            return;
+        }
+        self.reads.push({
+            read: read,
+            expected: expected
+        });
+    }
+
+    private const fn read_index(&self, subject: InputSubject, start: usize) -> usize {
+        let count = self.reads.length();
+        if start == count => return count;
+        let previous = self.last_read;
+        // A fresh collector has one row per subject. A proof can also have
+        // a separate row for a subject already observed during construction.
+        if !self.proof
+            && previous < count
+            && same_input(self.reads[previous].read.subject, subject) =>
+            return previous;
+        // Within a pass reads only grow. Keep their keys together so a miss
+        // need not visit every owned subject. Equality settles hash collisions.
+        while self.keys.length() < count {
+            self.keys.push(subject_key(self.reads[self.keys.length()].read.subject));
+        }
+        let key = subject_key(subject);
+        for index in start..count {
+            if self.keys[index] == key && same_input(self.reads[index].read.subject, subject) =>
+                return index;
+        }
+        return count;
+    }
+
+    // A collector belongs to one synchronous read-only snapshot. Repeated
+    // queries only strengthen demand; a later pass gets a separate collector.
+    const fn read(
+        &self,
+        read: InputRead,
+        modules: [ParsedModule],
+        catalog: CatalogView,
+        values: StaticValues
+    ) {
+        if catalog.local_evidence && settled_in_catalog(read.subject, catalog, values) => return;
+        let index = self.read_index(read.subject, 0);
+        self.last_read = index;
+        if index < self.reads.length() {
+            if read.demand == .Require => self.reads[index].read.demand = .Require;
+            return;
+        }
+        self.reads.push({
+            read: read,
+            expected: fingerprint_input(read.subject, catalog, values, modules)
+        });
+    }
+
+    const fn merge(&self, source: Inputs) {
+        if source.changed_reads => self.changed_reads = true;
+        for input in source.reads {
+            self.record(input.read, input.expected);
+        }
+    }
+
+    const fn finish_construction(&self) {
+        self.keys = [];
+        // Only these observations can change while this catalog is being constructed.
+        self.revisited.clear();
+        for index in 0..self.reads.length() {
+            if !fixed_input(self.reads[index]) => self.revisited.push(index);
+        }
+        self.construction = self.reads.length();
+        self.construction_changed = self.changed_reads;
+        self.proof = true;
+    }
+
+    // Fresh reads belong to this catalog. Keep all of them for archive admission,
+    // and revisit only answers that can still change before the callable closes.
+    const fn finish_observed(&self, catalog: CatalogView, values: StaticValues) {
+        self.finish_construction();
+        // Local readers already omit ready structural queries. Every remaining
+        // query needs revalidation when this snapshot advances.
+        if catalog.local_evidence => return;
+        var pending: Vector<usize> = [];
+        for index in self.revisited {
+            if !structural_query(self.reads[index], catalog, values) => pending.push(index);
+        }
+        self.revisited = &&pending;
+    }
+
+    // A new proof replaces its observations; construction choices remain inputs.
+    const fn begin_proof(&self) {
+        self.keys.clear();
+        self.reads.truncate(self.construction);
+        self.changed_reads = self.construction_changed;
+        self.proof = true;
+    }
+
+    // Construction and proof need separate observations while proof can restart.
+    // A completed product has one dependency per actual question. Preserve the
+    // original evidence: disagreement invalidates delivery, never replaces it.
+    const fn finish_proof(&self) {
+        var index = self.construction;
+        while index < self.reads.length() {
+            var previous = self.construction;
+            for candidate in 0..self.construction {
+                if same_input(self.reads[candidate].read.subject, self.reads[index].read.subject) {
+                    previous = candidate;
+                    break;
+                }
+            }
+            if previous == self.construction {
+                index += 1;
+                continue;
+            }
+            let read = self.reads.remove(index);
+            if !same_evidence(self.reads[previous].expected, read.expected) {
+                self.changed_reads = true;
+            }
+            if read.read.demand == .Require => self.reads[previous].read.demand = .Require;
+        }
+        self.finish_construction();
+    }
+
+    const fn invalidate_proof(&self) {
+        self.changed_reads = true;
+    }
+
+    const fn complete(self) -> bool {
+        if !self.observed || self.changed_reads => return false;
+        for input in self.reads {
+            if input.read.demand != .Require => continue;
+            match input.expected {
+                .Missing => return false,
+                .Known(_, _) => {},
+            }
+        }
+        return true;
+    }
+
+    const fn finish(&&self) -> Vector<ExpectedInput> => (&&self).reads;
+
+    const fn port(
+        &self,
+        modules: [ParsedModule],
+        catalog: ptr<CatalogView>,
+        values: ptr<StaticValues>
+    ) -> ReadPort {
+        assert(!self.observed && self.reads.is_empty(), "a read port starts one fresh collector");
+        self.observed = true;
+        return ReadPort::tracked(&self, modules, catalog, values);
+    }
+}
+
+// Snapshots are addressed by the caller: a Read parameter inside this factory
+// would be temporary storage in interpreted execution.
+// This port is valid only within the synchronous operation that borrows Inputs.
+// Checked products, root contexts and owned lexical scopes never retain a port.
+class ReadPort {
+    owner: ptr<&Inputs>,
+    modules: [ParsedModule],
+    catalog: ptr<CatalogView>,
+    values: ptr<StaticValues>,
+
+    const fn none() -> ReadPort => {
+        owner: nullptr,
+        modules: [],
+        catalog: nullptr,
+        values: nullptr
+    };
+
+    const fn tracked(
+        &owner: Inputs,
+        modules: [ParsedModule],
+        catalog: ptr<CatalogView>,
+        values: ptr<StaticValues>
+    ) -> ReadPort {
+        assert(
+            catalog != nullptr && values != nullptr,
+            "a tracked read borrows caller-owned snapshots"
+        );
+        assert(
+            !catalog->inputs.active() && !values->inputs.active(),
+            "input snapshots are untracked"
+        );
+        return {
+            owner: addressof(&owner),
+            modules: modules,
+            catalog: catalog,
+            values: values
+        };
+    }
+
+    const fn active(self) -> bool => self.owner != nullptr;
+
+    const fn source_modules(self) -> [ParsedModule] => self.modules;
+
+    const fn records_structure(self) -> bool =>
+        self.catalog != nullptr && !self.catalog->local_evidence;
+
+    // A name is stable inside this catalog. Only a cross-catalog observation
+    // needs to own its spelling for replay.
+    const fn read_name(
+        self,
+        module: usize,
+        lexical: LexicalOwner,
+        scope: DeclarationScope,
+        name: str
+    ) {
+        if !self.records_structure() => return;
+        self.read(
+            .Name({
+                module: module,
+                lexical: lexical,
+                scope: scope,
+                name: name
+            }),
+            .Observe
+        );
+    }
+
+    const fn read(self, subject: InputSubject, demand: ReadDemand) {
+        if self.owner == nullptr => return;
+        assert(
+            self.catalog != nullptr && self.values != nullptr,
+            "a tracked read retains its snapshots"
+        );
+        self.owner->read(
+            {
+                subject: subject,
+                demand: demand
+            },
+            self.modules,
+            *self.catalog,
+            *self.values
+        );
+    }
+
+    const fn observe(self, subject: InputSubject, expected: InputEvidence) {
+        if self.owner == nullptr => return;
+        self.owner->record(
+            {
+                subject: subject,
+                demand: .Observe
+            },
+            expected
+        );
+    }
+
+}
+
+const fn tracked_values(values: StaticValues, port: ReadPort) -> StaticValues => {
+    objects: values.objects,
+    loaded: values.loaded,
+    inputs: port
+};
+
+const fn read_value(
+    values: StaticValues,
+    root: StaticRootID,
+    purpose: StaticPurpose,
+    demand: ReadDemand
+) -> Lookup<ObjectID> {
+    let result = loaded_constant(values.loaded, root, purpose);
+    // An available value must have reproducible evidence even when the query
+    // tolerates absence. Unsupported evidence is not an absent observation.
+    values.inputs.read(
+        .Static(root, purpose),
+        match result {
+            .Found(_) => .Require,
+            .Missing => demand,
+        }
+    );
+    return result;
+}
+
+const fn read_root(
+    roots: StaticRootView,
+    values: StaticValues,
+    occurrence: SourceOccurrence,
+    purpose: StaticPurpose,
+    demand: ReadDemand
+) -> RootLookup {
+    values.inputs.read(.RootLookup(occurrence, purpose), demand);
+    return lookup_root(roots, occurrence);
+}
+
+const fn read_root_type(catalog: CatalogView, root: StaticRootID) -> StaticRootType {
+    catalog.inputs.read(.RootType(root), .Require);
+    return catalog.root_types[root.index];
+}
+
+test "Inputs: a new proof cannot replace a construction observation" {
+    var inputs = Inputs::new();
+    let read = InputRead {
+        subject: .Static({ index: 7 }, .Value),
+        demand: .Observe
+    };
+    inputs.record(read, .Missing);
+    inputs.finish_construction();
+    inputs.record(read, .Known(11, 13));
+    inputs.begin_proof();
+    check(inputs.view().length() == 1);
+    check(same_evidence(inputs.view()[0].expected, .Missing));
+    inputs.record(read, .Known(17, 19));
+    check(inputs.view().length() == 2);
+    check(same_evidence(inputs.view()[0].expected, .Missing));
+}
+
+test "Inputs: a local construction still notices a pending signature becoming available" {
+    try {
+        let heads = observe_catalog_heads([], 1000000)?;
+        var catalog = (&&heads).catalog;
+        let values = StaticValues {
+            inputs: ReadPort::none(),
+            ...
+        };
+        let id = CallableID { index: catalog.signature_facts.length() };
+        let read = InputRead {
+            subject: .Callable(id, .Signature),
+            demand: .Require
+        };
+        catalog.signature_facts.push(.Missing);
+        catalog.local_evidence = true;
+        var pending = Inputs::from_reads([]);
+        pending.read(read, [], catalog_view(catalog), values);
+        pending.finish_construction();
+        check(!pending.complete());
+        check(pending.valid_construction([], catalog_view(catalog), values));
+        catalog.signature_facts[id.index] = .Known(2, 3);
+        check(!pending.valid_construction([], catalog_view(catalog), values));
+        for local in [true, false] {
+            catalog.local_evidence = local;
+            var ready = Inputs::from_reads([]);
+            ready.read(read, [], catalog_view(catalog), values);
+            ready.finish_construction();
+            check(ready.view().is_empty() == local);
+            check(ready.complete());
+        }
+    } catch {
+        AnalysisError(_) => fail("signature observation fixture could not prepare its catalog"),
+    }
+}
+
+test "Inputs: repeated observations strengthen the original read across a proof restart" {
+    try {
+        let heads = observe_catalog_heads([], 1000000)?;
+        var catalog = (&&heads).catalog;
+        let first = CallableID { index: catalog.signature_facts.length() };
+        let second = CallableID { index: first.index + 1 };
+        catalog.signature_facts.push(.Known(11, 17));
+        catalog.signature_facts.push(.Known(13, 19));
+        let snapshot = catalog_view(catalog);
+        let values = StaticValues {
+            inputs: ReadPort::none(),
+            ...
+        };
+        let first_subject = InputSubject::Callable(first, .Signature);
+        let second_subject = InputSubject::Callable(second, .Signature);
+        let first_observation = InputRead {
+            subject: first_subject,
+            demand: .Observe
+        };
+        let second_observation = InputRead {
+            subject: second_subject,
+            demand: .Observe
+        };
+        let first_requirement = InputRead {
+            subject: first_subject,
+            demand: .Require
+        };
+        let second_requirement = InputRead {
+            subject: second_subject,
+            demand: .Require
+        };
+        var inputs = Inputs::new();
+        inputs.read(first_observation, [], snapshot, values);
+        inputs.read(second_observation, [], snapshot, values);
+        inputs.read(first_observation, [], snapshot, values);
+
+        var copy = inputs.copy();
+        copy.read(first_requirement, [], snapshot, values);
+        check(inputs.view()[0].read.demand == .Observe);
+        check(copy.view().length() == 2);
+        check(copy.view()[0].read.demand == .Require);
+        check(same_evidence(copy.view()[0].expected, .Known(11, 17)));
+        check(copy.view()[1].read.demand == .Observe);
+
+        inputs.finish_construction();
+        inputs.record(first_observation, .Known(11, 17));
+        inputs.read(second_requirement, [], snapshot, values);
+        inputs.read(first_requirement, [], snapshot, values);
+        check(inputs.view().length() == 3);
+        check(inputs.view()[0].read.demand == .Require);
+        check(inputs.view()[2].read.demand == .Observe);
+        inputs.begin_proof();
+        check(inputs.view().length() == 2);
+        check(inputs.view()[1].read.demand == .Require);
+    } catch {
+        AnalysisError(_) => fail("repeated signature observation fixture requires a catalog"),
+    }
+}
+
+test "Inputs: inconsistent construction reads remain incomplete after proof restart" {
+    var inputs = Inputs::new();
+    let read = InputRead {
+        subject: .RootType({ index: 3 }),
+        demand: .Require
+    };
+    inputs.record(read, .Known(1, 2));
+    inputs.record(read, .Known(3, 4));
+    inputs.finish_construction();
+    inputs.begin_proof();
+    check(inputs.has_changed());
+    check(!inputs.complete());
+    check(same_evidence(inputs.view()[0].expected, .Known(1, 2)));
+}
+
+test "Inputs: different facets of a declaration keep independent evidence" {
+    let identity = InputRead {
+        subject: .Declaration({ index: 1 }, .Identity),
+        demand: .Observe
+    };
+    let layout = InputRead {
+        subject: .Declaration({ index: 1 }, .Layout),
+        demand: .Require
+    };
+    var inputs = Inputs::from_reads([]);
+    inputs.record(identity, .Known(1, 2));
+    inputs.record(layout, .Known(3, 4));
+    inputs.record(identity, .Known(1, 2));
+    inputs.finish_construction();
+    inputs.record(layout, .Known(3, 4));
+    inputs.begin_proof();
+    inputs.record(layout, .Known(3, 4));
+    inputs.finish_proof();
+    check(inputs.complete() && inputs.view().length() == 2);
+    check(inputs.view()[0].read.demand == .Observe);
+    check(same_evidence(inputs.view()[1].expected, .Known(3, 4)));
+}
+
+test "Inputs: separate proof passes retain changed evidence and repeated reads strengthen demand" {
+    try {
+        let heads = observe_catalog_heads([], 1000000)?;
+        let catalog = (&&heads).catalog;
+        let snapshot = catalog_view(catalog);
+        let boolean = builtin(snapshot, .Bool);
+        var memory = Memory {};
+        let before = store(
+            &memory,
+            {
+                value_type: boolean,
+                kind: .Boolean(true)
+            }
+        );
+        let after = store(
+            &memory,
+            {
+                value_type: boolean,
+                kind: .Boolean(false)
+            }
+        );
+        var product = Inputs::from_reads([]);
+        for (value, valid) in [(before, true), (after, false)] {
+            let loaded: Vector<LoadedConstant> = [.Value(value)];
+            let values = StaticValues {
+                inputs: ReadPort::none(),
+                objects: value_view(memory.values),
+                loaded: loaded,
+            };
+            var pass = Inputs::new();
+            let port = pass.port([], addressof(snapshot), addressof(values));
+            read_value(tracked_values(values, port), { index: 0 }, .Value, .Observe);
+            read_value(tracked_values(values, port), { index: 0 }, .Value, .Require);
+            product.merge(pass);
+            check(product.complete() == valid);
+
+            var pending = Inputs::new();
+            let pending_port = pending.port([], addressof(snapshot), addressof(values));
+            read_value(tracked_values(values, pending_port), { index: 1 }, .Value, .Observe);
+            check(pending.complete());
+            read_value(tracked_values(values, pending_port), { index: 1 }, .Value, .Require);
+            check(!pending.complete());
+        }
+        check(product.has_changed());
+    } catch {
+        AnalysisError(_) => fail("proof observation fixture could not prepare its types"),
+    }
+}
+
+test "Inputs: available static values require reproducible evidence but absence remains observable" {
+    try {
+        let heads = observe_catalog_heads([], 1000000)?;
+        var catalog = (&&heads).catalog;
+        let boolean = builtin(catalog_view(catalog), .Bool);
+        let pointer = append_type(&catalog, .Pointer(boolean, .Read));
+        var memory = Memory {};
+        let value = store(
+            &memory,
+            {
+                value_type: boolean,
+                kind: .Boolean(true)
+            }
+        );
+        let address = storage_address(memory, value);
+        let borrowed = store(
+            &memory,
+            {
+                value_type: pointer,
+                kind: .Pointer(.Address(address, .Missing))
+            }
+        );
+        let loaded: Vector<LoadedConstant> = [.Value(value), .Value(borrowed)];
+        let snapshot = catalog_view(catalog);
+        let values = StaticValues {
+            inputs: ReadPort::none(),
+            objects: value_view(memory.values),
+            loaded: loaded,
+        };
+        for index in 0usize..3 {
+            var inputs = Inputs::new();
+            let port = inputs.port([], addressof(snapshot), addressof(values));
+            let result = read_value(
+                tracked_values(values, port),
+                { index: index },
+                .Value,
+                .Observe
+            );
+            check(
+                match result {
+                    .Found(_) => index != 2,
+                    .Missing => index == 2,
+                }
+            );
+            inputs.finish_construction();
+            check(inputs.complete() == (index != 1));
+        }
+    } catch {
+        AnalysisError(_) => fail("static observation fixture could not prepare its types"),
+    }
+}

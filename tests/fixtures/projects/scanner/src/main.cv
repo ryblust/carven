@@ -1,0 +1,80 @@
+import tokenize using tokenize;
+import platform::io using { ReadError, read }
+import scanner::model using { Span, Token }
+import std::core using NumberParseError;
+import std::io using println;
+
+private fn token_bounds(token: Token) -> (usize, usize) =>
+    match token {
+        .Word(Span { start, end }) => (start, end),
+        .Number({ start, end }) => (start, end),
+        .Symbol(_, { start, end }) => (start, end),
+    };
+
+private fn scan(text: String) {
+    let tokens = tokenize(text);
+    var words = 0usize;
+    var numbers = 0usize;
+    var symbols = 0usize;
+    var symbol_sum = 0usize;
+    var index = 0usize;
+    while index < tokens.length() {
+        match tokens[index] {
+            .Word(_) => {
+                words += 1usize;
+            },
+            .Number(_) => {
+                numbers += 1usize;
+            },
+            .Symbol(byte, _) => {
+                symbols += 1usize;
+                symbol_sum += byte as usize;
+            },
+        }
+        index += 1usize;
+    }
+
+    println("tokens");
+    println(tokens.length());
+    println("words");
+    println(words);
+    println("numbers");
+    println(numbers);
+    println("symbols");
+    println(symbols);
+    println("symbol sum");
+    println(symbol_sum);
+    println("byte spans");
+    index = 0usize;
+    while index < tokens.length() {
+        let bounds = token_bounds(tokens[index]);
+        println(bounds.0);
+        println(bounds.1);
+        index += 1usize;
+    }
+
+    // This ordinary source enum comes from the installed official craft.
+    let parse_error = NumberParseError::Invalid;
+    println(parse_error == NumberParseError::Invalid);
+}
+
+private fn main(args) {
+    if args.length() != 1 {
+        println("usage: scanner <source.cv>");
+        return;
+    }
+
+    try {
+        scan(read(args[0])?);
+    } catch {
+        ReadError(error) => {
+            println("source read failed");
+            println(args[0]);
+            match error {
+                .Open => { println("cannot open file"); },
+                .Read => { println("cannot read file"); },
+                .UTF8 => { println("invalid UTF-8"); },
+            }
+        },
+    }
+}

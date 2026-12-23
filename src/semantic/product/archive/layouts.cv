@@ -1,0 +1,174 @@
+import .model using { ArchiveView, DefinitionWork, LayoutDemand, LayoutHeader, ProductDependency }
+import .pack using archive_parts;
+import project.model using ParsedModule;
+import semantic.callable.contracts using definition_source;
+import semantic.product.codec.atoms using { read_types, write_types }
+import semantic.product.codec.binary using {
+    ArchiveRange,
+    ProductError,
+    Reader,
+    Writer,
+    read_source_span
+}
+import semantic.product.codec.frames using { EncodedFrame, finish_frame, write_frame }
+import semantic.product.reference.capture using {
+    collect_references,
+    reference_records,
+    write_references
+}
+import semantic.product.reference.context using { Encoder, ReferenceTable, finish_decoding }
+import semantic.product.reference.identity using { Identities, definition_key }
+import semantic.product.reference.restore using {
+    ReferenceGraph,
+    binding_origin,
+    bytes_at,
+    frame_at,
+}
+import semantic.program.catalog using { Catalog, CatalogView, catalog_view }
+import semantic.program.model using ConstructionRequest;
+import semantic.type.canonical using TypeID;
+import source.text using Span;
+
+private const fn blob(&reader: Reader, base: usize) -> ArchiveRange throw ProductError {
+    let count = reader.count()?;
+    let start = reader.position();
+    reader.take(count)?;
+    return {
+        start: base + start,
+        end: base + start + count
+    };
+}
+
+const fn read_layouts(archive: ArchiveView) -> Vector<LayoutHeader> throw ProductError {
+    if archive.bytes.is_empty() => return [];
+    let parts = archive_parts(archive)?;
+    var reader = Reader::archive(bytes_at(archive, parts.layouts)?);
+    let references = blob(&reader, parts.layouts.start)?;
+    let count = reader.sequence()?;
+    var result: Vector<LayoutHeader> = [];
+    for _ in 0..count {
+        let start = parts.layouts.start + reader.position();
+        let consumer = reader.text()?;
+        let owner = reader.text()?;
+        let origin = read_source_span(&reader)?;
+        let types = blob(&reader, parts.layouts.start)?;
+        result.push({
+            consumer: &&consumer,
+            owner: &&owner,
+            origin: origin,
+            references: references,
+            types: types,
+            record: {
+                start: start,
+                end: parts.layouts.start + reader.position()
+            },
+        });
+    }
+    reader.finish()?;
+    return result;
+}
+
+private struct LayoutFrame {
+    consumer: String,
+    owner: String,
+    origin: Span,
+    types: EncodedFrame,
+}
+
+// All executable consumers share one identity domain. Their small root frames
+// retain ownership without repeating the transitive type recipes.
+const fn capture_layouts(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    demands: [LayoutDemand],
+    retained: [bool],
+    &work: DefinitionWork
+) -> Vector<u8> throw ProductError {
+    var encoder = Encoder {
+        output: Writer::archive(),
+        uses: [],
+        references: ReferenceTable::new(),
+        modules: modules,
+        declarations: catalog.declarations,
+        ...
+    };
+    var frames: Vector<LayoutFrame> = [];
+    for demand in demands {
+        let callable = catalog.functions[demand.function.index].callable;
+        let declaration = catalog.callables[callable.index].definition;
+        let origin = definition_source(catalog.declarations, declaration);
+        if origin.source < retained.length() && retained[origin.source] => continue;
+        encoder.source = origin.source;
+        encoder.origin = origin.span;
+        write_types(&encoder, demand.types);
+        frames.push({
+            consumer: demand.consumer,
+            owner: definition_key(catalog.declarations, declaration),
+            origin: origin.span,
+            types: finish_frame(&encoder),
+        });
+    }
+    work.encoded_layouts = frames.length();
+    var records = reference_records(0, 0);
+    collect_references(&encoder, catalog, [], &records)?;
+    if !records.groups[1].is_empty()
+        || !records.groups[5].is_empty()
+        || !records.groups[6].is_empty() =>
+        throw ProductError {
+            message: "a completed layout root cannot retain execution dependencies",
+        };
+    var references = Writer::archive();
+    write_references(&references, records);
+    var output = Writer::archive();
+    output.count(references.position());
+    output.append(references.view());
+    output.count(frames.length());
+    for frame in frames {
+        output.text(frame.consumer);
+        output.text(frame.owner);
+        output.count(frame.origin.start as usize);
+        output.count(frame.origin.end as usize);
+        var types = Writer::archive();
+        write_frame(&types, frame.types);
+        output.count(types.position());
+        output.append(types.view());
+    }
+    return output.finish();
+}
+
+const fn layout_graph(
+    archive: ArchiveView,
+    header: LayoutHeader
+) -> ReferenceGraph throw ProductError {
+    let graph = ReferenceGraph::read(archive, header.references)?;
+    if graph.has_callables() => throw ProductError {
+        message: "a completed layout root cannot retain execution dependencies",
+    };
+    return graph;
+}
+
+// The coordinator has already matched this consumer to an existing current
+// executable instance and validated its interface. This operation forms types
+// through their current owners; it never registers a function or loads a value.
+const fn import_layout(
+    archive: ArchiveView,
+    header: LayoutHeader,
+    &graph: ReferenceGraph,
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    &identities: Identities
+) -> Vector<TypeID> throw ProductError + ConstructionRequest {
+    var state = binding_origin(header.owner, header.origin, catalog_view(catalog), identities)?;
+    let frame = frame_at(archive, header.types)?;
+    try {
+        graph.bind_frame(archive, &state, frame, modules, &catalog, &identities)?;
+    } catch {
+        ProductDependency(_) => throw ProductError {
+            message: "a completed layout root cannot request an execution value",
+        },
+    }
+    var input = graph.decoder(archive, frame, state, modules, catalog, addressof(&identities))?;
+    let result = read_types(&input)?;
+    finish_decoding(input)?;
+    return result;
+}

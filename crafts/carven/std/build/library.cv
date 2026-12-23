@@ -1,0 +1,104 @@
+import .authored using AuthoredObject;
+import .cache using { SDKCache, new_sdk_cache }
+import .fingerprint using { Signatures, metadata_key, signature_key }
+import .generated using { GeneratedReuse, new_generated_reuse }
+import .native using LibraryAction;
+import .objects using { ObjectFile, current_dependencies, stable_native_dependencies }
+import .peers using Peers;
+import .platform using { execute, resolve, write_text }
+import std::build using BuildError;
+import std::collections using HashMap;
+
+struct LibraryObject {
+    action: ObjectFile,
+    stamp: String,
+}
+
+// One build invocation owns the donor map. Every product keeps its own object
+// and dependency record so separate invocations never write a shared output.
+struct Reuse {
+    enabled: bool,
+    output: String,
+    objects: HashMap<String, LibraryObject>,
+    authored: HashMap<String, AuthoredObject>,
+    generated: GeneratedReuse,
+    peers: Peers,
+    hits: usize,
+    sdk_cache: SDKCache,
+}
+
+const fn new_reuse(output: str, project: str, enabled: bool) -> Reuse throw BuildError => {
+    enabled: enabled,
+    output: resolve(output)?,
+    objects: HashMap<String, LibraryObject>::new(),
+    authored: HashMap<String, AuthoredObject>::new(),
+    generated: new_generated_reuse(),
+    peers: Peers::new(),
+    sdk_cache: new_sdk_cache(project),
+    ...
+};
+
+const fn report_reuse(reuse: Reuse) {
+    if reuse.hits != 0 => eprintln(f"Reused {reuse.hits} native objects across targets");
+    if reuse.sdk_cache.hits != 0 =>
+        eprintln(f"Reused {reuse.sdk_cache.hits} native SDK objects from cache");
+}
+
+const fn library_key(
+    enabled: bool,
+    source: String,
+    library: ptr<LibraryAction>,
+    flag: str,
+    package_headers: [String]
+) -> String {
+    if !enabled || library == nullptr || !(*library).share => return "";
+    var identity = (*library).arguments;
+    identity.append([(*library).identity, source, flag, metadata_key(package_headers)]);
+    return metadata_key(identity);
+}
+
+private const fn outputs(action: ObjectFile) -> Vector<String> =>
+    [action.path, action.dependency_file, action.state_file];
+
+const fn remember(&reuse: Reuse, key: String, action: ObjectFile) {
+    if key.is_empty() || reuse.objects.contains(key) => return;
+    let object = LibraryObject {
+        action: action,
+        stamp: signature_key(outputs(action), [])
+    };
+    let name = key;
+    reuse.objects.insert(&&name, &&object);
+}
+
+const fn reuse_library_object(
+    &reuse: Reuse,
+    key: str,
+    action: ObjectFile,
+    identity: str
+) -> bool throw BuildError {
+    if key.is_empty() => return false;
+    let stored = reuse.objects.find(key);
+    if stored == nullptr => return false;
+    let donor = *stored;
+    let paths = outputs(donor.action);
+    if donor.action.path == action.path
+        || donor.stamp.is_empty()
+        || signature_key(paths, []) != donor.stamp =>
+        return false;
+    var observed = Signatures::new();
+    var dependencies: Vector<String> = [];
+    // An unneeded donor costs only its output stamps. Only a real borrower
+    // needs to exclude dependencies on the producer's build directory.
+    let count = current_dependencies(donor.action, identity, &observed, &dependencies);
+    if count == 0 || !stable_native_dependencies(reuse.output, dependencies.slice(0, count)) =>
+        return false;
+    write_text(action.state_file, "")?;
+    if execute(["/bin/cp", "--", donor.action.path, action.path], "")? != 0
+        || execute(
+            ["/bin/cp", "--", donor.action.dependency_file, action.dependency_file],
+            ""
+        )? != 0
+        || signature_key(paths, []) != donor.stamp =>
+        return false;
+    return true;
+}

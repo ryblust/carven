@@ -1,7 +1,0 @@
-const fn announce() {
-    println("helper call");
-}
-
-const "helper" {
-    println("helper block");
-}

@@ -1,0 +1,449 @@
+import .declaration using { parse_declaration, starts_declaration }
+import .imports using { cpp_source_fragment, header_import, import_declaration, starts_import }
+import .recovery using { checkpoint, recover_item, restore }
+import .state using { ParserState, current }
+import .statement using { const_block, starts_const_block, statement }
+import .tree using { SyntaxFile, SyntaxTypeID }
+import frontend.lexing.interpolation using interpolation_view;
+import frontend.lexing.scan using { LexedSource, lex }
+import frontend.lexing.token using Token;
+import source.text using { CompileError, Span, byte_span, empty_span, span_text }
+
+private const fn parse_item(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    imports: bool
+) throw CompileError {
+    if imports && starts_import(tokens, state) {
+        let next = tokens[state.position + 1].kind;
+        if next == .CppAngleHeaderName || next == .CppQuoteHeaderName {
+            let header = header_import(bytes, tokens, &state)?;
+            state.output.headers.push(&&header);
+        } else {
+            let imported = import_declaration(bytes, tokens, &state)?;
+            state.output.imports.push(&&imported);
+        }
+        return;
+    }
+    if current(tokens, state).kind == .CppSourceFragment {
+        let fragment = cpp_source_fragment(bytes, current(tokens, state).span);
+        state.output.cpp_source_fragments.push(fragment);
+        state.position += 1;
+        return;
+    }
+    if starts_const_block(tokens, state) {
+        let parsed = const_block(bytes, tokens, &state)?;
+        state.output.const_blocks.push(parsed);
+        return;
+    }
+    if !starts_declaration(tokens, state) {
+        let parsed = statement(bytes, tokens, &state)?;
+        state.top_statements.push(&&parsed);
+        return;
+    }
+    parse_declaration(bytes, tokens, &state)?;
+}
+
+// A nameless private callable reuses ordinary body construction and failure inference.
+// Its identity is selected separately from the module source-name scope.
+private const fn finish_entry(&state: ParserState) {
+    if state.top_statements.is_empty() => return;
+    let body = state.top_statements;
+    let start = body.first().span.start as usize;
+    let span = byte_span(start, body.last().span.end as usize);
+    state.output.functions.push({
+        name: "",
+        name_span: empty_span(start),
+        signature_span: empty_span(start),
+        owner: .Module,
+        role: .Entry,
+        result_has_values: false,
+        cpp_export: false,
+        visibility: .Private,
+        constant: false,
+        asynchronous: false,
+        generic_parameters: [],
+        parameters: [],
+        result: .Inferred,
+        failures: .Inferred,
+        body: .Source(&&body),
+        span: span,
+    });
+}
+
+const fn parse(bytes: [u8], source: LexedSource) -> SyntaxFile throw CompileError {
+    let tokens: [Token] = source.tokens;
+    var state = ParserState {
+        interpolation: interpolation_view(source.interpolation),
+        ...
+    };
+    var imports = true;
+    while current(tokens, state).kind != .End {
+        imports = imports && starts_import(tokens, state);
+        parse_item(bytes, tokens, &state, imports)?;
+    }
+    finish_entry(&state);
+    return (&&state).output;
+}
+
+struct RecoveredSyntax {
+    syntax: SyntaxFile,
+    issues: Vector<CompileError>,
+    missing: Vector<Token>,
+}
+
+const fn recover_parse(
+    bytes: [u8],
+    source: LexedSource,
+    limit: usize,
+    const diagnostics_only: bool,
+    const observe: bool
+) -> RecoveredSyntax {
+    let tokens: [Token] = source.tokens;
+    var state = ParserState {
+        interpolation: interpolation_view(source.interpolation),
+        recovering: true,
+        observe_missing: observe,
+        recovery_remaining: limit,
+        ...
+    };
+    var issues: Vector<CompileError> = [];
+    var imports = true;
+    while state.recovery_remaining != 0 && current(tokens, state).kind != .End {
+        imports = imports && starts_import(tokens, state);
+        let saved = checkpoint(state);
+        try {
+            parse_item(bytes, tokens, &state, imports)?;
+        } catch {
+            CompileError(error) => {
+                if state.recovery_remaining != 0 {
+                    state.recovery_remaining -= 1;
+                    const if diagnostics_only {
+                        state.issues.push(error);
+                    } else {
+                        issues.push(error);
+                    }
+                    if state.recovery_remaining != 0 {
+                        let next = recover_item(tokens, saved.position, state.position);
+                        restore(&state, saved);
+                        state.position = next;
+                    }
+                }
+            },
+        }
+    }
+    issues.append(state.issues);
+    const if !diagnostics_only => finish_entry(&state);
+    let missing: Vector<Token> = const if observe { state.missing } else { [] };
+    return {
+        syntax: (&&state).output,
+        issues: &&issues,
+        missing: &&missing
+    };
+}
+
+const fn parse_recovering(bytes: [u8], source: LexedSource) -> RecoveredSyntax =>
+    recover_parse(bytes, source, ~0usize, false, false);
+
+const fn parse_syntax_errors(
+    bytes: [u8],
+    source: LexedSource,
+    limit: usize
+) -> Vector<CompileError> =>
+    (&&recover_parse(bytes, source, limit, true, false)).issues;
+
+const test "Parser: C++ header names retain literal path spelling and selections" {
+    let source = r"""
+        import <7ujvvzv1/中文//#8.hpp> using Vendor;
+        import "dir\not-an-escape.hpp";
+        fn member_compare(value: Packet) -> bool => value.import < 3;
+        """;
+    try {
+        let syntax = parse(source.bytes, lex(source.bytes)?)?;
+        require(syntax.headers.length() == 2);
+        match (syntax.headers[0].path, syntax.headers[1].path) {
+            (.Angle(angle), .Quoted(quote)) => {
+                check(angle == "7ujvvzv1/中文//#8.hpp");
+                check(quote == r"dir\not-an-escape.hpp");
+                check(span_text(source.bytes, syntax.headers[0].path_span) == angle);
+            },
+            _ => fail("expected distinct header delimiters"),
+        }
+        match syntax.headers[0].selection {
+            .Explicit(items) => check(items.length() == 1 && items[0].local_name == "Vendor"),
+            _ => fail("expected the C++ selection after the header token"),
+        }
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Parser: recovering syntax keeps complete declarations around a malformed body" {
+    let source = "fn before() {} fn broken() { let x = ; } fn after() => before();";
+    try {
+        let recovered = parse_recovering(source.bytes, lex(source.bytes)?);
+        require(recovered.issues.length() == 1);
+        require(recovered.syntax.functions.length() == 3);
+        check(recovered.syntax.functions[0].name == "before");
+        check(recovered.syntax.functions[2].name == "after");
+        check(span_text(source.bytes, recovered.syntax.functions[2].name_span) == "after");
+        try {
+            parse(source.bytes, lex(source.bytes)?)?;
+            fail("ordinary compilation must still reject the malformed declaration");
+        } catch {
+            CompileError(_) => {},
+        }
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Parser: nested format errors keep the source offset and the following declaration" {
+    let prefix = r#"fn broken() => f"é {7:0{1 + 2 + 3 + "#;
+    let source = r#"fn broken() => f"é {7:0{1 + 2 + 3 + }}"; fn kept() => 42;"#;
+    try {
+        let recovered = parse_recovering(source.bytes, lex(source.bytes)?);
+        require(recovered.issues.length() == 1);
+        let span = recovered.issues[0].span;
+        check(span.start as usize == prefix.byte_length() && span.end == span.start);
+        require(recovered.syntax.functions.length() == 1);
+        check(recovered.syntax.functions[0].name == "kept");
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Parser: interpolation token failures keep their original scope and order" {
+    let malformed = r#"fn broken() => f"é {1 2 @} {]}";"#;
+    let unmatched = r#"fn broken() => f"é {1 2 @} {"#.byte_length();
+    try {
+        lex(malformed.bytes)?;
+        fail("an unmatched delimiter must fail during lexing");
+    } catch {
+        CompileError(error) => {
+            check(
+                error.span.start as usize == unmatched && error.span.end as usize == unmatched + 1
+            );
+            check(error.message == "unmatched delimiter in interpolation hole");
+        },
+    }
+
+    let source = r#"fn broken() => f"é {1}{2 3 @}"; fn kept() {}"#;
+    let invalid = r#"fn broken() => f"é {1}{2 3 "#.byte_length();
+    try {
+        let tokens = lex(source.bytes)?;
+        let recovered = parse_recovering(source.bytes, tokens);
+        require(recovered.issues.length() == 1);
+        let issue = recovered.issues[0];
+        check(issue.span.start as usize == invalid && issue.span.end as usize == invalid + 1);
+        check(issue.message == "unsupported source byte 64");
+        require(recovered.syntax.functions.length() == 1);
+        check(recovered.syntax.functions[0].name == "kept");
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Parser: a C++ fragment inside a hole retains its bounded token span" {
+    let prefix = "fn broken() => f\"{1 ";
+    let fragment = "#[cpp] ---\n  @\n---";
+    let source = f"{prefix}{fragment}\n}}\"; fn kept() {{}}";
+    try {
+        let tokens = lex(source.bytes)?;
+        let recovered = parse_recovering(source.bytes, tokens);
+        require(recovered.issues.length() == 1);
+        let issue = recovered.issues[0];
+        check(issue.span.start as usize == prefix.byte_length());
+        check(issue.span.end as usize == prefix.byte_length() + fragment.byte_length());
+        check(issue.message == "expected the end of an interpolation expression");
+        require(recovered.syntax.functions.length() == 1);
+        check(recovered.syntax.functions[0].name == "kept");
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Parser: floating patterns and interpolation literals retain their spellings" {
+    let source = r#"fn value(x: f32) { match x { -0E+1f32 => f"{tuple.0.1} {1f64}", _ => "", } }"#;
+    try {
+        let syntax = parse(source.bytes, lex(source.bytes)?)?;
+        require(syntax.patterns.length() == 2);
+        match syntax.patterns[0].kind {
+            .Floating(text) => check(text == "-0E+1f32"),
+            _ => fail("expected a floating pattern"),
+        }
+        var positions = 0usize;
+        var numbers = 0usize;
+        for expression in syntax.expressions {
+            match expression.kind {
+                .Field(_, part) => {
+                    check(part.name == if positions == 0 { "0" } else { "1" });
+                    positions += 1;
+                },
+                .Floating(text) => {
+                    check(text == "1f64");
+                    numbers += 1;
+                },
+                _ => {},
+            }
+        }
+        check(positions == 2 && numbers == 1);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Parser: tuple positions require plain decimal uint32 spellings" {
+    for position in ["00", "0x1", "1u8", "1f32", "2e0", "4294967296"] {
+        let prefix = "fn value(tuple) => tuple.";
+        let source = f"{prefix}{position};";
+        let rejected = try {
+            parse(source.bytes, lex(source.bytes)?)?;
+            false
+        } catch {
+            CompileError(error) =>
+                error.span.start as usize == prefix.byte_length()
+                && error.span.end as usize == prefix.byte_length() + position.byte_length(),
+        };
+        check(rejected);
+    }
+}
+
+const test "Parser: top-level statements form an unnamed entry around module declarations" {
+    let source = "let value = 1; const answer = 42; fn helper() {} var total = value; for index in 0..2 { total += index; }";
+    try {
+        let syntax = parse(source.bytes, lex(source.bytes)?)?;
+        require(syntax.constants.length() == 1);
+        require(syntax.functions.length() == 2);
+        check(syntax.constants[0].name == "answer");
+        check(syntax.functions[0].name == "helper");
+        let entry = syntax.functions[1];
+        check(entry.role == .Entry);
+        check(entry.name.is_empty());
+        check(entry.parameters.is_empty());
+        check(entry.visibility == .Private);
+        match entry.body {
+            .Source(statements) => check(statements.length() == 3),
+            .Native(_) => check(false),
+        }
+        let native = "export(cpp) const fn borrow() {}";
+        let declaration = parse(native.bytes, lex(native.bytes)?)?;
+        require(declaration.functions.length() == 1);
+        check(declaration.functions[0].cpp_export);
+        check(declaration.functions[0].role == .Named);
+        check(declaration.functions[0].visibility == .Craft);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Parser: callable types retain nested signatures, access and failures" {
+    let source = "fn run(callback: fn(&i32, &&String, fn() -> bool,) -> i32 throw A + B) {}";
+    try {
+        let syntax = parse(source.bytes, lex(source.bytes)?)?;
+        let id = match syntax.functions[0].parameters[0].value_type {
+            .Explicit(id) => id,
+            .Inferred => {
+                fail("callable type requires an explicit annotation");
+                SyntaxTypeID {}
+            },
+        };
+        match syntax.types[id.index].kind {
+            .Callable(signature) => {
+                require(signature.parameters.length() == 3);
+                check(signature.parameters[0].access == .Write);
+                check(signature.parameters[1].access == .Take);
+                check(signature.parameters[2].access == .Read);
+                match syntax.types[signature.parameters[2].value_type.index].kind {
+                    .Callable(nested) => check(nested.parameters.is_empty()),
+                    _ => fail("expected a nested callable type"),
+                }
+                match signature.failures {
+                    .Explicit(failures) => check(failures.length() == 2),
+                    .Inferred => fail("expected an explicit failure clause"),
+                }
+            },
+            _ => fail("expected a callable type"),
+        }
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Parser: an invalid for step recovers at the end of its loop" {
+    let source = "fn broken() { for ; true; value = {} println(7); } fn kept() {}";
+    try {
+        let recovered = parse_recovering(source.bytes, lex(source.bytes)?);
+        require(recovered.issues.length() == 1);
+        require(recovered.syntax.functions.length() == 2);
+        check(recovered.syntax.functions[1].name == "kept");
+        match recovered.syntax.functions[0].body {
+            .Source(body) => require(body.length() == 1),
+            .Native(_) => fail("recovery keeps the remaining source body"),
+        }
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Parser: an invalid native prefix discards just its declaration" {
+    for (broken, marker) in [
+        ("export export(cpp) fn bad() {}", "export"),
+        ("private const // keep\nimport(cpp) fn bad();", "import"),
+        ("import(cpp) export(cpp) fn bad();", "export"),
+        ("export(cpp) import(cpp) fn bad();", "import"),
+        ("private import(cpp) const const fn bad();", "const"),
+        ("export(cpp) fn bad();", ";"),
+        ("import(cpp) fn bad() {}", "{"),
+    ] {
+        let source = f"{broken} private export(cpp) fn kept() {{}}";
+        try {
+            let tokens = lex(source.bytes)?;
+            let recovered = parse_recovering(source.bytes, tokens);
+            require(recovered.issues.length() == 1);
+            check(span_text(source.bytes, recovered.issues[0].span) == marker);
+            require(recovered.syntax.functions.length() == 1);
+            let kept = recovered.syntax.functions[0];
+            check(kept.name == "kept" && kept.cpp_export && kept.visibility == .Private);
+        } catch {
+            CompileError(error) => fail(error.message),
+        }
+    }
+}
+
+const test "Parser: an empty projection keeps its alias and the following statement" {
+    let source = "fn main() { get<tag<S>()>(); after(); }";
+    try {
+        let result = parse_recovering(source.bytes, lex(source.bytes)?);
+        check(result.issues.is_empty());
+        var projections = 0usize;
+        var after = false;
+        for expr in result.syntax.expressions {
+            match expr.kind {
+                .Path(path) if path.parts.length() == 1 => {
+                    let part = path.parts[0];
+                    if part.name == "after" => after = true;
+                    if part.name != "get" => continue;
+                    require(part.arguments.length() == 1);
+                    match part.arguments[0] {
+                        .Projection(id) => {
+                            check(
+                                span_text(
+                                    source.bytes,
+                                    result.syntax.expressions[id.index].span
+                                ) == "tag<S>()"
+                            );
+                            projections += 1;
+                        },
+                        _ => fail("expected a type projection"),
+                    }
+                },
+                _ => {},
+            }
+        }
+        check(projections == 1 && after);
+    } catch {
+        CompileError(_) => fail("empty indices are diagnosed after name binding"),
+    }
+}

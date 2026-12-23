@@ -1,18 +1,258 @@
-import std::collections using { ByteDigest, HashMap }
-import std::fs using { FileError, FileReader }
+import std::ascii using is_digit;
+import std::collections using { ByteDigest, HashMap, MapEntry, hash_text }
+import std::fs using {
+    FileError,
+    FileReader,
+    canonical,
+    join,
+    link_status,
+    read_bytes,
+    signature,
+    write_text_atomic
+}
+import std::simd.bytes using equal_bytes;
+
+const metadata_prefix = "carven-native-metadata-v1\n";
+
+const fn append_part(&result: String, value: str) {
+    result.append_format(f"{value.byte_length()}:");
+    result.append(value);
+}
+
+struct MetadataFrameError {}
+
+const fn read_part(text: str, &offset: usize) -> str throw MetadataFrameError {
+    let bytes = text.bytes;
+    let first = offset;
+    var length = 0usize;
+    var index = first;
+    while index < bytes.length() && bytes[index] != 0x3a {
+        let byte = bytes[index];
+        if !is_digit(byte) => throw MetadataFrameError {};
+        let digit = (byte - 0x30) as usize;
+        if digit > bytes.length() || length > (bytes.length() - digit) / 10 =>
+            throw MetadataFrameError {};
+        length = length * 10 + digit;
+        index += 1;
+    }
+    if index == first || index == bytes.length() => throw MetadataFrameError {};
+    let start = index + 1;
+    if length > bytes.length() - start => throw MetadataFrameError {};
+    let end = start + length;
+    if end < bytes.length() && (bytes[end] & 0xc0) == 0x80 => throw MetadataFrameError {};
+    offset = end;
+    return str::from_utf8_unchecked(bytes.slice(start, end));
+}
+
+// Native action records compare metadata directly.
+const fn metadata_key(values: [String]) -> String {
+    var result: String = metadata_prefix;
+    for value in values {
+        append_part(&result, value);
+    }
+    return result;
+}
+
+// One validation phase observes and frames each path once. After native
+// work, use a fresh owner to publish the completed action's record.
+struct Stamp {
+    framed: String,
+    signature_hash: u64,
+    canonical_path: String,
+}
+
+// The digest locates a candidate. Bind its identity only after comparing
+// the complete ordered frames, including their exact path spellings.
+private const fn shared_stamp(path: str, data: str) -> String throw FileError {
+    if link_status(path)? != .File => return "";
+    let stamp = signature(path)?;
+    if stamp.is_empty() || !equal_bytes(read_bytes(path)?, data.bytes) => return "";
+    return if signature(path)? == stamp { stamp } else { String {} };
+}
+
+private const fn shared_record(root: str, data: String, publish: bool) -> String {
+    if data.is_empty() => return "";
+    let name = fingerprint([], [data]);
+    let path = join(root, f"{name}.deps");
+    try {
+        var stamp = shared_stamp(path, data)?;
+        if stamp.is_empty() && publish {
+            write_text_atomic(path, data)?;
+            stamp = shared_stamp(path, data)?;
+        }
+        if stamp.is_empty() => return "";
+        var result = String {};
+        append_part(&result, path);
+        append_part(&result, stamp);
+        return result;
+    } catch {
+        FileError(_) => return "",
+    }
+}
+
+class Signatures {
+    files: HashMap<String, Stamp>,
+    capture_paths: bool,
+    shared_root: String,
+    shared_paths: Vector<String>,
+    shared_frame: String,
+
+    const fn new() -> Signatures => Signatures::with_paths(false);
+
+    const fn with_paths(capture_paths: bool) -> Signatures => {
+        files: HashMap<String, Stamp>::new(),
+        capture_paths: capture_paths,
+        ...
+    };
+
+    const fn canonical_path(self, path: String) -> String {
+        if !self.capture_paths => return "";
+        let found = self.files.find(path);
+        return if found == nullptr { String {} } else { found->canonical_path };
+    }
+
+    const fn find(self, path: String) -> ptr<Stamp> => self.files.find(path);
+
+    const fn entries(self) -> [MapEntry<String, Stamp>] => self.files.entries();
+
+    private const fn append_file(&self, &result: String, path: String) -> bool {
+        let found = self.files.find(path);
+        if found != nullptr {
+            if found->framed.is_empty() => return false;
+            result.append(found->framed);
+            return true;
+        }
+        let stamp = try {
+            signature(path)?
+        } catch {
+            FileError(_) => String {}
+        };
+        var value = String {};
+        if !stamp.is_empty() {
+            append_part(&value, path);
+            append_part(&value, stamp);
+        }
+        let valid = !value.is_empty();
+        if valid => result.append(value);
+        let canonical_path = if self.capture_paths && valid {
+            try {
+                canonical(path)?
+            } catch {
+                FileError(_) => String {}
+            }
+        } else {
+            String {}
+        };
+        let key = path;
+        let observed = Stamp {
+            framed: &&value,
+            signature_hash: hash_text(stamp),
+            canonical_path: canonical_path
+        };
+        self.files.insert(&&key, &&observed);
+        return valid;
+    }
+
+    const fn frames(&self, paths: [String]) -> String {
+        var result: String = "";
+        for path in paths {
+            if !self.append_file(&result, path) => return "";
+        }
+        return result;
+    }
+
+    private const fn matches(self, paths: [String]) -> bool {
+        if paths.length() != self.shared_paths.length() => return false;
+        for i in 0..paths.length() {
+            if paths[i] != self.shared_paths[i] => return false;
+        }
+        return true;
+    }
+
+    const fn share(&self, root: str, paths: [String], publish: bool) -> String {
+        if root == self.shared_root && self.matches(paths) => return self.shared_frame;
+        let data = self.frames(paths);
+        self.shared_root = root;
+        self.shared_paths = Vector<String>::from_slice(paths);
+        self.shared_frame = shared_record(root, data, publish);
+        return self.shared_frame;
+    }
+
+    const fn key(&self, paths: [String], values: [String]) -> String =>
+        self.key_with_head(paths, values, "");
+
+    const fn key_with_head(&self, paths: [String], values: [String], head: str) -> String {
+        var result: String = metadata_prefix;
+        append_part(&result, f"{values.length()}");
+        for value in values {
+            append_part(&result, value);
+        }
+        let entries = if head.is_empty() { paths.length() } else { paths.length() + 1 };
+        append_part(&result, f"{entries}");
+        result.append(head);
+        for path in paths {
+            if !self.append_file(&result, path) => return "";
+        }
+        return result;
+    }
+}
+
+const fn signature_key(paths: [String], values: [String]) -> String {
+    var observed = Signatures::new();
+    return observed.key(paths, values);
+}
+
+const fn field_count(data: str, &offset: usize) -> usize throw MetadataFrameError {
+    let text = read_part(data, &offset)?;
+    if text.is_empty() || text.byte_length() > 9 => throw MetadataFrameError {};
+    var result = 0usize;
+    for byte in text.bytes {
+        if !is_digit(byte) => throw MetadataFrameError {};
+        result = result * 10 + (byte - 0x30) as usize;
+    }
+    if result > data.byte_length() => throw MetadataFrameError {};
+    return result;
+}
+
+// Native linker/archiver records list the product as the last physical input
+// to the signature key. Recover the exact path and stamp for older builds.
+const fn recorded_output(data: str) -> (String, String) {
+    if data.byte_length() < metadata_prefix.byte_length()
+        || str::from_utf8_unchecked(data.bytes.slice(0, metadata_prefix.byte_length()))
+        != metadata_prefix =>
+        return ("", "");
+    try {
+        var offset = metadata_prefix.byte_length();
+        let values = field_count(data, &offset)?;
+        for _ in 0..values {
+            read_part(data, &offset)?;
+        }
+        let paths = field_count(data, &offset)?;
+        var path = String {};
+        var stamp = String {};
+        for _ in 0..paths {
+            path = read_part(data, &offset)?;
+            stamp = read_part(data, &offset)?;
+        }
+        if offset != data.byte_length() => return ("", "");
+        return (&&path, &&stamp);
+    } catch {
+        MetadataFrameError(_) => return ("", ""),
+    }
+}
 
 private const fn frame(&digest: ByteDigest, text: str) {
-    digest.update(f"{text.bytes.length()}:".bytes);
+    digest.update(f"{text.byte_length()}:".bytes);
     digest.update(text.bytes);
 }
 
 private const fn buffer_frame(&digest: ByteDigest, &buffer: String, text: str) {
-    let prefix = f"{text.bytes.length()}:";
-    if buffer.bytes.length() + prefix.bytes.length() + text.bytes.length() > 65536 {
+    let prefix = f"{text.byte_length()}:";
+    if buffer.byte_length() + prefix.byte_length() + text.byte_length() > 65536 {
         digest.update(buffer.bytes);
         buffer.clear();
     }
-    if prefix.bytes.length() + text.bytes.length() > 65536 {
+    if prefix.byte_length() + text.byte_length() > 65536 {
         digest.update(prefix.bytes);
         digest.update(text.bytes);
     } else {
@@ -26,26 +266,27 @@ private const fn finish(digest: ByteDigest) -> String {
     return f"{first:016x}{second:016x}";
 }
 
-private const fn file_fingerprint(path: str) -> String => try {
-    let file = FileReader::open(path)?;
-    var digest = ByteDigest::new();
-    frame(&digest, "carven-file-v1");
-    var size = 0u64;
-    while {
-        match file.read(65536)? {
-            .Data(bytes) => {
-                digest.update(bytes);
-                size += bytes.length() as u64;
-            },
-            .End => break,
+const fn file_fingerprint(path: str) -> String =>
+    try {
+        let file = FileReader::open(path)?;
+        var digest = ByteDigest::new();
+        frame(&digest, "carven-file-v1");
+        var size = 0u64;
+        while {
+            match file.read(65536)? {
+                .Data(bytes) => {
+                    digest.update(bytes);
+                    size += bytes.length() as u64;
+                },
+                .End => break,
+            }
         }
-    }
-    file.close()?;
-    frame(&digest, f"{size}");
-    finish(digest)
-} catch {
-    FileError(_) => "",
-};
+        file.close()?;
+        frame(&digest, f"{size}");
+        finish(digest)
+    } catch {
+        FileError(_) => "",
+    };
 
 private const fn cached_file(path: String, &files: HashMap<String, String>) -> String {
     let found = files.find(path);

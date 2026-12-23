@@ -1,0 +1,198 @@
+import .uri using contains_path;
+import std::collections using HashSet;
+import std::fs using { FileError, filename, join, parent, status }
+import std::json using { JSONValue, JSONValueError }
+
+enum FileChangeKind {
+    Created,
+    Changed,
+    Deleted,
+}
+
+struct FileChange {
+    spelling: String,
+    physical: String,
+    kind: FileChangeKind,
+}
+
+struct ProjectDependencies {
+    files: Vector<String>,
+    directories: Vector<String>,
+    missing: Vector<String>,
+    complete: bool,
+}
+
+private const fn append(&paths: Vector<String>, &seen: HashSet<String>, path: String) {
+    if path.is_empty() => return;
+    let key = path;
+    if seen.insert(&&key) => paths.push(path);
+}
+
+private const fn add_paths(
+    &paths: Vector<String>,
+    &seen: HashSet<String>,
+    object: JSONValue,
+    key: str
+) throw JSONValueError {
+    if !object.has(key)? => return;
+    for value in object.elements_at(key)? {
+        append(&paths, &seen, value.as_string()?);
+    }
+}
+
+const fn project_dependencies(
+    result: JSONValue,
+    root: str
+) -> ProjectDependencies throw JSONValueError {
+    var selection = ProjectDependencies {};
+    var files = HashSet<String>::new();
+    append(&selection.files, &files, join(root, "build.cv"));
+    if result.kind() != .Object => return selection;
+    add_paths(&selection.files, &files, result, "scripts")?;
+    if result.has("dependencies")? {
+        let observed = result.get("dependencies")?;
+        var directories = HashSet<String>::new();
+        var missing = HashSet<String>::new();
+        add_paths(&selection.files, &files, observed, "files")?;
+        add_paths(&selection.files, &files, observed, "paths")?;
+        add_paths(&selection.directories, &directories, observed, "directories")?;
+        add_paths(&selection.missing, &missing, observed, "missing")?;
+        if observed.has("complete")? => selection.complete = observed.get_bool("complete")?;
+    }
+    return selection;
+}
+
+private const fn union(previous: [String], observed: [String]) -> Vector<String> {
+    var seen = HashSet<String>::new();
+    var paths: Vector<String> = [];
+    for path in previous {
+        append(&paths, &seen, path);
+    }
+    for path in observed {
+        append(&paths, &seen, path);
+    }
+    return paths;
+}
+
+const fn combined_dependencies(
+    previous: ProjectDependencies,
+    observed: ProjectDependencies
+) -> ProjectDependencies => {
+    files: union(previous.files, observed.files),
+    directories: union(previous.directories, observed.directories),
+    missing: union(previous.missing, observed.missing),
+    complete: observed.complete,
+};
+
+const fn dependency_bytes(dependencies: ProjectDependencies) -> usize {
+    var bytes = 0usize;
+    let groups: [[String]; 3] = [
+        dependencies.files,
+        dependencies.directories,
+        dependencies.missing
+    ];
+    for paths in groups {
+        for path in paths {
+            bytes += path.byte_length() + 16;
+        }
+    }
+    return bytes;
+}
+
+private const fn matches_path(changed: str, kind: FileChangeKind, input: str) -> bool =>
+    changed == input || (kind != .Changed && contains_path(changed, input));
+
+private const fn affects_path(
+    dependencies: ProjectDependencies,
+    root: str,
+    path: str,
+    kind: FileChangeKind
+) -> bool {
+    if path.is_empty() => return false;
+    if !dependencies.complete && (contains_path(root, path) || matches_path(path, kind, root)) =>
+        return true;
+    for input in dependencies.files {
+        if matches_path(path, kind, input) => return true;
+    }
+    for input in dependencies.missing {
+        if matches_path(path, kind, input) => return true;
+    }
+    for input in dependencies.directories {
+        if matches_path(path, kind, input) || (kind != .Changed && parent(path) == input) =>
+            return true;
+    }
+    return false;
+}
+
+const fn affects_project(
+    dependencies: ProjectDependencies,
+    root: str,
+    change: FileChange
+) -> bool =>
+    affects_path(dependencies, root, change.spelling, change.kind)
+    || (change.physical != change.spelling
+        && affects_path(dependencies, root, change.physical, change.kind));
+
+// A focused SDK source and its sibling imports must come from the same tree.
+const fn document_sdk(project: str, installed: str, path: str) -> str =>
+    if contains_path(join(project, "crafts/carven"), path) { project } else { installed };
+
+// Return a declared boundary, or an empty result when no plan was found.
+private const fn declared_root(directory: str, boundary: str) -> String throw FileError {
+    var selected: String = directory;
+    var nearest = String {};
+    while {
+        let next = parent(selected);
+        // Inside the Standard Craft, build.cv is also the std::build module.
+        if filename(selected) == "carven" && filename(next) == "crafts" => return parent(next);
+        if nearest.is_empty() && status(join(selected, "build.cv"))? == .File => nearest = selected;
+        if selected == boundary || next == selected => return nearest;
+        selected = next;
+    }
+}
+
+const fn project_root(directory: str) -> String throw FileError {
+    let declared = declared_root(directory, "")?;
+    return if declared.is_empty() { directory as String } else { declared };
+}
+
+const fn nested_project(path: str, folders: [String]) -> String throw FileError {
+    var boundary = "";
+    for folder in folders {
+        if contains_path(folder, path) && folder.byte_length() > boundary.byte_length() =>
+            boundary = folder.as_str();
+    }
+    if boundary.is_empty() => return "";
+    let root = declared_root(parent(path), boundary)?;
+    return if contains_path(boundary, root) { root } else { "" };
+}
+
+const fn standalone_project(root: str) -> JSONValue throw JSONValueError {
+    var project = JSONValue::object();
+    project.set("root", JSONValue::string(root))?;
+    project.set("targets", JSONValue::array())?;
+    project.set("declared", JSONValue::boolean(false))?;
+    var result = JSONValue::object();
+    result.set("project", &&project)?;
+    var dependencies = JSONValue::object();
+    var missing = JSONValue::array();
+    missing.push(JSONValue::string(join(root, "build.cv")))?;
+    dependencies.set("missing", &&missing)?;
+    dependencies.set("complete", JSONValue::boolean(true))?;
+    result.set("dependencies", &&dependencies)?;
+    return result;
+}
+
+test "Workspace: select the source tree of the focused Standard Craft" {
+    let root = "/project";
+    let sdk = "/installed";
+    check(document_sdk(root, sdk, "/project/crafts/carven/std/io.cv") == root);
+    for path in [
+        "/project/src/main.cv",
+        "/project/crafts/carven_tools/io.cv",
+        "/project/fixtures/crafts/carven/std/io.cv",
+        "/installed/crafts/carven/std/io.cv",
+    ] {
+        check(document_sdk(root, sdk, path) == sdk);
+    }
+}

@@ -1,0 +1,625 @@
+import compilation.analysis using { check_source, source_project }
+import compilation.report using CompilationFailure;
+import evaluation.native.model using limited_input;
+import project.model using ModuleError;
+import project.prepare using prepare_sources;
+import semantic.program.analyze using analyze;
+import semantic.program.model using { AnalysisFailure, ReportKind }
+import source.text using { CompileError, span_bytes }
+import tests.support.analysis using {
+    check_tests,
+    check_test_source,
+    expect_rejection,
+    expect_rejection_on,
+    expect_rejection_at,
+    expect_source_error,
+    expect_type_mismatch,
+    source_diagnostic
+}
+
+test "Staging: production analysis preserves constants and does not form test bodies" {
+    let source = """
+        const fn initialize() -> usize { println("production"); return 7; }
+        const value = initialize();
+        const test "not selected" { missing_function(); }
+        fn main() -> usize => value;
+        """;
+    try {
+        let output = check_source(source.bytes, limited_input(1000000, .Empty))?;
+        check(output.text(.Standard) == "production\n");
+        let rejected = try {
+            check_test_source(source.bytes, limited_input(1000000, .Empty))?;
+            false
+        } catch {
+            CompilationFailure(failure) => {
+                var source_error = false;
+                for issue in failure.issues {
+                    match issue {
+                        .Source(_) => { source_error = true; },
+                        _ => {},
+                    }
+                }
+                source_error
+            },
+        };
+        check(rejected);
+    } catch {
+        CompilationFailure(_) => fail("production analysis must ignore unselected test bodies"),
+    }
+}
+
+test "Staging: a later specialization reports its own failing expression" {
+    let source = r"""
+        const fn inc(x: i32) -> i32 => x + 1;
+        fn selected(const flag: bool) {
+            const x = inc(2);
+            const if flag {
+                const y = 1 / (x - 3);
+                println(y);
+            }
+            println(x);
+        }
+        fn main() { selected(false); selected(true); }
+        """;
+    try {
+        check_source(source.bytes, limited_input(1000000, .Empty))?;
+        fail("the second specialization must evaluate its selected branch");
+    } catch {
+        CompilationFailure(failure) => {
+            let error = source_diagnostic(failure);
+            check(error.message == "division by zero");
+            match error.location {
+                .Source(span, _) => check(
+                    str::from_utf8_unchecked(span_bytes(source.bytes, span)) == "1 / (x - 3)"
+                ),
+                .Path => fail("the error belongs to the selected division"),
+            }
+        },
+    }
+}
+
+test "Staging: signature type dependencies leave value initialization in declaration order" {
+    let source = r"""
+        const fn note(label: str, value: usize) -> usize { print(label); return value; }
+        const before = note("before ", 7);
+        const length = note("length ", 2);
+        const after = note("after", 8);
+        fn measure(values: [u8; length]) -> usize => values.length();
+        const test {
+            check(length == 2);
+            check(before + after == 15);
+        }
+        """;
+    try {
+        let output = check_test_source(source.bytes, limited_input(1000000, .Empty))?;
+        check(output.text(.Standard) == "before length after");
+    } catch {
+        CompilationFailure(_) => fail("the signature and its value roots must both complete"),
+    }
+}
+
+test "Staging: const functions prove capability before execution" {
+    expect_rejection_on(
+        "const fn candidate(f: fn() -> i32) -> i32 => f();",
+        .UnprovenConstCall,
+        "f()"
+    );
+    expect_rejection_at(
+        "fn ordinary() -> i32 => 1; const fn unused(const amount: i32) -> i32 => ordinary() + amount; fn main() {}",
+        .ConstCallRequired,
+        72,
+        82
+    );
+    expect_rejection_at(
+        "fn ordinary() {} const fn promised() { if false { ordinary(); } } fn main() {}",
+        .ConstCallRequired,
+        50,
+        60
+    );
+    expect_rejection_at(
+        "fn ordinary() -> bool => true; const fn promised() -> bool => false && ordinary(); fn main() {}",
+        .ConstCallRequired,
+        71,
+        81
+    );
+    try {
+        check_tests(
+            "fn ordinary() {} const fn promised() { return; ordinary(); } fn main() {}".bytes
+        )?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Staging: late report conditions remove inactive failures without replaying effects" {
+    let source = r"""
+        import std::async using Operation;
+        struct Trouble {}
+        private const async fn relay<T, throw E>(&&op: Operation<T, throw E>) -> T throw E => (await op)?;
+        private const fn message() -> str throw Trouble { throw Trouble {}; }
+        private const async fn helper() -> i32 {
+            assert(late, message()?);
+            return 7;
+        }
+        const early = try { (await relay(helper()))? } catch { Trouble(_) => 9, };
+        const late: bool = if true { print("late"); true } else { false };
+        const observed = if true { println(early); 0 } else { 0 };
+        fn main() {}
+        """;
+    try {
+        let output = check_source(source.bytes, limited_input(1000000, .Empty))?;
+        check(output.text(.Standard) == "late7\n");
+    } catch {
+        CompilationFailure(_) => fail("late report conditions must complete their failure proof"),
+    }
+}
+
+test "Staging: static query interruption is distinct and retains output" {
+    try {
+        let project = prepare_sources(
+            [
+                {
+                    path: "main.cv",
+                    bytes: Vector<u8>::from_slice(
+                        r"""
+                const waiting: i32 = if true { print("started"); while {} 0 } else { 0 };
+                fn main() {}
+                """.bytes
+                    ),
+                }
+            ],
+            "main.cv"
+        )?;
+        let interrupted = try {
+            analyze(project.modules, project.entry, limited_input(40, .Empty), .Tests)?;
+            false
+        } catch {
+            AnalysisFailure(failure) =>
+                failure.output.text(.Standard) == "started"
+                && failure.issues.length() == 1
+                && match failure.issues[0] {
+                    .Interrupted(_) => true,
+                    .Source(_) | .Unavailable(_) | .Report(_) | .Diagnostic(_) | .Uncaught(_) =>
+                        false,
+                },
+        };
+        check(interrupted);
+    } catch {
+        ModuleError(_) => fail("interruption input must parse"),
+    }
+}
+
+test "Staging: static test reports accumulate across check and helper stop boundaries" {
+    let source = r"""
+        struct Problem {}
+        const fn stop() throw Problem {
+            require(false, "required");
+            print("unreached helper");
+        }
+        const test "first" {
+            print("a");
+            check(false, "one");
+            try { stop()?; } catch { Problem(_) => print("caught"), }
+            print("unreached test");
+        }
+        const test "second" {
+            print("b");
+            check(false);
+            print("c");
+        }
+        """;
+    try {
+        check_test_source(source.bytes, limited_input(1000000, .Empty))?;
+        fail("failed static tests must reject the compilation");
+    } catch {
+        CompilationFailure(failure) => {
+            check(failure.output.text(.Standard) == "abc");
+            require(failure.issues.length() == 3);
+            let expected = [ReportKind::Check, .Require, .Check];
+            let lines = [8usize, 3usize, 14usize];
+            for index in 0..failure.issues.length() {
+                match failure.issues[index] {
+                    .Report(report) => {
+                        check(report.kind == expected[index]);
+                        check(report.site.module == "main" && report.site.path == "main.cv");
+                        check(
+                            report.site.position.line == lines[index]
+                            && report.site.position.column == 5
+                        );
+                        check(report.condition == "false");
+                        match report.context {
+                            .Test(_, .Named(name)) => check(
+                                name == if index < 2 { "first" } else { "second" }
+                            ),
+                            _ => fail("each static report must retain its test context"),
+                        }
+                        if index == 0 => check(report.message == .Present("one"));
+                        else if index == 1 => check(report.message == .Present("required"));
+                        else => check(report.message == .Absent);
+                    },
+                    .Source(_) | .Interrupted(_, _) | .Unavailable(_, _) | .Diagnostic(_) => fail(
+                        "this suite requires report failures"
+                    ),
+                }
+            }
+        },
+    }
+    try {
+        let output = check_test_source(
+            r"""
+            enum MessageError { Failed }
+            const fn message() -> str throw MessageError {
+                print("message");
+                throw .Failed;
+            }
+            const test {
+                try { assert(false, message()?); }
+                catch { MessageError(_) => print("caught"), }
+                print("after");
+            }
+            """.bytes,
+            limited_input(1000000, .Empty)
+        )?;
+        check(output.text(.Standard) == "messagecaughtafter");
+    } catch {
+        CompilationFailure(_) => fail("a report message failure must retain its typed catch"),
+    }
+}
+
+test "Staging: static tests isolate budgets capability checks and initializer report context" {
+    let budget_source = r"""
+        const test {
+            var count = 0;
+            while count < 20 { count += 1; }
+            check(count == 20);
+            print("a");
+        }
+        const test {
+            var count = 0;
+            while count < 20 { count += 1; }
+            check(count == 20);
+            print("b");
+        }
+        """;
+    try {
+        let project = source_project(budget_source.bytes)?;
+        let result = analyze(project.modules, project.entry, limited_input(200, .Empty), .Tests)?;
+        check(result.output.text(.Standard) == "ab");
+    } catch {
+        CompilationFailure(_) => fail("the budget test source must prepare"),
+        AnalysisFailure(_) => fail("each static case requires its own execution budget"),
+    }
+
+    let reached_runtime = try {
+        check_test_source(
+            r"""
+            fn runtime_message() -> str { print("unreached"); return ""; }
+            const test { check(false, runtime_message()); }
+            """.bytes,
+            limited_input(1000000, .Empty)
+        )?;
+        false
+    } catch {
+        CompilationFailure(failure) =>
+            failure.output.is_empty()
+            && failure.issues.length() == 1
+            && match failure.issues[0] {
+                .Source(_) => true,
+                .Interrupted(_, _) | .Unavailable(_, _) | .Diagnostic(_) | .Report(_) => false,
+            },
+    };
+    check(reached_runtime);
+
+    let prelude = r"""
+        const fn condition() -> bool { print("condition"); return true; }
+        const fn message() -> str { print("message"); return ""; }
+        """;
+    for body in [
+        "const value = if true { check(condition(), message()); 1 } else { 0 };",
+        "const test { const value = if true { check(condition(), message()); 1 } else { 0 }; }",
+    ] {
+        let source = f"{prelude}{body}";
+        let rejected = try {
+            check_test_source(source.bytes, limited_input(1000000, .Empty))?;
+            false
+        } catch {
+            CompilationFailure(failure) =>
+                failure.output.is_empty()
+                && failure.issues.length() == 1
+                && match failure.issues[0] {
+                    .Source(_) => true,
+                    .Interrupted(_, _) | .Unavailable(_, _) | .Diagnostic(_) | .Report(_) => false,
+                },
+        };
+        check(rejected);
+    }
+}
+
+test "Staging: a rejected static instance does not replay initializer effects" {
+    let source = r"""
+        const fn reject_value() -> i32 {
+            print("once");
+            assert(false, "initializer failed");
+        }
+        const fn specialized(const key: i32) -> i32 {
+            const value = reject_value();
+            return value + key;
+        }
+        const test "first" { let first = specialized(1); }
+        const test "second" { let second = specialized(1); }
+        """;
+    let rejected = try {
+        check_test_source(source.bytes, limited_input(1000000, .Empty))?;
+        false
+    } catch {
+        CompilationFailure(failure) => {
+            check(failure.output.text(.Standard) == "once");
+            require(failure.issues.length() == 2);
+            for issue in failure.issues {
+                match issue {
+                    .Report(report) => {
+                        check(report.kind == .Assert && report.condition == "false");
+                        check(report.message == .Present("initializer failed"));
+                        check(report.site.path == "main.cv");
+                        check(report.site.position.line == 3 && report.site.position.column == 5);
+                        require(report.calls.length() == 1);
+                        check(report.calls[0].position.line == 6);
+                    },
+                    _ => fail("both requests must retain the initializer assertion"),
+                }
+            }
+            true
+        },
+    };
+    check(rejected);
+}
+
+test "Staging: array construction exhaustion is an interruption rather than a source error" {
+    try {
+        let project = source_project(
+            "fn main() { let values = [1; 10000]; println(values.length()); }".bytes
+        )?;
+        let interrupted = try {
+            analyze(project.modules, project.entry, limited_input(100, .Empty), .Tests)?;
+            false
+        } catch {
+            AnalysisFailure(failure) =>
+                failure.output.is_empty()
+                && failure.issues.length() == 1
+                && match failure.issues[0] {
+                    .Interrupted(interruption) =>
+                        interruption.limit == .Construction
+                        && interruption.span.end > interruption.span.start,
+                    .Source(_) | .Unavailable(_) | .Report(_) | .Diagnostic(_) | .Uncaught(_) =>
+                        false,
+                },
+        };
+        check(interrupted);
+    } catch {
+        CompilationFailure(_) => fail("the interrupted array source must parse"),
+    }
+}
+
+test "Staging: nested array extents report the first invalid element before the outer extent" {
+    let prefix = r"""
+        const fn good() -> usize => 2;
+        const fn bad() -> bool => true;
+        const fn neg() -> i32 => -1;
+        struct Packet { field:
+        """;
+    let suffix = " } fn main() {}";
+
+    try {
+        check_tests(f"{prefix}[[i32; good()]; good()]{suffix}".bytes)?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+
+    for (field, first_invalid) in [
+        ("[[i32; bad()]; neg()]", "bad()"),
+        ("[[i32; neg()]; bad()]", "neg()"),
+        ("[[i32; good()]; bad()]", "bad()"),
+    ] {
+        let source = f"{prefix}{field}{suffix}";
+        try {
+            check_tests(source.bytes)?;
+            fail(f"an invalid extent must reject {field}");
+        } catch {
+            CompileError(error) => {
+                let span = error.span;
+                require(span.start < span.end && span.end as usize <= source.bytes.length());
+                let expression = str::from_utf8_unchecked(span_bytes(source.bytes, span));
+                check(expression == first_invalid, f"wrong extent diagnosed for {field}");
+            },
+        }
+    }
+}
+
+test "Staging: a static branch preserves only the selected parameter's failure contract" {
+    let prefix = """
+        fn id(n: i32) -> i32 => n;
+        fn apply<T, throw E>(work: fn(T) -> T throw E, plain: fn(T) -> T, value: T) -> T throw E {
+            const if value is i32 { assert(true); }
+        """;
+    let suffix = """
+        }
+        test { check(apply(id, id, 2) == 2); }
+        """;
+    try {
+        check_tests(f"{prefix}return work(value)?;{suffix}".bytes)?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+    expect_rejection(f"{prefix}return plain(value)?;{suffix}");
+}
+
+test "Staging: definition proofs survive deferred layouts and empty failure applications" {
+    let prefix = r"""
+        import std::async using Operation;
+        private const fn extent() -> usize { print("extent"); return 2; }
+        const width = extent();
+        struct Payload { values: [i32; width] }
+        private const async fn ready() -> Payload throw () => { values: [7; width] };
+        private const async fn relay<T, throw E>(&&op: Operation<T, throw E>) -> T throw E {
+        """;
+    let suffix = r"""
+        }
+        const saved = await relay<Payload, throw ()>(ready());
+        fn main() { println(saved.values.length()); }
+        """;
+    for (body, accepted) in [("return (await op)?;", true), ("return await op;", false),] {
+        var source = prefix as String;
+        source.append(body);
+        source.append(suffix);
+        try {
+            let output = check_source(source.bytes, limited_input(1000000, .Empty))?;
+            check(accepted);
+            check(output.text(.Standard) == "extent");
+        } catch {
+            CompilationFailure(failure) => {
+                check(!accepted);
+                check(failure.output.text(.Standard) == "extent");
+                check(failure.issues.length() == 1);
+                match failure.issues[0] {
+                    .Source(error) => check(
+                        error.message
+                        == "pending failures require propagation with '?' before this value is consumed"
+                    ),
+                    _ => fail("the generic definition must retain its failure obligation"),
+                }
+            },
+        }
+    }
+}
+
+test "Staging: fixed runtime targets invalidate even unused constant declarations" {
+    expect_rejection_on(
+        """
+        fn first(x: i32) -> i32 => x;
+        fn second(x: i32) -> i32 => x + 1;
+        const fn enabled() -> bool => true;
+        const fn ignore(const job: fn(i32) -> i32) -> i32 => 0;
+        const fn unused() -> i32 => ignore(if enabled() { first } else { second });
+        """,
+        .ConstCallRequired,
+        "if enabled() { first } else { second }"
+    );
+}
+
+test "Staging: active closure objects cannot enter retained constants or specialization keys" {
+    for source in [
+        "const invalid = [](value: i32) => value;",
+        "fn main() { const invalid = []() => 1; }",
+        "const test \"local\" { const invalid = []() => 1; }",
+        "const invalid = (0, [ []() => 1 ; 1]);",
+        """
+        struct Box<T> { value: T }
+        const fn wrap<T>(&&value: T) -> Box<T> => { value: &&value };
+        const invalid = wrap(&&([]() => 1));
+        """,
+        """
+        enum Maybe<T> { Empty, Full(T) }
+        const fn wrap<T>(&&value: T) -> Maybe<T> => .Full(&&value);
+        const invalid = wrap(&&([]() => 1));
+        """,
+        """
+        fn choose<T>(const value: T) -> i32 => 42;
+        fn main() { println(choose([]() => 1)); }
+        """,
+        """
+        const fn choose<T>(const value: T) -> i32 => 42;
+        const invalid = choose([]() => 1);
+        """,
+    ] {
+        try {
+            check_tests(source.bytes)?;
+            fail("a static value retained a closure owner");
+        } catch {
+            CompileError(error) => check(error.message == "closure owners cannot be frozen"),
+        }
+    }
+
+    try {
+        check_tests("const invalid: fn() -> i32 = []() => 1;".bytes)?;
+        fail("a static value retained a callable view");
+    } catch {
+        CompileError(error) => check(error.message == "callable views cannot be frozen"),
+    }
+}
+
+test "Staging: empty and inactive values preserve callable element types without retaining owners" {
+    try {
+        check_tests(
+            r"""
+            enum Maybe<T> { Empty, Full(T) }
+            const fn absent<T>(value: T) -> Maybe<T> => .Empty;
+            const fn choose<T>(const value: T) -> i32 => 42;
+            const fn execute() -> i32 {
+                let offset = 2;
+                let closure = [offset](value: i32) => offset + value;
+                return closure(40);
+            }
+
+            const empty_owners = [ []() => 1 ; 0];
+            const empty_views: [fn() -> i32; 0] = [];
+            const inactive = absent([]() => 1);
+            const answer = execute();
+            const test "Transient closures and retained empty values" {
+                check(answer == 42);
+                check(empty_owners.is_empty());
+                check(choose(empty_views) == 42);
+                check(choose(inactive) == 42);
+                const local = absent([]() => 2);
+                check(choose(local) == 42);
+            }
+            """.bytes
+        )?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Staging: open array extents postpone only the dependent comparison" {
+    let prefix = "const fn width<T>() -> usize => 2; ";
+    let main = " fn main() {}";
+    expect_type_mismatch(
+        f"{prefix}fn bad<T, U>(&&x: [T; 2]) -> [U; width<T>()] => ",
+        "&&x",
+        f";{main}"
+    );
+    let repeat = f"{prefix}fn pair<T>(x:T) -> [T; width<T>()] => [x, x];";
+    try {
+        check_tests(f"{repeat} fn main() {{let a = pair(1);}}".bytes)?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+    expect_source_error(
+        f"import std::async using Operation; {repeat} fn use(x:Operation<i32>) {{let a = pair(x);}}{main}",
+        "this value cannot be copied"
+    );
+    expect_rejection_on(
+        f"{prefix}fn bad<T>() -> [i32; width<T>()] {{}}{main}",
+        .MissingReturn,
+        "fn bad<T>() -> [i32; width<T>()] {}"
+    );
+    expect_rejection_on(
+        f"{prefix}fn bad<T>() -> [i32; width<T>()] => true;{main}",
+        .TypeMismatch,
+        "true"
+    );
+    expect_source_error(
+        "const fn bad<T>() -> bool => true; fn unused<T>(a: [i32; bad<T>()]) {} fn main() {}",
+        "array extent must complete with an integer"
+    );
+    expect_source_error(
+        f"{prefix}fn mistake<T>() -> [i32; width<T>()] => [1]; fn main() {{ let a = mistake<i32>(); }}",
+        "array literal length differs from its expected extent"
+    );
+    let before = f"{prefix}fn bad<T>(a: [i32; width<T>()]) {{ let n = 1; let v = &&n; println(";
+    let start = before.byte_length();
+    expect_rejection_at(f"{before}n); }}{main}", .UseAfterTake, start, start + 1);
+    expect_source_error(
+        f"{prefix}struct Fault {{}} fn fail_now() -> i32 throw Fault {{ throw Fault {{}}; }} fn bad<T>() -> [i32; width<T>()] throw () {{ let v = fail_now()?; return {{}}; }}{main}",
+        "function body propagates failures outside its throw contract"
+    );
+}

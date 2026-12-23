@@ -1,0 +1,49 @@
+import semantic.type.canonical using BinaryOperation;
+
+const fn binary_real(operation: BinaryOperation, left: f64, right: f64) -> f64 =>
+    match operation {
+        .Add => left + right,
+        .Subtract => left - right,
+        .Multiply => left * right,
+        .Divide => left / right,
+        _ => {
+            assert(false, "floating arithmetic uses an admitted numeric operation");
+        },
+    };
+
+const fn compare_real(operation: BinaryOperation, left: f64, right: f64) -> bool =>
+    match operation {
+        .Equal => left == right,
+        .NotEqual => left != right,
+        .Less => left < right,
+        .LessEqual => left <= right,
+        .Greater => left > right,
+        .GreaterEqual => left >= right,
+        _ => {
+            assert(false, "floating comparison uses an admitted comparison operation");
+        },
+    };
+
+const fn binary_real32(operation: BinaryOperation, left: f32, right: f32) -> f32 =>
+    match operation {
+        .Add => left + right,
+        .Subtract => left - right,
+        .Multiply => left * right,
+        .Divide => left / right,
+        _ => {
+            assert(false, "floating arithmetic uses an admitted numeric operation");
+        },
+    };
+
+const fn compare_real32(operation: BinaryOperation, left: f32, right: f32) -> bool =>
+    match operation {
+        .Equal => left == right,
+        .NotEqual => left != right,
+        .Less => left < right,
+        .LessEqual => left <= right,
+        .Greater => left > right,
+        .GreaterEqual => left >= right,
+        _ => {
+            assert(false, "floating comparison uses an admitted comparison operation");
+        },
+    };

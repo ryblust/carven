@@ -258,7 +258,6 @@ auto host_check_native_response(const Response& response, HostLimits limits) noe
     if (HostResponseTraits<Response>::stopped(response)) {
         return std::unexpected(hosting_error(HostErrorKind::Execution, "native execution stopped"));
     }
-    limits.aggregate_work = std::min(limits.aggregate_work, host_maximum_aggregate_elements());
     const auto check = [&](const auto& value) noexcept -> std::expected<void, HostError> {
         return host_check_native_value(value, limits, 0uz);
     };
@@ -298,6 +297,21 @@ auto host_native_type(std::string_view name) noexcept -> HostNativeType {
                 return std::unexpected(std::move(decoded.error()));
             }
             return HostObjectRef::own(std::move(*decoded));
+        },
+        .alive = [](const HostObjectRef& box) static noexcept {
+            const auto* value = box.template get<T>();
+            if constexpr (carven::runtime::hosting::detail::object_reference<T>) {
+                return value && value->alive();
+            } else {
+                return value != nullptr;
+            }
+        },
+        .work = [](const HostObjectRef& box) static noexcept -> std::size_t {
+            if constexpr (std::same_as<T, std::string>) {
+                return box.template get<T>()->size();
+            } else {
+                return 0;
+            }
         }
     };
 }
@@ -376,6 +390,7 @@ struct HostSourceContract<Contract, Result(Arguments...)> final {
     using Values = std::tuple<std::remove_cvref_t<Arguments>...>;
 
     static auto contract(
+        std::string_view name,
         std::span<const carven::runtime::hosting::ParameterAccess> accesses,
         const typename Contract::NativeTypes& types,
         std::string_view source_signature
@@ -393,7 +408,7 @@ struct HostSourceContract<Contract, Result(Arguments...)> final {
 
         const auto native = host_native_types(types);
         auto result = host_call_contract<Response, Arguments...>(
-            Contract::name,
+            name,
             Contract::asynchronous ? HostCallExecution::Async : HostCallExecution::Synchronous,
             native
         );

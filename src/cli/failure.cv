@@ -1,0 +1,87 @@
+import .diagnostic using { error, help, note }
+import output.diagnostic using Site;
+import std::fs using { FileError, PathKind, status }
+import std::process using operating_system;
+import <system_error> using std::errc;
+
+enum InputKind {
+    File,
+    BuildScript,
+}
+
+private const fn system_reason(code: i32) -> str {
+    // Windows providers return both CRT and Win32 codes without a domain tag.
+    if operating_system() == .Windows => return "";
+    if code == errc::no_such_file_or_directory as i32 => return "no such file or directory";
+    if code == errc::permission_denied as i32 || code == errc::operation_not_permitted as i32 =>
+        return "permission denied";
+    if code == errc::not_a_directory as i32 => return "a path component is not a directory";
+    if code == errc::is_a_directory as i32 => return "the path is a directory";
+    if code == errc::no_space_on_device as i32 => return "no space left on the device";
+    if code == errc::read_only_file_system as i32 => return "the filesystem is read-only";
+    return "";
+}
+
+const fn system(site: Site, action: str, code: i32) -> String {
+    let reason = system_reason(code);
+    if reason.is_empty() {
+        var text = error(site, action);
+        text.append(note(f"operating system error code {code}"));
+        return text;
+    } else {
+        return error(site, f"{action}: {reason}");
+    }
+}
+
+const fn encoding(site: Site, offset: usize) -> String {
+    var text = error(site, f"input is not valid UTF-8 at byte offset {offset}");
+    text.append(help("save the input as UTF-8"));
+    return text;
+}
+
+const fn file(failure: FileError) -> String =>
+    match failure.cause {
+        .InvalidUTF8(issue) => encoding(.Path(failure.path), issue.offset),
+        .System(code) => {
+            var text = error(.Command, failure.message);
+            let reason = system_reason(code);
+            if !reason.is_empty() => text.append(note(reason));
+            text
+        },
+    };
+
+const fn input(failure: FileError, kind: InputKind) -> String {
+    let path = failure.path.as_str();
+    let site = Site::Path(path);
+    match failure.cause {
+        .System(_) => {
+            let observed = try {
+                status(path)?
+            } catch {
+                FileError(_) => PathKind::Other
+            };
+            match observed {
+                .Missing => {
+                    return match kind {
+                        .File => error(site, "file not found"),
+                        .BuildScript => {
+                            var text = error(site, "project build file not found");
+                            text.append(
+                                help(
+                                    "run this command from a directory containing 'build.cv', or add 'build.cv' here"
+                                )
+                            );
+                            text
+                        },
+                    };
+                },
+                .Directory => {
+                    return error(site, "expected a file, found a directory");
+                },
+                _ => {},
+            }
+        },
+        .InvalidUTF8(_) => {},
+    }
+    return file(failure);
+}

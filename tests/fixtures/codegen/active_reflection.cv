@@ -1,0 +1,89 @@
+import .enum_reflection using {
+    Envelope,
+    QueryFailure,
+    active_name,
+    finish,
+    forward_active,
+    known_active,
+    static_active,
+    with_effect
+}
+import std::async using Operation;
+import std::meta using construct;
+
+enum Digit: u8 {
+    Zero,
+    One,
+    Two
+}
+
+enum Signal {
+    Empty,
+    Text(String),
+    Pair(i32, bool)
+}
+
+enum Cold {
+    Hold(Operation<i32>)
+}
+
+private const async fn cold() -> i32 throw () {
+    println("unexpected payload activation");
+    return 7;
+}
+
+private const fn wrap<T>(const index: usize, value: T) -> Envelope<T> =>
+    construct<Envelope<T>>(index, (value,));
+
+private const fn tick(&count: i32) {
+    count += 1;
+}
+
+private const fn constructed() -> bool {
+    var count = 0;
+    let empty = construct<Signal>(0, tick(&count));
+    let nested = wrap(1, (42, true));
+    let values = (7, true);
+    let pair = construct<Signal>(2, &&values);
+    return count == 1
+        && active_name(empty) == "Empty"
+        && nested == Envelope<(i32, bool)>::Value((42, true))
+        && pair == Signal::Pair(7, true);
+}
+
+const built = constructed();
+const saved = forward_active(Digit::Two);
+const saved_name = active_name(Signal::Text("frozen"));
+const first_static = static_active(Digit::One);
+const second_static = static_active(Digit::Two);
+
+private const async fn main() throw QueryFailure {
+    assert(built && constructed());
+    println(saved.name, saved.index, saved.payload_count, saved_name);
+    println(first_static.name, first_static.index, second_static.name, second_static.index);
+    let first = forward_active(Signal::Empty);
+    let second = forward_active(Signal::Pair(7, true));
+    println(first.name, second.name, second.payload_count);
+    let integer = known_active(Envelope<i32>::Value(7));
+    let text = known_active(Envelope<String>::Pair("kept", true));
+    let opaque = forward_active(Envelope<bool>::Pair(true, false));
+    println(integer.name, text.name, text.payload_count, opaque.name);
+
+    var calls = 0;
+    let successful = with_effect(&calls, Signal::Pair(3, true), false)?;
+    println(successful.name, successful.index, successful.payload_count, calls);
+    try {
+        with_effect(&calls, Signal::Text("discarded"), true)?;
+    } catch {
+        QueryFailure(error) => println(error.code, calls),
+    }
+    let retained_name = with_effect(&calls, Envelope<String>::Value("temporary"), false)?.name;
+    println(retained_name, calls);
+
+    let owner = construct<Cold>(0, (cold(),));
+    let selected = forward_active(owner);
+    let name = active_name(owner);
+    let moved = &&owner;
+    println(selected.name, selected.index, selected.payload_count, name);
+    println(await finish(&&moved));
+}

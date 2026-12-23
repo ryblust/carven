@@ -1,0 +1,62 @@
+export enum TypeKind {
+    Enum,
+    Struct,
+    Class,
+    Function,
+    Closure,
+    SignedInteger,
+    UnsignedInteger,
+    Float,
+    Bool,
+    Char,
+    Str,
+    String,
+    Chars,
+    Void,
+    Simd,
+    Mask,
+    Pointer,
+    Slice,
+    Array,
+    Tuple,
+    Vector,
+    Range,
+    Operation,
+    Native,
+}
+
+// The index is the zero-based position in declaration order. Use it with `construct` to select a case.
+export struct CaseInfo {
+    name: str,
+    index: usize,
+    payload_count: usize,
+}
+
+// Use `index` with `field` to select a field of `T`. Use `type_name` for display.
+export struct FieldInfo<T> {
+    name: str,
+    index: usize,
+    type_name: str,
+}
+
+export struct TypeInfo<T> {
+    name: str,
+    kind: TypeKind,
+    cases: [CaseInfo],
+    fields: [FieldInfo<T>],
+}
+
+// Pass a case to `supports<T>` to check which operations are available for `T`.
+export enum ValueOperation {
+    Equality,
+    Copy,
+    Default
+}
+
+// Includes the platform-sized integers isize and usize.
+export const fn is_integer<T>() -> bool {
+    const match meta<T>().kind {
+        .SignedInteger | .UnsignedInteger => return true,
+        _ => return false,
+    }
+}

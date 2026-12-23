@@ -1,0 +1,10 @@
+import <cstdint>;
+
+#[cpp] ---
+namespace module_probe {
+    std::int32_t state = 40;
+    auto step() noexcept -> std::int32_t { return ++state; }
+}
+---
+private import(cpp) fn step() -> i32 = ::module_probe::step;
+fn next() -> i32 => step();

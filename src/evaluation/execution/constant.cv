@@ -1,0 +1,225 @@
+import .body using { BodyOwner, input, region, root_index, root_region }
+import .model using {
+    ConstantRequest,
+    ExecutionRequest,
+    Input,
+    ProgramView,
+    Transfer,
+    admit_construction,
+    check_construction,
+    check_depth,
+    copy_operand,
+    escaped,
+    publish_constant,
+    require_retained_value,
+    selected
+}
+import .stack using {
+    enter_activation,
+    ExecutionContext,
+    Machine,
+    acquire_result,
+    execution_context,
+    execution_depth,
+    finish_activation,
+    pop_value,
+    push,
+    push_value,
+    restore_context,
+    enter_root,
+}
+import evaluation.native.model using ExecutionLimits;
+import evaluation.value.freeze using { frozen_work, load }
+import evaluation.value.storage using { ObjectID, element, own_storage }
+import semantic.program.model using {
+    ReportIssue,
+    StaticPurpose,
+    StaticRootID,
+    ValueID,
+    loaded_constant
+}
+import std::collections using Lookup;
+
+const fn start_constant(&machine: Machine, request: ConstantRequest, limits: ExecutionLimits) {
+    let previous = enter_root(&machine, limits);
+    push(&machine, machine.tasks[machine.current].activations.length(), .RootCheckpoint(previous));
+    machine.state.stage = .Static;
+    machine.state.purpose = request.purpose;
+    machine.state.report_context = request.report_context;
+    push(&machine, machine.tasks[machine.current].activations.length(), .BeginConstant(request));
+}
+
+const fn constant_cache(
+    &machine: Machine,
+    id: StaticRootID,
+    purpose: StaticPurpose
+) -> Lookup<ObjectID> throw Transfer {
+    match loaded_constant(machine.state.loaded, id, purpose) {
+        .Found(value) => return .Found(value),
+        .Missing => {},
+    }
+    for failed in machine.failed_roots {
+        if failed.id.index == id.index && failed.purpose == purpose {
+            for report in failed.reports {
+                machine.state.reports.push(report);
+            }
+            throw escaped(failed.exit);
+        }
+    }
+    return .Missing;
+}
+
+private const fn read_constant_cache(
+    &machine: Machine,
+    id: StaticRootID,
+    purpose: StaticPurpose
+) -> bool throw Transfer {
+    match constant_cache(&machine, id, purpose)? {
+        .Found(value) => {
+            push_value(&machine, value);
+            return true;
+        },
+        .Missing => return false,
+    }
+}
+
+private const fn cached_constant(
+    program: ProgramView,
+    &machine: Machine,
+    request: ConstantRequest
+) -> bool throw Transfer {
+    if read_constant_cache(&machine, request.id, request.purpose)? => return true;
+    return match program.constants {
+        .Completed(frozen) => {
+            admit_construction(request.source, request.span, frozen_work(frozen), machine.state)?;
+            let loaded = load(frozen, &machine.state.result.memory);
+            check_construction(request.source, request.span, machine.state)?;
+            for index in 0..loaded.length() {
+                publish_constant(&machine.state, { index: index }, loaded[index], .Value);
+            }
+            read_constant_cache(&machine, request.id, request.purpose)?
+        },
+        .Initializers(_) => false,
+    };
+}
+
+const fn read_constant(
+    program: ProgramView,
+    &machine: Machine,
+    activation: usize,
+    request: ConstantRequest
+) -> void throw Transfer + ExecutionRequest {
+    if cached_constant(program, &machine, request)? => return;
+    push(&machine, activation, .AwaitConstant(request));
+    throw ExecutionRequest::Constant(request);
+}
+
+const fn project_constant(source: Input, &machine: Machine, id: ValueID) -> void throw Transfer {
+    let reference = match source.expressions[id.index].kind {
+        .Constant(reference) => reference,
+        _ => {
+            assert(false, "a constant projection retains its typed expression");
+        },
+    };
+    let held = pop_value(&machine);
+    var object = selected(
+        source.source,
+        source.expressions[id.index].span,
+        machine.state.result.memory,
+        held
+    )?;
+    for field in reference.projection {
+        object = element(machine.state.result.memory, object, field);
+    }
+    // A folded rvalue still delivers a temporary. Its consumer may release
+    // that temporary, while the frozen root must survive subsequent reads.
+    let expression = addressof(source.expressions[id.index]);
+    if !expression->has_place =>
+        object = copy_operand(source.source, expression->span, object, &machine.state)?;
+    push_value(&machine, object);
+}
+
+const fn begin_constant(
+    program: ProgramView,
+    &machine: Machine,
+    request: ConstantRequest
+) -> void throw Transfer {
+    if cached_constant(program, &machine, request)? => return;
+    check_depth(request.source, request.span, execution_depth(machine))?;
+    let owner = BodyOwner::Initializer(root_index(program, request.id));
+    let activation = enter_activation(&machine.tasks[machine.current], owner, .Execute);
+    let body = region(program, owner, root_region(program, owner));
+    assert(body.statements.is_empty(), "initializer roots enter through their result");
+    let value = match body.result {
+        .Present(value) => value,
+        .Absent => {
+            assert(false, "initializers have a result expression");
+        },
+    };
+    let context = execution_context(machine);
+    machine.state.stage = .Static;
+    machine.state.purpose = request.purpose;
+    machine.state.report_context = request.report_context;
+    push(
+        &machine,
+        activation,
+        .RootExit(request, machine.tasks[machine.current].values.length(), value, context)
+    );
+    push(&machine, activation, .Expression(value, .Value));
+}
+
+const fn reject_constant(
+    &machine: Machine,
+    request: ConstantRequest,
+    exit: Transfer,
+    first_report: usize
+) {
+    let reports = Vector<ReportIssue>::from_slice(
+        machine.state.reports.slice(first_report, machine.state.reports.length())
+    );
+    machine.failed_roots.push({
+        id: request.id,
+        purpose: request.purpose,
+        exit: exit,
+        reports: &&reports
+    });
+}
+
+const fn resume_constant(&machine: Machine, request: ConstantRequest) -> void throw Transfer {
+    let work = machine.tasks[machine.current].pending.pop();
+    match work.kind {
+        .AwaitConstant(waiting) => assert(
+            waiting.id.index == request.id.index && waiting.purpose == request.purpose,
+            "a constant resumes its retained read"
+        ),
+        _ => assert(false, "constant completion resumes an awaiting constant read"),
+    }
+    let completed = read_constant_cache(&machine, request.id, request.purpose)?;
+    assert(completed, "a resumed constant has a cached completion");
+}
+
+const fn finish_constant(
+    program: ProgramView,
+    &machine: Machine,
+    activation: usize,
+    request: ConstantRequest,
+    base: usize,
+    expression: ValueID,
+    context: ExecutionContext
+) -> void throw Transfer {
+    let source = input(program, machine.tasks[machine.current].activations[activation].owner);
+    acquire_result(source, &machine, expression, .Value)?;
+    check_construction(request.source, request.span, machine.state)?;
+    let value = pop_value(&machine);
+    require_retained_value(
+        program,
+        machine.state.result.memory,
+        value.object,
+        request.source,
+        request.span
+    )?;
+    own_storage(&machine.state.result.memory, value.object);
+    publish_constant(&machine.state, request.id, value.object, request.purpose);
+    finish_activation(&machine, activation, base, value.object);
+    restore_context(&machine, context);
+}

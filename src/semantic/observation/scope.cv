@@ -1,0 +1,210 @@
+import frontend.parsing.tree using {
+    BranchBody,
+    ExprID,
+    InterpolationPart,
+    OptionalExpr,
+    Statement,
+    SyntaxFile,
+}
+import source.text using Span;
+
+private const fn contains(outer: Span, inner: Span) -> bool =>
+    outer.start <= inner.start && inner.end <= outer.end;
+
+private const fn optional_end(syntax: SyntaxFile, value: OptionalExpr, target: Span) -> usize =>
+    match value {
+        .None => target.end as usize,
+        .Value(id) => expression_end(syntax, id, target),
+    };
+
+private const fn branch_end(syntax: SyntaxFile, branch: BranchBody, target: Span) -> usize {
+    let statements = binding_end(syntax, branch.statements, target);
+    let tail = optional_end(syntax, branch.tail, target);
+    return statements.max(tail);
+}
+
+// The target is an already resolved declaration span. This selects its source
+// construction prefix; it neither resolves names nor derives expression types.
+const fn binding_end(syntax: SyntaxFile, statements: [Statement], target: Span) -> usize {
+    for statement in statements {
+        if statement.span.start > target.end => break;
+        if !contains(statement.span, target) => continue;
+        return match statement.kind {
+            .Bind(id, _, annotation, initializer) => if contains(
+                syntax.binding_targets[id.index].span,
+                target
+            ) {
+                match annotation {
+                    .Explicit(type) => syntax.types[type.index].span.end as usize,
+                    .Inferred => statement.span.end as usize,
+                }
+            } else {
+                expression_end(syntax, initializer, target)
+            },
+            .For(form) => if contains(syntax.binding_targets[form.target.index].span, target) {
+                syntax.expressions[form.iterable.index].span.end as usize
+            } else {
+                let header = expression_end(syntax, form.iterable, target);
+                let body = binding_end(syntax, form.body, target);
+                if header > body {
+                    header
+                } else {
+                    body
+                }
+            },
+            .CFor(form) => {
+                let initializer = binding_end(syntax, form.initializer, target);
+                let condition = expression_end(syntax, form.condition, target);
+                let steps = binding_end(syntax, form.steps, target);
+                let body = binding_end(syntax, form.body, target);
+                let header = initializer.max(condition);
+                let tail = steps.max(body);
+                header.max(tail)
+            },
+            .While(condition, body) => {
+                let header = optional_end(syntax, condition, target);
+                let nested = binding_end(syntax, body, target);
+                if header > nested {
+                    header
+                } else {
+                    nested
+                }
+            },
+            .Control(id)
+                | .Expression(id)
+                | .ConstBlock(_, id)
+                | .Return(id)
+                | .Throw(id)
+                | .Update(id, _) => expression_end(syntax, id, target),
+            .Assign(left, _, right) => {
+                let first = expression_end(syntax, left, target);
+                let second = expression_end(syntax, right, target);
+                if first > second {
+                    first
+                } else {
+                    second
+                }
+            },
+            _ => target.end as usize,
+        };
+    }
+    return target.end as usize;
+}
+
+private const fn expression_end(syntax: SyntaxFile, id: ExprID, target: Span) -> usize {
+    let expression = syntax.expressions[id.index];
+    if !contains(expression.span, target) => return target.end as usize;
+    var result = target.end as usize;
+    match expression.kind {
+        .ConstBlock(block) => { result = binding_end(syntax, block.body, target); },
+        // An inferred closure signature checks the entire lambda body in its
+        // own state before the enclosing checker can continue the observation.
+        .Lambda(_) => { result = expression.span.end as usize; },
+        .If(form) => {
+            // Type dispatch tests and checks the other arms before entering
+            // the observed arm, even when the cursor is in the first one.
+            match form.branches[0].tested_type {
+                .Explicit(_) => return expression.span.end as usize,
+                .Inferred => {},
+            }
+            for branch in form.branches {
+                let condition = expression_end(syntax, branch.condition, target);
+                let current = branch_end(syntax, branch.body, target);
+                if condition > result => result = condition;
+                if current > result => result = current;
+            }
+            match form.otherwise {
+                .None => {},
+                .Value(branch) => {
+                    let current = branch_end(syntax, branch, target);
+                    if current > result => result = current;
+                },
+            }
+        },
+        .Match(form) => {
+            result = expression_end(syntax, form.subject, target);
+            for arm in form.arms {
+                let guard = optional_end(syntax, arm.guard, target);
+                if guard > result => result = guard;
+                let current = branch_end(syntax, arm.body, target);
+                if current > result => result = current;
+            }
+        },
+        .Try(form) => {
+            result = branch_end(syntax, form.body, target);
+            for arm in form.arms {
+                let guard = optional_end(syntax, arm.guard, target);
+                if guard > result => result = guard;
+                let current = branch_end(syntax, arm.body, target);
+                if current > result => result = current;
+            }
+        },
+        .Interpolation(parts) => {
+            result = interpolation_end(syntax, parts, target);
+        },
+        .Group(inner)
+            | .Unary(_, inner)
+            | .Await(inner)
+            | .Propagate(inner)
+            | .Cast(inner, _)
+            | .Field(inner, _) => {
+            result = expression_end(syntax, inner, target);
+        },
+        .Call(callee, arguments) | .Pipeline(callee, arguments) => {
+            result = expression_end(syntax, callee, target);
+            for argument in arguments {
+                let current = expression_end(syntax, argument, target);
+                if current > result => result = current;
+            }
+        },
+        .Tuple(values) | .Elements(values) | .PositionalConstruct(_, values) => {
+            for value in values {
+                let current = expression_end(syntax, value, target);
+                if current > result => result = current;
+            }
+        },
+        .ForValue(form,item) => {
+            result = if contains(syntax.binding_targets[form.target.index].span, target) {
+                syntax.expressions[form.iterable.index].span.end as usize
+            } else { expression_end(syntax, form.iterable, target).max(
+                    expression_end(syntax, item, target)
+                ) };
+        },
+        .Range(left, right, _)
+            | .Binary(_, left, right)
+            | .Index(left, right)
+            | .Repeat(left, right) => {
+            let first = expression_end(syntax, left, target);
+            let second = expression_end(syntax, right, target);
+            result = first.max(second);
+        },
+        .Construct(_, fields, _) => {
+            for field in fields {
+                let current = expression_end(syntax, field.value, target);
+                if current > result => result = current;
+            }
+        },
+        _ => {},
+    }
+    return result;
+}
+
+private const fn interpolation_end(
+    syntax: SyntaxFile,
+    parts: [InterpolationPart],
+    target: Span
+) -> usize {
+    var result = target.end as usize;
+    for part in parts {
+        match part.kind {
+            .Text(_) => {},
+            .Hole(value, specification) => {
+                let expression = expression_end(syntax, value, target);
+                let format = interpolation_end(syntax, specification, target);
+                if expression > result => result = expression;
+                if format > result => result = format;
+            },
+        }
+    }
+    return result;
+}

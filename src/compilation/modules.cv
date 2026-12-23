@@ -1,0 +1,181 @@
+import .reuse using output_current;
+import backend.product.artifact using Artifact;
+import std::collections using HashMap;
+import std::compiler using { encode_layout_owners, layout_owners }
+import std::fs using FileError;
+import std::json using { encode, JSONValue, JSONValueError }
+
+struct StoredArtifact {
+    artifact: Artifact,
+    stamp: String,
+}
+
+// Source ownership and executable identities determine the implementation unit.
+// Semantic validity is supplied by the completed interfaces, not this inventory.
+struct StoredWorker {
+    key: String,
+    start: u32,
+    end: u32,
+}
+
+struct StoredModule {
+    workers: Vector<StoredWorker>,
+    owner: String,
+    source_path: String,
+    source_digest: String,
+    requirements: String,
+    interface_stamp: String,
+    value_inputs: Vector<(String, String)>,
+    artifacts: Vector<StoredArtifact>,
+}
+
+private const fn read_strings(items: [JSONValue]) -> Vector<String> throw JSONValueError {
+    var result: Vector<String> = [];
+    for item in items {
+        result.push(item.as_string()?);
+    }
+    return result;
+}
+
+private const fn encode_artifact(value: StoredArtifact) -> JSONValue throw JSONValueError {
+    let artifact = addressof(value.artifact);
+    var result = JSONValue::object();
+    result.set("path", JSONValue::string(artifact->path))?;
+    result.set("stamp", JSONValue::string(value.stamp))?;
+    result.set("native", JSONValue::boolean(artifact->role == .NativeSource))?;
+    result.set("source", JSONValue::string(artifact->source))?;
+    result.set("dependencies", encode(artifact->dependencies)?)?;
+    result.set("inputs", encode(artifact->inputs)?)?;
+    if !artifact->enum_metadata.is_empty() =>
+        result.set("enum_metadata", encode(artifact->enum_metadata)?)?;
+    result.set("covers_inputs", JSONValue::boolean(artifact->covers_inputs))?;
+    result.set("headers", encode(artifact->headers)?)?;
+    result.set("provided_headers", encode(artifact->provided_headers)?)?;
+    result.set("provided_types", encode(artifact->provided_types)?)?;
+    result.set("layouts", encode_layout_owners(artifact->nominal_layouts)?)?;
+    result.set("runtime_headers", encode(artifact->runtime_headers)?)?;
+    if !artifact->archive_abi.is_empty() =>
+        result.set("archive_abi", JSONValue::string(artifact->archive_abi))?;
+    if !artifact->implementation_digest.is_empty() =>
+        result.set("implementation_digest", JSONValue::string(artifact->implementation_digest))?;
+    result.set("entry", JSONValue::boolean(artifact->root_entry))?;
+    if artifact->closed_native => result.set("closed_native", JSONValue::boolean(true))?;
+    return result;
+}
+
+private const fn decode_artifact(value: JSONValue) -> StoredArtifact throw JSONValueError => {
+    artifact: {
+        path: value.get_string("path")?,
+        role: if value.get_bool("native")? { .NativeSource } else { .GeneratedHeader },
+        source: value.get_string("source")?,
+        dependencies: read_strings(value.elements_at("dependencies")?)?,
+        inputs: read_strings(value.elements_at("inputs")?)?,
+        value_inputs: [],
+        enum_metadata: if value.has("enum_metadata")? {
+            read_strings(value.elements_at("enum_metadata")?)?
+        } else { [] },
+        covers_inputs: value.get_bool("covers_inputs")?,
+        headers: read_strings(value.elements_at("headers")?)?,
+        provided_headers: read_strings(value.elements_at("provided_headers")?)?,
+        provided_types: read_strings(value.elements_at("provided_types")?)?,
+        nominal_layouts: layout_owners(value.get("layouts")?)?,
+        runtime_headers: read_strings(value.elements_at("runtime_headers")?)?,
+        archive_abi: if value.has("archive_abi")? { value.get_string("archive_abi")? } else { "" },
+        implementation_digest: if value.has("implementation_digest")? {
+            value.get_string("implementation_digest")?
+        } else { String {} },
+        root_entry: value.get_bool("entry")?,
+        closed_native: value.has("closed_native")? && value.get_bool("closed_native")?,
+    },
+    stamp: value.get_string(if value.has("stamp")? { "stamp" } else { "digest" })?,
+};
+
+const fn encode_modules(modules: [StoredModule]) -> JSONValue throw JSONValueError {
+    var result = JSONValue::array();
+    for module in modules {
+        var row = JSONValue::object();
+        row.set("owner", JSONValue::string(module.owner))?;
+        row.set("source", JSONValue::string(module.source_path))?;
+        row.set("digest", JSONValue::string(module.source_digest))?;
+        row.set("requirements", JSONValue::string(module.requirements))?;
+        row.set("interface", JSONValue::string(module.interface_stamp))?;
+        if !module.workers.is_empty() {
+            var list = JSONValue::array();
+            for worker in module.workers {
+                var item = JSONValue::object();
+                item.set("key", JSONValue::string(worker.key))?;
+                item.set("start", JSONValue::integer(worker.start as i64))?;
+                item.set("end", JSONValue::integer(worker.end as i64))?;
+                list.push(&&item)?;
+            }
+            row.set("workers", &&list)?;
+        }
+        var values = JSONValue::object();
+        for (key, value) in module.value_inputs {
+            values.set(key, JSONValue::string(value))?;
+        }
+        row.set("value_inputs", &&values)?;
+        var artifacts = JSONValue::array();
+        for artifact in module.artifacts {
+            artifacts.push(encode_artifact(artifact)?)?;
+        }
+        row.set("artifacts", &&artifacts)?;
+        result.push(&&row)?;
+    }
+    return result;
+}
+
+const fn decode_modules(items: [JSONValue]) -> Vector<StoredModule> throw JSONValueError {
+    var result: Vector<StoredModule> = [];
+    for row in items {
+        var artifacts: Vector<StoredArtifact> = [];
+        for artifact in row.elements_at("artifacts")? {
+            artifacts.push(decode_artifact(artifact)?);
+        }
+        var values: Vector<(String, String)> = [];
+        let input_key = if row.has("value_inputs")? { "value_inputs" } else { "enum_values" };
+        for (key, value) in row.members_at(input_key)? {
+            values.push((key, value.as_string()?));
+        }
+        var workers: Vector<StoredWorker> = [];
+        if row.has("workers")? {
+            for item in row.elements_at("workers")? {
+                workers.push({
+                    key: item.get_string("key")?,
+                    start: item.get_i64("start")? as u32,
+                    end: item.get_i64("end")? as u32
+                });
+            }
+        }
+        result.push({
+            workers: &&workers,
+            value_inputs: &&values,
+            owner: row.get_string("owner")?,
+            source_path: row.get_string("source")?,
+            source_digest: row.get_string("digest")?,
+            requirements: row.get_string("requirements")?,
+            interface_stamp: row.get_string("interface")?,
+            artifacts: &&artifacts,
+        });
+    }
+    return result;
+}
+
+const fn values_current(module: StoredModule, current: HashMap<String, String>) -> bool {
+    for (key, prior) in module.value_inputs {
+        let value = current.find(key);
+        if value == nullptr || *value != prior => return false;
+    }
+    return true;
+}
+
+const fn artifacts_current(module: StoredModule, directory: str) -> bool {
+    try {
+        for stored in module.artifacts {
+            if !output_current(directory, stored.artifact.path, stored.stamp)? => return false;
+        }
+        return true;
+    } catch {
+        FileError(_) => return false,
+    }
+}

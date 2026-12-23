@@ -2,12 +2,15 @@ import std::async using Operation;
 import std::io using ReadResult;
 import <carven/std/net/native.hpp> using carven::standard::net;
 
+// The host must keep the connection and its event source alive until all operations finish.
 export struct NetConnectionView {
     native: net::View
 }
 
-export(cpp) const fn borrow(native: net::View) -> NetConnectionView => { native: native };
+private export(cpp) const fn borrow(native: net::View) -> NetConnectionView => { native: native };
 
+// A connection permits one pending read and one pending write. Overlapping operations in the
+// same direction report `.Conflict`.
 export enum NetError {
     System(i32),
     Closed,
@@ -18,14 +21,15 @@ export enum NetError {
 private const fn validate(kind: u8, code: i32) throw NetError {
     match kind {
         0 => {},
-        1 => throw NetError::System(code),
-        2 => throw NetError::Closed,
-        3 => throw NetError::Conflict,
-        4 => throw NetError::NoProgress,
+        1 => throw .System(code),
+        2 => throw .Closed,
+        3 => throw .Conflict,
+        4 => throw .NoProgress,
         _ => assert(false),
     }
 }
 
+// Use a positive byte limit. A short read is still data. Only `.End` signals end of input.
 export const async fn read(
     connection: NetConnectionView,
     max_bytes: usize
@@ -35,9 +39,11 @@ export const async fn read(
     var result = await pending;
     validate(result.error as u8, result.code as i32)?;
     if result.end as bool => return .End;
-    return .Data((&result).take_bytes() as Vector<u8>);
+    return .Data((&result).take_bytes());
 }
 
+// Returns the number of bytes sent, which may be short. The call consumes the entire buffer.
+// Use `write_all` for a full transfer.
 export const async fn write(
     connection: NetConnectionView,
     &&bytes: Vector<u8>
@@ -49,6 +55,8 @@ export const async fn write(
     return result.count as usize;
 }
 
+// Retries short writes. A zero-byte write with data remaining raises `.NoProgress`. Failure or
+// cancellation may leave some bytes sent.
 export const async fn write_all(connection: NetConnectionView, &&bytes: Vector<u8>) throw NetError {
     if bytes.is_empty() => return;
     let pending: Operation<net::WriteResult> = net::write_all(connection.native, &&bytes);

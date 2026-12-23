@@ -18,113 +18,174 @@ export struct ProcessExit {
     status: i32
 }
 
+// Empty paths inherit the current directory or stream. Relative output paths use the caller's
+// directory. Equal output paths share one file.
 export struct RunOptions {
     directory: str,
-    output: str
+    stdout: str,
+    stderr: str,
 }
 
 private const fn checked(code: i32) throw ProcessError {
-    if code != 0 => throw ProcessError::System(code);
+    if code != 0 => throw .System(code);
 }
 
+// Omits the executable name. Under the interpreter this includes the command and script path.
+// Use `main(args)` for script arguments after `--`.
 export const fn arguments() -> Vector<String> throw ProcessError {
     var result = process::arguments();
     checked(result.code as i32)?;
-    return (&result).take_arguments() as Vector<String>;
+    return (&result).take_arguments();
 }
 
 export const fn executable() -> String throw ProcessError {
     var result = process::executable();
     checked(result.code as i32)?;
-    return (&result).take_text() as String;
+    return (&result).take_text();
 }
 
+// A process-image identity for reusing compiler outputs. Empty disables reuse.
+export const fn image_identity() -> String => process::image_identity();
+
+// Returns an absolute path. Only names without a directory are looked up in `PATH`.
 export const fn find_executable(name: str) -> String throw ProcessError {
     var result = process::find_executable(name);
     checked(result.code as i32)?;
-    return (&result).take_text() as String;
+    return (&result).take_text();
 }
 
-export const fn operating_system() -> OperatingSystem => match process::operating_system() as i32 {
-    0 => .Windows,
-    1 => .MacOS,
-    2 => .Linux,
-    _ => .Other,
-};
+export const fn operating_system() -> OperatingSystem =>
+    match process::operating_system() as i32 {
+        0 => .Windows,
+        1 => .MacOS,
+        2 => .Linux,
+        _ => .Other,
+    };
 
+// A missing variable and a variable set to an empty value both yield an empty string.
 export const fn environment(name: str) -> String throw ProcessError {
     var result = process::environment(name);
     checked(result.code as i32)?;
-    return (&result).take_text() as String;
+    return (&result).take_text();
 }
 
+// Unlike environment(), this distinguishes a missing variable from an empty one.
+const fn environment_set(name: str) -> bool => process::environment_set(name);
+
+import(cpp) const fn process_id() -> u32 = ::carven::standard::process::process_id;
+import(cpp) const fn parent_process_id() -> u32 = ::carven::standard::process::parent_process_id;
+
+// Waits for the child. Check its exit status, including nonzero values, separately from
+// `ProcessError`.
 export const fn run(program: str, arguments: [String]) -> i32 throw ProcessError =>
-    run_with(program, arguments, { ... })?;
+    run_with(program, arguments, {})?;
 
-export const fn run_to(program: str, arguments: [String], output: str) -> i32 throw ProcessError =>
-    run_with(
-        program,
-        arguments,
-        {
-            output: output,
-            ...
-        }
-    )?;
-
+// Waits for the child and returns its exit status, including nonzero values.
 export const fn run_with(
     program: str,
     arguments: [String],
     options: RunOptions
 ) -> i32 throw ProcessError {
-    let result = process::run(program, arguments, options.directory, options.output);
+    let result = process::run_redirected(
+        program,
+        arguments,
+        options.directory,
+        options.stdout,
+        options.stderr
+    );
     checked(result.code as i32)?;
     return result.status as i32;
 }
 
+// Override one inherited variable in this child.
+const fn run_with_variable(
+    program: str,
+    arguments: [String],
+    name: str,
+    value: str
+) -> i32 throw ProcessError {
+    let result = process::run_with_variable(program, arguments, name, value);
+    checked(result.code as i32)?;
+    return result.status as i32;
+}
+
+// Estimates hardware concurrency and returns at least one. Use `job_limit` to respect the build
+// job budget.
 export const fn available_parallelism() -> usize => (process::parallelism() as i32) as usize;
+
+private import(cpp) const fn start(
+    program: str,
+    arguments: [String],
+    directory: str
+) -> (i32, process::Handle) = ::carven::standard::process::spawn;
+
+private import(cpp) const fn start_inherited(
+    program: str,
+    arguments: [String],
+    output: str
+) -> (i32, process::Handle) = ::carven::standard::process::spawn_inherited;
 
 export class Process {
     native: process::Handle,
 
+    // Pipes standard input and output and inherits standard error. Drain output while sending
+    // large inputs to avoid blocking on full pipes.
     const fn spawn(program: str, arguments: [String]) -> Process throw ProcessError =>
         Process::spawn_in(program, arguments, "")?;
 
+    // Uses the pipes of `spawn`. An empty directory inherits the caller's working directory.
     const fn spawn_in(
         program: str,
         arguments: [String],
         directory: str
     ) -> Process throw ProcessError {
-        var result = process::spawn(program, arguments, directory);
-        checked(result.code as i32)?;
-        return { native: (&result).take_process() };
+        let (code, handle) = start(program, arguments, directory);
+        checked(code)?;
+        return { native: &&handle };
     }
 
     // Commands such as compilers inherit stdio and need no pipe-draining task.
     const fn spawn_inherited(program: str, arguments: [String]) -> Process throw ProcessError {
-        var result = process::spawn_inherited(program, arguments, "");
-        checked(result.code as i32)?;
-        return { native: (&result).take_process() };
+        let (code, handle) = start_inherited(program, arguments, "");
+        checked(code)?;
+        return { native: &&handle };
     }
 
+    // Reads the child's standard output. The byte limit must be positive.
     const fn read(self, limit: usize) -> Operation<ReadResult<Vector<u8>>, throw ProcessError> =>
         read_process(self.native, limit);
 
     const fn write_all(self, &&bytes: Vector<u8>) -> Operation<void, throw ProcessError> =>
         write_process(self.native, &&bytes);
 
+    // Signals end of input to a child reading from its standard input pipe.
     const fn close_input(self) throw ProcessError {
         checked(process::close_input(self.native) as i32)?;
     }
 
     const fn wait(self) -> Operation<i32, throw ProcessError> => wait_process(self.native);
 
+    // Requests termination. Await `wait()` to observe the final exit status.
     const fn terminate(self) throw ProcessError {
         checked(process::terminate(self.native) as i32)?;
     }
 }
 
-// An owning set of children. Completion removes one child and returns its
-// previous insertion index, matching the caller's pending-task collection.
+private import(cpp) const fn wait_group(
+    group: process::Group
+) -> (i32, i32, i32) = ::carven::standard::process::group_wait_status;
+
+private const fn group_exit(group: process::Group) -> ProcessExit throw ProcessError {
+    let (code, index, status) = wait_group(group);
+    checked(code)?;
+    return {
+        index: index as usize,
+        status: status
+    };
+}
+
+// Each `wait()` removes a completed child. Its index is the zero-based position in the current
+// list just before removal.
 export class ProcessGroup {
     native: process::Group,
 
@@ -134,41 +195,79 @@ export class ProcessGroup {
         checked(process::group_spawn(self.native, program, arguments) as i32)?;
     }
 
-    const fn wait(self) -> ProcessExit throw ProcessError {
-        let result = process::group_wait(self.native);
-        checked(result.code as i32)?;
-        return {
-            index: result.index as usize,
-            status: result.status as i32
-        };
+    // Redirects standard output to the given file and inherits standard error.
+    const fn spawn_to(self, program: str, arguments: [String], output: str) throw ProcessError {
+        checked(process::group_spawn_to(self.native, program, arguments, output) as i32)?;
     }
+
+    const fn wait(self) -> ProcessExit throw ProcessError => group_exit(self.native)?;
 }
+
+// Internal command scheduling shares the group wait and launch machinery.
+class CommandGroup {
+    native: process::Group,
+
+    const fn new() -> CommandGroup => { native: process::group_new() };
+
+    // Each NAME=value entry overrides the child's inherited environment.
+    const fn spawn_with(
+        self,
+        program: str,
+        arguments: [String],
+        options: RunOptions,
+        variables: [String]
+    ) throw ProcessError {
+        checked(
+            process::group_spawn_with(
+                self.native,
+                program,
+                arguments,
+                options.directory,
+                options.stdout,
+                options.stderr,
+                variables
+            ) as i32
+        )?;
+    }
+
+    const fn wait(self) -> ProcessExit throw ProcessError => group_exit(self.native)?;
+}
+
+private import(cpp) const async fn read_bytes(
+    native: process::Handle,
+    limit: usize
+) -> (i32, bool, Vector<u8>) = ::carven::standard::process::read;
 
 private const async fn read_process(
     native: process::Handle,
     limit: usize
 ) -> ReadResult<Vector<u8>> throw ProcessError {
     assert(limit > 0);
-    let bounded = if limit > 65536 { 65536usize } else { limit };
-    let pending: Operation<process::Result> = process::read(native, bounded);
-    var result = await pending;
-    checked(result.code as i32)?;
-    if result.end as bool => return .End;
-    return .Data((&result).take_bytes() as Vector<u8>);
+    let bounded = limit.min(65536);
+    let (code, end, bytes) = await read_bytes(native, bounded);
+    checked(code)?;
+    if end => return .End;
+    return .Data(&&bytes);
 }
+
+private import(cpp) const async fn write_status(
+    native: process::Handle,
+    &&bytes: Vector<u8>
+) -> i32 = ::carven::standard::process::write;
 
 private const async fn write_process(
     native: process::Handle,
     &&bytes: Vector<u8>
 ) throw ProcessError {
-    let pending: Operation<process::Result> = process::write(native, &&bytes);
-    let result = await pending;
-    checked(result.code as i32)?;
+    checked(await write_status(native, &&bytes))?;
 }
 
+private import(cpp) const async fn wait_status(
+    native: process::Handle
+) -> (i32, i32) = ::carven::standard::process::wait;
+
 private const async fn wait_process(native: process::Handle) -> i32 throw ProcessError {
-    let pending: Operation<process::Result> = process::wait(native);
-    let result = await pending;
-    checked(result.code as i32)?;
-    return result.status as i32;
+    let (code, status) = await wait_status(native);
+    checked(code)?;
+    return status;
 }

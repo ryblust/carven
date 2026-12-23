@@ -1,0 +1,1244 @@
+import .time.clock using monotonic_now;
+import std::ascii using is_digit;
+import std::async using Operation;
+import std::build using BuildProfile;
+import std::build.command using ProfileSelection;
+import std::collections using { ByteDigest, HashMap, HashSet, Lookup }
+import std::compiler.installation using compiler;
+import std::fs using { FileError, join, parent }
+import std::json using { JSONParseError, JSONValue, JSONValueError, encode }
+import std::order using sorted_indices;
+import std::process using { Process, ProcessError, operating_system }
+import std::utf using { TextSliceError, UTF8Error, substring }
+
+// Only `Complete` can rule out a match. `Limited` indicates an exhausted budget.
+export enum Coverage {
+    Complete,
+    Partial,
+    Limited
+}
+
+export enum AnalysisError {
+    Tool(FileError),
+    Process(ProcessError),
+    Exit(i32),
+    Version(u64),
+    Protocol,
+    Unavailable,
+    Stale,
+    Incomplete(Coverage),
+}
+
+// Half-open UTF-8 byte range within the owning module.
+export struct Span {
+    start: usize,
+    end: usize
+}
+
+export struct FailureSite {
+    spelling: String,
+    span: Span
+}
+
+export struct Function {
+    name: String,
+    kind: String,
+    visibility: String,
+    container: String,
+    selection: Span,
+    signature: Span,
+    constant: bool,
+    cpp_import: bool,
+    cpp_export: bool,
+    // True for an explicit failure contract, including an empty one.
+    explicit: bool,
+    failures: Vector<FailureSite>,
+}
+
+export struct ImportSite {
+    path: String,
+    span: Span,
+}
+
+export struct Module {
+    name: String,
+    path: String,
+    digest: String,
+    imports: Vector<String>,
+    // Each span points to the import in the consuming module.
+    consumers: Vector<ImportSite>,
+    targets: Vector<String>,
+    // Only targets listing this file directly as a source or test source.
+    entry_targets: Vector<String>,
+    functions: Vector<Function>,
+}
+
+export struct Snapshot {
+    profile: Lookup<BuildProfile>,
+    root: String,
+    // Use this token for queries until the next scan of the same project.
+    revision: String,
+    coverage: Coverage,
+    issues: Vector<String>,
+    modules: Vector<Module>,
+}
+
+// Both indices refer to Snapshot.modules. The span is the first import in the consumer.
+export struct ImportEdge {
+    consumer: usize,
+    dependency: usize,
+    span: Span,
+}
+
+// Direct changes, their reverse closure, and imports unique to this revision.
+export struct ImpactSide {
+    changed: Vector<usize>,
+    affected: Vector<usize>,
+    edges: Vector<ImportEdge>,
+}
+
+export struct SourceImpact {
+    before: ImpactSide,
+    after: ImpactSide,
+}
+
+private const fn file_index(snapshot: Snapshot) -> HashMap<String, usize> throw AnalysisError {
+    if snapshot.coverage != .Complete => throw .Incomplete(snapshot.coverage);
+    var files = HashMap<String, usize>::new();
+    for index in 0..snapshot.modules.length() {
+        let path = snapshot.modules[index].path;
+        let id = index;
+        if !files.insert(&&path, &&id) => throw .Protocol;
+    }
+    return files;
+}
+
+private const fn marked(flags: [bool]) -> Vector<usize> {
+    var result: Vector<usize> = [];
+    for index in 0..flags.length() {
+        if flags[index] => result.push(index);
+    }
+    return result;
+}
+
+private const fn consumers(
+    snapshot: Snapshot,
+    files: HashMap<String, usize>,
+    &visited: Vector<bool>
+) -> Vector<usize> throw AnalysisError {
+    var queue = marked(visited);
+    var next = 0usize;
+    while next < queue.length() {
+        for site in snapshot.modules[queue[next]].consumers {
+            let id = files.find(site.path);
+            if id == nullptr => throw .Protocol;
+            if !visited[*id] {
+                visited[*id] = true;
+                queue.push(*id);
+            }
+        }
+        next += 1;
+    }
+    return marked(visited);
+}
+
+// Pass paths from a complete snapshot. The result lists the indices of changed
+// modules and their direct and indirect importers in snapshot order.
+export const fn affected_modules(
+    snapshot: Snapshot,
+    paths: [String]
+) -> Vector<usize> throw AnalysisError {
+    if paths.is_empty() && snapshot.coverage == .Complete => return [];
+    let files = file_index(snapshot)?;
+    var visited: Vector<bool> = [];
+    for _ in snapshot.modules {
+        visited.push(false);
+    }
+    for path in paths {
+        let id = files.find(path);
+        if id == nullptr => throw .Stale;
+        visited[*id] = true;
+    }
+    return consumers(snapshot, files, &visited)?;
+}
+
+export struct ReviewPlan {
+    affected: Vector<usize>,
+    entries: Vector<String>,
+}
+
+// Explicit roots retain their order. Append each directly affected source
+// root once, even when it belongs to multiple targets of the same profile.
+export const fn review_plan(
+    snapshot: Snapshot,
+    requested: [String],
+    paths: [String]
+) -> ReviewPlan throw AnalysisError {
+    let affected = affected_modules(snapshot, paths)?;
+    var explicit = HashSet<String>::new();
+    for entry in requested {
+        let path = entry;
+        if !explicit.insert(&&path) => throw .Protocol;
+    }
+    var entries = Vector<String>::from_slice(requested);
+    for index in affected {
+        let item = addressof(snapshot.modules[index]);
+        if !item->entry_targets.is_empty() && !explicit.contains(item->path) =>
+            entries.push(item->path);
+    }
+    return { &&affected, &&entries };
+}
+
+private const fn same_roots(a: [String], b: [String]) -> bool {
+    if a.length() != b.length() => return false;
+    for name in a {
+        if !b.contains(name) => return false;
+    }
+    return true;
+}
+
+private const fn impact_side(
+    snapshot: Snapshot,
+    files: HashMap<String, usize>,
+    other: Snapshot,
+    peers: HashMap<String, usize>
+) -> ImpactSide throw AnalysisError {
+    var changed: Vector<bool> = [];
+    var seen: Vector<usize> = [];
+    var edges: Vector<ImportEdge> = [];
+    for _ in snapshot.modules {
+        changed.push(false);
+        seen.push(~0usize);
+    }
+    // The dependency index marks this round. Suppress both shared edges
+    // and repeated sites without allocating a second graph or hashing pairs.
+    for dependency in 0..snapshot.modules.length() {
+        let file = addressof(snapshot.modules[dependency]);
+        let peer = peers.find(file->path);
+        if peer == nullptr
+            || file->digest != other.modules[*peer].digest
+            || file->name != other.modules[*peer].name
+            || !same_roots(file->entry_targets, other.modules[*peer].entry_targets) =>
+            changed[dependency] = true;
+        if peer != nullptr {
+            for site in other.modules[*peer].consumers {
+                let id = files.find(site.path);
+                if id != nullptr => seen[*id] = dependency;
+            }
+        }
+        for site in file->consumers {
+            let id = files.find(site.path);
+            if id == nullptr => throw .Protocol;
+            if seen[*id] == dependency => continue;
+            seen[*id] = dependency;
+            changed[*id] = true;
+            edges.push({ *id, dependency, site.span });
+        }
+    }
+    let seeds = marked(changed);
+    return {
+        changed: &&seeds,
+        affected: consumers(snapshot, files, &changed)?,
+        edges: &&edges,
+    };
+}
+
+// Compare complete source inventories from the same project and profile.
+// Removed edges belong to before, added edges to after. Never traverse a
+// path composed of edges from different revisions.
+export const fn source_impact(
+    before: Snapshot,
+    after: Snapshot
+) -> SourceImpact throw AnalysisError {
+    let previous = file_index(before)?;
+    let current = file_index(after)?;
+    if before.root != after.root || before.profile != after.profile => throw .Stale;
+    return {
+        before: impact_side(before, previous, after, current)?,
+        after: impact_side(after, current, before, previous)?,
+    };
+}
+
+// Use a module path from the snapshot and a zero-based UTF-8 byte offset.
+export struct Position {
+    path: String,
+    offset: usize,
+    references: bool,
+}
+
+// Lines and columns start at one. Columns count Unicode scalar values.
+export struct Location {
+    path: String,
+    span: Span,
+    line: usize,
+    column: usize,
+}
+
+export struct Inspection {
+    // Present only when the positional query selects a single declaration.
+    name: String,
+    kind: String,
+    visibility: String,
+    coverage: Coverage,
+    error: String,
+    issues: Vector<String>,
+    source_complete: bool,
+    native_callers_excluded: bool,
+    definitions: Vector<Location>,
+    references: Vector<Location>,
+}
+
+export struct Document {
+    path: String,
+    text: String,
+}
+
+// All ranges refer to the unchanged source, even when edited out of order.
+export struct SourceEdit {
+    span: Span,
+    // The original text at the span must match exactly or the edit fails with `Stale`.
+    expected: String,
+    replacement: String,
+}
+
+// Edits in one file must have distinct start offsets and must not overlap.
+export struct FileEdit {
+    original: Document,
+    edits: Vector<SourceEdit>,
+}
+
+export struct EditConflict {
+    path: String,
+    span: Span,
+}
+
+// Produce in-memory overlays only. The caller still has to validate them
+// together against the selected entries in each intended configuration.
+export const fn preview_edits(
+    snapshot: Snapshot,
+    files: [FileEdit]
+) -> Vector<Document> throw AnalysisError + EditConflict {
+    let index = file_index(snapshot)?;
+    var seen = HashSet<usize>::new();
+    var result: Vector<Document> = [];
+    for file in files {
+        let path = file.original.path;
+        let source = file.original.text.as_str();
+        let module = index.find(path);
+        if module == nullptr => throw AnalysisError::Stale;
+        let id = *module;
+        if !seen.insert(&&id) => throw EditConflict { path, { 0, 0 } };
+        var stamp = ByteDigest::new();
+        stamp.update(source.bytes);
+        let (first, second) = stamp.value();
+        if snapshot.modules[*module].digest != f"{first:016x}{second:016x}" =>
+            throw AnalysisError::Stale;
+        var starts: Vector<usize> = [];
+        for edit in file.edits {
+            starts.push(edit.span.start);
+        }
+        var text = String {};
+        var cursor = 0usize;
+        var previous = ~0usize;
+        for i in sorted_indices(starts) {
+            let edit = addressof(file.edits[i]);
+            let start = edit->span.start;
+            let end = edit->span.end;
+            if start < cursor || start == previous => throw EditConflict { path, edit->span };
+            try {
+                if substring(source, start, end)? != edit->expected => throw AnalysisError::Stale;
+                text.append(substring(source, cursor, start)?);
+            } catch {
+                TextSliceError(_) => throw EditConflict { path, edit->span },
+                _ => rethrow,
+            }
+            text.append(edit->replacement);
+            previous = start;
+            cursor = end;
+        }
+        text.append(str::from_utf8_unchecked(source.bytes.slice(cursor, source.byte_length())));
+        result.push({ path, &&text });
+    }
+    return result;
+}
+
+export struct CallSite {
+    path: String,
+    span: Span,
+}
+
+export struct Diagnostic {
+    entry: String,
+    // Innermost first, when execution stopped at a required operation.
+    calls: Vector<CallSite>,
+    path: String,
+    span: Lookup<Span>,
+    code: String,
+    message: String,
+}
+
+export struct FieldReads {
+    complete: bool,
+    native: bool,
+    sites: Vector<CallSite>,
+}
+
+export struct Diagnostics {
+    field_reads: Lookup<FieldReads>,
+    coverage: Coverage,
+    // One row per requested entry, in request order. Indices refer to
+    // Snapshot.modules in this revision. Only Complete proves absence.
+    reached: Vector<Vector<usize>>,
+    issues: Vector<Diagnostic>,
+    // Execution requirements the observation host could not satisfy.
+    unavailable: Vector<Diagnostic>,
+}
+
+// Stable within one toolchain. A use can be a direct call, a function value
+// or a closure. The latter two do not prove that the target was called.
+export struct BoundUse {
+    target: String,
+    kind: String,
+    span: Span,
+}
+
+// A checked sequence length or text byte length compared to an integer
+// literal, in either operand order. Spans belong to the enclosing function's file.
+export struct SizeComparison {
+    span: Span,
+    receiver: Span,
+    bytes: bool,
+    equal: bool,
+    value: u64,
+}
+
+// Only methods with a checked intrinsic receiver contract appear here.
+export struct BoundMethod {
+    span: Span,
+    receiver: Span,
+    name: String,
+    writable: bool,
+}
+
+// No target was proved. For a body without source the span identifies
+// the declaration, not an invented call inside its implementation.
+export struct UnresolvedUse {
+    kind: String,
+    span: Span,
+}
+
+// Identify a checked function instance by its entry and identity together.
+export struct BoundFunction {
+    entry: String,
+    path: String,
+    name: String,
+    selection: Span,
+    identity: String,
+    signature: String,
+    source: String,
+    constants: String,
+    layouts: String,
+    uses: Vector<BoundUse>,
+    sizes: Vector<SizeComparison>,
+    methods: Vector<BoundMethod>,
+    unresolved: usize,
+    unresolved_sites: Vector<UnresolvedUse>,
+}
+
+export struct SemanticReview {
+    root: String,
+    profile: Lookup<BuildProfile>,
+    entries: Vector<String>,
+    diagnostics: Diagnostics,
+    functions: Vector<BoundFunction>,
+}
+
+// A changed declaration's bytes alone do not establish a change to its
+// checked signature or bindings. All indices address this side's functions.
+export struct FunctionChange {
+    index: usize,
+    edited: bool,
+    signature: bool,
+    bindings: bool,
+    constants: bool,
+    layouts: bool,
+}
+
+// `user` and `target` index this revision’s functions. `site` indexes the user’s `uses`.
+export struct AffectedUse {
+    user: usize,
+    target: usize,
+    site: usize,
+}
+
+export struct FunctionImpact {
+    unique: Vector<usize>,
+    changes: Vector<FunctionChange>,
+    uses: Vector<AffectedUse>,
+    affected: Vector<usize>,
+    unresolved: Vector<usize>,
+}
+
+export struct SemanticImpact {
+    before: FunctionImpact,
+    after: FunctionImpact,
+}
+
+private const fn instance_index(
+    review: SemanticReview
+) -> HashMap<(String, String), usize> throw AnalysisError {
+    if review.diagnostics.coverage != .Complete => throw .Incomplete(review.diagnostics.coverage);
+    if !review.diagnostics.issues.is_empty() || !review.diagnostics.unavailable.is_empty() =>
+        throw .Incomplete(.Partial);
+    var result = HashMap<(String, String), usize>::new();
+    for i in 0..review.functions.length() {
+        let item = addressof(review.functions[i]);
+        let key = (item->entry, item->identity);
+        let id = i;
+        if !result.insert(&&key, &&id) => throw .Protocol;
+    }
+    return result;
+}
+
+private const fn same_unknowns(a: [UnresolvedUse], b: [UnresolvedUse]) -> bool {
+    if a.length() != b.length() => return false;
+    for i in 0..a.length() {
+        if a[i].kind != b[i].kind => return false;
+    }
+    return true;
+}
+
+private const fn same_targets(a: [BoundUse], b: [BoundUse]) -> bool {
+    if a.length() != b.length() => return false;
+    for i in 0..a.length() {
+        if a[i].kind != b[i].kind || a[i].target != b[i].target => return false;
+    }
+    return true;
+}
+
+private const fn function_impact(
+    functions: [BoundFunction],
+    local: HashMap<(String, String), usize>,
+    other: [BoundFunction],
+    peers: HashMap<(String, String), usize>
+) -> FunctionImpact {
+    var users: Vector<Vector<(usize, usize)>> = [];
+    var seen: Vector<bool> = [];
+    for _ in functions {
+        users.push([]);
+        seen.push(false);
+    }
+    var result = FunctionImpact {};
+    for i in 0..functions.length() {
+        let item = addressof(functions[i]);
+        for site in 0..item->uses.length() {
+            let id = local.find((item->entry, item->uses[site].target));
+            if id != nullptr => users[*id].push((i, site));
+        }
+        if item->unresolved != 0 => result.unresolved.push(i);
+        let peer = peers.find((item->entry, item->identity));
+        if peer == nullptr {
+            result.unique.push(i);
+        } else {
+            let prior = addressof(other[*peer]);
+            let edited = prior->source != item->source || prior->path != item->path;
+            let signature = prior->signature != item->signature;
+            let targets = prior->unresolved != item->unresolved
+                || !same_targets(prior->uses, item->uses)
+                || !same_unknowns(prior->unresolved_sites, item->unresolved_sites);
+            let constants = prior->constants != item->constants;
+            let layouts = prior->layouts != item->layouts;
+            if !edited && !signature && !targets && !constants && !layouts => continue;
+            result.changes.push({ i, edited, signature, targets, constants, layouts });
+        }
+        seen[i] = true;
+        if peer != nullptr => result.affected.push(i);
+    }
+    // An instance present on one side only may simply have gone out of
+    // scope. Follow its uses, but keep it separate from matched callers.
+    var next = 0usize;
+    while next < result.unique.length() + result.affected.length() {
+        let target = if next < result.unique.length() { result.unique[next] }
+        else { result.affected[next - result.unique.length()] };
+        for (user, site) in users[target] {
+            result.uses.push({ user, target, site });
+            if !seen[user] {
+                seen[user] = true;
+                result.affected.push(user);
+            }
+        }
+        next += 1;
+    }
+    return result;
+}
+
+// Compare the same entries and profile across two revisions of a project. Both checks
+// must be complete and free of diagnostics. Unresolved calls remain separate.
+export const fn semantic_impact(
+    before: SemanticReview,
+    after: SemanticReview
+) -> SemanticImpact throw AnalysisError {
+    if before.root != after.root
+        || before.profile != after.profile
+        || !same_roots(before.entries, after.entries) =>
+        throw .Stale;
+    let previous = instance_index(before)?;
+    let current = instance_index(after)?;
+    return {
+        before: function_impact(before.functions, previous, after.functions, current),
+        after: function_impact(after.functions, current, before.functions, previous),
+    };
+}
+
+// Public names are identified by module, container, kind and name.
+// An empty path means the compiler supplies the declaration.
+export struct PublicDeclaration {
+    documentation: String,
+    module: String,
+    container: String,
+    name: String,
+    kind: String,
+    signature: String,
+    // A count of zero means an empty failure list. A value of -1 means no count is available.
+    declared_failures: i32,
+    default_available: bool,
+    // Zero-based position of a public source field or enum case within its container, otherwise -1.
+    ordinal: i32,
+    path: String,
+    selection: Span,
+}
+
+export struct DiagnosticRule {
+    code: String,
+    title: String,
+    category: String,
+}
+
+export struct StandardLibrary {
+    diagnostics: Vector<DiagnosticRule>,
+    identity: String,
+    coverage: Coverage,
+    issues: Vector<String>,
+    declarations: Vector<PublicDeclaration>,
+}
+
+private const version = 15u64;
+private const reply_limit = 64usize * 1024 * 1024;
+
+// Only the canonical single Content-Length header produced by the companion is accepted.
+private const fn body_start(bytes: [u8]) -> (usize, usize) throw AnalysisError {
+    const prefix = "Content-Length: ";
+    if bytes.length() <= prefix.byte_length() => return (0, 0);
+    for i in 0..prefix.byte_length() {
+        if bytes[i] != prefix.bytes[i] => throw .Protocol;
+    }
+    var length = 0usize;
+    var i = prefix.byte_length();
+    while i < bytes.length() && bytes[i] != 13 {
+        if i >= 32 || !is_digit(bytes[i]) => throw .Protocol;
+        length = length * 10 + (bytes[i] - 48) as usize;
+        if length > reply_limit => throw .Incomplete(.Limited);
+        i += 1;
+    }
+    if bytes.length() < i + 4 => return (0, 0);
+    if length == 0 || bytes[i+1] != 10 || bytes[i+2] != 13 || bytes[i+3] != 10 => throw .Protocol;
+    return (i + 4, length);
+}
+
+private const async fn exchange(
+    child: Process,
+    id: u64,
+    &&request: JSONValue
+) -> JSONValue throw AnalysisError {
+    try {
+        var packet = &&request;
+        packet.set("version", JSONValue::unsigned_integer(version))?;
+        packet.set("id", JSONValue::unsigned_integer(id))?;
+        let text = packet.to_json()?;
+        if text.byte_length() > 16*1024*1024 => throw .Incomplete(.Limited);
+        let frame = f"Content-Length: {text.byte_length()}\r\n\r\n{text}";
+        await child.write_all(Vector<u8>::from_slice(frame.bytes))?;
+        var bytes: Vector<u8> = [];
+        var start = 0usize;
+        var size = 0usize;
+        while start == 0 || bytes.length() < start + size {
+            match await child.read(65536)? {
+                .End => throw .Protocol,
+                .Data(part) => bytes.append(part),
+            }
+            if start == 0 {
+                let (offset, length) = body_start(bytes)?;
+                start = offset;
+                size = length;
+            }
+        }
+        if bytes.length() != start + size => throw .Protocol;
+        let result = JSONValue::parse_bytes(bytes.slice(start, start + size))?;
+        let actual = result.get_u64("version")?;
+        if actual != version => throw .Version(actual);
+        if result.get_u64("id")? != id => throw .Protocol;
+        match result.get_str("state")? {
+            "stale" => throw .Stale,
+            "duplicate" | "invalid" => throw .Protocol,
+            "version" => throw .Version(actual),
+            "unavailable" => throw .Unavailable,
+            "limited" => throw .Incomplete(.Limited),
+            "complete" | "partial" => return result,
+            _ => throw .Protocol,
+        }
+    } catch {
+        ProcessError(error) => throw .Process(error),
+        UTF8Error(_) | JSONParseError(_) | JSONValueError(_) => throw .Protocol,
+    }
+}
+
+private const fn state(row: JSONValue) -> Coverage throw JSONValueError =>
+    match row.get_str("state")? {
+        "complete" => .Complete,
+        "partial" => .Partial,
+        "limited" => .Limited,
+        _ => throw .MissingKey,
+    };
+
+private const fn strings(row: JSONValue, key: str) -> Vector<String> throw JSONValueError {
+    var values: Vector<String> = [];
+    for text in row.elements_at(key)? {
+        values.push(text.as_string()?);
+    }
+    return values;
+}
+
+private const fn span(row: JSONValue) -> Span throw JSONValueError => {
+    start: row.get_u64("start")? as usize,
+    end: row.get_u64("end")? as usize,
+};
+
+private const fn location(row: JSONValue) -> Location throw JSONValueError => {
+    path: row.get_string("path")?,
+    span: span(row)?,
+    line: row.get_u64("line")? as usize,
+    column: row.get_u64("column")? as usize,
+};
+
+private const fn function(row: JSONValue) -> Function throw JSONValueError {
+    var failures: Vector<FailureSite> = [];
+    for failure in row.elements_at("failures")? {
+        failures.push({ failure.get_string("spelling")?, span(failure.get("span")?)? });
+    }
+    return {
+        name: row.get_string("name")?,
+        kind: row.get_string("kind")?,
+        visibility: row.get_string("visibility")?,
+        container: row.get_string("container")?,
+        selection: span(row.get("selection")?)?,
+        signature: span(row.get("signature")?)?,
+        constant: row.get_bool("constant")?,
+        cpp_import: row.get_bool("cpp_import")?,
+        cpp_export: row.get_bool("cpp_export")?,
+        explicit: row.get_bool("explicit")?,
+        failures: &&failures,
+    };
+}
+
+private const async fn standard_library(
+    child: Process,
+    id: u64,
+    work: usize
+) -> StandardLibrary throw AnalysisError {
+    try {
+        var request = JSONValue::object();
+        request.set("standard", JSONValue::boolean(true))?;
+        request.set("work", JSONValue::unsigned_integer(work as u64))?;
+        let result = await exchange(child, id, &&request)?;
+        let rows = result.elements_at("declarations")?;
+        var diagnostics: Vector<DiagnosticRule> = [];
+        for rule in result.elements_at("diagnostics")? {
+            diagnostics.push(
+                {
+                    rule.get_string("code")?,
+                    rule.get_string("title")?,
+                    rule.get_string("category")?
+                }
+            );
+        }
+        var declarations = Vector<PublicDeclaration>::with_capacity(rows.length());
+        for row in rows {
+            declarations.push({
+                documentation: row.get_string("documentation")?,
+                module: row.get_string("module")?,
+                container: row.get_string("container")?,
+                name: row.get_string("name")?,
+                kind: row.get_string("kind")?,
+                signature: row.get_string("signature")?,
+                declared_failures: row.get_i64("declared_failures")? as i32,
+                default_available: row.get_bool("default_available")?,
+                ordinal: row.get_i64("ordinal")? as i32,
+                path: row.get_string("path")?,
+                selection: span(row.get("selection")?)?,
+            });
+        }
+        return {
+            identity: result.get_string("identity")?,
+            coverage: state(result)?,
+            issues: strings(result, "issues")?,
+            declarations: &&declarations,
+            diagnostics: &&diagnostics,
+        };
+    } catch {
+        JSONValueError(_) => throw .Protocol,
+    }
+}
+
+private const async fn snapshot(
+    child: Process,
+    id: u64,
+    selection: ProfileSelection,
+    &&documents: Vector<Document>,
+    work: usize
+) -> Snapshot throw AnalysisError {
+    try {
+        var request = JSONValue::object();
+        request.set("work", JSONValue::unsigned_integer(work as u64))?;
+        if !documents.is_empty() => request.set("overlays", encode(documents)?)?;
+        match selection {
+            .Project => {},
+            .Override(profile) => request.set("release", JSONValue::boolean(profile == .Release))?,
+        }
+        let result = await exchange(child, id, &&request)?;
+        var modules: Vector<Module> = [];
+        for row in result.elements_at("modules")? {
+            var functions: Vector<Function> = [];
+            for item in row.elements_at("functions")? {
+                functions.push(function(item)?);
+            }
+            var consumers: Vector<ImportSite> = [];
+            for site in row.elements_at("consumers")? {
+                consumers.push({ site.get_string("path")?, span(site.get("span")?)? });
+            }
+            modules.push({
+                consumers: &&consumers,
+                name: row.get_string("module")?,
+                path: row.get_string("path")?,
+                digest: row.get_string("digest")?,
+                imports: strings(row, "imports")?,
+                targets: strings(row, "targets")?,
+                entry_targets: strings(row, "entry_targets")?,
+                functions: &&functions,
+            });
+        }
+        var profile: Lookup<BuildProfile> = .Missing;
+        if result.has("release")? {
+            let release = result.get_bool("release")?;
+            profile = .Found(if release { BuildProfile::Release } else { BuildProfile::Debug });
+        }
+        return {
+            profile: profile,
+            root: result.get_string("root")?,
+            revision: result.get_string("revision")?,
+            coverage: state(result)?,
+            issues: strings(result, "issues")?,
+            modules: &&modules,
+        };
+    } catch {
+        JSONValueError(_) => throw .Protocol,
+    }
+}
+
+private const async fn inspect_batch(
+    child: Process,
+    id: u64,
+    &&revision: String,
+    &&positions: Vector<Position>,
+    work: usize
+) -> Vector<Inspection> throw AnalysisError {
+    try {
+        var request = JSONValue::object();
+        request.set("work", JSONValue::unsigned_integer(work as u64))?;
+        request.set("revision", JSONValue::string(revision))?;
+        request.set("positions", encode(positions)?)?;
+        let result = await exchange(child, id, &&request)?;
+        if result.get_str("revision")? != revision => throw .Stale;
+        let rows = result.elements_at("items")?;
+        if rows.length() != positions.length() => throw .Protocol;
+        var reports: Vector<Inspection> = [];
+        for row in rows {
+            var report = Inspection {
+                coverage: state(row)?,
+                error: row.get_string("error")?,
+                source_complete: row.get_bool("source_complete")?,
+                native_callers_excluded: row.get_bool("native_callers_excluded")?,
+                issues: strings(row, "issues")?,
+                ...
+            };
+            let items = row.elements_at("items")?;
+            if items.length() == 1 {
+                report.name = items[0].get_string("name")?;
+                report.kind = items[0].get_string("kind")?;
+                report.visibility = items[0].get_string("visibility")?;
+            }
+            for item in items {
+                report.definitions.push(location(item.get("location")?)?);
+            }
+            for site in row.elements_at("references")? {
+                report.references.push(location(site)?);
+            }
+            reports.push(&&report);
+        }
+        return reports;
+    } catch {
+        JSONValueError(_) => throw .Protocol,
+    }
+}
+
+private const fn diagnostics(
+    result: JSONValue,
+    key: str
+) -> Vector<Diagnostic> throw JSONValueError {
+    var issues: Vector<Diagnostic> = [];
+    for issue in result.elements_at(key)? {
+        var calls: Vector<CallSite> = [];
+        if issue.has("calls")? {
+            for call in issue.elements_at("calls")? {
+                calls.push({ call.get_string("path")?, span(call.get("span")?)? });
+            }
+        }
+        issues.push({
+            entry: issue.get_string("entry")?,
+            calls: &&calls,
+            path: issue.get_string("path")?,
+            span: if issue.has("byte_span")? { .Found(
+                    span(issue.get("byte_span")?)?
+                ) } else { .Missing },
+            code: if issue.has("code")? { issue.get_string("code")? } else { "" },
+            message: issue.get_string("message")?,
+        });
+    }
+    return issues;
+}
+
+private const fn bound_functions(result: JSONValue) -> Vector<BoundFunction> throw JSONValueError {
+    var functions: Vector<BoundFunction> = [];
+    for row in result.elements_at("functions")? {
+        var uses: Vector<BoundUse> = [];
+        for use in row.elements_at("uses")? {
+            uses.push({
+                target: use.get_string("target")?,
+                kind: use.get_string("kind")?,
+                span: span(use.get("span")?)?,
+            });
+        }
+        var unresolved: Vector<UnresolvedUse> = [];
+        for site in row.elements_at("unresolved_sites")? {
+            unresolved.push({ site.get_string("kind")?, span(site.get("span")?)? });
+        }
+        var sizes: Vector<SizeComparison> = [];
+        for size in row.elements_at("sizes")? {
+            sizes.push(
+                {
+                    span(size.get("span")?)?,
+                    span(size.get("receiver")?)?,
+                    size.get_bool("bytes")?,
+                    size.get_bool("equal")?,
+                    size.get_u64("value")?,
+                }
+            );
+        }
+        var methods: Vector<BoundMethod> = [];
+        for method in row.elements_at("methods")? {
+            methods.push(
+                {
+                    span(method.get("span")?)?,
+                    span(method.get("receiver")?)?,
+                    method.get_string("name")?,
+                    method.get_bool("writable")?,
+                }
+            );
+        }
+        functions.push({
+            entry: row.get_string("entry")?,
+            path: row.get_string("path")?,
+            name: row.get_string("name")?,
+            selection: span(row.get("selection")?)?,
+            identity: row.get_string("identity")?,
+            signature: row.get_string("signature")?,
+            source: row.get_string("source")?,
+            constants: row.get_string("constants")?,
+            layouts: row.get_string("layouts")?,
+            uses: &&uses,
+            sizes: &&sizes,
+            methods: &&methods,
+            unresolved: unresolved.length(),
+            unresolved_sites: &&unresolved,
+        });
+    }
+    return functions;
+}
+
+private enum ReviewScope {
+    Entries,
+    Field(String, usize),
+    Trace(String, Lookup<BuildProfile>, Coverage),
+}
+
+private const async fn review(
+    child: Process,
+    id: u64,
+    &&revision: String,
+    &&entries: Vector<String>,
+    &&documents: Vector<Document>,
+    work: usize,
+    &&scope: ReviewScope
+) -> SemanticReview throw AnalysisError {
+    var result_scope = SemanticReview {};
+    let trace = match scope {
+        .Trace(root, profile, coverage) => {
+            if coverage != .Complete => throw .Incomplete(coverage);
+            result_scope.root = root;
+            result_scope.profile = profile;
+            true
+        },
+        _ => false,
+    };
+    try {
+        var request = JSONValue::object();
+        request.set("work", JSONValue::unsigned_integer(work as u64))?;
+        request.set("revision", JSONValue::string(revision))?;
+        if trace => request.set("trace", JSONValue::boolean(true))?;
+        match scope {
+            .Field(path, offset) => {
+                var field = JSONValue::object();
+                field.set("path", JSONValue::string(path))?;
+                field.set("offset", JSONValue::unsigned_integer(offset as u64))?;
+                request.set("field", &&field)?;
+            },
+            _ => {},
+        }
+        request.set("entries", encode(entries)?)?;
+        request.set("documents", encode(documents)?)?;
+        let result = await exchange(child, id, &&request)?;
+        if result.get_str("revision")? != revision => throw .Stale;
+        var reached: Vector<Vector<usize>> = [];
+        for row in result.elements_at("reached")? {
+            var ids: Vector<usize> = [];
+            for id in row.elements()? {
+                ids.push(id.as_u64()? as usize);
+            }
+            reached.push(&&ids);
+        }
+        if reached.length() != entries.length() => throw .Protocol;
+        let reads: Lookup<FieldReads> = match scope {
+            .Field(_,_) => {
+                var sites: Vector<CallSite> = [];
+                for row in result.elements_at("field_reads")? {
+                    sites.push({ row.get_string("path")?, span(row.get("span")?)? });
+                }
+                .Found(
+                    {
+                        result.get_bool("field_complete")?,
+                        result.get_bool("field_native")?,
+                        &&sites
+                    }
+                )
+            },
+            _ => .Missing,
+        };
+        let checked = Diagnostics {
+            field_reads: &&reads,
+            coverage: state(result)?,
+            reached: &&reached,
+            issues: diagnostics(result, "issues")?,
+            unavailable: diagnostics(result, "unavailable")?,
+        };
+        result_scope.entries = &&entries;
+        result_scope.diagnostics = &&checked;
+        if trace => result_scope.functions = bound_functions(result)?;
+        return result_scope;
+    } catch {
+        JSONValueError(_) => throw .Protocol,
+    }
+}
+
+private const async fn validate_sources(
+    child: Process,
+    id: u64,
+    &&revision: String,
+    &&entries: Vector<String>,
+    &&documents: Vector<Document>,
+    work: usize,
+    &&scope: ReviewScope
+) -> Diagnostics throw AnalysisError {
+    let result = await review(child, id, &&revision, &&entries, &&documents, work, &&scope)?;
+    return (&&result).diagnostics;
+}
+
+private const async fn finish(child: Process, abort: bool) throw AnalysisError {
+    try {
+        if abort => child.terminate()?;
+        else => child.close_input()?;
+        let code = await child.wait()?;
+        if !abort && code != 0 => throw .Exit(code);
+    } catch {
+        ProcessError(error) => throw .Process(error),
+    }
+}
+
+// Each project uses one analyzer process. Await each batch before starting the next.
+// The `work` budget limits analysis steps per request.
+export class Project {
+    child: Process,
+    sequence: u64,
+
+    const fn open(directory: str) -> Project throw AnalysisError {
+        try {
+            let name = if operating_system() == .Windows { "carven-analyzer.exe" } else { "carven-analyzer" };
+            let analyzer = join(parent(compiler()?), name);
+            return {
+                child: Process::spawn_in(analyzer, ["--analysis"], directory)?,
+                sequence: monotonic_now() as u64
+            };
+        } catch {
+            FileError(error) => throw .Tool(error),
+            ProcessError(error) => throw .Process(error),
+        }
+    }
+
+    // Read public source and compiler declarations from the companion SDK.
+    // This does not load the project or invalidate an existing scan.
+    const fn standard(&self, work: usize) -> Operation<StandardLibrary, throw AnalysisError> {
+        self.sequence += 1;
+        return standard_library(self.child, self.sequence, work);
+    }
+
+    // Refresh the directory and explicit function contracts in one request.
+    const fn scan(&self, work: usize) -> Operation<Snapshot, throw AnalysisError> {
+        self.sequence += 1;
+        return snapshot(self.child, self.sequence, .Project, [], work);
+    }
+
+    // Resolve the requested configuration and invalidate all previous revisions.
+    const fn scan_profile(
+        &self,
+        profile: BuildProfile,
+        work: usize
+    ) -> Operation<Snapshot, throw AnalysisError> =>
+        self.scan_documents(profile, [], work);
+
+    // Base this revision on unsaved sources. Each path must already belong
+    // to the project inventory. A later scan replaces the entire overlay set.
+    const fn scan_documents(
+        &self,
+        profile: BuildProfile,
+        &&documents: Vector<Document>,
+        work: usize
+    ) -> Operation<Snapshot, throw AnalysisError> {
+        self.sequence += 1;
+        return snapshot(self.child, self.sequence, .Override(profile), &&documents, work);
+    }
+
+    // One response per position, in input order. Each carries its own coverage.
+    const fn inspect(
+        &self,
+        revision: String,
+        &&positions: Vector<Position>,
+        work: usize
+    ) -> Operation<Vector<Inspection>, throw AnalysisError> {
+        self.sequence += 1;
+        let stamp = revision;
+        return inspect_batch(self.child, self.sequence, &&stamp, &&positions, work);
+    }
+
+    // Observe reflection reads while checking the entries at this revision.
+    // The field position is its declaration, not the use that led to it.
+    const fn review_field(
+        &self,
+        revision: String,
+        &&entries: Vector<String>,
+        declaration: Location,
+        work: usize
+    ) -> Operation<Diagnostics, throw AnalysisError> {
+        self.sequence += 1;
+        let stamp = revision;
+        return validate_sources(
+            self.child,
+            self.sequence,
+            &&stamp,
+            &&entries,
+            [],
+            work,
+            .Field(declaration.path, declaration.span.start)
+        );
+    }
+
+    // Check one proposed source and its imports. The scan and disk stay unchanged.
+    const fn diagnose(
+        &self,
+        revision: String,
+        &&document: Document,
+        work: usize
+    ) -> Operation<Diagnostics, throw AnalysisError> {
+        let entry = document.path;
+        var changes: Vector<Document> = [];
+        changes.push(&&document);
+        return self.validate(revision, entry, &&changes, work);
+    }
+
+    // Validate an entry with simultaneous in-memory replacements. Unused edits
+    // prevent complete coverage. An empty batch checks the scanned sources.
+    const fn validate(
+        &self,
+        revision: String,
+        entry: String,
+        &&documents: Vector<Document>,
+        work: usize
+    ) -> Operation<Diagnostics, throw AnalysisError> =>
+        self.validate_entries(revision, [entry], &&documents, work);
+
+    // All entries see the same replacements. Every edit must be reached at least once.
+    const fn validate_entries(
+        &self,
+        revision: String,
+        &&entries: Vector<String>,
+        &&documents: Vector<Document>,
+        work: usize
+    ) -> Operation<Diagnostics, throw AnalysisError> {
+        self.sequence += 1;
+        let stamp = revision;
+        return validate_sources(
+            self.child,
+            self.sequence,
+            &&stamp,
+            &&entries,
+            &&documents,
+            work,
+            .Entries
+        );
+    }
+
+    // Validate one batch and retain the selected instances and direct uses from
+    // this same check. Save the result before scanning another revision.
+    const fn trace_entries(
+        &self,
+        scan: Snapshot,
+        &&entries: Vector<String>,
+        &&documents: Vector<Document>,
+        work: usize
+    ) -> Operation<SemanticReview, throw AnalysisError> {
+        self.sequence += 1;
+        let stamp = scan.revision;
+        return review(
+            self.child,
+            self.sequence,
+            &&stamp,
+            &&entries,
+            &&documents,
+            work,
+            .Trace(scan.root, scan.profile, scan.coverage)
+        );
+    }
+
+    // Await a normal shutdown after the last request. Use `abort` after cancellation.
+    const fn close(self) -> Operation<void, throw AnalysisError> => finish(self.child, false);
+
+    // After cancelling an in-flight operation, discard its stream and reap the child.
+    const fn abort(self) -> Operation<void, throw AnalysisError> => finish(self.child, true);
+}

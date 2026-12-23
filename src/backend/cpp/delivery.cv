@@ -1,0 +1,222 @@
+import .application using emit_call;
+import .context using { BodyView, has_transport }
+import .exits using { ScopeExits, accepts_box }
+import .output using BodyOutput;
+import .spelling using { indent, return_keyword }
+import .value using { ValueEmitter, ValueTransport, write_snapshot }
+import backend.lowering.initialization using MaterializedValue;
+import semantic.program.model using { CheckedOperand, ValueID }
+import semantic.type.canonical using TypeID;
+
+// Place the checked value in its scope and forward any nonlocal result.
+const fn materialize(
+    values: ValueEmitter,
+    &exits: ScopeExits,
+    &output: BodyOutput,
+    context: BodyView,
+    operand: CheckedOperand,
+    temporary: usize,
+    depth: usize
+) -> MaterializedValue {
+    if !output.emitting_success {
+        match context.expressions[operand.value.index].kind {
+            .Call(.Instance(target), _) if !context.expressions[operand.value.index].dispatch
+                && values.can_call_success(context, target) => {
+                indent(&output.text, depth);
+                output.text.append_format(f"auto t{temporary} = ");
+                emit_call(values, &output, context, operand.value, .Instance(target), .Success);
+                output.text.append(";\n");
+                return .Owned(temporary);
+            },
+            _ => {},
+        }
+    }
+    let transport = values.transport(context, operand.value);
+    let type = context.expressions[operand.value.index].value_type;
+    match transport {
+        .Plain => return values.write_bound_value(&output, context, operand, temporary, depth),
+        // A synchronous unit carrier with an empty failure set has no payload to destroy.
+        .Outcome(failures, true, _) if failures.is_empty() && values.unit_type(type) => {
+            indent(&output.text, depth);
+            output.text.append("if (");
+            values.raw_value(&output, context, operand.value);
+            stopped_branch(&exits, &output.text, context, depth);
+            return .Unit;
+        },
+        _ => {},
+    }
+    indent(&output.text, depth);
+    // Stop and cancellation only observe the carrier. A failure arm or a
+    // consumer moving the success value needs writable storage.
+    let observe = match transport {
+        .Completion(failures) | .Outcome(failures, _, _) => failures.is_empty(),
+        _ => false,
+    };
+    let start = output.text.byte_length();
+    if observe => output.text.append("const ");
+    output.text.append_format(f"auto t{temporary} = ");
+    values.raw_value(&output, context, operand.value);
+    output.text.append(";\n");
+    if observe {
+        output.slots.record(temporary, start, start, output.text.byte_length(), String {});
+        output.slots.borrowed(temporary);
+    }
+    check_transport(values, &exits, &output, context, transport, temporary, depth);
+    return if values.unit_type(type) { .Unit } else { .Success(temporary) };
+}
+
+private const fn stopped_branch(
+    &exits: ScopeExits,
+    &text: String,
+    context: BodyView,
+    depth: usize
+) {
+    text.append(".is_stopped()) {\n");
+    exits.stopped(&text, context.asynchronous, context.exit, depth + 1);
+    indent(&text, depth);
+    text.append("}\n");
+}
+
+// A cold await and an embedded activation deliver the same checked completion.
+const fn check_transport(
+    values: ValueEmitter,
+    &exits: ScopeExits,
+    &output: BodyOutput,
+    context: BodyView,
+    transport: ValueTransport,
+    temporary: usize,
+    depth: usize
+) {
+    var intrinsic_failures: [TypeID; 1] = {};
+    let (failures, stops_test, completion, fresh): ([TypeID], bool, bool, bool) = match transport {
+        .Failure(failure) => {
+            intrinsic_failures[0] = failure;
+            (intrinsic_failures, false, false, false)
+        },
+        .Outcome(failures, stops, source) => (failures, stops, false, source),
+        .Completion(failures) => (failures, true, true, false),
+        .Plain => ([], false, false, false),
+    };
+    if completion => exits.observe_cancellation(&output.text, temporary, depth);
+    if stops_test {
+        indent(&output.text, depth);
+        output.text.append_format(f"if (t{temporary}");
+        stopped_branch(&exits, &output.text, context, depth);
+    }
+    for failure in failures {
+        indent(&output.text, depth);
+        let boxed = fresh
+            && values.transferable_payload(failure)
+            && accepts_box(exits.propagation_target(), context.asynchronous);
+        let query = if boxed { "failure_box_if" } else { "failure_if" };
+        let payload = f"cv_failure_payload{temporary}";
+        output.text.append_format(f"if (auto* {payload} = t{temporary}.{query}<");
+        values.write_type(&output.text, failure);
+        output.text.append(">()) {\n");
+        exits.deliver_failure(
+            &output.text,
+            context.asynchronous,
+            exits.propagation_target(),
+            values.failure_operand(failure, payload, boxed),
+            depth + 1
+        );
+        indent(&output.text, depth);
+        output.text.append("}\n");
+    }
+}
+
+private const fn write_success(
+    values: ValueEmitter,
+    &exits: ScopeExits,
+    &output: BodyOutput,
+    context: BodyView,
+    value: ValueID,
+    place: bool
+) {
+    if place {
+        output.text.append("::carven::runtime::execution::detail::SuccessFactory{[&]() -> ");
+    } else {
+        exits.emit_result(&output.text, "cv_result::success_from([&]() -> ");
+    }
+    values.write_type(&output.text, context.result);
+    output.text.append(" {");
+    if !values.return_body(&output, context, value, context.result, .Factory) {
+        output.text.append(" return ");
+        if !values.write_prepared_snapshot(&output, context, value, context.result) =>
+            values.deliver_result(&output, context, value);
+        output.text.append("; ");
+    }
+    output.text.append(if place { "}}" } else { "})" });
+}
+
+// An async result with active children must be stored before closing them.
+const fn return_with_children(
+    values: ValueEmitter,
+    &exits: ScopeExits,
+    &output: BodyOutput,
+    context: BodyView,
+    value: ValueID,
+    result: usize,
+    depth: usize
+) {
+    indent(&output.text, depth);
+    output.text.append_format(f"auto cv_return{result} = ");
+    write_success(values, &exits, &output, context, value, false);
+    output.text.append(";\n");
+    exits.close_children(&output.text, 0, false, depth);
+    indent(&output.text, depth);
+    output.text.append_format(f"co_return ::std::move(cv_return{result});\n");
+}
+
+// Complete a return after its operand has been prepared in the source scope.
+const fn return_prepared(
+    values: ValueEmitter,
+    &exits: ScopeExits,
+    &output: BodyOutput,
+    context: BodyView,
+    value: ValueID,
+    first_local: usize,
+    depth: usize
+) {
+    let transported = has_transport(context);
+    if values.unit_type(context.result) {
+        values.discard_result(&output, context, value, depth);
+        if context.asynchronous => exits.close_children(&output.text, 0, false, depth);
+        indent(&output.text, depth);
+        if transported {
+            return_keyword(&output.text, context.asynchronous);
+            exits.emit_result(&output.text, "cv_result::success();\n");
+        } else => output.text.append("return;\n");
+        return;
+    }
+    // An arm or loop body ending in return owns its operands just as the
+    // outer body does. Active exits and temporary backing still need isolation.
+    if !transported
+        && exits.allows_direct_return()
+        && values.return_body(&output, context, value, context.result, .Function(depth)) =>
+        return;
+    indent(&output.text, depth);
+    return_keyword(&output.text, context.asynchronous);
+    if !transported {
+        values.write_plain_return(&output, context, value, first_local);
+    } else {
+        match values.scalar_success(context, value) {
+            .Found(prepared) => {
+                exits.emit_result(&output.text, "cv_result::success(");
+                write_snapshot(&output, prepared);
+                output.text.append(");\n");
+                return;
+            },
+            .Missing => {},
+        }
+        write_success(
+            values,
+            &exits,
+            &output,
+            context,
+            value,
+            context.asynchronous && values.transferable_payload(context.result)
+        );
+    }
+    output.text.append(";\n");
+}

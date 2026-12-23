@@ -1,0 +1,50 @@
+private const stride = 32usize;
+const anchor_bytes = 8usize;
+const anchor_limit = 8192usize;
+
+struct Anchor {
+    line: usize,
+    byte: usize,
+}
+
+// Line zero is implicit. A bounded prefix still accelerates later positions.
+const fn line_starts(text: str, limit: usize) -> Vector<usize> {
+    var starts: Vector<usize> = [];
+    if limit == 0 => return starts;
+    let bytes = text.bytes;
+    var line = 0usize;
+    for index in 0..bytes.length() {
+        let value = bytes[index];
+        if value != 10 && (value != 13 || (index + 1 < bytes.length() && bytes[index + 1] == 10)) =>
+            continue;
+        line += 1;
+        if line % stride != 0 => continue;
+        starts.push(index + 1);
+        if starts.length() == limit => break;
+    }
+    return starts;
+}
+
+private const fn anchor(starts: [usize], count: usize) -> Anchor {
+    if count == 0 => return {};
+    return {
+        line: count * stride,
+        byte: starts[count - 1]
+    };
+}
+
+const fn line_anchor(starts: [usize], line: usize) -> Anchor {
+    let count = line / stride;
+    return anchor(starts, count.min(starts.length()));
+}
+
+const fn byte_anchor(starts: [usize], byte: usize) -> Anchor {
+    var first = 0usize;
+    var end = starts.length();
+    while first < end {
+        let middle = first + (end - first) / 2;
+        if starts[middle] <= byte => first = middle + 1;
+        else => end = middle;
+    }
+    return anchor(starts, first);
+}

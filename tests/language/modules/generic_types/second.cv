@@ -1,3 +1,0 @@
-import .api using Box;
-
-fn second(value: Box<i32>) -> i32 => value.value;

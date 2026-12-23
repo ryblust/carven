@@ -1,0 +1,12 @@
+private const fn compile_only() -> i32 => 42;
+
+const answer = compile_only();
+
+fn countdown(value: i32) -> i32 {
+    if value == 0 => return answer;
+    return countdown(value - 1);
+}
+
+private fn main() {
+    println(countdown(2));
+}

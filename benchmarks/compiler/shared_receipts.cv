@@ -1,0 +1,399 @@
+import runner.support using { BenchmarkError, digest }
+import std::ascii using is_digit;
+import std::collections using { ByteDigest, HashSet }
+import std::fs using {
+    FileError,
+    entries,
+    files,
+    join,
+    link_status,
+    parent,
+    read_text,
+    resolve,
+    signature,
+    status
+}
+import std::utf using { ends_with, starts_with }
+
+private const metadata = "carven-native-metadata-v1\n";
+private const link_v3 = "carven-native-link-v3\n";
+private const link_v4 = "carven-native-link-v4\n";
+private const production_v2 = "carven-generated-object-v2\n";
+
+struct CompileReceipt {
+    state: String,
+    argv: Vector<String>,
+    source: String,
+    output: String,
+    depfile: String,
+}
+
+struct ProductReceipt {
+    name: String,
+    generated: String,
+    object: CompileReceipt,
+    prefix: CompileReceipt,
+    link_state: String,
+    link: Vector<String>,
+}
+
+fn artifact_entries(directory: str) -> Vector<String> throw FileError + BenchmarkError =>
+    match link_status(directory)? {
+        .Directory => entries(directory)?,
+        .Missing => [],
+        _ => throw BenchmarkError::Failed(f"expected an artifact directory: {directory}"),
+    };
+
+const fn need(condition: bool, message: str) throw BenchmarkError {
+    if !condition => throw .Failed(message);
+}
+
+fn absolute(root: str, path: str) -> String throw FileError {
+    let target: String = if starts_with(path, "/") { path } else { join(root, path) };
+    return resolve(target)?;
+}
+
+const fn relative(root: str, path: str) -> str =>
+    str::from_utf8_unchecked(path.bytes.slice(root.byte_length() + 1, path.byte_length()));
+
+private fn field(text: str, &offset: usize, path: str) -> str throw BenchmarkError {
+    let data = text.bytes;
+    let first = offset;
+    var length = 0usize;
+    while offset < data.length() && data[offset] != 0x3a {
+        let byte = data[offset];
+        need(is_digit(byte), f"invalid native receipt '{path}'")?;
+        let digit = (byte - 0x30) as usize;
+        need(
+            digit <= data.length() && length <= (data.length() - digit) / 10,
+            f"oversized native receipt field in '{path}'"
+        )?;
+        length = length * 10 + digit;
+        offset += 1;
+    }
+    need(
+        offset != first && offset < data.length() && length < data.length() - offset,
+        f"truncated native receipt '{path}'"
+    )?;
+    let start = offset + 1;
+    offset = start + length;
+    need(offset == data.length() || (data[offset] & 0xc0) != 0x80, f"non-UTF-8 frame in '{path}'")?;
+    return str::from_utf8_unchecked(data.slice(start, offset));
+}
+
+private fn count(text: str, &offset: usize, path: str) -> usize throw BenchmarkError {
+    let value = field(text, &offset, path)?;
+    var number = 0usize;
+    need(!value.is_empty() && value.byte_length() <= 6, f"invalid field count in '{path}'")?;
+    for digit in value.bytes {
+        need(is_digit(digit), f"invalid field count in '{path}'")?;
+        number = number * 10 + (digit - 0x30) as usize;
+    }
+    return number;
+}
+
+private fn native_metadata(contents: str, path: str) -> str throw BenchmarkError {
+    var offset = link_v4.byte_length();
+    let record: str = if starts_with(contents, link_v4) || starts_with(contents, link_v3) {
+        field(contents, &offset, path)?
+    } else { contents };
+    need(starts_with(record, metadata), f"expected a completed native receipt at '{path}'")?;
+    return record;
+}
+
+// Product records frame the actual link/archive argv, then one build identity.
+fn linked_objects(
+    contents: str,
+    path: str,
+    workspace: str
+) -> HashSet<String> throw BenchmarkError + FileError {
+    let record = native_metadata(contents, path)?;
+    var offset = metadata.byte_length();
+    let values = count(record, &offset, path)?;
+    need(values >= 2, f"missing native command in '{path}'")?;
+    var objects = HashSet<String>::new();
+    for _ in 0..values - 1 {
+        let argument = field(record, &offset, path)?;
+        if ends_with(argument, ".o") => objects.insert(absolute(workspace, argument)?);
+    }
+    return objects;
+}
+
+private fn command(
+    path: str,
+    contents: str,
+    verify_root: str
+) -> Vector<String> throw FileError + BenchmarkError {
+    let record = native_metadata(contents, path)?;
+    var offset = metadata.byte_length();
+    let values = count(record, &offset, path)?;
+    var argv: Vector<String> = [];
+    var complete = false;
+    for _ in 0..values {
+        let value = field(record, &offset, path)?;
+        // The receipt appends the build identity and SDK roots after the command.
+        if complete => continue;
+        complete = !argv.is_empty() && argv.last() == "-o";
+        argv.push(value);
+        if complete && verify_root.is_empty() => return argv;
+    }
+    need(complete, f"missing output in native receipt '{path}'")?;
+    let inputs = count(record, &offset, path)?;
+    need(inputs != 0, f"no accepted file stamps in native receipt '{path}'")?;
+    for _ in 0..inputs {
+        let file = field(record, &offset, path)?;
+        let accepted = field(record, &offset, path)?;
+        let actual = try {
+            signature(absolute(verify_root, file)?)?
+        } catch {
+            FileError(error) => throw BenchmarkError::Failed(
+                f"cannot verify '{file}' from native receipt '{path}': {error.message}"
+            ),
+        };
+        need(
+            !accepted.is_empty() && actual == accepted,
+            f"stale native receipt '{path}': '{file}' changed"
+        )?;
+    }
+    need(offset == record.byte_length(), f"unexpected trailing data in native receipt '{path}'")?;
+    return argv;
+}
+
+fn executable_objects(
+    path: str,
+    workspace: str,
+    output: str
+) -> Vector<String> throw FileError + BenchmarkError {
+    let argv = command(path, read_text(path)?, "")?;
+    need(
+        argv.length() >= 3 && absolute(workspace, option(argv, "-o"))? == output,
+        f"unexpected link destination in '{path}'"
+    )?;
+    var objects: Vector<String> = [];
+    // The completed executable recipe places its inputs before the output.
+    for index in 1..argv.length() - 2 {
+        let argument = argv[index];
+        if !starts_with(argument, "-") && ends_with(argument, ".o") =>
+            objects.push(absolute(workspace, argument)?);
+    }
+    return objects;
+}
+
+fn recorded_tool(path: str) -> String throw FileError + BenchmarkError {
+    let argv = command(path, read_text(path)?, "")?;
+    return argv[0];
+}
+
+fn production_witness(path: str) -> String throw FileError + BenchmarkError {
+    let contents = read_text(path)?;
+    need(starts_with(contents, production_v2), f"unexpected production receipt '{path}'")?;
+    var offset = production_v2.byte_length();
+    let witness: String = field(contents, &offset, path)?;
+    let stamp = field(contents, &offset, path)?;
+    need(
+        !stamp.is_empty() && offset == contents.byte_length(),
+        f"invalid production receipt '{path}'"
+    )?;
+    return witness;
+}
+
+fn option(argv: [String], name: str) -> str {
+    for index in 0..argv.length() - 1 {
+        if argv[index] == name => return argv[index + 1];
+    }
+    return "";
+}
+
+fn compiled_source(path: str) -> (String, String) throw FileError + BenchmarkError {
+    let argv = command(path, read_text(path)?, "")?;
+    return (option(argv, "-c"), option(argv, "-o"));
+}
+
+private fn compile_receipt(
+    root: str,
+    path: str,
+    argv: Vector<String>
+) -> CompileReceipt throw FileError + BenchmarkError {
+    let source = option(argv, "-c");
+    let output = option(argv, "-o");
+    let depfile = option(argv, "-MF");
+    need(
+        !source.is_empty() && !output.is_empty() && !depfile.is_empty(),
+        f"expected a compile action in '{path}'"
+    )?;
+    return {
+        state: path,
+        argv: argv,
+        source: absolute(root, source)?,
+        output: absolute(root, output)?,
+        depfile: absolute(root, depfile)?,
+    };
+}
+
+fn product(root: str, name: str, unit: str) -> ProductReceipt throw FileError + BenchmarkError {
+    let generated = join(root, f"build/release/generated/{name}");
+    let unit_path = join(generated, unit);
+    let state = join(root, f"build/release/state/{name}");
+    let link_state = join(state, "link.state");
+    let link = command(link_state, read_text(link_state)?, root)?;
+    need(
+        absolute(root, option(link, "-o"))? == join(root, f"build/release/bin/{name}"),
+        f"unexpected link destination in '{link_state}'"
+    )?;
+    for path in files({
+        root: join(state, "objects"),
+        ...
+    })? {
+        if !ends_with(path, ".state") => continue;
+        // Only the desired TU needs a completed receipt. Unrelated products
+        // may have an empty state from a failed build.
+        let text = read_text(path)?;
+        if !starts_with(text, metadata) => continue;
+        let argv = command(path, text, "")?;
+        let source = option(argv, "-c");
+        if source.is_empty() || absolute(root, source)? != unit_path => continue;
+        var object = compile_receipt(root, path, command(path, text, root)?)?;
+        let used_prefix = option(object.argv, "-include-pch");
+        need(!used_prefix.is_empty(), f"no PCH selected by '{path}'")?;
+        let prefix_path = join(parent(absolute(root, used_prefix)?), "runtime-prefix.state");
+        let prefix = compile_receipt(
+            root,
+            prefix_path,
+            command(prefix_path, read_text(prefix_path)?, root)?
+        )?;
+        let pointer = f"{path}.node";
+        if status(pointer)? == .File {
+            let suffix = f"/objects/{read_text(pointer)?}.o";
+            for argument in link {
+                if ends_with(argument, suffix) => object.output = absolute(root, argument)?;
+            }
+        }
+        need(
+            absolute(root, option(object.argv, "-include-pch"))? == prefix.output,
+            f"object and PCH receipts disagree in '{path}'"
+        )?;
+        for file in [object.output, prefix.output, prefix.depfile] {
+            need(status(file)? == .File, f"missing accepted native artifact '{file}'")?;
+        }
+        return {
+            name: name,
+            generated: generated,
+            object: object,
+            prefix: prefix,
+            link_state: link_state,
+            link: link,
+        };
+    }
+    throw BenchmarkError::Failed(f"no completed object receipt for '{unit_path}'");
+}
+
+// Product actions consume their make rule at publication. Expand the
+// selected PCH segment and stop before the object and prefix output frames.
+// The replay actions below still read the driver's independent make rules.
+fn object_inputs(
+    action: CompileReceipt,
+    root: str
+) -> Vector<String> throw FileError + BenchmarkError {
+    let path = action.state;
+    let text = read_text(path)?;
+    var offset = metadata.byte_length();
+    let values = count(text, &offset, path)?;
+    need(values >= 3, f"missing PCH record at '{path}'")?;
+    for _ in 0..values - 2 {
+        field(text, &offset, path)?;
+    }
+    let shared = count(text, &offset, path)?;
+    field(text, &offset, path)?;
+    let entries = count(text, &offset, path)?;
+    need(entries > 2, f"missing PCH inputs at '{path}'")?;
+    var result: Vector<String> = [];
+    for i in 0..entries - 2 {
+        let file = absolute(root, field(text, &offset, path)?)?;
+        field(text, &offset, path)?;
+        if i == 0 && shared != 0 {
+            need(
+                parent(file) == parent(path) && ends_with(file, ".deps"),
+                f"unexpected dependency segment '{file}'"
+            )?;
+            let segment = read_text(file)?;
+            var cursor = 0usize;
+            for _ in 0..shared {
+                let input = absolute(root, field(segment, &cursor, file)?)?;
+                let stamp = field(segment, &cursor, file)?;
+                need(signature(input)? == stamp, f"stale dependency '{input}'")?;
+                result.push(&&input);
+            }
+            need(cursor == segment.byte_length(), f"incomplete dependency segment '{file}'")?;
+        } else {
+            result.push(&&file);
+        }
+    }
+    need(
+        absolute(root, field(text, &offset, path)?)? == action.output,
+        f"unexpected object in '{path}'"
+    )?;
+    return result;
+}
+
+// The experiment's Clang commands emit one make rule. Preserve prerequisite
+// order and decode the continuations, escaping and doubled dollars Clang uses.
+fn dependencies(path: str, root: str) -> Vector<String> throw FileError + BenchmarkError {
+    let text = read_text(path)?;
+    var index = 0usize;
+    while index < text.byte_length() && text.bytes[index] != 0x3a {
+        index += 1;
+    }
+    need(index < text.byte_length(), f"missing rule in '{path}'")?;
+    index += 1;
+    var paths: Vector<String> = [];
+    var token = String {};
+    while index < text.byte_length() {
+        let byte = text.bytes[index];
+        index += 1;
+        match byte {
+            0x20 | 0x09 | 0x0a | 0x0d => {
+                if !token.is_empty() {
+                    paths.push(absolute(root, token)?);
+                    token.clear();
+                }
+            },
+            0x5c if index < text.byte_length() => {
+                let next = text.bytes[index];
+                index += 1;
+                if next != 0x0a =>
+                    token.append(str::from_utf8_unchecked(text.bytes.slice(index - 1, index)));
+            },
+            0x24 if index < text.byte_length() && text.bytes[index] == 0x24 => {
+                token.push('$');
+                index += 1;
+            },
+            _ => {
+                let start = index - 1;
+                while index < text.byte_length() && (text.bytes[index] & 0xc0) == 0x80 {
+                    index += 1;
+                }
+                token.append(str::from_utf8_unchecked(text.bytes.slice(start, index)));
+            },
+        }
+    }
+    if !token.is_empty() => paths.push(absolute(root, token)?);
+    need(!paths.is_empty(), f"empty dependency rule in '{path}'")?;
+    return paths;
+}
+
+fn mark(&value: ByteDigest, name: str, contents: str) {
+    value.update(f"{name.byte_length()}:{name}{contents.byte_length()}:{contents}".bytes);
+}
+
+fn finish(value: ByteDigest) -> String {
+    let (first, second) = value.value();
+    return f"{first:016x}{second:016x}";
+}
+
+fn snapshot(paths: [String]) -> String throw FileError {
+    var value = ByteDigest::new();
+    for path in paths {
+        mark(&value, path, digest(path)?);
+    }
+    return finish(value);
+}

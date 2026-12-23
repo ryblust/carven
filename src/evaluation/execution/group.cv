@@ -1,0 +1,373 @@
+import .model using { ProgramView, State, Transfer, admit_construction, step_at }
+import .stack using {
+    ChildGroup,
+    Completion,
+    GroupPolicy,
+    Machine,
+    push,
+    push_unit,
+    push_value,
+    require_environment
+}
+import .task using { begin_drain, request_cancel, spawn, terminal }
+import evaluation.native.pending using { AwaitNative, timer, wait_clock }
+import evaluation.value.access using atom_type;
+import evaluation.value.storage using {
+    ChildIDs,
+    Address,
+    ColdCapture,
+    ColdOperation,
+    ColdTarget,
+    ObjectID,
+    own_root,
+    release_storage,
+    store,
+    storage_address,
+    object_type,
+}
+import semantic.type.canonical using TypeID;
+import source.text using Span;
+
+const fn cold_group(
+    target: ColdTarget,
+    result: TypeID,
+    operands: [Address],
+    &state: State
+) -> ObjectID {
+    var captures = Vector<ColdCapture>::with_capacity(operands.length());
+    for value in operands {
+        captures.push({
+            value: value,
+            owned: true
+        });
+    }
+    return store(
+        &state.result.memory,
+        {
+            value_type: result,
+            kind: .Operation({
+                target: target,
+                captures: &&captures
+            }),
+        }
+    );
+}
+
+private const fn failure(type: TypeID, source: usize, span: Span, &state: State) -> Transfer {
+    let value = store(
+        &state.result.memory,
+        {
+            value_type: type,
+            kind: .Elements(ChildIDs::new())
+        }
+    );
+    return .Failure({
+        source: source,
+        span: span,
+        value: value,
+        phase: .Pending,
+        ...
+    });
+}
+
+const fn start_group(
+    program: ProgramView,
+    &machine: Machine,
+    activation: usize,
+    site: AwaitNative,
+    operation: ColdOperation
+) -> Completion throw Transfer {
+    // Keep the cold owner on the unwind stack until all owned inputs have been handed to tasks.
+    push(&machine, activation, .Retained(site.held));
+    if machine.tasks[machine.current].cancelled => throw .Cancelled(site.source, site.span);
+    var deadline = 0i64;
+    let policy: GroupPolicy = match operation.target {
+        .Compose(policy) => .Compose(policy),
+        .Timeout(delay, expired, overflow) => {
+            if delay <= 0 => throw failure(expired, site.source, site.span, &machine.state);
+            require_environment(&machine, site.source, site.span)?;
+            let now = wait_clock();
+            if now > 9223372036854775807i64 - delay =>
+                throw failure(overflow, site.source, site.span, &machine.state);
+            deadline = now + delay;
+            .Deadline(expired)
+        },
+        _ => {
+            assert(false, "a task group has a checked selection policy");
+        },
+    };
+    let first = machine.tasks[machine.current].children.length();
+    for capture in operation.captures {
+        step_at(site.source, site.span, &machine.state)?;
+        let object = capture.value.object;
+        let type = object_type(machine.state.result.memory, object.index);
+        let result = match program.types[type.index].kind {
+            .Operation(success, _) => success,
+            _ => {
+                assert(false, "a group starts checked cold inputs");
+            },
+        };
+        let held = own_root(&machine.state.result.memory, object);
+        let position = machine.tasks[machine.current].children.length();
+        spawn(
+            &machine,
+            activation,
+            .GroupInput(position),
+            [
+                {
+                    kind: .ActivateChild({
+                        held: held,
+                        result: result,
+                        source: site.source,
+                        span: site.span
+                    }),
+                    ...
+                }
+            ]
+        );
+    }
+
+    match policy {
+        .Deadline(_) => {
+            let unit = atom_type(program, .Void);
+            let alarm = timer(deadline, unit, &machine.state);
+            let position = machine.tasks[machine.current].children.length();
+            spawn(
+                &machine,
+                activation,
+                .GroupInput(position),
+                [
+                    {
+                        kind: .Retained(alarm),
+                        ...
+                    },
+                    {
+                        kind: .AwaitNative({
+                            held: alarm,
+                            result: unit,
+                            source: site.source,
+                            span: site.span
+                        }),
+                        ...
+                    },
+                ]
+            );
+        },
+        _ => {},
+    }
+    machine.tasks[machine.current].pending.pop();
+    release_storage(&machine.state.result.memory, site.held);
+    if first == machine.tasks[machine.current].children.length() {
+        push_unit(program, &machine);
+        return .Completed;
+    }
+    push(
+        &machine,
+        activation,
+        .SelectGroup({
+            policy: policy,
+            result: site.result,
+            source: site.source,
+            span: site.span,
+            first: first,
+            next: first,
+            fallback: .Missing,
+        })
+    );
+    machine.tasks[machine.current].status = .Selecting;
+    return .Queued;
+}
+
+private const fn cancel_inputs(&machine: Machine, first: usize) {
+    let parent = machine.current;
+    for position in first..machine.tasks[parent].children.length() {
+        request_cancel(&machine, machine.tasks[parent].children[position]);
+    }
+}
+
+private const fn take_result(&machine: Machine, id: usize) -> ObjectID throw Transfer {
+    let status = machine.tasks[id].status;
+    machine.tasks[id].status = .Consumed;
+    return match status {
+        .Returned(value) => value.object,
+        .Escaped(exit) => throw exit,
+        _ => {
+            assert(false, "only terminal inputs deliver a result");
+        },
+    };
+}
+
+private const fn outcome(
+    program: ProgramView,
+    &machine: Machine,
+    group: ChildGroup,
+    position: usize
+) -> ObjectID throw Transfer {
+    let parent = machine.current;
+    if machine.tasks[parent].cancelled => throw .Cancelled(group.source, group.span);
+    let end = machine.tasks[parent].children.length();
+    if position == end {
+        let count = end - group.first;
+        admit_construction(group.source, group.span, count, machine.state)?;
+        var elements = Vector<ObjectID>::with_capacity(count);
+        for slot in group.first..end {
+            elements.push(take_result(&machine, machine.tasks[parent].children[slot])?);
+        }
+        return store(
+            &machine.state.result.memory,
+            {
+                value_type: group.result,
+                kind: .Elements(ChildIDs::listed(&&elements))
+            }
+        );
+    }
+
+    let child = machine.tasks[parent].children[position];
+    match (group.policy, machine.tasks[child].status) {
+        (.Compose(_), .Returned(_)) => admit_construction(
+            group.source,
+            group.span,
+            2,
+            machine.state
+        )?,
+        _ => {},
+    }
+    let value = take_result(&machine, child)?;
+    return match group.policy {
+        .Deadline(expired) if position != group.first => {
+            release_storage(
+                &machine.state.result.memory,
+                storage_address(machine.state.result.memory, value)
+            );
+            throw failure(expired, group.source, group.span, &machine.state);
+        },
+        .Deadline(_) => value,
+        .Compose(_) => {
+            let index = store(
+                &machine.state.result.memory,
+                {
+                    value_type: atom_type(program, .Usize),
+                    kind: .Integer((position - group.first) as u64),
+                }
+            );
+            store(
+                &machine.state.result.memory,
+                {
+                    value_type: group.result,
+                    kind: .Elements(ChildIDs::listed([index, value]))
+                }
+            )
+        },
+    };
+}
+
+// The parent owns the committed outcome through cleanup, including requests
+// received while it waits for a losing operation to finish.
+private const fn commit(
+    program: ProgramView,
+    &machine: Machine,
+    activation: usize,
+    group: ChildGroup,
+    position: usize
+) throw Transfer {
+    let parent = machine.current;
+    try {
+        let result = outcome(program, &machine, group, position)?;
+        push_value(&machine, result);
+    } catch {
+        Transfer(exit) => match exit {
+            .Failure(_) | .Cancelled(_, _) => {
+                machine.tasks[parent].transfers.push(exit);
+                push(&machine, activation, .ResumeTransfer);
+            },
+            _ => throw exit,
+        },
+    }
+    let request = position != machine.tasks[parent].children.length()
+        || machine.tasks[parent].cancelled;
+    begin_drain(&machine, activation, group.first, request);
+}
+
+const fn select_group(
+    program: ProgramView,
+    &machine: Machine,
+    activation: usize,
+    initial: ChildGroup
+) throw Transfer {
+    var group = initial;
+    let parent = machine.current;
+    let end = machine.tasks[parent].children.length();
+    // Cancellation can wake the parent without publishing a child.
+    if machine.tasks[parent].cancelled {
+        step_at(group.source, group.span, &machine.state)?;
+        commit(program, &machine, activation, group, end)?;
+        return;
+    }
+    var position = match machine.tasks[machine.tasks[parent].winner].binding {
+        .GroupInput(selected) => selected,
+        _ => end,
+    };
+    while {
+        step_at(group.source, group.span, &machine.state)?;
+        if position == end {
+            while group.next < end
+                && machine.tasks[machine.tasks[parent].children[group.next]].observed
+            {
+                group.next += 1;
+            }
+            if group.next == end {
+                let selected = match group.fallback {
+                    .Found(slot) => slot,
+                    .Missing => end
+                };
+                commit(program, &machine, activation, group, selected)?;
+                return;
+            }
+            for slot in group.next..end {
+                let id = machine.tasks[parent].children[slot];
+                if !machine.tasks[id].observed && terminal(machine.tasks[id].status) {
+                    position = slot;
+                    break;
+                }
+            }
+            if position == end {
+                push(&machine, activation, .SelectGroup(group));
+                machine.tasks[parent].status = .Selecting;
+                return;
+            }
+        }
+        let id = machine.tasks[parent].children[position];
+        machine.tasks[id].observed = true;
+        match (group.policy, machine.tasks[id].status) {
+            (.Compose(.WhenAll), .Returned(_)) => {},
+            (.Compose(.WhenAll), .Escaped(.Cancelled(_, _))) => {
+                match group.fallback {
+                    .Missing => {
+                        group.fallback = .Found(position);
+                        cancel_inputs(&machine, group.first);
+                    },
+                    _ => {},
+                }
+            },
+            (.Compose(.FirstSuccessful), .Escaped(exit)) => {
+                match group.fallback {
+                    .Missing => { group.fallback = .Found(position); },
+                    .Found(previous) => {
+                        let status = machine.tasks[machine.tasks[parent].children[previous]].status;
+                        match (status, exit) {
+                            (.Escaped(.Cancelled(_, _)), .Failure(_)) => {
+                                group.fallback = .Found(position);
+                            },
+                            _ => {},
+                        }
+                    },
+                }
+            },
+            _ => {
+                commit(program, &machine, activation, group, position)?;
+                return;
+            },
+        }
+        position = end;
+    }
+}

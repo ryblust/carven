@@ -1,0 +1,584 @@
+import .query using { fingerprint_property, fingerprint_proof }
+import .types using {
+    cpp_name_id,
+    write_access,
+    write_callable,
+    write_failure_term,
+    write_failures,
+    write_parameters,
+    write_type
+}
+import .value using { finish, fingerprint_lookup, fingerprint_static }
+import project.model using ParsedModule;
+import semantic.callable.contracts using {
+    SignatureView,
+    contract_signature,
+    failure_stable,
+    same_signature
+}
+import semantic.failure.graph using { independent_failures, stable_terms }
+import semantic.product.codec.binary using Writer;
+import semantic.product.codec.contracts using {
+    write_access_flags,
+    write_mutation_effects,
+    write_write_borrow_effects,
+    write_returned_borrows
+}
+import semantic.product.codec.fields using write_conflict_set;
+import semantic.product.reference.context using { Encoder, ReferenceTable }
+import semantic.product.reference.identity using write_definition_key;
+import semantic.program.catalog using { Catalog, CatalogView, catalog_view, signature_fact }
+import semantic.program.inputs using {
+    CallableFacet,
+    DeclarationFacet,
+    InputEvidence,
+    InputSubject,
+    NameQuery,
+    TypeFacet,
+    same_evidence
+}
+import semantic.program.model using { CallableID, DeclID, StaticValues }
+import semantic.program.resolution using { lookup, lookup_operation }
+import semantic.type.codes using enum_codes_pending;
+import semantic.type.enumeration using {
+    case_count,
+    case_name,
+    find_case,
+    more_unit_cases_than,
+    numeric_enum,
+    payload_count,
+    payload_type
+}
+import semantic.type.forms using { FailureRef, TypeRef, application_row }
+import semantic.type.query using {
+    field_name,
+    field_type,
+    find_field,
+    query_model,
+    query_ready,
+    shape,
+    type_model
+}
+import source.text using { CompileError, span_bytes }
+
+private const fn declaration(
+    &output: Writer,
+    catalog: CatalogView,
+    modules: [ParsedModule],
+    id: DeclID,
+    facet: DeclarationFacet
+) {
+    let value = catalog.declarations[id.index];
+    write_definition_key(&output, catalog.declarations, id);
+    output.byte(
+        match value.visibility {
+            .Private => 0u8,
+            .Craft => 1u8,
+            .Export => 2u8
+        }
+    );
+    output.byte(
+        match value.kind {
+        .Function(_) => 0u8,
+        .Type(_) => 1u8,
+        .Nominal(_) => 2u8,
+        .Vector => 4u8,
+        .Range => 5u8,
+        .Operation => 6u8,
+        .AddressOf => 7u8,
+        .Async(_) => 9u8,
+        .Print(_) => 10u8,
+        .Report(_) => 11u8,
+        .Constant(_) => 12u8,
+        .CppName(_) => 13u8,
+        .MetaField => 14u8,
+        .MetaConstruct => 15u8,
+        .ActiveCase => 16u8,
+        // Tag 8 described the former value-and-type overload.
+        .Meta => 17u8,
+        .Dispatch => 18u8,
+        .Supports => 19u8,
+        .Swap => 20u8,
+    }
+    );
+    match value.kind {
+        .CppName(name) => cpp_name_id(&output, catalog, modules, name),
+        .Type(type) => write_type(&output, catalog, modules, .Concrete(type)),
+        .Nominal(_) => write_parameters(&output, catalog, id),
+        _ => {},
+    }
+    if facet == .Identity => return;
+    match value.origin {
+        .Provided => output.byte(0),
+        .Source(origin) => {
+            output.byte(1);
+            let bytes = span_bytes(modules[origin.source].source.bytes, origin.span);
+            output.count(bytes.length());
+            output.append(bytes);
+        },
+    }
+}
+
+const fn fingerprint_signature(
+    catalog: CatalogView,
+    modules: [ParsedModule],
+    id: CallableID,
+    head: SignatureView<TypeRef, FailureRef>
+) -> InputEvidence {
+    var output = Writer::fingerprint();
+    write_callable(&output, catalog, modules, id);
+    write_parameters(&output, catalog, catalog.callables[id.index].definition);
+    output.count(head.parameters.length());
+    for parameter in head.parameters {
+        write_type(&output, catalog, modules, parameter.value_type);
+        write_access(&output, parameter.access);
+        output.boolean(parameter.stage == .Static);
+    }
+    write_type(&output, catalog, modules, head.result);
+    output.boolean(head.constant);
+    output.boolean(head.asynchronous);
+    output.boolean(head.failure_explicit);
+    if head.failure_explicit {
+        output.count(head.declared_failures.length());
+        for failure in head.declared_failures {
+            write_failures(&output, catalog, modules, failure);
+        }
+    }
+    return finish(output);
+}
+
+const fn accepts_signature(
+    modules: [ParsedModule],
+    catalog: Catalog,
+    callable: CallableID,
+    imported: SignatureView<TypeRef, FailureRef>
+) -> bool {
+    let current = signature_fact(catalog.signature_facts, callable);
+    match current {
+        .Missing => return true,
+        .Known(_, _) => {},
+    }
+    match catalog.callables[callable.index].product {
+        .Ready(head) if same_signature(contract_signature(head), imported) => return true,
+        _ => {},
+    }
+    // Relocation may use a different arena representative of the same type.
+    return same_evidence(
+        current,
+        fingerprint_signature(catalog_view(catalog), modules, callable, imported)
+    );
+}
+
+private const fn callable(
+    catalog: CatalogView,
+    modules: [ParsedModule],
+    id: CallableID,
+    facet: CallableFacet
+) -> InputEvidence {
+    var output = Writer::fingerprint();
+    // A non-publishing catalog retains each callable ID for the entire check.
+    // Archive evidence still encodes the portable application identity.
+    if catalog.local_evidence && facet != .Definition {
+        output.count(id.index);
+    } else {
+        write_callable(&output, catalog, modules, id);
+    }
+    if facet == .Definition {
+        declaration(&output, catalog, modules, catalog.callables[id.index].definition, .Definition);
+        return finish(output);
+    }
+    match catalog.callables[id.index].product {
+        .Unavailable | .Resolving => return .Missing,
+        .Ready(contract) => {
+            if contract.state == .Pending || contract.state == .Resolving => return .Missing;
+            if facet == .Failures {
+                if !failure_stable(catalog.callables, id) => return .Missing;
+                if catalog.local_evidence {
+                    let independent = independent_failures(catalog.type_forms, contract.failures);
+                    output.boolean(independent);
+                    if independent {
+                        output.count(contract.failures.length());
+                        for reference in contract.failures {
+                            match reference {
+                                .Recipe(id) => output.count(id.index),
+                                .Callable(_) => assert(false, "an independent failure is a recipe"),
+                            }
+                        }
+                        return finish(output);
+                    }
+                }
+                let terms = stable_terms(catalog.type_forms, catalog.callables, contract.failures);
+                output.count(terms.length());
+                for term in terms {
+                    write_failure_term(
+                        &output,
+                        catalog,
+                        modules,
+                        {
+                            atom: term.atom,
+                            excluded: term.excluded,
+                        }
+                    );
+                }
+            } else {
+                if contract.state != .FailureSolved && contract.state != .Closed => return .Missing;
+                // These selectors use parameter-local positions, not program IDs.
+                var encoded = Encoder {
+                    output: &&output,
+                    references: ReferenceTable::new(),
+                    modules: modules,
+                    ...
+                };
+                write_mutation_effects(&encoded, contract.mutations);
+                write_write_borrow_effects(&encoded, contract.writes);
+                write_returned_borrows(&encoded, contract.returned_borrows);
+                write_conflict_set(&encoded, contract.conflicts);
+                encoded.output.count(contract.stable_reads.length());
+                for read in contract.stable_reads {
+                    encoded.output.boolean(read);
+                }
+                write_access_flags(
+                    &encoded.output,
+                    contract.stops_test,
+                    contract.precise_returned_storage
+                );
+                return finish(encoded.output);
+            }
+        },
+    }
+    return finish(output);
+}
+
+const fn pending_enum_evidence(catalog: CatalogView, value: TypeRef, facet: TypeFacet) -> bool {
+    if catalog.pending_enum_codes.is_empty() && !catalog.forming_enum_codes => return false;
+    match facet {
+        .CaseAt(_) | .NamedCase(_) | .Members => {},
+        _ => return false,
+    }
+    return match value {
+        .Concrete(type) => match catalog.types[type.index].kind {
+            .Enum(index) => enum_codes_pending(catalog.pending_enum_codes, index),
+            _ => false,
+        },
+        .Bound(id) => match catalog.type_forms.nodes[id.index].kind {
+            .Apply(application) => {
+                let row = application_row(catalog.type_forms, id);
+                if row < catalog.type_forms.instances.length()
+                    && catalog.type_forms.instances[row].state == .Ready
+                {
+                    pending_enum_evidence(
+                        catalog,
+                        .Concrete(catalog.type_forms.instances[row].value_type),
+                        facet
+                    )
+                } else {
+                    match catalog.declarations[application.definition.index].kind {
+                        .Nominal(index) => match catalog.type_forms.definitions[index].body {
+                            .Enum(form) => form.has_initializers,
+                            _ => false,
+                        },
+                        _ => false,
+                    }
+                }
+            },
+            _ => false,
+        },
+    };
+}
+
+private const fn type(
+    catalog: CatalogView,
+    values: StaticValues,
+    modules: [ParsedModule],
+    value: TypeRef,
+    facet: TypeFacet
+) -> InputEvidence {
+    if !query_ready(type_model(catalog, values), value)
+        || pending_enum_evidence(catalog, value, facet) =>
+        return .Missing;
+    var output = Writer::fingerprint();
+    write_type(&output, catalog, modules, value);
+    let model = type_model(catalog, values);
+    match shape(model, value) {
+        .Record(owner, kind, count) => {
+            output.boolean(kind == .Class);
+            match facet {
+                .Shape => output.count(count),
+                .Members => {
+                    output.count(count);
+                    declaration(&output, catalog, modules, owner, .Layout);
+                    for index in 0..count {
+                        output.text(field_name(model, value, index));
+                        write_type(&output, catalog, modules, field_type(model, value, index));
+                    }
+                },
+                .NamedField(name) => match find_field(query_model(model), value, name) {
+                    .Missing => output.boolean(false),
+                    .Found((index, field)) => {
+                        output.boolean(true);
+                        output.count(index);
+                        write_type(&output, catalog, modules, field);
+                    },
+                },
+                _ => return .Missing,
+            }
+        },
+        .Enum(owner) => {
+            match facet {
+                .NamedField(_) => return .Missing,
+                .Shape => output.byte(2),
+                .CaseCount => output.count(case_count(model, value)),
+                .MultipleCases => output.boolean(case_count(model, value) > 1),
+                .MoreUnitCasesThan(count) => output.boolean(
+                    more_unit_cases_than(model, value, count)
+                ),
+                .NumericEnum => output.boolean(numeric_enum(model, value)),
+                .CaseAt(_) | .NamedCase(_) | .Members => {
+                    var first = 0usize;
+                    var end = case_count(model, value);
+                    match facet {
+                        .CaseAt(item) => {
+                            if item >= end => return .Missing;
+                            first = item;
+                            end = item + 1;
+                        },
+                        .NamedCase(name) => {
+                            match find_case(model, value, name) {
+                                .Missing => return .Missing,
+                                .Found(item) => {
+                                    first = item;
+                                    end = item + 1;
+                                },
+                            }
+                        },
+                        _ => declaration(&output, catalog, modules, owner, .Layout),
+                    }
+                    enumeration(&output, catalog, modules, value, facet);
+                    for item in first..end {
+                        output.text(case_name(model, value, item));
+                        let fields = payload_count(model, value, item);
+                        output.count(fields);
+                        for index in 0..fields {
+                            write_type(
+                                &output,
+                                catalog,
+                                modules,
+                                payload_type(model, value, item, index)
+                            );
+                        }
+                    }
+                },
+            }
+        },
+        _ => {
+            match facet {
+                .Shape | .Members => {},
+                _ => return .Missing,
+            }
+        },
+    }
+    return finish(output);
+}
+
+private const fn enumeration(
+    &output: Writer,
+    catalog: CatalogView,
+    modules: [ParsedModule],
+    value: TypeRef,
+    facet: TypeFacet
+) {
+    let completed = match value {
+        .Bound(id) => {
+            let row = application_row(catalog.type_forms, id);
+            if row < catalog.type_forms.instances.length()
+                && catalog.type_forms.instances[row].state == .Ready
+            {
+                TypeRef::Concrete(catalog.type_forms.instances[row].value_type)
+            } else {
+                value
+            }
+        },
+        _ => value,
+    };
+    match completed {
+        .Concrete(id) => match catalog.types[id.index].kind {
+            .Enum(index) => match catalog.enums[index].profile {
+                .Payload => output.byte(0),
+                .Numeric(profile) => {
+                    output.byte(1);
+                    write_type(&output, catalog, modules, .Concrete(profile.underlying));
+                    match facet {
+                        .CaseAt(item) => output.integer(profile.values[item]),
+                        .NamedCase(_) => {},
+                        _ => {
+                            output.count(profile.values.length());
+                            for bits in profile.values {
+                                output.integer(bits);
+                            }
+                        },
+                    }
+                },
+            },
+            _ => assert(false, "enum member observations have an enum type"),
+        },
+        .Bound(id) => match catalog.type_forms.nodes[id.index].kind {
+            .Apply(application) => match application.members {
+                .Enum(members) => match members.profile {
+                    .Payload => output.byte(0),
+                    .Numeric(underlying) => {
+                        output.byte(1);
+                        write_type(&output, catalog, modules, underlying);
+                        // An implicit enum's values are known before layout.
+                        match facet {
+                            .CaseAt(item) => output.integer(item as u64),
+                            _ => {},
+                        }
+                    },
+                },
+                _ => assert(false, "enum applications have prepared enum members"),
+            },
+            _ => assert(false, "bound enum types have nominal applications"),
+        },
+    }
+}
+
+private const fn name(
+    catalog: CatalogView,
+    modules: [ParsedModule],
+    query: NameQuery
+) -> InputEvidence {
+    var output = Writer::fingerprint();
+    output.text(modules[query.module].name);
+    output.text(query.name);
+    // Lookup failures and absence are results, distinct from a product that is
+    // not ready. Replaying the actual reader preserves priority and ambiguity.
+    try {
+        let selected = match query.scope {
+            .Module => lookup(catalog, query.module, query.name, {})?,
+            _ => lookup_operation(
+                catalog,
+                query.module,
+                query.lexical,
+                query.scope,
+                query.name,
+                {}
+            )?,
+        };
+        if selected.index == catalog.declarations.length() {
+            output.byte(0);
+            // Native unqualified lookup continues from this negative Carven
+            // lookup into the module's authored C++ namespace list.
+            match query.scope {
+                .Module => {
+                    output.count(catalog.cpp_namespaces[query.module].length());
+                    for path in catalog.cpp_namespaces[query.module] {
+                        output.text(path);
+                    }
+                },
+                _ => {},
+            }
+        } else {
+            output.byte(1);
+            declaration(&output, catalog, modules, selected, .Identity);
+        }
+    } catch {
+        CompileError(error) => {
+            output.byte(2);
+            output.text(error.message);
+        },
+    }
+    return finish(output);
+}
+
+const fn fingerprint_input(
+    subject: InputSubject,
+    catalog: CatalogView,
+    values: StaticValues,
+    modules: [ParsedModule]
+) -> InputEvidence =>
+    match subject {
+        .Declaration(id, facet) => {
+            var output = Writer::fingerprint();
+            declaration(&output, catalog, modules, id, facet);
+            finish(output)
+        },
+        .Callable(id, .Signature) => signature_fact(catalog.signature_facts, id),
+        .Callable(id, facet) => callable(catalog, modules, id, facet),
+        .Type(value, facet) => type(catalog, values, modules, value, facet),
+        .Property(value, property, context) => fingerprint_property(
+            catalog,
+            values,
+            value,
+            property,
+            context
+        ),
+        .Proof(value, requirement, context) => fingerprint_proof(
+            catalog,
+            values,
+            value,
+            requirement,
+            context
+        ),
+        .TypeSyntax(module, source, facet) => {
+            var output = Writer::fingerprint();
+            var available = false;
+            match catalog.scopes[module].type_expressions[source.index] {
+                .Unbound => {},
+                .RecordQualifier(definition) => {
+                    if facet == .Source {
+                        output.byte(2);
+                        write_definition_key(&output, catalog.declarations, definition);
+                        available = true;
+                    }
+                },
+                .FailureParameter(parameter) => {
+                    if facet == .Source {
+                        output.byte(1);
+                        write_definition_key(&output, catalog.declarations, parameter.owner);
+                        output.count(parameter.index);
+                        write_parameters(&output, catalog, parameter.owner);
+                        available = true;
+                    }
+                },
+                .Bound(id) => {
+                    output.byte(0);
+                    let use = catalog.type_forms.uses[id.index];
+                    if facet == .Source {
+                        write_type(&output, catalog, modules, use.type);
+                        available = true;
+                    } else {
+                        match use.type {
+                            .Concrete(type) => {
+                                write_type(&output, catalog, modules, .Concrete(type));
+                                available = true;
+                            },
+                            .Bound(_) => {
+                                match use.resolved {
+                                    .Resolved(type) => {
+                                        write_type(&output, catalog, modules, .Concrete(type));
+                                        available = true;
+                                    },
+                                    .Unresolved => {},
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+            if available { finish(output) } else { .Missing }
+        },
+        .Static(root, purpose) => fingerprint_static(catalog, values, modules, root, purpose),
+        .RootType(root) => match catalog.root_types[root.index] {
+            // The root can be republished. Within one catalog its canonical
+            // type ID is enough to notice a change; archives need the type.
+            .Resolved(type) if catalog.local_evidence => .Known(type.index as u64, 0),
+            .Resolved(type) => {
+                var output = Writer::fingerprint();
+                write_type(&output, catalog, modules, .Concrete(type));
+                finish(output)
+            },
+            .Unresolved | .Resolving => .Missing,
+        },
+        .RootLookup(occurrence, _) => fingerprint_lookup(catalog, occurrence),
+        .Name(query) => name(catalog, modules, query),
+    };

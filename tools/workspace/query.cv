@@ -1,0 +1,57 @@
+import std::collections using StaticIndex;
+import std::meta using { active_case, meta }
+
+enum QueryKind {
+    Bindings,
+    Type,
+    Diagnostics,
+    References,
+    PrepareRename,
+    Rename,
+    Symbols,
+    Workspace,
+    Completion,
+    Header,
+    Unknown,
+}
+
+private const spellings: [(QueryKind, str)] = [
+    (.Bindings, "bindings"),
+    (.Type, "type"),
+    (.Diagnostics, "diagnostics"),
+    (.References, "references"),
+    (.PrepareRename, "prepareRename"),
+    (.Rename, "rename"),
+    (.Symbols, "symbols"),
+    (.Workspace, "workspace"),
+    (.Completion, "completion"),
+    (.Header, "header"),
+];
+
+private const query_index = StaticIndex<str>::new(const for spelling in spellings => spelling.1);
+
+const fn parse_query_kind(name: str) -> QueryKind =>
+    match query_index.find(name) {
+        .Found(index) => spellings[index].0,
+        .Missing => .Unknown,
+    };
+
+private const kind_count = meta<QueryKind>().cases.length();
+
+private const fn names_by_kind() -> [str; kind_count] {
+    var values: [str; kind_count] = {};
+    for (kind, name) in spellings {
+        let index = active_case(kind).index;
+        assert(values[index].is_empty(), "an analyzer request kind has one spelling");
+        values[index] = name;
+    }
+    return values;
+}
+
+private const kind_names = names_by_kind();
+
+const fn query_spelling(kind: QueryKind) -> str {
+    let name = kind_names[active_case(kind).index];
+    assert(!name.is_empty(), "only declared analyzer queries have a wire spelling");
+    return name;
+}

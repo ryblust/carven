@@ -1,80 +1,76 @@
 ---
-Checks:
-  - '-*'
-  - 'clang-diagnostic-*'
-  - 'bugprone-assignment-in-selection-statement'
-  - 'bugprone-chained-comparison'
-  - 'bugprone-copy-constructor-init'
-  - 'bugprone-dangling-handle'
-  - 'bugprone-infinite-loop'
-  - 'bugprone-missing-end-comparison'
-  - 'bugprone-move-forwarding-reference'
-  - 'bugprone-optional-value-conversion'
-  - 'bugprone-raw-memory-call-on-non-trivial-type'
-  - 'bugprone-return-const-ref-from-parameter'
-  - 'bugprone-shared-ptr-array-mismatch'
-  - 'bugprone-sizeof-container'
-  - 'bugprone-sizeof-expression'
-  - 'bugprone-string-constructor'
-  - 'bugprone-string-integer-assignment'
-  - 'bugprone-string-literal-with-embedded-nul'
-  - 'bugprone-stringview-nullptr'
-  - 'bugprone-suspicious-semicolon'
-  - 'bugprone-suspicious-stringview-data-usage'
-  - 'bugprone-swapped-arguments'
-  - 'bugprone-terminating-continue'
-  - 'bugprone-undefined-memory-manipulation'
-  - 'bugprone-unhandled-self-assignment'
-  - 'bugprone-unique-ptr-array-mismatch'
-  - 'bugprone-unused-raii'
-  - 'bugprone-use-after-move'
-  - 'cppcoreguidelines-missing-std-forward'
-  - 'misc-const-correctness'
-  - 'performance-avoid-endl'
-  - 'performance-for-range-copy'
-  - 'performance-inefficient-algorithm'
-  - 'performance-inefficient-string-concatenation'
-  - 'performance-inefficient-vector-operation'
-  - 'performance-move-const-arg'
-  - 'performance-move-constructor-init'
-  - 'performance-no-automatic-move'
-  - 'performance-noexcept-destructor'
-  - 'performance-noexcept-move-constructor'
-  - 'performance-noexcept-swap'
-  - 'performance-prefer-single-char-overloads'
-  - 'performance-string-view-conversions'
-  - 'performance-type-promotion-in-math-fn'
-  - 'performance-unnecessary-copy-initialization'
-  - 'performance-unnecessary-value-param'
-  - 'performance-use-std-move'
-  - 'portability-no-assembler'
-  - 'portability-std-allocator-const'
-  - 'portability-template-virtual-member-function'
-HeaderFileExtensions:
-  - 'h'
-  - 'hh'
-  - 'hpp'
-  - 'hxx'
-ImplementationFileExtensions:
-  - 'c'
-  - 'cc'
-  - 'cpp'
-  - 'cppm'
-  - 'cxx'
-HeaderFilterRegex: '.*[/\\](src|include|tests|crafts)[/\\].*|.*[/\\]\.gens[/\\].*'
-FormatStyle: none
+# Generated C++ policy adapted from the main Carven repository's base and
+# generated configurations. Review findings in the generator or its runtime
+# contracts. Preserve evaluation order, ownership, lifetimes, and overloads.
+InheritParentConfig: false
+Checks: >-
+  -*,
+  clang-diagnostic-*,
+  bugprone-assignment-in-selection-statement,
+  bugprone-chained-comparison,
+  bugprone-copy-constructor-init,
+  bugprone-dangling-handle,
+  bugprone-implicit-widening-of-multiplication-result,
+  bugprone-infinite-loop,
+  bugprone-invalid-enum-default-initialization,
+  bugprone-missing-end-comparison,
+  bugprone-move-forwarding-reference,
+  bugprone-optional-value-conversion,
+  bugprone-raw-memory-call-on-non-trivial-type,
+  bugprone-return-const-ref-from-parameter,
+  bugprone-shared-ptr-array-mismatch,
+  bugprone-sizeof-container,
+  bugprone-sizeof-expression,
+  bugprone-string-constructor,
+  bugprone-string-integer-assignment,
+  bugprone-stringview-nullptr,
+  bugprone-suspicious-semicolon,
+  bugprone-suspicious-stringview-data-usage,
+  bugprone-swapped-arguments,
+  bugprone-terminating-continue,
+  bugprone-undefined-memory-manipulation,
+  bugprone-unhandled-self-assignment,
+  bugprone-unique-ptr-array-mismatch,
+  bugprone-unused-raii,
+  bugprone-use-after-move,
+  cppcoreguidelines-missing-std-forward,
+  misc-const-correctness,
+  performance-avoid-endl,
+  performance-for-range-copy,
+  performance-implicit-conversion-in-loop,
+  performance-inefficient-algorithm,
+  performance-inefficient-string-concatenation,
+  performance-inefficient-vector-operation,
+  performance-move-const-arg,
+  performance-move-constructor-init,
+  performance-no-automatic-move,
+  performance-noexcept-destructor,
+  performance-noexcept-move-constructor,
+  performance-noexcept-swap,
+  performance-prefer-single-char-overloads,
+  performance-string-view-conversions,
+  performance-type-promotion-in-math-fn,
+  performance-unnecessary-copy-initialization,
+  performance-use-std-move,
+  portability-no-assembler,
+  portability-std-allocator-const,
+  portability-template-virtual-member-function
+# Report generated headers through the translation units that actually include them.
+# Handwritten SDK headers keep their own review policy.
+HeaderFilterRegex: '(^|[/\\])build[/\\](debug|release)[/\\]generated[/\\]'
 SystemHeaders: false
+FormatStyle: none
 CheckOptions:
+  bugprone-implicit-widening-of-multiplication-result.IgnoreConstantIntExpr: true
   misc-const-correctness.AnalyzeAutoVariables: true
   misc-const-correctness.AnalyzeLambdas: true
-  misc-const-correctness.AnalyzeParameters: true
-  # Child construction publishes its stable storage to the scope and scheduler.
-  # They mutate it through escaped aliases until close, even without direct uses.
+  # Parameter/borrow qualifiers encode source access and native overloads.
+  misc-const-correctness.AnalyzeParameters: false
+  misc-const-correctness.AnalyzeReferences: false
+  misc-const-correctness.AnalyzePointers: false
+  # The scheduler mutates Child storage through already-published aliases.
   misc-const-correctness.AllowedTypes: '^::carven::runtime::execution::Child(<.*>)?$'
-  # Check pointee constness without requiring top-level const on borrowed pointers.
-  misc-const-correctness.WarnPointersAsPointers: true
-  misc-const-correctness.WarnPointersAsValues: false
-  misc-const-correctness.TransformPointersAsPointers: true
-  misc-const-correctness.TransformPointersAsValues: false
   performance-move-const-arg.CheckTriviallyCopyableMove: true
+# Value/reference passing preserves source snapshots and length-delimited
+# byte literals may contain embedded NULs. Omit those two handwritten checks.
 ...

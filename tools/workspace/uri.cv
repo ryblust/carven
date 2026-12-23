@@ -1,0 +1,80 @@
+import std::ascii using { hex_value, is_alphanumeric }
+import std::utf using { UTF8Error, starts_with }
+
+enum URIError {
+    Unsupported,
+    Invalid
+}
+
+private const fn digit(byte: u8) -> u8 throw URIError =>
+    match hex_value(byte) {
+        .Found(value) => value,
+        .Missing => throw .Invalid,
+    };
+
+const fn path_from_uri(uri: str) -> String throw URIError + UTF8Error {
+    if !starts_with(uri, "file://") => throw URIError::Unsupported;
+    var start = 7usize;
+    if starts_with(uri, "file://localhost/") => start = 16;
+    if start >= uri.byte_length() || uri.bytes[start] != 47 => throw URIError::Unsupported;
+
+    var bytes: Vector<u8> = [];
+    var index = start;
+    while index < uri.byte_length() {
+        let byte = uri.bytes[index];
+        if byte == 37 {
+            if index + 2 >= uri.byte_length() => throw URIError::Invalid;
+            let value = (digit(uri.bytes[index + 1])? << 4) | digit(uri.bytes[index + 2])?;
+            if value == 0 => throw URIError::Invalid;
+            bytes.push(value);
+            index += 3;
+        } else {
+            if byte == 0 || byte == 35 || byte == 63 => throw URIError::Invalid;
+            bytes.push(byte);
+            index += 1;
+        }
+    }
+    return String::from_utf8(bytes)?;
+}
+
+const fn uri_from_path(path: str) -> String {
+    const hex = "0123456789ABCDEF";
+    var result: String = "file://";
+    for byte in path.bytes {
+        if is_alphanumeric(byte)
+            || byte == 47
+            || byte == 45
+            || byte == 46
+            || byte == 95
+            || byte == 126
+            || byte == 58
+        {
+            result.push(char::from_u32_unchecked(byte as u32));
+        } else {
+            result.push('%');
+            result.push(char::from_u32_unchecked(hex.bytes[(byte >> 4) as usize] as u32));
+            result.push(char::from_u32_unchecked(hex.bytes[(byte & 15) as usize] as u32));
+        }
+    }
+    return result;
+}
+
+const fn contains_path(root: str, path: str) -> bool =>
+    path == root
+    || (!root.is_empty()
+        && starts_with(path, root)
+        && (root.bytes.last() == 47
+            || (path.byte_length() > root.byte_length() && path.bytes[root.byte_length()] == 47)));
+
+test "Workspace: file URIs preserve Unicode spaces and escaped delimiters" {
+    let path = "/tmp/中文 name#?.cv";
+    try {
+        check(path_from_uri(uri_from_path(path))? == path);
+        check(path_from_uri("file://localhost/tmp/a.cv")? == "/tmp/a.cv");
+        check(contains_path("/tmp/project", "/tmp/project/src/a.cv"));
+        check(!contains_path("/tmp/project", "/tmp/project-other/a.cv"));
+    } catch {
+        URIError(_) => fail("valid file URI was rejected"),
+        UTF8Error(_) => fail("valid UTF-8 path was rejected"),
+    }
+}

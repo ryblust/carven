@@ -1,0 +1,218 @@
+import cli.terminal using { clear_loading, loading }
+import compilation.analysis using check_project;
+import compilation.execution using { execute_project, interpret_project, test_project }
+import compilation.product using ProductError;
+import compilation.report using CompilationFailure;
+import compilation.script using analyze_build_script;
+import driver.check using check_json;
+import driver.command using { CLIError, parse_command }
+import driver.diagnostic using render;
+import driver.dump using dump;
+import driver.fix using fix_source;
+import driver.help using { help_command, render_help, usage }
+import driver.init using initialize;
+import driver.model using { DriverError, from_load }
+import driver.preview using preview;
+import driver.project using { build_input, project_failure, publish, script_input }
+import driver.query using run_query;
+import driver.timing using CommandTiming;
+import driver.tool using { companion, enter_compiler, finish }
+import evaluation.native.model using { interpret_input, standard_input }
+import frontend.lexing.concrete using ConcreteTokens;
+import lint.project using lint_project;
+import output.capture using CapturedOutput;
+import project.load using { load_project, load_project_concrete_from, toolchain }
+import project.model using LoadError;
+import std::build using BuildError;
+import std::build.actions using run_source;
+import std::build.clean using clean_standalone;
+import std::compiler.timing using { begin_phase, end_phase }
+import std::fs using { FileError, link_status }
+import std::utf using contains;
+
+private fn execute(args: [String], &timing: CommandTiming) -> i32 throw DriverError {
+    let invocation = try {
+        parse_command(args)?
+    } catch {
+        CLIError(error) => throw .Usage(error, help_command(args[0])),
+    };
+    try {
+        match invocation {
+            .Help(topic) => print(usage(topic)),
+            .Version => println("carven 0.2.0"),
+            .Init(directory) => initialize(directory)?,
+            .RunFile(source, profile, arguments, timed) => {
+                timing.start(.Run, timed);
+                return run_source(source, profile, arguments)?;
+            },
+            .Companion(name, arguments) => companion(name, arguments)?,
+            .Project(request) => {
+                timing.start(
+                    match request.command.mode {
+                        .Build => .Build,
+                        .Clean => .Clean,
+                        .Query => .Query,
+                        .Run => .Run,
+                        .Test => .Test,
+                    },
+                    request.command.timings
+                );
+                if request.command.mode == .Query {
+                    run_query(request)?;
+                    return 0;
+                }
+                if request.command.mode == .Clean && link_status(request.source)? == .Missing {
+                    clean_standalone(request.command.profile)?;
+                    return 0;
+                }
+                let active = (request.command.mode == .Build || request.command.mode == .Test)
+                    && loading(request.source);
+                begin_phase("Load build script");
+                let project = try {
+                    load_project(request.source, ".")?
+                } catch {
+                    LoadError(error) => {
+                        clear_loading(active);
+                        timing.seal();
+                        throw project_failure(request, error);
+                    },
+                };
+                end_phase("Load build script");
+                begin_phase("Evaluate build script");
+                let input = build_input(1000000, request.command);
+                let analysis = try {
+                    analyze_build_script(project, input)?
+                } catch {
+                    CompilationFailure(failure) => {
+                        clear_loading(active);
+                        throw failure;
+                    },
+                };
+                clear_loading(active);
+                var output = execute_project(project, [], input, &&analysis)?;
+                end_phase("Evaluate build script");
+                output.publish();
+            },
+            .Product(request, timed) => {
+                timing.start(.Compile, timed);
+                match request.destination {
+                    .Selected | .All => {
+                        preview(request)?;
+                        return 0;
+                    },
+                    .Default | .Directory(_) => {},
+                }
+                publish(request)?;
+            },
+            .Source({ source: path, action, timings }) => {
+                timing.start(
+                    match action {
+                        .Check(_) => .Check,
+                        .Lint(_) => .Lint,
+                        .Fix(_) => .Fix,
+                        .Interpret(_) => .Interpret,
+                        .Test(_) => .Test,
+                        .Dump(_) => .Dump,
+                    },
+                    timings
+                );
+                match action {
+                    .Check(json) | .Lint(json) => {
+                        let lint = match action {
+                            .Lint(_) => true,
+                            _ => false
+                        };
+                        if json => return check_json(path, lint)?;
+                        var output = if lint {
+                            var concrete = ConcreteTokens {};
+                            let project = load_project_concrete_from(
+                                path,
+                                ".",
+                                toolchain()?,
+                                [],
+                                &concrete
+                            )?;
+                            lint_project(project, standard_input(1000000), concrete)?
+                        } else { check_project(
+                                load_project(path, ".")?,
+                                standard_input(1000000)
+                            )? };
+                        output.publish();
+                    },
+                    .Fix(dry_run) => fix_source(path, dry_run)?,
+                    .Interpret(request) => {
+                        var output =
+                        interpret_project(
+                            load_project(path, ".")?,
+                            request.arguments,
+                            script_input(
+                                interpret_input(request.controls.max_steps, request.controls.trace)
+                            )
+                        )?;
+                        output.publish();
+                    },
+                    .Test(controls) => {
+                        var (output, checked, executed) = test_project(
+                            load_project(path, ".")?,
+                            interpret_input(controls.max_steps, controls.trace)
+                        )?;
+                        output.publish();
+                        if checked + executed == 0 => eprintln(f"Test {path}  no tests");
+                        else =>
+                            eprintln(f"Test {path}  passed  {checked} static  {executed} runtime");
+                    },
+                    .Dump(kind) => dump(path, kind)?,
+                }
+            },
+        }
+    } catch {
+        BuildError(problem) => {
+            if !problem.diagnostics.is_empty() =>
+                throw .Compilation([.Diagnostic(.Rendered(problem.diagnostics))]);
+            throw .Product(problem.message);
+        },
+        LoadError(error) => throw from_load(error),
+        CompilationFailure(failure) => {
+            timing.seal();
+            var terminal = CapturedOutput::terminal();
+            terminal.append(failure.output);
+            throw .Compilation(failure.issues);
+        },
+        ProductError(.Invalid(message)) => throw .Product(message),
+        ProductError(.IO(error)) | FileError(error) => throw .Filesystem(error),
+    }
+    return 0;
+}
+
+private fn main(args) {
+    enter_compiler();
+    var timing = CommandTiming::new();
+    try {
+        let code = execute(args, &timing)?;
+        timing.report(code == 0);
+        if code != 0 => finish(code);
+    } catch {
+        DriverError(error) => {
+            timing.seal();
+            eprint(render(error));
+            timing.report(false);
+            finish(1);
+        },
+    }
+}
+
+test "CLI: timed help selects the documented command without executing it" {
+    for name in ["check", "compile", "interpret", "test", "query", "dump", "build", "run"] {
+        try {
+            match parse_command([name, "--timings", "--help"])? {
+                .Help(topic) => {
+                    check(topic == name);
+                    check(contains(render_help(topic, 80), "--timings"));
+                },
+                _ => fail(f"expected help for {name}"),
+            }
+        } catch {
+            CLIError(error) => fail(error.message),
+        }
+    }
+}

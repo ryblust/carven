@@ -1,0 +1,112 @@
+import .render using { quote_cpp_literal, render_trap }
+import backend.target.plan using { TargetPlanView, name_spelling }
+import semantic.program.boundary using public_identifier;
+import semantic.program.model using CheckedProgramView;
+import semantic.type.canonical using { NumericEnum, TypeID, integer_info }
+import std::collections using HashSet;
+
+const enum_metadata_path = "carven/enum-cases.cpp";
+
+const fn metadata_lookup(name: str) -> String =>
+    f"(::carven::generated::enum_metadata::{public_identifier(name)})";
+
+private const fn signature(&text: String, name: str) {
+    text.append_format(
+        f"auto ({public_identifier(name)})(::std::uint64_t cv_bits) noexcept -> ::std::pair<::std::string_view, ::std::size_t>"
+    );
+}
+
+const fn metadata_declarations(&text: String, names: [String]) {
+    if names.is_empty() => return;
+    text.append("\nnamespace carven::generated::enum_metadata {\n\n");
+    for name in names {
+        signature(&text, name);
+        text.append(";\n");
+    }
+    text.append("\n}\n");
+}
+
+const fn metadata_definitions(
+    &text: String,
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    needed: HashSet<String>
+) {
+    text.append("\nnamespace carven::generated::enum_metadata {\n\n");
+    var count = 0usize;
+    for index in plan.names.enum_order {
+        let name = name_spelling(plan, plan.names.enums[index]);
+        if !needed.contains(name) => continue;
+        let profile = match program.enums[index].profile {
+            .Numeric(profile) => profile,
+            .Payload => {
+                assert(false, "metadata lookup takes a numeric enum");
+            },
+        };
+        count += 1;
+        signature(&text, name);
+        text.append(" {\n    switch (cv_bits) {\n");
+        for item in 0..profile.values.length() {
+            let spelling = program.enums[index].cases[item].name.as_str();
+            text.append_format(f"    case {profile.values[item]}ULL: return {{::std::string_view(");
+            quote_cpp_literal(&text, spelling);
+            text.append_format(f", {spelling.byte_length()}), {item}}};\n");
+        }
+        text.append("    }\n");
+        render_trap(plan, .Match, [], 0, {}, 1, &text);
+        text.append("}\n");
+    }
+    assert(count == needed.values().length(), "each metadata lookup has an enum definition");
+    text.append("\n}\n");
+}
+
+// A direct ordinal also needs the same invalid-value check as a full match.
+// Do not narrow a wider representation before checking the input.
+const fn direct_ordinal(program: CheckedProgramView, profile: NumericEnum) -> bool {
+    match program.types[profile.underlying.index].kind {
+        .Builtin(kind) if integer_info(kind).width <= integer_info(.Usize).width => {},
+        _ => return false,
+    }
+    for index in 0..profile.values.length() {
+        if profile.values[index] != index as u64 => return false;
+    }
+    return !profile.values.is_empty();
+}
+
+enum CaseField {
+    Name,
+    Index,
+    PayloadCount,
+    Unknown,
+}
+
+const fn metadata_access(field: CaseField) -> str =>
+    match field {
+        .Name => "cv_case.first",
+        .Index => "cv_case.second",
+        .PayloadCount => "0",
+        .Unknown => "",
+    };
+
+// Older or authored Standard Craft layouts still use the checked match when
+// their metadata shape needs conversion or does not have the ordinary fields.
+const fn metadata_fields(program: CheckedProgramView, descriptor: TypeID) -> [CaseField; 3] {
+    var record = 0usize;
+    match program.types[descriptor.index].kind {
+        .Record(index) => { record = index; },
+        _ => return [CaseField::Unknown; 3],
+    }
+    let source = program.records[record].fields;
+    if source.length() != 3 => return [CaseField::Unknown; 3];
+    var fields = [CaseField::Unknown; 3];
+    for item in 0..source.length() {
+        let kind = program.types[source[item].value_type.index].kind;
+        match kind {
+            .Builtin(.Str) if source[item].name == "name" => { fields[item] = .Name; },
+            .Builtin(.Usize) if source[item].name == "index" => { fields[item] = .Index; },
+            .Builtin(.Usize) if source[item].name == "payload_count" => { fields[item] = .PayloadCount; },
+            _ => return [CaseField::Unknown; 3],
+        }
+    }
+    return fields;
+}

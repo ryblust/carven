@@ -1,0 +1,121 @@
+import .model using { Transfer, transfer_error, selected }
+import evaluation.value.storage using {
+    ChildIDs,
+    Address,
+    CallableTarget,
+    Memory,
+    ObjectID,
+    element,
+    storage_address,
+    store,
+    object_row,
+    object_type,
+}
+import evaluation.value.transfer using copy_value;
+import semantic.program.model using CallTarget;
+import semantic.type.canonical using { Type, TypeID }
+import source.text using Span;
+import std::collections using Lookup;
+
+enum CallableAdapter {
+    View,
+    Closure(CallTarget, bool),
+}
+
+const fn adapt_callable(
+    types: [Type],
+    &memory: Memory,
+    backing: Address,
+    type: TypeID,
+    adapter: CallableAdapter
+) -> ObjectID {
+    let actual = object_type(memory, backing.object.index);
+    if actual.index == type.index => return copy_value(&memory, backing.object);
+    match types[type.index].kind {
+        .Array(child_type, extent) => {
+            var children = Vector<ObjectID>::with_capacity(extent);
+            for index in 0..extent {
+                let child = element(memory, backing.object, index);
+                children.push(
+                    adapt_callable(
+                        types,
+                        &memory,
+                        storage_address(memory, child),
+                        child_type,
+                        adapter
+                    )
+                );
+            }
+            return store(
+                &memory,
+                {
+                    value_type: type,
+                    kind: .Elements(ChildIDs::listed(&&children)),
+                }
+            );
+        },
+        _ => {},
+    }
+    let target: CallableTarget = match adapter {
+        .View => .Borrowed(backing),
+        .Closure(function, stateless) => .Closure(
+            function,
+            if stateless { .Stateless(actual) } else { .Borrowed(backing) }
+        ),
+    };
+    return store(
+        &memory,
+        {
+            value_type: type,
+            kind: .Callable(target)
+        }
+    );
+}
+
+struct SelectedCallable {
+    target: CallTarget,
+    receiver: Lookup<Address>,
+}
+
+const fn callable_target(
+    &memory: Memory,
+    callee: Address,
+    source: usize,
+    span: Span
+) -> SelectedCallable throw Transfer {
+    var current = callee;
+    while true {
+        let object = selected(source, span, memory, current)?;
+        match object_row(memory, object.index)[0].kind {
+            .Callable(.Function(target)) => return {
+                target: target,
+                receiver: .Missing
+            },
+            .Callable(.Borrowed(backing)) => { current = backing; },
+            .Callable(.Closure(target, environment)) => {
+                let receiver = match environment {
+                    .Borrowed(address) => {
+                        selected(source, span, memory, address)?;
+                        address
+                    },
+                    .Stateless(type) => {
+                        let empty = store(
+                            &memory,
+                            {
+                                value_type: type,
+                                kind: .Elements(ChildIDs::new())
+                            }
+                        );
+                        storage_address(memory, empty)
+                    },
+                };
+                return {
+                    target: target,
+                    receiver: .Found(receiver)
+                };
+            },
+            _ => throw transfer_error(source, span, "a callable view has no target"),
+        }
+    }
+    assert(false, "a callable view resolves to a completed call target");
+}

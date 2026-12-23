@@ -1,0 +1,2416 @@
+import .completion using {
+    complete_members,
+    completion_case,
+    completion_choices,
+    completion_response,
+    has_choice
+}
+import .diagnostics using { DiagnosticCache, diagnostic_query, extent_inputs }
+import .extents using capture_extents;
+import .headers using { HeaderSearch, header_definition }
+import .impact using { BoundFunction, capture_functions }
+import .index using { Binding, Catalog, Coverage }
+import .location using { LocationLimit, Locations }
+import .operations using { OperationReport, capture_operations }
+import .parsing using { ParseCache, parse_cache_budget }
+import .references using reference_response;
+import .search using workspace_symbols;
+import .symbols using document_symbols;
+import .target using workspace_archive;
+import compilation.analysis using { analyze_workspace_project, source_project }
+import compilation.observation using observe_project;
+import compilation.report using { CompilationFailure, CompilationReport, CompilationReportCall }
+import compilation.reuse using digest;
+import evaluation.native.model using limited_input;
+import frontend.lexing.scan using LexedSource;
+import output.diagnostic using warning_rule;
+import project.discovery using { Discovery, DiscoveryStep, provided_source }
+import project.load using { SourceFiles, locate_source, module_source, source_name }
+import project.model using {
+    Compilation,
+    LoadError,
+    ModuleError,
+    ParsedModule,
+    RecoveredModule,
+    project_error
+}
+import project.path using { imported_module_name, quoted_header }
+import project.prepare using { prepare_sources, recover_lexed_module }
+import semantic.observation.extent_evidence using ExtentReader;
+import semantic.observation.failures using { FailureComparisons, FailureSite }
+import semantic.observation.field_names using FieldReview;
+import semantic.observation.model using {
+    DefinitionTarget,
+    DocumentFacts,
+    ObservationQuery,
+    SymbolDescription,
+    TypeFact,
+}
+import semantic.observation.observe using ConstantTargets;
+import semantic.observation.values using { ConstantReview, constant_preview, constant_sites }
+import semantic.product.archive.storage using ArchiveSource;
+import semantic.program.analyze using WorkspaceDemand;
+import semantic.program.model using CheckedProgramView;
+import semantic.program.product using AnalysisWarning;
+import semantic.type.forms using ObservedExtent;
+import semantic.type.query using program_type_model;
+import source.order using later_first;
+import source.text using { SourceSnapshot, Span, byte_span, source_byte_limit, error_rule }
+import tools.workspace.observation using {
+    constant_preview_budget,
+    constant_preview_bytes,
+    constant_preview_rows,
+    default_library_modifier,
+    readonly_modifier,
+    runtime_readonly_modifier,
+    target_key,
+    token_kind
+}
+import tools.workspace.query using { QueryKind, parse_query_kind }
+import tools.workspace.uri using { contains_path, uri_from_path }
+import std::collections using { HashMap, HashSet, Lookup }
+import std::fs using { FileError, join, resolve }
+import std::json using { JSONParseError, JSONValue, JSONValueError, encode }
+import std::order using sort_by;
+import std::process using { OperatingSystem, operating_system }
+import std::simd.bytes using equal_bytes;
+import std::utf using { ends_with, find, starts_with }
+
+struct PreparedObservation {
+    project: Compilation,
+    file_links: Lookup<JSONValue>,
+    issues: Vector<ModuleError>,
+    unavailable: Vector<(ModuleError, Vector<CompilationReportCall>)>,
+    uncacheable: HashSet<String>,
+    limited: bool,
+}
+
+private const fn overlays(request: JSONValue) -> Vector<SourceSnapshot> throw JSONValueError {
+    var sources: Vector<SourceSnapshot> = [];
+    for value in request.elements_at("overlays")? {
+        let content = value.get_str("text")?;
+        sources.push({
+            path: value.get_string("path")?,
+            bytes: Vector<u8>::from_slice(content.bytes),
+        });
+    }
+    return sources;
+}
+
+private const fn include_references(
+    files: SourceFiles,
+    roots: [String],
+    &discovery: Discovery
+) -> void throw ModuleError + FileError {
+    for root in roots {
+        let path = resolve(join(files.root, root))?;
+        if !ends_with(path, ".cv") || !contains_path(files.root, path) => continue;
+        discovery.include_root(source_name(files, path)?);
+    }
+}
+
+private enum Observation {
+    Diagnostics,
+    References,
+    Document,
+    Members,
+    Names,
+}
+
+private const fn prepare(
+    request: JSONValue,
+    &cache: ParseCache,
+    mode: Observation,
+    probe: ptr<LexedSource>
+) -> PreparedObservation throw JSONValueError {
+    let root = request.get_str("root")?;
+    let sdk = request.get_str("sdk")?;
+    let path = request.get_str("path")?;
+    let sources = overlays(request)?;
+    let work = request.get_u64("work")? as usize;
+    var roots: Vector<String> = [];
+    if mode == .References {
+        let query = request.get("query")?;
+        let entries = query.elements_at("roots")?;
+        if entries.length() > work => return {
+            limited: true,
+            uncacheable: HashSet<String>::new(),
+            ...
+        };
+        for item in entries {
+            roots.push(item.as_string()?);
+        }
+    }
+    let input = ObservationInput {
+        files: { root, sdk, sources },
+        path: path,
+        limit: request.get_u64("input_bytes")? as usize,
+        work: work,
+        roots: roots,
+    };
+    return collect(input, &cache, mode, probe, nullptr)?;
+}
+
+struct ObservationInput {
+    files: SourceFiles,
+    path: str,
+    limit: usize,
+    work: usize,
+    roots: [String],
+}
+
+private const fn recover(
+    files: SourceFiles,
+    name: String,
+    limit: usize,
+    &cache: ParseCache,
+    probe: ptr<LexedSource>,
+    binding: ptr<&Binding>
+) -> RecoveredModule throw LoadError {
+    let candidates: ptr<&Vector<RecoveredModule>> = if binding == nullptr { nullptr } else { binding->candidates(
+            name
+        ) };
+    if candidates != nullptr {
+        let location = try {
+            locate_source(files, name)?
+        } catch {
+            ModuleError(error) => throw .Source(error),
+        };
+        for i in 0..candidates->length() {
+            if (*candidates)[i].module.source.path != location.path => continue;
+            if (*candidates)[i].module.source.bytes.length() > limit => throw .Limit({
+                path: location.path,
+                limit: limit
+            });
+            return candidates->remove(i);
+        }
+    }
+    let source = module_source(files, name, limit)?;
+    if probe != nullptr => return recover_lexed_module(name, &&source, *probe);
+    return cache.recover(name, &&source, true);
+}
+
+// A loader diagnostic owns only the unresolved import at its exact site.
+private const fn import_cascade(issue: ModuleError, failed: HashSet<(String, u32, u32)>) -> bool {
+    if issue.code != .UnresolvedImport => return false;
+    return match issue.location {
+        .Source(span, _) => failed.contains((issue.path, span.start, span.end)),
+        .Path => false,
+    };
+}
+
+private const fn collect(
+    input: ObservationInput,
+    &cache: ParseCache,
+    mode: Observation,
+    probe: ptr<LexedSource>,
+    binding: ptr<&Binding>
+) -> PreparedObservation throw JSONValueError {
+    var result = PreparedObservation {
+        uncacheable: HashSet<String>::new(),
+        ...
+    };
+    let files = input.files;
+    let work = input.work;
+    var entry = String {};
+    try {
+        entry = source_name(files, input.path)?;
+    } catch {
+        ModuleError(issue) => {
+            result.issues.push(issue);
+            return result;
+        },
+    }
+    var used = 0usize;
+    var loads = 0usize;
+    var discovery = Discovery::new(entry);
+    if mode == .References {
+        try {
+            include_references(files, input.roots, &discovery)?;
+        } catch {
+            ModuleError(issue) => result.issues.push(issue),
+            FileError(failure) => result.issues.push(
+                project_error(failure.path, "cannot resolve a project reference root")
+            ),
+        }
+    }
+
+    var loaded_entry = false;
+    var failed_imports = HashSet<(String, u32, u32)>::new();
+    while {
+        if loads == work {
+            result.limited = true;
+            break;
+        }
+        var step: DiscoveryStep = .Complete;
+        try {
+            step = match mode {
+                .Diagnostics => discovery.next()?,
+                .Names => discovery.next_import(),
+                _ => discovery.next_observation()?,
+            };
+        } catch {
+            ModuleError(issue) => {
+                if mode != .Diagnostics || !import_cascade(issue, failed_imports) =>
+                    result.issues.push(issue);
+                break;
+            },
+        }
+        match step {
+            .Complete => break,
+            .Load(requested) => {
+                loads += 1;
+                var recovered = RecoveredModule {};
+                let probed = probe != nullptr && requested.name == entry;
+                if requested.source_required {
+                    try {
+                        recovered = recover(
+                            files,
+                            requested.name,
+                            input.limit - used,
+                            &cache,
+                            if probed { probe } else { nullptr },
+                            binding
+                        )?;
+                    } catch {
+                        LoadError(failure) => {
+                            match failure {
+                                .Limit(_) => {
+                                    result.limited = true;
+                                    break;
+                                },
+                                .Source(issue) => {
+                                    let located = discovery.attach(requested, issue);
+                                    if mode == .Diagnostics {
+                                        match requested.origin {
+                                            .Dependency(_, span) => {
+                                                let site = (located.path, span.start, span.end);
+                                                failed_imports.insert(&&site);
+                                            },
+                                            .Entry => {},
+                                        }
+                                    }
+                                    result.issues.push(&&located);
+                                },
+                                .IO(failure) => result.issues.push(
+                                    project_error(
+                                        failure.path,
+                                        "cannot read a source required by this observation"
+                                    )
+                                ),
+                                .Toolchain(_) => result.issues.push(
+                                    project_error(files.sdk, "the observation SDK is unavailable")
+                                ),
+                                .Resources(message) => result.issues.push(
+                                    project_error(files.sdk, message)
+                                ),
+                            }
+                            continue;
+                        },
+                    }
+                } else {
+                    recovered = cache.recover(
+                        requested.name,
+                        provided_source(requested.name),
+                        false
+                    );
+                }
+                used += recovered.module.source.bytes.length();
+                if probed || !requested.source_required || !recovered.issues.is_empty() {
+                    let name = requested.name;
+                    result.uncacheable.insert(&&name);
+                }
+                for issue in recovered.issues {
+                    result.issues.push(issue);
+                }
+                if requested.name == entry => loaded_entry = true;
+                let module = (&&recovered).module;
+                if mode == .Names => discovery.supply_scope(&&module);
+                else => discovery.supply(&&module);
+            },
+        }
+    }
+
+    if loaded_entry && !result.limited {
+        if mode == .Document {
+            let links = file_definitions(files, discovery, entry)?;
+            if !links.elements()?.is_empty() => result.file_links = .Found(links);
+        }
+        result.project = discovery.finish_observation();
+    }
+    return result;
+}
+
+enum ReviewState {
+    Complete,
+    Partial,
+    Limited,
+    Stale,
+}
+
+// The captured prefix is the revision returned by workspace_contracts.
+// A later position lookup can append SDK sources outside that revision.
+struct ReviewScope {
+    root: String,
+    captured: usize,
+    edits: HashMap<usize, bool>,
+    reached: Vector<usize>,
+    trace: bool,
+    functions: Vector<BoundFunction>,
+    field: FieldReview,
+}
+
+const fn current_sources(
+    prepared: PreparedObservation,
+    catalog: Catalog,
+    owners: Coverage,
+    scope: ptr<&ReviewScope>
+) -> bool {
+    for source in prepared.project.modules {
+        let prior = owners.paths.find(source.source.path);
+        // An uncaptured project source invalidates the revision. Installed
+        // SDK files outside the project are deliberately absent from its graph.
+        if scope != nullptr
+            && (prior == nullptr || *prior >= scope->captured)
+            && contains_path(scope->root, source.source.path) =>
+            return false;
+        if prior == nullptr => continue;
+        if scope != nullptr && *prior < scope->captured {
+            scope->reached.push(*prior);
+            let used = scope->edits.find_mut(*prior);
+            if used != nullptr {
+                *used = true;
+                continue;
+            }
+        }
+        if !equal_bytes(catalog.files[*prior].bytes, source.source.bytes) => return false;
+    }
+    return true;
+}
+
+const fn prepare_references(
+    &binding: Binding,
+    input: ObservationInput
+) -> PreparedObservation throw JSONValueError {
+    var cache = ParseCache::new(0);
+    return collect(input, &cache, .References, nullptr, addressof(&binding))?;
+}
+
+private const fn index_descriptions(
+    descriptions: [SymbolDescription]
+) -> HashMap<(u8, String, usize, usize, String), usize> {
+    var rows = HashMap<(u8, String, usize, usize, String), usize>::with_capacity(
+        descriptions.length()
+    );
+    for index in 0..descriptions.length() {
+        let key = target_key(descriptions[index].target);
+        let row = index;
+        rows.insert(&&key, &&row);
+    }
+    return rows;
+}
+
+private const fn target_identity(target: DefinitionTarget) -> JSONValue throw JSONValueError {
+    var result = JSONValue::object();
+    match target {
+        .Source(path, span) | .Intrinsic(path, span) | .External(path, span) => {
+            let kind = match target {
+                .Source(_, _) => "source",
+                .External(_, _) => "external",
+                _ => "intrinsic",
+            };
+            result.set("kind", JSONValue::string(kind))?;
+            result.set("path", JSONValue::string(path))?;
+            result.set("start", JSONValue::unsigned_integer(span.start as u64))?;
+            result.set("end", JSONValue::unsigned_integer(span.end as u64))?;
+        },
+        .Provided(module, name) => {
+            result.set("kind", JSONValue::string("provided"))?;
+            result.set("module", JSONValue::string(module))?;
+            result.set("name", JSONValue::string(name))?;
+        },
+    }
+    return result;
+}
+
+private const fn value_type(fact: TypeFact) -> JSONValue throw JSONValueError {
+    var result = JSONValue::object();
+    result.set(
+        "state",
+        JSONValue::string(
+            match fact {
+                .Unrequested => "unrequested",
+                .Known(_) | .KnownLiteral(_, _) => "known",
+                .Unavailable => "unavailable",
+                .Limited => "limited",
+            }
+        )
+    )?;
+    match fact {
+        .Known(name) => result.set("text", JSONValue::string(name))?,
+        .KnownLiteral(name, literal) => {
+            result.set("text", JSONValue::string(name))?;
+            result.set("literal", JSONValue::string(literal))?;
+        },
+        _ => {},
+    }
+    return result;
+}
+
+// Lexicographic order of two unsigned 32-bit source offsets.
+private const fn position_key(span: Span) -> u64 =>
+    ((span.start as u64) << 32) | (span.end as u64);
+
+private const fn file_definition(
+    &links: JSONValue,
+    span: Span,
+    path: str,
+    check_file: bool,
+    relative_angle: bool,
+    &remaining: usize
+) throw JSONValueError {
+    let bytes = path.byte_length() + 96;
+    if path.is_empty() || bytes > remaining => return;
+    var row = JSONValue::object();
+    row.set("start", JSONValue::unsigned_integer(span.start as u64))?;
+    row.set("end", JSONValue::unsigned_integer(span.end as u64))?;
+    row.set("path", JSONValue::string(path))?;
+    row.set("check_file", JSONValue::boolean(check_file))?;
+    if relative_angle => row.set("relative_angle", JSONValue::boolean(true))?;
+    links.push(&&row)?;
+    remaining -= bytes;
+}
+
+private const fn absolute_header(path: str, os: OperatingSystem) -> bool {
+    if os != .Windows => return starts_with(path, "/");
+    return starts_with(path, "//")
+        || (path.byte_length() > 1 && path.bytes[0] == 0x5c && path.bytes[1] == 0x5c)
+        || (path.byte_length() > 2
+            && path.bytes[1] == 0x3a
+            && (path.bytes[2] == 0x2f || path.bytes[2] == 0x5c));
+}
+
+private const fn file_definitions(
+    input: SourceFiles,
+    discovery: Discovery,
+    entry: str
+) -> JSONValue throw JSONValueError {
+    var links = JSONValue::array();
+    let module = discovery.loaded_module(entry);
+    if module == nullptr => return links;
+
+    let files = SourceFiles {
+        root: input.root,
+        sdk: input.sdk,
+        ...
+    };
+    var remaining = 16 * 1024usize;
+    for imported in module->syntax.imports {
+        let name = imported_module_name(entry, imported.reference);
+        let target = discovery.loaded_module(name);
+        if target == nullptr => continue;
+        // Compiler-provided declarations have no source URI. Use the same
+        // resolver to look for a real standard Craft source for the path.
+        let path = if starts_with(target->source.path, "<") {
+            try {
+                locate_source(files, name)?.path
+            } catch {
+                LoadError(_) | ModuleError(_) => String {},
+            }
+        } else { target->source.path };
+        file_definition(&links, imported.path_span, path, false, false, &remaining)?;
+    }
+    if module->syntax.headers.is_empty() => return links;
+    let os = operating_system();
+    for imported in module->syntax.headers {
+        match imported.path {
+            .Quoted(path) => {
+                let absolute = quoted_header(module->source.path, path);
+                if absolute_header(absolute, os) =>
+                    file_definition(&links, imported.path_span, absolute, true, false, &remaining)?;
+            },
+            .Angle(path) => {
+                let absolute = absolute_header(path, os);
+                file_definition(&links, imported.path_span, path, absolute, !absolute, &remaining)?;
+            },
+        }
+    }
+    return links;
+}
+
+private const fn encode_observation(
+    request: JSONValue,
+    prepared: PreparedObservation,
+    facts: DocumentFacts,
+    stamp_inputs: bool
+) -> JSONValue throw JSONValueError + LocationLimit {
+    var locations = Locations::new(request.get_u64("work")? as usize);
+    var result = JSONValue::object();
+    result.set("snapshot", request.get("snapshot")?)?;
+    result.set("path", JSONValue::string(facts.path))?;
+    result.set("configuration", request.get("configuration")?)?;
+    let state: str = match facts.state {
+        .Complete if prepared.issues.is_empty() => "complete",
+        .Limited => "limited",
+        _ => "partial",
+    };
+    result.set("state", JSONValue::string(state))?;
+
+    var occurrences = JSONValue::array();
+    let description_index = index_descriptions(facts.descriptions);
+    var previous_end = 0usize;
+    var missing_position = false;
+    var spans: Vector<u64> = [];
+    for occurrence in facts.occurrences {
+        spans.push(position_key(occurrence.span));
+    }
+    for index in later_first(spans) {
+        let occurrence = facts.occurrences[index];
+        assert(
+            occurrence.span.start as usize >= previous_end,
+            "source-binding observations have one non-overlapping role per identifier"
+        );
+        previous_end = occurrence.span.end as usize;
+        var item = JSONValue::object();
+        item.set("start", JSONValue::unsigned_integer(occurrence.span.start as u64))?;
+        item.set("end", JSONValue::unsigned_integer(occurrence.span.end as u64))?;
+        item.set("kind", JSONValue::unsigned_integer(token_kind(occurrence.kind)))?;
+        var modifiers = 0u64;
+        if occurrence.declaration => modifiers |= 1;
+        if occurrence.readonly {
+            modifiers |= readonly_modifier;
+            if occurrence.kind == .Variable => modifiers |= runtime_readonly_modifier;
+        }
+        if occurrence.asynchronous => modifiers |= 8;
+        let target = match occurrence.target {
+            .Source(path, span) => {
+                let bounds = locations.range(prepared.project, path, span)?;
+                var location = JSONValue::null();
+                if bounds.kind() != .Null {
+                    location = JSONValue::object();
+                    location.set("uri", JSONValue::string(uri_from_path(path)))?;
+                    location.set("range", &&bounds)?;
+                } else => missing_position = true;
+                for module in prepared.project.modules {
+                    if module.source.path == path
+                        && starts_with(module.name, "crafts.carven.std.")
+                    {
+                        modifiers |= default_library_modifier;
+                        break;
+                    }
+                }
+                location
+            },
+            .Provided(_, _) | .Intrinsic(_, _) => {
+                modifiers |= default_library_modifier;
+                JSONValue::null()
+            },
+            .External(_, _) => JSONValue::null(),
+        };
+        item.set("modifiers", JSONValue::unsigned_integer(modifiers))?;
+        item.set("target", &&target)?;
+        let row = description_index.find(target_key(occurrence.target));
+        let description = if row == nullptr { JSONValue::null() }
+        else { JSONValue::unsigned_integer(*row as u64) };
+        item.set("description", &&description)?;
+        occurrences.push(&&item)?;
+    }
+
+    result.set("occurrences", &&occurrences)?;
+    match prepared.file_links {
+        .Found(files) => {
+            let rows = files;
+            result.set("file_links", &&rows)?;
+        },
+        .Missing => {},
+    }
+    if !facts.members.is_empty() {
+        var sites = JSONValue::array();
+        spans.clear();
+        for member in facts.members {
+            spans.push(position_key(member.name));
+        }
+        for index in later_first(spans) {
+            let member = facts.members[index];
+            var site = JSONValue::object();
+            site.set("start", JSONValue::unsigned_integer(member.name.start as u64))?;
+            site.set("end", JSONValue::unsigned_integer(member.name.end as u64))?;
+            match member.role {
+                .Found(role) => site.set("kind", JSONValue::unsigned_integer(token_kind(role)))?,
+                .Missing => {},
+            }
+            if member.receiver_method => site.set("method", JSONValue::boolean(true))?;
+            if member.queried => site.set("queried", JSONValue::boolean(true))?;
+            sites.push(&&site)?;
+        }
+        result.set("member_sites", &&sites)?;
+    }
+    if missing_position && state == "complete" =>
+        result.set("state", JSONValue::string("partial"))?;
+
+    var descriptions = JSONValue::array();
+    for description in facts.descriptions {
+        var item = JSONValue::object();
+        item.set("identity", target_identity(description.target)?)?;
+        item.set("declaration", JSONValue::string(description.declaration))?;
+        item.set("documentation", JSONValue::string(description.documentation))?;
+        item.set("module", JSONValue::string(description.module))?;
+        item.set(
+            "form",
+            JSONValue::string(
+                match description.form {
+                    .Declaration => "declaration",
+                    .Binding => "binding",
+                    .Provided => "provided",
+                    .Intrinsic => "intrinsic",
+                    .External => "external",
+                }
+            )
+        )?;
+        item.set("value_type", value_type(description.value_type)?)?;
+        descriptions.push(&&item)?;
+    }
+    result.set("descriptions", &&descriptions)?;
+
+    var issues = JSONValue::array();
+    for issue in prepared.issues {
+        issues.push(encode_issue(prepared.project, issue, &locations)?)?;
+    }
+    for issue in facts.issues {
+        issues.push(encode_issue(prepared.project, issue, &locations)?)?;
+    }
+    result.set("issues", &&issues)?;
+
+    var inputs = JSONValue::array();
+    let open = request.elements_at("overlays")?;
+    var source = 0usize;
+    for path in facts.inputs {
+        var input = JSONValue::object();
+        input.set("path", JSONValue::string(path))?;
+        var version = JSONValue::integer(0);
+        for document in open {
+            if document.get_str("path")? == path => version = document.get("version")?;
+        }
+        input.set("version", &&version)?;
+        if stamp_inputs {
+            // Input order follows discovery, skipping compiler-provided modules.
+            let modules: [ParsedModule] = prepared.project.modules;
+            while source < modules.length() && modules[source].source.path != path {
+                ++source;
+            }
+            if source == modules.length() => throw JSONValueError::WrongKind;
+            input.set("digest", JSONValue::string(digest(modules[source].source.bytes)))?;
+            ++source;
+        }
+        inputs.push(&&input)?;
+    }
+    result.set("inputs", &&inputs)?;
+    return result;
+}
+
+private const fn encode_issue(
+    project: Compilation,
+    issue: ModuleError,
+    &locations: Locations
+) -> JSONValue throw JSONValueError + LocationLimit {
+    var item = JSONValue::object();
+    item.set("path", JSONValue::string(issue.path))?;
+    let uri = if starts_with(issue.path, "/") {
+        JSONValue::string(uri_from_path(issue.path))
+    } else {
+        JSONValue::null()
+    };
+    item.set("uri", &&uri)?;
+    item.set("message", JSONValue::string(issue.message))?;
+    if issue.code != .General => item.set("code", JSONValue::string(error_rule(issue.code).id))?;
+    var location = JSONValue::null();
+    match issue.location {
+        .Source(span, _) => {
+            location = locations.range(project, issue.path, span)?;
+            var bytes = JSONValue::object();
+            bytes.set("start", JSONValue::unsigned_integer(span.start as u64))?;
+            bytes.set("end", JSONValue::unsigned_integer(span.end as u64))?;
+            item.set("byte_span", &&bytes)?;
+        },
+        .Path => {},
+    }
+    if !issue.related.is_empty() {
+        var related = JSONValue::array();
+        for entry in issue.related {
+            let range = locations.range(project, issue.path, entry.note.span)?;
+            if range.kind() == .Null => continue;
+            var site = JSONValue::object();
+            site.set("role", JSONValue::string(entry.note.role))?;
+            site.set("message", JSONValue::string(entry.note.message))?;
+            site.set("range", &&range)?;
+            related.push(&&site)?;
+        }
+        item.set("related", &&related)?;
+    }
+    item.set("position_limited", JSONValue::boolean(location.kind() == .Null))?;
+    item.set("range", &&location)?;
+    return item;
+}
+
+const fn limited(request: JSONValue) -> JSONValue throw JSONValueError {
+    var result = JSONValue::object();
+    result.set("snapshot", request.get("snapshot")?)?;
+    result.set("path", request.get("path")?)?;
+    result.set("state", JSONValue::string("limited"))?;
+    result.set("occurrences", JSONValue::array())?;
+    result.set("descriptions", JSONValue::array())?;
+    result.set("issues", JSONValue::array())?;
+    result.set("inputs", JSONValue::array())?;
+    return result;
+}
+
+const fn observe(request: JSONValue) -> JSONValue throw JSONValueError {
+    var analyzer = Analyzer::new(0);
+    return analyzer.observe(request)?;
+}
+
+class Analyzer {
+    catalog: Catalog,
+    parsed: ParseCache,
+    history: DiagnosticCache,
+    headers: HeaderSearch,
+
+    const fn new(limit: usize) -> Analyzer => {
+        catalog: {},
+        parsed: ParseCache::new(limit),
+        history: DiagnosticCache::new(),
+        headers: HeaderSearch::new()
+    };
+
+    // Keep the edit local to this request. Only the parse cache may survive it.
+    const fn review(
+        &self,
+        input: ObservationInput,
+        catalog: Catalog,
+        owners: Coverage,
+        &scope: ReviewScope,
+        &issues: JSONValue,
+        &unavailable: JSONValue
+    ) -> ReviewState throw JSONValueError {
+        var prepared = collect(input, &self.parsed, .Diagnostics, nullptr, nullptr)?;
+        if prepared.limited => return .Limited;
+        if !current_sources(prepared, catalog, owners, addressof(&scope)) => return .Stale;
+        let complete = prepared.issues.is_empty()
+            && !prepared.project.modules.is_empty()
+            && check_document(
+                &prepared,
+                input.path,
+                input.work,
+                {},
+                if scope.trace || !scope.field.path.is_empty() { .Calls(
+                        addressof(&scope),
+                        addressof(owners)
+                    ) } else { .Diagnostics }
+            );
+        if !scope.field.path.is_empty() && !prepared.issues.is_empty() =>
+            scope.field.uncertain = true;
+        var locations = Locations::new(input.work);
+        try {
+            for issue in prepared.issues {
+                var row = encode_issue(prepared.project, issue, &locations)?;
+                row.set("entry", JSONValue::string(input.path))?;
+                issues.push(&&row)?;
+            }
+            for (issue, calls) in prepared.unavailable {
+                var row = encode_issue(prepared.project, issue, &locations)?;
+                row.set("entry", JSONValue::string(input.path))?;
+                row.set("calls", encode(calls)?)?;
+                unavailable.push(&&row)?;
+            }
+        } catch {
+            LocationLimit(_) => { prepared.limited = true; },
+        }
+        let state: ReviewState = if prepared.limited { .Limited } else if complete { .Complete } else { .Partial };
+        remember(&prepared, &self.parsed);
+        return state;
+    }
+
+    const fn observe(&self, request: JSONValue) -> JSONValue throw JSONValueError {
+        let query = request.get("query")?;
+        let kind = parse_query_kind(query.get_str("kind")?);
+        if kind == .Workspace => return workspace_symbols(&self.catalog, request)?;
+        if kind == .Symbols => return document_symbols(request)?;
+        if kind == .Completion => return complete_document(request, &self.parsed, self.history)?;
+        if kind == .Header => return header_definition(&self.headers, request, query)?;
+        let diagnostics = kind == .Diagnostics;
+        let references = kind == .References;
+        let mode: Observation = match kind {
+            .Diagnostics => .Diagnostics,
+            .References => .References,
+            _ => .Document,
+        };
+        var prepared = prepare(request, &self.parsed, mode, nullptr)?;
+        if prepared.limited => return limited(request)?;
+        let result = if diagnostics { diagnose(
+                request,
+                &prepared,
+                &self.history
+            )? } else if references {
+            match reference_response(
+                request,
+                query,
+                prepared.project,
+                prepared.issues.is_empty()
+            )? {
+                .Found(value) => value,
+                .Missing => limited(request)?,
+            }
+        } else {
+            let needs_extents = kind == .Type || (kind == .Bindings && query.has("failure_types")?);
+            var witness: Lookup<ExtentReader> = if needs_extents && prepared.issues.is_empty() {
+                self.history.extent_reader(
+                    request,
+                    diagnostic_query(request)?,
+                    prepared.project,
+                    {}
+                )?
+            } else { .Missing };
+            let reader = match witness {
+                .Found(&value) => addressof(&value),
+                .Missing => nullptr,
+            };
+            observe_document(request, query, kind, prepared, reader)?
+        };
+        remember(&prepared, &self.parsed);
+        return result;
+    }
+
+}
+
+private const fn remember(&prepared: PreparedObservation, &cache: ParseCache) {
+    while !prepared.project.modules.is_empty() {
+        let module = prepared.project.modules.pop();
+        if !prepared.uncacheable.contains(module.name) => cache.remember(&&module);
+    }
+}
+
+private const fn complete_document(
+    request: JSONValue,
+    &cache: ParseCache,
+    history: DiagnosticCache
+) -> JSONValue throw JSONValueError {
+    var choices = completion_choices(request)?;
+    match choices.member {
+        .Found(owner) if !choices.incomplete => {
+            let probe: ptr<LexedSource> = match owner {
+                .Dot(_, tokens, _, _) | .Associated(_, tokens, _) | .Names(_, tokens) => addressof(
+                    tokens
+                ),
+                _ => nullptr,
+            };
+            let mode: Observation = match owner {
+                .Names(_, _) => .Names,
+                _ => .Members,
+            };
+            var prepared = prepare(request, &cache, mode, probe)?;
+            if prepared.limited {
+                choices.incomplete = true;
+            } else {
+                complete_members(
+                    &choices,
+                    prepared.project,
+                    request,
+                    owner,
+                    history,
+                    prepared.issues.is_empty()
+                )?;
+                remember(&prepared, &cache);
+            }
+        },
+        _ => {},
+    }
+    return completion_response(request, &&choices)?;
+}
+
+private const fn failure_site(site: JSONValue) -> FailureSite throw JSONValueError {
+    let start = site.get_u64("start")?;
+    let end = site.get_u64("end")?;
+    if start >= end || end > source_byte_limit as u64 => throw .NumberConversion;
+    return {
+        path: site.get_string("path")?,
+        span: byte_span(start as usize, end as usize)
+    };
+}
+
+private const fn observe_document(
+    request: JSONValue,
+    query: JSONValue,
+    kind: QueryKind,
+    prepared: PreparedObservation,
+    reader: ptr<&ExtentReader>
+) -> JSONValue throw JSONValueError {
+    let path = request.get_str("path")?;
+    let work = request.get_u64("work")? as usize;
+    var comparisons = FailureComparisons {};
+    let compare = kind == .Bindings && query.has("failure_types")?;
+    if compare && prepared.issues.is_empty() {
+        let pairs = query.elements_at("failure_types")?;
+        if pairs.length() > work => return limited(request)?;
+        for pair in pairs {
+            comparisons.pairs.push(
+                (failure_site(pair.get("left")?)?, failure_site(pair.get("right")?)?)
+            );
+        }
+    }
+    let facts = if prepared.project.modules.is_empty() {
+        DocumentFacts {
+            path: path,
+            state: .Partial,
+            ...
+        }
+    } else {
+        let selected = match kind {
+            .Bindings => ObservationQuery::Bindings,
+            .Type => .TypeAt(query.get_u64("offset")? as usize),
+            _ => throw .WrongKind,
+        };
+        observe_project(prepared.project, path, selected, work, reader, &comparisons)
+    };
+    if facts.state == .Limited => return limited(request)?;
+    try {
+        var result = encode_observation(request, prepared, facts, compare)?;
+        if compare && result.get_str("state")? == "complete" {
+            var answers = JSONValue::array();
+            for answer in comparisons.answers {
+                answers.push(JSONValue::boolean(answer))?;
+            }
+            result.set("failure_types", &&answers)?;
+        }
+        return result;
+    } catch {
+        LocationLimit(_) => return limited(request)?,
+    }
+}
+
+private const fn append_preview(
+    &table: JSONValue,
+    &remaining: usize,
+    path: str,
+    span: Span,
+    value: str
+) throw JSONValueError {
+    let bytes = constant_preview_bytes(path, value);
+    if value.is_empty() || bytes > remaining => return;
+    var row = target_identity(.Source(path, span))?;
+    row.set("value", JSONValue::string(value))?;
+    table.push(&&row)?;
+    remaining -= bytes;
+}
+
+private const fn constant_previews(
+    program: CheckedProgramView,
+    targets: ConstantTargets
+) -> JSONValue throw JSONValueError {
+    var table = JSONValue::array();
+    var remaining = constant_preview_budget;
+    let model = program_type_model(program);
+    for site in constant_sites(targets, program.declarations) {
+        if table.elements()?.length() == constant_preview_rows => break;
+        if site.root.index >= program.constants.roots().length() => continue;
+        let path = program.sources[site.source].path.as_str();
+        let value = constant_preview(model, program.constants, site.root.index);
+        append_preview(&table, &remaining, path, site.span, value)?;
+    }
+    return table;
+}
+
+// A static assertion may run inside an imported factory. Prefer its own
+// site, otherwise use the nearest actual call in the requested document.
+private const fn assertion_issue(
+    &issues: Vector<ModuleError>,
+    report: CompilationReport,
+    path: str
+) {
+    var message = f"assertion failed: {report.condition}";
+    match report.message {
+        .Present(note) => message.append_format(f"\n{note}"),
+        .Absent => {},
+    }
+    if report.site.path == path {
+        issues.push({
+            path: path,
+            location: .Source(report.site.span, report.site.position),
+            message: &&message,
+            ...
+        });
+        return;
+    }
+    for call in report.calls {
+        if call.path != path => continue;
+        let site = report.site;
+        message.append_format(f"\n{site.path}:{site.position.line}:{site.position.column}");
+        issues.push({
+            path: path,
+            location: .Source(call.span, call.position),
+            message: &&message,
+            ...
+        });
+        return;
+    }
+}
+
+private struct DiagnosticExtras {
+    warnings: Vector<AnalysisWarning>,
+    extents: Vector<ObservedExtent>,
+    previews: JSONValue,
+}
+
+private enum Delivery {
+    Diagnostics,
+    Editor(ptr<&DiagnosticExtras>),
+    Calls(ptr<&ReviewScope>, ptr<Coverage>),
+    Operations(usize, String, Span, ptr<&OperationReport>),
+}
+
+// Scripts and editor requests must agree on permissions, limits and failure sites.
+private const fn check_document(
+    &prepared: PreparedObservation,
+    path: str,
+    work: usize,
+    &&archive: ArchiveSource,
+    delivery: Delivery
+) -> bool {
+    var review = ConstantReview {
+        work: work.min(4096),
+        limit: constant_preview_rows,
+        ...
+    };
+    try {
+        let demand: WorkspaceDemand = match delivery {
+            .Calls(review, _) if review != nullptr && !review->field.path.is_empty() => .Field(
+                work,
+                addressof(&review->field)
+            ),
+            .Calls(_, _) | .Operations(_, _, _, _) => .Program,
+            .Editor(_) => .Editor(addressof(&review)),
+            .Diagnostics => .Diagnostics,
+        };
+        let observed = analyze_workspace_project(
+            prepared.project,
+            limited_input(work, .Empty),
+            .Production,
+            path,
+            demand,
+            &&archive
+        )?;
+        match delivery {
+            .Diagnostics => {},
+            .Operations(at, target, name, report) => {
+                assert(report != nullptr);
+                *report = capture_operations(
+                    observed.0.program.view(),
+                    path,
+                    at,
+                    target,
+                    name,
+                    work
+                );
+            },
+            .Calls(review, owners) => {
+                assert(review != nullptr && owners != nullptr);
+                if review->field.limited {
+                    prepared.limited = true;
+                    return false;
+                }
+                if review->trace
+                    && !capture_functions(
+                        observed.0.program.view(),
+                        prepared.project,
+                        *owners,
+                        review->captured,
+                        path,
+                        work,
+                        &review->functions
+                    )
+                {
+                    prepared.limited = true;
+                    return false;
+                }
+            },
+            .Editor(extra) => {
+                assert(extra != nullptr);
+                extra->previews = try {
+                    constant_previews(observed.0.program.view(), observed.1)?
+                } catch {
+                    JSONValueError(_) => JSONValue::array(),
+                };
+                for finding in observed.0.warnings {
+                    if finding.warning.code == .ExcludedCopy => extra->warnings.push(finding);
+                }
+                extra->extents = (&&observed).1.extents;
+            },
+        }
+        return true;
+    } catch {
+        CompilationFailure(failure) => {
+            if review.limited => prepared.limited = true;
+            var complete = !review.partial && !review.limited && !failure.issues.is_empty();
+            for issue in failure.issues {
+                match issue {
+                    .Source(error) => prepared.issues.push(error),
+                    .Unavailable(error, calls) => {
+                        prepared.unavailable.push((error, calls));
+                        complete = false;
+                    },
+                    .Interrupted(_, _) => {
+                        prepared.limited = true;
+                        complete = false;
+                    },
+                    .Report(report) if report.kind == .Assert => {
+                        let count = prepared.issues.length();
+                        assertion_issue(&prepared.issues, report, path);
+                        if count == prepared.issues.length() => complete = false;
+                    },
+                    _ => { complete = false; },
+                }
+            }
+            match delivery {
+                .Editor(extra) if !review.rows.is_empty() => {
+                    assert(extra != nullptr);
+                    var remaining = constant_preview_budget;
+                    try {
+                        for (source, span, value) in review.rows {
+                            let target = prepared.project.modules[source].source.path.as_str();
+                            append_preview(&extra->previews, &remaining, target, span, value)?;
+                        }
+                    } catch {
+                        JSONValueError(_) => {},
+                    }
+                },
+                _ => {},
+            }
+            return complete;
+        },
+    }
+}
+
+const fn inspect_operations(
+    &prepared: PreparedObservation,
+    path: str,
+    at: usize,
+    target: str,
+    name: Span,
+    work: usize
+) -> OperationReport {
+    var report = OperationReport {
+        state: "unavailable",
+        ...
+    };
+    if prepared.issues.is_empty() {
+        check_document(
+            &prepared,
+            path,
+            work,
+            {},
+            .Operations(at, target, name, addressof(&report))
+        );
+    }
+    if prepared.limited => report.state = "limited";
+    return report;
+}
+
+// Signature inference may report a later declaration before an earlier body.
+private const fn issue_offset(issue: ModuleError) -> u32 =>
+    match issue.location {
+        .Source(span, _) => span.start,
+        .Path => 0,
+    };
+
+private const fn earlier_issue(left: ModuleError, right: ModuleError) -> bool =>
+    issue_offset(left) < issue_offset(right);
+
+private const fn diagnose(
+    request: JSONValue,
+    &prepared: PreparedObservation,
+    &history: DiagnosticCache
+) -> JSONValue throw JSONValueError {
+    let work = request.get_u64("work")? as usize;
+    let path = request.get_str("path")?;
+    // Recovery may omit an import. Only a complete source load can certify
+    // that an already open overlay was outside this analysis.
+    var complete = prepared.issues.is_empty() && !prepared.project.modules.is_empty();
+    let query = diagnostic_query(request)?;
+    var extra = DiagnosticExtras {
+        previews: JSONValue::array(),
+        ...
+    };
+    if complete {
+        match history.lookup(query, prepared.project) {
+            .Found(payload) => return deliver_diagnostics(
+                request,
+                prepared.project,
+                payload,
+                true
+            )?,
+            .Missing => {},
+        }
+        complete = check_document(
+            &prepared,
+            path,
+            work,
+            workspace_archive(request),
+            .Editor(addressof(&extra))
+        );
+        if prepared.limited
+            && prepared.issues.is_empty()
+            && extra.previews.elements()?.is_empty() =>
+            return limited(request)?;
+    }
+    var issues = JSONValue::array();
+    var locations = Locations::new(work);
+    if prepared.issues.length() > 1 => sort_by(&prepared.issues, earlier_issue);
+    try {
+        for issue in prepared.issues {
+            if issue.path == path =>
+                issues.push(encode_issue(prepared.project, issue, &locations)?)?;
+        }
+        for finding in extra.warnings {
+            let warning = finding.warning;
+            var row = encode_issue(
+                prepared.project,
+                {
+                    path: path,
+                    message: warning.message,
+                    location: .Source(warning.span, {}),
+                    ...
+                },
+                &locations
+            )?;
+            row.set("code", JSONValue::string(warning_rule(warning.code).id))?;
+            row.set("severity", JSONValue::string("warning"))?;
+            row.set("condition", locations.range(prepared.project, path, finding.condition)?)?;
+            issues.push(&&row)?;
+        }
+    } catch {
+        LocationLimit(_) => return limited(request)?,
+    }
+    var payload = JSONValue::object();
+    payload.set("issues", &&issues)?;
+    if prepared.limited => payload.set("limited", JSONValue::boolean(true))?;
+    let evidence = if !complete || extra.extents.is_empty() { String {} } else { capture_extents(
+            query.path,
+            extent_inputs(query, prepared.project),
+            extra.extents
+        )? };
+    if !extra.previews.elements()?.is_empty() =>
+        payload.set("constant_previews", (&&extra).previews)?;
+    if complete {
+        history.remember(query, prepared.project, payload, evidence, prepared.issues.is_empty())?;
+        if !evidence.is_empty() => payload.set("array_extents", JSONValue::string(evidence))?;
+    }
+    return deliver_diagnostics(request, prepared.project, payload, complete)?;
+}
+
+private const fn deliver_diagnostics(
+    request: JSONValue,
+    project: Compilation,
+    payload: JSONValue,
+    complete: bool
+) -> JSONValue throw JSONValueError {
+    var result = JSONValue::object();
+    result.set("snapshot", request.get("snapshot")?)?;
+    result.set("path", request.get("path")?)?;
+    result.set("state", JSONValue::string("complete"))?;
+    result.set("issues", payload.get("issues")?)?;
+    if payload.has("limited")? => result.set("limited", JSONValue::boolean(true))?;
+    if complete {
+        var open = HashSet<String>::new();
+        for overlay in request.elements_at("overlays")? {
+            let path = overlay.get_string("path")?;
+            open.insert(&&path);
+        }
+        var used = JSONValue::array();
+        for module in project.modules {
+            match open.remove(module.source.path) {
+                .Found(path) => used.push(JSONValue::string(path))?,
+                .Missing => {},
+            }
+        }
+        result.set("used_overlays", &&used)?;
+        if payload.has("array_extents")? =>
+            result.set("array_extents", payload.get("array_extents")?)?;
+    }
+    if payload.has("constant_previews")? =>
+        result.set("constant_previews", payload.get("constant_previews")?)?;
+    return result;
+}
+
+test "Analyzer: description lookup preserves full target identities" {
+    let span = Span {
+        start: 2,
+        end: 5
+    };
+    let source = DefinitionTarget::Source("same", span);
+    let targets: [DefinitionTarget; 6] = [
+        .Intrinsic("same", span),
+        source,
+        .External("same", span),
+        .Source(
+            "same",
+            {
+                start: 2,
+                end: 6
+            }
+        ),
+        .Provided("same", "left"),
+        .Provided("same", "right"),
+    ];
+    var descriptions: Vector<SymbolDescription> = [];
+    for target in targets {
+        descriptions.push({
+            target: target,
+            form: .Declaration,
+            value_type: .Unrequested,
+            ...
+        });
+    }
+    let index = index_descriptions(descriptions);
+    for expected in 0..targets.length() {
+        let row = index.find(target_key(targets[expected]));
+        check(row != nullptr && *row == expected);
+    }
+    check(index.find(target_key(.Source("other", span))) == nullptr);
+}
+
+test "Analyzer: selected issues join discovery and parser issues once" {
+    try {
+        let root = resolve("build/tests/analyzer-issues")?;
+        let path = f"{root}/main.cv";
+        let source = r"""
+            import left using *;
+            import right using *;
+            import missing using nope;
+            fn main() {
+                let typed: Shared = item;
+                let broken = ;
+            }
+            """;
+        var overlays = JSONValue::array();
+        for (name, text) in [
+            ("main", source),
+            ("left", "struct Shared {} const item = 1;"),
+            ("right", "struct Shared {} const item = 2;"),
+        ] {
+            var overlay = JSONValue::object();
+            overlay.set("path", JSONValue::string(f"{root}/{name}.cv"))?;
+            overlay.set("text", JSONValue::string(text))?;
+            overlay.set("version", JSONValue::integer(1))?;
+            overlays.push(&&overlay)?;
+        }
+        var query = JSONValue::object();
+        query.set("kind", JSONValue::string("bindings"))?;
+        var request = JSONValue::object();
+        request.set("root", JSONValue::string(root))?;
+        request.set("sdk", JSONValue::string(""))?;
+        request.set("path", JSONValue::string(path))?;
+        request.set("snapshot", JSONValue::integer(1))?;
+        request.set("configuration", JSONValue::object())?;
+        request.set("input_bytes", JSONValue::integer(65536))?;
+        request.set("work", JSONValue::integer(10000))?;
+        request.set("query", &&query)?;
+        request.set("overlays", &&overlays)?;
+
+        let result = observe(request)?;
+        check(result.get_str("state")? == "partial");
+        let issues = result.elements_at("issues")?;
+        require(issues.length() == 5);
+        var reports: [usize; 4] = [0, 0, 0, 0];
+        for issue in issues {
+            check(issue.get_str("path")? == path);
+            let start = issue.get("range")?.get("start")?;
+            let line = start.get_u64("line")?;
+            let column = start.get_u64("character")?;
+            match (issue.get_str("message")?, line, column) {
+                ("cannot find source for module 'missing'", 2, 0) => { ++reports[0]; },
+                ("expected a value expression supported by this compiler", 5, 17) => {
+                    ++reports[1];
+                },
+                ("name is ambiguous between wildcard imports", 4, 15) => { ++reports[2]; },
+                ("name is ambiguous between wildcard imports", 4, 24) => { ++reports[3]; },
+                ("imported module was not supplied to semantic analysis", 2, 0) => {},
+                _ => fail("unexpected analyzer issue or location"),
+            }
+        }
+        for count in reports {
+            check(count == 1);
+        }
+        var diagnostics = JSONValue::object();
+        diagnostics.set("kind", JSONValue::string("diagnostics"))?;
+        request.set("query", &&diagnostics)?;
+        let checked = observe(request)?;
+        check(!checked.has("used_overlays")?);
+        let reported = checked.elements_at("issues")?;
+        require(reported.length() == 2);
+        for issue in reported {
+            let message = issue.get_str("message")?;
+            check(
+                message == "cannot find source for module 'missing'"
+                || message == "expected a value expression supported by this compiler"
+            );
+        }
+
+        var references = JSONValue::object();
+        references.set("kind", JSONValue::string("references"))?;
+        references.set("offset", JSONValue::integer(7))?;
+        references.set("include_declaration", JSONValue::boolean(true))?;
+        var roots = JSONValue::array();
+        roots.push(JSONValue::string("main.cv"))?;
+        roots.push(JSONValue::string("absent.cv"))?;
+        references.set("roots", &&roots)?;
+        request.set("path", JSONValue::string(f"{root}/left.cv"))?;
+        request.set("query", &&references)?;
+        let recovered = observe(request)?;
+        check(recovered.get_str("state")? == "partial");
+        check(!recovered.elements_at("items")?.is_empty());
+    } catch {
+        FileError(error) => fail(f"cannot locate the analyzer fixture: {error.path}"),
+        JSONValueError(_) => fail("the analyzer must return located issues"),
+    }
+}
+
+test "Analyzer: compare explicit failure types within one observed snapshot" {
+    try {
+        var request = JSONValue::parse(
+            r"""
+            {
+              "root":"/types","sdk":"","path":"/types/main.cv","configuration":0,
+              "work":512,"input_bytes":65536,
+              "query":{"kind":"bindings","failure_types":[
+                {"left":{"path":"/types/main.cv","start":87,"end":94},
+                 "right":{"path":"/types/one.cv","start":63,"end":76}},
+                {"left":{"path":"/types/main.cv","start":87,"end":94},
+                 "right":{"path":"/types/main.cv","start":97,"end":104}}
+              ]}
+            }
+            """
+        )?;
+        let peer = "struct Problem {} struct Wrap<T> { value: T } fn other() throw Wrap<Problem> {}";
+        var analyzer = Analyzer::new(parse_cache_budget);
+        var version = 0i64;
+        let revisions = [
+            ("one", "two", false),
+            ("two", "one", false),
+            ("bad", "one", false),
+            ("one", "two", true),
+            ("one", "two", false),
+        ];
+        for (left, right, extra) in revisions {
+            ++version;
+            let source = f"import {left} using {{ Problem as P, Wrap }} import {right} using Problem as Q; fn read() throw Wrap<P> + Wrap<Q> {{}}";
+            // The imported declaration matters, other signatures in this module do not.
+            var other: String = peer;
+            if extra {
+                for i in 0..140 {
+                    other.append_format(f"fn unused{i}<T>() throw Problem {{}}");
+                }
+            }
+            var overlays = JSONValue::array();
+            for (name, text) in [
+                ("main", source.as_str()),
+                ("one", peer),
+                ("two", other.as_str())
+            ] {
+                var input = JSONValue::object();
+                input.set("path", JSONValue::string(f"/types/{name}.cv"))?;
+                input.set("text", JSONValue::string(text))?;
+                input.set("version", JSONValue::integer(version))?;
+                overlays.push(&&input)?;
+            }
+            request.set("overlays", &&overlays)?;
+            request.set("snapshot", JSONValue::integer(version))?;
+            let reply = analyzer.observe(request)?;
+            if left == "bad" {
+                check(reply.get_str("state")? == "partial" && !reply.has("failure_types")?);
+                continue;
+            }
+            require(reply.get_str("state")? == "complete");
+            let answers = reply.elements_at("failure_types")?;
+            require(answers.length() == 2);
+            check(answers[0].as_bool()? == (left == "one"));
+            check(!answers[1].as_bool()?);
+        }
+        request.set("work", JSONValue::integer(1))?;
+        let limited = analyzer.observe(request)?;
+        check(limited.get_str("state")? == "limited" && !limited.has("failure_types")?);
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => fail("invalid failure comparison response"),
+    }
+}
+
+test "Analyzer: failure type equality uses only lengths proven for the current inputs" {
+    try {
+        var request = JSONValue::parse(
+            r"""
+            {
+              "root":"/ext","sdk":"","path":"/ext/main.cv","configuration":0,
+              "work":100000,"input_bytes":65536,
+              "overlays":[{"path":"/ext/main.cv","text":"","version":1}],
+              "query":{"kind":"bindings","failure_types":[
+                {"left":{"path":"/ext/main.cv","start":52,"end":65},
+                 "right":{"path":"/ext/main.cv","start":82,"end":95}}
+              ]}
+            }
+            """
+        )?;
+        let bindings = request.get("query")?;
+        let diagnostics = JSONValue::parse(r#"{"kind":"diagnostics"}"#)?;
+        var analyzer = Analyzer::new(parse_cache_budget);
+        var version = 0i64;
+        for count in [2, 3, 2] {
+            ++version;
+            let text = f"struct Wrap<T> {{ x:T }} const n={count}usize; fn a() throw Wrap<[i32;n]> {{}} fn b() throw Wrap<[i32;2]> {{}} fn main() {{}}";
+            var input = JSONValue::object();
+            input.set("path", JSONValue::string("/ext/main.cv"))?;
+            input.set("text", JSONValue::string(text))?;
+            input.set("version", JSONValue::integer(version))?;
+            var overlays = JSONValue::array();
+            overlays.push(&&input)?;
+            request.set("overlays", &&overlays)?;
+            request.set("snapshot", JSONValue::integer(version))?;
+            if version < 3 {
+                let cold = analyzer.observe(request)?;
+                check(cold.get_str("state")? == "partial" && !cold.has("failure_types")?);
+            }
+            let diagnostic_query = diagnostics;
+            request.set("query", &&diagnostic_query)?;
+            let result = analyzer.observe(request)?;
+            require(result.get_str("state")? == "complete");
+            let binding_query = bindings;
+            request.set("query", &&binding_query)?;
+            let reply = analyzer.observe(request)?;
+            require(reply.get_str("state")? == "complete");
+            let answers = reply.elements_at("failure_types")?;
+            require(answers.length() == 1);
+            check(answers[0].as_bool()? == (count == 2));
+        }
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => fail("invalid length comparison response"),
+    }
+}
+
+test "Analyzer: reference coverage distinguishes open files, declared roots and index limits" {
+    try {
+        var request = JSONValue::parse(
+            r"""
+            {"root":"/refs","sdk":"","path":"/refs/provider.cv","work":1000,"input_bytes":8192,
+             "overlays":[{"path":"/refs/provider.cv","text":"fn greet() -> i32 => 42;"}]}
+            """
+        )?;
+        var analyzer = Analyzer::new(parse_cache_budget);
+        let source: String = "import .provider using greet; fn run() -> i32 => greet();";
+        for step in 0..5 {
+            var query = JSONValue::parse(
+                r"""
+                {"kind":"references","offset":3,"include_declaration":true,"roots":[]}
+                """
+            )?;
+            if step != 0 {
+                var roots = JSONValue::array();
+                roots.push(JSONValue::string("caller.cv"))?;
+                query.set("roots", &&roots)?;
+            }
+            if step == 1 => query.set("standalone", JSONValue::boolean(true))?;
+            var text = source;
+            if step == 3 {
+                for _ in 0..1500 {
+                    text.append("\n");
+                }
+            }
+            var caller = JSONValue::object();
+            caller.set("path", JSONValue::string("/refs/caller.cv"))?;
+            caller.set("text", JSONValue::string(text))?;
+            var overlays = JSONValue::array();
+            let provider = request.elements_at("overlays")?[0];
+            overlays.push(&&provider)?;
+            overlays.push(&&caller)?;
+            request.set("overlays", &&overlays)?;
+            request.set("snapshot", JSONValue::integer(step as i64))?;
+            request.set("query", &&query)?;
+            let reply = analyzer.observe(request)?;
+            let state = match step {
+                0 | 1 => "partial",
+                3 => "limited",
+                _ => "complete",
+            };
+            check(reply.get_str("state")? == state);
+            check(reply.get_bool("source_complete")? == (state == "complete"));
+            let rows = reply.elements_at("items")?;
+            require(rows.length() == if step == 0 || step == 3 { 1usize } else { 3usize });
+            check(rows[0].get_str("uri")? == "file:///refs/provider.cv");
+        }
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => fail("unexpected reference coverage response"),
+    }
+}
+
+test "Analyzer: native reference coverage follows the overlay independently of locations" {
+    try {
+        var request = JSONValue::parse(
+            r"""
+            {"root":"/refs","sdk":"","path":"/refs/main.cv","work":10000,"input_bytes":8192}
+            """
+        )?;
+        var analyzer = Analyzer::new(parse_cache_budget);
+        var version = 0i64;
+        for native in [false, true, false] {
+            version += 1;
+            let prefix = if native { "private export(cpp) fn " } else { "private fn " };
+            var overlay = JSONValue::object();
+            overlay.set("path", request.get("path")?)?;
+            overlay.set("text", JSONValue::string(f"{prefix}collect() -> i32 => 7;"))?;
+            var overlays = JSONValue::array();
+            overlays.push(&&overlay)?;
+            request.set("overlays", &&overlays)?;
+            request.set("snapshot", JSONValue::integer(version))?;
+            for include in [false, true] {
+                var query = JSONValue::parse(
+                    r"""
+                    {"kind":"references","roots":["main.cv"]}
+                    """
+                )?;
+                query.set("offset", JSONValue::unsigned_integer(prefix.byte_length() as u64))?;
+                query.set("include_declaration", JSONValue::boolean(include))?;
+                request.set("query", &&query)?;
+                let reply = analyzer.observe(request)?;
+                check(reply.get_i64("snapshot")? == version);
+                check(reply.get_str("state")? == if native { "partial" } else { "complete" });
+                check(reply.get_bool("source_complete")?);
+                check(reply.get_bool("native_callers_excluded")? == native);
+                let rows = reply.elements_at("items")?;
+                if include {
+                    require(rows.length() == 1);
+                    let start = rows[0].get("range")?.get("start")?;
+                    check(start.get_u64("character")? == prefix.byte_length() as u64);
+                } else => check(rows.is_empty());
+            }
+        }
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => fail("unexpected reference reply"),
+    }
+}
+
+test "Analyzer: semantic diagnostics use the current overlay and UTF-16 positions" {
+    try {
+        let root = resolve("build/tests/analyzer-diagnostics")?;
+        let path = f"{root}/main.cv";
+        var request = JSONValue::object();
+        request.set("root", JSONValue::string(root))?;
+        request.set("sdk", JSONValue::string(""))?;
+        request.set("path", JSONValue::string(path))?;
+        request.set("input_bytes", JSONValue::integer(65536))?;
+        request.set("work", JSONValue::integer(100000))?;
+        var query = JSONValue::object();
+        query.set("kind", JSONValue::string("diagnostics"))?;
+        request.set("query", &&query)?;
+        var analyzer = Analyzer::new(parse_cache_budget);
+        var version = 0i64;
+        let assertion = r#"const { assert(false, "stop"); }"#;
+        for (source, message, line, column, end) in [
+            ("fn main() { let value: i32 = 1; }", "", 0u64, 0u64, 0u64),
+            (
+                "fn main() {\r\n    let label = \"😀\"; println(missing_value);\r\n}\r\n",
+                "unknown value name 'missing_value'",
+                1u64,
+                30u64,
+                43u64
+            ),
+            ("fn main() { let value: i32 = 1; }", "", 0u64, 0u64, 0u64),
+            (
+                "fn main() {\n    let value: i32 = \"bad\";\n}",
+                "expected 'i32', found 'str'",
+                1u64,
+                21u64,
+                26u64
+            ),
+            (assertion, "assertion failed: false\nstop", 0u64, 8u64, 14u64),
+            ("// Header\nstruct main {}", "main must be a function", 1u64, 7u64, 11u64),
+            ("fn main() { let value: MissingType = 1; }", "unknown type name", 0u64, 23u64, 34u64),
+            (
+                "fn main() { let replacement: i32 = 2; let checked: bool = replacement != 1; }",
+                "",
+                0u64,
+                0u64,
+                0u64
+            ),
+        ] {
+            version += 1;
+            request.set("snapshot", JSONValue::integer(version))?;
+            var overlay = JSONValue::object();
+            overlay.set("path", JSONValue::string(path))?;
+            overlay.set("text", JSONValue::string(source))?;
+            overlay.set("version", JSONValue::integer(version))?;
+            var overlays = JSONValue::array();
+            overlays.push(&&overlay)?;
+            request.set("overlays", &&overlays)?;
+            let result = analyzer.observe(request)?;
+            check(result.get_i64("snapshot")? == version);
+            check(result.get_str("state")? == "complete");
+            if source == assertion {
+                check(!result.has("used_overlays")?);
+            } else {
+                let used = result.elements_at("used_overlays")?;
+                require(used.length() == 1);
+                check(used[0].as_str()? == path);
+            }
+            let issues = result.elements_at("issues")?;
+            if message.is_empty() {
+                check(issues.is_empty());
+            } else {
+                require(issues.length() == 1);
+                check(issues[0].get_str("message")? == message);
+                let range = issues[0].get("range")?;
+                let start = range.get("start")?;
+                let finish = range.get("end")?;
+                check(start.get_u64("line")? == line && finish.get_u64("line")? == line);
+                check(start.get_u64("character")? == column && finish.get_u64("character")? == end);
+            }
+        }
+
+        // A broken dependency must not hide a definite error in this document.
+        version += 1;
+        request.set("snapshot", JSONValue::integer(version))?;
+        var overlays = JSONValue::array();
+        for (file, text) in [
+            (
+                "main.cv",
+                "import helper using work; fn main() { work(); } fn other() { println(local_error); }"
+            ),
+            ("helper.cv", "fn work() { println(dependency_error); }"),
+        ] {
+            var overlay = JSONValue::object();
+            overlay.set("path", JSONValue::string(f"{root}/{file}"))?;
+            overlay.set("text", JSONValue::string(text))?;
+            overlay.set("version", JSONValue::integer(version))?;
+            overlays.push(&&overlay)?;
+        }
+        request.set("overlays", &&overlays)?;
+        let current = analyzer.observe(request)?;
+        let issues = current.elements_at("issues")?;
+        require(issues.length() == 1);
+        check(issues[0].get_str("message")? == "unknown value name 'local_error'");
+    } catch {
+        FileError(error) => fail(f"cannot locate the analyzer fixture: {error.path}"),
+        JSONValueError(_) => fail("typed diagnostics must include the compiler source range"),
+    }
+}
+
+test "Analyzer: independent bodies retain declared results and wait for inferred ones" {
+    let bad = "fn first() -> i32 => missing();";
+    let inferred = "fn first() => missing();";
+    let caller = "fn caller() -> bool => first();";
+    let wrong = "fn second() -> bool => 22;";
+    let fixed = "fn first() -> bool => true;";
+    try {
+        let root = resolve("build/tests/analyzer-bodies")?;
+        let path = f"{root}/main.cv";
+        var analyzer = Analyzer::new(parse_cache_budget);
+        var request = JSONValue::parse(
+            r#"{"sdk":"","work":100000,"input_bytes":65536,"query":{"kind":"diagnostics"}}"#
+        )?;
+        request.set("root", JSONValue::string(root))?;
+        request.set("path", JSONValue::string(path))?;
+        var version = 0i64;
+        let cases: [([str; 3], Vector<usize>); 5] = [
+            ([bad, caller, wrong], [0, 1, 2]),
+            ([caller, inferred, wrong], [1, 2]),
+            ([wrong, inferred, caller], [0, 1]),
+            ([fixed, caller, ""], []),
+            ([bad, caller, wrong], [0, 1, 2]),
+        ];
+        for (lines, expected) in cases {
+            version += 1;
+            let text = f"{lines[0]}\n{lines[1]}\n{lines[2]}\nconst count = 40 + 2;";
+            request.set("snapshot", JSONValue::integer(version))?;
+            var overlay = JSONValue::object();
+            overlay.set("path", JSONValue::string(path))?;
+            overlay.set("text", JSONValue::string(text))?;
+            overlay.set("version", JSONValue::integer(version))?;
+            var inputs = JSONValue::array();
+            inputs.push(&&overlay)?;
+            request.set("overlays", &&inputs)?;
+            let reply = analyzer.observe(request)?;
+            let values = reply.elements_at("constant_previews")?;
+            require(values.length() == 1);
+            check(values[0].get_str("value")? == "42");
+            let issues = reply.elements_at("issues")?;
+            require(issues.length() == expected.length());
+            for k in 0..issues.length() {
+                let line = expected[k];
+                let start = issues[k].get("range")?.get("start")?;
+                check(start.get_u64("line")? as usize == line);
+                if lines[line] == bad || lines[line] == inferred {
+                    check(issues[k].get_str("message")? == "unknown function name 'missing'");
+                } else {
+                    check(issues[k].get_str("code")? == "CV-TYPE-MISMATCH");
+                }
+            }
+        }
+    } catch {
+        FileError(error) => fail(error.path),
+        JSONParseError(_) | JSONValueError(_) => fail("missing document diagnostic or preview"),
+    }
+}
+
+test "Analyzer: failed and nested initializers spend one request allowance" {
+    let setup = r"""
+        private const count = 40 + 2;
+        private const fn cost(n: i32) -> i32 {
+            var acc = 0;
+            for i in 0..n { acc += 1; }
+            return acc;
+        }
+        """;
+    try {
+        let root = resolve("build/tests/analyzer-budget")?;
+        let path = f"{root}/main.cv";
+        var analyzer = Analyzer::new(parse_cache_budget);
+        var request = JSONValue::parse(
+            r#"{"sdk":"","input_bytes":65536,"query":{"kind":"diagnostics"}}"#
+        )?;
+        request.set("root", JSONValue::string(root))?;
+        request.set("path", JSONValue::string(path))?;
+        var version = 0i64;
+        for nested in [false, true] {
+            var text = f"{setup}\n";
+            for i in 0..5 {
+                text.append_format(f"private const v{i} = cost(100)");
+                if !nested => text.append(" / 0");
+                else if i < 4 => text.append_format(f" + v{i + 1}");
+                text.append(";\n");
+            }
+            if !nested => text.append("private const dependent = v0;");
+            for work in [1000i64, 10000, 1000] {
+                version += 1;
+                request.set("snapshot", JSONValue::integer(version))?;
+                request.set("work", JSONValue::integer(work))?;
+                var overlay = JSONValue::object();
+                overlay.set("path", JSONValue::string(path))?;
+                overlay.set("text", JSONValue::string(text))?;
+                overlay.set("version", JSONValue::integer(version))?;
+                var inputs = JSONValue::array();
+                inputs.push(&&overlay)?;
+                request.set("overlays", &&inputs)?;
+                let reply = analyzer.observe(request)?;
+                let values = reply.elements_at("constant_previews")?;
+                require(!values.is_empty());
+                check(values[0].get_str("value")? == "42");
+                let issues = reply.elements_at("issues")?;
+                if work == 1000 {
+                    check(reply.get_bool("limited")?);
+                    check(!reply.has("used_overlays")?);
+                    if nested => check(values.length() < 6 && issues.is_empty());
+                    else => check(!issues.is_empty() && issues.length() < 5);
+                } else {
+                    check(!reply.has("limited")?);
+                    if nested => check(values.length() == 6 && issues.is_empty());
+                    else => check(issues.length() == 5 && values.length() == 1);
+                }
+            }
+        }
+    } catch {
+        FileError(error) => fail(error.path),
+        JSONParseError(_) | JSONValueError(_) => fail("missing request-scoped diagnostics"),
+    }
+}
+
+test "Analyzer: member completion borrows named lengths at their actual type demands" {
+    let header = "import helper using width; struct Record { item: i32 } ";
+    let signature = "fn mixed(v: [u8; width], r: Record) { ";
+    let helper = "const width: usize = 2;";
+    try {
+        for (declaration, before, after, member, detail, needs_value) in [
+            (signature, "r.", "item; }", "item", "item: i32", false),
+            (signature, "v.", "slice(); }", "slice", "fn [u8; 2]::slice(self)", true),
+            (signature, "let rows = [r; width]; rows[0].", "item; }", "item", "item: i32", true),
+            (
+                "fn main() { ",
+                "let a = [7u8; width]; a.",
+                "slice(); }",
+                "slice",
+                "fn [u8; 2]::slice(self)",
+                true
+            ),
+        ] {
+            var request = completion_case(
+                f"{header}{declaration}{before}",
+                after,
+                "helper.cv",
+                helper
+            )?;
+            request.set("work", JSONValue::integer(100000))?;
+            var check_request = request;
+            var kind = JSONValue::object();
+            kind.set("kind", JSONValue::string("diagnostics"))?;
+            check_request.set("query", &&kind)?;
+            let checked = observe(check_request)?;
+            require(checked.elements_at("issues")?.is_empty());
+            let witness = checked.get_string("array_extents")?;
+            for valid in [true, false] {
+                request.set("array_extents", JSONValue::string(witness))?;
+                // The available rows still have the same binding and count.
+                // A different work limit invalidates their source receipt.
+                request.set("work", JSONValue::integer(if valid { 100000 } else { 90000 }))?;
+                let answer = observe(request)?;
+                check(answer.get_bool("isIncomplete")? == (!valid && needs_value));
+                var exact = false;
+                for item in answer.elements_at("items")? {
+                    if item.get_str("label")? == member
+                        && item.has("detail")?
+                        && starts_with(item.get_str("detail")?, detail) =>
+                        exact = true;
+                }
+                check(exact == (valid || !needs_value));
+            }
+        }
+    } catch {
+        JSONValueError(error) => fail("unexpected extent observation"),
+    }
+}
+
+test "Analyzer: earlier inferred constants supply types without running their initializers" {
+    try {
+        for initializer in ["16usize", "8usize + 8usize", "compute()"] {
+            let before = f"const fn compute() -> usize {{ assert(false); return 16; }} const work = {initializer}; struct View {{ count: usize }} fn visit(v: View) {{ let n: usize = work; v.";
+            var request = completion_case(before, "count; }", "unused.cv", "")?;
+            request.set("work", JSONValue::integer(100000))?;
+            let result = observe(request)?;
+            check(!result.get_bool("isIncomplete")?, initializer);
+            check(has_choice(result, "count", 5)?, initializer);
+        }
+    } catch {
+        JSONValueError(_) => fail("unexpected completion response"),
+    }
+}
+
+test "Analyzer: dot completion offers visible instance methods with their source signature" {
+    try {
+        for (access, expected) in [("", true), ("private ", false)] {
+            let prefix = f"class Box {{ value: i32, {access}fn read(self) -> i32 => self.value; }} fn run(value: Box) {{ println(value.";
+            let source = f"{prefix}); }}";
+            let path = "/completion-fixture/main.cv";
+            var request = JSONValue::parse(
+                r"""
+                {"root":"/completion-fixture","sdk":"","path":"/completion-fixture/main.cv","snapshot":1,"work":10000,"input_bytes":8192}
+                """
+            )?;
+            var query = JSONValue::object();
+            query.set("kind", JSONValue::string("completion"))?;
+            query.set("offset", JSONValue::unsigned_integer(prefix.byte_length() as u64))?;
+            request.set("query", &&query)?;
+            var overlay = JSONValue::object();
+            overlay.set("path", JSONValue::string(path))?;
+            overlay.set("text", JSONValue::string(source))?;
+            var overlays = JSONValue::array();
+            overlays.push(&&overlay)?;
+            request.set("overlays", &&overlays)?;
+            let result = observe(request)?;
+            check(!result.get_bool("isIncomplete")?);
+            let items = result.elements_at("items")?;
+            if expected {
+                require(items.length() == 1);
+                check(items[0].get_str("label")? == "read");
+                check(items[0].get_i64("kind")? == 2);
+                check(items[0].get_str("detail")? == "fn read(self) -> i32");
+                check(items[0].get_str("insertText")? == "read()");
+            } else => check(items.is_empty());
+        }
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => fail("unexpected dot completion reply"),
+    }
+}
+
+private const fn scope_choices_at(
+    before: str,
+    after: str,
+    dependency: str
+) -> JSONValue throw JSONValueError =>
+    observe(completion_case(before, after, "helper.cv", dependency)?)?;
+
+test "Analyzer: completion retains an unfinished call at a statement boundary" {
+    try {
+        for tail in [")}", ", 1)}", ")\nprintln(1); }", "); }", "; }", "}", ""] {
+            let result = scope_choices_at("fn f(s: str) { println(s.", tail, "")?;
+            check(has_choice(result, "bytes", 5)?);
+        }
+        let nested = scope_choices_at("fn f() { let x = ((\"x\".ch", ")) }", "")?;
+        check(has_choice(nested, "chars", 5)?);
+        let parse = scope_choices_at("println(i32::", ")", "")?;
+        check(has_choice(parse, "parse", 2)?);
+        let wrong = scope_choices_at("fn f(s: str) { let s = 1; println(s.", ") }", "")?;
+        check(!has_choice(wrong, "bytes", 5)?);
+    } catch {
+        JSONValueError(_) => fail("unexpected completion response"),
+    }
+}
+
+test "Analyzer: chained builtin members keep their forms and receiver access" {
+    try {
+        let text = scope_choices_at("const { let x = \"123\".", "; }", "")?;
+        check(has_choice(text, "bytes", 5)? && has_choice(text, "chars", 5)?);
+        let followed = scope_choices_at("let x = \"123\".", "\nconst { let n = 2; }", "")?;
+        check(has_choice(followed, "bytes", 5)?);
+        let view = scope_choices_at("const { let x = \"123\".bytes.sl", "ice(0, 2); }", "")?;
+        check(has_choice(view, "slice", 2)?);
+        for item in view.elements_at("items")? {
+            check(!item.has("insertText")?);
+        }
+        for (access, writable) in [("", false), ("&", true)] {
+            let vector = scope_choices_at(f"fn run({access}v: Vector<i32>) {{ v.", "; }", "")?;
+            check(has_choice(vector, "length", 2)?);
+            check(has_choice(vector, "first", 2)? && has_choice(vector, "last", 2)?);
+            check(has_choice(vector, "push", 2)? == writable);
+        }
+    } catch {
+        JSONValueError(_) => fail("unexpected builtin completion reply"),
+    }
+}
+
+test "Analyzer: qualified completion follows the type and the form of the operation" {
+    try {
+        for owner in ["Vector", "Vector<i32>", "Vector<Vector<i32>>"] {
+            let result = scope_choices_at(f"fn run() {{ let value = {owner}::", "; }", "")?;
+            check(has_choice(result, "new", 2)? && has_choice(result, "with_capacity", 2)?);
+            check(has_choice(result, "from_slice", 2)? && !has_choice(result, "push", 2)?);
+        }
+        let box = "class Box<T> { value: T, fn make(&&x: T) -> Box<T> => { value: &&x }; }";
+        let generic = scope_choices_at(
+            "import helper using Box; fn run() { Box<i32>::",
+            "; }",
+            box
+        )?;
+        check(has_choice(generic, "make", 2)?);
+        let invalid = scope_choices_at(
+            "import helper using Box; fn run() { Box<i32, i32>::",
+            "; }",
+            box
+        )?;
+        check(!has_choice(invalid, "make", 2)?);
+        let number = scope_choices_at("fn run() { let value = f32::pa", "; }", "")?;
+        check(has_choice(number, "parse", 2)?);
+        let text = scope_choices_at("fn run() { let value = String::from_u", "; }", "")?;
+        check(has_choice(text, "from_utf8", 2)? && has_choice(text, "from_utf8_unchecked", 2)?);
+        let dependency = "class Factory { fn make() -> i32 => 1; private fn secret() {} fn read(self) {} }";
+        let source = scope_choices_at(
+            "import helper using Factory as String; fn run() { let v = String::",
+            "; }",
+            dependency
+        )?;
+        check(has_choice(source, "make", 2)? && !has_choice(source, "read", 2)?);
+        check(!has_choice(source, "secret", 2)? && !has_choice(source, "from_str", 2)?);
+    } catch {
+        JSONValueError(_) => fail("unexpected associated completion reply"),
+    }
+}
+
+test "Analyzer: completion offers local bindings only in their active scopes" {
+    try {
+        for prefix in ["fn", "fn run() { let", "fn run() { var", "import std:"] {
+            let result = scope_choices_at(prefix, "", "")?;
+            check(result.elements_at("items")?.is_empty(), prefix);
+        }
+        let outside = scope_choices_at(
+            "let entry_only = 1; struct MyType {} fn helper() {} fn run(parameter: i32) { let visible = 1; if true { let expired = 2; } ",
+            "",
+            ""
+        )?;
+        check(has_choice(outside, "helper", 3)?);
+        check(has_choice(outside, "MyType", 22)?);
+        check(has_choice(outside, "parameter", 6)?);
+        check(has_choice(outside, "visible", 6)?);
+        check(!has_choice(outside, "expired", 6)?);
+        check(!has_choice(outside, "entry_only", 6)?);
+        let own = scope_choices_at("fn run(parameter: i32) { let pending = pen", "", "")?;
+        check(!has_choice(own, "pending", 6)?);
+        let expression = scope_choices_at("fn run(parameter: i32) => par", "", "")?;
+        check(has_choice(expression, "parameter", 6)?);
+    } catch {
+        JSONValueError(_) => fail("unexpected completion reply"),
+    }
+}
+
+test "Analyzer: completion replaces the full token after a non-BMP character" {
+    let lead = "fn run(parameter: i32) {\r\n    let label = \"😀\"; ";
+    let before = f"{lead}par";
+    let after = "TAIL";
+    try {
+        let result = scope_choices_at(before, after, "")?;
+        check(has_choice(result, "parameter", 6)?);
+        let start = result.get_u64("start")? as usize;
+        let end = result.get_u64("end")? as usize;
+        require(start == lead.byte_length() && end == before.byte_length() + after.byte_length());
+        let text = f"{before}{after}";
+        let preceding = str::from_utf8_unchecked(text.bytes.slice(0, start));
+        let following = str::from_utf8_unchecked(text.bytes.slice(end, text.byte_length()));
+        check(f"{preceding}parameter{following}" == f"{lead}parameter");
+    } catch {
+        JSONValueError(_) => fail("unexpected UTF-8 edit span"),
+    }
+}
+
+test "Analyzer: scope completion resolves destructured bindings and import aliases" {
+    let dependency = "fn choice() {}";
+    try {
+        let tuple = scope_choices_at(
+            "fn probe() -> i32 { let (left_part, right_part) = (1, 2); return right_p",
+            "TAIL; }",
+            ""
+        )?;
+        check(has_choice(tuple, "right_part", 6)?);
+        let code = scope_choices_at(
+            "import helper using choice as selected; fn run() { sel",
+            "",
+            dependency
+        )?;
+        check(has_choice(code, "selected", 3)?);
+        let original = scope_choices_at(
+            "import helper using choice as selected; fn run() { cho",
+            "",
+            dependency
+        )?;
+        check(!has_choice(original, "choice", 3)?);
+        for imported in [false, true] {
+            let prefix = if imported { "import std::core using NumberParseError; " } else { "" };
+            let body = r#"fn run() { let n = i32::parse("1")?; let e: NumberPar"#;
+            var request = completion_case(
+                f"{prefix}{body}",
+                "; }",
+                "crafts/carven/std/core.cv",
+                "export enum NumberParseError { Invalid }"
+            )?;
+            request.set("sdk", JSONValue::string("/completion-fixture"))?;
+            check(has_choice(observe(request)?, "NumberParseError", 13)? == imported);
+        }
+        let types = scope_choices_at("struct Partial {} fn Party() {} fn run() -> Par", "", "")?;
+        check(has_choice(types, "Partial", 22)?);
+        check(!has_choice(types, "Party", 3)?);
+    } catch {
+        JSONValueError(_) => fail("unexpected scope completion reply"),
+    }
+}
+
+test "Analyzer: only suppress an unresolved import already reported at this site" {
+    var failed = HashSet<(String, u32, u32)>::new();
+    var issue = ModuleError {
+        code: .UnresolvedImport,
+        path: "main.cv",
+        location: .Source(
+            {
+                start: 1,
+                end: 8
+            },
+            {...}
+        ),
+        message: "changed wording",
+        ...
+    };
+    check(!import_cascade(issue, failed));
+    failed.insert((issue.path, 1u32, 8u32));
+    check(import_cascade(issue, failed));
+    issue.code = .TypeMismatch;
+    check(!import_cascade(issue, failed));
+    issue.code = .UnresolvedImport;
+    issue.location = .Source(
+        {
+            start: 1,
+            end: 9
+        },
+        {...}
+    );
+    check(!import_cascade(issue, failed));
+}
+
+test "Analyzer: operation choices resolve before later generic arguments" {
+    try {
+        var request = completion_case(
+            "import std::meta using supports; fn run() { check(supports<i32>(.",
+            ") && supports<String>(.Copy)); }",
+            "crafts/carven/std/meta.cv",
+            "export enum ValueOperation { Equality, Copy, Default }"
+        )?;
+        request.set("sdk", JSONValue::string("/completion-fixture"))?;
+        let result = observe(request)?;
+        for name in ["Equality", "Copy", "Default"] {
+            check(has_choice(result, name, 20)?, name);
+        }
+    } catch {
+        JSONValueError(_) => fail("expected operation completions"),
+    }
+}
+
+test "Analyzer: operation evidence follows each instance of the call at the cursor" {
+    let source = r"""
+        fn compare<T>(x: T, const enabled: bool) -> bool {
+            const if enabled { let y = x; return y == x; }
+            else { return false; }
+        }
+        fn wrap<T>(x: T) -> bool => compare(x, true);
+        fn main() {
+            wrap(3);
+            wrap(false);
+            compare(2, false);
+        }
+        """;
+    try {
+        let project = source_project(source.bytes)?;
+        let checked = analyze_workspace_project(
+            project,
+            limited_input(100000, .Empty),
+            .Production,
+            "main.cv",
+            .Program,
+            {}
+        )?;
+        let view = checked.0.program.view();
+        let name = byte_span(3, 10);
+        for (text, count) in [
+            ("compare<T>", 0usize),
+            ("compare(x", 2usize),
+            ("compare(2", 1usize)
+        ] {
+            match find(source, text) {
+                .Missing => fail("missing call site"),
+                .Found(at) => {
+                    let report = capture_operations(view, "main.cv", at, "main.cv", name, 100000);
+                    require(report.instances.length() == count);
+                    check(report.state == if count == 0 { "no_instance" } else { "observed" });
+                    for row in report.instances {
+                        require(row.static_arguments.length() == 1);
+                        if count == 1 {
+                            check(row.static_arguments[0] == "false");
+                            check(row.observed.is_empty());
+                        } else {
+                            check(row.static_arguments[0] == "true");
+                            require(row.observed.length() == 2);
+                            check(row.observed[1].kind == "copy");
+                            check(row.observed[1].result == row.parameters[0]);
+                            let op = row.observed[0];
+                            check(op.kind == "==" && op.result == "bool");
+                            check(op.left == row.parameters[0] && op.right == op.left);
+                        }
+                    }
+                },
+            }
+        }
+        check(capture_operations(view, "main.cv", 3, "main.cv", name, 0).state == "limited");
+    } catch {
+        CompilationFailure(_) => fail("the operation fixture must form both specializations"),
+    }
+}
+
+test "Analyzer: downstream operations retain their defining source and concrete selection" {
+    let main = "import .lib using wrap; fn main() { wrap(3); }";
+    let lib = r"""
+        fn wrap<T>(x: T) -> bool => visit(x, true) && visit(x, true) && visit(x, false);
+        fn visit<T>(x: T, const enabled: bool) -> bool {
+            const if enabled { return x == x || visit(x, true); }
+            else { return false; }
+        }
+        """;
+    try {
+        let project = prepare_sources(
+            [
+                {
+                    path: "main.cv",
+                    bytes: Vector<u8>::from_slice(main.bytes)
+                },
+                {
+                    path: "lib.cv",
+                    bytes: Vector<u8>::from_slice(lib.bytes)
+                },
+            ],
+            "main.cv"
+        )?;
+        let checked = analyze_workspace_project(
+            project,
+            limited_input(100000, .Empty),
+            .Production,
+            "main.cv",
+            .Program,
+            {}
+        )?;
+        let report = capture_operations(
+            checked.0.program.view(),
+            "main.cv",
+            36,
+            "lib.cv",
+            byte_span(3, 7),
+            100000
+        );
+        check(report.state == "observed");
+        require(report.instances.length() == 1);
+        let item = addressof(report.instances[0]);
+        check(item->observed.is_empty() && item->missing.is_empty());
+        require(item->callees.length() == 2);
+        for child in item->callees {
+            check(child.parent == 0 && child.path == "lib.cv" && child.name == "visit");
+            require(child.static_arguments.length() == 1);
+            if child.static_arguments[0] == "true" {
+                require(child.observed.length() == 1);
+                check(child.observed[0].kind == "==" && child.observed[0].line == 3);
+            } else {
+                check(child.static_arguments[0] == "false" && child.observed.is_empty());
+            }
+        }
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(_) => fail("both recursive selections must check"),
+    }
+}
+
+test "Analyzer: follow the invoked instance and ignore uncalled table entries" {
+    let source = r"""
+        fn wrap(x: i32) -> bool {
+            let table: [fn(i32) -> bool; 2] = [equal, different];
+            let choose = table[through()];
+            return choose(x);
+        }
+        fn through() -> usize => slot();
+        fn slot() -> usize => 1;
+        fn equal(x: i32) -> bool => x == x;
+        fn different(x: i32) -> bool => x != x;
+        fn main() { wrap(3); }
+        """;
+    try {
+        let project = source_project(source.bytes)?;
+        let checked = analyze_workspace_project(
+            project,
+            limited_input(100000, .Empty),
+            .Production,
+            "main.cv",
+            .Program,
+            {}
+        )?;
+        match find(source, "wrap(3)") {
+            .Missing => fail("missing wrapper call"),
+            .Found(at) => {
+                let report = capture_operations(
+                    checked.0.program.view(),
+                    "main.cv",
+                    at,
+                    "main.cv",
+                    byte_span(3, 7),
+                    100000
+                );
+                require(report.state == "observed" && report.instances.length() == 1);
+                let item = addressof(report.instances[0]);
+                require(item->callees.length() == 3);
+                var found = false;
+                for child in item->callees {
+                    check(child.name != "equal");
+                    if child.name != "different" => continue;
+                    require(child.observed.length() == 1);
+                    check(child.observed[0].kind == "!=");
+                    found = true;
+                }
+                check(found);
+            },
+        }
+    } catch {
+        CompilationFailure(_) => fail("the function table must check"),
+    }
+}

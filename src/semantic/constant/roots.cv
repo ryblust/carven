@@ -1,0 +1,326 @@
+import frontend.dump.text using quote;
+import frontend.parsing.tree using { ExprID, TestName }
+import project.model using ParsedModule;
+import semantic.program.model using {
+    ExpansionStep,
+    ReportContext,
+    StaticEnvironment,
+    StaticRootID,
+    SourceOccurrence,
+    StaticRootSite,
+}
+import source.text using Span;
+import std::collections using HashMap;
+
+const fn const_block_note(label: TestName) -> String =>
+    match label {
+        .Anonymous => "while evaluating this const block",
+        .Named(name) => f"while evaluating this const block {quote(name.bytes)}",
+    };
+
+const fn is_const_block(modules: [ParsedModule], key: SourceOccurrence) -> bool =>
+    match key.site {
+        .Expression(site) =>
+            match modules[site.source].syntax.expressions[site.initializer.index].kind {
+                .ConstBlock(_) => true,
+                _ => false,
+            },
+        _ => false,
+    };
+
+const fn const_block_context(
+    modules: [ParsedModule],
+    key: SourceOccurrence
+) -> (String, ReportContext) {
+    match key.site {
+        .Expression(site) => {
+            match modules[site.source].syntax.expressions[site.initializer.index].kind {
+                .ConstBlock(block) => {
+                    let note = const_block_note(block.label);
+                    match key.environment {
+                        .Test(_) => {
+                            let span = modules[site.source].syntax.expressions[site.initializer.index].span;
+                            for declaration in modules[site.source].syntax.tests {
+                                if declaration.span.start <= span.start
+                                    && span.end <= declaration.span.end =>
+                                    return (
+                                        note,
+                                        .Test({
+                                            source: site.source,
+                                            name: declaration.name,
+                                            span: declaration.span,
+                                        })
+                                    );
+                            }
+                        },
+                        _ => {},
+                    }
+                    return (note, .None);
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return ({}, .None);
+}
+
+enum RootLookup {
+    Missing,
+    Found(StaticRootID),
+}
+
+struct StaticRootRecord {
+    key: SourceOccurrence,
+    admitted: bool,
+    // Colliding hashes link to earlier occurrences; identity includes the full expansion.
+    previous: usize,
+}
+
+struct StaticRootView {
+    sources: [StaticRootRecord],
+    module_count: usize,
+    indices: ptr<HashMap<u64, usize>>,
+}
+
+private const fn same_environment(left: StaticEnvironment, right: StaticEnvironment) -> bool =>
+    match left {
+        .Module => match right {
+            .Module => true,
+            _ => false
+        },
+        .Callable(first) => match right {
+            .Callable(second) => first.index == second.index,
+            _ => false,
+        },
+        .Instance(first) => match right {
+            .Instance(second) => first.index == second.index,
+            _ => false,
+        },
+        .Test(first) => match right {
+            .Test(second) => first.index == second.index,
+            _ => false,
+        },
+    };
+
+private const fn same_site(left: StaticRootSite, right: StaticRootSite) -> bool =>
+    match left {
+        .Expression(first) => match right {
+            .Expression(second) =>
+                first.source == second.source
+                && first.initializer.index == second.initializer.index,
+            _ => false,
+        },
+        .Parameter(first, index) => match right {
+            .Parameter(second, other) => first.index == second.index && index == other,
+            _ => false,
+        },
+        .Binding(first) => match right {
+            .Binding(second) => first == second,
+            _ => false,
+        },
+    };
+
+const fn same_expansion(left: [ExpansionStep], right: [ExpansionStep]) -> bool {
+    if left.length() != right.length() => return false;
+    for index in 0..left.length() {
+        if left[index].site.index != right[index].site.index
+            || left[index].ordinal != right[index].ordinal =>
+            return false;
+    }
+    return true;
+}
+
+const fn same_occurrence(left: SourceOccurrence, right: SourceOccurrence) -> bool =>
+    same_environment(left.environment, right.environment)
+    && same_site(left.site, right.site)
+    && same_expansion(left.expansion, right.expansion);
+
+private const fn mix(first: u64, second: u64) -> u64 => (first ^ second) * 1099511628211u64;
+
+const fn context_key(environment: StaticEnvironment, expansion: [ExpansionStep]) -> u64 {
+    var result = match environment {
+        .Module => 0u64,
+        .Callable(id) => mix(1, id.index as u64),
+        .Instance(id) => mix(2, id.index as u64),
+        .Test(id) => mix(3, id.index as u64),
+    };
+    for step in expansion {
+        result = mix(mix(result, step.site.index as u64), step.ordinal as u64);
+    }
+    return result;
+}
+
+const fn occurrence_key(occurrence: SourceOccurrence) -> u64 {
+    let site = match occurrence.site {
+        .Expression(expression) => mix(
+            expression.source as u64,
+            expression.initializer.index as u64
+        ),
+        .Parameter(owner, index) => mix(owner.index as u64, index as u64),
+        .Binding(index) => index as u64,
+    };
+    return mix(mix(8, site), context_key(occurrence.environment, occurrence.expansion));
+}
+
+const fn lookup_root(view: StaticRootView, key: SourceOccurrence) -> RootLookup {
+    let indices = view.indices;
+    if indices == nullptr => return .Missing;
+    let found = indices->find(occurrence_key(key));
+    if found == nullptr => return .Missing;
+    var index = *found;
+    while index != ~0usize {
+        if same_occurrence(view.sources[index].key, key) => return .Found({ index: index });
+        index = view.sources[index].previous;
+    }
+    return .Missing;
+}
+
+const fn root_id(view: StaticRootView, source: usize, initializer: ExprID) -> StaticRootID =>
+    match lookup_root(
+        view,
+        {
+            environment: .Module,
+            site: .Expression({
+                source: source,
+                initializer: initializer,
+                annotation: .Inferred
+            }),
+            expansion: [],
+        }
+    ) {
+        .Found(id) => id,
+        .Missing => {
+            assert(false, "module declarations have registered static identities");
+        },
+    };
+
+// Keep the first binding of a static function for diagnostics only.
+// Caller locations are neither part of value identity nor archived.
+enum ArgumentOrigin<T> {
+    Bound(T),
+    Evaluated(usize, Span),
+}
+
+class StaticRootRegistry {
+    arguments: Vector<(StaticRootID, ArgumentOrigin<StaticRootID>)>,
+    source_table: Vector<StaticRootRecord>,
+    module_count: usize,
+    indices: HashMap<u64, usize>,
+
+    // Module declarations have source identities before type closure. Function sites
+    // acquire identities only in their actual instance environment, through typing.
+    const fn discover(modules: [ParsedModule]) -> StaticRootRegistry {
+        var roots = StaticRootRegistry {
+            indices: HashMap<u64, usize>::new(),
+            ...
+        };
+        for source in 0..modules.length() {
+            for declaration in modules[source].syntax.constants {
+                roots.register_root({
+                    environment: .Module,
+                    site: .Expression({
+                        source: source,
+                        initializer: declaration.initializer,
+                        annotation: declaration.value_type,
+                    }),
+                    expansion: [],
+                });
+            }
+        }
+        // Establish module values before running their blocks in source order.
+        for source in 0..modules.length() {
+            for block in modules[source].syntax.const_blocks {
+                roots.register_root({
+                    environment: .Module,
+                    site: .Expression({
+                        source: source,
+                        initializer: block,
+                        annotation: .Inferred
+                    }),
+                    expansion: [],
+                });
+            }
+        }
+        roots.module_count = roots.source_table.length();
+        return roots;
+    }
+
+    const fn view(self) -> StaticRootView => {
+        sources: self.source_table,
+        module_count: self.module_count,
+        indices: addressof(self.indices),
+    };
+
+    const fn argument_origins(self) -> [(StaticRootID, ArgumentOrigin<StaticRootID>)] =>
+        self.arguments;
+
+    const fn bind_argument(
+        &self,
+        root: StaticRootID,
+        origin: ArgumentOrigin<[StaticRootID]>,
+        position: usize
+    ) {
+        let value: ArgumentOrigin<StaticRootID> = match origin {
+            .Bound(inputs) => .Bound(inputs[position]),
+            .Evaluated(source, span) => .Evaluated(source, span),
+        };
+        self.arguments.push((root, value));
+    }
+
+    const fn register_root(&self, key: SourceOccurrence) -> StaticRootID {
+        match lookup_root(self.view(), key) {
+            .Found(id) => return id,
+            .Missing => {},
+        }
+        let id = StaticRootID { index: self.source_table.length() };
+        let hash = occurrence_key(key);
+        let head = self.indices.find_mut(hash);
+        let previous = if head == nullptr { ~0usize } else { *head };
+        self.source_table.push({
+            key: key,
+            admitted: false,
+            previous: previous,
+        });
+        if head != nullptr {
+            *head = id.index;
+        } else {
+            let slot = id.index;
+            self.indices.insert(&&hash, &&slot);
+        }
+        return id;
+    }
+
+    const fn admit_root(&self, id: StaticRootID) -> void {
+        self.source_table[id.index].admitted = true;
+    }
+}
+
+const test "Static roots: occurrence identity survives hash collisions and distinct expansions" {
+    var roots = StaticRootRegistry::discover([]);
+    let expression = SourceOccurrence {
+        environment: .Instance({ index: 1 }),
+        site: .Expression({
+            source: 2,
+            initializer: { index: 3 },
+            annotation: .Inferred
+        }),
+        ...
+    };
+    var parameter = expression;
+    parameter.site = .Parameter({ index: 2 }, 3);
+    var expanded = expression;
+    expanded.expansion.push({
+        site: { index: 0 },
+        ordinal: 1
+    });
+    let first = roots.register_root(expression);
+    let second = roots.register_root(parameter);
+    let third = roots.register_root(expanded);
+    check(occurrence_key(expression) == occurrence_key(parameter));
+    check(first.index != second.index && first.index != third.index && second.index != third.index);
+    check(roots.register_root(expression).index == first.index);
+    check(roots.register_root(parameter).index == second.index);
+    check(roots.register_root(expanded).index == third.index);
+    check(roots.view().module_count == 0);
+}

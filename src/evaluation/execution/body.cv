@@ -1,0 +1,186 @@
+import .model using { Input, ProgramView }
+import semantic.callable.contracts using { definition_source, function_source }
+import semantic.program.model using {
+    CallableID,
+    CheckedOptionalValue,
+    CheckedRegion,
+    CheckedStatement,
+    FunctionID,
+    PreparationID,
+    RegionID,
+    StaticRootID,
+    TestID,
+}
+import source.text using Span;
+
+// Only stable handles cross a pause. Source tables are borrowed while advancing.
+enum BodyOwner {
+    Open(CallableID),
+    Function(FunctionID),
+    // Definitions retain publication order across pauses and replacement in place.
+    Initializer(usize),
+    Test(TestID),
+    Preparation(PreparationID),
+}
+
+struct RegionView {
+    statements: [CheckedStatement],
+    result: CheckedOptionalValue,
+}
+
+const fn root_index(program: ProgramView, id: StaticRootID) -> usize =>
+    match program.constants {
+        .Completed(_) => {
+            assert(false, "completed constants need no source body");
+        },
+        .Initializers(roots) => {
+            var selected = roots.length();
+            for index in 0..roots.length() {
+                if roots[index].id.index == id.index {
+                    selected = index;
+                    break;
+                }
+            }
+            assert(selected < roots.length(), "required roots have admitted definitions");
+            selected
+        },
+    };
+
+const fn input(program: ProgramView, owner: BodyOwner) -> Input =>
+    match owner {
+        .Open(_) => {
+            assert(false, "open bodies have no concrete input");
+        },
+        .Preparation(id) => {
+            program: program,
+            source: program.preparations[id.index].source,
+            bindings: program.preparations[id.index].body.bindings,
+            expressions: program.preparations[id.index].body.expressions,
+            patterns: program.preparations[id.index].body.patterns,
+            controls: program.preparations[id.index].body.controls,
+            regions: program.preparations[id.index].body.regions,
+        },
+        .Test(id) => {
+            program: program,
+            source: program.tests[id.index].origin.source,
+            bindings: program.tests[id.index].body.bindings,
+            expressions: program.tests[id.index].body.expressions,
+            patterns: program.tests[id.index].body.patterns,
+            controls: program.tests[id.index].body.controls,
+            regions: program.tests[id.index].body.regions,
+        },
+        .Function(index) => match program.functions[index.index].body {
+            .Source(body) => {
+                program: program,
+                source: function_source(
+                    program.declarations,
+                    program.callables,
+                    program.functions[index.index]
+                ).source,
+                bindings: body.bindings,
+                expressions: body.expressions,
+                patterns: body.patterns,
+                controls: body.controls,
+                regions: body.regions,
+            },
+            .Reserved | .Native(_) | .Provided(_) => {
+                assert(false, "only completed source instances have a checked body");
+            },
+        },
+        .Initializer(slot) => match program.constants {
+            .Initializers(roots) => {
+                program: program,
+                source: roots[slot].root.source,
+                bindings: roots[slot].root.body.bindings,
+                expressions: roots[slot].root.body.expressions,
+                patterns: roots[slot].root.body.patterns,
+                controls: roots[slot].root.body.controls,
+                regions: roots[slot].root.body.regions,
+            },
+            .Completed(_) => {
+                assert(false, "completed roots have no checked body");
+            },
+        },
+    };
+
+private const fn region_view(region: CheckedRegion) -> RegionView => {
+    statements: region.statements,
+    result: region.result,
+};
+
+const fn owner_location(program: ProgramView, owner: BodyOwner) -> (usize, Span) =>
+    match owner {
+        .Open(id) => {
+            let origin = definition_source(
+                program.declarations,
+                program.callables[id.index].definition
+            );
+            (origin.source, origin.span)
+        },
+        .Preparation(id) => (
+            program.preparations[id.index].source,
+            program.preparations[id.index].span
+        ),
+        .Function(id) => {
+            let location = function_source(
+                program.declarations,
+                program.callables,
+                program.functions[id.index]
+            );
+            (location.source, location.span)
+        },
+        .Test(id) => (program.tests[id.index].origin.source, program.tests[id.index].origin.span),
+        .Initializer(slot) => match program.constants {
+            .Initializers(roots) => (roots[slot].root.source, roots[slot].root.span),
+            .Completed(_) => {
+                assert(false, "completed constants have no execution body");
+            },
+        },
+    };
+
+const fn region(program: ProgramView, owner: BodyOwner, region_id: RegionID) -> RegionView {
+    let source = input(program, owner);
+    return region_view(source.regions[region_id.index]);
+}
+
+const fn root_region(program: ProgramView, owner: BodyOwner) -> RegionID =>
+    match owner {
+        .Open(_) => {
+            assert(false, "open bodies are obtained from source contracts");
+        },
+        .Preparation(id) => program.preparations[id.index].body.region,
+        .Test(id) => program.tests[id.index].body.region,
+        .Function(index) => match program.functions[index.index].body {
+            .Source(body) => body.region,
+            .Reserved | .Native(_) | .Provided(_) => {
+                assert(false, "only completed source instances have a source region");
+            },
+        },
+        .Initializer(slot) => match program.constants {
+            .Initializers(roots) => roots[slot].root.body.region,
+            .Completed(_) => {
+                assert(false, "completed constants have no source region");
+            },
+        },
+    };
+
+const fn body_initializers(program: ProgramView, owner: BodyOwner) -> [StaticRootID] =>
+    match owner {
+        .Open(_) => {
+            assert(false, "open bodies do not supply concrete initializers");
+        },
+        .Preparation(id) => program.preparations[id.index].body.initializers,
+        .Test(id) => program.tests[id.index].body.initializers,
+        .Function(id) => match program.functions[id.index].body {
+            .Source(body) => body.initializers,
+            .Reserved | .Native(_) | .Provided(_) => {
+                assert(false, "body obligations require a completed source instance");
+            },
+        },
+        .Initializer(slot) => match program.constants {
+            .Initializers(roots) => roots[slot].root.body.initializers,
+            .Completed(_) => {
+                assert(false, "completed roots have no source obligations");
+            },
+        },
+    };

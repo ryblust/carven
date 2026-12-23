@@ -8,6 +8,7 @@
 
 #include <carven/runtime/collection/slice.hpp>
 #include <carven/runtime/numeric/float.hpp>
+#include <carven/runtime/simd/types.hpp>
 
 #if defined(_MSC_VER)
 #define CARVEN_SIMD_INLINE __forceinline
@@ -28,19 +29,7 @@
 #define CARVEN_SIMD_CALL
 #endif
 
-#if !defined(CARVEN_SIMD_FORCE_PORTABLE) && defined(__aarch64__) && defined(__ARM_NEON)
-#include <carven/runtime/simd/neon.hpp>
-#define CARVEN_SIMD_ABI neon
-#define CARVEN_SIMD_NATIVE_BACKEND true
-#elif !defined(CARVEN_SIMD_FORCE_PORTABLE) && defined(__AVX2__)
-#include <carven/runtime/simd/avx2.hpp>
-#define CARVEN_SIMD_ABI avx2
-#define CARVEN_SIMD_NATIVE_BACKEND true
-#else
-#include <carven/runtime/simd/portable.hpp>
-#define CARVEN_SIMD_ABI portable
-#define CARVEN_SIMD_NATIVE_BACKEND false
-#endif
+#include CARVEN_SIMD_BACKEND_HEADER
 
 #include <array>
 #include <bit>
@@ -51,11 +40,6 @@
 #include <type_traits>
 
 namespace carven::runtime::simd::inline CARVEN_SIMD_ABI {
-
-inline constexpr auto uses_native_backend = CARVEN_SIMD_NATIVE_BACKEND;
-
-template<typename Element, std::size_t Lanes>
-struct Mask;
 
 template<typename Element, std::size_t Lanes>
 struct Vector final {
@@ -221,6 +205,14 @@ struct Vector final {
     CARVEN_SIMD_INLINE auto CARVEN_SIMD_CALL swizzle() const noexcept -> Vector {
         static_assert(sizeof...(Indices) == Lanes);
         static_assert(((Indices < Lanes) && ...));
+#if defined(__clang__)
+        // Keep the fixed lane map visible across the portable byte-storage ABI.
+        if constexpr (!uses_native_backend && sizeof(Element) * Lanes == 16) {
+            typedef Element Block __attribute__((vector_size(16)));
+            const auto block = std::bit_cast<Block>(value);
+            return {std::bit_cast<decltype(value)>(__builtin_shufflevector(block, block, Indices...))};
+        }
+#endif
         const auto lanes = to_array();
         return from_array({lanes[Indices]...});
     }
@@ -333,21 +325,6 @@ struct Mask final {
     // both MSVC and clang-cl.
     Value value;
 };
-
-template<typename Element, std::size_t Lanes>
-auto carven_inline_value(Vector<Element, Lanes>*) noexcept -> std::true_type;
-
-template<typename Element, std::size_t Lanes>
-auto carven_inline_value(Mask<Element, Lanes>*) noexcept -> std::true_type;
-
-using U8x16 = Vector<std::uint8_t, 16>;
-using U8x32 = Vector<std::uint8_t, 32>;
-using F32x4 = Vector<float, 4>;
-using F32x8 = Vector<float, 8>;
-using Mask16 = Mask<std::uint8_t, 16>;
-using Mask32 = Mask<std::uint8_t, 32>;
-using Mask4 = Mask<float, 4>;
-using Mask8 = Mask<float, 8>;
 
 template<typename T, std::size_t N>
 CARVEN_SIMD_INLINE auto CARVEN_SIMD_CALL operator+(Vector<T, N> a, Vector<T, N> b) noexcept
@@ -507,7 +484,7 @@ CARVEN_SIMD_INLINE auto CARVEN_SIMD_CALL operator^(Mask<T, N> a, Mask<T, N> b) n
 
 } // namespace carven::runtime::simd::CARVEN_SIMD_ABI
 
-#undef CARVEN_SIMD_NATIVE_BACKEND
+#undef CARVEN_SIMD_BACKEND_HEADER
 #undef CARVEN_SIMD_ABI
 #undef CARVEN_SIMD_CALL
 #undef CARVEN_SIMD_INLINE

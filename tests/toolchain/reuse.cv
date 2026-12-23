@@ -1,0 +1,546 @@
+import tests.support.native using { ProcessFailure, invoke_with, native_compiler, process_status }
+import tests.support.product using { ProductError, product_shape, read_product }
+import std::fs using {
+    FileError,
+    canonical,
+    copy_file_if_different,
+    create_directories,
+    filename,
+    files,
+    join,
+    parent,
+    read_text,
+    remove,
+    signature,
+    status,
+    symlink_new,
+    write_text,
+}
+import std::json using JSONValueError;
+import std::process using { ProcessError, ProcessGroup, operating_system, run }
+import std::time using { TimePoint, TimeRangeError, seconds }
+import std::utf using { contains, ends_with, find, lines, starts_with }
+
+enum ReuseCause {
+    Comparison,
+    Product(ProductError),
+    Timing(String, TimeRangeError),
+    Contenders(String, ProcessError),
+}
+
+struct ReuseError {
+    message: String,
+    cause: ReuseCause,
+}
+
+private const fn product_failure(error: ProductError) -> ReuseError => {
+    message: error.message,
+    cause: .Product(error),
+};
+
+private const fn expect(condition: bool, message: str) throw ReuseError {
+    if !condition => throw ReuseError {
+        message: message,
+        ...
+    };
+}
+
+private fn copy_tree(source: str, destination: str) throw FileError {
+    for path in files({
+        root: source,
+        recursive: true,
+        ...
+    })? {
+        let relative = str::from_utf8_unchecked(
+            path.bytes.slice(source.byte_length() + 1, path.byte_length())
+        );
+        let output = join(destination, relative);
+        create_directories(parent(output))?;
+        copy_file_if_different(path, output)?;
+    }
+}
+
+private fn build_consumer(
+    program: str,
+    arguments: [String],
+    project: str,
+    label: str,
+    expected: str
+) throw FileError + ProcessFailure + ReuseError {
+    let log = join(parent(project), label);
+    let diagnostic = f"{log}.error.log";
+    invoke_with(
+        program,
+        arguments,
+        {
+            directory: project,
+            stdout: f"{log}.build.log",
+            stderr: diagnostic,
+        }
+    )?;
+    verify_consumer(project, label, expected)?;
+}
+
+private fn verify_consumer(
+    project: str,
+    label: str,
+    expected: str
+) throw FileError + ProcessFailure + ReuseError {
+    let log = join(parent(project), label);
+    let output = f"{log}.output.log";
+    invoke_with(
+        join(project, "build/release/bin/app"),
+        [],
+        {
+            stdout: output,
+            ...
+        }
+    )?;
+    expect(read_text(output)? == expected, f"native reuse {label} retained stale semantics")?;
+}
+
+private fn build(
+    compiler: str,
+    project: str,
+    label: str,
+    expected: str
+) throw FileError + ProcessFailure + ReuseError =>
+    build_consumer(compiler, ["build"], project, label, expected)?;
+
+private struct Products {
+    includes: String,
+    objects: String,
+    prefixes: String,
+    binary: String,
+}
+
+private fn products(project: str, label: str) -> Products throw FileError + ReuseError {
+    let root = join(project, "build/release");
+    let manifest = join(root, "generated/app/manifest.json");
+    var result = Products {
+        binary: signature(join(root, "bin/app"))?,
+        ...
+    };
+    try {
+        let document = read_product(manifest)?;
+        for path in document.elements_at("include_dirs")? {
+            result.includes.append_format(f"{path.as_str()?}\n");
+        }
+    } catch {
+        ProductError(error) => throw product_failure(error),
+        JSONValueError(error) => throw product_failure(product_shape(manifest, error)),
+    }
+    for path in files({
+        root: root,
+        recursive: true,
+        ...
+    })? {
+        if ends_with(path, ".o") {
+            result.objects.append_format(f"{path}\n{signature(path)?}\n");
+        } else if ends_with(path, ".pch") {
+            result.prefixes.append_format(f"{path}\n{signature(path)?}\n");
+        }
+    }
+    write_text(
+        join(parent(project), f"{label}.products.log"),
+        f"includes\n{result.includes}objects\n{result.objects}prefixes\n{result.prefixes}binary\n{result.binary}\n"
+    )?;
+    return result;
+}
+
+private const fn same_products(first: Products, second: Products) -> bool =>
+    first.includes == second.includes
+    && first.objects == second.objects
+    && first.prefixes == second.prefixes
+    && first.binary == second.binary;
+
+private fn clean(project: str) throw ProcessFailure =>
+    invoke_with("/bin/rm", ["-rf", join(project, "build")], {})?;
+
+private fn sdk_parallelism(source: str, value: u32) -> String throw ReuseError {
+    const probe = "std::thread::hardware_concurrency()";
+    let start = match find(source, probe) {
+        .Found(index) => index,
+        .Missing => throw ReuseError {
+            message: "missing SDK parallelism probe",
+            ...
+        },
+    };
+    let before = str::from_utf8_unchecked(source.bytes.slice(0, start));
+    let after = str::from_utf8_unchecked(
+        source.bytes.slice(start + probe.byte_length(), source.byte_length())
+    );
+    expect(!contains(after, probe), "ambiguous SDK parallelism probe")?;
+    return f"{before}{value}u{after}";
+}
+
+private fn cacheable_objects(project: str, provider: str) -> usize throw FileError + ReuseError {
+    var count = 0usize;
+    var observed = false;
+    for path in files({
+        root: join(project, "build/release/state/app/objects"),
+        ...
+    })? {
+        if !ends_with(path, ".state") => continue;
+        let receipt = read_text(path)?;
+        // This native argument identifies a physically scoped SDK action.
+        // Unsupported drivers or native search overrides retain private recipes.
+        if !contains(receipt, "-fdebug-compilation-dir=") => continue;
+        count += 1;
+        if contains(receipt, provider) => observed = true;
+    }
+    expect(count == 0 || observed, "SDK cache fixture lost its scoped process provider")?;
+    return count;
+}
+
+private const fn object_receipt(directory: str, source: str) -> String throw FileError {
+    if status(directory)? != .Directory => return "";
+    let action = f"2:-c{source.byte_length()}:{source}2:-o";
+    for path in files({
+        root: directory,
+        recursive: true,
+        ...
+    })? {
+        if ends_with(path, ".state") && contains(read_text(path)?, action) => return path;
+    }
+    return "";
+}
+
+private const fn traced_object(project: str, output_field: str) -> usize throw FileError {
+    var count = 0usize;
+    for line in lines(read_text(join(project, "clang.csv"))?) {
+        if contains(line, output_field) => count += 1;
+    }
+    return count;
+}
+
+private fn verify_sdk_flight(
+    work: str,
+    cache: str,
+    provider: str,
+    first: str,
+    second: str,
+    command: [String],
+) throw FileError + ProcessFailure + ReuseError {
+    try {
+        let cached = object_receipt(join(cache, "carven/native-sdk-v1"), provider)?;
+        expect(!cached.is_empty(), f"could not locate the SDK receipt for '{provider}'")?;
+        let state_name = filename(cached);
+        let stem = str::from_utf8_unchecked(
+            state_name.bytes.slice(0, state_name.byte_length() - 6)
+        );
+        let output_field = f"\",\"build/release/objects/app/{stem}.o\",";
+        let clients = [first, second];
+        clean(first)?;
+        expect(remove(cached)?, f"could not retire the seed receipt '{cached}'")?;
+
+        let gate = join(work, "sdk-cache-gate");
+        let source = canonical("tests/fixtures/toolchain/lock.cpp")?;
+        invoke_with(native_compiler(command[1])?, ["-std=c++20", source, "-o", gate], {})?;
+        let locked = join(work, "sdk-cache-locked");
+        let release = join(work, "sdk-cache-release");
+        let children = ProcessGroup::new();
+        children.spawn_inherited(gate, [join(parent(cached), ".lock"), locked, release])?;
+        let started = TimePoint::after(seconds(10)?)?;
+        while status(locked)? != .File && !started.has_passed() {
+            let _ = run("/bin/sleep", ["0.04"])?;
+        }
+        expect(status(locked)? == .File, f"could not hold '{cached}'")?;
+        for client in clients {
+            let trace = join(client, "clang.csv");
+            write_text(trace, "")?;
+            let script = "cd \"$1\" && shift && exec /usr/bin/env \"$@\" > build.stdout 2> build.stderr";
+            var arguments: Vector<String> = [
+                "-c",
+                script,
+                "carven-build",
+                client,
+                "CC_PRINT_PROC_STAT=1",
+                f"CC_PRINT_PROC_STAT_FILE={trace}"
+            ];
+            arguments.append(command);
+            children.spawn_inherited("/bin/sh", arguments)?;
+        }
+
+        // Both compilers must finish another object while the provider lease is held.
+        // The trace is open before either build starts and records completed frontend jobs.
+        let deadline = TimePoint::after(seconds(60)?)?;
+        var ready = false;
+        while !deadline.has_passed() {
+            ready = true;
+            for client in clients {
+                if traced_object(client, "\",\"build/release/objects/app/")? == 0 => ready = false;
+            }
+            if ready => break;
+            let _ = run("/bin/sleep", ["0.04"])?;
+        }
+        let while_held = traced_object(first, output_field)? + traced_object(second, output_field)?;
+        write_text(release, "")?;
+        var successful = true;
+        for _ in 0..clients.length() + 1 {
+            if children.wait()?.status != 0 => successful = false;
+        }
+        expect(
+            ready && while_held == 0,
+            f"expected build progress with no action for held SDK slot '{cached}'"
+        )?;
+        expect(successful, f"an SDK cache contender failed in '{work}'")?;
+        let first_count = traced_object(first, output_field)?;
+        let second_count = traced_object(second, output_field)?;
+        expect(
+            first_count + second_count == 1 && status(cached)? == .File,
+            f"expected one Clang action and a published SDK receipt for '{provider}'"
+        )?;
+        verify_consumer(first, "sdk-cache-first-race", "41\n")?;
+        verify_consumer(second, "sdk-cache-second-race", "41\n")?;
+    } catch {
+        ProcessError(error) => throw ReuseError {
+            message: f"could not run SDK cache contenders in '{work}'",
+            cause: .Contenders(work, error)
+        },
+        TimeRangeError(error) => throw ReuseError {
+            message: f"SDK cache wait is outside the supported range in '{work}'",
+            cause: .Timing(work, error)
+        },
+    }
+}
+
+private fn verify_sdk_cache(
+    compiler: str,
+    sdk: str,
+    work: str
+) throw FileError + ProcessFailure + ReuseError {
+    let cache = join(canonical(work)?, "sdk-object-cache");
+    let first = join(work, "sdk-cache-first");
+    let second = join(work, "sdk-cache-second");
+    let provider = canonical(join(sdk, "std/process/current.cpp"))?;
+    let original = read_text(provider)?;
+    write_text(provider, sdk_parallelism(original, 41)?)?;
+    for project in [first, second] {
+        create_directories(project)?;
+        write_text(
+            join(project, "build.cv"),
+            r"""
+            import std::build using project;
+
+            project({
+                profile: .Release,
+                targets: [{ name: "app", sources: ["main.cv"], ... }],
+                ...
+            })?;
+            """
+        )?;
+        write_text(
+            join(project, "main.cv"),
+            r"""
+            import std::process using available_parallelism;
+
+            fn main() { println(available_parallelism()); }
+            """
+        )?;
+    }
+    let arguments: Vector<String> = [f"XDG_CACHE_HOME={cache}", compiler, "build", "-j1"];
+    build_consumer("/usr/bin/env", arguments, first, "sdk-cache-seed", "41\n")?;
+    expect(
+        !contains(
+            read_text(join(work, "sdk-cache-seed.error.log"))?,
+            "native SDK objects from cache"
+        ),
+        "private SDK cache was already warm"
+    )?;
+    let eligible = cacheable_objects(first, provider)?;
+    if eligible != 0 && operating_system() == .MacOS {
+        verify_sdk_flight(work, cache, provider, first, second, arguments)?;
+        println("Verified concurrent SDK object reuse across projects.");
+    } else {
+        build_consumer("/usr/bin/env", arguments, second, "sdk-cache-cross-project", "41\n")?;
+        println("Verified the second SDK consumer without testing concurrent object reuse.");
+    }
+
+    // Discard the consumer's local artifacts so the old provider is available
+    // only via the shared cache when the second project sees the edit.
+    clean(second)?;
+    write_text(provider, sdk_parallelism(original, 42)?)?;
+    build_consumer("/usr/bin/env", arguments, second, "sdk-cache-edited", "42\n")?;
+}
+
+// Two physical producer paths share one editable SDK. No installation marker
+// is copied: mutations must retain the ordinary per-file dependency contract.
+fn verify_reuse(
+    root: str,
+    compiler: str,
+    directory: str
+) throw FileError + ProcessFailure + ReuseError {
+    let started = TimePoint::now();
+    let toolchain = join(directory, "toolchain");
+    let sdk = join(toolchain, "crafts/carven");
+    copy_tree(join(root, "crafts/carven"), sdk)?;
+    create_directories(join(toolchain, "src"))?;
+    write_text(join(toolchain, "src/carven.cv"), "")?;
+    let first = join(toolchain, "build/bootstrap/bin/carven");
+    let second = join(toolchain, "build/release/bin/carven");
+    for path in [first, second] {
+        create_directories(parent(path))?;
+        copy_file_if_different(compiler, path)?;
+    }
+    expect(
+        status(join(toolchain, ".carven-toolchain"))? == .Missing,
+        "reuse SDK must be editable"
+    )?;
+
+    let project = join(directory, "project");
+    create_directories(join(project, "early"))?;
+    create_directories(join(project, "late"))?;
+    write_text(
+        join(project, "build.cv"),
+        r"""
+            import std::build using project;
+            project({
+                profile: .Release,
+                targets: [{
+                    name: "app",
+                    sources: ["main.cv", "native.cpp"],
+                    options: {
+                        settings: [.PCH(true), .WarningsAsErrors(true)],
+                        native: {
+                            include_dirs: ["early", "late"],
+                            ...
+                        },
+                        ...
+                    },
+                    ...
+                }],
+                ...
+            })?;
+            """
+    )?;
+    write_text(
+        join(project, "main.cv"),
+        r"""
+            import "native.hpp";
+            import(cpp) fn read_value() -> i32 = ::carven::testing::fixtures::reuse::read_value;
+            fn main() { let values: Vector<i32> = [read_value()]; println(values[0]); }
+            """
+    )?;
+    write_text(
+        join(project, "native.hpp"),
+        "#pragma once\n#include <cstdint>\nnamespace carven::testing::fixtures::reuse { auto read_value() noexcept -> std::int32_t; }\n"
+    )?;
+    write_text(
+        join(project, "native.cpp"),
+        r"""
+            #include "native.hpp"
+            #include <carven/runtime/collection/vector.hpp>
+            #include <choice.hpp>
+
+            #if __has_include(<native-search-gate/../late/choice.hpp>)
+            constexpr int directory_choice = 8;
+            #else
+            constexpr int directory_choice = 0;
+            #endif
+
+            auto carven::testing::fixtures::reuse::read_value() noexcept -> std::int32_t {
+                return CARVEN_TEST_REUSE_VALUE + native_choice + directory_choice;
+            }
+            """
+    )?;
+    write_text(
+        join(project, "late/choice.hpp"),
+        "#pragma once\ninline constexpr int native_choice = 2;\n"
+    )?;
+
+    // Vector is used by the Carven module and the native unit, so changing this
+    // copied SDK header must invalidate both its PCH and ordinary depfile users.
+    let header = join(sdk, "runtime/collection/vector.hpp");
+    let original = read_text(header)?;
+    write_text(header, f"{original}\n#define CARVEN_TEST_REUSE_VALUE 40\n")?;
+    let failure = join(directory, "missing-driver.log");
+    expect(
+        process_status(
+            first,
+            ["build"],
+            {
+                directory: project,
+                stderr: failure,
+                ...
+            }
+        )? != 0
+        && contains(read_text(failure)?, "xclang"),
+        "a missing bundle must not silently select a host compiler"
+    )?;
+    let native = parent(parent(parent(native_compiler(compiler)?)));
+    let local = join(toolchain, "build/native-toolchain");
+    create_directories(local)?;
+    copy_file_if_different(join(native, ".carven-xclang"), join(local, ".carven-xclang"))?;
+    expect(symlink_new(join(native, "xclang"), join(local, "xclang"))?, "cannot stage xclang")?;
+    build_consumer(
+        "/usr/bin/env",
+        ["CXX=/missing/cxx", "AR=/missing/ar", first, "build"],
+        project,
+        "seed",
+        "42\n"
+    )?;
+    let seeded = products(project, "seed")?;
+    expect(!seeded.objects.is_empty(), "reuse fixture produced no objects")?;
+    let version = read_text(join(project, "build/release/state/app/native/cxx-version"))?;
+    if starts_with(version, "Apple clang version ") {
+        expect(
+            !seeded.prefixes.is_empty(),
+            "reuse fixture did not exercise the supported PCH path"
+        )?;
+    }
+    build(second, project, "producer-switch", "42\n")?;
+    expect(
+        same_products(seeded, products(project, "producer-switch")?),
+        "switching same-SDK producers changed include paths or native product identities"
+    )?;
+
+    write_text(header, f"{original}\n#define CARVEN_TEST_REUSE_VALUE 41\n")?;
+    build(second, project, "sdk-warm", "43\n")?;
+    let changed = products(project, "sdk-warm")?;
+    expect(changed.objects != seeded.objects, "changed SDK header reused stale objects")?;
+    if !seeded.prefixes.is_empty() {
+        expect(changed.prefixes != seeded.prefixes, "changed SDK header reused a stale PCH")?;
+    }
+    clean(project)?;
+    build(second, project, "sdk-clean", "43\n")?;
+
+    // This path did not appear in the prior depfile. Its higher-priority lookup
+    // must still invalidate the old object when the include namespace changes.
+    write_text(
+        join(project, "early/choice.hpp"),
+        "#pragma once\ninline constexpr int native_choice = 3;\n"
+    )?;
+    build(second, project, "shadow-warm", "44\n")?;
+    clean(project)?;
+    build(second, project, "shadow-clean", "44\n")?;
+    let cleaned = products(project, "shadow-clean")?;
+    build(second, project, "unchanged", "44\n")?;
+    expect(
+        same_products(cleaned, products(project, "unchanged")?),
+        "unchanged build replaced native products after clean validation"
+    )?;
+
+    // Clang traverses this path before resolving `..`. Creating a directory
+    // at the same spelling as a regular file changes the lookup result.
+    let gate = join(project, "native-search-gate");
+    write_text(gate, "regular file\n")?;
+    build(second, project, "regular-warm", "44\n")?;
+    expect(remove(gate)?, "cannot remove the regular lookup gate")?;
+    create_directories(gate)?;
+    build(second, project, "directory-warm", "52\n")?;
+    clean(project)?;
+    build(second, project, "directory-clean", "52\n")?;
+
+    let elapsed = try {
+        started.elapsed()?.nanoseconds
+    } catch {
+        TimeRangeError(error) => throw ReuseError {
+            message: f"native reuse duration is outside the supported range for '{directory}'",
+            cause: .Timing(directory, error),
+        },
+    };
+    write_text(join(directory, "duration-nanoseconds"), f"{elapsed}\n")?;
+    verify_sdk_cache(second, sdk, directory)?;
+    println("Verified producer changes, SDK dependency edits and native include lookup.");
+}

@@ -1,0 +1,30 @@
+enum Choice {
+    Empty,
+    Text(String),
+    Pair((String, [i32; 2])),
+}
+
+enum Scalar {
+    Empty,
+    Value(i32),
+}
+
+enum Numeric {
+    First,
+    Second,
+}
+
+enum Stop {
+    Rejected,
+}
+
+fn produce(&visits: i32, text: bool) -> Choice {
+    visits += 1;
+    return if text { .Text("payload") } else { .Empty };
+}
+
+fn checked(&visits: i32, reject: bool) -> Choice throw Stop {
+    visits += 1;
+    if reject => throw .Rejected;
+    return .Empty;
+}

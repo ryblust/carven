@@ -1,0 +1,19 @@
+import "io.hpp";
+
+export enum ReadError {
+    Open,
+    Read,
+    UTF8,
+}
+
+private import(cpp) fn raw(path: str) -> (String, i32) = ::scanner_io::read;
+
+export fn read(path: str) -> String throw ReadError {
+    let input = raw(path);
+    if input.1 == 0 => return input.0;
+    match input.1 {
+        1 => throw .Open,
+        3 => throw .UTF8,
+        _ => throw .Read,
+    }
+}

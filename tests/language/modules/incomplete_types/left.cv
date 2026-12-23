@@ -1,7 +1,0 @@
-import .right using Right;
-
-struct Left {
-    value: i32,
-}
-
-fn read_right(_: Right) -> i32 => 20;

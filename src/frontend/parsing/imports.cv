@@ -1,0 +1,263 @@
+import .state using { ParserState, accept, component, current, expect, spelling }
+import .tree using {
+    CppSourceFragment,
+    HeaderImport,
+    HeaderSelection,
+    Import,
+    ImportOrigin,
+    ImportSelection,
+    NativeSelection,
+    PathPart,
+    SourcePath,
+}
+import frontend.lexing.token using Token;
+import source.text using { CompileError, Span, byte_span, compile_error }
+
+private const fn import_selection(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> ImportSelection throw CompileError {
+    let token = expect(tokens, &state, .Identifier, "expected an imported declaration name")?;
+    let name = spelling(bytes, token.span);
+    var local_name = name;
+    var local_span = token.span;
+    var end = token.span.end as usize;
+    if accept(tokens, &state, .As) {
+        let alias = expect(tokens, &state, .Identifier, "expected a local name after 'as'")?;
+        local_name = spelling(bytes, alias.span);
+        local_span = alias.span;
+        end = alias.span.end as usize;
+    }
+    return {
+        name: name,
+        local_name: local_name,
+        name_span: token.span,
+        local_span: local_span,
+        span: byte_span(token.span.start as usize, end)
+    };
+}
+
+const fn import_declaration(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> Import throw CompileError {
+    let start = expect(tokens, &state, .Import, "expected 'import'")?;
+    var origin = if accept(tokens, &state, .Dot) {
+        ImportOrigin::Relative
+    } else {
+        ImportOrigin::Root
+    };
+    let first = component(bytes, tokens, &state)?;
+    var components: Vector<String> = [];
+    if accept(tokens, &state, .ColonColon) {
+        if origin == .Relative =>
+            throw compile_error(start.span, "a relative import cannot select a craft");
+        origin = .Craft(first);
+        components.push(component(bytes, tokens, &state)?);
+    } else {
+        components.push(first);
+    }
+    while accept(tokens, &state, .Dot) {
+        components.push(component(bytes, tokens, &state)?);
+    }
+    let path_span = tokens[state.position - 1].span;
+    expect(tokens, &state, .Using, "expected 'using' after module path")?;
+
+    var selections: Vector<ImportSelection> = [];
+    let wildcard = accept(tokens, &state, .Star);
+    if !wildcard && accept(tokens, &state, .LeftBrace) {
+        selections.push(import_selection(bytes, tokens, &state)?);
+        while accept(tokens, &state, .Comma) {
+            if current(tokens, state).kind == .RightBrace => break;
+            selections.push(import_selection(bytes, tokens, &state)?);
+        }
+        expect(tokens, &state, .RightBrace, "expected '}' after import selections")?;
+    } else {
+        if !wildcard => selections.push(import_selection(bytes, tokens, &state)?);
+        expect(tokens, &state, .Semicolon, "expected ';' after import")?;
+    }
+    return {
+        reference: {
+            origin: origin,
+            components: &&components
+        },
+        path_span: path_span,
+        selections: &&selections,
+        wildcard: wildcard,
+        span: {
+            start: start.span.start,
+            end: tokens[state.position - 1].span.end
+        },
+    };
+}
+
+private const fn native_selection(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    &&path: SourcePath,
+    start: usize
+) -> NativeSelection throw CompileError {
+    let last = path.parts.last();
+    var local_name = last.name;
+    var local_span = last.span;
+    if accept(tokens, &state, .As) {
+        let alias = expect(tokens, &state, .Identifier, "expected a local name after 'as'")?;
+        local_name = spelling(bytes, alias.span);
+        local_span = alias.span;
+    }
+    return {
+        path: &&path,
+        local_name: &&local_name,
+        local_span: local_span,
+        span: byte_span(start, tokens[state.position - 1].span.end as usize),
+    };
+}
+
+private const fn native_selection_list(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    prefix: SourcePath
+) -> Vector<NativeSelection> throw CompileError {
+    expect(tokens, &state, .LeftBrace, "expected '{' before C++ selections")?;
+    var selections: Vector<NativeSelection> = [];
+    while {
+        let span = current(tokens, state).span;
+        let start = span.start as usize;
+        let name = component(bytes, tokens, &state)?;
+        var parts = prefix.parts;
+        parts.push({
+            name: &&name,
+            span: span,
+            ...
+        });
+        selections.push(
+            native_selection(
+                bytes,
+                tokens,
+                &state,
+                {
+                    global: true,
+                    parts: &&parts
+                },
+                start
+            )?
+        );
+        if !accept(tokens, &state, .Comma) || current(tokens, state).kind == .RightBrace => break;
+    }
+    expect(tokens, &state, .RightBrace, "expected '}' after C++ selections")?;
+    if current(tokens, state).kind == .Semicolon =>
+        throw compile_error(current(tokens, state).span, "unexpected ';' after import list");
+    return selections;
+}
+
+const fn header_import(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> HeaderImport throw CompileError {
+    let imported = expect(tokens, &state, .Import, "expected 'import'")?;
+    let start = current(tokens, state);
+    let angle = start.kind == .CppAngleHeaderName;
+    expect(
+        tokens,
+        &state,
+        if angle { .CppAngleHeaderName } else { .CppQuoteHeaderName },
+        "expected a C++ header name"
+    )?;
+    let content = byte_span(start.span.start as usize + 1, start.span.end as usize - 1);
+    let name = spelling(bytes, content);
+    var selection = HeaderSelection::None;
+    var list = false;
+    if accept(tokens, &state, .Using) {
+        if current(tokens, state).kind == .LeftBrace {
+            selection = .Explicit(
+                native_selection_list(
+                    bytes,
+                    tokens,
+                    &state,
+                    {
+                        global: true,
+                        ...
+                    }
+                )?
+            );
+            list = true;
+        } else {
+            let selection_start = current(tokens, state).span.start as usize;
+            let path = native_path(bytes, tokens, &state)?;
+            if accept(tokens, &state, .ColonColon) {
+                if accept(tokens, &state, .Star) {
+                    selection = .Open(&&path);
+                } else {
+                    selection = .Explicit(native_selection_list(bytes, tokens, &state, path)?);
+                    list = true;
+                }
+            } else {
+                selection = .Explicit(
+                    [native_selection(bytes, tokens, &state, &&path, selection_start)?]
+                );
+            }
+        }
+    }
+    if !list => expect(tokens, &state, .Semicolon, "expected ';' after C++ header import")?;
+    return {
+        path: if angle { .Angle(&&name) } else { .Quoted(&&name) },
+        path_span: content,
+        selection: &&selection,
+        span: {
+            start: imported.span.start,
+            end: tokens[state.position - 1].span.end
+        },
+    };
+}
+
+// C++ selections use keyword-shaped names and leave a following ::{ or ::*.
+const fn native_path(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> SourcePath throw CompileError {
+    accept(tokens, &state, .ColonColon);
+    var parts: Vector<PathPart> = [];
+    while {
+        let span = current(tokens, state).span;
+        let name = component(bytes, tokens, &state)?;
+        parts.push({
+            name: &&name,
+            span: span,
+            arguments: [],
+        });
+        if current(tokens, state).kind != .ColonColon => break;
+        let next = tokens[state.position + 1].kind;
+        if next == .LeftBrace || next == .Star => break;
+        state.position += 1;
+    }
+    return {
+        global: true,
+        parts: &&parts,
+    };
+}
+
+const fn cpp_source_fragment(bytes: [u8], span: Span) -> CppSourceFragment {
+    var start = span.start as usize;
+    while bytes[start] != 0x0a && bytes[start] != 0x0d {
+        start += 1;
+    }
+    if bytes[start] == 0x0d => start += 1;
+    if bytes[start] == 0x0a => start += 1;
+    var end = span.end as usize;
+    while end > start && bytes[end - 1] != 0x0a && bytes[end - 1] != 0x0d {
+        end -= 1;
+    }
+    return {
+        form_span: span,
+        payload_span: byte_span(start, end),
+    };
+}
+
+const fn starts_import(tokens: [Token], state: ParserState) -> bool =>
+    current(tokens, state).kind == .Import && tokens[state.position + 1].kind != .LeftParen;

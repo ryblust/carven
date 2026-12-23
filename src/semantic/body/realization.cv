@@ -1,0 +1,1148 @@
+import .binary using binary_type;
+import .context using { BodyInput, BodyState, SuspendedRegion, body_state, expanded_input }
+import .conversion using value_conversion;
+import .projection using expression_body;
+import .reach using discover;
+import evaluation.value.storage using value_row;
+import semantic.callable.async using { require_async_result, require_async_input }
+import semantic.callable.contracts using {
+    definition_source,
+    signature,
+    callable_state,
+    require_signature,
+    failure_stable,
+    has_static_parameters,
+}
+import semantic.callable.formation using execution_callable;
+import semantic.callable.instances using loaded_object;
+import semantic.constant.request using { call_instance, require_root }
+import semantic.failure.graph using {
+    failures_empty,
+    failures_nonempty,
+    observed_subset,
+    read_terms,
+    subset_failures
+}
+import semantic.flow.access.delivery using validate_deliveries;
+import semantic.flow.access.inspect using { apply_access, inspect_access }
+import semantic.flow.access.state using { AccessDelivery, AccessProof, AccessRole }
+import semantic.flow.control.coverage using { answer, coverage_error }
+import semantic.flow.control.reflow using {
+    generic_propagation,
+    propagation_references,
+    refresh_active
+}
+import semantic.program.catalog using { application_is_rigid, application_parameters }
+import semantic.program.inputs using { Inputs, read_root, read_value }
+import semantic.program.model using {
+    BindingStorage,
+    CheckedBinding,
+    CheckedPattern,
+    CheckedBindingTarget,
+    CheckedBody,
+    CheckedCatchAlternative,
+    CheckedCatchArm,
+    CheckedControlKind,
+    CheckedExpressionKind,
+    CheckedNative,
+    CheckedPatternID,
+    CheckedStaticRoot,
+    ConstructionRequest,
+    CallableID,
+    CallTarget,
+    ParameterContract,
+    SourceOccurrence,
+    StaticFreeze,
+    StaticEnvironment,
+    StaticRootID,
+    ValueID,
+}
+import semantic.reflection.metadata using { prepare_metadata, validate_metadata }
+import semantic.type.canonical using TypeID;
+import semantic.type.display using type_mismatch;
+import semantic.type.formation using { form_cpp_name, form_type, normalize_failures }
+import semantic.type.forms using { FailureDemand, FailureRef, TypeRef }
+import semantic.type.graph using { RecipeWalk, parameter_dependent }
+import semantic.type.identity using same_ref;
+import semantic.type.proof using { properties_match, prove_default_value }
+import semantic.type.query using {
+    body_type_model,
+    callable_adaptation,
+    operation_failures,
+    prove_same_type,
+    shape
+}
+import source.text using { CompileError, Span, compile_error }
+import std::collections using Lookup;
+
+private const fn require_completion_contract(
+    input: BodyInput,
+    operation: TypeRef,
+    span: Span
+) throw CompileError + ConstructionRequest {
+    let reference = operation_failures(body_type_model(input), operation)?;
+    for term in read_terms(
+        input.catalog.type_forms,
+        input.catalog.callables,
+        [reference],
+        .Closed,
+        input.catalog.inputs
+    ) {
+        match term.atom {
+            .Type(type) => require_async_result(input.catalog, type, span)?,
+            .Parameter(_) => {},
+            .Callable(callable) => throw ConstructionRequest::Contract(callable, .Failures),
+        }
+    }
+}
+
+private const fn binding_storage(
+    input: BodyInput,
+    binding: CheckedBinding<TypeRef>
+) -> BindingStorage {
+    match (input.environment, binding.origin) {
+        (.Instance(instance), .Parameter(index)) => {
+            let callable = input.catalog.functions[instance.index].callable;
+            let parameters = signature(input.catalog.callables, callable).parameters;
+            if parameters[index].stage == .Static {
+                var ordinal = 0usize;
+                for preceding in 0..index {
+                    if parameters[preceding].stage == .Static => ordinal += 1;
+                }
+                return .Constant({
+                    root: input.catalog.instances.arguments[instance.index][ordinal],
+                    ...
+                });
+            }
+        },
+        _ => {},
+    }
+    return binding.storage;
+}
+
+const fn static_parameters(input: BodyInput, &bindings: Vector<CheckedBinding<TypeRef>>) {
+    for index in 0..bindings.length() {
+        bindings[index].storage = binding_storage(input, bindings[index]);
+    }
+}
+
+private const fn constant_pattern(
+    patterns: [CheckedPattern<TypeRef>],
+    id: CheckedPatternID,
+    root: StaticRootID,
+    projection: [usize],
+    &bindings: Vector<CheckedBinding<TypeRef>>
+) -> void {
+    match patterns[id.index].kind {
+        .Binding(local) => {
+            bindings[local].storage = .Constant({
+                root: root,
+                projection: Vector<usize>::from_slice(projection),
+            });
+        },
+        .Product(fields) => {
+            for field in fields {
+                var path = Vector<usize>::from_slice(projection);
+                path.push(field.index);
+                constant_pattern(patterns, field.pattern, root, path, &bindings);
+            }
+        },
+        .Wildcard => {},
+        _ => assert(false, "a constant binding target contains names and products"),
+    }
+}
+
+const fn prepare_constant_binding(
+    input: BodyInput,
+    &body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    suspended: [SuspendedRegion],
+    target: CheckedBindingTarget,
+    value: ValueID,
+    runtime: bool
+) -> Lookup<StaticRootID> throw CompileError + ConstructionRequest {
+    match body.expressions[value.index].kind {
+        .Freeze(frozen) if runtime || frozen.block_note.is_empty() => {
+            let root = freeze_root(input, body, suspended, frozen)?;
+            body.bindings[target.holder].storage = .Constant({
+                root: root,
+                ...
+            });
+            constant_pattern(body.patterns, target.pattern, root, [], &body.bindings);
+            append_root(&body.initializers, root);
+            return .Found(root);
+        },
+        _ => return .Missing,
+    }
+}
+
+private const fn freeze_root(
+    input: BodyInput,
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    suspended: [SuspendedRegion],
+    frozen: StaticFreeze
+) -> StaticRootID throw CompileError + ConstructionRequest {
+    let environment: StaticEnvironment = match input.environment {
+        .Instance(id) => .Instance(id),
+        .Test(id) => .Test(id),
+        .Module => .Module,
+        .Callable(_) => {
+            assert(false, "a runtime body is realized in its own instance or test environment");
+        },
+    };
+    let key = SourceOccurrence {
+        environment: environment,
+        site: .Expression(frozen.source),
+        expansion: frozen.expansion,
+    };
+    match read_root(input.catalog.roots, input.values, key, .Value, .Require) {
+        .Found(id) => {
+            match read_value(input.values, id, .Value, .Require) {
+                .Found(_) => return id,
+                .Missing => {},
+            }
+            throw ConstructionRequest::Value({
+                source: .Registered(key),
+                purpose: .Value
+            });
+        },
+        .Missing => {},
+    }
+    // Rebuild only the unresolved initializer. It keeps its own checked body,
+    // selected regions and local IDs together across root preparation.
+    for pending in suspended {
+        if pending.point != .Initializer || pending.site != frozen.value.index => continue;
+        let expected = match pending.destination {
+            .Value(type, _, _) => type,
+            _ => assert(false, "a frozen initializer records its contextual type"),
+        };
+        var scope = body_state(false);
+        scope.output.bindings = body.bindings;
+        scope.locals = pending.frames[0].locals;
+        var context = expanded_input(input, frozen.expansion);
+        context.purpose = .Value;
+        return require_root(
+            context,
+            {
+                expression: frozen.source.initializer,
+                expected: expected
+            },
+            &scope
+        )?;
+    }
+    let projected = expression_body(body, body.bindings, frozen.value);
+    throw ConstructionRequest::Value({
+        source: .Defined({
+            suspended: [],
+            inputs: Inputs::new(),
+            key: key,
+            root: {
+                source: frozen.source.source,
+                span: body.expressions[frozen.value.index].span,
+                value_type: body.expressions[frozen.value.index].value_type,
+                body: &&projected,
+            },
+            context: {
+                lexical: input.lexical,
+                enclosing: {},
+            },
+        }),
+        purpose: .Value,
+    });
+}
+
+private const fn append_root(&roots: Vector<StaticRootID>, root: StaticRootID) {
+    for previous in roots {
+        if previous.index == root.index => return;
+    }
+    roots.push(root);
+}
+
+enum ExpressionUpdate {
+    Keep,
+    Replace(CheckedExpressionKind),
+}
+
+struct PreparedCall {
+    target: CallableID,
+    roots: Vector<StaticRootID>,
+    arguments: Vector<ValueID>,
+}
+
+const fn prepare_expression(
+    input: BodyInput,
+    &body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    suspended: [SuspendedRegion],
+    index: usize,
+    runtime: bool,
+    &pending: Lookup<PreparedCall>,
+    &state: BodyState
+) -> ExpressionUpdate throw CompileError + ConstructionRequest {
+    // The cursor cannot advance until this same value has an execution instance.
+    let resumed: Lookup<CheckedExpressionKind> = match pending {
+        .Found(call) => {
+            let instance = call_instance(input, call.target, call.roots)?;
+            .Found(.Call(.Instance(instance), call.arguments))
+        },
+        .Missing => .Missing,
+    };
+    match resumed {
+        .Found(kind) => {
+            pending = .Missing;
+            return .Replace(kind);
+        },
+        .Missing => {},
+    }
+    let kind = body.expressions[index].kind;
+    let span = body.expressions[index].span;
+    match kind {
+        .Metadata(query) => {
+            let prepared = prepare_metadata(input, query, span, &body)?;
+            // Publish the ordinary operation before a type query's root request
+            // can suspend. Resumption must not append its descriptor again.
+            body.expressions[index].kind = prepared;
+        },
+        _ => {},
+    }
+    return match body.expressions[index].kind {
+        .Local(local) => match body.bindings[local].storage {
+            .Constant(reference) => {
+                if runtime && reference.projection.is_empty() {
+                    let obj = loaded_object(input.values, reference.root);
+                    match value_row(input.values.objects, obj.index)[0].kind {
+                        .Callable(.Function(.Source(target))) => {
+                            let worker = call_instance(input, target, [])?;
+                            body.expressions[index].static_operand = match body.bindings[local].origin {
+                                .Parameter(_) => true,
+                                _ => false,
+                            };
+                            .Replace(.FunctionValue(.Instance(worker)))
+                        },
+                        _ => .Replace(.Constant(reference)),
+                    }
+                } else { .Replace(.Constant(reference)) }
+            },
+            .Runtime => .Keep,
+        },
+        .Freeze(frozen) if runtime => {
+            let root = freeze_root(input, body, suspended, frozen)?;
+            append_root(&body.initializers, root);
+            .Replace(
+                .Constant({
+                    root: root,
+                    ...
+                })
+            )
+        },
+        .ClosureView(.Source(callable), value, stateless) => {
+            let selected = execution_callable(input, callable, span, &state)?;
+            let target: CallTarget = if runtime {
+                .Instance(call_instance(input, selected, [])?)
+            } else {
+                .Source(selected)
+            };
+            .Replace(.ClosureView(target, value, stateless))
+        },
+        .FunctionValue(.Source(callable)) => {
+            let selected = execution_callable(input, callable, span, &state)?;
+            if runtime {
+                .Replace(.FunctionValue(.Instance(call_instance(input, selected, [])?)))
+            } else {
+                .Replace(.FunctionValue(.Source(selected)))
+            }
+        },
+        .Invoke(callee, operands) if runtime => {
+            match body.expressions[callee.index].kind {
+                .FunctionValue(.Instance(target)) => {
+                    var args: Vector<ValueID> = [];
+                    for operand in operands {
+                        args.push(operand.value);
+                    }
+                    body.expressions[index].static_operand = body.expressions[callee.index].static_operand;
+                    .Replace(.Call(.Instance(target), &&args))
+                },
+                _ => .Keep,
+            }
+        },
+        .Call(.Source(callable), arguments) => {
+            let execution = execution_callable(
+                input,
+                callable,
+                body.expressions[index].span,
+                &state
+            )?;
+            if !runtime {
+                if execution.index == callable.index {
+                    .Keep
+                } else {
+                    .Replace(.Call(.Source(execution), arguments))
+                }
+            } else {
+                input.catalog.inputs.read(.Callable(execution, .Signature), .Require);
+                let parameters = require_signature(input.catalog.callables, execution)?.parameters;
+                assert(
+                    arguments.length() == parameters.length(),
+                    "a source call retains all arguments"
+                );
+                // With no static parameters the argument vector and source indices
+                // are already correct. Resolving the same target preserves access.
+                if execution.index == callable.index && !has_static_parameters(parameters) {
+                    let instance = call_instance(input, execution, [])?;
+                    match body.expressions[index].kind {
+                        .Call(&target, _) => { target = .Instance(instance); },
+                        _ => assert(false, "the prepared call retains its operands"),
+                    }
+                    .Keep
+                } else {
+                    var roots: Vector<StaticRootID> = [];
+                    var runtime_arguments: Vector<ValueID> = [];
+                    for parameter in 0..parameters.length() {
+                        let value = arguments[parameter];
+                        if parameters[parameter].stage == .Static {
+                            let root = match body.expressions[value.index].kind {
+                                .Constant(reference) => {
+                                    assert(
+                                        reference.projection.is_empty(),
+                                        "a static argument root owns its complete value"
+                                    );
+                                    reference.root
+                                },
+                                _ => {
+                                    assert(
+                                        false,
+                                        "a runtime call's static argument is materialized first"
+                                    );
+                                },
+                            };
+                            roots.push(root);
+                        } else {
+                            runtime_arguments.push(value);
+                        }
+                    }
+                    let instance = try {
+                        call_instance(input, execution, roots)?
+                    } catch {
+                        ConstructionRequest(_) => {
+                            pending = .Found({
+                                target: execution,
+                                roots: &&roots,
+                                arguments: &&runtime_arguments,
+                            });
+                            rethrow;
+                        },
+                    };
+                    .Replace(.Call(.Instance(instance), &&runtime_arguments))
+                }
+            }
+        },
+        _ => .Keep,
+    };
+}
+
+private const fn realize_binding(
+    input: BodyInput,
+    source: CheckedBinding<TypeRef>,
+    demand: FailureDemand,
+    &state: BodyState
+) -> CheckedBinding<TypeID> throw CompileError + ConstructionRequest => {
+    name: source.name,
+    span: source.span,
+    storage: binding_storage(input, source),
+    value_type: form_type(input, source.value_type, .Layout, demand, source.span, &state)?,
+    origin: source.origin,
+};
+
+// A cursor belongs to one normalized body and one demand. The coordinator can
+// retain its successful prefix while interning a structural type.
+struct BodyValidation {
+    stable_flow: bool,
+    flow_ready: bool,
+    access_ready: bool,
+    access: AccessDelivery,
+    binding: usize,
+    expression: usize,
+    fixed: Vector<TypeRef>,
+}
+
+private const fn require_fixed_type(
+    input: BodyInput,
+    type: TypeRef,
+    span: Span,
+    &state: BodyState
+) throw CompileError + ConstructionRequest {
+    let dependencies = RecipeWalk::once(input.catalog.type_forms, .Type(type));
+    // A prepared signature retains a source extent only until its
+    // static inputs are available. Its element alone may already be fixed.
+    if dependencies.parameters || dependencies.source_extent => return;
+    for callable in dependencies.callables {
+        if application_is_rigid(input.catalog, callable) => return;
+    }
+    form_type(input, type, .Layout, .Closed, span, &state)?;
+}
+
+private const fn fixed_type(
+    input: BodyInput,
+    type: TypeRef,
+    span: Span,
+    &checked: Vector<TypeRef>,
+    &state: BodyState
+) throw CompileError + ConstructionRequest {
+    // Only nominal layouts and inline aggregate children can still require
+    // construction after their type is concrete.
+    match type {
+        .Concrete(id) => {
+            match input.catalog.types[id.index].kind {
+                .Record(_) | .Enum(_) | .Array(_, _) | .Tuple(_) => {},
+                _ => return,
+            }
+        },
+        .Bound(_) => {},
+    }
+    for previous in checked {
+        if same_ref(previous, type) => return;
+    }
+    require_fixed_type(input, type, span, &state)?;
+    checked.push(type);
+}
+
+private const fn check_operations(
+    input: BodyInput,
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    &cursor: BodyValidation,
+    &state: BodyState
+) throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    while cursor.binding < body.bindings.length() {
+        let binding = body.bindings[cursor.binding];
+        fixed_type(input, binding.value_type, binding.span, &cursor.fixed, &state)?;
+        cursor.binding += 1;
+    }
+    while cursor.expression < body.expressions.length() {
+        let expression = body.expressions[cursor.expression];
+        fixed_type(input, expression.value_type, expression.span, &cursor.fixed, &state)?;
+        match expression.kind {
+            .Binary(op, left, right) if op == .Equal || op == .NotEqual => {
+                let l = body.expressions[left.index].value_type;
+                let r = body.expressions[right.index].value_type;
+                if !parameter_dependent(model.forms, l) && !parameter_dependent(model.forms, r) {
+                    let result = binary_type(model, op, l, r, expression.span)?;
+                    if prove_same_type(model, result, expression.value_type) == .No =>
+                        throw type_mismatch(expression.span, model, expression.value_type, result);
+                }
+            },
+            .Default => {
+                if prove_default_value(model, expression.value_type) == .No => throw compile_error(
+                    expression.span,
+                    "this type does not have a supported default value"
+                );
+            },
+            .CallableWiden(source) => match callable_adaptation(
+                model,
+                body.expressions[source.index].value_type,
+                expression.value_type
+            )? {
+                .Exact | .Widening => {},
+                _ => throw compile_error(
+                    expression.span,
+                    "callable access, result, or failure contract is incompatible"
+                ),
+            },
+            .Cast(operand, _) => {
+                let actual = body.expressions[operand.index].value_type;
+                if value_conversion(
+                    model,
+                    actual,
+                    expression.value_type
+                ) == .NativeCallableBorrow =>
+                    throw compile_error(
+                        expression.span,
+                        "an undeclared C++ contract cannot establish a Carven callable borrow"
+                    );
+            },
+            .Metadata(query) => validate_metadata(input, query, body.expressions, expression.span)?,
+            .Dereference(value) => match shape(model, body.expressions[value.index].value_type) {
+                .Pointer(child, _) => match shape(model, child) {
+                    .Builtin(.Void) => throw compile_error(
+                        expression.span,
+                        "dereferencing requires a non-void target"
+                    ),
+                    _ => {},
+                },
+                _ => assert(false, "a checked dereference has a pointer operand"),
+            },
+            .Call(target, _) => {
+                let callable = match target {
+                    .Source(callable) => callable,
+                    .Instance(function) => input.catalog.functions[function.index].callable,
+                };
+                let signature = signature(input.catalog.callables, callable);
+                if signature.asynchronous {
+                    for parameter in signature.parameters {
+                        require_async_input(
+                            input.catalog,
+                            parameter.value_type,
+                            parameter.access,
+                            expression.span
+                        )?;
+                    }
+                    require_async_result(input.catalog, signature.result, expression.span)?;
+                }
+            },
+            _ => {},
+        }
+        cursor.expression += 1;
+    }
+}
+
+// Source construction establishes row provenance once. Substitution and
+// projection preserve it; later application obligations keep their false origin.
+const fn inherit_constraints(&body: CheckedBody<TypeRef, Vector<FailureRef>>) {
+    for index in 0..body.constraints.length() {
+        body.constraints[index].inherited = true;
+    }
+    for index in 0..body.failure_constraints.length() {
+        body.failure_constraints[index].inherited = true;
+    }
+    for index in 0..body.coverage.length() {
+        body.coverage[index].inherited = true;
+    }
+}
+
+// Only a successful source-forall proof, or a Closed contract for this same
+// recipe, authorizes this reduction. Application-specific rows remain live.
+const fn discharge_inherited(&body: CheckedBody<TypeRef, Vector<FailureRef>>) {
+    var index = body.constraints.length();
+    while index != 0 {
+        index -= 1;
+        if body.constraints[index].inherited {
+            body.constraints.remove(index);
+        }
+    }
+    index = body.failure_constraints.length();
+    while index != 0 {
+        index -= 1;
+        if body.failure_constraints[index].inherited {
+            body.failure_constraints.remove(index);
+        }
+    }
+    index = body.coverage.length();
+    while index != 0 {
+        index -= 1;
+        if body.coverage[index].inherited {
+            body.coverage.remove(index);
+        }
+    }
+}
+
+const fn admit_body(
+    input: BodyInput,
+    &body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    active: [bool],
+    completion: bool,
+    &state: BodyState
+) throw CompileError + ConstructionRequest {
+    validate_constraints(input, &body, active, completion, .Closed, &state)?;
+    var cursor = BodyValidation {};
+    check_operations(input, body, &cursor, &state)?;
+}
+
+private const fn inherited_admitted(input: BodyInput) -> bool =>
+    match input.environment {
+        .Callable(callable) => callable_state(input.catalog.callables, callable) == .Closed,
+        .Instance(instance) =>
+            callable_state(
+                input.catalog.callables,
+                input.catalog.functions[instance.index].callable
+            ) == .Closed,
+        .Module | .Test(_) => false,
+    };
+
+const fn realize_native(
+    input: BodyInput,
+    source: CheckedNative<TypeRef>,
+    demand: FailureDemand,
+    span: Span,
+    &state: BodyState
+) -> CheckedNative<TypeID> throw CompileError + ConstructionRequest {
+    var bindings: Vector<CheckedBinding<TypeID>> = [];
+    for binding in source.bindings {
+        bindings.push(realize_binding(input, binding, demand, &state)?);
+    }
+    return {
+        target: form_cpp_name(input, source.target, demand, span, &state)?,
+        link: source.link,
+        bindings: &&bindings
+    };
+}
+
+private const fn validate_constraints(
+    input: BodyInput,
+    &body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    active: [bool],
+    completion: bool,
+    demand: FailureDemand,
+    &state: BodyState
+) throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    for index in 0..body.constraints.length() {
+        let constraint = body.constraints[index];
+        let actual_ref = match constraint.site {
+            .Expression(value) => body.expressions[value.index].value_type,
+            .Pattern(pattern) => body.patterns[pattern.index].value_type,
+            .OperationSuccess(value) => match shape(
+                model,
+                body.expressions[value.index].value_type
+            ) {
+                .Operation(success) => success,
+                _ => {
+                    assert(false, "the selection input has a checked operation type");
+                },
+            },
+        };
+        match prove_same_type(model, actual_ref, constraint.expected) {
+            .Yes => continue,
+            .Pending if demand == .Current => continue,
+            .No => throw type_mismatch(constraint.span, model, constraint.expected, actual_ref),
+            .Pending => {},
+        }
+        var walk = RecipeWalk::new();
+        walk.add_type(input.catalog.type_forms, actual_ref);
+        walk.add_type(input.catalog.type_forms, constraint.expected);
+        let dependencies = walk.finish();
+        for callable in dependencies.callables {
+            if !failure_stable(input.catalog.callables, callable) =>
+                throw ConstructionRequest::Contract(callable, .Failures);
+        }
+        if dependencies.source_extent
+            && match input.environment {
+                .Callable(id) => application_is_rigid(input.catalog, id),
+                _ => false,
+            }
+        {
+            // Distinct parameters already failed the type comparison. A shared
+            // parameter on both sides leaves the extent to the application.
+            body.constraints[index].inherited = false;
+            continue;
+        }
+        if dependencies.parameters => throw compile_error(
+            constraint.span,
+            "generic type equality cannot be established for every argument"
+        );
+        let actual = form_type(input, actual_ref, .Identity, demand, constraint.span, &state)?;
+        let expected = form_type(
+            input,
+            constraint.expected,
+            .Identity,
+            demand,
+            constraint.span,
+            &state
+        )?;
+        if actual.index != expected.index =>
+            throw type_mismatch(constraint.span, model, constraint.expected, actual_ref);
+    }
+
+    if demand == .Current => return;
+    for source in body.coverage {
+        var query = source;
+        while {
+            let result = answer(
+                {
+                    model: body_type_model(input),
+                    patterns: body.patterns,
+                    expressions: body.expressions,
+                    span: query.span,
+                },
+                query
+            )?;
+            match result {
+                .Yes => break,
+                .No => throw coverage_error(query),
+                .Pending(root) => throw ConstructionRequest::Value({
+                    source: .Registered(input.catalog.roots.sources[root.index].key),
+                    purpose: .Value,
+                }),
+                .Deferred => {
+                    if parameter_dependent(input.catalog.type_forms, query.value_type) =>
+                        throw compile_error(
+                            query.span,
+                            "pattern coverage cannot be established for every type argument"
+                        );
+                    let type = form_type(
+                        input,
+                        query.value_type,
+                        .Layout,
+                        demand,
+                        query.span,
+                        &state
+                    )?;
+                    query.value_type = .Concrete(type);
+                },
+            }
+        }
+    }
+
+    if completion {
+        for expression in body.expressions {
+            match expression.kind {
+                .Await(value) => require_completion_contract(
+                    input,
+                    body.expressions[value.index].value_type,
+                    expression.span
+                )?,
+                .Child(.Await(local)) => require_completion_contract(
+                    input,
+                    body.bindings[local].value_type,
+                    expression.span
+                )?,
+                _ => {},
+            }
+        }
+
+    }
+    for index in 0..body.failure_constraints.length() {
+        if !active[index] => continue;
+        let constraint = body.failure_constraints[index];
+        let references = match constraint.requirement {
+            .Nonempty => propagation_references(input, body.expressions, constraint.value)?,
+            _ => body.expressions[constraint.value.index].pending,
+        };
+        let terms = read_terms(
+            input.catalog.type_forms,
+            input.catalog.callables,
+            references,
+            .Closed,
+            input.catalog.inputs
+        );
+        var parameterized = false;
+        for term in terms {
+            match term.atom {
+                .Parameter(_) => { parameterized = true; },
+                .Callable(callable) => throw ConstructionRequest::Contract(callable, .Failures),
+                .Type(_) => {},
+            }
+        }
+        let valid = match constraint.requirement {
+            .Empty => failures_empty(model, references) == .Yes,
+            .Nonempty =>
+                parameterized
+                || failures_nonempty(model, references) == .Yes
+                || generic_propagation(input, body, constraint.value)?,
+            .Subset(expected) => subset_failures(model, references, expected) == .Yes,
+        };
+        if !valid => throw compile_error(
+            constraint.span,
+            match constraint.requirement {
+                .Empty =>
+                    "pending failures require propagation with '?' before this value is consumed",
+                .Nonempty => "propagation requires an operand that can fail",
+                .Subset(_) => "failures exceed the enclosing throw contract",
+            }
+        );
+    }
+    validate_deliveries(input.catalog, model, body, {})?;
+}
+
+private const fn realize_control(
+    input: BodyInput,
+    source: CheckedControlKind<TypeRef, Vector<FailureRef>>,
+    demand: FailureDemand,
+    &state: BodyState
+) -> CheckedControlKind<TypeID, Vector<TypeID>> throw CompileError + ConstructionRequest =>
+    match source {
+        .Region(region) => .Region(region),
+        .If(branches, fallback) => .If(branches, fallback),
+        .Match(subject, arms) => .Match(subject, arms),
+        .Try(form) => {
+            var arms: Vector<CheckedCatchArm<TypeID, Vector<TypeID>>> = [];
+            for arm in form.arms {
+                var alternatives: Vector<CheckedCatchAlternative<TypeID>> = [];
+                for alternative in arm.alternatives {
+                    alternatives.push({
+                        span: alternative.span,
+                        kind: match alternative.kind {
+                            .Wildcard => .Wildcard,
+                            .Typed(type, pattern) => .Typed(
+                                form_type(input, type, .Layout, demand, alternative.span, &state)?,
+                                pattern
+                            ),
+                        },
+                    });
+                }
+                arms.push({
+                    id: arm.id,
+                    accepted: normalize_failures(input, arm.accepted, demand, &state)?,
+                    alternatives: &&alternatives,
+                    guard: arm.guard,
+                    body: arm.body
+                });
+            }
+            .Try({
+                body: form.body,
+                failures: normalize_failures(input, form.failures, demand, &state)?,
+                arms: &&arms,
+                remaining: normalize_failures(input, form.remaining, demand, &state)?,
+            })
+        },
+    };
+
+private const fn parameters(input: BodyInput) -> [ParameterContract<TypeRef>] =>
+    match input.return_target {
+        .Function(_) => match input.environment {
+            .Callable(callable) => signature(input.catalog.callables, callable).parameters,
+            .Instance(instance) => signature(
+                input.catalog.callables,
+                input.catalog.functions[instance.index].callable
+            ).parameters,
+            _ => [],
+        },
+        _ => [],
+    };
+
+private const fn declaration_catch_proof(input: BodyInput, callable: CallableID) -> bool {
+    if has_static_parameters(signature(input.catalog.callables, callable).parameters) =>
+        return false;
+    let application = input.catalog.callable_applications[callable.index];
+    if !application.arguments.is_empty() => return false;
+    match application.owner {
+        .Type(_) => {
+            for group in application_parameters(input.catalog, application) {
+                if !group.arguments.is_empty() => return false;
+            }
+        },
+        .Module => {},
+    }
+    return true;
+}
+
+private const fn diagnose_catch_alternatives(
+    input: BodyInput,
+    body: CheckedBody<TypeRef, Vector<FailureRef>>
+) -> bool {
+    for control in body.controls {
+        match control.kind {
+            .Try(form) => {
+                for arm in form.arms {
+                    if arm.alternatives.length() > 1 => return match input.environment {
+                        .Callable(callable) => declaration_catch_proof(input, callable),
+                        .Instance(instance) => declaration_catch_proof(
+                            input,
+                            input.catalog.functions[instance.index].callable
+                        ),
+                        .Module | .Test(_) => true,
+                    };
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+private const fn require_canonical(
+    input: BodyInput,
+    callable: CallableID,
+    demand: FailureDemand
+) throw ConstructionRequest {
+    match input.catalog.canonical_callables[callable.index].product {
+        .Ready(value) if demand == .Current || value.state == .Closed => return,
+        _ => throw .Canonical(callable, demand),
+    }
+}
+
+// The admitted body is sufficient only while execution would keep every
+// operation and binding. A changed call target needs its own access proof.
+const fn admission_suffices(
+    input: BodyInput,
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    proof: AccessProof
+) -> bool {
+    if !body.failure_constraints.is_empty() || diagnose_catch_alternatives(input, body) =>
+        return false;
+    // Only a normalized execution key has a closed head. Dispatch still
+    // needs the actual worker operand, even in an otherwise ordinary body.
+    for expression in body.expressions {
+        match expression.kind {
+            .Call(.Source(callee), _) => {
+                let head = addressof(input.catalog.canonical_callables[callee.index]);
+                match head->product {
+                    .Ready(value) if value.state == .Closed
+                        && !has_static_parameters(value.parameters) => {},
+                    _ => return false,
+                }
+            },
+            .Call(.Instance(_), _) => return false,
+            _ => {},
+        }
+    }
+    return properties_match(body_type_model(input), proof.properties)
+        && discover(body, body.bindings, [.Region(body.region)], true, .Body).runtime_identity;
+}
+
+const fn require_outward_failures(
+    input: BodyInput,
+    actual: [FailureRef],
+    expected: [FailureRef],
+    span: Span,
+    demand: FailureDemand
+) throw CompileError {
+    if !actual.is_empty()
+        && observed_subset(body_type_model(input), actual, expected, demand) != .Yes =>
+        throw compile_error(span, "function body propagates failures outside its throw contract");
+}
+
+const fn realize_body(
+    input: BodyInput,
+    &body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    admitted: Lookup<AccessProof>,
+    demand: FailureDemand,
+    &state: BodyState,
+    &cursor: BodyValidation
+) -> CheckedBody<TypeID, Vector<TypeID>> throw CompileError + ConstructionRequest {
+    if !cursor.flow_ready {
+        var completion = false;
+        for expression in body.expressions {
+            match expression.kind {
+                .Await(_) | .Child(.Await(_)) => { completion = true; },
+                .ClosureView(.Source(callable), _, _)
+                    | .FunctionValue(.Source(callable))
+                    | .Call(.Source(callable), _) => require_canonical(input, callable, demand)?,
+                .ClosureView(.Instance(function), _, _)
+                    | .FunctionValue(.Instance(function))
+                    | .Call(.Instance(function), _) => require_canonical(
+                    input,
+                    input.catalog.functions[function.index].callable,
+                    demand
+                )?,
+                _ => {},
+            }
+        }
+        // One source alternative may be reachable in another specialization.
+        let diagnose_catches = demand == .Closed && diagnose_catch_alternatives(input, body);
+        // Only an unchanged body with a local admission proof retains its
+        // published exits and pending failures. A closed signature alone cannot.
+        let reuse = match admitted {
+            .Found(_) =>
+                cursor.stable_flow
+                && demand == .Closed
+                && !diagnose_catches
+                && body.failure_constraints.is_empty(),
+            .Missing => false,
+        };
+        if demand == .Closed && inherited_admitted(input) => discharge_inherited(&body);
+        let active: Vector<bool> = if reuse { [] } else {
+            let (actual, values) = refresh_active(input, &body, diagnose_catches)?;
+            // A resumed region can propagate failures absent from the open body.
+            // Check only the outward flow, after local handlers have consumed it.
+            match (input.environment, input.return_target) {
+                (.Instance(id), .Function(_)) if !actual.is_empty() => {
+                    let callable = input.catalog.functions[id.index].callable;
+                    let origin = definition_source(
+                        input.catalog.declarations,
+                        input.catalog.callables[callable.index].definition
+                    );
+                    require_outward_failures(input, actual, input.failures, origin.span, demand)?;
+                },
+                _ => {},
+            }
+            &&values
+        };
+        validate_constraints(input, &body, active, completion, demand, &state)?;
+        cursor.flow_ready = true;
+    }
+    if demand == .Closed => check_operations(input, body, &cursor, &state)?;
+    // Forming the final types can suspend after access has settled. Only
+    // structural interning preserves this cursor and its normalized body.
+    if !cursor.access_ready {
+        cursor.access = match admitted {
+            .Found(proof) if demand == .Closed
+                && properties_match(body_type_model(input), proof.properties) =>
+                proof.result,
+            _ => inspect_access(
+                {
+                    catalog: input.catalog,
+                    equations: if demand == .Closed { .Complete } else { .Preparation },
+                    parameters: parameters(input),
+                    model: body_type_model(input),
+                    role: match input.return_target {
+                        .Function(_) => AccessRole::Function,
+                        .Test(_) => .Test,
+                        .Static => .Initializer,
+                    },
+                },
+                body,
+                demand == .Closed
+            )?,
+        };
+        cursor.access_ready = true;
+    }
+    var result = CheckedBody<TypeID, Vector<TypeID>> {
+        initializers: body.initializers,
+        regions: body.regions,
+        region: body.region,
+        redundant_take: body.redundant_take,
+        unreachable_catch_alternatives: body.unreachable_catch_alternatives,
+        ...
+    };
+    result.bindings.reserve(body.bindings.length());
+    for binding in body.bindings {
+        result.bindings.push(realize_binding(input, binding, demand, &state)?);
+    }
+    result.expressions.reserve(body.expressions.length());
+    for expression in body.expressions {
+        result.expressions.push({
+            kind: expression.kind,
+            value_type: form_type(
+                input,
+                expression.value_type,
+                .Layout,
+                demand,
+                expression.span,
+                &state
+            )?,
+            span: expression.span,
+            dispatch: expression.dispatch,
+            static_operand: expression.static_operand,
+            has_place: expression.has_place,
+            exits: expression.exits,
+            pending: normalize_failures(input, expression.pending, demand, &state)?,
+            ...
+        });
+    }
+    result.patterns.reserve(body.patterns.length());
+    for pattern in body.patterns {
+        result.patterns.push({
+            kind: pattern.kind,
+            value_type: form_type(input, pattern.value_type, .Layout, demand, {}, &state)?,
+        });
+    }
+    result.controls.reserve(body.controls.length());
+    for control in body.controls {
+        result.controls.push({
+            role: control.role,
+            kind: realize_control(input, control.kind, demand, &state)?,
+            needs_preparation: control.needs_preparation,
+            awaits_type: control.awaits_type,
+            enumerates_cases: control.enumerates_cases,
+            covered_arms: control.covered_arms,
+            span: control.span,
+            exits: control.exits,
+        });
+    }
+    apply_access(&result, cursor.access);
+    return result;
+}
+
+const fn realize_root(
+    input: BodyInput,
+    source: CheckedStaticRoot<TypeRef, Vector<FailureRef>>,
+    &prepared: CheckedBody<TypeRef, Vector<FailureRef>>,
+    demand: FailureDemand,
+    &state: BodyState
+) -> CheckedStaticRoot<TypeID, Vector<TypeID>> throw CompileError + ConstructionRequest {
+    var cursor = BodyValidation {};
+    return {
+        source: source.source,
+        span: source.span,
+        value_type: form_type(input, source.value_type, .Layout, demand, source.span, &state)?,
+        body: realize_body(input, &prepared, .Missing, demand, &state, &cursor)?,
+    };
+}

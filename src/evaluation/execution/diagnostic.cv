@@ -1,0 +1,109 @@
+import .model using { Input, ProgramView, State, Transfer, append_execution_issue, report_issues }
+import .stack using { Invocation, Machine, execution_depth }
+import evaluation.operation.display using report_value;
+import evaluation.value.storage using { Memory, ObjectID, element, text, object_type }
+import output.diagnostic using FailureText;
+import semantic.program.model using { AnalysisFailure, failure_name }
+import source.text using { SourceInfo, Span, position_in }
+import std::collections using Lookup;
+
+private const fn trace_line(info: SourceInfo, span: Span, depth: usize, event: str) -> String {
+    let where = position_in(info, span.start as usize);
+    var line = String {};
+    for _ in 0..depth {
+        line.append("  ");
+    }
+    line.append_format(f"{info.path}:{where.line}:{where.column}: {event}\n");
+    return line;
+}
+
+const fn trace_statement(program: ProgramView, &machine: Machine, source: usize, span: Span) {
+    let line = trace_line(program.sources[source], span, execution_depth(machine), "statement");
+    machine.state.result.output.write(.Error, line);
+}
+
+// Both events identify the call site. At either boundary only the caller's
+// frames remain on the stack.
+const fn trace_call(program: ProgramView, &machine: Machine, invocation: Invocation, event: str) {
+    let callable = program.functions[invocation.target.index].callable;
+    let definition = program.callables[callable.index].definition;
+    let line = trace_line(
+        program.sources[invocation.source],
+        invocation.span,
+        execution_depth(machine) + 1,
+        f"{event} {program.declarations[definition.index].name}"
+    );
+    machine.state.result.output.write(.Error, line);
+}
+
+// Failure presentation reads transparent data only at an uncaught root. A
+// textual message describes the failure; optional diagnostics carry an already
+// located report from a child operation. Neither field affects failure typing,
+// propagation, matching or recovery, and no provider-specific state is needed.
+private const fn description(
+    program: ProgramView,
+    memory: Memory,
+    value: ObjectID
+) -> Lookup<FailureText> {
+    var record = 0usize;
+    match program.types[object_type(memory, value.index).index].kind {
+        .Record(index) => { record = index; },
+        _ => return .Missing,
+    }
+    if program.records[record].kind != .Struct => return .Missing;
+    var message = String {};
+    for index in 0..program.records[record].fields.length() {
+        let field = program.records[record].fields[index];
+        if field.name != "message" && field.name != "diagnostics" => continue;
+        match program.types[field.value_type.index].kind {
+            .Builtin(.String) | .Builtin(.Str) => {},
+            _ => continue,
+        }
+        let content = text(memory, element(memory, value, index));
+        if field.name == "diagnostics" && !content.is_empty() => return .Found(.Rendered(content));
+        if field.name == "message" => message = content;
+    }
+    if message.is_empty() => return .Missing;
+    return .Found(.Message(&&message));
+}
+
+const fn execution_failure(
+    program: ProgramView,
+    &&state: State,
+    exit: Transfer
+) -> AnalysisFailure {
+    var issues = report_issues(state.reports);
+    match exit {
+        .Failure(failure) if state.stage == .Interpreted && !state.script_diagnostics => {
+            let input = Input {
+                program: program,
+                source: failure.source,
+                ...
+            };
+            let type = object_type(state.result.memory, failure.value.index);
+            issues.push(
+                .Uncaught({
+                    source: failure.source,
+                    span: failure.span,
+                    name: failure_name(
+                        program.declarations,
+                        program.records,
+                        program.enums,
+                        program.types[type.index]
+                    ),
+                    payload: report_value(input, state, failure.value, failure.span),
+                    calls: failure.calls,
+                })
+            );
+        },
+        .Failure(failure) => match description(program, state.result.memory, failure.value) {
+            .Found(text) => issues.push(.Diagnostic(text)),
+            .Missing => append_execution_issue(&issues, exit),
+        },
+        _ => append_execution_issue(&issues, exit),
+    }
+    return {
+        issues: &&issues,
+        output: (&&state).result.output,
+    };
+}

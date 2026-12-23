@@ -1,0 +1,173 @@
+fn choose(value: i32) -> i32 {
+    var answer = 0;
+
+    if value < 0 {
+        answer = 1;
+    } else {
+        answer = value + 1;
+    }
+
+    return answer;
+}
+
+fn mark(value: i32) -> i32 {
+    println(value);
+    return value;
+}
+
+fn sum(left: i32, right: i32) -> i32 => left + right;
+
+fn interval() -> Range<u8> {
+    println("range");
+    return 254u8..=255u8;
+}
+
+fn condition(value: bool) -> bool {
+    println("condition");
+    return value;
+}
+
+fn selected(flag: bool) -> i32 =>
+    if condition(flag) {
+        match mark(8) {
+            _ => {
+                if condition(true) {
+                    42
+                } else {
+                    mark(99)
+                }
+            },
+        }
+    } else {
+        mark(-1)
+    };
+
+fn guarded(value: i32) -> i32 {
+    if value < 0 => return -1;
+    else if value == 0 {
+        return 0;
+    } else => return value + 1;
+}
+
+fn local_loop() -> i32 =>
+    if true {
+        var attempts = 0;
+        while {
+            attempts += 1;
+            if attempts == 1 => continue;
+            break;
+        }
+        attempts
+    } else {
+        0
+    };
+
+fn loop_return() -> i32 {
+    while {
+        return 11;
+    }
+}
+
+struct LoopItem {
+    text: String,
+}
+
+private fn same_loop_item(expected: [LoopItem; 1], selected: LoopItem) -> bool =>
+    addressof(expected[0]) == addressof(selected);
+
+private fn loop_input_identity(values: [LoopItem; 1]) -> bool {
+    var identical = false;
+    for item in values {
+        identical = same_loop_item(values, item);
+    }
+    return identical;
+}
+
+private fn span_count(values: Range<i64>) -> usize {
+    var count = 0usize;
+    for _ in values {
+        count += 1;
+        assert(count <= 2);
+    }
+    return count;
+}
+
+private fn main() {
+    let top = 9223372036854775807i64;
+    assert(span_count(top..top) == 0 && span_count(top..=top) == 1);
+    assert(span_count(top - 1..top) == 1 && span_count(top - 1..=top) == 2);
+    assert(span_count(1..=0) == 0);
+    println(choose(-2));
+    println(choose(5));
+    println(sum(mark(3), mark(4)));
+
+    var snapshot_source = 5;
+    let alternate = 8;
+    let snapshots = sum(
+        if true { snapshot_source } else { alternate },
+        if true {
+            snapshot_source = 12;
+            2
+        } else {
+            0
+        }
+    );
+    if snapshots != 7 || snapshot_source != 12 => println("value if snapshot changed");
+
+    let chained = if false { mark(101) } else if false { mark(102) } else { alternate };
+    if chained != 8 => println("value if selected an incorrect branch");
+
+    let narrow: u8 = if snapshot_source == 12 { 7u8 } else { 9u8 };
+    if narrow != 7u8 => println("value if changed its checked result type");
+
+    var total = 0usize;
+    for value in interval() {
+        total += value as usize;
+    }
+    println(total);
+
+    var score = 0;
+    for value in 0..6 {
+        if value == 1 {
+            continue;
+        }
+        if value == 4 {
+            break;
+        }
+        score += value;
+    }
+    for unused in 4..4 {
+        score = -1;
+    }
+    for unused in 5..2 {
+        score = -2;
+    }
+    println(score);
+
+    let stored = 2u16..5u16;
+    var sum = 0u16;
+    for value in stored {
+        sum += value;
+    }
+    println(sum);
+
+    println(selected(true));
+    println(selected(false));
+    let grouped = (if condition(false) { mark(99) } else { 7 });
+    println(grouped + 1);
+    println(guarded(-3), guarded(0), guarded(4));
+
+    var current = 0;
+    while current < 4 {
+        current += 1;
+        if current == 1 => continue;
+        else if current == 3 => break;
+        else => println(current);
+    }
+    println(local_loop(), loop_return());
+    let _ = if true {
+        if true => println("unit");
+    } else {};
+    let items: [LoopItem; 1] = [{ text: "retained" }];
+    println(loop_input_identity(items));
+}

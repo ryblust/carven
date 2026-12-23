@@ -1,0 +1,212 @@
+import .forms using TypeRef;
+import .query using { TypeModel, query_model, shape }
+import source.text using { CompileError, Span, compile_error }
+import std::collections using Lookup;
+
+private const fn size(model: TypeModel, type: TypeRef) -> usize =>
+    match type {
+        .Concrete(id) => match model.types[id.index].kind {
+            .Enum(index) => model.enums[index].cases.length(),
+            _ => {
+                assert(false, "a case count requires an enum");
+            },
+        },
+        .Bound(id) => match model.forms.nodes[id.index].kind {
+            .Apply(application) => match application.members {
+                .Enum(members) => members.cases.length(),
+                _ => {
+                    assert(false, "a case count requires prepared enum members");
+                },
+            },
+            _ => {
+                assert(false, "a case count requires an enum application");
+            },
+        },
+    };
+
+const fn case_count(model: TypeModel, type: TypeRef) -> usize {
+    model.inputs.read(.Type(type, .CaseCount), .Observe);
+    return size(model, type);
+}
+
+const fn more_unit_cases_than(model: TypeModel, type: TypeRef, threshold: usize) -> bool {
+    model.inputs.read(.Type(type, .MoreUnitCasesThan(threshold)), .Observe);
+    let members = query_model(model);
+    let count = size(members, type);
+    if count <= threshold => return false;
+    if numeric_enum(members, type) => return true;
+    var remaining = threshold;
+    for item in 0..count {
+        if payload_count(members, type, item) != 0 => continue;
+        if remaining == 0 => return true;
+        remaining -= 1;
+    }
+    return false;
+}
+
+const fn has_case(model: TypeModel, type: TypeRef, item: usize) -> bool {
+    model.inputs.read(.Type(type, .CaseAt(item)), .Observe);
+    return item < size(model, type);
+}
+
+const fn multiple_cases(model: TypeModel, type: TypeRef) -> bool {
+    model.inputs.read(.Type(type, .MultipleCases), .Observe);
+    return size(model, type) > 1;
+}
+
+// Both archive relocation and source lookup use the language's unique member names.
+const fn find_case(model: TypeModel, type: TypeRef, name: str) -> Lookup<usize> {
+    let members = query_model(model);
+    match shape(members, type) {
+        .Enum(_) => {},
+        _ => return .Missing,
+    }
+    for item in 0..size(members, type) {
+        if member_name(members, type, item) == name => return .Found(item);
+    }
+    return .Missing;
+}
+
+const fn selected_case(
+    model: TypeModel,
+    type: TypeRef,
+    name: str,
+    span: Span
+) -> usize throw CompileError {
+    match shape(model, type) {
+        .Enum(_) => {},
+        _ => throw compile_error(span, "a case requires an enum type"),
+    }
+    if model.inputs.active() => model.inputs.read(.Type(type, .NamedCase(name)), .Observe);
+    return match find_case(model, type, name) {
+        .Found(item) => item,
+        .Missing => throw compile_error(span, "unknown enum case"),
+    };
+}
+
+// A checked pattern already identifies this member. Its payload belongs to
+// the same named case when the current declaration uses a different ordinal.
+const fn pattern_members(model: TypeModel, type: TypeRef, item: usize) -> TypeModel {
+    let members = query_model(model);
+    if model.inputs.active() {
+        let name = member_name(members, type, item);
+        model.inputs.read(.Type(type, .NamedCase(name)), .Observe);
+    }
+    return members;
+}
+
+const fn unit_enum(model: TypeModel, type: TypeRef) -> bool {
+    match shape(model, type) {
+        .Enum(_) => {},
+        _ => return false,
+    }
+    if numeric_enum(model, type) => return true;
+    for item in 0..case_count(model, type) {
+        if payload_count(model, type, item) != 0 => return false;
+    }
+    return true;
+}
+
+const fn payload_count(model: TypeModel, type: TypeRef, item: usize) -> usize {
+    model.inputs.read(.Type(type, .CaseAt(item)), .Observe);
+    return match type {
+        .Concrete(id) => match model.types[id.index].kind {
+            .Enum(enumeration) => model.enums[enumeration].cases[item].payload.length(),
+            _ => {
+                assert(false, "payload slots belong to enum cases");
+            },
+        },
+        .Bound(id) => match model.forms.nodes[id.index].kind {
+            .Apply(application) => match application.members {
+                .Enum(enumeration) => enumeration.cases[item].length(),
+                _ => {
+                    assert(false, "enum payloads have prepared application members");
+                },
+            },
+            _ => {
+                assert(false, "payload slots belong to enum applications");
+            },
+        },
+    };
+}
+
+const fn payload_type(model: TypeModel, type: TypeRef, item: usize, index: usize) -> TypeRef {
+    model.inputs.read(.Type(type, .CaseAt(item)), .Observe);
+    return match type {
+        .Concrete(id) => match model.types[id.index].kind {
+            .Enum(enumeration) => .Concrete(model.enums[enumeration].cases[item].payload[index]),
+            _ => {
+                assert(false, "payload slots belong to enum cases");
+            },
+        },
+        .Bound(id) => match model.forms.nodes[id.index].kind {
+            .Apply(application) => match application.members {
+                .Enum(enumeration) => enumeration.cases[item][index],
+                _ => {
+                    assert(false, "enum payloads have prepared application members");
+                },
+            },
+            _ => {
+                assert(false, "payload slots belong to enum applications");
+            },
+        },
+    };
+}
+
+const fn numeric_enum(model: TypeModel, value: TypeRef) -> bool {
+    match shape(model, value) {
+        .Enum(_) => {},
+        _ => return false,
+    }
+    model.inputs.read(.Type(value, .NumericEnum), .Observe);
+    return match value {
+        .Concrete(type) => match model.types[type.index].kind {
+            .Enum(index) => match model.enums[index].profile {
+                .Numeric(_) => true,
+                .Payload => false,
+            },
+            _ => false,
+        },
+        .Bound(id) => match model.forms.nodes[id.index].kind {
+            .Apply(application) => match application.members {
+                .Enum(members) => match members.profile {
+                    .Numeric(_) => true,
+                    .Payload => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        },
+    };
+}
+
+const fn case_name(model: TypeModel, type: TypeRef, item: usize) -> str {
+    model.inputs.read(.Type(type, .CaseAt(item)), .Observe);
+    return member_name(model, type, item);
+}
+
+private const fn member_name(model: TypeModel, type: TypeRef, item: usize) -> str =>
+    match type {
+        .Concrete(id) => match model.types[id.index].kind {
+            .Enum(enumeration) => model.enums[enumeration].cases[item].name.as_str(),
+            _ => {
+                assert(false, "named cases belong to enums");
+            },
+        },
+        .Bound(id) => match model.forms.nodes[id.index].kind {
+            .Apply(application) => match model.declarations[application.definition.index].kind {
+                .Nominal(definition) => match model.forms.definitions[definition].body {
+                    .Enum(enumeration) => enumeration.cases[item].name.as_str(),
+                    _ => {
+                        assert(false, "named cases belong to enum declarations");
+                    },
+                },
+                _ => {
+                    assert(false, "named cases belong to nominal applications");
+                },
+            },
+            _ => {
+                assert(false, "named cases belong to enum applications");
+            },
+        },
+    };

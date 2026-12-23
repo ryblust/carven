@@ -1,0 +1,13 @@
+import std::fs using { canonical, read_text }
+import std::json using JSONValue;
+
+// Test-only declarations are not native providers and need not be decoded as
+// such. Unknown roles must fail before any incomplete native fields are read.
+var target = JSONValue::object();
+target.set("role", JSONValue::string(read_text("role.txt")?))?;
+var targets = JSONValue::array();
+targets.push(&&target)?;
+var project = JSONValue::object();
+project.set("root", JSONValue::string(canonical(".")?))?;
+project.set("targets", &&targets)?;
+println(project.to_json()?);

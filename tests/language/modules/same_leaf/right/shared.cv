@@ -1,5 +1,0 @@
-struct RightValue {
-    value: i32,
-}
-
-fn make_right() -> RightValue => { value: 23 };

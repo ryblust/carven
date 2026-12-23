@@ -1,0 +1,194 @@
+import .method using DocumentMethod;
+import .protocol using { Outbox, ProtocolError, apply_changes, indexed_offset, range }
+import tools.workspace.query using query_spelling;
+import tools.workspace.state using { Document, Workspace }
+import std::collections using Lookup;
+import std::json using { JSONValue, JSONValueError }
+
+enum Query {
+    Workspace(String),
+    Symbols,
+    Tokens(usize, usize),
+    Definition(usize),
+    References(usize, bool),
+    Rename(usize, Lookup<String>),
+    Hover(usize),
+    Completion(usize, bool),
+}
+
+private const fn offset(
+    document: Document,
+    point: JSONValue
+) -> usize throw JSONValueError + ProtocolError =>
+    indexed_offset(
+        document.text,
+        document.lines,
+        point.get_u64("line")? as usize,
+        point.get_u64("character")? as usize
+    )?;
+
+enum Edit {
+    Ignored,
+    FullRequired,
+    Ready,
+}
+
+// An edit owns a draft. Its final text will receive its own index on publication.
+const fn prepare_edit(
+    workspace: Workspace,
+    uri: str,
+    version: i64,
+    changes: JSONValue,
+    &document: Document
+) -> Edit throw JSONValueError + ProtocolError {
+    let selected = workspace.document(uri);
+    if selected.is_empty() => return .Ignored;
+    match selected[0] {
+        .Open(current) if version > current.version => {
+            document = {
+                uri: current.uri,
+                path: current.path,
+                text: apply_changes(current.text, current.lines, changes.elements()?)?,
+                version: version,
+                ...
+            };
+        },
+        .Limited(identity) if version > identity.version => {
+            if changes.length()? == 0 || changes.at(0)?.has("range")? => return .FullRequired;
+            document = {
+                uri: identity.uri,
+                path: identity.path,
+                text: apply_changes("", [], changes.elements()?)?,
+                version: version,
+                ...
+            };
+        },
+        _ => return .Ignored,
+    }
+    return .Ready;
+}
+
+// Only the byte request and its source path outlive the document read.
+const fn document_query(
+    &outbox: Outbox,
+    workspace: Workspace,
+    id: JSONValue,
+    uri: str,
+    params: JSONValue,
+    method: DocumentMethod
+) -> Lookup<(String, Query)> throw JSONValueError + ProtocolError {
+    let selected = workspace.document(uri);
+    if selected.is_empty() {
+        outbox.reject(id, -32803, "Document is not open")?;
+        return .Missing;
+    }
+    match selected[0] {
+        .Open(document) => {
+            let kind = match method {
+                .Symbols => Query::Symbols,
+                .Definition => Query::Definition(offset(document, params.get("position")?)?),
+                .References => Query::References(
+                    offset(document, params.get("position")?)?,
+                    params.get("context")?.get_bool("includeDeclaration")?
+                ),
+                .PrepareRename | .Rename => Query::Rename(
+                    offset(document, params.get("position")?)?,
+                    if method == .Rename { .Found(params.get_string("newName")?) } else { .Missing }
+                ),
+                .Hover => Query::Hover(offset(document, params.get("position")?)?),
+                .Completion | .SignatureHelp => Query::Completion(
+                    offset(document, params.get("position")?)?,
+                    method == .SignatureHelp
+                ),
+                .Tokens => {
+                    if params.has("range")? {
+                        let range = params.get("range")?;
+                        Query::Tokens(
+                            offset(document, range.get("start")?)?,
+                            offset(document, range.get("end")?)?
+                        )
+                    } else {
+                        Query::Tokens(0, document.text.byte_length())
+                    }
+                },
+            };
+            return .Found((document.path, kind));
+        },
+        .Limited(_) => {
+            outbox.reject(id, -32803, "Document input exceeds the workspace byte budget")?;
+            return .Missing;
+        },
+    }
+}
+
+const fn symbol_request(
+    workspace: Workspace,
+    uri: str,
+    hierarchical: bool
+) -> JSONValue throw JSONValueError + ProtocolError {
+    var request = JSONValue::object();
+    let selected = workspace.document(uri);
+    match selected[0] {
+        .Open(document) => {
+            var query = JSONValue::object();
+            query.set("kind", JSONValue::string(query_spelling(.Symbols)))?;
+            query.set("hierarchical", JSONValue::boolean(hierarchical))?;
+            query.set("uri", JSONValue::string(uri))?;
+            request.set("query", &&query)?;
+            request.set("source", JSONValue::string(document.text))?;
+            request.set("path", JSONValue::string(document.path))?;
+            request.set("snapshot", JSONValue::unsigned_integer(workspace.snapshot()))?;
+            request.set(
+                "input_bytes",
+                JSONValue::unsigned_integer(workspace.budget().input_bytes as u64)
+            )?;
+            request.set("work", JSONValue::unsigned_integer(workspace.budget().work as u64))?;
+        },
+        _ => throw ProtocolError::Analyzer,
+    }
+    return request;
+}
+
+const fn interactive_result(
+    kind: Query,
+    workspace: Workspace,
+    uri: str,
+    result: JSONValue
+) -> JSONValue throw JSONValueError + ProtocolError {
+    match kind {
+        .Symbols => return result.get("symbols")?,
+        .Definition(_) | .References(_, _) | .Workspace(_) => return result.get("items")?,
+        .Completion(_, true) => return result.get("signature")?,
+        .Completion(_, false) => {},
+        _ => throw ProtocolError::Analyzer,
+    }
+    let document = workspace.document(uri);
+    match document[0] {
+        .Open(current) => {
+            let span = range(
+                current.text,
+                current.lines,
+                result.get_u64("start")? as usize,
+                result.get_u64("end")? as usize
+            )?;
+            var items = JSONValue::array();
+            for candidate in result.elements_at("items")? {
+                var item = candidate;
+                var edit = JSONValue::object();
+                let replacement = span;
+                edit.set("range", &&replacement)?;
+                let insert = if item.has("insertText")? { item.get("insertText")? } else { item.get(
+                        "label"
+                    )? };
+                edit.set("newText", &&insert)?;
+                item.set("textEdit", &&edit)?;
+                items.push(&&item)?;
+            }
+            var list = JSONValue::object();
+            list.set("items", &&items)?;
+            list.set("isIncomplete", result.get("isIncomplete")?)?;
+            return list;
+        },
+        _ => throw ProtocolError::Analyzer,
+    }
+}

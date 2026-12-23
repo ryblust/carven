@@ -1,5 +1,5 @@
 import { createVSIX } from '@vscode/vsce';
-import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -7,22 +7,36 @@ const root = dirname(fileURLToPath(import.meta.url));
 await import('./build.mjs');
 
 const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
-const output = join(root, '../../build/packages');
-const stage = join(output, 'extension');
+const output = join(root, '../../build/editor-extension/packages');
+await mkdir(output, { recursive: true });
+const stage = await mkdtemp(join(output, 'vsix-'));
+const extension = join(stage, 'extension');
+const name = `${manifest.name}-${manifest.version}.vsix`;
 
-await rm(stage, { recursive: true, force: true });
-for (const name of manifest.files) {
-    await mkdir(dirname(join(stage, name)), { recursive: true });
-    await cp(join(root, name), join(stage, name), { recursive: true });
+try {
+    for (const entry of manifest.files) {
+        await mkdir(dirname(join(extension, entry)), { recursive: true });
+        await cp(join(root, entry), join(extension, entry), { recursive: true });
+    }
+
+    // The JS bundle owns the client dependencies. The server is a separate installation.
+    delete manifest.scripts;
+    delete manifest.dependencies;
+    delete manifest.devDependencies;
+    delete manifest.packageManager;
+    await writeFile(join(extension, 'package.json'), JSON.stringify(manifest, null, 2) + '\n');
+
+    process.env.SOURCE_DATE_EPOCH ??= '946684800';
+    process.env.TZ = 'UTC';
+    await createVSIX({
+        cwd: extension,
+        allowMissingRepository: true,
+        dependencies: false,
+        packagePath: join(stage, name),
+    });
+    const path = join(output, name);
+    await rename(join(stage, name), path);
+    console.log(path);
+} finally {
+    await rm(stage, { recursive: true, force: true });
 }
-
-// The bundled JS includes the language client; the toolchain is installed separately.
-delete manifest.scripts;
-delete manifest.dependencies;
-delete manifest.devDependencies;
-await writeFile(join(stage, 'package.json'), JSON.stringify(manifest, null, 2) + '\n');
-await createVSIX({
-    cwd: stage,
-    dependencies: false,
-    packagePath: join(output, `${manifest.name}-${manifest.version}.vsix`),
-});

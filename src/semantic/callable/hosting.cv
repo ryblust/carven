@@ -1,0 +1,122 @@
+import .carrier using { carrier_names, native_carrier_name }
+import .contracts using function_contract;
+import semantic.program.model using { CheckedProgramView, FunctionID }
+import semantic.type.canonical using { TypeID, integer_info, is_c_string_name }
+import std::collections using HashSet;
+
+private struct Signature {
+    text: String,
+    nominal: HashSet<usize>,
+    remaining: usize,
+}
+
+private const fn write_type(
+    program: CheckedProgramView,
+    type: TypeID,
+    &signature: Signature,
+    depth: usize
+) -> bool {
+    if signature.remaining == 0 || depth == 64 => return false;
+    signature.remaining -= 1;
+    match program.types[type.index].kind {
+        .Builtin(kind) => {
+            let name = match kind {
+                .Void => "void",
+                .Bool => "bool",
+                .String => "String",
+                _ => integer_info(kind).name,
+            };
+            if name.is_empty() => return false;
+            signature.text.append(name);
+        },
+        .CppNamed(native) if !is_c_string_name(native) => {
+            let name = native_carrier_name(native, carrier_names(program));
+            if name.is_empty() => return false;
+            signature.text.append_format(f"native{{{name}}}");
+        },
+        .Vector(element) => {
+            signature.text.append("Vector<");
+            if !write_type(program, element, &signature, depth + 1) => return false;
+            signature.text.push('>');
+        },
+        .Record(index) => {
+            let record = program.records[index];
+            if record.kind != .Struct
+                || !program.type_forms.parameters[record.declaration.index].is_empty() =>
+                return false;
+            let declaration = program.declarations[record.declaration.index];
+            signature.text.append_format(f"record {declaration.module}.{declaration.name}");
+            let key = type.index;
+            if !signature.nominal.insert(&&key) => return true;
+            signature.text.push('{');
+            for field in record.fields {
+                signature.text.append_format(f"{field.name}:");
+                if !write_type(program, field.value_type, &signature, depth + 1) => return false;
+                signature.text.push(';');
+            }
+            signature.text.push('}');
+        },
+        .Enum(index) => {
+            let enumeration = program.enums[index];
+            if !program.type_forms.parameters[enumeration.declaration.index].is_empty() =>
+                return false;
+            let declaration = program.declarations[enumeration.declaration.index];
+            signature.text.append_format(f"enum {declaration.module}.{declaration.name}");
+            let key = type.index;
+            if !signature.nominal.insert(&&key) => return true;
+            signature.text.push('{');
+            match enumeration.profile {
+                .Numeric(numeric) => {
+                    if !write_type(program, numeric.underlying, &signature, depth + 1) =>
+                        return false;
+                    signature.text.push(';');
+                    for index in 0..enumeration.cases.length() {
+                        let member = enumeration.cases[index].name;
+                        signature.text.append_format(f"{member}={numeric.values[index]};");
+                    }
+                },
+                .Payload => {
+                    for case in enumeration.cases {
+                        signature.text.append_format(f"{case.name}(");
+                        for member in case.payload {
+                            if !write_type(program, member, &signature, depth + 1) => return false;
+                            signature.text.push(';');
+                        }
+                        signature.text.push(')');
+                    }
+                },
+            }
+            signature.text.push('}');
+        },
+        _ => return false,
+    }
+    return true;
+}
+
+// Generated entries and source replacements compare a checked, body-independent
+// contract. Unsupported shapes still have their native C++ ABI.
+const fn hosting_signature(program: CheckedProgramView, id: FunctionID) -> String {
+    let function = program.functions[id.index];
+    let contract = function_contract(program.callables, function);
+    if contract.parameters.length() != function.parameters.length() => return {};
+    var signature = Signature {
+        text: if contract.asynchronous { "async fn(" } else { "fn(" },
+        nominal: HashSet<usize>::new(),
+        remaining: 4096,
+    };
+    for parameter in contract.parameters {
+        if parameter.stage != .Runtime || parameter.access == .Write => return {};
+        if parameter.access == .Take => signature.text.append("&&");
+        if !write_type(program, parameter.value_type, &signature, 0) => return {};
+        signature.text.push(';');
+    }
+    signature.text.append(")->");
+    if !write_type(program, contract.result, &signature, 0) => return {};
+    signature.text.append(";throw(");
+    for failure in contract.failures {
+        if !write_type(program, failure, &signature, 0) => return {};
+        signature.text.push(';');
+    }
+    signature.text.push(')');
+    return (&&signature).text;
+}

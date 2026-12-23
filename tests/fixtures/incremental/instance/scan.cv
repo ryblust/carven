@@ -1,0 +1,18 @@
+import .policy using { accepted, vector_scan }
+import std::simd.scan using { ByteSet, prefix_end }
+
+private fn prefix(bytes: [u8], const vector: bool, const set: ByteSet) -> (usize, bool) {
+    const if vector {
+        return (prefix_end(bytes, 0, set), true);
+    } else {
+        var end = 0usize;
+        while end < bytes.length() {
+            let byte = bytes[end];
+            if (set.words[(byte >> 6) as usize] & (1u64 << ((byte & 63) as u64))) == 0 => break;
+            end += 1;
+        }
+        return (end, false);
+    }
+}
+
+fn measure(bytes: [u8]) -> (usize, bool) => prefix(bytes, vector_scan, accepted);

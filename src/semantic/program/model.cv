@@ -1,0 +1,1338 @@
+import .access using { ConflictSet, MutationEffect, ReturnedBorrow, WriteBorrowEffect }
+import .inputs using { Inputs, ReadPort }
+import evaluation.value.freeze using { Frozen, FrozenView }
+import evaluation.value.storage using { ObjectID, ValueView }
+import frontend.parsing.tree using {
+    ExprID,
+    ParameterAccess,
+    RecordKind,
+    SourceStage,
+    TestName,
+    TypeAnnotation,
+    Visibility,
+}
+import output.capture using { CapturedOutput, PrintMode }
+import output.diagnostic using FailureText;
+import semantic.body.context using SuspendedRegion;
+import semantic.body.format using FormatPart;
+import semantic.body.scope using OwnedScope;
+import semantic.callable.instances using InstanceRegistry;
+import semantic.type.canonical using {
+    AsyncBuiltin,
+    AsyncCompositionPolicy,
+    AssignmentOperation,
+    BinaryOperation,
+    CastKind,
+    CppName,
+    EnumProfile,
+    NumericEnum,
+    Intrinsic,
+    ProvidedFunction,
+    RecordOrigin,
+    Type,
+    TypeID,
+    TypeArgument,
+    TypeKind,
+    UnaryOperation,
+}
+import semantic.type.contents using TypeContents;
+import semantic.type.forms using {
+    ArgumentRef,
+    BoundKind,
+    BoundTypeID,
+    FailureRef,
+    FailureDemand,
+    FailureSet,
+    TypeForms,
+    TypeFormView,
+    TypeRef,
+    TypeUseID,
+}
+import source.text using { CompileError, SourceInfo, Span, compile_error }
+import std::collections using Lookup;
+import std::meta using ValueOperation;
+
+enum AnalysisPurpose {
+    Production,
+    Tests,
+    Hosted,
+}
+
+enum EntryPolicy {
+    CommandLine,
+    Hosted,
+}
+
+const fn entry_policy(purpose: AnalysisPurpose) -> EntryPolicy =>
+    match purpose {
+        .Production | .Tests => .CommandLine,
+        .Hosted => .Hosted,
+    };
+
+// An index within one published result, not an identity across source revisions.
+struct DeclID {
+    index: usize,
+}
+
+struct CallableID {
+    index: usize,
+}
+
+struct FunctionID {
+    index: usize,
+}
+
+struct TestID {
+    index: usize,
+}
+
+struct TestOrigin {
+    source: usize,
+    name: TestName,
+    span: Span,
+}
+
+enum CheckedEntry {
+    Absent,
+    Present(FunctionID),
+}
+
+struct ParameterContract<T> {
+    value_type: T,
+    access: ParameterAccess,
+    stage: SourceStage,
+}
+
+enum CallableState {
+    Pending,
+    Resolving,
+    HeadReady,
+    Prepared,
+    FailureSolved,
+    Closed,
+    // Failure equations are final. Pre-admission execution still needs access summaries.
+    FailuresOnly,
+}
+
+const fn failures_solved(state: CallableState) -> bool =>
+    state == .FailuresOnly || state == .FailureSolved || state == .Closed;
+
+struct CallableContract<T, F> {
+    state: CallableState,
+    parameters: Vector<ParameterContract<T>>,
+    result: T,
+    failures: Vector<F>,
+    failure_explicit: bool,
+    mutations: Vector<MutationEffect>,
+    writes: Vector<WriteBorrowEffect>,
+    returned_borrows: Vector<ReturnedBorrow>,
+    precise_returned_storage: bool,
+    conflicts: ConflictSet,
+    // Source parameter indices; an omitted suffix has no retained storage.
+    stable_reads: Vector<bool>,
+    constant: bool,
+    asynchronous: bool,
+    stops_test: bool,
+}
+
+enum CallableProduct<T, F> {
+    Unavailable,
+    Resolving,
+    Ready(CallableContract<T, F>),
+}
+
+struct CallableHead<T, F> {
+    definition: DeclID,
+    product: CallableProduct<T, F>,
+}
+
+enum CallableOwner {
+    Module,
+    Type(TypeRef),
+}
+
+struct CallableApplication {
+    definition: DeclID,
+    owner: CallableOwner,
+    arguments: Vector<ArgumentRef>,
+}
+
+enum CallTarget {
+    Source(CallableID),
+    Instance(FunctionID),
+}
+
+enum DeclarationKind {
+    Function(CallableID),
+    Type(TypeID),
+    Nominal(usize),
+    Vector,
+    Range,
+    Operation,
+    AddressOf,
+    Swap,
+    Meta,
+    ActiveCase,
+    MetaField,
+    MetaConstruct,
+    Supports,
+    Dispatch,
+    Async(AsyncBuiltin),
+    Print(PrintMode),
+    Report(ReportKind),
+    Constant(StaticRootID),
+    CppName(CppName<TypeID>),
+}
+
+struct DeclarationSource {
+    source: usize,
+    span: Span,
+    name_span: Span,
+    signature_span: Span,
+}
+
+enum DeclarationOrigin {
+    Source(DeclarationSource),
+    Provided,
+}
+
+enum DeclarationScope {
+    Module,
+    Associated(DeclID),
+    Receiver(DeclID),
+}
+
+enum LexicalOwner {
+    Module,
+    Class(DeclID),
+}
+
+// Published source identity; module scopes and checked declarations borrow its IDs.
+struct Declaration {
+    name: String,
+    module: String,
+    visibility: Visibility,
+    scope: DeclarationScope,
+    origin: DeclarationOrigin,
+    kind: DeclarationKind,
+}
+
+// Binding IDs index their root-owned table, independently of active scopes.
+struct CheckedBinding<T> {
+    name: String,
+    span: Span,
+    storage: BindingStorage,
+    value_type: T,
+    origin: BindingOrigin,
+}
+
+enum BindingOrigin {
+    Local(bool),
+    Child,
+    Constant,
+    Selection(ParameterAccess),
+    Parameter(usize),
+}
+
+struct StaticReference {
+    root: StaticRootID,
+    projection: Vector<usize>,
+}
+
+enum BindingStorage {
+    Runtime,
+    Constant(StaticReference),
+}
+
+struct AnalysisError {
+    module: usize,
+    error: CompileError,
+}
+
+const fn analysis_error(module: usize, span: Span, message: str) -> AnalysisError => {
+    module: module,
+    error: compile_error(span, message),
+};
+
+const fn const_call_error(span: Span) -> CompileError => {
+    code: .ConstCallRequired,
+    span: span,
+    message: "const functions can only call explicitly declared const functions",
+    ...
+};
+
+enum ExecutionLimit {
+    Steps,
+    Depth,
+    Construction,
+}
+
+struct ExecutionInterrupted {
+    source: usize,
+    span: Span,
+    limit: ExecutionLimit,
+}
+
+enum ReportKind {
+    Assert,
+    Check,
+    Require,
+    Fail,
+}
+
+enum ReportContext {
+    None,
+    Test(TestOrigin),
+}
+
+const fn failure_name(
+    declarations: [Declaration],
+    records: [CheckedRecord],
+    enums: [CheckedEnum],
+    failure: Type
+) -> String {
+    let id = match failure.kind {
+        .Record(index) => records[index].declaration,
+        .Enum(index) => enums[index].declaration,
+        _ => {
+            assert(false, "failure payloads have checked nominal identities");
+        },
+    };
+    let declaration = declarations[id.index];
+    return f"{declaration.module}.{declaration.name}";
+}
+
+struct ReportCallSite {
+    source: usize,
+    span: Span,
+}
+
+struct ReportIssue {
+    context: ReportContext,
+    source: usize,
+    span: Span,
+    kind: ReportKind,
+    condition: String,
+    explanation: String,
+    calls: Vector<ReportCallSite>,
+    message: ReportMessage,
+    block_note: String,
+}
+
+enum ReportMessage {
+    Absent,
+    Present(String),
+}
+
+struct ExecutionUnavailable {
+    calls: Vector<ReportCallSite>,
+    source: usize,
+    span: Span,
+    message: String,
+}
+
+struct EntryFailure {
+    source: usize,
+    span: Span,
+    name: String,
+    payload: String,
+    calls: Vector<ReportCallSite>,
+}
+
+enum AnalysisIssue {
+    Uncaught(EntryFailure),
+    Source(AnalysisError),
+    Interrupted(ExecutionInterrupted),
+    Unavailable(ExecutionUnavailable),
+    Report(ReportIssue),
+    Diagnostic(FailureText),
+}
+
+struct AnalysisFailure {
+    issues: Vector<AnalysisIssue>,
+    output: CapturedOutput,
+}
+
+struct ValueID {
+    index: usize,
+}
+
+struct StaticRootID {
+    index: usize,
+}
+
+enum StaticRootType {
+    Unresolved,
+    Resolving,
+    Resolved(TypeID),
+}
+
+enum StaticEnvironment {
+    Module,
+    Callable(CallableID),
+    Instance(FunctionID),
+    Test(TestID),
+}
+
+struct StaticExpression {
+    source: usize,
+    initializer: ExprID,
+    annotation: TypeAnnotation,
+}
+
+enum StaticRootSite {
+    Expression(StaticExpression),
+    Parameter(DeclID, usize),
+    Binding(usize),
+}
+
+struct SourceOccurrence {
+    environment: StaticEnvironment,
+    site: StaticRootSite,
+    expansion: Vector<ExpansionStep>,
+}
+
+struct ExpansionStep {
+    site: ExprID,
+    ordinal: usize,
+}
+
+struct StaticRootRequest {
+    suspended: Vector<SuspendedRegion>,
+    inputs: Inputs,
+    key: SourceOccurrence,
+    root: CheckedStaticRoot<TypeRef, Vector<FailureRef>>,
+    context: StaticRootContext,
+}
+
+struct StaticRootContext {
+    lexical: LexicalOwner,
+    enclosing: OwnedScope,
+}
+
+enum StaticPurpose {
+    Value,
+    TypeDependency,
+}
+
+enum StaticValueSource {
+    Registered(SourceOccurrence),
+    Defined(StaticRootRequest),
+    Ordered(StaticRootRequest),
+}
+
+struct StaticValueRequest {
+    source: StaticValueSource,
+    purpose: StaticPurpose,
+}
+
+struct InstanceArguments {
+    callable: CallableID,
+    arguments: Vector<StaticRootID>,
+}
+
+struct NominalRequest {
+    application: BoundTypeID,
+    module: usize,
+    span: Span,
+}
+
+struct EnumCodeDemand {
+    enumeration: usize,
+    module: usize,
+    span: Span,
+}
+
+struct ConstructionWork {
+    key: SourceOccurrence,
+    units: usize,
+}
+
+struct ClosureRegistration {
+    module: usize,
+    site: ExprID,
+    span: Span,
+    lexical: LexicalOwner,
+    enclosing: OwnedScope,
+    owners: Vector<(DeclID, usize)>,
+    arguments: Vector<ArgumentRef>,
+    capture_access: Vector<ParameterAccess>,
+    parameters: Vector<ParameterContract<TypeRef>>,
+    result: TypeRef,
+    infers_result: bool,
+    failures: Vector<FailureRef>,
+    failure_explicit: bool,
+}
+
+struct ClosureSource {
+    module: usize,
+    site: ExprID,
+    lexical: LexicalOwner,
+    enclosing: OwnedScope,
+    owners: Vector<(DeclID, usize)>,
+    record: DeclID,
+    definition: DeclID,
+    capture_access: Vector<ParameterAccess>,
+    unused_captures: Vector<usize>,
+    parameters: Vector<ParameterContract<TypeRef>>,
+    result: TypeRef,
+    infers_result: bool,
+    failures: Vector<FailureRef>,
+    failure_explicit: bool,
+}
+
+enum ObservedOwner {
+    Associated(TypeRef),
+    Receiver(TypeRef, ParameterAccess),
+}
+
+enum ObservedMember {
+    Method(DeclID),
+    // The last operand indicates that this label also declares a binding.
+    Field(DeclID, usize, bool),
+    EnumCase(DeclID, usize),
+}
+
+struct CompletionReceiver {
+    type: TypeRef,
+    lexical: LexicalOwner,
+    write: bool,
+    take: bool,
+    const_required: bool,
+}
+
+enum CompletionOwner {
+    Receiver(CompletionReceiver),
+    Cases(DeclID),
+    Empty,
+    Unavailable,
+}
+
+struct ObservedArgument {
+    value_type: TypeRef,
+    access: ParameterAccess,
+    name: String,
+}
+
+enum BodyObservation {
+    Completion(CompletionOwner),
+    Binding(TypeRef),
+    SourceMember(ObservedMember),
+    Members(Vector<(Span, ObservedMember)>),
+    Constant(TypeRef, Span),
+    ExternalMember(TypeRef, bool),
+    IntrinsicProjection(Lookup<Intrinsic>, TypeRef, TypeRef),
+    BuiltinMethod(ObservedOwner),
+    Intrinsic(Intrinsic, ObservedOwner, Vector<ObservedArgument>, TypeRef, Vector<TypeRef>),
+}
+
+enum ApplicationDemand {
+    Predicate(usize, Span),
+    Identity,
+    Signature(usize, Span),
+    Derived(CallableID, CallableID),
+}
+
+// Preparation and stable failures are independent. Admission requires both.
+enum ContractDemand {
+    Summary,
+    Failures,
+    Admission,
+}
+
+const fn contract_ready(state: CallableState, demand: ContractDemand) -> bool =>
+    match demand {
+        .Summary => state == .Prepared || state == .FailureSolved || state == .Closed,
+        .Failures => failures_solved(state),
+        .Admission => state == .Closed,
+    };
+
+enum ConstructionRequest {
+    StaticBinding(usize, Span, Vector<(ExprID, TypeRef)>),
+    Closure(ClosureRegistration),
+    Callable(CallableApplication, ApplicationDemand),
+    Canonical(CallableID, FailureDemand),
+    Signature(CallableID),
+    Contract(CallableID, ContractDemand),
+    InterfaceInputs(CallableID),
+    RootType(StaticRootID),
+    Type(TypeKind),
+    Bound(BoundKind),
+    Failures(FailureSet),
+    TypeQuery(TypeUseID),
+    Nominal(NominalRequest),
+    SourceNominal(DeclID),
+    EnumCodes(EnumCodeDemand),
+    Value(StaticValueRequest),
+    Instance(InstanceArguments),
+    Work(ConstructionWork),
+    Observed(BodyObservation),
+    ObservationLimited,
+}
+
+// StaticRootID indexes the same dense slots as the root registry. The
+// initializer snapshot needs the first type result, live reads the latest.
+// A completed value supersedes both and satisfies either purpose.
+enum LoadedConstant {
+    Missing,
+    TypeDependency(ObjectID, ObjectID),
+    Value(ObjectID),
+}
+
+const fn loaded_constant(
+    loaded: [LoadedConstant],
+    id: StaticRootID,
+    purpose: StaticPurpose
+) -> Lookup<ObjectID> {
+    if id.index >= loaded.length() => return .Missing;
+    return match loaded[id.index] {
+        .Value(value) => .Found(value),
+        .TypeDependency(_, latest) if purpose == .TypeDependency => .Found(latest),
+        _ => .Missing,
+    };
+}
+
+const fn has_loaded(loaded: [LoadedConstant], id: StaticRootID, purpose: StaticPurpose) -> bool =>
+    match loaded_constant(loaded, id, purpose) {
+        .Found(_) => true,
+        .Missing => false,
+    };
+
+struct StaticValues {
+    inputs: ReadPort,
+    objects: ValueView,
+    loaded: [LoadedConstant],
+}
+
+enum BodyEnvironment {
+    Module,
+    Callable(CallableID),
+    Instance(FunctionID),
+    Test(TestID),
+}
+
+struct ControlID {
+    index: usize,
+}
+
+struct CatchID {
+    index: usize,
+}
+
+struct CheckedInitializer {
+    field: usize,
+    value: ValueID,
+}
+
+struct CheckedPatternID {
+    index: usize,
+}
+
+enum OperandUse {
+    Value,
+    // An operation snapshots its input without granting source owner copying.
+    Observe,
+    Read,
+    Place,
+    Take,
+}
+
+struct CheckedOperand {
+    value: ValueID,
+    use: OperandUse,
+}
+
+enum ValueDelivery {
+    Copy,
+    Read,
+    Write,
+    Owned,
+    Move,
+}
+
+struct CheckedPatternField {
+    index: usize,
+    pattern: CheckedPatternID,
+}
+
+enum CheckedPatternKind {
+    Wildcard,
+    Binding(usize),
+    Integer(u64),
+    Boolean(bool),
+    Text(String),
+    Character(char),
+    Product(Vector<CheckedPatternField>),
+    EnumCase(usize, Vector<CheckedPatternID>),
+    Or(Vector<CheckedPatternID>),
+    Range(CheckedOptionalValue, CheckedOptionalValue, bool),
+    Floating(u64),
+}
+
+struct CheckedPattern<T> {
+    kind: CheckedPatternKind,
+    value_type: T,
+}
+
+enum CheckedOptionalValue {
+    Absent,
+    Present(ValueID),
+}
+
+enum ReportOperands {
+    Absent,
+    Sources(Span, Span),
+}
+
+struct CheckedReport {
+    kind: ReportKind,
+    condition: CheckedOptionalValue,
+    message: CheckedOptionalValue,
+    condition_source: String,
+    operands: ReportOperands,
+    operation: Span,
+}
+
+struct StaticFreeze {
+    value: ValueID,
+    source: StaticExpression,
+    expansion: Vector<ExpansionStep>,
+    // A const block owns a failure boundary and may keep its enclosing test context.
+    block_note: String,
+}
+
+enum TypeMetadataUse {
+    Descriptor,
+    FieldCount,
+    CaseCount,
+    Supports(ValueOperation),
+}
+
+// A source query keeps its subject until callable substitution has completed.
+// Preparation either constructs a frozen descriptor or returns a scalar count.
+struct TypeMetadataQuery {
+    subject: TypeRef,
+    source: StaticExpression,
+    expansion: Vector<ExpansionStep>,
+    use: TypeMetadataUse,
+}
+
+// Type queries become frozen descriptors. Value queries keep their Read
+// operand and become an ordinary match after its enum declaration is known.
+enum MetadataQuery {
+    Type(TypeMetadataQuery),
+    Value(ValueID),
+}
+
+enum ControlRole {
+    Statement,
+    Value,
+}
+
+struct ExitSet {
+    normal: bool,
+    returned: bool,
+    broken: bool,
+    continued: bool,
+    failed: bool,
+}
+
+struct CheckedRegion {
+    statements: Vector<CheckedStatement>,
+    result: CheckedOptionalValue,
+    exits: ExitSet,
+    unreachable: Span,
+}
+
+struct RegionID {
+    index: usize,
+}
+
+struct PreparationID {
+    index: usize,
+}
+
+enum PreparationTarget {
+    Control(ControlID),
+    For(RegionID, usize),
+}
+
+struct CheckedIfBranch {
+    condition: ValueID,
+    body: RegionID,
+}
+
+enum CheckedOptionalRegion {
+    Absent,
+    Present(RegionID),
+}
+
+struct CheckedMatchArm {
+    pattern: CheckedPatternID,
+    guard: CheckedOptionalValue,
+    body: RegionID,
+}
+
+enum CheckedCatchAlternativeKind<T> {
+    Wildcard,
+    Typed(T, CheckedPatternID),
+}
+
+struct CheckedCatchAlternative<T> {
+    kind: CheckedCatchAlternativeKind<T>,
+    span: Span,
+}
+
+struct CheckedCatchArm<T, F> {
+    // Ordered failure flow after preceding patterns and guards.
+    accepted: F,
+    id: CatchID,
+    alternatives: Vector<CheckedCatchAlternative<T>>,
+    guard: CheckedOptionalValue,
+    body: RegionID,
+}
+
+struct CheckedTry<T, F> {
+    body: RegionID,
+    failures: F,
+    arms: Vector<CheckedCatchArm<T, F>>,
+    remaining: F,
+}
+
+enum CheckedControlKind<T, F> {
+    If(Vector<CheckedIfBranch>, CheckedOptionalRegion),
+    Match(ValueID, Vector<CheckedMatchArm>),
+    Try(CheckedTry<T, F>),
+    Region(RegionID),
+}
+
+enum CoveredArmKind {
+    Match,
+    Catch,
+}
+
+struct CoveredArm {
+    ordinal: usize,
+    kind: CoveredArmKind,
+    span: Span,
+}
+
+struct CheckedControl<T, F> {
+    role: ControlRole,
+    kind: CheckedControlKind<T, F>,
+    // Reflection constructs one match arm per member of its subject.
+    awaits_type: bool,
+    enumerates_cases: bool,
+    span: Span,
+    exits: ExitSet,
+    needs_preparation: bool,
+    covered_arms: Vector<CoveredArm>,
+}
+
+struct CheckedFormat {
+    receiver: CheckedOptionalValue,
+    parts: Vector<FormatPart>,
+    arguments: Vector<ValueID>,
+}
+
+enum ChildOperation {
+    Await(usize),
+    Wait(Vector<usize>),
+    Close(usize),
+    Cancel(usize),
+}
+
+struct CheckedTimeout {
+    operation: ValueID,
+    duration: ValueID,
+    timeout_failure: TypeID,
+    range_failure: TypeID,
+}
+
+enum SequencePosition {
+    At(ValueID),
+    First,
+    Last,
+}
+
+enum CheckedExpressionKind {
+    Default,
+    Null,
+    Integer(u64),
+    Text(String),
+    Format(CheckedFormat),
+    Character(char),
+    Boolean(bool),
+    Local(usize),
+    Constant(StaticReference),
+    Freeze(StaticFreeze),
+    Metadata(MetadataQuery),
+    Call(CallTarget, Vector<ValueID>),
+    Await(ValueID),
+    Compose(AsyncCompositionPolicy, Vector<ValueID>),
+    Timeout(CheckedTimeout),
+    Child(ChildOperation),
+    Cpp(Vector<ValueID>),
+    Print(Vector<ValueID>, PrintMode),
+    Report(CheckedReport),
+    Take(ValueID),
+    AddressOf(ValueID),
+    Dereference(ValueID),
+    Unary(UnaryOperation, ValueID),
+    Binary(BinaryOperation, ValueID, ValueID),
+    Range(ValueID, ValueID, bool),
+    Field(ValueID, usize),
+    Index(ValueID, SequencePosition),
+    Construct(Vector<CheckedInitializer>),
+    EnumCase(usize, Vector<ValueID>),
+    Tuple(Vector<ValueID>),
+    Control(ControlID),
+    VectorLiteral(Vector<ValueID>),
+    Array(Vector<ValueID>),
+    Cast(ValueID, CastKind),
+    Intrinsic(Intrinsic, Vector<ValueID>),
+    Propagate(ValueID),
+    Floating(u64),
+    FunctionValue(CallTarget),
+    ClosureView(CallTarget, ValueID, bool),
+    CallableWiden(ValueID),
+    Invoke(ValueID, Vector<CheckedOperand>),
+}
+
+struct CheckedExpression<T, F> {
+    kind: CheckedExpressionKind,
+    value_type: T,
+    span: Span,
+    has_place: bool,
+    exits: ExitSet,
+    pending: F,
+    temporary_backings: Vector<ValueID>,
+    dispatch: bool,
+    static_operand: bool,
+}
+
+// A literal false condition has no evaluation effects and never returns
+// from the assertion. Keep the condition for its diagnostics and VM evaluation.
+const fn terminal_assertion<T, F>(
+    report: CheckedReport,
+    expressions: [CheckedExpression<T, F>]
+) -> bool {
+    if report.kind != .Assert => return false;
+    return match report.condition {
+        .Present(value) => match expressions[value.index].kind {
+            .Boolean(false) => true,
+            _ => false,
+        },
+        .Absent => false,
+    };
+}
+
+struct CheckedBindingTarget {
+    holder: usize,
+    pattern: CheckedPatternID,
+}
+
+struct CheckedFor {
+    target: CheckedBindingTarget,
+    iterable: ValueID,
+    body: RegionID,
+    site: ExprID,
+    needs_preparation: bool,
+    // The source body contains the region of each typed metadata occurrence.
+}
+
+enum CheckedStatementKind {
+    Bind(CheckedBindingTarget, ValueID),
+    StartChild(usize, ValueID),
+    Assign(ValueID, AssignmentOperation, ValueID),
+    RestoreOwner(usize, ValueID),
+    Return(ValueID),
+    ReturnVoid,
+    Expression(ValueID),
+    While(CheckedOptionalValue, RegionID, CheckedOptionalRegion),
+    For(CheckedFor),
+    ExpandedLoop(Vector<RegionID>),
+    Control(ControlID),
+    Break,
+    Continue,
+    Throw(ValueID),
+    Rethrow(CatchID),
+}
+
+struct CheckedStatement {
+    kind: CheckedStatementKind,
+    span: Span,
+    exits: ExitSet,
+}
+
+struct CheckedParameter {
+    local_id: usize,
+    source_index: usize,
+}
+
+enum CoverageRequirement {
+    Useful(Vector<CheckedPatternID>, CheckedPatternID),
+    Exhaustive(Vector<CheckedPatternID>),
+    Alternatives(Vector<CheckedPatternID>),
+}
+
+struct CoverageQuery<T> {
+    value_type: T,
+    requirement: CoverageRequirement,
+    span: Span,
+    // Retained only while this body derives from its source recipe.
+    inherited: bool,
+}
+
+enum TypeConstraintSite {
+    Expression(ValueID),
+    Pattern(CheckedPatternID),
+    OperationSuccess(ValueID),
+}
+
+struct TypeConstraint<T> {
+    site: TypeConstraintSite,
+    expected: T,
+    span: Span,
+    // Retained only while this body derives from its source recipe.
+    inherited: bool,
+}
+
+enum FailureRequirement<F> {
+    Empty,
+    Nonempty,
+    Subset(F),
+}
+
+struct FailureConstraint<F> {
+    value: ValueID,
+    requirement: FailureRequirement<F>,
+    span: Span,
+    // Retained only while this body derives from its source recipe.
+    inherited: bool,
+}
+
+struct RedundantTake {
+    expression: ValueID,
+    marker: Span,
+}
+
+struct CheckedBody<T, F> {
+    // Parameter bindings form a prefix, including after ordered projection.
+    bindings: Vector<CheckedBinding<T>>,
+    initializers: Vector<StaticRootID>,
+    expressions: Vector<CheckedExpression<T, F>>,
+    patterns: Vector<CheckedPattern<T>>,
+    coverage: Vector<CoverageQuery<T>>,
+    constraints: Vector<TypeConstraint<T>>,
+    failure_constraints: Vector<FailureConstraint<F>>,
+    redundant_take: Vector<RedundantTake>,
+    unreachable_catch_alternatives: Vector<Span>,
+    controls: Vector<CheckedControl<T, F>>,
+    regions: Vector<CheckedRegion>,
+    region: RegionID,
+    // Zero before admission, otherwise the root return binding plus one or observed.
+    return_identity: usize,
+}
+
+// Only an invoked view needs its initializer. Bindings have unique IDs
+// across the body, so nested scopes cannot supply a different binding's value.
+private const fn immutable_initializer<T>(
+    bindings: [CheckedBinding<T>],
+    patterns: [CheckedPattern<T>],
+    regions: [CheckedRegion],
+    binding: usize
+) -> CheckedOptionalValue {
+    match bindings[binding].origin {
+        .Local(false) => {},
+        _ => return .Absent,
+    }
+    for region in regions {
+        for statement in region.statements {
+            match statement.kind {
+                .Bind(target, value) => {
+                    let selected = match patterns[target.pattern.index].kind {
+                        .Binding(id) => id == binding,
+                        _ => false,
+                    };
+                    if selected => return .Present(value);
+                },
+                _ => {},
+            }
+        }
+    }
+    return .Absent;
+}
+
+// Binding identity outlives lexical scope. A mutable slot or a pattern
+// projection cannot prove that its initializer is still the selected value.
+const fn immutable_source<T, F>(
+    bindings: [CheckedBinding<T>],
+    patterns: [CheckedPattern<T>],
+    regions: [CheckedRegion],
+    expressions: [CheckedExpression<T, F>],
+    value: ValueID
+) -> ValueID {
+    var selected = value;
+    while {
+        match expressions[selected.index].kind {
+            .Local(binding) => {
+                match immutable_initializer(bindings, patterns, regions, binding) {
+                    .Present(initializer) => { selected = initializer; },
+                    .Absent => return selected,
+                }
+            },
+            _ => return selected,
+        }
+    }
+}
+
+// A view conversion or a freeze preserves the selected callable. Resolve
+// its binding once here, leaving constant storage to the requesting phase.
+const fn callable_source<T, F>(
+    bindings: [CheckedBinding<T>],
+    patterns: [CheckedPattern<T>],
+    regions: [CheckedRegion],
+    expressions: [CheckedExpression<T, F>],
+    value: ValueID
+) -> ValueID {
+    var selected = value;
+    while {
+        selected = immutable_source(bindings, patterns, regions, expressions, selected);
+        match expressions[selected.index].kind {
+            .Freeze(frozen) => { selected = frozen.value; },
+            .CallableWiden(source) => { selected = source; },
+            _ => return selected,
+        }
+    }
+}
+
+const return_identity_observed = ~0usize;
+
+// The last root statement owns the final Local/Take pair in the projected body.
+// Earlier emitted operations cannot reuse that pair as a shared operand.
+const fn root_return_binding<T, F>(
+    expressions: [CheckedExpression<T, F>],
+    region: CheckedRegion
+) -> usize {
+    if region.statements.is_empty() => return 0;
+    var value = ValueID {};
+    match region.statements.last().kind {
+        .Return(selected) => { value = selected; },
+        _ => return 0,
+    }
+    if value.index + 1 != expressions.length() => return 0;
+    var operand = ValueID {};
+    match expressions[value.index].kind {
+        .Take(source) => { operand = source; },
+        _ => return 0,
+    }
+    if operand.index + 1 != value.index => return 0;
+    return match expressions[operand.index].kind {
+        .Local(binding) => binding + 1,
+        _ => 0,
+    };
+}
+
+struct CheckedStaticRoot<T, F> {
+    source: usize,
+    span: Span,
+    value_type: T,
+    body: CheckedBody<T, F>,
+}
+
+struct CheckedTest {
+    origin: TestOrigin,
+    stage: SourceStage,
+    asynchronous: bool,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+}
+
+struct StaticRootDefinition {
+    id: StaticRootID,
+    root: CheckedStaticRoot<TypeID, Vector<TypeID>>,
+}
+
+// The provider identity names a checked Source declaration. It is independent
+// of the synthesized C++ target used by existing native lowering.
+enum NativeLink {
+    Symbol,
+    Provider(DeclID),
+}
+
+struct CheckedNative<T> {
+    target: CppName<T>,
+    link: NativeLink,
+    bindings: Vector<CheckedBinding<T>>,
+}
+
+enum CheckedFunctionBody<T, F> {
+    Reserved,
+    Source(CheckedBody<T, F>),
+    Native(CheckedNative<T>),
+    Provided(ProvidedFunction),
+}
+
+// Source callable applications retain construction recipes. An executable
+// instance publishes its closed type and failure arguments separately.
+enum FunctionApplication {
+    Unformed,
+    Module(Vector<TypeArgument>),
+    Type(TypeID, Vector<TypeArgument>),
+}
+
+// Local references can follow the callers when all of them move together.
+enum InstanceReaders {
+    None,
+    Evaluation,
+    Local(usize),
+    One(usize),
+    Shared,
+}
+
+const fn crosses_module(readers: InstanceReaders) -> bool =>
+    match readers {
+        .One(_) | .Shared => true,
+        .None | .Evaluation | .Local(_) => false,
+    };
+
+struct CheckedFunction {
+    instance_result: Lookup<TypeID>,
+    callable: CallableID,
+    readers: InstanceReaders,
+    // A local-only target has no callers outside its home unit.
+    calls: Vector<FunctionID>,
+    evaluation_only: bool,
+    instance_stop: bool,
+    // In preparation order, the selected region or iteration count of each header.
+    selections: Vector<usize>,
+    constant_reads: Vector<StaticRootID>,
+    application: FunctionApplication,
+    parameters: Vector<CheckedParameter>,
+    body: CheckedFunctionBody<TypeID, Vector<TypeID>>,
+}
+
+const fn function_bindings(function: CheckedFunction) -> [CheckedBinding<TypeID>] =>
+    match function.body {
+        .Reserved => {
+            assert(false, "a reserved function has no executable bindings");
+        },
+        .Source(body) => body.bindings,
+        .Native(native) => native.bindings,
+        .Provided(_) => [],
+    };
+
+struct CheckedField {
+    name: String,
+    value_type: TypeID,
+}
+
+struct CheckedRecord {
+    declaration: DeclID,
+    kind: RecordKind,
+    origin: RecordOrigin,
+    fields: Vector<CheckedField>,
+}
+
+struct CheckedEnumCase {
+    name: String,
+    payload: Vector<TypeID>,
+}
+
+struct CheckedEnum {
+    profile: EnumProfile<NumericEnum>,
+    declaration: DeclID,
+    cases: Vector<CheckedEnumCase>,
+}
+
+struct ResolvedImport {
+    module: usize,
+    name: String,
+    declaration: DeclID,
+    name_span: Span,
+    local_span: Span,
+}
+
+// Implementation-only bytes; the source index retains the owning module and diagnostic origin.
+struct CppSourceFragment {
+    source: usize,
+    span: Span,
+    bytes: String,
+}
+
+struct FrozenRoot {
+    span: Span,
+    key: String,
+    source: usize,
+    materialized: bool,
+}
+
+struct ProviderModule {
+    source: usize,
+    declarations: Vector<FunctionID>,
+    visit_symbols: bool,
+}
+
+struct ProgramStorage {
+    callables: Vector<CallableHead<TypeID, TypeID>>,
+    callable_applications: Vector<CallableApplication>,
+    instances: InstanceRegistry,
+    imports: Vector<ResolvedImport>,
+    type_forms: TypeForms,
+    type_contents: Vector<TypeContents>,
+    declarations: Vector<Declaration>,
+    sources: Vector<SourceInfo>,
+    types: Vector<Type>,
+    records: Vector<CheckedRecord>,
+    enums: Vector<CheckedEnum>,
+    // Source-indexed authored native header occurrences: order and repetitions matter.
+    native_headers: Vector<Vector<String>>,
+    cpp_namespaces: Vector<Vector<String>>,
+    cpp_source_fragments: Vector<CppSourceFragment>,
+    functions: Vector<CheckedFunction>,
+    cpp_exports: Vector<FunctionID>,
+    cpp_providers: Vector<ProviderModule>,
+    tests: Vector<CheckedTest>,
+    constants: Frozen,
+    frozen_roots: Vector<FrozenRoot>,
+    entry: CheckedEntry,
+}
+
+struct CheckedProgramView {
+    callables: [CallableHead<TypeID, TypeID>],
+    callable_applications: [CallableApplication],
+    instance_arguments: [Vector<StaticRootID>],
+    families: [Vector<FunctionID>],
+    imports: [ResolvedImport],
+    type_forms: TypeFormView,
+    type_contents: [TypeContents],
+    declarations: [Declaration],
+    sources: [SourceInfo],
+    types: [Type],
+    records: [CheckedRecord],
+    enums: [CheckedEnum],
+    native_headers: [Vector<String>],
+    cpp_namespaces: [Vector<String>],
+    cpp_source_fragments: [CppSourceFragment],
+    functions: [CheckedFunction],
+    cpp_exports: [FunctionID],
+    cpp_providers: [ProviderModule],
+    tests: [CheckedTest],
+    constants: FrozenView,
+    frozen_roots: [FrozenRoot],
+    entry: CheckedEntry,
+}
+
+const fn bound_instance(p: CheckedProgramView, target: CallTarget) -> FunctionID {
+    match target {
+        .Instance(worker) => return worker,
+        .Source(callable) => {
+            if callable.index < p.families.length() {
+                for id in p.families[callable.index] {
+                    if p.instance_arguments[id.index].is_empty() => return id;
+                }
+            }
+        },
+    }
+    assert(false, "a bound source function must have a reserved instance");
+}

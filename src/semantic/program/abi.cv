@@ -1,0 +1,281 @@
+import .boundary using { boundary_owner, boundary_types, cpp_namespace }
+import .model using {
+    AnalysisError,
+    CheckedProgramView,
+    DeclID,
+    FunctionID,
+    ParameterContract,
+    ProgramStorage,
+    ProviderModule
+}
+import .product using program_view;
+import semantic.callable.contracts using { contract, definition_source }
+import semantic.type.canonical using { TypeID, TypeKind, is_c_string_name }
+import semantic.type.forms using { generic_parameters, type_form_view }
+import source.text using position_in;
+import std::collections using HashMap;
+
+private const fn cpp_export_leaf(kind: TypeKind, unit: bool) -> bool =>
+    match kind {
+        .Builtin(.I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64 | .Usize | .Isize | .F32 | .F64 | .Bool) =>
+            true,
+        .Builtin(.Char | .String) => true,
+        .Builtin(.Void) => unit,
+        .CppNamed(name) => !is_c_string_name(name),
+        _ => false,
+    };
+
+private const fn nongeneric(program: ProgramStorage, declaration: DeclID) -> bool =>
+    generic_parameters(type_form_view(program.type_forms), declaration).is_empty();
+
+private const fn cpp_export_value(program: ProgramStorage, root: TypeID, result: bool) -> bool {
+    if cpp_export_leaf(program.types[root.index].kind, result) => return true;
+    // Native descriptors recursively use their children. Reject a back edge,
+    // while allowing repeated uses of an already completed shape.
+    var seen: Vector<u8> = [];
+    for _ in program.types {
+        seen.push(0);
+    }
+    var pending: Vector<(TypeID, bool)> = [(root, false)];
+    while !pending.is_empty() {
+        let (type, finish) = pending.pop();
+        if finish {
+            seen[type.index] = 2u8;
+            continue;
+        }
+        if seen[type.index] == 1 => return false;
+        if seen[type.index] == 2 => continue;
+        seen[type.index] = 1u8;
+        pending.push((type, true));
+        let kind = program.types[type.index].kind;
+        if cpp_export_leaf(kind, false) => continue;
+        match kind {
+            .Record(index) => {
+                let record = program.records[index];
+                if record.kind != .Struct || !nongeneric(program, record.declaration) =>
+                    return false;
+                for field in record.fields {
+                    pending.push((field.value_type, false));
+                }
+            },
+            .Enum(index) => {
+                let enumeration = program.enums[index];
+                if !nongeneric(program, enumeration.declaration) => return false;
+                for item in enumeration.cases {
+                    for field in item.payload {
+                        pending.push((field, false));
+                    }
+                }
+            },
+            .Vector(element) => pending.push((element, false)),
+            _ => return false,
+        }
+    }
+    return true;
+}
+
+private const fn cpp_export_failure(program: ProgramStorage, type: TypeID) -> bool =>
+    match program.types[type.index].kind {
+        .Record(_) | .Enum(_) => cpp_export_value(program, type, true),
+        _ => false,
+    };
+
+private const fn cpp_export_parameter(
+    program: ProgramStorage,
+    parameter: ParameterContract<TypeID>
+) -> bool {
+    let read = parameter.access == .Read;
+    match program.types[parameter.value_type.index].kind {
+        .Callable(shape) if read && parameter.stage == .Runtime => {
+            if !cpp_export_value(program, shape.result, true) => return false;
+            for failure in shape.failures {
+                if !cpp_export_failure(program, failure) => return false;
+            }
+            for argument in shape.parameters {
+                if argument.stage != .Runtime
+                    || !cpp_export_value(program, argument.value_type, false) =>
+                    return false;
+            }
+            return true;
+        },
+        _ => return cpp_export_value(program, parameter.value_type, false),
+    }
+}
+
+// Both native bindings use checked completion on the compiled path.
+const fn cpp_direct_call(program: ProgramStorage, id: FunctionID) -> bool {
+    let signature = contract(program.callables, program.functions[id.index].callable);
+    return match program.functions[id.index].body {
+        .Native(_) => true,
+        .Provided(_) => signature.failures.is_empty() && !signature.stops_test,
+        .Source(_) | .Reserved => true,
+    };
+}
+
+const fn admit_cpp_export(
+    &program: ProgramStorage,
+    id: FunctionID,
+    diagnostic: AnalysisError
+) throw AnalysisError {
+    let callable = program.functions[id.index].callable;
+    let signature = contract(program.callables, callable);
+    if !cpp_export_value(program, signature.result, true) => throw diagnostic;
+    for failure in signature.failures {
+        if !cpp_export_failure(program, failure) => throw diagnostic;
+    }
+    for parameter in signature.parameters {
+        if !cpp_export_parameter(program, parameter) => throw diagnostic;
+    }
+    for stable in signature.stable_reads {
+        if stable => throw diagnostic;
+    }
+    program.cpp_exports.push(id);
+}
+
+private const fn providers(program: CheckedProgramView) -> Vector<ProviderModule> {
+    var by_source: Vector<Vector<FunctionID>> = [];
+    var interfaces: Vector<bool> = [];
+    for _ in program.sources {
+        by_source.push([]);
+        interfaces.push(true);
+    }
+    for index in 0..program.functions.length() {
+        let id = FunctionID { index: index };
+        let definition = program.callables[program.functions[index].callable.index].definition;
+        let source = match program.declarations[definition.index].origin {
+            .Source(origin) => origin.source,
+            .Provided => program.sources.length(),
+        };
+        if source == program.sources.length() => continue;
+        match program.functions[index].body {
+            .Native(native) => {
+                if !program.type_forms.parameters[definition.index].is_empty() => continue;
+                by_source[source].push(id);
+                match native.link {
+                    .Provider(_) => { interfaces[source] = false; },
+                    .Symbol => {},
+                }
+            },
+            _ => { interfaces[source] = false; },
+        }
+    }
+    var modules: Vector<ProviderModule> = [];
+    for source in 0..by_source.length() {
+        if !by_source[source].is_empty() => modules.push({
+            source: source,
+            declarations: by_source[source],
+            visit_symbols: interfaces[source],
+        });
+    }
+    return modules;
+}
+
+private enum PathKind {
+    Module,
+    Declaration,
+    Visitor,
+}
+
+private struct PathOwner {
+    kind: PathKind,
+    declaration: DeclID,
+}
+
+private const fn path_origin(program: CheckedProgramView, id: DeclID, kind: PathKind) -> String {
+    let declaration = program.declarations[id.index];
+    if kind == .Visitor => return f"the generated binding visitor for '{declaration.module}'";
+    return f"'{declaration.module}.{declaration.name}'";
+}
+
+// Public identifier encoding is injective. Compare source segments directly and
+// render their C++ spelling only on error. Module prefixes can be shared, but a
+// descriptor owns its entire namespace, including its generated members.
+private const fn reserve(
+    &paths: HashMap<String, PathOwner>,
+    program: CheckedProgramView,
+    prefix: str,
+    owner: DeclID,
+    visitor: bool
+) throw AnalysisError {
+    let declaration = program.declarations[owner.index];
+    let name = if visitor { "visit_native_bindings" } else { declaration.name.as_str() };
+    let path = f"{declaration.module}.{name}";
+    let bytes = path.bytes;
+    for end in 0..bytes.length() + 1 {
+        let leaf = end == bytes.length();
+        if !leaf && bytes[end] != 0x2e => continue;
+        let key: String = str::from_utf8_unchecked(bytes.slice(0, end));
+        let kind: PathKind = if !leaf { .Module } else if visitor { .Visitor } else { .Declaration };
+        let found = paths.find(key);
+        if found == nullptr {
+            let value = PathOwner {
+                kind: kind,
+                declaration: owner
+            };
+            paths.insert(&&key, &&value);
+            continue;
+        }
+        let prior = *found;
+        if prior.kind == kind && (!leaf || prior.declaration.index == owner.index) => continue;
+        let here = definition_source(program.declarations, owner);
+        let there = definition_source(program.declarations, prior.declaration);
+        let current = path_origin(program, owner, kind);
+        let other = path_origin(program, prior.declaration, prior.kind);
+        let source = program.sources[there.source];
+        let site = position_in(source, there.name_span.start as usize);
+        let public_path = cpp_namespace(prefix, key);
+        throw AnalysisError {
+            module: here.source,
+            error: {
+                span: here.name_span,
+                message: f"C++ path '{public_path}' conflicts between {current} and {other}",
+                help: if owner.index == prior.declaration.index {
+                    "rename the declaration to keep the generated visitor available"
+                } else { f"other declaration at {source.path}:{site.line}:{site.column}" },
+                ...
+            },
+        };
+    }
+}
+
+private const fn check_paths(
+    &paths: HashMap<String, PathOwner>,
+    program: CheckedProgramView,
+    prefix: str,
+    ids: [FunctionID],
+    visit_symbols: bool
+) throw AnalysisError {
+    for id in ids {
+        let definition = program.callables[program.functions[id.index].callable.index].definition;
+        reserve(&paths, program, prefix, definition, false)?;
+        for type in boundary_types(program, id) {
+            let owner = boundary_owner(program, type);
+            if owner.index < program.declarations.length() =>
+                reserve(&paths, program, prefix, owner, false)?;
+        }
+    }
+    if visit_symbols {
+        let first = program.functions[ids[0].index].callable;
+        reserve(&paths, program, prefix, program.callables[first.index].definition, true)?;
+    }
+}
+
+const fn publish_cpp_interfaces(&output: ProgramStorage) throw AnalysisError {
+    output.cpp_providers = providers(program_view(output));
+    let program = program_view(output);
+    if !program.cpp_exports.is_empty() {
+        var paths = HashMap<String, PathOwner>::new();
+        check_paths(&paths, program, "carven::api", program.cpp_exports, false)?;
+    }
+    if program.cpp_providers.is_empty() => return;
+    var paths = HashMap<String, PathOwner>::new();
+    for module in program.cpp_providers {
+        check_paths(
+            &paths,
+            program,
+            "carven::providers",
+            module.declarations,
+            module.visit_symbols
+        )?;
+    }
+}

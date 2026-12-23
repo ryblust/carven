@@ -1,0 +1,134 @@
+import .inputs using Inputs;
+import .model using { CheckedStaticRoot, StaticRootDefinition, StaticRootID, StaticRootRequest }
+import semantic.product.archive.model using RootAttachment;
+import semantic.type.canonical using TypeID;
+
+private const missing = ~0usize;
+
+private struct RootSlots {
+    attachment: usize,
+    definition: usize,
+}
+
+// Keep source admission and definition publication in their original order.
+// Root identities also include materialized values with neither product.
+class Initializers {
+    slots: Vector<RootSlots>,
+    sources: Vector<RootAttachment>,
+    bodies: Vector<StaticRootDefinition>,
+
+    const fn new() -> Initializers => { ... };
+
+    const fn attachments(self) -> [RootAttachment] => self.sources;
+
+    const fn definitions(self) -> [StaticRootDefinition] => self.bodies;
+
+    const fn attachment_index(self, id: StaticRootID) -> usize {
+        if id.index < self.slots.length() {
+            let index = self.slots[id.index].attachment;
+            if index != missing => return index;
+        }
+        return self.sources.length();
+    }
+
+    private const fn definition_slot(self, id: StaticRootID) -> usize =>
+        if id.index < self.slots.length() { self.slots[id.index].definition } else { missing };
+
+    const fn has_definition(self, id: StaticRootID) -> bool => self.definition_slot(id) != missing;
+
+    const fn definition_index(self, id: StaticRootID) -> usize {
+        let index = self.definition_slot(id);
+        assert(index != missing, "an incomplete root has an admitted definition");
+        return index;
+    }
+
+    private const fn prepare_slots(&self, id: StaticRootID) {
+        while id.index >= self.slots.length() {
+            self.slots.push({
+                attachment: missing,
+                definition: missing
+            });
+        }
+    }
+
+    const fn attach(&self, id: StaticRootID, &&request: StaticRootRequest) {
+        let index = self.attachment_index(id);
+        if index != self.sources.length() => return;
+        self.prepare_slots(id);
+        self.sources.push({
+            id: id,
+            request: &&request
+        });
+        self.slots[id.index].attachment = index;
+    }
+
+    const fn publish(&self, id: StaticRootID, &&root: CheckedStaticRoot<TypeID, Vector<TypeID>>) {
+        let index = self.definition_slot(id);
+        if index != missing {
+            self.bodies[index].root = &&root;
+            return;
+        }
+        self.prepare_slots(id);
+        let next = self.bodies.length();
+        self.bodies.push({
+            id: id,
+            root: &&root
+        });
+        self.slots[id.index].definition = next;
+    }
+}
+
+private const fn test_request(site: usize) -> StaticRootRequest => {
+    suspended: [],
+    inputs: Inputs::new(),
+    root: {
+        source: site,
+        ...
+    },
+    key: {
+        environment: .Module,
+        site: .Binding(site),
+        ...
+    },
+    context: {
+        lexical: .Module,
+        enclosing: {}
+    },
+};
+
+const test "Initializers: sparse IDs preserve attachment and definition orders independently" {
+    var roots = Initializers::new();
+    let first = StaticRootID { index: 7 };
+    let second = StaticRootID { index: 2 };
+    let absent = StaticRootID { index: 5 };
+    roots.attach(first, test_request(1));
+    roots.attach(second, test_request(2));
+    roots.attach(first, test_request(99));
+    roots.publish(
+        second,
+        {
+            source: 3,
+            ...
+        }
+    );
+    roots.publish(
+        first,
+        {
+            source: 4,
+            ...
+        }
+    );
+    roots.publish(
+        second,
+        {
+            source: 5,
+            ...
+        }
+    );
+    check(roots.attachment_index(first) == 0 && roots.attachment_index(second) == 1);
+    check(roots.attachment_index(absent) == 2 && !roots.has_definition(absent));
+    check(roots.attachments()[0].request.root.source == 1);
+    check(roots.definition_index(first) == 1 && roots.definition_index(second) == 0);
+    check(roots.definitions()[0].root.source == 5);
+    check(roots.definitions()[1].root.source == 4);
+}

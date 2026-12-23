@@ -1,0 +1,1128 @@
+import compilation.analysis using analyze_project;
+import compilation.report using CompilationFailure;
+import evaluation.native.model using limited_input;
+import output.diagnostic using { WarningCode, warning_rule }
+import project.model using ModuleError;
+import project.prepare using prepare_sources;
+import semantic.body.integer using parse_integer;
+import source.rule using Rule;
+import source.text using {
+    SourceErrorCode,
+    error_rule,
+    CompileError,
+    SourceSnapshot,
+    byte_span,
+    span_text
+}
+import tests.support.analysis using {
+    check_tests,
+    collection_project,
+    source_diagnostic,
+    check_test_source,
+    check_modules,
+    rejection,
+    expect_rejection,
+    expect_rejection_at,
+    expect_rejection_on,
+    expect_type_mismatch,
+    expect_source_error
+}
+import std::meta using { construct, meta }
+
+test "Types: numeric enum values evaluate in the underlying type" {
+    try {
+        check_tests(
+            r"""
+            struct Sized { values: [u8; Count::Next as usize] }
+            enum Count: u8 { Start = Offset::Start as u8, Next }
+            enum Offset: u8 { Start = seed() }
+            enum Signed: i8 { Min = -(127 + 1), Next, Last = -1, Zero }
+            enum Minimum: i64 { Value = -(9223372036854775808) }
+            enum Wide: u64 { Max = 18446744073709551615 }
+            enum Wrapped: u8 { Max = -unsigned_one }
+            enum Inferred { Zero, Negative = -5, After }
+            const unsigned_one = 1u8;
+            const fn seed() -> u8 => 6 * 7;
+            const test "Enum values are independent of declaration positions" {
+                check(Count::Next as usize == 43);
+                check(Signed::Min as i64 == -128);
+                check(Signed::Next as i32 == -127);
+                check(Signed::Zero as i32 == 0);
+                check(Minimum::Value as i64 == -9223372036854775808i64);
+                check(Wide::Max as u64 == 18446744073709551615u64);
+                check(Wrapped::Max as u8 == 255u8);
+                check(Inferred::After as i32 == -4);
+                check(Count::Start != Count::Next);
+                let value: Sized = {};
+                check(value.values.length() == 43);
+            }
+            """.bytes
+        )?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Types: enum initializers can read imported enum values" {
+    let main = r"""
+        import origin using Origin;
+        enum Count: i16 { Start = Origin::Next as i16, Next }
+        const table: [i16; Count::Next as usize] = [0; 42];
+        fn main() {}
+        """;
+    let origin = r"""
+        const base: i16 = 40;
+        enum Origin: i16 { Start = base, Next }
+        """;
+    try {
+        check_modules(
+            prepare_sources(
+                [
+                    SourceSnapshot {
+                        path: "src/main.cv",
+                        bytes: Vector<u8>::from_slice(main.bytes)
+                    },
+                    SourceSnapshot {
+                        path: "src/origin.cv",
+                        bytes: Vector<u8>::from_slice(origin.bytes)
+                    },
+                ],
+                "src/main.cv"
+            )?
+        )?;
+    } catch {
+        ModuleError(error) => fail(error.message),
+    }
+}
+
+test "Types: numeric enum codes reject duplicates overflow and declaration cycles" {
+    for (source, message) in [
+        ("enum Code: u8 { Zero, Duplicate = 256u16 as u8 }", "enum numeric codes must be unique"),
+        (
+            "enum Code: i8 { Max = 127, Overflow }",
+            "enum case value is not representable by the underlying type"
+        ),
+        ("enum Code: u64 { Max = 18446744073709551615, Overflow }", "enum case value overflows"),
+        ("enum Code { First = Code::First as i32 }", "constant dependencies form a cycle"),
+        (
+            "enum Code { First = 4, Next = if false { Code::First as i32 } else { 5 } }",
+            "constant dependencies form a cycle"
+        ),
+        (
+            "const fn number<T>() -> i32 => 1; enum Code { First = number<Code>() }",
+            "constant dependencies form a cycle"
+        ),
+        (
+            "enum First { A = Second::B as i32 } enum Second { B = First::A as i32 }",
+            "constant dependencies form a cycle"
+        ),
+        (
+            "enum Code { Payload(i32), Unit = 4 }",
+            "payload enum case cannot declare a numeric initializer"
+        ),
+    ] {
+        try {
+            check_tests(source.bytes)?;
+            fail(f"invalid enum accepted: {source}");
+        } catch {
+            CompileError(error) => check(error.message == message, error.message),
+        }
+    }
+    expect_type_mismatch("enum Code { Value = ", "true", " }");
+    for source in [
+        "enum Code: i8 { Value = 128 }",
+        "enum Code: u8 { Value = -1 }",
+        "enum Code: u8 { Value = -(1u8) }",
+        "const negative = -(1u8);",
+        "enum Code: f64 { Value = 1 }",
+        "enum Code: u8 { Payload(i32), Unit }",
+        "enum Code<T> { Value = 4 }",
+    ] {
+        expect_rejection(source);
+    }
+    let prefix = "fn runtime() -> i32 => 4; enum Code { Value = ";
+    expect_rejection_at(
+        f"{prefix}runtime() }}",
+        .ConstCallRequired,
+        prefix.byte_length(),
+        prefix.byte_length() + "runtime()".byte_length()
+    );
+}
+
+test "Types: an earlier static call cannot hide an enum initializer cycle" {
+    expect_rejection(
+        r"""
+        const previous = observe();
+        const fn observe() -> i32 {
+            if false {
+                let ignored = Code::First;
+            }
+            return 4;
+        }
+        enum Code { First = observe() }
+        """
+    );
+}
+
+test "Types: enum case initializers publish their effects once in declaration order" {
+    let source = r"""
+        const fn note(label: str, value: i32) -> i32 { print(label); return value; }
+        const before = note("before ", 7);
+        enum Code { First = note("enum ", 17), Next }
+        const after = note("after", 8);
+        const test {
+            check(Code::Next as i32 == 18);
+            check(Code::First as i32 == 17);
+        }
+        """;
+    try {
+        let output = check_test_source(source.bytes, limited_input(1000000, .Empty))?;
+        let text = output.text(.Standard);
+        check(text == "before enum after", text);
+    } catch {
+        CompilationFailure(_) => fail("numeric enum constant evaluation failed"),
+    }
+}
+
+test "Types: compiler checks scalar function calls and forward declarations" {
+    try {
+        check_tests("fn main() { println(answer()); } fn answer() -> i32 => 6 * 7;".bytes)?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Types: explicit arguments carry tuple and nested array types" {
+    try {
+        check_tests(
+            r"""
+            const fn width(value: bool) -> usize => if value { 2usize } else { 1usize };
+            fn accept<T>(value: T) -> bool => true;
+            fn between(x: i32, y: i32, z: i32) -> bool => (x < y) && (z > (x));
+            fn main() {
+                let pair: ([i32; 2], bool) = ([1, 2], true);
+                let nested: [[i32; 2]; 1] = [[1, 2]];
+                let left = accept<([i32; width(1 < 2)], bool)>(pair);
+                let right = accept<[[i32; 2]; 1]>(nested);
+                println(left && right && between(0, 1, 2) && 1 < nested[0][1]);
+            }
+            """.bytes
+        )?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Types: compiler rejects incompatible expressions and access" {
+    expect_rejection_on("fn main() { let x = 1; x = 2; }", .WriteRequired, "x = 2;");
+    expect_type_mismatch("fn main() { let value: bool = ", "42", "; }");
+    expect_type_mismatch("fn main() { if ", "1", " {} }");
+    expect_rejection_on(
+        "fn main() {} fn value() -> i32 {}",
+        .MissingReturn,
+        "fn value() -> i32 {}"
+    );
+    expect_rejection("fn main() { println(missing); }");
+    expect_rejection("fn main() { println(true + false); }");
+    expect_rejection("fn main() { var value = 1; println(&value); }");
+    expect_rejection("fn main() { let value = 1; println(&&value); }");
+}
+
+test "Types: compiler rejects invalid calls and out of range integer literals" {
+    expect_type_mismatch("fn main() { take(", "true", "); } fn take(x: i32) {}");
+    expect_rejection("fn main() { take(); } fn take(x: i32) {}");
+    expect_rejection("fn main(args: Vector<String>) {}");
+    expect_rejection("fn use(input) {} fn main() {}");
+    let overflow = "fn main() { println(2147483648); }";
+    check(span_text(overflow.bytes, rejection(overflow).span) == "2147483648");
+    // The scanner covers recovery. Verify the source range survives the full path.
+    let literal = rejection("fn main() { println(1u128); }");
+    check(literal.span.start == 20 && literal.span.end == 25);
+    expect_type_mismatch("fn main() { let value: isize = ", "1usize", "; }");
+    expect_type_mismatch("fn main() { let value: u16 = ", "1i8", "; }");
+    expect_type_mismatch("fn main() { var value = 1u64; value >>= ", "1u8", "; }");
+    let shift = "fn main() { println(1u64 << 1u8); }";
+    check(span_text(shift.bytes, rejection(shift).span) == "1u64 << 1u8");
+    let pattern = "fn main() { match 1u8 { 1u16 => {}, _ => {}, } }";
+    check(span_text(pattern.bytes, rejection(pattern).span) == "1u16");
+}
+
+test "Types: integer suffixes accept the boundary and reject the next magnitude" {
+    let highest = (~0usize >> 1) as u64;
+    let maximum = f"{highest}isize";
+    let above = f"{highest + 1}isize";
+    let minimum = f"-{highest + 1}isize";
+    let below = f"-{highest + 2}isize";
+    for (accepted, rejected, bits) in [
+        ("127i8", "128i8", 127u64),
+        ("-128i8", "-129i8", 128u64),
+        ("18446744073709551615u64", "18446744073709551616u64", ~0u64),
+        ("-0u8", "-1u8", 0u64),
+        (maximum.as_str(), above.as_str(), highest),
+        (minimum.as_str(), below.as_str(), highest + 1),
+    ] {
+        try {
+            let literal = parse_integer(accepted, .I32, byte_span(0, accepted.byte_length()))?;
+            check(literal.bits == bits, accepted);
+        } catch {
+            CompileError(error) => fail(error.message),
+        }
+        let span = byte_span(7, 7 + rejected.byte_length());
+        try {
+            parse_integer(rejected, .I32, span)?;
+            fail(f"accepted out-of-range literal {rejected}");
+        } catch {
+            CompileError(error) => check(
+                error.span.start == span.start && error.span.end == span.end
+            ),
+        }
+    }
+}
+
+test "Types: compiler checks unreachable source and shadowed call targets" {
+    try {
+        check_tests(
+            r"""
+            class char { const fn from_u32(value: u32) -> i32 => 7; }
+            fn main() { println(char::from_u32(0xd800)); }
+            """.bytes
+        )?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+    expect_rejection("fn main() { return; println(missing); }");
+    expect_rejection("fn main() { let println = 1; println(2); }");
+}
+
+private const fn expect_project_rejection(
+    sources: [SourceSnapshot],
+    expected_path: str
+) -> ModuleError {
+    try {
+        check_modules(prepare_sources(sources, "src/main.cv")?)?;
+        fail("invalid project was accepted");
+    } catch {
+        ModuleError(error) => {
+            check(error.path.as_str() == expected_path);
+            return error;
+        },
+    }
+}
+
+test "Types: project imports require supplied visible names and reject declaration conflicts" {
+    let provided = expect_project_rejection(
+        [
+            SourceSnapshot {
+                path: "src/main.cv",
+                bytes: Vector<u8>::from_slice("import std::core using *; fn main() {}".bytes)
+            },
+            SourceSnapshot {
+                path: "crafts/carven/std/core.cv",
+                bytes: Vector<u8>::from_slice("export struct i32 {}".bytes)
+            },
+        ],
+        "crafts/carven/std/core.cv"
+    );
+    check(provided.code == .DuplicateDeclaration && provided.related.is_empty());
+    expect_project_rejection(
+        [
+            SourceSnapshot {
+                path: "src/main.cv",
+                bytes: Vector<u8>::from_slice("import missing using answer; fn main() {}".bytes)
+            }
+        ],
+        "src/main.cv"
+    );
+    expect_project_rejection(
+        [
+            SourceSnapshot {
+                path: "src/main.cv",
+                bytes: Vector<u8>::from_slice("import helpers using hidden; fn main() {}".bytes)
+            },
+            SourceSnapshot {
+                path: "src/helpers.cv",
+                bytes: Vector<u8>::from_slice("private fn hidden() {}".bytes)
+            },
+        ],
+        "src/main.cv"
+    );
+    expect_project_rejection(
+        [
+            SourceSnapshot {
+                path: "src/main.cv",
+                bytes: Vector<u8>::from_slice("fn main() {} fn value() {} fn value() {}".bytes)
+            }
+        ],
+        "src/main.cv"
+    );
+    expect_project_rejection(
+        [
+            SourceSnapshot {
+                path: "src/main.cv",
+                bytes: Vector<u8>::from_slice(
+                    ("import helpers using value; fn main() {} fn value() {}").bytes
+                )
+            },
+            SourceSnapshot {
+                path: "src/helpers.cv",
+                bytes: Vector<u8>::from_slice("fn value() {}".bytes)
+            },
+        ],
+        "src/main.cv"
+    );
+}
+
+test "Types: wildcard conflicts are diagnosed on use and diagnostics retain their source module" {
+    let left = SourceSnapshot {
+        path: "src/left.cv",
+        bytes: Vector<u8>::from_slice("fn answer() -> i32 => 1;".bytes)
+    };
+    let right = SourceSnapshot {
+        path: "src/right.cv",
+        bytes: Vector<u8>::from_slice("fn answer() -> i32 => 2;".bytes)
+    };
+    try {
+        check_modules(
+            prepare_sources(
+                [
+                    SourceSnapshot {
+                        path: "src/main.cv",
+                        bytes: Vector<u8>::from_slice(
+                            ("import left using *; import right using *; fn main() {}").bytes
+                        )
+                    },
+                    left,
+                    right,
+                ],
+                "src/main.cv"
+            )?
+        )?;
+    } catch {
+        ModuleError(error) => fail(error.message),
+    }
+    expect_project_rejection(
+        [
+            SourceSnapshot {
+                path: "src/main.cv",
+                bytes: Vector<u8>::from_slice(
+                    ("import left using *; import right using *; fn main() { println(answer()); }").bytes
+                )
+            },
+            left,
+            right,
+        ],
+        "src/main.cv"
+    );
+
+    try {
+        check_modules(
+            prepare_sources(
+                [
+                    SourceSnapshot {
+                        path: "src/main.cv",
+                        bytes: Vector<u8>::from_slice(
+                            ("import helpers using value; fn main() { println(value()); }").bytes
+                        )
+                    },
+                    SourceSnapshot {
+                        path: "src/helpers.cv",
+                        bytes: Vector<u8>::from_slice(
+                            ("fn value() -> i32 {\n    return answer();\n}\n").bytes
+                        )
+                    },
+                    left,
+                ],
+                "src/main.cv"
+            )?
+        )?;
+        fail("a function in another module requires an explicit import");
+    } catch {
+        ModuleError(error) => {
+            check(error.path.as_str() == "src/helpers.cv");
+            match error.location {
+                .Source(_, { line, column }) => check(line == 2 && column == 12),
+                .Path => fail("a function error must retain its source location"),
+            }
+        },
+    }
+}
+
+test "Types: cross-craft visibility, record construction, container access and view lifetimes are enforced" {
+    expect_project_rejection(
+        [
+            SourceSnapshot {
+                path: "src/main.cv",
+                bytes: Vector<u8>::from_slice(
+                    ("import tokens::api using hidden; fn main() {}").bytes
+                )
+            },
+            SourceSnapshot {
+                path: "crafts/tokens/api.cv",
+                bytes: Vector<u8>::from_slice("fn hidden() {}".bytes)
+            },
+        ],
+        "src/main.cv"
+    );
+    expect_project_rejection(
+        [
+            SourceSnapshot {
+                path: "src/main.cv",
+                bytes: Vector<u8>::from_slice(
+                    ("import tokens::api using hidden; fn main() {}").bytes
+                )
+            },
+            SourceSnapshot {
+                path: "crafts/tokens/api.cv",
+                bytes: Vector<u8>::from_slice("private fn hidden() {}".bytes)
+            },
+        ],
+        "src/main.cv"
+    );
+    expect_rejection("struct Point { x: i32 } fn main() { let point = Point { x: 1, x: 2 }; }");
+    expect_type_mismatch(
+        "fn main() { var values = Vector<i32>::new(); values.push(",
+        "true",
+        "); }"
+    );
+    expect_rejection_on(
+        "fn main() { let values = Vector<i32>::new(); values.push(1); }",
+        .WriteRequired,
+        "values.push(1)"
+    );
+    expect_rejection_on(
+        r"""
+        fn main() {
+            var text = String::from_str("hello");
+            let bytes = text.bytes;
+            text.append(" changed");
+            println(bytes.length());
+        }
+        """,
+        .BorrowConflict,
+        "text.append(\" changed\")"
+    );
+    expect_rejection_on(
+        r"""
+        fn escaped() -> [u8] {
+            let text = String::from_str("temporary");
+            return text.bytes;
+        }
+        fn main() { println(escaped().length()); }
+        """,
+        .EscapingView,
+        "return text.bytes;"
+    );
+}
+
+test "Types: native exports preserve the source audience and require explicit failures" {
+    expect_source_error(
+        "private struct Row {} export(cpp) fn send(row: Row) {}",
+        "narrower visibility"
+    );
+    expect_source_error(
+        "private enum Error { Bad } private export(cpp) fn send() { throw Error::Bad; }",
+        "require a throw contract"
+    );
+}
+
+test "Types: declaration surfaces reject nominal types with narrower visibility" {
+    expect_rejection(
+        r"""
+        private enum Hidden { Value }
+        struct Api { values: Vector<([Hidden], i32)> }
+        fn main() {}
+        """
+    );
+    expect_rejection(
+        r"""
+        enum Hidden { Value }
+        export fn consume(value: Hidden) {}
+        fn main() {}
+        """
+    );
+    expect_rejection(
+        r"""
+        enum Hidden { Value }
+        export fn expose() -> Vector<Hidden> => Vector<Hidden>::new();
+        fn main() {}
+        """
+    );
+}
+
+test "Types: opened C++ lookup environments remain local to their source module" {
+    let helper = r"""
+        import <vendor.hpp> using vendor::*;
+        fn answer() -> i32 => external() as i32;
+        """;
+    try {
+        let project = prepare_sources(
+            [
+                SourceSnapshot {
+                    path: "src/main.cv",
+                    bytes: Vector<u8>::from_slice(
+                        ("import helper using answer; fn main() { println(answer()); }").bytes
+                    )
+                },
+                SourceSnapshot {
+                    path: "helper.cv",
+                    bytes: Vector<u8>::from_slice(helper.bytes)
+                },
+            ],
+            "src/main.cv"
+        )?;
+        check_modules(project)?;
+    } catch {
+        ModuleError(error) => fail(error.message),
+    }
+    let rejected = try {
+        let project = prepare_sources(
+            [
+                SourceSnapshot {
+                    path: "src/main.cv",
+                    bytes: Vector<u8>::from_slice(
+                        ("import helper using answer; fn main() { println(answer()); external(); }").bytes
+                    )
+                },
+                SourceSnapshot {
+                    path: "helper.cv",
+                    bytes: Vector<u8>::from_slice(helper.bytes)
+                },
+            ],
+            "src/main.cv"
+        )?;
+        check_modules(project)?;
+        false
+    } catch {
+        ModuleError(error) => error.path == "src/main.cv",
+    };
+    check(rejected);
+}
+
+test "Names: pointer syntax and explicitly imported standard declarations" {
+    for name in ["simd", "async"] {
+        expect_source_error(
+            f"import std::{name} using nope; fn main() {{}}",
+            "import selects a name not declared"
+        );
+    }
+    for invalid in [
+        "struct ptr {} fn main() {}",
+        "fn ptr() {} fn main() {}",
+        "struct Box<ptr> { value: i32 } fn main() {}",
+        "import std::core using String as ptr; fn main() {}",
+        "struct Key<T: valid_key> { value: T } fn main() {}",
+        "fn main() { let v = u8x16::splat(1); }",
+        "fn main() { let info = meta<i32>(); }",
+    ] {
+        expect_rejection(invalid);
+    }
+}
+
+test "Types: default construction waits for its own operand" {
+    try {
+        check_tests(
+            r"""
+            struct Row { field: i32 }
+            const fn reset<T>(&value: T) {
+                const if value is Row { value = T {}; }
+            }
+            const test "Selected default" {
+                var row = Row { field: 7 };
+                reset(&row);
+                check(row.field == 0);
+            }
+            """.bytes
+        )?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+    expect_rejection(
+        r"""
+        class Secret { value: i32 }
+        struct Restricted { field: Secret }
+        fn append<T>(&rows: Vector<T>) {
+            const if rows is Vector<Restricted> { rows.push(T {}); }
+        }
+        test "Restricted" { var rows: Vector<Restricted> = []; append(&rows); }
+        """
+    );
+    let make = "fn make<T,U>(t:T,u:U) { const if t is i32 { let x = U {}; } }";
+    try {
+        check_tests(
+            f"{make} fn skip(x:fn(i32) -> i32) {{make(1.0,x);}} fn main() {{make(1,2);}}".bytes
+        )?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+    expect_source_error(
+        f"{make} fn select(x:fn(i32) -> i32) {{make(1,x);}} fn main() {{}}",
+        "this type does not have a supported default value"
+    );
+}
+
+test "Types: independent generic errors are checked before any concrete use" {
+    for invalid in [
+        "fn identity<T>(&&value: T) -> T => value; fn main() -> void { let n = 1; let result = identity<throw ()>(&&n); }",
+        "fn grow<T>(values: [T]) -> void { grow<Vector<T>>([]); } fn main() -> void {}",
+        "class Parcel<T> { value: T, fn tag<T>(self, &&value: T) -> T => value; } fn main() -> void {}",
+        "struct Bad<T, T> { value: T } fn main() {}",
+        "struct Bad<T> { value: T, value: T } fn main() {}",
+        "enum Bad<T> { Item(T), Item(T) } fn main() {}",
+        "struct Bad<T> { value: Missing } fn main() {}",
+        "struct Box<T> { value: T } struct Bad<U> { value: Box<U, i32> } fn main() {}",
+        "struct Box<T> { value: T } struct Bad<U> { value: Box<throw ()> } fn main() {}",
+        "struct Loop<T> { next: Loop<T> } fn main() {}",
+        "struct Slot<T> { value: T } struct Loop<T> { next: Slot<Loop<T>> } fn main() {}",
+        "struct Grow<T> { next: ptr<Grow<Vector<T>>> } fn main() {}",
+        "struct Hidden<T> { value: Range<bool> } fn main() {}",
+        "import std::async using Operation; struct Inner<T> { value: Operation<T> } struct Hidden<U> { value: Inner<Operation<i32>> } fn main() {}",
+        "import std::async using Operation; struct Problem {} struct Hidden<T> { value: Operation<i32, throw Problem + Problem> } fn main() {}",
+        "import std::async using Operation; struct Item<T> { value: T } struct Hidden<U> { marker: U, pending: Operation<void, throw Item<()> + Item<void>> } fn main() {}",
+        "import std::async using Operation; struct Bad { pending: Operation<void> } struct Phantom<throw E> { value: i32 } fn unused(value: Phantom<throw Bad>) {} fn main() {}",
+        "import std::async using Operation; const first = 1usize; const second = 1usize; struct Item<T> { value: T } struct Task<throw E> { pending: Operation<void, throw E> } struct Hidden<T> { marker: T, value: Task<throw Item<[i32; first]> + Item<[i32; second]>> } fn main() {}",
+    ] {
+        expect_rejection(invalid);
+    }
+    for source in [
+        "import std::collections using { valid_key, digest } struct Bad<throw E: valid_key> { value: i32 } fn main() {}",
+        "import std::collections using { valid_key, digest } struct Needed<T: valid_key> { value: T } fn unused(value: Needed<Vector<i32>>) {} fn main() {}",
+        "import std::collections using { valid_key, digest } struct Box<T: valid_key> { value: T } struct Hidden<U> { marker: U, value: Box<()> } fn main() {}",
+        "import std::collections using valid_key; struct Plain { value: i32 } struct Needed<T: valid_key> { value: T } fn unused(value: Needed<Plain>) {} fn main() {}",
+    ] {
+        reject_collection(source);
+    }
+}
+
+test "Types: written results depend on the static argument of each call" {
+    try {
+        check_tests(
+            r"""
+            const n = 2usize;
+            const fn sized(const n: usize, value: i32) -> [i32; n] => [value; n];
+            const fn relay(const size: usize) -> [i32; size] => sized(size, 7);
+            const test "Static result order" {
+                check(relay(4).length() == 4);
+                check(relay(0).length() == 0);
+                check(relay(2)[1] == 7);
+            }
+            """.bytes
+        )?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+    expect_source_error(
+        "const n = 2usize; const fn f(n: usize) -> [i32; n] => [1; 2]; fn main() {}",
+        "runtime parameter"
+    );
+    expect_source_error(
+        "fn f(const n: usize) -> [i32; n + missing] => [1; n]; fn main() {}",
+        "unknown value name"
+    );
+    expect_source_error(
+        "fn f(const n: usize) -> [i32; n] {} fn main() {}",
+        "function can complete"
+    );
+    expect_source_error(
+        "const n = 2usize; fn f(const n: usize) -> [i32; n] => [1; 2]; fn main() { let a = f(3); }",
+        "array literal length"
+    );
+}
+
+test "Types: array extents require definition-time values and zero elements remain typed" {
+    expect_type_mismatch("fn main() { let values: [i32; 0] = [", "true", "; 0]; }");
+    for invalid in [
+        "fn sized(count: usize) { let values: [i32; count] = [1; count]; } fn main() {}",
+        "fn sized(count: usize) { let values: [i32; count] = [1; count]; } fn main() { sized(2); }",
+    ] {
+        expect_rejection(invalid);
+    }
+}
+
+test "Types: callable signatures support type and failure-set inference" {
+    try {
+        check_tests(
+            r"""
+            struct Problem {}
+            fn ignore<T, throw E>(callback: fn(&T, &&T) -> T throw E) {}
+            fn ignore_array<T, throw E>(callbacks: [fn(&T, &&T) -> T throw E; 1]) {}
+            fn exercise(callback: fn(&i32, &&i32) -> i32 throw Problem) {
+                ignore(callback);
+                let step = 1;
+                let closure = [step](&input: i32, &&owned: i32) -> i32 throw Problem =>
+                    input + owned + step;
+                ignore(closure);
+                ignore_array([closure]);
+            }
+            fn main() {}
+            """.bytes
+        )?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Types: callable views cannot be stored in nominal values or returned" {
+    for source in [
+        "struct Bad { callback: fn() -> i32 } fn main() {}",
+        "enum Bad { Item([fn() -> i32; 0]) } fn main() {}",
+        "struct Box<T> { value: T } fn bad(value: Box<fn() -> i32>) {} fn main() {}",
+        "fn bad(value: fn() -> i32) -> fn() -> i32 => value; fn main() {}",
+        "fn bad(value: [fn() -> i32; 0]) => value; fn main() {}",
+    ] {
+        expect_rejection(source);
+    }
+}
+
+test "Types: constant calls require a known constant callable target" {
+    try {
+        check_tests(
+            r"""
+            const fn add(value: i32) -> i32 => value + 1;
+            const fn known() -> i32 {
+                let callback: fn(i32) -> i32 = add;
+                let same = callback;
+                return same(41);
+            }
+            const fn closure() -> i32 {
+                let step = 1;
+                let owner = [step](value: i32) => value + step;
+                let callback: fn(i32) -> i32 = owner;
+                return callback(41);
+            }
+            const test "Proven static views execute" {
+                check(known() == 42);
+                check(closure() == 42);
+            }
+            fn main() {}
+            """.bytes
+        )?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+    for source in [
+        "const fn use(callback: fn(i32) -> i32) -> i32 => callback(0); fn main() {}",
+        "fn runtime() -> i32 => 0; const fn use() -> i32 { let view = runtime; return view(); } fn main() {}",
+        "const fn target() -> i32 => 0; const fn use() -> i32 { var view: fn() -> i32 = target; return view(); } fn main() {}",
+    ] {
+        expect_rejection(source);
+    }
+}
+
+test "Types: callable array widening checks element signatures even at zero extent" {
+    try {
+        check_tests(
+            r"""
+            struct First {}
+            struct Second {}
+            fn accept(callbacks: [[fn(i32) -> i32 throw First + Second; 2]; 0]) {}
+            fn forward(callbacks: [[fn(i32) -> i32 throw First; 2]; 0]) {
+                accept(callbacks);
+            }
+            fn main() {}
+            """.bytes
+        )?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+    expect_type_mismatch(
+        "struct E {} fn bad(source: [fn() -> i32 throw E; 0]) { let target: [fn() -> i32; 0] = ",
+        "source",
+        "; }"
+    );
+    expect_type_mismatch(
+        "struct E {} fn bad(source: [fn(fn() -> i32) -> i32; 0]) { let target: [fn(fn() -> i32 throw E) -> i32; 0] = ",
+        "source",
+        "; }"
+    );
+    expect_type_mismatch(
+        "fn bad(source: [fn(&i32) -> i32; 0]) { let target: [fn(i32) -> i32; 0] = ",
+        "source",
+        "; }"
+    );
+}
+
+private fn reject_collection(source: str) {
+    try {
+        analyze_project(collection_project(source), limited_input(1000000, .Empty), .Tests)?;
+        fail(f"invalid collection operation accepted: {source}");
+    } catch {
+        CompilationFailure(failure) => source_diagnostic(failure),
+    }
+}
+
+test "Types: constrained functions form const callable values" {
+    try {
+        analyze_project(
+            collection_project(
+                r"""
+            import std::collections using { valid_key, digest, same }
+            const fn text_eq(a: String, b: str) -> bool => a == b;
+            const fn hash<T: valid_key>(value: T) -> u64 {
+                let view: fn(T) -> u64 = digest;
+                return view(value);
+            }
+            const fn equal<T: valid_key>(first: T, second: T) -> bool {
+                let view: fn(T, T) -> bool = same;
+                return view(first, second);
+            }
+            const test "Function views execute through generic contracts" {
+                check(hash(42) == 18391255480883862255u64);
+                check(equal(9, 9));
+                check(!equal(9, 10));
+                let text_equal: fn(String, str) -> bool = text_eq;
+                let owned: String = "item";
+                check(text_equal(owned, "item"));
+            }
+            fn main() {}
+            """
+            ),
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+    for source in [
+        "import std::collections using { valid_key, digest } fn main() { let hash: fn(f64) -> u64 = digest; }",
+        "import std::collections using { valid_key, digest } fn main() { let hash: fn(&i32) -> u64 = digest; }",
+        "import std::collections using same; fn main() { let equal: fn(i32, bool) -> bool = same; }",
+    ] {
+        reject_collection(source);
+    }
+}
+
+test "Types: opaque native operations cannot manufacture or retain callable borrows" {
+    let native = r"""
+        #[cpp] ---
+        struct NativeCallable { int operator()(int n) const noexcept { return n + 3; } };
+        inline NativeCallable native_callable() noexcept { return {}; }
+        inline auto consume_callback(auto callback) noexcept { return callback(39); }
+        inline int inspect_value(const auto&) noexcept { return 42; }
+        ---
+        """;
+    let incoming = "an undeclared C++ contract cannot establish a Carven callable borrow";
+    let outgoing = "tracked borrows cannot cross an undeclared C++ contract";
+    for (body, message) in [
+        ("fn bad(value: ::NativeCallable) { let view: fn(i32) -> i32 = value; }", incoming),
+        ("fn bad(value: ::NativeCallable) { let view = value as fn(i32) -> i32; }", incoming),
+        ("fn bad() { let view: [fn(i32) -> i32; 0] = ::native_callable(); }", incoming),
+        ("fn bad() { let view = ::native_callable() as [fn(i32) -> i32; 1]; }", incoming),
+        (
+            """
+            fn adopt<T>(value: ::NativeCallable) { let view: T = value; }
+            fn bad(value: ::NativeCallable) { adopt<fn(i32) -> i32>(value); }
+            """,
+            incoming
+        ),
+        (
+            """
+            fn adopt<T>(value: ::NativeCallable) { let view = value as T; }
+            fn bad(value: ::NativeCallable) { adopt<fn(i32) -> i32>(value); }
+            """,
+            incoming
+        ),
+        (
+            """
+            fn named(n: i32) -> i32 => n + 3;
+            fn bad() { let view: fn(i32) -> i32 = named; ::inspect_value(view); }
+            """,
+            outgoing
+        ),
+        ("fn bad(view: fn(i32) -> i32) { ::inspect_value(view); }", outgoing),
+        ("fn bad(empty: [fn() -> i32; 0]) { ::inspect_value(empty); }", outgoing),
+        (
+            """
+            fn bad() {
+                let view: fn(i32) -> i32 = [](n: i32) => n;
+                let opaque = view as ::NativeCallable;
+            }
+            """,
+            outgoing
+        ),
+        (
+            """
+            fn bad() { var n = 1; let owner = [&n]() { n += 1; }; ::inspect_value([owner]); }
+            """,
+            outgoing
+        ),
+    ] {
+        try {
+            check_tests(f"{native}\n{body}".bytes)?;
+            fail("opaque C++ borrowed a Carven callable");
+        } catch {
+            CompileError(error) => check(error.message == message, error.message),
+        }
+    }
+
+    let positive = r"""
+        import(cpp) fn send(callback: fn(i32) -> i32) -> i32 = ::consume_callback;
+        fn named(n: i32) -> i32 => n + 3;
+        fn direct(callback: ::NativeCallable) -> i32 => callback(39) as i32;
+        fn typed() -> i32 {
+            let view: fn(i32) -> i32 = named;
+            return send(view);
+        }
+        fn borrow_free(text: str) {
+            let owner = [text]() => text.byte_length();
+            let empty: [fn() -> i32; 0] = [];
+            ::inspect_value(text);
+            ::inspect_value(owner);
+            ::inspect_value(empty);
+        }
+        """;
+    try {
+        check_tests(f"{native}\n{positive}".bytes)?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+private fn check_collection(source: str, reason: str) {
+    try {
+        check_modules(collection_project(source))?;
+        check(reason.is_empty(), f"expected {reason} in {source}");
+    } catch {
+        ModuleError(error) => {
+            check(error.path == "main.cv");
+            check(error.message == reason, f"{error.message} in {source}");
+        },
+    }
+}
+
+test "Types: signature predicates apply to selected calls without redeclaration" {
+    let invalid = "type argument does not satisfy valid_key";
+    check_collection(
+        "import std::collections using HashMap; fn count<K,V>(m:HashMap<K,V>) -> usize => m.length(); fn main() {}",
+        ""
+    );
+    let header = r"""
+        import std::collections using { valid_key, digest }
+        const fn other<T>() -> bool => true;
+        struct Needed<T:valid_key> { value:T }
+        struct Outer<U:other> { value:Needed<U> }
+        fn duplicate<T:valid_key>(value:T) -> T => value;
+        fn hash<T>(value:T) -> u64 => digest(value);
+        """;
+    check_collection(f"{header} fn main() {{ let x = duplicate(42); let y = hash(x); }}", "");
+    for use in [
+        "let y = hash(1.5);",
+        "let y = duplicate(1.5);",
+        "let keys: Vector<Outer<f64>> = [];"
+    ] {
+        check_collection(f"{header} fn main() {{ {use} }}", invalid);
+    }
+    for call in ["digest(x)", "digest<T>(x)"] {
+        let probe = f"fn probe<T>(x:T) -> u64 {{ const if valid_key<T>() {{return {call};}} else {{return 42;}} }}";
+        check_collection(f"{header} {probe} fn main() {{probe(1); probe(1.5);}}", "");
+    }
+    check_collection(
+        f"{header} fn probe<T>(x:T) {{ if false {{digest(x);}} }} fn main() {{probe(1.5);}}",
+        invalid
+    );
+    check_collection(
+        f"{header} fn probe<T>(x:T) {{ const if false {{digest(1.5);}} }} fn main() {{}}",
+        invalid
+    );
+}
+
+test "Types: recursive key checks follow the actual inputs of each instance" {
+    let header = "import std::collections using {HashSet, valid_key}\n";
+    for key in ["(T, i32)", "(i32, T)", "([T; 0], (i32, T))"] {
+        let signature = f"fn use<T>(s: HashSet<{key}>) {{}}";
+        let body = f"fn make<T>(x:T) {{let keys = HashSet<{key}>::new();}}";
+        check_collection(f"{header}{signature} {body} fn main() {{make(1);}}", "");
+        check_collection(
+            f"{header}{signature} {body} fn main() {{make(1.5);}}",
+            "type argument does not satisfy valid_key"
+        );
+        check_collection(f"{header}fn use<T:valid_key>(s: HashSet<{key}>) {{}} fn main() {{}}", "");
+    }
+    for key in ["f64", "(i32, f64)", "[f64; 0]"] {
+        let query = f"const result = valid_key<{key}>();";
+        let use = f"fn use(s: HashSet<{key}>) {{}}";
+        for declarations in [f"{query} {use}", f"{use} {query}"] {
+            check_collection(
+                f"{header}{declarations} fn main() {{}}",
+                "type argument does not satisfy valid_key"
+            );
+        }
+    }
+}
+
+private const fn rules<T>(const describe: fn(T) -> Rule) -> [Rule; meta<T>().cases.length()] {
+    const match meta<T>().kind {
+        .Enum => {
+            return const for c in meta<T>().cases => describe(construct<T>(c.index, ()));
+        },
+        _ => assert(false),
+    }
+}
+
+const test "Diagnostics: every declared rule has a unique id and a title" {
+    let errors = rules<SourceErrorCode>(error_rule);
+    let warnings = rules<WarningCode>(warning_rule);
+    var seen = 0usize;
+    const for c in meta<WarningCode>().cases {
+        let rule = warning_rule(construct<WarningCode>(c.index, ()));
+        assert(warnings[c.index].id == rule.id);
+        ++seen;
+    }
+    assert(seen == warnings.length());
+    for i in 0..warnings.length() {
+        assert(!warnings[i].title.is_empty() && !warnings[i].id.is_empty());
+        for j in 0..i {
+            assert(warnings[i].id != warnings[j].id);
+        }
+    }
+    for i in 0..errors.length() {
+        assert(!errors[i].title.is_empty() && !errors[i].id.is_empty());
+        for j in 0..i {
+            assert(errors[i].id != errors[j].id);
+        }
+        for w in warnings {
+            assert(errors[i].id != w.id);
+        }
+    }
+}
+
+test "Diagnostics: published identifiers survive changes to registration order" {
+    check(error_rule(.General).id == "source-error");
+    check(error_rule(.DuplicateDeclaration).id == "CV-DUPLICATE-DECLARATION");
+    check(error_rule(.ArgumentCount).id == "CV-ARGUMENT-COUNT");
+    check(error_rule(.TypeMismatch).id == "CV-TYPE-MISMATCH");
+    check(error_rule(.UseAfterTake).id == "CV-USE-AFTER-TAKE");
+    check(error_rule(.BorrowConflict).id == "CV-BORROW-CONFLICT");
+    check(error_rule(.StorageInvalidation).id == "CV-STORAGE-INVALIDATION");
+    check(error_rule(.UnobservedChild).id == "CV-UNOBSERVED-CHILD");
+    check(error_rule(.InvalidChild).id == "CV-INVALID-CHILD");
+    check(error_rule(.ChildArity).id == "CV-CHILD-ARITY");
+    check(error_rule(.UnexpectedTypeArguments).id == "CV-UNEXPECTED-TYPE-ARGUMENTS");
+    check(error_rule(.OperationRequired).id == "CV-OPERATION-REQUIRED");
+    check(error_rule(.DirectCallRequired).id == "CV-DIRECT-CALL-REQUIRED");
+    check(error_rule(.ConstCallRequired).id == "CV-CONST-CALL-REQUIRED");
+    check(error_rule(.UnprovenConstCall).id == "CV-UNPROVEN-CONST-CALL");
+    check(error_rule(.ConsumedChild).id == "CV-CONSUMED-CHILD");
+    check(error_rule(.ChildNameRequired).id == "CV-CHILD-NAME-REQUIRED");
+    check(error_rule(.InvalidChildUse).id == "CV-INVALID-CHILD-USE");
+    check(error_rule(.DuplicateChild).id == "CV-DUPLICATE-CHILD");
+    check(error_rule(.DirectAwaitRequired).id == "CV-DIRECT-AWAIT-REQUIRED");
+    check(error_rule(.UnresolvedImport).id == "CV-UNRESOLVED-IMPORT");
+    check(error_rule(.WriteRequired).id == "CV-WRITE-REQUIRED");
+    check(error_rule(.OwnerRequired).id == "CV-OWNER-REQUIRED");
+    check(error_rule(.EscapingView).id == "CV-ESCAPING-VIEW");
+    check(error_rule(.NonNullRequired).id == "CV-NON-NULL-REQUIRED");
+    check(error_rule(.AddressRequired).id == "CV-ADDRESS-REQUIRED");
+    check(error_rule(.MissingReturn).id == "CV-MISSING-RETURN");
+    check(warning_rule(.UnreachableStatement).id == "CV-FLOW-UNREACHABLE");
+    check(warning_rule(.UnreachableMatchArm).id == "CV-FLOW-UNREACHABLE-MATCH-ARM");
+    check(warning_rule(.UnreachableCatchArm).id == "CV-EFFECT-CATCH-ARM-UNREACHABLE");
+    check(
+        warning_rule(.UnreachableCatchAlternative).id == "CV-EFFECT-CATCH-ALTERNATIVE-UNREACHABLE"
+    );
+    check(warning_rule(.UnusedLambdaCapture).id == "CV-LAMBDA-CAPTURE-UNUSED");
+    check(warning_rule(.ContextualCase).id == "CV-LINT-CONTEXTUAL-CASE");
+    check(warning_rule(.ExpressionBody).id == "CV-LINT-EXPRESSION-BODY");
+    check(warning_rule(.TestContext).id == "CV-LINT-TEST-CONTEXT");
+    check(warning_rule(.ExcludedCopy).id == "CV-LINT-EXCLUDED-COPY");
+    check(warning_rule(.RedundantTake).id == "CV-LINT-REDUNDANT-TAKE");
+}

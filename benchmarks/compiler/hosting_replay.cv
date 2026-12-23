@@ -1,0 +1,348 @@
+import runner.process using { Digests, capture, optional_tool }
+import runner.support using { BenchmarkError, elapsed_ns, executable, launch, native_driver }
+import runner.workspace using new_report;
+import std::collections using HashSet;
+import std::fs using {
+    FileError,
+    canonical,
+    create_directories,
+    join,
+    parent,
+    read_text,
+    remove,
+    status,
+    write_text_atomic,
+}
+import std::json using { encode, JSONParseError, JSONValue, JSONValueError }
+import std::process using { ProcessError, ProcessGroup }
+import std::time using TimePoint;
+import std::utf using { contains, ends_with, starts_with }
+
+private const native_phases: [String] = ["pch", "objects", "archive", "links"];
+
+private fn usage() {
+    println("carven interpret run.cv -- hosting-replay [--check] [--reverse] PREPARED_PLAN");
+    println(
+        "Replay a trusted Hosting native plan (.json or .json.gz) in a fresh report directory."
+    );
+    println("--check writes the relocated plan for inspection.");
+    println("--reverse runs the two arms in the opposite order.");
+    println("Plans with an input inventory verify the adjacent native-inputs.sha256 first.");
+}
+
+private fn read_plan(path: str, report: str) -> String throw FileError + BenchmarkError {
+    if !ends_with(path, ".gz") => return read_text(path)?;
+    let decoded = join(report, "plan-input.json");
+    let log = join(report, "gzip.stderr");
+    if launch(
+        executable("gzip")?,
+        ["-dc", "--", path],
+        {
+            stdout: decoded,
+            stderr: log,
+            ...
+        }
+    )?
+    != 0 =>
+        throw BenchmarkError::Failed(f"cannot read compressed plan: {log}");
+    let text = read_text(decoded)?;
+    remove(decoded)?;
+    return text;
+}
+
+private const fn owned(path: str, output: str) -> bool => starts_with(path, f"{output}/");
+
+private const fn output_path(path: str, before: str, output: str) -> String throw BenchmarkError {
+    let prefix = f"{before}/";
+    if !starts_with(path, prefix) {
+        if path == before || contains(path, prefix) =>
+            throw .Failed(f"expected a separate replay artifact path in '{path}'");
+        return path;
+    }
+    let relative = str::from_utf8_unchecked(
+        path.bytes.slice(prefix.byte_length(), path.byte_length())
+    );
+    let segments = f"/{relative}/";
+    if contains(segments, "//")
+        || contains(segments, "/../")
+        || contains(segments, "/./")
+        || contains(relative, "\\") =>
+        throw .Failed(f"invalid replay artifact path: {path}");
+    return join(output, relative);
+}
+
+private const fn option(args: [String], name: str) -> str {
+    var result: str = "";
+    for index in 0..args.length() - 1 {
+        if args[index] == name {
+            if !result.is_empty() => return "";
+            result = args[index + 1];
+        }
+    }
+    return result;
+}
+
+private fn action(
+    source: JSONValue,
+    phase: str,
+    before: str,
+    output: str,
+    root: str,
+    cxx: str,
+    &directories: HashSet<String>
+) -> Vector<String> throw FileError + BenchmarkError + JSONValueError {
+    var argv: Vector<String> = [];
+    for value in source.elements()? {
+        let argument = value.as_str()?;
+        let relocated = output_path(argument, before, output)?;
+        if owned(relocated, output) {
+            let directory = parent(relocated);
+            if directories.insert(&&directory) => create_directories(parent(relocated))?;
+        }
+        argv.push(&&relocated);
+    }
+
+    var valid = false;
+    if !argv.is_empty() {
+        match phase {
+            "pch" | "objects" => {
+                let input = option(argv, "-c");
+                let prefix = option(argv, "-include-pch");
+                let physical: String = if starts_with(input, "/") { input } else { join(
+                        root,
+                        input
+                    ) };
+                valid = argv[0] == cxx
+                    && owned(option(argv, "-o"), output)
+                    && owned(option(argv, "-MF"), output)
+                    && (prefix.is_empty() || owned(prefix, output))
+                    && !input.is_empty()
+                    && !owned(input, output)
+                    && status(physical)? == .File;
+            },
+            "archive" => {
+                valid = argv.length() >= 3
+                    && argv[0] == join(parent(cxx), "llvm-ar")
+                    && argv[1] == "rcs"
+                    && owned(argv[2], output);
+            },
+            "links" => {
+                valid = argv[0] == cxx && owned(option(argv, "-o"), output);
+            },
+            "verify" => { valid = argv.length() == 1 && owned(argv[0], output); },
+            _ => {},
+        }
+    }
+    if !valid => throw BenchmarkError::Failed(f"invalid {phase} command or replay file boundary");
+    return argv;
+}
+
+private const fn check_verification(arm: JSONValue) throw BenchmarkError + JSONValueError {
+    let links = arm.elements_at("links")?;
+    let verify = arm.elements_at("verify")?;
+    if links.length() != 2 || verify.length() != links.length() =>
+        throw BenchmarkError::Failed("expected two linked Hosting programs per arm");
+    for index in 0..links.length() {
+        let command = links[index].elements()?;
+        if verify[index].at(0)?.as_str()? != command.last().as_str()? =>
+            throw BenchmarkError::Failed("verification must execute each new link output");
+    }
+}
+
+private fn prepare_arm(
+    source: JSONValue,
+    name: str,
+    report: str,
+    root: str
+) -> JSONValue throw FileError + BenchmarkError + JSONValueError {
+    let cxx = native_driver(executable("carven")?)?;
+    let before = source.get_str("output")?;
+    if (!starts_with(before, "/") && before != "@output") || ends_with(before, "/") =>
+        throw BenchmarkError::Failed(f"invalid hosting replay arm '{name}'");
+    let output = join(report, name);
+    create_directories(join(output, "logs"))?;
+    var directories = HashSet<String>::new();
+    var arm = JSONValue::object();
+    arm.set("name", JSONValue::string(name))?;
+    arm.set("output", JSONValue::string(output))?;
+    arm.set("counts_by_product", source.get("counts_by_product")?)?;
+    for phase in ["pch", "objects", "archive", "links", "verify"] {
+        let commands = source.elements_at(phase)?;
+        var values = JSONValue::array();
+        for command in commands {
+            values.push(encode(action(command, phase, before, output, root, cxx, &directories)?)?)?;
+        }
+        arm.set(phase, &&values)?;
+    }
+    check_verification(arm)?;
+    return arm;
+}
+
+private fn verify_inputs(
+    plan: JSONValue,
+    path: str,
+    report: str,
+    root: str,
+) throw FileError + BenchmarkError + JSONValueError {
+    let digests = Digests::new(report)?;
+    for (_, observation) in plan.members_at("matched_observations")? {
+        let manifest = observation.get_str("native_manifest")?;
+        if digests.sha(manifest)? != observation.get_str("native_sha256")? =>
+            throw BenchmarkError::Failed(f"the frozen product manifest has changed: {manifest}");
+    }
+    if !plan.has("input_inventory")? => return;
+    let inventory = plan.get("input_inventory")?;
+    if inventory.get_str("name")? != "native-inputs.sha256" =>
+        throw BenchmarkError::Failed("expected the adjacent native-inputs.sha256 inventory");
+    let input = join(parent(path), "native-inputs.sha256");
+    if digests.sha(input)? != inventory.get_str("sha256")? =>
+        throw BenchmarkError::Failed(f"the frozen input inventory has changed: {input}");
+    let native = optional_tool("sha256sum");
+    let program = if native.is_empty() { executable("shasum")? } else { native };
+    let options: Vector<String> = if native.is_empty() { ["-a", "256", "-c", "--", input] }
+    else { ["-c", "--", input] };
+    let log = join(report, "native-inputs.log");
+    if launch(
+        program,
+        options,
+        {
+            directory: root,
+            stdout: log,
+            stderr: log
+        }
+    )? != 0 =>
+        throw BenchmarkError::Failed(f"the frozen native inputs differ. See {log}");
+}
+
+private fn wave(
+    root: str,
+    logs: str,
+    phase: str,
+    actions: [JSONValue],
+    jobs: usize
+) -> JSONValue throw BenchmarkError + JSONValueError {
+    let children = ProcessGroup::new();
+    var pending: Vector<usize> = [];
+    var position = 0usize;
+    let start = TimePoint::now();
+    try {
+        try {
+            while position < actions.length() || !pending.is_empty() {
+                while position < actions.length() && pending.length() < jobs {
+                    var argv: Vector<String> = ["-C", root];
+                    for arg in actions[position].elements()? {
+                        argv.push(arg.as_string()?);
+                    }
+                    children.spawn_to("/usr/bin/env", argv, join(logs, f"{phase}-{position}.log"))?;
+                    pending.push(position);
+                    position += 1;
+                }
+                let child = children.wait()?;
+                let index = pending.remove(child.index);
+                if child.status != 0 => throw BenchmarkError::Failed(
+                    f"{phase} action {index} exited {child.status}. See {logs}"
+                );
+            }
+        } catch {
+            _ => {
+                for _ in pending {
+                    children.wait()?;
+                }
+                rethrow;
+            },
+        }
+    } catch {
+        ProcessError(error) => throw BenchmarkError::Process(phase, error),
+    }
+    var result = JSONValue::object();
+    result.set("actions", JSONValue::unsigned_integer(position as u64))?;
+    result.set("nanoseconds", JSONValue::integer(elapsed_ns(start, logs)?))?;
+    return result;
+}
+
+private fn replay(
+    arm: JSONValue,
+    root: str,
+    jobs: usize
+) -> JSONValue throw FileError + BenchmarkError + JSONValueError {
+    let name = arm.get_str("name")?;
+    let output = arm.get_str("output")?;
+    let logs = join(output, "logs");
+    var phases = JSONValue::object();
+    println(f"{name}: {jobs} native jobs, {arm.elements_at("objects")?.length()} object actions");
+    let start = TimePoint::now();
+    for phase in native_phases {
+        phases.set(phase, wave(root, logs, phase, arm.elements_at(phase)?, jobs)?)?;
+    }
+    let elapsed = elapsed_ns(start, logs)?;
+    var result = JSONValue::object();
+    result.set("arm", JSONValue::string(name))?;
+    result.set("jobs", JSONValue::unsigned_integer(jobs as u64))?;
+    result.set("native_wall_nanoseconds", JSONValue::integer(elapsed))?;
+    result.set("phases", &&phases)?;
+    write_text_atomic(join(output, "native-phase.json"), result.to_json()?)?;
+
+    let programs = arm.elements_at("verify")?;
+    let inline = capture(programs[0].at(0)?.as_str()?, [], root, join(logs, "verify-0.log"))?;
+    let abi = capture(programs[1].at(0)?.as_str()?, [], root, join(logs, "verify-1.log"))?;
+    if inline != "carven: tests: 39 passed; 0 failed" || abi != "hosting: passed" =>
+        throw BenchmarkError::Failed(f"Hosting verification differs for {name}. See {logs}");
+    result.set("inline", JSONValue::string(inline))?;
+    result.set("abi", JSONValue::string(abi))?;
+    println(f"{name}: {elapsed} ns, 39 inline tests and Hosting ABI passed");
+    return result;
+}
+
+fn run_hosting_replay(project: str, args: [String]) throw FileError + BenchmarkError {
+    if args.length() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        usage();
+        return;
+    }
+    if args.is_empty() => throw BenchmarkError::Usage;
+    var check_only = false;
+    var reverse = false;
+    for option in args.slice(0, args.length() - 1) {
+        match option.as_str() {
+            "--check" if !check_only => { check_only = true; },
+            "--reverse" if !reverse => { reverse = true; },
+            _ => throw BenchmarkError::Usage,
+        }
+    }
+    let path = canonical(args.last())?;
+    let report = new_report(project, "hosting-replay")?;
+    let relocated = join(report, "native-plan.json");
+    try {
+        var plan = JSONValue::parse(read_plan(path, report)?)?;
+        let root = plan.get_string("cwd")?;
+        let jobs = plan.get_u64("jobs")? as usize;
+        let recorded = plan.get("arms")?;
+        let arms = recorded.elements()?;
+        if jobs == 0 || arms.length() != 2 || canonical(root)? != root =>
+            throw BenchmarkError::Failed(
+                "expected a physical project root, two replay arms and a positive job count"
+            );
+        verify_inputs(plan, path, report, root)?;
+        let first = arms[0].get_str("name")?;
+        let second = arms[1].get_str("name")?;
+        if !((first == "full" && second == "production-node")
+                || (first == "production-node" && second == "full")) =>
+            throw BenchmarkError::Failed("expected the full and production-node arms");
+        var prepared = JSONValue::array();
+        for index in 0..arms.length() {
+            let arm = arms[if reverse { 1usize - index } else { index }];
+            prepared.push(prepare_arm(arm, arm.get_str("name")?, report, root)?)?;
+        }
+        plan.set("arms", &&prepared)?;
+        write_text_atomic(relocated, plan.to_json()?)?;
+        println(f"Replay plan: {relocated}");
+        if check_only => return;
+        var results = JSONValue::array();
+        for arm in plan.elements_at("arms")? {
+            results.push(replay(arm, root, jobs)?)?;
+            write_text_atomic(join(report, "native-timing.json"), results.to_json()?)?;
+        }
+    } catch {
+        JSONParseError(error) => throw BenchmarkError::ParseEvidence(path, error),
+        JSONValueError(error) => throw BenchmarkError::Evidence(path, error),
+    }
+}

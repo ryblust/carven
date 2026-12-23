@@ -1,0 +1,270 @@
+import .tree using {
+    BindingTargetID,
+    BindingTargetKind,
+    ExprID,
+    ExpressionKind,
+    NumericContext,
+    PatternID,
+    PatternKind,
+    SourceStage,
+    Statement,
+    SyntaxFile,
+    SyntaxTypeID,
+    SyntaxTypeKind,
+}
+import frontend.lexing.interpolation using InterpolationView;
+import frontend.lexing.token using { Token, TokenKind }
+import frontend.lexing.unit using explicit_integer;
+import source.text using { CompileError, Span, byte_span, span_bytes, compile_error }
+import std::utf using ends_with;
+
+struct ParserState {
+    const_block_count: usize,
+    interpolation: InterpolationView,
+    output: SyntaxFile,
+    top_statements: Vector<Statement>,
+    position: usize,
+    depth: usize,
+    recovering: bool,
+    observe_missing: bool,
+    missing: Vector<Token>,
+    recovery_remaining: usize,
+    issues: Vector<CompileError>,
+}
+
+const fn current(tokens: [Token], state: ParserState) -> Token => tokens[state.position];
+
+const fn starts_named_initializers(tokens: [Token], position: usize) -> bool {
+    let kind = tokens[position].kind;
+    return kind == .Ellipsis || (kind == .Identifier && tokens[position + 1].kind == .Colon);
+}
+
+// Type parsing consumes angle tokens individually; operators join adjacent source bytes.
+const fn operation(tokens: [Token], state: ParserState) -> Token {
+    let first = current(tokens, state);
+    if first.kind != .Less && first.kind != .Greater => return first;
+    let second = tokens[state.position + 1];
+    if first.span.end != second.span.start => return first;
+    let kind = match first.kind {
+        .Less => match second.kind {
+            .Less => TokenKind::ShiftLeft,
+            .LessEqual => TokenKind::ShiftLeftEqual,
+            _ => first.kind,
+        },
+        .Greater => match second.kind {
+            .Greater => TokenKind::ShiftRight,
+            .GreaterEqual => TokenKind::ShiftRightEqual,
+            _ => first.kind,
+        },
+        _ => first.kind,
+    };
+    if kind == first.kind => return first;
+    return {
+        kind: kind,
+        span: {
+            start: first.span.start,
+            end: second.span.end
+        },
+    };
+}
+
+const fn take_operation(tokens: [Token], &state: ParserState, token: Token) {
+    let end = current(tokens, state).span.end as usize;
+    state.position += 1;
+    if end < token.span.end as usize => state.position += 1;
+}
+
+const fn follows_completion_name(tokens: [Token], state: ParserState) -> bool {
+    if !state.recovering || state.position == 0 => return false;
+    let previous = tokens[state.position - 1];
+    return previous.kind == .Identifier && previous.span.start == previous.span.end;
+}
+
+const fn expect(
+    tokens: [Token],
+    &state: ParserState,
+    kind: TokenKind,
+    message: str
+) -> Token throw CompileError {
+    let token = current(tokens, state);
+    if token.kind != kind {
+        // When the grammar expects a terminator at the completion cursor,
+        // keep the current statement and leave the following item to its parser.
+        if (kind == .Semicolon
+            || ((kind == .Greater || kind == .RightParen)
+                && (token.kind == .Semicolon || token.kind == .RightBrace)))
+            && follows_completion_name(tokens, state) =>
+            return {
+                kind: kind,
+                span: tokens[state.position - 1].span
+            };
+        if state.observe_missing {
+            // Only punctuation at a known insertion boundary has a concrete spelling.
+            let delimiter = match kind {
+                .RightBrace | .RightParen | .RightBracket | .Semicolon | .Greater => true,
+                _ => false,
+            };
+            if delimiter && (token.kind == .End || token.kind == .RightBrace) {
+                state.missing.push({
+                    kind: kind,
+                    span: {
+                        start: token.span.start,
+                        end: token.span.start
+                    },
+                });
+            }
+        }
+        throw compile_error(token.span, message);
+    }
+    state.position += 1;
+    return token;
+}
+
+const fn accept(tokens: [Token], &state: ParserState, kind: TokenKind) -> bool {
+    if current(tokens, state).kind != kind => return false;
+    state.position += 1;
+    return true;
+}
+
+const fn spelling(bytes: [u8], span: Span) -> String =>
+    String::from_utf8_unchecked(span_bytes(bytes, span));
+
+const fn component(bytes: [u8], tokens: [Token], &state: ParserState) -> String throw CompileError {
+    let token = current(tokens, state);
+    let valid = match token.kind {
+        .Identifier
+            | .Is
+            | .Fn
+            | .Let
+            | .Var
+            | .Const
+            | .Async
+            | .Await
+            | .Test
+            | .Return
+            | .Throw
+            | .Rethrow
+            | .If
+            | .Else
+            | .Match
+            | .Try
+            | .Catch
+            | .While
+            | .For
+            | .In
+            | .Break
+            | .Continue
+            | .Struct
+            | .Class
+            | .Enum
+            | .True
+            | .False
+            | .Nullptr
+            | .Import
+            | .Using
+            | .As
+            | .Private
+            | .Export => true,
+        _ => false,
+    };
+    if !valid => throw compile_error(token.span, "expected an identifier-shaped name");
+    state.position += 1;
+    return spelling(bytes, token.span);
+}
+
+const fn append_type(&state: ParserState, kind: SyntaxTypeKind, span: Span) -> SyntaxTypeID {
+    let id = SyntaxTypeID { index: state.output.types.length() };
+    state.output.types.push({
+        kind: kind,
+        span: span
+    });
+    return id;
+}
+
+// Children are already present in the syntax arena. Combine their summaries
+// once, even for a long left-associative chain.
+private const fn numeric_context(syntax: SyntaxFile, kind: ExpressionKind) -> NumericContext =>
+    match kind {
+        .Integer(text) if !explicit_integer(text) => .Integer,
+        .Floating(text) if !ends_with(text, "f32") && !ends_with(text, "f64") => .Floating,
+        .Group(id) | .Unary(.Minus, id) => syntax.expressions[id.index].numeric,
+        .Binary(.Plus | .Minus | .Star | .Slash | .Percent, left, right) => {
+            let a = syntax.expressions[left.index].numeric;
+            let b = syntax.expressions[right.index].numeric;
+            if a == .Fixed || b == .Fixed { .Fixed }
+            else if a == .Floating || b == .Floating { .Floating }
+            else { .Integer }
+        },
+        _ => .Fixed,
+    };
+
+const fn append_expression(&state: ParserState, &&kind: ExpressionKind, span: Span) -> ExprID {
+    let id = ExprID { index: state.output.expressions.length() };
+    let numeric = numeric_context(state.output, kind);
+    state.output.expressions.push({
+        numeric: numeric,
+        kind: &&kind,
+        span: span
+    });
+    return id;
+}
+
+const fn append_pattern(&state: ParserState, kind: PatternKind, span: Span) -> PatternID {
+    let id = PatternID { index: state.output.patterns.length() };
+    let name_span = match kind {
+        .Binding(name, _) => byte_span(span.end as usize - name.byte_length(), span.end as usize),
+        _ => Span {},
+    };
+    state.output.patterns.push({
+        kind: kind,
+        name_span: name_span,
+        span: span
+    });
+    return id;
+}
+
+const fn append_binding_target(
+    &state: ParserState,
+    kind: BindingTargetKind,
+    span: Span
+) -> BindingTargetID {
+    let id = BindingTargetID { index: state.output.binding_targets.length() };
+    state.output.binding_targets.push({
+        kind: kind,
+        span: span,
+    });
+    return id;
+}
+
+const fn reject_const_construct(tokens: [Token], state: ParserState) throw CompileError {
+    let token = current(tokens, state);
+    let next = tokens[state.position + 1];
+    match next.kind {
+        .LeftBrace | .Text => throw compile_error(
+            token.span,
+            "const blocks cannot have visibility modifiers"
+        ),
+        .Test => throw compile_error(
+            token.span,
+            "test declarations are only allowed at module scope"
+        ),
+        _ => {},
+    }
+}
+
+const fn source_stage(tokens: [Token], &state: ParserState) -> SourceStage =>
+    if accept(tokens, &state, .Const) { .Static } else { .Runtime };
+
+const fn starts_test(tokens: [Token], state: ParserState) -> bool {
+    var position = state.position;
+    while tokens[position].kind == .Const || tokens[position].kind == .Async {
+        position += 1;
+    }
+    return tokens[position].kind == .Test;
+}
+
+const fn update(kind: TokenKind) -> bool =>
+    match kind {
+        .PlusPlus | .MinusMinus => true,
+        _ => false,
+    };

@@ -1,0 +1,2 @@
+const factor = 2;
+fn scaled() -> i32 => factor * 3;

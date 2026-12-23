@@ -1,0 +1,77 @@
+import std::time using { TimePoint, TimeRangeError, microseconds, milliseconds, seconds }
+
+const test "Time conversion accepts exact limits and rejects overflowing magnitudes" {
+    for sign in [-1i64, 1i64] {
+        try {
+            check(microseconds(sign * 9223372036854775)?.nanoseconds == sign * 9223372036854775000);
+            check(milliseconds(sign * 9223372036854)?.nanoseconds == sign * 9223372036854000000);
+            check(seconds(sign * 9223372036)?.nanoseconds == sign * 9223372036000000000);
+        } catch {
+            TimeRangeError(_) => fail("representable durations must succeed"),
+        }
+        try {
+            microseconds(sign * 9223372036854776)?;
+            fail("microseconds overflow");
+        } catch {
+            TimeRangeError(_) => {},
+        }
+        try {
+            milliseconds(sign * 9223372036855)?;
+            fail("milliseconds overflow");
+        } catch {
+            TimeRangeError(_) => {},
+        }
+        try {
+            seconds(sign * 9223372037)?;
+            fail("seconds overflow");
+        } catch {
+            TimeRangeError(_) => {},
+        }
+    }
+}
+
+test "Time: stored point differences check both signed boundaries" {
+    let current = TimePoint::now();
+    try {
+        // Normalize to a negative point without observing the clock epoch.
+        let lower = try {
+            current.shifted(-9223372036854775808ns)?
+        } catch {
+            TimeRangeError(_) => current
+        };
+        let upper = lower.shifted(9223372036854775807ns)?;
+        check(upper.duration_since(lower)?.nanoseconds == 9223372036854775807i64);
+        check(lower.duration_since(upper)?.nanoseconds == -9223372036854775807i64);
+        let minimum_upper = upper.shifted(1ns)?;
+        check(lower.duration_since(minimum_upper)?.nanoseconds == -9223372036854775808i64);
+
+        let positive_overflow = try {
+            let _ = minimum_upper.duration_since(lower)?;
+            false
+        } catch {
+            TimeRangeError(_) => true
+        };
+        check(positive_overflow);
+    } catch {
+        TimeRangeError(_) => fail("representable boundary shifts and differences must succeed"),
+    }
+}
+
+test "Time: time point arithmetic rejects positive and negative overflow" {
+    let current = TimePoint::now();
+    var rejected = 0;
+    try {
+        let first = current.shifted(9223372036854775807ns)?;
+        let second = first.shifted(9223372036854775807ns)?;
+        let _ = second.shifted(9223372036854775807ns)?;
+    } catch {
+        TimeRangeError(_) => { ++rejected; },
+    }
+    try {
+        let first = current.shifted(-9223372036854775808ns)?;
+        let _ = first.shifted(-9223372036854775808ns)?;
+    } catch {
+        TimeRangeError(_) => { ++rejected; },
+    }
+    check(rejected == 2);
+}

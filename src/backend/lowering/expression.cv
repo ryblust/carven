@@ -1,0 +1,623 @@
+import .delivery using {
+    aggregate_transfer,
+    copies_element,
+    copies_exact_value,
+    readonly_storage,
+    reads_conversion,
+    scalar_data,
+    snapshot_data
+}
+import .operand using {
+    OperandStorage,
+    immediate_literal,
+    plan_record,
+    predicate_read,
+    source_position,
+    tuple_transfers,
+}
+import .record using { RecordConstruction }
+import .tree using FunctionTree;
+import backend.target.plan using {
+    TargetPlanView,
+    TargetSymbol,
+    call_name,
+    function_namespace,
+    name_spelling,
+    output_name,
+    symbol_name,
+    type_ref,
+}
+import backend.target.tree using {
+    TargetBinaryOperator,
+    TargetExprID,
+    TargetOptionalExpr,
+    TargetScopeID,
+    TargetSequenceID,
+}
+import output.capture using PrintMode;
+import semantic.body.operand using delivery;
+import semantic.program.model using {
+    CheckedExpression,
+    CheckedInitializer,
+    CheckedOperand,
+    CheckedProgramView,
+    FunctionID,
+    ValueID,
+}
+import semantic.type.canonical using { BinaryOperation, Intrinsic, TypeID }
+import source.text using Span;
+
+// Select the same integer ABI as the compatibility emitter. The target tree
+// contains the chosen call; serialization does not reinterpret arithmetic.
+private const fn integer_operation(operation: BinaryOperation) -> (TargetSymbol, bool) =>
+    match operation {
+        .Add => (.IntegerAdd, false),
+        .Subtract => (.IntegerSubtract, false),
+        .Multiply => (.IntegerMultiply, false),
+        .Divide => (.IntegerDivide, true),
+        .Remainder => (.IntegerRemainder, true),
+        .ShiftLeft => (.IntegerLeftShift, true),
+        .ShiftRight => (.IntegerRightShift, true),
+        _ => {
+            assert(false, "this integer operation has a runtime implementation");
+        },
+    };
+
+// Translate one checked expression after its operands have been materialized.
+// This stage selects target operators and records calls, without scheduling
+// evaluation or changing the lifetime of a source storage slot.
+class Expressions {
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    function: FunctionID,
+    native_fragments: bool,
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+
+    const fn new(
+        program: CheckedProgramView,
+        plan: TargetPlanView,
+        function: FunctionID,
+        native_fragments: bool,
+        expressions: [CheckedExpression<TypeID, Vector<TypeID>>]
+    ) -> Expressions => {
+        program: program,
+        plan: plan,
+        function: function,
+        native_fragments: native_fragments,
+        expressions: expressions,
+    };
+
+    const fn hosted_records(self) -> [bool] => self.plan.hosted_records;
+
+    private const fn emit_call(
+        self,
+        &tree: FunctionTree,
+        scope: TargetScopeID,
+        name: TargetExprID,
+        &&arguments: Vector<TargetExprID>
+    ) -> TargetExprID => tree.expression(scope, .Call(name, &&arguments));
+
+    const fn function_call(
+        self,
+        &tree: FunctionTree,
+        scope: TargetScopeID,
+        function: FunctionID,
+        &&arguments: Vector<TargetExprID>
+    ) -> TargetExprID {
+        let owner = name_spelling(self.plan, function_namespace(self.plan, self.function));
+        let callee = call_name(self.plan, owner, function, tree.binding_names());
+        let name = tree.expression(scope, .Name(callee));
+        tree.record_call(function);
+        return self.emit_call(&tree, scope, name, &&arguments);
+    }
+
+    private const fn runtime_call(
+        self,
+        &tree: FunctionTree,
+        scope: TargetScopeID,
+        symbol: TargetSymbol,
+        &&arguments: Vector<TargetExprID>
+    ) -> TargetExprID {
+        let name = tree.expression(scope, .Name(symbol_name(self.plan, symbol)));
+        return self.emit_call(&tree, scope, name, &&arguments);
+    }
+
+    const fn binary(
+        self,
+        &tree: FunctionTree,
+        scope: TargetScopeID,
+        type: TypeID,
+        operation: BinaryOperation,
+        left: TargetExprID,
+        right: TargetExprID,
+        span: Span
+    ) -> TargetExprID {
+        match operation {
+            .Add | .Subtract | .Multiply | .Divide | .Remainder | .ShiftLeft | .ShiftRight => {
+                let helper = integer_operation(operation);
+                var arguments: Vector<TargetExprID> = [left, right];
+                if helper.1 => arguments.push(tree.expression(scope, .SourceSite(span)));
+                return self.runtime_call(&tree, scope, helper.0, &&arguments);
+            },
+            .Equal | .NotEqual => {
+                let equal = tree.expression(scope, .Equal(left, right));
+                return if operation == .Equal {
+                    equal
+                } else {
+                    tree.expression(scope, .Not(equal))
+                };
+            },
+            .And | .Or => {
+                assert(false, "logical operands are prepared in conditional scopes");
+            },
+            _ => {},
+        }
+        let selected: TargetBinaryOperator = match operation {
+            .Less => .Less,
+            .LessEqual => .LessEqual,
+            .Greater => .Greater,
+            .GreaterEqual => .GreaterEqual,
+            .BitAnd => .BitAnd,
+            .BitOr => .BitOr,
+            .BitXor => .BitXor,
+            _ => {
+                assert(false, "the remaining scalar operation selects a C++ operator");
+            },
+        };
+        let result = tree.expression(scope, .Binary(selected, left, right));
+        // C++ promotes narrow bitwise operands. Restore the checked result type
+        // before an auto local or a later runtime helper observes the value.
+        return match selected {
+            .BitAnd | .BitOr | .BitXor => tree.expression(scope, .Cast(type_ref(type), result)),
+            _ => result,
+        };
+    }
+
+    private const fn intrinsic(
+        self,
+        &tree: FunctionTree,
+        operands: OperandStorage,
+        scope: TargetScopeID,
+        type: TypeID,
+        operation: Intrinsic,
+        arguments: [ValueID]
+    ) -> TargetExprID {
+        var values: Vector<TargetExprID> = [];
+        // These runtime methods observe the operand or modify its receiver in place.
+        for argument in arguments {
+            let operand = self.expressions[argument.index].value_type;
+            let observes = match operation {
+                .StringFromStr
+                    | .StringAppend
+                    | .SequenceLength
+                    | .StringByteLength
+                    | .SequenceIsEmpty =>
+                    snapshot_data(self.program, operand),
+                _ => false,
+            };
+            values.push(
+                if observes {
+                    operands.copy(&tree, scope, argument)
+                } else { operands.read(&tree, scope, argument) }
+            );
+        }
+        return match operation {
+            .StringNew => tree.expression(scope, .Construct(type_ref(type), [])),
+            .StringFromStr => tree.expression(
+                scope,
+                .StaticCall(type_ref(type), "from_str", &&values)
+            ),
+            .StringAsStr => tree.expression(scope, .Method(values[0], "as_str", [])),
+            .StringClear => tree.expression(scope, .Method(values[0], "clear", [])),
+            .SequenceLength | .StringByteLength | .SequenceIsEmpty => tree.expression(
+                scope,
+                .Method(
+                    values[0],
+                    if operation == .SequenceIsEmpty {
+                        "empty"
+                    } else {
+                        "size"
+                    },
+                    []
+                )
+            ),
+            .StringAppend => {
+                var text = values[1];
+                match self.program.types[
+                    self.expressions[arguments[1].index].value_type.index
+                ].kind {
+                    .Builtin(.String) => {
+                        text = tree.expression(scope, .Method(text, "as_str", []));
+                    },
+                    _ => {},
+                }
+                tree.expression(scope, .Method(values[0], "append", [text]))
+            },
+            _ => {
+                assert(false, "the dispatch predicate selects implemented target intrinsics");
+            },
+        };
+    }
+
+    // Read a predicate at its use site without preparing a separate sequence.
+    // A prepared value can carry a snapshot from an earlier evaluation point.
+    const fn immediate_read(
+        self,
+        &tree: FunctionTree,
+        operands: OperandStorage,
+        scope: TargetScopeID,
+        id: ValueID
+    ) -> TargetOptionalExpr {
+        if operands.has_value(id) => return .Absent;
+        match predicate_read(self.program, self.expressions, id) {
+            .Local(binding) => return .Present(operands.binding_value(&tree, scope, binding)),
+            .Literal => return .Present(self.lower(&tree, operands, scope, id)),
+            .Compare(operation, left, right) => {
+                let value = addressof(self.expressions[id.index]);
+                let first = self.immediate_read(&tree, operands, scope, left);
+                let second = self.immediate_read(&tree, operands, scope, right);
+                return match (first, second) {
+                    (.Present(a), .Present(b)) => .Present(
+                        self.binary(&tree, scope, value->value_type, operation, a, b, value->span)
+                    ),
+                    _ => .Absent,
+                };
+            },
+            .Negate(operand) => return match self.immediate_read(&tree, operands, scope, operand) {
+                .Present(read) => .Present(tree.expression(scope, .Not(read))),
+                .Absent => .Absent,
+            },
+            .Field(base, field) => {
+                let type = self.expressions[base.index].value_type;
+                return match self.immediate_read(&tree, operands, scope, base) {
+                    .Present(read) => .Present(
+                        tree.expression(scope, .Field(read, type_ref(type), field))
+                    ),
+                    .Absent => .Absent,
+                };
+            },
+            .Statements => return .Absent,
+        }
+    }
+
+    // Only independent inputs may be read at the final aggregate construction.
+    private const fn direct_element(
+        self,
+        operands: OperandStorage,
+        id: ValueID,
+        type: TypeID
+    ) -> bool {
+        let source = addressof(self.expressions[id.index]);
+        if operands.has_value(id)
+            || source->value_type.index != type.index
+            || !source->exits.normal
+            || !source->pending.is_empty()
+            || !source->temporary_backings.is_empty() =>
+            return false;
+        return match source->kind {
+            .Local(_) => snapshot_data(self.program, type),
+            _ => immediate_literal(self.program.types, *source),
+        };
+    }
+
+    const fn direct_sequence(
+        self,
+        &tree: FunctionTree,
+        operands: OperandStorage,
+        scope: TargetScopeID,
+        type: TypeID,
+        elements: [ValueID]
+    ) -> TargetOptionalExpr {
+        if self.native_fragments => return .Absent;
+        let transfers = match self.program.types[type.index].kind {
+            .Tuple(fields) => tuple_transfers(
+                self.program,
+                self.expressions,
+                elements,
+                fields,
+                false
+            ),
+            _ => [],
+        };
+        if !transfers.is_empty() {
+            for index in 0..elements.length() {
+                if operands.has_value(elements[index])
+                    || operands.has_value(transfers[index].value) =>
+                    return .Absent;
+            }
+            var values = Vector<TargetExprID>::with_capacity(elements.length());
+            for transfer in transfers {
+                let value = self.lower(&tree, operands, scope, transfer.value);
+                values.push(
+                    if transfer.use == .Take { tree.expression(scope, .Move(value)) }
+                    else { value }
+                );
+            }
+            return .Present(tree.expression(scope, .Construct(type_ref(type), &&values)));
+        }
+        for index in 0..elements.length() {
+            let direct = match self.program.types[type.index].kind {
+                .Tuple(types) => self.direct_element(operands, elements[index], types[index]),
+                .Array(element, _) => self.direct_element(operands, elements[index], element),
+                _ => false,
+            };
+            if !direct => return .Absent;
+        }
+        var values = Vector<TargetExprID>::with_capacity(elements.length());
+        for element in elements {
+            values.push(self.lower(&tree, operands, scope, element));
+        }
+        return .Present(tree.expression(scope, .Construct(type_ref(type), &&values)));
+    }
+
+    const fn record_plan(self, id: ValueID, inputs: [CheckedInitializer]) -> RecordConstruction {
+        let index = match self.program.types[self.expressions[id.index].value_type.index].kind {
+            .Record(record) => record,
+            _ => {
+                assert(false, "checked construction has a record type");
+            },
+        };
+        return plan_record(
+            self.program,
+            self.plan.hosted_records,
+            self.expressions,
+            index,
+            inputs,
+            self.native_fragments
+        );
+    }
+
+    const fn braced_record(self, operands: OperandStorage, plan: RecordConstruction) -> bool {
+        match plan.form {
+            .Braced => return true,
+            .Prepared => return false,
+            .Backend => {},
+        }
+        if self.native_fragments || !plan.order.is_empty() => return false;
+        for input in plan.inputs {
+            if !self.direct_element(operands, input.value, plan.fields[input.field].value_type) =>
+                return false;
+        }
+        return true;
+    }
+
+    const fn construct_record(
+        self,
+        &tree: FunctionTree,
+        operands: OperandStorage,
+        scope: TargetScopeID,
+        type: TypeID,
+        plan: RecordConstruction,
+        braced: bool
+    ) -> TargetExprID {
+        var fields = Vector<TargetExprID>::with_capacity(plan.fields.length());
+        for index in 0..plan.fields.length() {
+            let value = plan.inputs[source_position(plan, index)].value;
+            let field = plan.fields[index].value_type;
+            let input: CheckedOperand = if braced && !operands.has_value(value) {
+                aggregate_transfer(self.program, self.expressions, value, field)
+            } else { {
+                    value: value,
+                    use: .Value
+                } };
+            let stored = if !braced || operands.has_value(input.value) {
+                let source = self.expressions[input.value.index].value_type;
+                if !self.native_fragments && copies_exact_value(self.program, source, field) {
+                    operands.copy(&tree, scope, input.value)
+                } else { operands.value(&tree, scope, input.value) }
+            } else {
+                let raw = self.lower(&tree, operands, scope, input.value);
+                if input.use == .Take { tree.expression(scope, .Move(raw)) } else { raw }
+            };
+            fields.push(stored);
+        }
+        return tree.expression(scope, .Construct(type_ref(type), &&fields));
+    }
+
+    private const fn element(
+        self,
+        &tree: FunctionTree,
+        operands: OperandStorage,
+        scope: TargetScopeID,
+        container: TypeID,
+        value: ValueID
+    ) -> TargetExprID =>
+        if copies_element(self.program, container, self.expressions[value.index].value_type) {
+            operands.copy(&tree, scope, value)
+        } else { operands.value(&tree, scope, value) };
+
+    const fn lower(
+        self,
+        &tree: FunctionTree,
+        operands: OperandStorage,
+        scope: TargetScopeID,
+        id: ValueID
+    ) -> TargetExprID {
+        let expression = self.expressions[id.index];
+        return match expression.kind {
+            .Default => tree.expression(scope, .Construct(type_ref(expression.value_type), [])),
+            .Null => {
+                let null = tree.expression(scope, .Null);
+                tree.expression(scope, .Cast(type_ref(expression.value_type), null))
+            },
+            .Integer(number) => {
+                let value = tree.expression(scope, .Integer(number));
+                tree.expression(scope, .Cast(type_ref(expression.value_type), value))
+            },
+            .Floating(bits) => {
+                let single = match self.program.types[expression.value_type.index].kind {
+                    .Builtin(.F32) => true,
+                    _ => false,
+                };
+                tree.expression(scope, .Floating(single, bits))
+            },
+            .Character(character) => {
+                let value = tree.expression(scope, .Integer((character as u32) as u64));
+                tree.expression(scope, .Cast(type_ref(expression.value_type), value))
+            },
+            .Boolean(value) => tree.expression(scope, .Boolean(value)),
+            .Text(contents) => {
+                let value = tree.expression(scope, .TextView(contents as String));
+                match self.program.types[expression.value_type.index].kind {
+                    .Builtin(.String) => tree.expression(
+                        scope,
+                        .StaticCall(type_ref(expression.value_type), "from_str", [value])
+                    ),
+                    _ => value,
+                }
+            },
+            .Local(binding) => operands.binding_value(&tree, scope, binding),
+            .Unary(operation, operand) => {
+                let type = self.expressions[operand.index].value_type;
+                let value = if reads_conversion(self.program, type, type) {
+                    operands.copy(&tree, scope, operand)
+                } else { operands.read(&tree, scope, operand) };
+                match operation {
+                    .Negate => self.runtime_call(&tree, scope, .IntegerNegate, [value]),
+                    .Not => tree.expression(scope, .Not(value)),
+                    .BitNot => {
+                        let result = tree.expression(scope, .BitNot(value));
+                        tree.expression(scope, .Cast(type_ref(expression.value_type), result))
+                    },
+                }
+            },
+            .Binary(operation, left, right) => {
+                let first = operands.copy(&tree, scope, left);
+                let second = operands.copy(&tree, scope, right);
+                self.binary(
+                    &tree,
+                    scope,
+                    expression.value_type,
+                    operation,
+                    first,
+                    second,
+                    expression.span
+                )
+            },
+            .Cast(operand, kind) => {
+                let source = self.expressions[operand.index].value_type;
+                let value = if kind == .Explicit
+                    && reads_conversion(self.program, source, expression.value_type)
+                {
+                    operands.copy(&tree, scope, operand)
+                } else { operands.value(&tree, scope, operand) };
+                match kind {
+                    .Explicit => tree.expression(
+                        scope,
+                        .Cast(type_ref(expression.value_type), value)
+                    ),
+                    .FloatToInteger => tree.expression(
+                        scope,
+                        .FloatToInteger(type_ref(expression.value_type), value, expression.span)
+                    ),
+                    .Contextual => tree.expression(
+                        scope,
+                        .Construct(type_ref(expression.value_type), [value])
+                    ),
+                }
+            },
+            .Field(base, field) => {
+                let type = self.expressions[base.index].value_type;
+                let value = if !expression.has_place
+                    && !self.native_fragments
+                    && snapshot_data(self.program, type)
+                {
+                    operands.copy(&tree, scope, base)
+                } else { operands.value(&tree, scope, base) };
+                tree.expression(scope, .Field(value, type_ref(type), field))
+            },
+            .Tuple(elements) => {
+                let fields = match self.program.types[expression.value_type.index].kind {
+                    .Tuple(types) => types,
+                    _ => {
+                        assert(false, "tuple construction has a tuple type");
+                    },
+                };
+                var values = Vector<TargetExprID>::with_capacity(elements.length());
+                for index in 0..elements.length() {
+                    let element = elements[index];
+                    values.push(
+                        if !self.native_fragments
+                            && copies_exact_value(
+                                self.program,
+                                self.expressions[element.index].value_type,
+                                fields[index]
+                            )
+                        {
+                            operands.copy(&tree, scope, element)
+                        } else { operands.value(&tree, scope, element) }
+                    );
+                }
+                tree.expression(scope, .Construct(type_ref(expression.value_type), &&values))
+            },
+            .Array(elements) => {
+                var values = Vector<TargetExprID>::with_capacity(elements.length());
+                for element in elements {
+                    values.push(
+                        self.element(&tree, operands, scope, expression.value_type, element)
+                    );
+                }
+                tree.expression(scope, .Construct(type_ref(expression.value_type), &&values))
+            },
+            .Range(first, last, inclusive) => {
+                let begin = self.element(&tree, operands, scope, expression.value_type, first);
+                let end = self.element(&tree, operands, scope, expression.value_type, last);
+                let closed = tree.expression(scope, .Boolean(inclusive));
+                tree.expression(
+                    scope,
+                    .Construct(type_ref(expression.value_type), [begin, end, closed])
+                )
+            },
+            .Intrinsic(operation, arguments) => self.intrinsic(
+                &tree,
+                operands,
+                scope,
+                expression.value_type,
+                operation,
+                arguments
+            ),
+            _ => {
+                assert(false, "the dispatch predicate selects implemented target values");
+            },
+        };
+    }
+
+    const fn print(
+        self,
+        &tree: FunctionTree,
+        operands: OperandStorage,
+        sequence: TargetSequenceID,
+        arguments: [ValueID],
+        mode: PrintMode
+    ) {
+        let scope = tree.scope(sequence);
+        let output = tree.expression(scope, .Name(output_name(self.plan, mode.stream)));
+        for index in 0..arguments.length() {
+            if index != 0 => self.character(&tree, sequence, output, 0x20);
+            let show = tree.expression(scope, .Name(symbol_name(self.plan, .Show)));
+            let argument = arguments[index];
+            let value = if !self.native_fragments
+                && readonly_storage(self.program, self.expressions[argument.index].value_type)
+            {
+                operands.copy(&tree, scope, argument)
+            } else { operands.value(&tree, scope, argument) };
+            let call = self.emit_call(&tree, scope, show, [output, value]);
+            tree.statement(sequence, .DiscardResult(call));
+        }
+        if mode.newline => self.character(&tree, sequence, output, 0x0a);
+    }
+
+    private const fn character(
+        self,
+        &tree: FunctionTree,
+        sequence: TargetSequenceID,
+        output: TargetExprID,
+        character: u64
+    ) {
+        let scope = tree.scope(sequence);
+        let name = tree.expression(scope, .Name(symbol_name(self.plan, .PutCharacter)));
+        let value = tree.expression(scope, .Integer(character));
+        let call = self.emit_call(&tree, scope, name, [value, output]);
+        tree.statement(sequence, .DiscardResult(call));
+    }
+}

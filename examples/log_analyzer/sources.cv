@@ -1,0 +1,87 @@
+import std::async using { checkpoint, when_all }
+import std::fs using { FileError, FileReader }
+import std::io using { InputTooLarge, StdinError, stdin }
+import std::simd.bytes using equal_bytes;
+
+enum Source {
+    Sample(String),
+    File(String),
+    Stdin
+}
+
+enum InputError {
+    File(FileError),
+    FileTooLarge(String, usize),
+    Stdin(StdinError),
+    StdinTooLarge(InputTooLarge)
+}
+
+private const input_limit: usize = 16 * 1024 * 1024;
+
+// Awaiting the pair starts both reads and delivers results in argument order.
+const fn read_sources(&&application: Source, &&gateway: Source) =>
+    when_all(read(&&application, input_limit), read(&&gateway, input_limit));
+
+private const async fn read(&&source: Source, limit: usize) -> Vector<u8> throw InputError {
+    try {
+        match source {
+            .Sample(text) => return Vector<u8>::from_slice(text.bytes),
+            .Stdin => return await stdin().read_all(limit)?,
+            .File(path) => {
+                let file = FileReader::open(path)?;
+                var bytes: Vector<u8> = [];
+                while {
+                    match file.read(64 * 1024)? {
+                        .End => break,
+                        .Data(chunk) => {
+                            if chunk.length() > limit - bytes.length() =>
+                                throw .FileTooLarge(path, limit);
+                            bytes.append(chunk);
+                        },
+                    }
+                    await checkpoint();
+                }
+                file.close()?;
+                return bytes;
+            },
+        }
+    } catch {
+        FileError(error) => throw .File(error),
+        StdinError(error) => throw .Stdin(error),
+        InputTooLarge(error) => throw .StdinTooLarge(error),
+    }
+}
+
+const async test "Log sources: in-memory reads preserve argument order before runtime" {
+    try {
+        let pending = read_sources(.Sample("app"), .Sample("gateway"));
+        let (first, second) = await pending?;
+        check(equal_bytes(first, "app".bytes) && equal_bytes(second, "gateway".bytes));
+    } catch {
+        _ => fail("sample reads should not need a file or stdin"),
+    }
+}
+
+async test "Log sources: a file open failure is delivered when the pair is awaited" {
+    let application = Source::Sample("INFO 30 valid");
+    let gateway = Source::File("");
+    let pending = read_sources(&&application, &&gateway);
+    try {
+        let _ = await pending?;
+        fail("expected a file open failure");
+    } catch {
+        InputError(.File(error)) => check(error.operation == .Open && error.path.is_empty()),
+        _ => fail("expected the file open error"),
+    }
+}
+
+async test "Log sources: a file exceeding the byte limit reports its path and limit" {
+    let path = "log_analyzer/samples/application.log";
+    try {
+        let _ = await read(Source::File(path), 1)?;
+        fail("expected an input limit failure");
+    } catch {
+        InputError(.FileTooLarge(name, limit)) => check(name == path && limit == 1),
+        _ => fail("expected the file size error"),
+    }
+}

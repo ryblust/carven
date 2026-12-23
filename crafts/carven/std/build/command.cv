@@ -1,0 +1,62 @@
+import std::build using BuildProfile;
+import std::collections using { Lookup, StaticIndex }
+
+export enum CommandMode {
+    Build,
+    Run,
+    Test,
+    Query,
+    Clean,
+}
+
+export struct ProjectCommand {
+    name: str,
+    mode: CommandMode,
+    description: str,
+}
+
+export const project_commands: [ProjectCommand] = [
+    { "build", .Build, "Build the project or one of its targets." },
+    { "clean", .Clean, "Remove build products and caches owned by the project." },
+    { "run", .Run, "Run a project target or a standalone file." },
+    { "test", .Test, "Run project tests or the tests in a file." },
+    { "query", .Query, "Print the project build plan as JSON." },
+];
+
+private const project_index = StaticIndex<str>::new(
+    const for command in project_commands => command.name
+);
+
+export const fn find_project_command(name: str) -> Lookup<ProjectCommand> =>
+    match project_index.find(name) {
+        .Found(index) => .Found(project_commands[index]),
+        .Missing => .Missing,
+    };
+
+export const fn is_project_command(name: str) -> bool => project_index.contains(name);
+
+export enum ProfileSelection {
+    Project,
+    Override(BuildProfile),
+}
+
+export struct Command {
+    mode: CommandMode,
+    profile: ProfileSelection,
+    target: String,
+    group: String,
+    arguments: Vector<String>,
+    // Zero selects automatic parallelism.
+    jobs: usize,
+    timings: bool,
+    sources: bool,
+}
+
+export const fn select_profile(
+    selection: ProfileSelection,
+    fallback: BuildProfile
+) -> BuildProfile =>
+    match selection {
+        .Project => fallback,
+        .Override(profile) => profile,
+    };

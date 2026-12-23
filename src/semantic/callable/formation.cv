@@ -1,0 +1,335 @@
+import .async using { require_async_input, require_async_result }
+import .check using bind_parameters;
+import .contracts using {
+    callable_state,
+    definition_source,
+    lexical_owner,
+    module_entry,
+    require_signature
+}
+import .equations using { require_preparation, selected_effects }
+import .instances using keyable_static_type;
+import project.model using ParsedModule;
+import semantic.body.context using { BodyInput, BodyState, body_state }
+import semantic.constant.initialization using module_type_input;
+import semantic.failure.closed using require_failure_type;
+import semantic.program.access using {
+    ConflictSet,
+    MutationEffect,
+    WriteBorrowEffect,
+    ReturnedBorrow,
+}
+import semantic.program.catalog using {
+    Catalog,
+    CatalogView,
+    application_is_rigid,
+    catalog_view,
+    result_binding,
+    builtin,
+    function_source_index,
+    plain_application,
+    require_callable
+}
+import semantic.program.closures using closure_source;
+import semantic.program.model using {
+    AnalysisError,
+    CallableHead,
+    CallableID,
+    ConstructionRequest,
+    FunctionApplication,
+    ParameterContract,
+    StaticValues,
+}
+import semantic.type.canonical using { TypeArgument, TypeID }
+import semantic.type.contents using has;
+import semantic.type.formation using { form_type, normalize_failures }
+import semantic.type.forms using FailureDemand;
+import semantic.type.graph using lift_arguments;
+import source.text using { CompileError, Span, compile_error }
+
+// Source lookup may reuse an equivalent application whose recipes remain Bound.
+// Retain closed meaning independently of that source application's spelling.
+private const fn form_application(
+    input: BodyInput,
+    callable: CallableID,
+    span: Span,
+    &state: BodyState
+) -> FunctionApplication throw CompileError + ConstructionRequest {
+    if application_is_rigid(input.catalog, callable) =>
+        throw compile_error(span, "execution requires a fully substituted callable application");
+    let key = input.catalog.callable_applications[callable.index];
+    let owner = match key.owner {
+        .Module => key.owner,
+        .Type(type) => .Type(.Concrete(form_type(input, type, .Identity, .Closed, span, &state)?)),
+    };
+    var arguments: Vector<TypeArgument> = [];
+    for argument in key.arguments {
+        arguments.push(
+            match argument {
+                .Type(type) => .Type(form_type(input, type, .Identity, .Closed, span, &state)?),
+                .Failures(reference) => .Failures(
+                    normalize_failures(input, [reference], .Closed, &state)?
+                ),
+            }
+        );
+    }
+    return match owner {
+        .Module => .Module(&&arguments),
+        .Type(.Concrete(type)) => .Type(type, &&arguments),
+        .Type(.Bound(_)) => {
+            assert(false, "an execution owner has its closed type");
+        },
+    };
+}
+
+private const fn select_application(
+    catalog: CatalogView,
+    callable: CallableID,
+    application: FunctionApplication
+) -> CallableID throw ConstructionRequest {
+    let definition = catalog.callable_applications[callable.index].definition;
+    return match application {
+        .Module(arguments) => require_callable(
+            catalog,
+            {
+                definition: definition,
+                owner: .Module,
+                arguments: lift_arguments(catalog.type_forms, arguments)?,
+            },
+            .Identity
+        )?,
+        .Type(owner, arguments) => require_callable(
+            catalog,
+            {
+                definition: definition,
+                owner: .Type(.Concrete(owner)),
+                arguments: lift_arguments(catalog.type_forms, arguments)?,
+            },
+            .Identity
+        )?,
+        .Unformed => {
+            assert(false, "execution selection forms its application first");
+        },
+    };
+}
+
+const fn execution_callable(
+    input: BodyInput,
+    callable: CallableID,
+    span: Span,
+    &state: BodyState
+) -> CallableID throw CompileError + ConstructionRequest {
+    // An argument-free module key has no types or failures to normalize.
+    // Registration already gives this exact definition its only such key.
+    if plain_application(input.catalog.callable_applications[callable.index]) => return callable;
+    let application = form_application(input, callable, span, &state)?;
+    return select_application(input.catalog, callable, application)?;
+}
+
+// Reuse this callable environment for selection and publication. Instance body
+// environments would give source array extents different static-root identities.
+const fn function_application(
+    modules: [ParsedModule],
+    catalog: Catalog,
+    callable: CallableID,
+    values: StaticValues
+) -> FunctionApplication throw CompileError + ConstructionRequest {
+    if plain_application(catalog.output.callable_applications[callable.index]) =>
+        return .Module([]);
+    let view = catalog_view(catalog);
+    let definition = view.callables[callable.index].definition;
+    let location = definition_source(view.declarations, definition);
+    var input = module_type_input(modules, view, location.source, values);
+    input.lexical = lexical_owner(view.declarations, definition);
+    input.environment = .Callable(callable);
+    var state = body_state(true);
+    return form_application(input, callable, location.span, &state)?;
+}
+
+private const fn selected_execution(
+    modules: [ParsedModule],
+    catalog: Catalog,
+    callable: CallableID,
+    values: StaticValues
+) -> CallableID throw CompileError + ConstructionRequest {
+    let application = function_application(modules, catalog, callable, values)?;
+    return select_application(catalog_view(catalog), callable, application)?;
+}
+
+const fn declared_result(
+    input: BodyInput,
+    callable: CallableID,
+    module: ParsedModule
+) -> TypeID throw CompileError + ConstructionRequest {
+    let view = input.catalog;
+    let signature = require_signature(view.callables, callable)?;
+    let source = view.function_sources[function_source_index(view, callable)];
+    let declaration = addressof(module.syntax.functions[source.declaration]);
+    var state = body_state(false);
+    bind_parameters(input, *declaration, signature.parameters, &state)?;
+    let result = form_type(
+        input,
+        signature.result,
+        .Layout,
+        .Closed,
+        declaration->signature_span,
+        &state
+    )?;
+    if has(view.type_contents, result, .CallableView) => throw compile_error(
+        declaration->signature_span,
+        "non-owning callable view cannot be returned from a function"
+    );
+    if signature.asynchronous =>
+        require_async_result(view, .Concrete(result), declaration->signature_span)?;
+    return result;
+}
+
+private const fn canonical_head(
+    modules: [ParsedModule],
+    catalog: Catalog,
+    callable: CallableID,
+    demand: FailureDemand,
+    values: StaticValues
+) -> CallableHead<TypeID, TypeID> throw CompileError + ConstructionRequest {
+    let view = catalog_view(catalog);
+    let signature = require_signature(view.callables, callable)?;
+    if demand == .Current {
+        require_preparation(view.callables, callable)?;
+    }
+    if demand == .Closed && callable_state(view.callables, callable) != .Closed {
+        throw ConstructionRequest::Contract(callable, .Admission);
+    }
+    let effects = selected_effects(
+        if demand == .Closed { .Complete } else { .Preparation },
+        view.callables,
+        callable
+    );
+    let definition = view.callables[callable.index].definition;
+    let location = definition_source(view.declarations, definition);
+    if application_is_rigid(view, callable) => throw compile_error(
+        location.span,
+        "execution requires a fully substituted callable application"
+    );
+    let spans: Vector<Span> = match closure_source(view, definition) {
+        .Found(_) => {
+            var spans: Vector<Span> = [];
+            for _ in signature.parameters {
+                spans.push(location.span);
+            }
+            &&spans
+        },
+        .Missing => {
+            let source = view.function_sources[function_source_index(view, callable)];
+            var spans: Vector<Span> = [];
+            for parameter in modules[location.source].syntax.functions[source.declaration].parameters {
+                spans.push(parameter.span);
+            }
+            &&spans
+        },
+    };
+    let entry_arguments = module_entry(view.declarations, definition, view.entries)
+        && spans.length() == 1;
+
+    var input = module_type_input(modules, view, location.source, values);
+    input.lexical = lexical_owner(view.declarations, definition);
+    input.environment = .Callable(callable);
+    input.return_target = .Function(signature.result);
+    input.await_allowed = signature.asynchronous;
+    input.failures = effects.failures;
+    input.purpose = .Value;
+    var state = body_state(demand == .Closed);
+    var parameters: Vector<ParameterContract<TypeID>> = [];
+    for index in 0..signature.parameters.length() {
+        let parameter = signature.parameters[index];
+        let span = spans[index];
+        let type = form_type(input, parameter.value_type, .Layout, demand, span, &state)?;
+        if parameter.stage == .Static
+            && !keyable_static_type(view.types, view.records, view.enums, type) =>
+            throw compile_error(span, "this static parameter type is not supported yet");
+        if signature.asynchronous && parameter.stage == .Runtime && !entry_arguments {
+            require_async_input(view, .Concrete(type), parameter.access, span)?;
+        }
+        parameters.push({
+            value_type: type,
+            access: parameter.access,
+            stage: parameter.stage,
+        });
+    }
+    let result = if result_binding(view, callable) == .Declared { builtin(view, .Void) } else {
+        form_type(input, signature.result, .Layout, demand, location.span, &state)?
+    };
+    if has(view.type_contents, result, .CallableView) => throw compile_error(
+        location.span,
+        "non-owning callable view cannot be returned from a function"
+    );
+    let failures = normalize_failures(input, effects.failures, demand, &state)?;
+    for failure in failures {
+        require_failure_type(view, failure, location.span)?;
+    }
+    if signature.asynchronous {
+        require_async_result(view, .Concrete(result), location.span)?;
+        for failure in failures {
+            require_async_result(view, .Concrete(failure), location.span)?;
+        }
+    }
+    return {
+        definition: definition,
+        product: .Ready({
+            state: callable_state(view.callables, callable),
+            parameters: &&parameters,
+            result: result,
+            failures: &&failures,
+            failure_explicit: signature.failure_explicit,
+            mutations: Vector<MutationEffect>::from_slice(effects.mutations),
+            writes: Vector<WriteBorrowEffect>::from_slice(effects.writes),
+            returned_borrows: Vector<ReturnedBorrow>::from_slice(effects.returned_borrows),
+            precise_returned_storage: effects.precise_returned_storage,
+            conflicts: ConflictSet::copy(effects.conflicts),
+            stable_reads: Vector<bool>::from_slice(effects.stable_reads),
+            constant: signature.constant,
+            asynchronous: signature.asynchronous,
+            stops_test: effects.stops_test,
+        }),
+    };
+}
+
+// Source updates revoke the corresponding execution head. A Closed head owns
+// the completed type, failure and access product, including layout obligations.
+// Pre-admission snapshots still follow their current equations.
+const fn form_callable_head(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    callable: CallableID,
+    demand: FailureDemand,
+    values: StaticValues
+) -> CallableID throw AnalysisError + ConstructionRequest {
+    // Only the normalized execution key receives a closed head.
+    if callable_state(catalog.output.callables, callable) == .Closed => return callable;
+    let definition = catalog.callables[callable.index].definition;
+    match catalog.output.declarations[definition.index].origin {
+        .Provided => return callable,
+        .Source(_) => {},
+    }
+    let location = definition_source(
+        catalog.output.declarations,
+        catalog.callables[callable.index].definition
+    );
+    try {
+        let execution = if plain_application(catalog.output.callable_applications[callable.index]) {
+            callable
+        } else {
+            selected_execution(modules, catalog, callable, values)?
+        };
+        if execution.index != callable.index
+            && callable_state(catalog.output.callables, execution) == .Closed =>
+            return execution;
+        let product = canonical_head(modules, catalog, execution, demand, values)?;
+        catalog.output.callables[execution.index] = &&product;
+        return execution;
+    } catch {
+        CompileError(error) => throw AnalysisError {
+            module: location.source,
+            error: error,
+        },
+    }
+}

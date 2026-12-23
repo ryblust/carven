@@ -8,41 +8,55 @@ export enum ChannelReadResult {
     End
 }
 
-// A bounded, driver-local message queue. Handles share ownership, never borrowed source state.
+// Copies share a FIFO queue within one async driver. Each byte vector is one message.
 export class ByteChannel {
     native: channel::Handle,
 
+    // Capacity counts messages and must be positive.
     const fn new(capacity: usize) -> ByteChannel {
         assert(capacity > 0);
         return { native: channel::create(capacity) };
     }
 
+    // Stops sends on all handles. Receivers can still drain queued messages.
     const fn close(self) {
         channel::close(self.native);
     }
 
+    // Waits for space. Returns false if the channel closes before the message is queued.
     const fn send(self, &&bytes: Vector<u8>) -> Operation<bool> => send_bytes(self.native, &&bytes);
+    // Waits for a message and returns `.End` once the channel is closed and empty.
     const fn receive(self) -> Operation<ReadResult<Vector<u8>>> => receive_bytes(self.native);
 
+    // An empty queue yields `.Pending` while open and `.End` after closing.
     const fn try_receive(self) -> ChannelReadResult {
-        var result = channel::try_receive(self.native);
-        if result.available as bool => return .Data((&result).take_bytes() as Vector<u8>);
+        let result = try_pull(self.native);
+        if result.available as bool => return .Data(take_bytes(&&result));
         return if result.end as bool { .End } else { .Pending };
     }
 
+    // Returns false if full or closed. The call consumes the message either way.
     const fn try_send(self, &&bytes: Vector<u8>) -> bool =>
-        channel::try_send(self.native, &&bytes) as bool;
+        channel::try_send(self.native, &&bytes);
 }
 
-private const async fn send_bytes(native: channel::Handle, &&bytes: Vector<u8>) -> bool {
-    let pending: Operation<channel::Result> = channel::send(native, &&bytes);
-    let result = await pending;
-    return result.available as bool;
-}
+private import(cpp) const fn try_pull(native: channel::Handle) -> channel::Result =
+::carven::standard::channel::try_receive;
+
+private import(cpp) const fn take_bytes(&&result: channel::Result) -> Vector<u8> =
+::carven::standard::channel::take_bytes;
+
+private import(cpp) const async fn send_bytes(
+    native: channel::Handle,
+    &&bytes: Vector<u8>
+) -> bool = ::carven::standard::channel::send;
+
+private import(cpp) const async fn pull_bytes(
+    native: channel::Handle
+) -> (bool, Vector<u8>) = ::carven::standard::channel::receive;
 
 private const async fn receive_bytes(native: channel::Handle) -> ReadResult<Vector<u8>> {
-    let pending: Operation<channel::Result> = channel::receive(native);
-    var result = await pending;
-    if result.end as bool => return .End;
-    return .Data((&result).take_bytes() as Vector<u8>);
+    let (end, bytes) = await pull_bytes(native);
+    if end => return .End;
+    return .Data(&&bytes);
 }

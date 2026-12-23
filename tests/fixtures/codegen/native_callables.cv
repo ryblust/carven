@@ -1,0 +1,254 @@
+import std::meta using { CaseInfo, construct, meta }
+import std::time using TimePoint;
+import "native_callables.hpp";
+
+struct Rejected {
+    value: i32,
+}
+
+struct Unexpected {}
+
+import(cpp) fn raw(value: i32) -> i32 = ::native_callables::raw;
+import(cpp) fn observe_clock() = ::native_callables::observe_clock;
+
+import(cpp) fn forward(callback: fn(i32) -> i32, value: i32) -> i32 =
+::native_callables::forward;
+
+import(cpp) fn forward_void(callback: fn(&i32) -> void) =
+::native_callables::forward_void;
+
+import(cpp) fn forward_failure(
+    callback: fn(i32) -> i32 throw Rejected,
+    value: i32
+) -> i32 throw Rejected + Unexpected = ::native_callables::forward_failure;
+
+import(cpp) fn forward_stop(callback: fn() -> void) = ::native_callables::forward_stop;
+import(cpp) fn forward_export() = ::native_callables::forward_export;
+import(cpp) fn request_stop() = ::native_callables::request_stop;
+
+fn increment(value: i32) -> i32 => value + 1;
+
+fn fallible(value: i32) -> i32 throw Rejected {
+    if value < 0 => throw Rejected { value };
+    return value + 3;
+}
+
+fn add_two(&value: i32) {
+    value += 2;
+}
+
+private export(cpp) fn clock_ordered() -> bool {
+    let first = TimePoint::now();
+    return !TimePoint::now().is_before(first);
+}
+
+private export(cpp) fn callback_stop() {
+    request_stop();
+    println("past callback");
+}
+
+fn stop_path(exported: bool) {
+    let cleanup = ::native_callables::Cleanup(false);
+    if exported {
+        forward_export();
+    } else {
+        forward_stop(callback_stop);
+    }
+    println("past native call");
+}
+
+private fn location_text(remember: bool) -> String throw Rejected {
+    if ::native_callables::same_return_site(remember) as bool => return "same site";
+    return "different site";
+}
+
+private fn verify_return_location() {
+    let reference: fn(bool) -> String throw Rejected = location_text;
+    try {
+        let direct = location_text(true)?;
+        let indirect = reference(false)?;
+        assert(
+            direct.as_str() == "same site" && indirect.as_str() == "same site",
+            "direct and indirect calls must observe the same source location"
+        );
+    } catch {
+        Rejected(_) => assert(false, "the location probe unexpectedly failed"),
+    }
+}
+
+private enum OwnedMember {
+    Text(String)
+}
+private struct SingleMember {
+    value: OwnedMember
+}
+private enum NativeMember {
+    Empty,
+    Tracked(::native_callables::TrackedMember)
+}
+private struct NativeRecord {
+    value: NativeMember
+}
+
+private import(cpp) fn member_moves() -> i32 = ::native_callables::member_moves;
+
+private fn single_member(value: String) -> SingleMember => { value: .Text(value) };
+
+private fn native_member() -> NativeRecord => {
+    value: .Tracked(::native_callables::tracked_member() as ::native_callables::TrackedMember)
+};
+
+private fn native_case() -> NativeMember =>
+    .Tracked(::native_callables::tracked_member() as ::native_callables::TrackedMember);
+
+private fn staged_member() -> NativeRecord => { value: native_case() };
+
+private fn member_value(record: NativeRecord) -> i32 =>
+    match record.value {
+        .Tracked(value) => value.value as i32,
+        .Empty => -1,
+    };
+
+private fn verify_member_delivery() {
+    let expected: str = "a longer owned string retained by its enum";
+    let owned = single_member(String::from_str(expected));
+    match owned.value {
+        .Text(text) => assert(text.as_str() == expected, "the fresh enum retains its string"),
+    }
+    let before = member_moves();
+    let tested = native_member();
+    let moves = member_moves() - before;
+    let staged_start = member_moves();
+    let staged = staged_member();
+    let staged_moves = member_moves() - staged_start;
+    let read_start = member_moves();
+    assert(member_value(staged_member()) == 42);
+    assert(
+        member_moves() - read_start == staged_moves,
+        "reading a temporary preserves its payload"
+    );
+    assert(moves == staged_moves, "the opaque payload keeps staging's observable move");
+    assert(
+        member_value(staged) == 42 && member_value(tested) == 42,
+        "the opaque payloads retain their value"
+    );
+}
+
+private struct TrackedFailure {
+    member: ::native_callables::TrackedMember,
+}
+
+private fn reject_tracked() throw TrackedFailure {
+    throw TrackedFailure {
+        member: ::native_callables::tracked_member() as ::native_callables::TrackedMember,
+    };
+}
+
+private fn verify_failure_transfer(intercept: bool) {
+    let direct_start = member_moves();
+    try {
+        reject_tracked()?;
+    } catch {
+        TrackedFailure(error) => assert(error.member.value as i32 == 42),
+    }
+    let direct = member_moves() - direct_start;
+
+    let nested_start = member_moves();
+    try {
+        try {
+            reject_tracked()?;
+        } catch {
+            TrackedFailure(_) if intercept => assert(false, "the guard must reject this failure"),
+        }
+    } catch {
+        TrackedFailure(error) => assert(error.member.value as i32 == 42),
+    }
+    assert(member_moves() - nested_start > direct, "forwarding must retain the native move");
+}
+
+private fn load_member(rejected: bool) -> NativeRecord throw Rejected {
+    if rejected => throw Rejected { 0 };
+    return native_member();
+}
+
+private fn prepared_member_value(rejected: bool) -> i32 {
+    let record = try {
+        load_member(rejected)?
+    } catch {
+        Rejected(_) => native_member(),
+    };
+    return member_value(record);
+}
+
+private fn verify_prepared_delivery() {
+    let success_start = member_moves();
+    assert(prepared_member_value(false) == 42);
+    let success_moves = member_moves() - success_start;
+    let recovery_start = member_moves();
+    assert(prepared_member_value(true) == 42);
+    assert(
+        success_moves > member_moves() - recovery_start,
+        "the deferred factory must retain the native move"
+    );
+}
+
+private enum Wrapped {
+    Value(i32)
+}
+
+private fn deferred_call(const index: usize) -> Wrapped =>
+    construct<Wrapped>(index, (raw(41),));
+
+private const fn arity(part: CaseInfo) -> usize => part.payload_count;
+
+private const fn count<E>(const measure: fn(CaseInfo) -> usize) -> usize {
+    var result = 0usize;
+    const for part in meta<E>().cases {
+        let f = measure;
+        result += f(part);
+    }
+    return result;
+}
+
+const fields = count<Wrapped>(arity);
+
+private const fn active<T>() -> bool => const if T is i32 { true } else { false };
+
+private fn selected_value<T>() -> i32 {
+    let value = const if active<T>() { raw(41) } else { 0 };
+    return value;
+}
+
+private fn selected_wrapper() -> i32 => selected_value<i32>();
+
+private fn main(args) {
+    assert(selected_wrapper() == 42 && selected_value<str>() == 0);
+    assert(fields == 1 && count<Wrapped>(arity) == 1);
+    assert(deferred_call(0) == Wrapped::Value(42));
+    if !args.is_empty() {
+        stop_path(args[0].as_str() == "export-stop");
+        println("past stop");
+        return;
+    }
+
+    verify_return_location();
+    verify_member_delivery();
+    verify_failure_transfer(false);
+    verify_prepared_delivery();
+    let value = forward(increment, 41);
+    observe_clock();
+    forward_void(add_two);
+    let good = try {
+        forward_failure(fallible, 4)?
+    } catch {
+        Rejected(_) => -1,
+        Unexpected(_) => -1,
+    };
+    let bad = try {
+        forward_failure(fallible, -3)?
+    } catch {
+        Rejected(error) => error.value,
+        Unexpected(_) => -1,
+    };
+    println(raw(5), value, good, bad);
+}

@@ -1,0 +1,976 @@
+import .diagnostics using { DiagnosticCache, diagnostic_query }
+import .signatures using { member_help, source_help }
+import compilation.observation using {
+    observe_associated,
+    observe_dot,
+    observe_member_owner,
+    observe_names
+}
+import frontend.lexing.scan using { LexedSource, inspect_tokens }
+import frontend.lexing.token using Token;
+import frontend.parsing.completion using {
+    CallSite,
+    RecordCompletion,
+    call_site,
+    completion_tokens,
+    initializer_completion,
+    possible_initializer
+}
+import frontend.parsing.declaration using declaration_slot;
+import frontend.parsing.tree using ImportReference;
+import project.load using { SourceFiles, module_source, source_name }
+import project.model using { Compilation, LoadError, ModuleError, ParsedModule }
+import project.path using { imported_module_name, source_candidates, visible_from }
+import project.prepare using parse_module_recovering;
+import semantic.observation.body using DotMethod;
+import semantic.observation.declarations using { declared_member, declared_member_count }
+import semantic.observation.description using source_description;
+import semantic.observation.extent_evidence using ExtentReader;
+import semantic.observation.model using SymbolKind;
+import semantic.program.model using DeclarationSource;
+import semantic.program.standard using standard_exports;
+import semantic.type.forms using NominalInput;
+import source.text using { SourceSnapshot, Span, byte_span, empty_span, span_bytes, span_text }
+import tools.workspace.query using query_spelling;
+import std::collections using { HashSet, Lookup }
+import std::compiler.path using module_identifier;
+import std::fs using { FileError, entries, filename, join, link_status, parent }
+import std::json using { JSONValue, JSONValueError }
+import std::utf using { ends_with, find, starts_with }
+
+private const fn replaceable(input: str, tokens: [Token], index: usize) -> bool {
+    if tokens[index].kind == .Identifier => return true;
+    if index == 0 => return false;
+    let prior = tokens[index - 1].kind;
+    if prior == .Dot && tokens[index].kind == .Integer => return true;
+    return (prior == .Import || prior == .ColonColon || prior == .Dot)
+        && module_identifier(span_text(input.bytes, tokens[index].span));
+}
+
+enum MemberCompletion {
+    Dot(Span, LexedSource, bool, Span),
+    Names(Span, LexedSource),
+    Associated(Span, LexedSource, bool),
+    Record(RecordCompletion),
+}
+
+struct Choices {
+    prefix: String,
+    seen: HashSet<String>,
+    items: JSONValue,
+    remaining: usize,
+    emitted: usize,
+    incomplete: bool,
+    types: bool,
+    start: usize,
+    end: usize,
+    member: Lookup<MemberCompletion>,
+    signature: bool,
+    site: CallSite,
+    help: JSONValue,
+}
+
+private const fn spend(&out: Choices, amount: usize) -> bool {
+    if amount > out.remaining {
+        out.incomplete = true;
+        out.remaining = 0;
+        return false;
+    }
+    out.remaining -= amount;
+    return true;
+}
+
+private const fn add(&self: Choices, name: str, kind: i64) throw JSONValueError {
+    add_item(&self, name, kind, "", "")?;
+}
+
+private const fn add_item(
+    &self: Choices,
+    name: str,
+    kind: i64,
+    detail: str,
+    insert: str
+) throw JSONValueError {
+    if name.is_empty() || !starts_with(name, self.prefix) || self.seen.contains(name) => return;
+    if self.types && kind != 22 && kind != 7 && kind != 13 && kind != 25 => return;
+    if self.emitted == 128 {
+        self.incomplete = true;
+        return;
+    }
+    if !spend(&self, 1) => return;
+    self.emitted += 1;
+    let key: String = name;
+    self.seen.insert(&&key);
+    var item = JSONValue::object();
+    item.set("label", JSONValue::string(name))?;
+    item.set("kind", JSONValue::integer(kind))?;
+    if !detail.is_empty() => item.set("detail", JSONValue::string(detail))?;
+    if !insert.is_empty() => item.set("insertText", JSONValue::string(insert))?;
+    self.items.push(&&item)?;
+}
+
+private const fn declarations(
+    &out: Choices,
+    module: ParsedModule,
+    importer: str,
+    selected: str,
+    alias: str
+) throw JSONValueError {
+    for record in module.syntax.records {
+        if (selected.is_empty() || selected == record.name)
+            && visible_from(record.visibility, module.name, importer) =>
+            add(
+                &out,
+                if alias.is_empty() { record.name } else { alias },
+                if record.kind == .Class { 7 } else { 22 }
+            )?;
+    }
+    for choice in module.syntax.enums {
+        if (selected.is_empty() || selected == choice.name)
+            && visible_from(choice.visibility, module.name, importer) =>
+            add(&out, if alias.is_empty() { choice.name } else { alias }, 13)?;
+    }
+    for function in module.syntax.functions {
+        match function.owner {
+            .Module if function.role == .Named
+                && (selected.is_empty() || selected == function.name)
+                && visible_from(function.visibility, module.name, importer) =>
+                add(&out, if alias.is_empty() { function.name } else { alias }, 3)?,
+            _ => {},
+        }
+    }
+    for value in module.syntax.constants {
+        if (selected.is_empty() || selected == value.name)
+            && visible_from(value.visibility, module.name, importer) =>
+            add(&out, if alias.is_empty() { value.name } else { alias }, 21)?;
+    }
+}
+
+private const fn provided(&out: Choices, owner: str, importer: str) throw JSONValueError {
+    for value in standard_exports() {
+        if !spend(&out, 1) => return;
+        if value.module.name != owner || !visible_from(value.visibility, owner, importer) =>
+            continue;
+        let kind: i64 = match value.kind {
+            .Type(_) | .Vector | .Range | .Operation => 22,
+            _ => 3,
+        };
+        add(&out, value.name, kind)?;
+    }
+}
+
+// Read only immediately imported source, including unsaved overlays. Charge
+// cumulative bytes across the request before parsing another file.
+private const fn imported(
+    &out: Choices,
+    files: SourceFiles,
+    name: str,
+    &bytes: usize
+) -> Lookup<ParsedModule> {
+    if !spend(&out, 1) => return .Missing;
+    let limit = bytes.min(out.remaining);
+    try {
+        let source = module_source(files, name, limit)?;
+        bytes -= source.bytes.length();
+        spend(&out, source.bytes.length());
+        return .Found(parse_module_recovering(name, &&source).module);
+    } catch {
+        LoadError(.Limit(_)) => {
+            out.incomplete = true;
+            return .Missing;
+        },
+        LoadError(_) => return .Missing,
+    }
+}
+
+private const fn reference(
+    input: str,
+    tokens: [Token],
+    trailing_dot: bool
+) -> Lookup<ImportReference> {
+    var result = ImportReference {
+        origin: .Root,
+        ...
+    };
+    var i = 0usize;
+    if !tokens.is_empty() && tokens[0].kind == .Dot {
+        result.origin = .Relative;
+        i = 1;
+    }
+    else if tokens.length() >= 2
+        && module_identifier(span_text(input.bytes, tokens[0].span))
+        && tokens[1].kind == .ColonColon
+    {
+        result.origin = .Craft(span_text(input.bytes, tokens[0].span));
+        i = 2;
+    }
+    while i < tokens.length() {
+        if !module_identifier(span_text(input.bytes, tokens[i].span)) => return .Missing;
+        result.components.push(span_text(input.bytes, tokens[i].span));
+        i += 1;
+        if i == tokens.length() {
+            if trailing_dot => return .Missing;
+            break;
+        }
+        if tokens[i].kind != .Dot => return .Missing;
+        i += 1;
+        if i == tokens.length() && !trailing_dot => return .Missing;
+    }
+    if !trailing_dot && result.components.is_empty() => return .Missing;
+    return .Found(&&result);
+}
+
+private const fn qualifier(&out: Choices, craft: str) throw JSONValueError {
+    if craft != "std" && craft != "carven" && module_identifier(craft) =>
+        add(&out, f"{craft}::", 9)?;
+}
+
+private const fn craft_roots(&out: Choices, files: SourceFiles) throw JSONValueError {
+    let folder = join(files.root, "crafts");
+    let prefix = f"{folder}/";
+    for overlay in files.overlays {
+        if !spend(&out, 1) => return;
+        if !starts_with(overlay.path, prefix) || !ends_with(overlay.path, ".cv") => continue;
+        let relative = str::from_utf8_unchecked(
+            overlay.path.bytes.slice(prefix.byte_length(), overlay.path.byte_length())
+        );
+        match find(relative, "/") {
+            .Found(end) => qualifier(&out, str::from_utf8_unchecked(relative.bytes.slice(0, end)))?,
+            .Missing => {},
+        }
+    }
+    if !spend(&out, 1) => return;
+    try {
+        if link_status(folder)? != .Directory => return;
+        for file in entries(folder)? {
+            if !spend(&out, 1) => return;
+            let name = filename(file);
+            if starts_with(name, out.prefix) && link_status(file)? == .Directory =>
+                qualifier(&out, name)?;
+        }
+    } catch {
+        FileError(_) => {},
+    }
+}
+
+private const fn provided_directories(
+    &out: Choices,
+    prefix: str,
+    importer: str
+) throw JSONValueError {
+    for item in standard_exports() {
+        if !spend(&out, 1) => return;
+        if !starts_with(item.module.name, prefix)
+            || !visible_from(item.visibility, item.module.name, importer) =>
+            continue;
+        let rest = str::from_utf8_unchecked(
+            item.module.name.bytes.slice(prefix.byte_length(), item.module.name.byte_length())
+        );
+        let end = match find(rest, ".") {
+            .Found(offset) => offset,
+            .Missing => rest.byte_length(),
+        };
+        let component = str::from_utf8_unchecked(rest.bytes.slice(0, end));
+        if module_identifier(component) => add(&out, component, 9)?;
+    }
+}
+
+private const fn directories(
+    &out: Choices,
+    files: SourceFiles,
+    importer: str,
+    ref: ImportReference
+) throw JSONValueError {
+    // Appending a legal final component lets the loader supply its actual
+    // project/src/Craft directory candidates for this import prefix.
+    var candidate = ref;
+    candidate.components.push("candidate");
+    let module = imported_module_name(importer, candidate);
+    let prefix = str::from_utf8_unchecked(
+        module.bytes.slice(0, module.byte_length() - "candidate".byte_length())
+    );
+    if starts_with(prefix, "crafts.carven.") => provided_directories(&out, prefix, importer)?;
+    let root = if starts_with(module, "crafts.carven.") { files.sdk } else { files.root };
+    if root.is_empty() => return;
+    for path in source_candidates(module) {
+        if !spend(&out, 1) => return;
+        let folder = parent(join(root, path));
+        for overlay in files.overlays {
+            if !spend(&out, 1) => return;
+            if parent(overlay.path) != folder => continue;
+            let name = filename(overlay.path);
+            if ends_with(name, ".cv") {
+                let stem = str::from_utf8_unchecked(name.bytes.slice(0, name.byte_length()-3));
+                if module_identifier(stem) => add(&out, stem, 9)?;
+            }
+        }
+        try {
+            if link_status(folder)? != .Directory => continue;
+            for file in entries(folder)? {
+                if !spend(&out, 1) => return;
+                let name = filename(file);
+                if !starts_with(name, out.prefix) => continue;
+                if ends_with(name, ".cv") {
+                    let stem = str::from_utf8_unchecked(name.bytes.slice(0, name.byte_length()-3));
+                    if module_identifier(stem) && link_status(file)? == .File =>
+                        add(&out, stem, 9)?;
+                } else if module_identifier(name) && link_status(file)? == .Directory =>
+                    add(&out, name, 9)?;
+            }
+        } catch {
+            FileError(_) => {},
+        }
+    }
+}
+
+private const fn import_choices(
+    &out: Choices,
+    files: SourceFiles,
+    importer: str,
+    input: str,
+    tokens: [Token],
+    &bytes: usize
+) throw JSONValueError {
+    var using_at = tokens.length();
+    for i in 0..tokens.length() {
+        if tokens[i].kind == .Using {
+            using_at = i;
+            break;
+        }
+    }
+    let path = using_at == tokens.length();
+    match reference(input, tokens.slice(0, using_at), path) {
+        .Found(ref) => {
+            if path {
+                if tokens.is_empty() {
+                    add(&out, "std::", 9)?;
+                    craft_roots(&out, files)?;
+                }
+                directories(&out, files, importer, ref)?;
+                return;
+            }
+            let after = tokens.slice(using_at + 1, tokens.length());
+            if !after.is_empty() {
+                let previous = after.last().kind;
+                if previous != .Comma && previous != .LeftBrace => return;
+                var alias = false;
+                for token in after {
+                    if token.kind == .Identifier && !alias {
+                        let name: String = span_text(input.bytes, token.span);
+                        out.seen.insert(&&name);
+                    }
+                    alias = token.kind == .As;
+                }
+            }
+            let owner = imported_module_name(importer, ref);
+            provided(&out, owner, importer)?;
+            match imported(&out, files, owner, &bytes) {
+                .Found(module) => declarations(&out, module, importer, "", "")?,
+                .Missing => {},
+            }
+        },
+        .Missing => {},
+    }
+}
+
+private const fn gather(
+    &out: Choices,
+    files: SourceFiles,
+    source: SourceSnapshot,
+    input: str,
+    cursor: usize,
+    &bytes: usize
+) throw JSONValueError {
+    if cursor > input.byte_length()
+        || (cursor < input.byte_length() && (input.bytes[cursor] & 0xc0u8) == 0x80u8) =>
+        return;
+    out.start = cursor;
+    out.end = cursor;
+    if !spend(&out, source.bytes.length()) => return;
+    var importer = String {};
+    try {
+        importer = source_name(files, source.path)?;
+    } catch {
+        ModuleError(_) => return,
+    }
+    let scan = inspect_tokens(source.bytes, true);
+    let tokens: [Token] = scan.source.tokens;
+    var i = 0usize;
+    while i < tokens.length() && tokens[i].kind != .End && tokens[i].span.end as usize <= cursor {
+        i += 1;
+    }
+    let prior_end = if i == 0 { 0usize } else { tokens[i-1].span.end as usize };
+    var comment = false;
+    for index in prior_end..cursor {
+        let byte = source.bytes[index];
+        if byte == 10 || byte == 13 => comment = false;
+        else if byte == 47 && index+1 < cursor && source.bytes[index+1] == 47 => comment = true;
+    }
+    if comment => return;
+
+    if out.signature {
+        match call_site(tokens, i) {
+            .Missing => return,
+            .Found(site) => {
+                out.site = site;
+                i = site.callee;
+                let name = tokens[i].span;
+                out.prefix = span_text(input.bytes, name);
+                let marker = empty_span(name.start as usize);
+                let probe = completion_tokens(scan.source, i, name, true);
+                out.member = if i != 0 && tokens[i-1].kind == .Dot {
+                    .Found(.Dot(marker, &&probe, true, Span {}))
+                } else if i != 0 && tokens[i-1].kind == .ColonColon {
+                    .Found(.Associated(marker, &&probe, true))
+                } else { .Found(.Names(marker, &&probe)) };
+                return;
+            },
+        }
+    }
+    if i > 0 && replaceable(input, tokens, i - 1) && tokens[i - 1].span.end as usize == cursor {
+        i -= 1;
+    }
+    if i < tokens.length()
+        && tokens[i].span.start as usize <= cursor
+        && cursor <= tokens[i].span.end as usize
+        && replaceable(input, tokens, i)
+    {
+        out.start = tokens[i].span.start as usize;
+        out.end = tokens[i].span.end as usize;
+        out.prefix = str::from_utf8_unchecked(
+            source.bytes.slice(tokens[i].span.start as usize, cursor)
+        );
+    } else if i < tokens.length()
+        && (tokens[i].span.start as usize) < cursor
+        && cursor < tokens[i].span.end as usize
+    {
+        return;
+    }
+
+    if i > 0 {
+        match tokens[i - 1].kind {
+            .Fn | .Let | .Var | .Class | .Struct | .Enum => return,
+            _ => {},
+        }
+    }
+    let suffix = if out.end > out.start { i+1 } else { i };
+    match declaration_slot(input.bytes, tokens, i) {
+        .Other => {},
+        .Invalid => return,
+        .Declaration(visibility) => {
+            for word in ["fn", "const", "async", "struct", "class", "enum"] {
+                add(&out, word, 14)?;
+            }
+            add_item(
+                &out,
+                "import(cpp) fn",
+                14,
+                "Implemented in C++",
+                if tokens[suffix].kind == .Fn { "import(cpp)" } else { "" }
+            )?;
+            if visibility == .Private => add_item(
+                &out,
+                "export(cpp) fn",
+                14,
+                "C++ entry visible only in this Carven module",
+                if tokens[suffix].kind == .Fn { "export(cpp)" } else { "" }
+            )?;
+            return;
+        },
+        .Language => {
+            let insert = match tokens[suffix].kind {
+                .RightParen => "cpp",
+                .Fn | .Async | .Const => "cpp)",
+                _ => "cpp) fn",
+            };
+            add_item(&out, "cpp", 14, "Native C++ interface", insert)?;
+            return;
+        },
+        .Function(constant, asynchronous) => {
+            if !constant => add(&out, "const", 14)?;
+            if !asynchronous => add(&out, "async", 14)?;
+            add(&out, "fn", 14)?;
+            return;
+        },
+    }
+    var start = i;
+    while start > 0 {
+        start -= 1;
+        match tokens[start].kind {
+            .Import => {
+                if tokens[i-1].span.end as usize == cursor
+                    && (tokens[i-1].kind == .Using || tokens[i-1].kind == .Import) =>
+                    return;
+                import_choices(&out, files, importer, input, tokens.slice(start+1, i), &bytes)?;
+                return;
+            },
+            // A partial Craft separator still belongs to the import.
+            .Colon if start + 1 == i => {},
+            .Dot | .ColonColon | .Identifier | .Using | .Comma | .As | .LeftBrace => {},
+            _ if module_identifier(span_text(input.bytes, tokens[start].span)) => {},
+            _ => break,
+        }
+    }
+
+    if i > 0 {
+        let previous = tokens[i-1].kind;
+        if previous == .ColonColon || previous == .Dot {
+            if scan.errors.is_empty() {
+                let marker = empty_span(out.start);
+                let next = i + (if out.start == out.end { 0usize } else { 1usize });
+                let existing_call = tokens[next].kind == .LeftParen || tokens[next].kind == .Less;
+                let probe = completion_tokens(scan.source, i, byte_span(out.start, out.end), false);
+                if previous == .Dot {
+                    let inserted = if tokens[i-1].span.end as usize == out.start {
+                        byte_span(tokens[i-1].span.start as usize, out.end)
+                    } else { Span {} };
+                    out.member = .Found(.Dot(marker, &&probe, existing_call, inserted));
+                } else if i >= 2 {
+                    out.member = .Found(.Associated(marker, &&probe, existing_call));
+                }
+            } else {
+                out.incomplete = true;
+            }
+            return;
+        }
+        out.types = previous == .Colon || previous == .Arrow;
+        if scan.errors.is_empty() && possible_initializer(tokens, i) {
+            if !spend(&out, source.bytes.length()) => return;
+            match initializer_completion(
+                source.bytes,
+                scan.source,
+                i,
+                byte_span(out.start, out.end)
+            ) {
+                .Name(record) => {
+                    out.member = .Found(.Record(record));
+                    return;
+                },
+                .Value => { out.types = false; },
+                .Unavailable => {
+                    out.incomplete = true;
+                    return;
+                },
+                .Missing => {},
+            }
+        }
+    }
+
+    let replacement = byte_span(out.start, out.end);
+    let marker = empty_span(out.start);
+    if scan.errors.is_empty() {
+        let probe = completion_tokens(scan.source, i, replacement, false);
+        out.member = .Found(.Names(marker, &&probe));
+    } else {
+        let safe_end = scan.errors.first().span.start as usize;
+        if safe_end < out.end {
+            out.incomplete = true;
+            return;
+        }
+        if !spend(&out, safe_end) => return;
+        let prefix = inspect_tokens(source.bytes.slice(0, safe_end), true);
+        if !prefix.errors.is_empty() {
+            out.incomplete = true;
+            return;
+        }
+        let probe = completion_tokens(prefix.source, i, replacement, false);
+        out.member = .Found(.Names(marker, &&probe));
+    }
+}
+
+const fn completion_choices(request: JSONValue) -> Choices throw JSONValueError {
+    var out = Choices {
+        signature: request.get("query")?.has("signature")?,
+        help: JSONValue::null(),
+        seen: HashSet<String>::new(),
+        items: JSONValue::array(),
+        remaining: request.get_u64("work")? as usize,
+        ...
+    };
+    var sources: Vector<SourceSnapshot> = [];
+    let path = request.get_str("path")?;
+    let input = request.get_u64("input_bytes")? as usize;
+    var overlay_bytes = input;
+    var current = 0usize;
+    for overlay in request.elements_at("overlays")? {
+        if !spend(&out, 1) => break;
+        let text = overlay.get_str("text")?;
+        if text.byte_length() > overlay_bytes {
+            out.incomplete = true;
+            break;
+        }
+        overlay_bytes -= text.byte_length();
+        let file = overlay.get_string("path")?;
+        if file == path => current = sources.length();
+        sources.push({
+            path: &&file,
+            bytes: Vector<u8>::from_slice(text.bytes)
+        });
+    }
+    if !out.incomplete && current < sources.length() && sources[current].path == path {
+        let files = SourceFiles {
+            root: request.get_str("root")?,
+            sdk: request.get_str("sdk")?,
+            overlays: sources
+        };
+        let content: [u8] = sources[current].bytes;
+        var bytes = input - content.length();
+        gather(
+            &out,
+            files,
+            sources[current],
+            str::from_utf8_unchecked(content),
+            request.get("query")?.get_u64("offset")? as usize,
+            &bytes
+        )?;
+    }
+    return out;
+}
+
+const fn complete_members(
+    &out: Choices,
+    project: Compilation,
+    request: JSONValue,
+    selection: MemberCompletion,
+    history: DiagnosticCache,
+    ready: bool
+) throw JSONValueError {
+    let path = request.get_str("path")?;
+    let call = if out.signature { out.prefix.as_str() } else { "" };
+    match selection {
+        .Dot(marker, _, existing_call, inserted) => {
+            var witness: Lookup<ExtentReader> = if ready {
+                history.extent_reader(request, diagnostic_query(request)?, project, inserted)?
+            } else { .Missing };
+            let reader = match witness {
+                .Found(&value) => addressof(&value),
+                .Missing => nullptr
+            };
+            let members = observe_dot(project, path, marker, call, &out.remaining, reader);
+            if out.signature {
+                if !members.limited => out.help = member_help(
+                    project,
+                    members.methods,
+                    members.builtins,
+                    call,
+                    out.site
+                )?;
+                return;
+            }
+            match members.nominal {
+                .Found(nominal) => add_members(&out, project, path, selection, nominal)?,
+                .Missing => {},
+            }
+            add_methods(&out, project, members.methods, existing_call)?;
+            for member in members.builtins {
+                if !spend(&out, 1) => break;
+                let insert = if member.empty_arguments
+                    && !existing_call
+                { f"{member.name}()" } else { String {} };
+                add_item(
+                    &out,
+                    member.name,
+                    if member.property { 5 } else { 2 },
+                    member.detail,
+                    insert
+                )?;
+            }
+            out.incomplete = out.incomplete || members.limited;
+        },
+        .Associated(marker, _, existing_call) => {
+            let members = observe_associated(project, path, marker, call, &out.remaining);
+            if out.signature {
+                if !members.limited => out.help = member_help(
+                    project,
+                    members.methods,
+                    members.factories,
+                    call,
+                    out.site
+                )?;
+                return;
+            }
+            match members.nominal {
+                .Found(nominal) => add_members(&out, project, path, selection, nominal)?,
+                .Missing => {},
+            }
+            add_methods(&out, project, members.methods, existing_call)?;
+            for factory in members.factories {
+                if !spend(&out, 1) => break;
+                let insert = if factory.empty_arguments
+                    && !existing_call
+                { f"{factory.name}()" } else { String {} };
+                add_item(&out, factory.name, 2, factory.detail, insert)?;
+            }
+            out.incomplete = out.incomplete || members.limited;
+        },
+        .Names(marker, _) => {
+            let names = observe_names(project, path, marker, call, &out.remaining);
+            if out.signature {
+                match names.signature {
+                    .Provided(member) => { out.help = member_help(
+                            project,
+                            [],
+                            [member],
+                            call,
+                            out.site
+                        )?; },
+                    .Source(source) => {
+                        out.help = source_help(
+                            project.modules[source.module],
+                            source.function,
+                            out.site
+                        )?;
+                    },
+                    .Missing => {},
+                }
+                return;
+            }
+            out.types = names.type_position || out.types;
+            for entry in names.entries {
+                add(&out, entry.name, completion_kind(entry.binding.kind))?;
+                if out.incomplete => break;
+            }
+            out.incomplete = out.incomplete || names.limited;
+        },
+        .Record({ owner: span, ... }) => {
+            match observe_member_owner(project, path, span, &out.remaining) {
+                .Limited => { out.incomplete = true; },
+                .Missing => {},
+                .Source(nominal) => add_members(&out, project, path, selection, nominal)?,
+            }
+        },
+    }
+}
+
+private const fn add_methods(
+    &out: Choices,
+    project: Compilation,
+    methods: [DotMethod],
+    existing_call: bool
+) throw JSONValueError {
+    for method in methods {
+        if out.incomplete || !spend(&out, 1) => break;
+        let declaration = method.declaration;
+        let name = method.name;
+        if !starts_with(name, out.prefix) => continue;
+        let insert = if method.empty_arguments && !existing_call { f"{name}()" } else { String {} };
+        add_declared_item(&out, project, declaration, name, 2, insert)?;
+    }
+}
+
+private const fn completion_kind(kind: SymbolKind) -> i64 =>
+    match kind {
+        .Namespace => 9,
+        .Class => 7,
+        .Enum => 13,
+        .EnumCase => 20,
+        .TypeParameter => 25,
+        .Function => 3,
+        .Method => 2,
+        .Property => 5,
+        .Constant => 21,
+        .Variable | .Parameter => 6,
+        .Type | .Struct => 22,
+    };
+
+private const fn member_name(project: Compilation, member: DeclarationSource) -> str =>
+    span_text(project.modules[member.source].source.bytes, member.name_span);
+
+private const fn add_declared_item(
+    &out: Choices,
+    project: Compilation,
+    member: DeclarationSource,
+    name: str,
+    kind: i64,
+    insert: str
+) throw JSONValueError {
+    let detail = source_description(
+        project.modules[member.source],
+        member.name_span,
+        member.signature_span,
+        member.span.start as usize,
+    );
+    add_item(&out, name, kind, detail.declaration, insert)?;
+}
+
+private const fn add_members(
+    &out: Choices,
+    project: Compilation,
+    path: str,
+    selection: MemberCompletion,
+    nominal: NominalInput
+) throw JSONValueError {
+    var used = HashSet<String>::new();
+    var insert_colon = false;
+    var kind = 20i64;
+    match (selection, nominal) {
+        (.Associated(_, _, _), .Enum(_, _)) | (.Dot(_, _, _, _), .Enum(_, _)) => {},
+        (.Dot(_, _, _, _), .Record(_, _)) => { kind = 5i64; },
+        (.Record(record), .Record(_, _)) => {
+            for module in project.modules {
+                if module.source.path != path => continue;
+                for span in record.present {
+                    if !spend(&out, 1) => return;
+                    let name = String::from_utf8_unchecked(span_bytes(module.source.bytes, span));
+                    used.insert(&&name);
+                }
+                break;
+            }
+            insert_colon = record.insert_colon;
+            kind = 5i64;
+        },
+        _ => return,
+    }
+    for index in 0..declared_member_count(project.modules, nominal) {
+        if !spend(&out, 1) => break;
+        let member = declared_member(project.modules, nominal, index);
+        let name = member_name(project, member);
+        if !starts_with(name, out.prefix) || used.contains(name) => continue;
+        let insert = if insert_colon { f"{name}: " } else { String {} };
+        add_declared_item(&out, project, member, name, kind, insert)?;
+        if out.incomplete => break;
+    }
+}
+
+const fn completion_response(request: JSONValue, &&out: Choices) -> JSONValue throw JSONValueError {
+    var result = JSONValue::object();
+    result.set("path", request.get("path")?)?;
+    result.set("snapshot", request.get("snapshot")?)?;
+    if out.signature {
+        result.set("signature", (&&out).help)?;
+        return result;
+    }
+    result.set("start", JSONValue::unsigned_integer(out.start as u64))?;
+    result.set("end", JSONValue::unsigned_integer(out.end as u64))?;
+    result.set("isIncomplete", JSONValue::boolean(out.incomplete))?;
+    let items = (&&out).items;
+    result.set("items", &&items)?;
+    return result;
+}
+
+private const fn completion(request: JSONValue) -> JSONValue throw JSONValueError =>
+    completion_response(request, completion_choices(request)?)?;
+
+const fn completion_case(
+    before: str,
+    after: str,
+    dependency_path: str,
+    dependency: str
+) -> JSONValue throw JSONValueError {
+    let text = f"{before}{after}";
+    var overlays = JSONValue::array();
+    for (file, source) in [("main.cv", text.as_str()), (dependency_path, dependency)] {
+        var row = JSONValue::object();
+        row.set("path", JSONValue::string(f"/completion-fixture/{file}"))?;
+        row.set("text", JSONValue::string(source))?;
+        overlays.push(&&row)?;
+    }
+    var query = JSONValue::object();
+    query.set("kind", JSONValue::string(query_spelling(.Completion)))?;
+    query.set("offset", JSONValue::unsigned_integer(before.byte_length() as u64))?;
+    var request = JSONValue::object();
+    request.set("path", JSONValue::string("/completion-fixture/main.cv"))?;
+    request.set("root", JSONValue::string("/completion-fixture"))?;
+    request.set("sdk", JSONValue::string(""))?;
+    request.set("snapshot", JSONValue::integer(7))?;
+    request.set("work", JSONValue::integer(1000))?;
+    request.set("input_bytes", JSONValue::integer(8192))?;
+    request.set("query", &&query)?;
+    request.set("overlays", &&overlays)?;
+    return request;
+}
+
+private const fn choices_at(
+    before: str,
+    after: str,
+    dependency: str
+) -> JSONValue throw JSONValueError =>
+    completion(completion_case(before, after, "helper.cv", dependency)?)?;
+
+const fn has_choice(result: JSONValue, name: str, kind: i64) -> bool throw JSONValueError {
+    for item in result.elements_at("items")? {
+        if item.get_str("label")? == name && item.get_i64("kind")? == kind => return true;
+    }
+    return false;
+}
+
+test "Analyzer: completion uses import paths and unselected import names" {
+    let dependency = "fn choice() {} fn choice_alias() {} private fn choice_hidden() {}";
+    try {
+        let path = choices_at("import hel", "TAIL", dependency)?;
+        check(has_choice(path, "helper", 9)?);
+        let selection = choices_at(
+            "import helper using { choice as choice_alias, cho",
+            "TAIL",
+            dependency
+        )?;
+        check(!has_choice(selection, "choice", 3)?);
+        check(has_choice(selection, "choice_alias", 3)?);
+        check(!has_choice(selection, "choice_hidden", 3)?);
+        let alias = choices_at("import helper using choice as cho", "", dependency)?;
+        check(alias.elements_at("items")?.is_empty());
+    } catch {
+        JSONValueError(_) => fail("unexpected import completion reply"),
+    }
+}
+
+test "Analyzer: completion discovers provided modules and user Craft qualifiers" {
+    let path = "crafts/widgets/tools.cv";
+    let source = "export fn select_public() {} fn select_craft() {}";
+    try {
+        let provided = choices_at("import std::as", "", "")?;
+        check(has_choice(provided, "async", 9)?);
+        let internal = choices_at("import std::time.clock using mon", "", "")?;
+        check(!has_choice(internal, "monotonic_now", 3)?);
+        let hidden = choices_at("import std::parallel.ke", "", "")?;
+        check(!has_choice(hidden, "kernel", 9)?);
+        let qualifier = completion(completion_case("import wid", "TAIL", path, source)?)?;
+        check(has_choice(qualifier, "widgets::", 9)?);
+        let module = completion(completion_case("import widgets::to", "TAIL", path, source)?)?;
+        check(has_choice(module, "tools", 9)?);
+        let name = completion(
+            completion_case("import widgets::tools using sel", "TAIL", path, source)?
+        )?;
+        check(has_choice(name, "select_public", 3)?);
+        check(!has_choice(name, "select_craft", 3)?);
+    } catch {
+        JSONValueError(_) => fail("unexpected Craft completion reply"),
+    }
+}
+
+test "Analyzer: completion signals input and work exhaustion" {
+    try {
+        var input = completion_case("import helper using cho", "", "helper.cv", "fn choice() {}")?;
+        input.set("input_bytes", JSONValue::integer(24))?;
+        let small = completion(input)?;
+        check(small.get_bool("isIncomplete")?);
+        check(small.elements_at("items")?.is_empty());
+        var work = completion_case("import std::as", "", "helper.cv", "")?;
+        work.set("work", JSONValue::integer(21))?;
+        let limited = completion(work)?;
+        check(limited.get_bool("isIncomplete")?);
+        work.set("work", JSONValue::integer(1))?;
+        let exhausted = completion(work)?;
+        check(exhausted.get_bool("isIncomplete")?);
+        check(exhausted.elements_at("items")?.is_empty());
+    } catch {
+        JSONValueError(_) => fail("unexpected bounded completion reply"),
+    }
+}
+
+test "Analyzer: native prefix choices follow the declaration and existing modifiers" {
+    try {
+        let local = choices_at("private ex", "", "")?;
+        check(has_choice(local, "export(cpp) fn", 14)?);
+        let shared = choices_at("export ", "", "")?;
+        check(!has_choice(shared, "export(cpp) fn", 14)?);
+        check(has_choice(shared, "import(cpp) fn", 14)?);
+        let marker = choices_at("private import(cpp) async ", "", "")?;
+        check(!has_choice(marker, "async", 14)?);
+        check(has_choice(marker, "const", 14)?);
+        check(has_choice(marker, "fn", 14)?);
+        check(!has_choice(marker, "addressof", 3)?);
+    } catch {
+        JSONValueError(_) => fail("native declaration completion response"),
+    }
+}

@@ -1,0 +1,31 @@
+import std::json using { JSONValue, JSONParseError }
+import std::process using { Process, ProcessError }
+import std::utf using UTF8Error;
+
+enum TransactionResult {
+    Complete(JSONValue),
+    Failed(JSONValue),
+    Limited,
+}
+
+const async fn read_plan(process: Process, limit: usize) -> TransactionResult {
+    try {
+        process.close_input()?;
+        var output: Vector<u8> = [];
+        while {
+            match await process.read(65536)? {
+                .End => break,
+                .Data(bytes) => {
+                    if bytes.length() > limit - output.length() => return .Limited;
+                    output.append(bytes);
+                },
+            }
+        }
+        let code = await process.wait()?;
+        let result = JSONValue::parse_bytes(output)?;
+        if code != 0 => return .Failed(result);
+        return .Complete(result);
+    } catch {
+        ProcessError(_) | JSONParseError(_) | UTF8Error(_) => return .Failed(JSONValue::null()),
+    }
+}

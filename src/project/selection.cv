@@ -1,0 +1,62 @@
+import .load using { load_imports, toolchain }
+import .model using LoadError;
+import std::collections using HashSet;
+import std::fs using { FileError, canonical, join }
+import std::json using { JSONValue, JSONValueError }
+import std::utf using { ends_with, starts_with }
+
+private const fn local_source(path: str, prefix: str, installed: str) -> bool =>
+    starts_with(path, prefix)
+    && ends_with(path, ".cv")
+    && (installed.is_empty() || !starts_with(path, installed));
+
+private const fn append_source(
+    &output: JSONValue,
+    &seen: HashSet<String>,
+    path: str,
+    prefix: str,
+    installed: str
+) throw JSONValueError {
+    if !local_source(path, prefix, installed) => return;
+    let key: String = path;
+    if seen.insert(&&key) => output.push(JSONValue::string(path))?;
+}
+
+// Source queries follow the same module paths as a build. No target analysis,
+// static execution or artifact production is needed to select formatter input.
+const fn project_sources(
+    query: JSONValue
+) -> JSONValue throw FileError + JSONValueError + LoadError {
+    let root = canonical(".")?;
+    let sdk = toolchain()?;
+    let prefix = if ends_with(root, "/") { root } else { f"{root}/" };
+    let installed = if sdk == root { String {} } else { f"{canonical(join(sdk, "crafts"))?}/" };
+    var sources = JSONValue::array();
+    var seen = HashSet<String>::new();
+    for script in query.elements_at("scripts")? {
+        append_source(&sources, &seen, script.as_str()?, prefix, installed)?;
+    }
+
+    var roots: Vector<String> = [];
+    var declared = HashSet<String>::new();
+    let plan = query.get("project")?;
+    for target in plan.elements_at("targets")? {
+        for member in ["sources", "test_sources"] {
+            if member == "test_sources" && !target.has(member)? => continue;
+            for item in target.elements_at(member)? {
+                let path = item.as_str()?;
+                if !ends_with(path, ".cv") => continue;
+                let absolute = canonical(join(root, path))?;
+                if !local_source(absolute, prefix, installed) => continue;
+                let key = absolute;
+                if declared.insert(&&key) => roots.push(&&absolute);
+            }
+        }
+    }
+    if roots.is_empty() => return sources;
+    let project = load_imports(roots, root, sdk)?;
+    for module in project.modules {
+        append_source(&sources, &seen, module.source.path, prefix, installed)?;
+    }
+    return sources;
+}

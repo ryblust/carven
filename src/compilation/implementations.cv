@@ -1,0 +1,172 @@
+import .reuse using { manifest_path, owned_path, product_current, product_key }
+import backend.product.artifact using { Artifact, ArtifactRole, EmissionKind }
+import std::collections using { HashSet, Lookup }
+import std::fs using { FileError, canonical, join, parent, read_text }
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::utf using ends_with;
+
+struct ImplementationError {
+    message: String,
+}
+
+struct ArchiveImplementation {
+    source: String,
+    unit: String,
+    abi: String,
+    manifest: String,
+    digest: String,
+}
+
+struct ArchiveImplementations {
+    owner: String,
+    dependencies: Vector<ArchiveImplementation>,
+}
+
+const fn implementation_sources(plan: ArchiveImplementations) -> Vector<String> {
+    var result: Vector<String> = [];
+    if !plan.owner.is_empty() => result.push(plan.owner);
+    for dependency in plan.dependencies {
+        result.push(dependency.source);
+    }
+    return result;
+}
+
+const fn archive_implementations(
+    request: Lookup<Vector<(String, String)>>,
+    compiler: str,
+    root: str,
+    sdk: str,
+    destination: str,
+    roots: [String],
+    includes: [String],
+    ordinary: bool
+) -> ArchiveImplementations throw FileError + ImplementationError {
+    var entries: [(String, String)] = [];
+    match request {
+        .Missing => return {},
+        .Found(values) => { entries = values; },
+    }
+    try {
+        var result = ArchiveImplementations {};
+        if entries.is_empty() && ordinary && roots.length() == 1 && ends_with(roots[0], ".cv") =>
+            result.owner = roots[0];
+
+        var sources = HashSet<String>::new();
+        for (path, seal) in entries {
+            let directory = parent(path);
+            if directory == destination
+                || path != join(directory, manifest_path)
+                || canonical(path)? != path
+                || seal.is_empty() =>
+                throw ImplementationError {
+                    message: f"invalid ordinary implementation manifest '{path}'"
+                };
+            let snapshot = read_text(path)?;
+            let manifest = JSONValue::parse(snapshot)?;
+            let inputs = manifest.elements_at("roots")?;
+            if inputs.length() != 1 || manifest.get_str("reuse_digest")? != seal =>
+                throw ImplementationError {
+                    message: f"invalid ordinary implementation seal for '{path}'"
+                };
+            let source = inputs[0].as_string()?;
+            var ordinary_includes = Vector<String>::from_slice(includes);
+            if ordinary_includes.is_empty() || ordinary_includes.last() != destination =>
+                throw ImplementationError {
+                    message: "invalid native implementation lookup context"
+                };
+            ordinary_includes.last() = directory;
+            let key = product_key(
+                compiler,
+                root,
+                sdk,
+                directory,
+                [source],
+                ordinary_includes,
+                .Library(String {}),
+                [],
+                .Found([])
+            );
+            if !product_current(key, directory, root, sdk, ordinary_includes)
+                || read_text(path)? != snapshot =>
+                throw ImplementationError {
+                    message: f"ordinary implementations are out of date in '{path}'"
+                };
+            for owned in manifest.elements_at("owned_implementations")? {
+                let identity = owned.get_string("source")?;
+                let unit = owned.get_string("unit")?;
+                let abi = owned.get_string("abi")?;
+                if identity != source
+                    || !owned_path(unit)
+                    || !ends_with(unit, ".cpp")
+                    || abi.is_empty()
+                    || !sources.insert(&&identity) =>
+                    throw ImplementationError {
+                        message: f"invalid or duplicate ordinary implementation '{source}'"
+                    };
+                result.dependencies.push({
+                    source: source,
+                    unit: unit,
+                    abi: abi,
+                    manifest: path,
+                    digest: seal
+                });
+            }
+        }
+
+        return result;
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => throw ImplementationError {
+            message: "invalid archive implementation request"
+        },
+    }
+}
+
+const fn implementation_metadata(
+    &manifest: JSONValue,
+    artifacts: [Artifact],
+    loaded: [String],
+    plan: ArchiveImplementations,
+    cacheable: bool
+) throw JSONValueError + ImplementationError {
+    if cacheable && !plan.owner.is_empty() {
+        for artifact in artifacts {
+            if artifact.role != .NativeSource
+                || artifact.source != plan.owner
+                || artifact.archive_abi.is_empty() =>
+                continue;
+            var row = JSONValue::object();
+            row.set("source", JSONValue::string(artifact.source))?;
+            row.set("unit", JSONValue::string(artifact.path))?;
+            row.set("abi", JSONValue::string(artifact.archive_abi))?;
+            var entries = JSONValue::array();
+            entries.push(&&row)?;
+            manifest.set("owned_implementations", &&entries)?;
+            break;
+        }
+    }
+    var provided = JSONValue::array();
+    for dependency in plan.dependencies {
+        if !loaded.contains(dependency.source) => continue;
+        var matching = false;
+        for artifact in artifacts {
+            if artifact.role == .NativeSource
+                && artifact.path == dependency.unit
+                && artifact.source == dependency.source
+                && artifact.archive_abi == dependency.abi =>
+                matching = true;
+        }
+        // An effectful consumer still compares its freshly emitted implementation
+        // with the ordinary archive. Its own manifest cannot be replayed.
+        if !matching => throw ImplementationError {
+            message: f"source '{dependency.source}' differs from its ordinary implementation in '{dependency.manifest}'"
+        };
+        var row = JSONValue::object();
+        row.set("manifest", JSONValue::string(dependency.manifest))?;
+        row.set("digest", JSONValue::string(dependency.digest))?;
+        row.set("source", JSONValue::string(dependency.source))?;
+        row.set("unit", JSONValue::string(dependency.unit))?;
+        row.set("abi", JSONValue::string(dependency.abi))?;
+        provided.push(&&row)?;
+    }
+    if !provided.elements()?.is_empty() => manifest.set("provided_implementations", &&provided)?;
+}

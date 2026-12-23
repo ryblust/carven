@@ -1,0 +1,66 @@
+import source.text using { CompileError, span_text }
+import tests.support.analysis using { check_tests, rejection }
+import std::utf using contains;
+
+test "Analysis: factory arity reports the bound signature at the missing or excess argument" {
+    for (source, site, signature, counts, suggest_new) in [
+        (
+            "fn main() { Vector<i32>::with_capacity(); }",
+            "with_capacity",
+            "Vector<i32>::with_capacity(capacity: usize)",
+            "1 argument, got 0",
+            true
+        ),
+        (
+            "import std::core using Vector as Buffer; fn main() { Buffer<bool>::with_capacity(); }",
+            "with_capacity",
+            "Vector<bool>::with_capacity(capacity: usize)",
+            "1 argument, got 0",
+            true
+        ),
+        (
+            "fn main() { Vector<i32>::with_capacity(2, 41, 42); }",
+            "41",
+            "Vector<i32>::with_capacity(capacity: usize)",
+            "1 argument, got 3",
+            false
+        ),
+        (
+            "fn main() { Vector<u8>::from_slice(); }",
+            "from_slice",
+            "Vector<u8>::from_slice(values: [u8])",
+            "1 argument, got 0",
+            false
+        ),
+        ("fn main() { String::new(7); }", "7", "String::new()", "0 arguments, got 1", false),
+        (
+            "fn main() { String::from_str(); }",
+            "from_str",
+            "String::from_str(text: str)",
+            "1 argument, got 0",
+            false
+        ),
+    ] {
+        let error = rejection(source);
+        check(error.code == .ArgumentCount, source);
+        check(span_text(source.bytes, error.span) == site, source);
+        check(contains(error.message, signature) && contains(error.message, counts), error.message);
+        check(contains(error.help, "new()") == suggest_new, source);
+    }
+}
+
+test "Analysis: user declarations named with_capacity retain their own contract" {
+    let declarations = r"""
+        class Box { fn with_capacity() -> i32 => 12; }
+        fn with_capacity() -> i32 => 3;
+        """;
+    try {
+        check_tests(
+            f"{declarations}fn main() {{ println(with_capacity(), Box::with_capacity()); }}".bytes
+        )?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+    let issue = rejection(f"{declarations}fn main() {{ Box::with_capacity(1); }}");
+    check(!contains(issue.help, "new()") && !contains(issue.message, "capacity: usize"));
+}

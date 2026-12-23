@@ -1,0 +1,207 @@
+import runner.support using { BenchmarkError, parse_evidence }
+import std::fs using { FileError, join, read_text, status, write_text }
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::utf using { contains, ends_with, find, LineCursor, starts_with }
+
+enum NativeAction {
+    Object,
+    Prefix,
+    Link,
+    Preprocess,
+    LLVM,
+    Other,
+}
+
+private const fn output_path(text: str) -> String {
+    if !contains(text, "\\") => return text;
+    let bytes = text.bytes;
+    var output = String {};
+    var first = 0usize;
+    var index = 0usize;
+    while index + 1 < bytes.length() {
+        if bytes[index] == 0x5c && (bytes[index + 1] == 0x5c || bytes[index + 1] == 0x22) {
+            output.append(str::from_utf8_unchecked(bytes.slice(first, index)));
+            first = index + 1;
+            index += 1;
+        }
+        index += 1;
+    }
+    output.append(str::from_utf8_unchecked(bytes.slice(first, bytes.length())));
+    return output;
+}
+
+// The driver reports an executable basename, a quoted output path and three
+// numbers. xclang's clang++ alias invokes its llvm multi-call executable.
+const fn process_action(line: str) -> (NativeAction, String, usize) {
+    let bytes = line.bytes;
+    if bytes.is_empty() || bytes[0] != 0x22 => return (.Other, "", 0);
+    let separator = match find(line, "\",\"") {
+        .Found(index) => index,
+        .Missing => 0usize,
+    };
+    if separator <= 1 => return (.Other, "", 0);
+    let first = separator + 3;
+    var end = bytes.length();
+    while end > first && bytes[end - 1] != 0x22 {
+        end -= 1;
+    }
+    if end <= first || end + 1 >= bytes.length() || bytes[end] != 0x2c => return (.Other, "", 0);
+    let tool = str::from_utf8_unchecked(bytes.slice(1, separator));
+    let output = str::from_utf8_unchecked(bytes.slice(first, end - 1));
+    let action: NativeAction = match tool {
+        "clang" | "llvm" => if ends_with(output, ".o") { .Object }
+        else if ends_with(output, ".pch") { .Prefix }
+        else if ends_with(output, ".ll") { .LLVM }
+        else if ends_with(output, ".i") || ends_with(output, ".ii") { .Preprocess }
+        else { .Other },
+        "ld" | "ld64.lld" => .Link,
+        _ => .Other,
+    };
+    return (action, output_path(output), end);
+}
+
+const fn process_usage(
+    line: str,
+    offset: usize,
+    trace: str
+) -> (u64, u64, u64) throw JSONValueError + BenchmarkError {
+    if offset == 0 => throw BenchmarkError::Failed(f"invalid Clang statistics in '{trace}'");
+    let suffix = str::from_utf8_unchecked(line.bytes.slice(offset + 1, line.byte_length()));
+    let sample = parse_evidence(trace, f"[{suffix}]")?;
+    let values = sample.elements()?;
+    if values.length() != 3 =>
+        throw BenchmarkError::Failed(f"invalid Clang statistics in '{trace}'");
+    return (values[0].as_u64()?, values[1].as_u64()?, values[2].as_u64()?);
+}
+
+const fn pch_consumers(commands: str) -> u64 {
+    var cursor = LineCursor::new(commands);
+    var consumers = 0u64;
+    while {
+        match cursor.next() {
+            .Missing => return consumers,
+            .Found(line) => {
+                if contains(line, "\"-emit-obj\"") && contains(line, "\"-include-pch\"") =>
+                    consumers += 1;
+            },
+        }
+    }
+}
+
+fn compiled_objects(trace: str) -> u64 throw FileError {
+    var count = 0u64;
+    let trace_text = read_text(trace)?;
+    var cursor = LineCursor::new(trace_text);
+    while {
+        match cursor.next() {
+            .Missing => break,
+            .Found(line) => {
+                let (action, _, _) = process_action(line);
+                if action == .Object => count += 1;
+            },
+        }
+    }
+    return count;
+}
+
+// Clang records user + system CPU, user CPU and peak RSS for each subprocess.
+private struct ProcessCost {
+    actions: u64,
+    cpu_us: u64,
+    user_us: u64,
+    max_rss: u64,
+}
+
+fn process_cost(report: str, phase: str) throw FileError + BenchmarkError {
+    let trace = join(report, f"{phase}-clang.csv");
+    let resource = join(report, f"{phase}-process-tree.txt");
+    let labels = ["objects", "pch", "linker", "other_native"];
+    var costs: [ProcessCost; 4] = {};
+    try {
+        let trace_text = read_text(trace)?;
+        var cursor = LineCursor::new(trace_text);
+        while {
+            var line: str = "";
+            match cursor.next() {
+                .Missing => break,
+                .Found(value) => { line = value; },
+            }
+            if line.is_empty() => continue;
+            let (action, _, offset) = process_action(line);
+            let (total, process_user, rss) = process_usage(line, offset, trace)?;
+            let kind = match action {
+                .Object => 0usize,
+                .Prefix => 1usize,
+                .Link => 2usize,
+                _ => 3usize,
+            };
+            costs[kind].actions += 1;
+            costs[kind].cpu_us += total;
+            costs[kind].user_us += process_user;
+            if rss > costs[kind].max_rss => costs[kind].max_rss = rss;
+        }
+        var result = JSONValue::object();
+        for index in 0..labels.length() {
+            var group = JSONValue::object();
+            group.set("actions", JSONValue::unsigned_integer(costs[index].actions))?;
+            group.set("cpu_us", JSONValue::unsigned_integer(costs[index].cpu_us))?;
+            group.set("user_us", JSONValue::unsigned_integer(costs[index].user_us))?;
+            group.set("max_process_rss_bytes", JSONValue::unsigned_integer(costs[index].max_rss))?;
+            result.set(labels[index], &&group)?;
+        }
+        if status(resource)? == .File {
+            var times = JSONValue::object();
+            let resource_text = read_text(resource)?;
+            var resources = LineCursor::new(resource_text);
+            while {
+                match resources.next() {
+                    .Missing => break,
+                    .Found(line) => {
+                        for key in ["real", "user", "sys"] {
+                            let prefix = f"{key} ";
+                            if starts_with(line, prefix) {
+                                let value = str::from_utf8_unchecked(
+                                    line.bytes.slice(prefix.byte_length(), line.byte_length())
+                                );
+                                times.set(key, JSONValue::number(value)?)?;
+                            }
+                        }
+                    },
+                }
+            }
+            if !times.has("real")? || !times.has("user")? || !times.has("sys")? =>
+                throw BenchmarkError::Failed(f"incomplete process tree timing in '{resource}'");
+            result.set("process_tree_seconds", &&times)?;
+        }
+        write_text(join(report, f"{phase}-cpu.json"), result.to_json()?)?;
+    } catch {
+        JSONParseError(error) => throw BenchmarkError::ParseEvidence(resource, error),
+        JSONValueError(error) => throw BenchmarkError::Evidence(trace, error),
+    }
+}
+
+test "native statistics describe the recorded tool and output" {
+    let (apple, _, _) = process_action("\"clang\",\"build/app.o\",20,11,256");
+    let row = "\"llvm\",\"build name,\\\"quoted\\\"\\\\slash.o\",50,30,256";
+    let (bundled, path, offset) = process_action(row);
+    let (total, user, rss) = try {
+        process_usage(row, offset, "fixture.csv")?
+    } catch {
+        _ => (0u64, 0u64, 0u64),
+    };
+    let (prefix, _, _) = process_action("\"llvm\",\"runtime-prefix.pch\",20,11,256");
+    let (link, _, _) = process_action("\"ld64.lld\",\"relocatable.o\",20,11,256");
+    let (apple_link, _, _) = process_action("\"ld\",\"build/app\",20,11,256");
+    let (unknown, _, _) = process_action("\"unknown\",\"build/app.o\",20,11,256");
+    check(apple == .Object && bundled == .Object && prefix == .Prefix);
+    check(link == .Link && apple_link == .Link && unknown == .Other);
+    check(path == "build name,\"quoted\"\\slash.o" && total == 50 && user == 30 && rss == 256);
+}
+
+test "PCH count requires both flags on the same line" {
+    let flags = "\"-emit-obj\" \"-include-pch\"";
+    check(pch_consumers("") == 0);
+    check(pch_consumers("\"-emit-obj\"\n\"-include-pch\"") == 0);
+    check(pch_consumers(f"{flags}\r\n\n{flags}") == 2);
+    check(pch_consumers(f"{flags}\n") == 1);
+}

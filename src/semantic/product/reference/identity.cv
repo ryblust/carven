@@ -1,0 +1,340 @@
+import project.model using ParsedModule;
+import semantic.callable.contracts using definition_source;
+import semantic.product.codec.binary using { ProductError, Reader, Writer }
+import semantic.program.catalog using CatalogView;
+import semantic.program.model using { CallableID, DeclID, Declaration, DeclarationScope }
+import source.text using { Span, span_bytes }
+import std::collections using { ByteDigest, HashMap, Lookup }
+import std::simd.bytes using equal_bytes;
+
+private const fn atom(&text: String, value: str) {
+    text.append_format(f"{value.byte_length()}:");
+    text.append(value);
+}
+
+private const fn scope_key(scope: DeclarationScope) -> (str, Lookup<DeclID>) =>
+    match scope {
+        .Module => ("module", .Missing),
+        .Associated(owner) => ("associated", .Found(owner)),
+        .Receiver(owner) => ("receiver", .Found(owner)),
+    };
+
+private const fn append_declaration(&text: String, declarations: [Declaration], id: DeclID) {
+    let (kind, owner) = scope_key(declarations[id.index].scope);
+    atom(&text, declarations[id.index].module);
+    atom(&text, kind);
+    match owner {
+        .Found(parent) => append_declaration(&text, declarations, parent),
+        .Missing => {},
+    }
+    atom(&text, declarations[id.index].name);
+}
+
+// Declaration identity is independent of source order and the current arena.
+// Types and callable applications add their arguments to this nominal identity.
+const fn definition_key(declarations: [Declaration], id: DeclID) -> String {
+    var text = String {};
+    append_declaration(&text, declarations, id);
+    return text;
+}
+
+private const fn atom_length(value: str) -> usize {
+    let length = value.byte_length();
+    var size = length + 2;
+    var digits = length;
+    while digits >= 10 {
+        size += 1;
+        digits /= 10;
+    }
+    return size;
+}
+
+private const fn write_atom(&output: Writer, value: str) {
+    var digits: [u8; 20] = {};
+    var start = digits.length();
+    var length = value.byte_length();
+    while true {
+        start -= 1;
+        digits[start] = 48u8 + (length % 10) as u8;
+        length /= 10;
+        if length == 0 => break;
+    }
+    output.append(digits.slice(start, digits.length()));
+    output.byte(58u8);
+    output.append(value.bytes);
+}
+
+private const fn definition_length(declarations: [Declaration], id: DeclID) -> usize {
+    var length = 0usize;
+    var current = id;
+    while true {
+        let (kind, owner) = scope_key(declarations[current.index].scope);
+        length += atom_length(declarations[current.index].module) + atom_length(kind)
+        + atom_length(declarations[current.index].name);
+        match owner {
+            .Found(parent) => { current = parent; },
+            .Missing => break,
+        }
+    }
+    return length;
+}
+
+private const fn write_declaration(&output: Writer, declarations: [Declaration], id: DeclID) {
+    let (kind, owner) = scope_key(declarations[id.index].scope);
+    write_atom(&output, declarations[id.index].module);
+    write_atom(&output, kind);
+    match owner {
+        .Found(parent) => write_declaration(&output, declarations, parent),
+        .Missing => {},
+    }
+    write_atom(&output, declarations[id.index].name);
+}
+
+const fn write_definition_key(&output: Writer, declarations: [Declaration], id: DeclID) {
+    output.count(definition_length(declarations, id));
+    write_declaration(&output, declarations, id);
+}
+
+enum SyntaxSiteKind {
+    Expression,
+    Type,
+}
+
+private struct SyntaxLink {
+    start: u32,
+    next: usize,
+}
+
+// Equal source spans keep parser order, including synthetic nodes with the
+// same span. The end offset chooses the chain and the start selects the site.
+private class SyntaxIndex {
+    ends: HashMap<u32, usize>,
+    sites: Vector<SyntaxLink>,
+
+    const fn new(module: ParsedModule, kind: SyntaxSiteKind) -> SyntaxIndex {
+        let count = match kind {
+            .Expression => module.syntax.expressions.length(),
+            .Type => module.syntax.types.length(),
+        };
+        var result = SyntaxIndex {
+            ends: HashMap<u32, usize>::with_capacity(count),
+            sites: Vector<SyntaxLink>::with_capacity(count),
+        };
+        for _ in 0..count {
+            result.sites.push({});
+        }
+        var index = count;
+        while index != 0 {
+            index -= 1;
+            let span = match kind {
+                .Expression => module.syntax.expressions[index].span,
+                .Type => module.syntax.types[index].span,
+            };
+            let head = result.ends.find_mut(span.end);
+            var next = ~0usize;
+            if head != nullptr {
+                next = *head;
+                *head = index;
+            } else {
+                let end = span.end;
+                let site = index;
+                result.ends.insert(&&end, &&site);
+            }
+            result.sites[index] = {
+                start: span.start,
+                next: next
+            };
+        }
+        return result;
+    }
+
+    const fn find(self, span: Span, ordinal: usize) -> Lookup<usize> {
+        let head = self.ends.find(span.end);
+        if head == nullptr => return .Missing;
+        var index = *head;
+        var remaining = ordinal;
+        while index != ~0usize {
+            let site = self.sites[index];
+            if site.start == span.start {
+                if remaining == 0 => return .Found(index);
+                remaining -= 1;
+            }
+            index = site.next;
+        }
+        return .Missing;
+    }
+}
+
+class Identities {
+    keys: Vector<String>,
+    declarations: HashMap<String, DeclID>,
+    syntax: Vector<[Lookup<SyntaxIndex>; 2]>,
+
+    const fn new(declarations: [Declaration]) -> Identities {
+        var result = Identities {
+            keys: [],
+            declarations: HashMap<String, DeclID>::new(),
+            syntax: [],
+        };
+        result.extend(declarations);
+        return result;
+    }
+
+    // Closure discovery may append declarations. A key depends only on the
+    // existing declaration's module, lexical owner and name.
+    const fn extend(&self, declarations: [Declaration]) {
+        for index in self.keys.length()..declarations.length() {
+            let id = DeclID { index: index };
+            let key = definition_key(declarations, id);
+            self.keys.push(key);
+            self.declarations.insert(&&key, &&id);
+        }
+    }
+
+    const fn contains(self, declaration: DeclID) -> bool => declaration.index < self.keys.length();
+
+    const fn key(self, declaration: DeclID) -> str => self.keys[declaration.index].as_str();
+
+    const fn declaration(self, key: str) -> Lookup<DeclID> {
+        let found = self.declarations.find(key);
+        return if found == nullptr { .Missing } else { .Found(*found) };
+    }
+
+    const fn callable(self, catalog: CatalogView, key: str) -> Lookup<CallableID> =>
+        match self.declaration(key) {
+            .Missing => .Missing,
+            .Found(id) => match catalog.declarations[id.index].kind {
+                .Function(callable) => .Found(callable),
+                _ => .Missing,
+            },
+        };
+
+    const fn syntax_site(
+        &self,
+        modules: [ParsedModule],
+        source: usize,
+        kind: SyntaxSiteKind,
+        span: Span,
+        ordinal: usize
+    ) -> Lookup<usize> {
+        if self.syntax.is_empty() {
+            for _ in modules {
+                self.syntax.push([.Missing, .Missing]);
+            }
+        }
+        let slot = if kind == .Expression { 0usize } else { 1usize };
+        match self.syntax[source][slot] {
+            .Found(index) => return index.find(span, ordinal),
+            .Missing => {},
+        }
+        let index = SyntaxIndex::new(modules[source], kind);
+        let found = index.find(span, ordinal);
+        self.syntax[source][slot] = .Found(&&index);
+        return found;
+    }
+}
+
+const fn source_digest(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    callable: CallableID
+) -> (u64, u64) {
+    let origin = definition_source(
+        catalog.declarations,
+        catalog.callables[callable.index].definition
+    );
+    var digest = ByteDigest::new();
+    digest.update(span_bytes(modules[origin.source].source.bytes, origin.span));
+    return digest.value();
+}
+
+test "Products: declaration identity survives unrelated declaration insertion" {
+    let original: Vector<Declaration> = [
+        {
+            name: "read",
+            module: "reader",
+            visibility: .Craft,
+            scope: .Module,
+            origin: .Provided,
+            kind: .Function({ index: 0 }),
+            ...
+        }
+    ];
+    let inserted: Vector<Declaration> = [
+        {
+            name: "extra",
+            module: "reader",
+            visibility: .Craft,
+            scope: .Module,
+            origin: .Provided,
+            kind: .Function({ index: 0 }),
+            ...
+        },
+        {
+            name: "read",
+            module: "reader",
+            visibility: .Craft,
+            scope: .Module,
+            origin: .Provided,
+            kind: .Function({ index: 1 }),
+            ...
+        },
+    ];
+    check(definition_key(original, { index: 0 }) == definition_key(inserted, { index: 1 }));
+}
+
+test "Products: streamed declaration identity keeps the canonical text and framing" {
+    let declarations: Vector<Declaration> = [
+        {
+            module: "m",
+            name: "αx",
+            scope: .Module,
+            ...
+        },
+        {
+            module: "库",
+            name: "名",
+            scope: .Associated({ index: 0 }),
+            ...
+        },
+        {
+            module: "m",
+            name: "readé",
+            scope: .Receiver({ index: 1 }),
+            ...
+        },
+        {
+            module: "m",
+            name: "abcdefghijklmnopqrstuvwxyz_abcdefghijklmnopqrstuvwxyz_abcdefghijklmnopqrstuvwxyz_abcdefghijklmnopqrstuvwxyz_abcdefghijklmnopqrstuvwxyz_",
+            scope: .Receiver({ index: 1 }),
+            ...
+        },
+    ];
+    check(definition_key(declarations, { index: 3 }).byte_length() > 127);
+    try {
+        for packed in [false, true] {
+            for index in 0..declarations.length() {
+                let id = DeclID { index: index };
+                let expected = definition_key(declarations, id);
+                var control = if packed { Writer::archive() } else { Writer::new() };
+                var result = if packed { Writer::archive() } else { Writer::new() };
+                control.byte(11u8);
+                result.byte(11u8);
+                control.text(expected);
+                write_definition_key(&result, declarations, id);
+                control.count(257usize);
+                result.count(257usize);
+                check(equal_bytes(control.view(), result.view()));
+                var reader = if packed { Reader::archive(result.view()) } else {
+                    Reader::new(result.view())
+                };
+                check(reader.byte()? == 11);
+                check(reader.text()? == expected);
+                check(reader.count()? == 257);
+                reader.finish()?;
+            }
+        }
+    } catch {
+        ProductError(error) => fail(error.message),
+    }
+}

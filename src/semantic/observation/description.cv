@@ -1,0 +1,392 @@
+import .factories using BuiltinMember;
+import .model using SymbolDescription;
+import frontend.parsing.tree using Function;
+import project.model using ParsedModule;
+import semantic.program.catalog using { CatalogView, function_source_index }
+import semantic.program.inputs using ReadPort;
+import semantic.program.model using { CallableID, Declaration }
+import semantic.program.standard using { async_builtin_description, standard_export }
+import semantic.type.canonical using CppName;
+import semantic.type.display using spell_type;
+import semantic.type.query using type_model;
+import source.text using { Span, byte_span, span_text }
+import std::collections using Lookup;
+
+private const fn horizontal(byte: u8) -> bool => byte == 0x20 || byte == 0x09;
+
+private const fn source_text(bytes: [u8], span: Span) -> String {
+    var end = span.end as usize;
+    while end > span.start as usize {
+        let byte = bytes[end - 1];
+        if !horizontal(byte) && byte != 0x0a && byte != 0x0d => break;
+        end -= 1;
+    }
+    return String::from_utf8_unchecked(bytes.slice(span.start as usize, end));
+}
+
+// Adjacent authored line comments supply documentation. Blank lines separate it
+// from the next declaration; there is no generated prose for absent comments.
+const fn documentation(bytes: [u8], start: usize) -> String {
+    var cursor = start;
+    while cursor != 0 && horizontal(bytes[cursor - 1]) {
+        cursor -= 1;
+    }
+    let indentation = start - cursor;
+    var lines: Vector<Span> = [];
+    while cursor != 0 {
+        if bytes[cursor - 1] == 0x0a => cursor -= 1;
+        if cursor != 0 && bytes[cursor - 1] == 0x0d => cursor -= 1;
+        let end = cursor;
+        while cursor != 0 && bytes[cursor - 1] != 0x0a && bytes[cursor - 1] != 0x0d {
+            cursor -= 1;
+        }
+        var first = cursor;
+        while first < end && horizontal(bytes[first]) {
+            first += 1;
+        }
+        if first - cursor != indentation => break;
+        if end - first < 2 || bytes[first] != 0x2f || bytes[first + 1] != 0x2f => break;
+        first += 2;
+        if first < end && bytes[first] == 0x2f => first += 1;
+        if first < end && bytes[first] == 0x20 => first += 1;
+        lines.push(byte_span(first, end));
+    }
+    var result = String {};
+    var index = lines.length();
+    while index != 0 {
+        index -= 1;
+        if !result.is_empty() => result.append("\n");
+        result.append(span_text(bytes, lines[index]));
+    }
+    return result;
+}
+
+const fn source_description(
+    module: ParsedModule,
+    name: Span,
+    signature: Span,
+    start: usize
+) -> SymbolDescription => {
+    module: module.name,
+    form: .Declaration,
+    target: .Source(module.source.path, name),
+    declaration: source_text(module.source.bytes, signature),
+    documentation: documentation(module.source.bytes, start),
+    value_type: .Unrequested,
+};
+
+// Method signatures omit the owner's generic parameters. Keep the authored
+// signature intact and show only conditions declared by the enclosing class.
+const fn function_description(module: ParsedModule, function: Function) -> SymbolDescription {
+    var detail = source_description(
+        module,
+        function.name_span,
+        function.signature_span,
+        function.span.start as usize
+    );
+    let record = match function.owner {
+        .Associated(owner) | .Receiver(owner) => addressof(module.syntax.records[owner.index]),
+        .Module => nullptr,
+    };
+    if record == nullptr => return detail;
+    var conditions = String {};
+    for parameter in record->generic_parameters {
+        if parameter.bounds.is_empty() => continue;
+        if !conditions.is_empty() => conditions.append(", ");
+        conditions.append(span_text(module.source.bytes, parameter.span));
+    }
+    if !conditions.is_empty() {
+        let note = f"Declared constraints on {record->name}: {conditions}";
+        detail.documentation = if detail.documentation.is_empty() { note }
+        else { f"{note}\n\n{detail.documentation}" };
+    }
+    return detail;
+}
+
+const fn binding_description(
+    module: ParsedModule,
+    name: Span,
+    signature: Span
+) -> SymbolDescription => {
+    module: module.name,
+    form: .Binding,
+    target: .Source(module.source.path, name),
+    declaration: source_text(module.source.bytes, signature),
+    documentation: documentation(module.source.bytes, signature.start as usize),
+    value_type: .Unrequested,
+};
+
+// Only globally qualified names without unrendered arguments are exact here.
+const fn external_cpp_name<T>(name: CppName<T>) -> String {
+    if name.scope != .Global => return "";
+    var spelling = String {};
+    for part in name.parts {
+        if !part.arguments.is_empty() => return "";
+        spelling.append("::");
+        spelling.append(part.name);
+    }
+    return spelling;
+}
+
+const fn external_description(
+    path: str,
+    span: Span,
+    declaration: str,
+    documentation: str
+) -> SymbolDescription => {
+    form: .External,
+    target: .External(path, span),
+    declaration: declaration,
+    documentation: documentation,
+    value_type: .Unrequested,
+    ...
+};
+
+enum DescriptionLookup {
+    Missing,
+    Present(SymbolDescription),
+}
+
+const fn provided_description(module: str, name: str) -> DescriptionLookup =>
+    // Names and facility kinds come from the same inventory that registered
+    // this declaration. Intrinsic facilities are not given invented signatures.
+    match standard_export(module, name) {
+        .Missing => .Missing,
+        .Found(provided) => {
+            let category: str = match provided.kind {
+                .Type(_) => "builtin type",
+                .Vector | .Range | .Operation => "generic type constructor",
+                .Function(_) => "provided function",
+                .Meta
+                    | .ActiveCase
+                    | .MetaField
+                    | .Supports
+                    | .MetaConstruct
+                    | .Dispatch
+                    | .AddressOf
+                    | .Swap
+                    | .Async(_) =>
+                    "intrinsic callable",
+                .Print(_) => "printing callable",
+                .Report(_) => "test reporting callable",
+            };
+            .Present({
+                module: module,
+                form: .Provided,
+                target: .Provided(module, name),
+                declaration: f"{category}: {name}",
+                documentation: match provided.kind {
+                    .Type(.Str) =>
+                        "Borrows UTF-8 text. Use `.bytes` for byte offsets and `.chars` to iterate over Unicode scalar values.",
+                    .Type(.String) =>
+                        "Owns UTF-8 text. Use `as_str()` to borrow it without copying.",
+                    .Type(.Char) =>
+                        "Holds one Unicode scalar value. A displayed character can contain several scalars.",
+                    .Type(.Usize) =>
+                        "An unsigned integer with the target's pointer width. Use it for lengths and offsets.",
+                    .Type(.Isize) =>
+                        "A signed integer with the target's pointer width.",
+                    .Vector =>
+                        "Owns a growable sequence. Use `[T]` to borrow its elements without copying.",
+                    .Range =>
+                        "`a..b` excludes the upper bound. `a..=b` includes it.",
+                    .Operation =>
+                        "Calling an async function creates an operation you can start once with `await` or `async let`. Operations cannot be copied.",
+                    .Async(builtin) => async_builtin_description(builtin),
+                    .Function(.CancelRequested) =>
+                        "`cancel_requested()` reports whether the current task has received a cancellation request. It returns false outside a task.",
+                    .Function(.CancelPoint) =>
+                        "Use `await cancel_point()` to stop the current task if cancellation has been requested.",
+                    .Function(.YieldOnce) =>
+                        "Use `await yield_once()` to let other ready tasks run. The current task goes to the back of the queue.",
+                    .Function(.Checkpoint) =>
+                        "Use `await checkpoint()` to check for cancellation, yield once, then check again.",
+                    .Meta =>
+                        "Inspect a type at compile time. For example, `meta<T>().kind` identifies the kind of type and `meta<T>().fields` lists its fields.",
+                    .MetaField =>
+                        "`field(value, index)` selects a field by its compile-time index. A writable value lets you update the field in place.",
+                    .AddressOf =>
+                        "`addressof(value)` returns a pointer to existing storage. The pointer does not keep the value alive.",
+                    .Print(mode) => match (mode.stream, mode.newline) {
+                        (.Standard, false) =>
+                            "Writes values to standard output without adding a newline.",
+                        (.Standard, true) => "Writes values to standard output and ends the line.",
+                        (.Error, false) =>
+                            "Writes values to standard error without adding a newline.",
+                        (.Error, true) => "Writes values to standard error and ends the line.",
+                    },
+                    .Report(.Assert) =>
+                        "`assert(condition)` stops execution if the condition is false. During compilation, a failed assertion stops static evaluation.",
+                    .Report(.Check) =>
+                        "`check(condition)` records a failure if the condition is false and lets the current test continue.",
+                    .Report(.Require) =>
+                        "`require(condition)` stops the current test if the condition is false. The runner can continue with the next test.",
+                    .Report(.Fail) =>
+                        "`fail()` marks the current test as failed and stops it. Use `fail(message)` to explain why.",
+                    .Dispatch =>
+                        "Checks the static worker of a direct call before ordered parallel execution.",
+                    .Swap =>
+                        "`swap<T>(&left: T, &right: T)` exchanges two writable places without copying. Both places are evaluated in order, even when they coincide.",
+                    .Supports =>
+                        "Checks whether T supports equality returning bool (.Equality), copying (.Copy), or default construction (.Default).",
+                    .MetaConstruct =>
+                        "`construct<S>(values)` builds a struct. `construct<E>(index, values)` selects an enum case by static declaration index. Pass () for no payload.",
+                    .ActiveCase => "Returns the active case as CaseInfo by reading an enum value.",
+                    _ => "",
+                },
+                value_type: .Unrequested,
+            })
+        },
+    };
+
+const test "Workspace: declaration documentation stops at blank lines and preceding items" {
+    let attached = "// First line.\n/// Second line.\n";
+    check(documentation(attached.bytes, attached.byte_length()) == "First line.\nSecond line.");
+    let separated = "// Earlier note.\n\n";
+    check(documentation(separated.bytes, separated.byte_length()).is_empty());
+    let trailing = "fn earlier() {} // Trailing note.\n";
+    check(documentation(trailing.bytes, trailing.byte_length()).is_empty());
+    let inner = "    // Body note.\n";
+    check(documentation(inner.bytes, inner.byte_length()).is_empty());
+}
+
+private const fn described(descriptions: [SymbolDescription], path: str, name: Span) -> bool {
+    for description in descriptions {
+        match description.target {
+            .Source(prior, span) if prior == path
+                && span.start == name.start
+                && span.end == name.end =>
+                return true,
+            _ => {},
+        }
+    }
+    return false;
+}
+
+const fn describe_function(
+    &descriptions: Vector<SymbolDescription>,
+    module: ParsedModule,
+    function: Function
+) {
+    if !described(descriptions, module.source.path, function.name_span) =>
+        descriptions.push(function_description(module, function));
+}
+
+const fn describe_source(
+    &descriptions: Vector<SymbolDescription>,
+    module: ParsedModule,
+    name: Span,
+    signature: Span,
+    start: usize
+) {
+    if !described(descriptions, module.source.path, name) =>
+        descriptions.push(source_description(module, name, signature, start));
+}
+
+// Only closed provided functions have an ordinary signature. Intrinsics
+// whose arguments depend on the call keep their own descriptions.
+const fn provided_signature(
+    catalog: CatalogView,
+    declaration: Declaration,
+    name: str
+) -> Lookup<BuiltinMember> =>
+    match (declaration.kind, declaration.origin) {
+        (.Function(id), .Provided) => closed_signature(catalog, id, name),
+        _ => .Missing,
+    };
+
+private const fn closed_signature(
+    catalog: CatalogView,
+    id: CallableID,
+    name: str
+) -> Lookup<BuiltinMember> {
+    match catalog.callables[id.index].product {
+        .Ready(contract) => {
+            if !contract.constant || contract.asynchronous || !contract.failures.is_empty() =>
+                return .Missing;
+            let model = type_model(
+                catalog,
+                {
+                    inputs: ReadPort::none(),
+                    ...
+                }
+            );
+            var parameters: Vector<String> = [];
+            var label = f"const fn {name}(";
+            for input in contract.parameters {
+                if input.access != .Read || input.stage != .Runtime => return .Missing;
+                match spell_type(model, input.value_type, 256) {
+                    .Known(text) => {
+                        if !parameters.is_empty() => label.append(", ");
+                        label.append(text);
+                        parameters.push(text);
+                    },
+                    _ => return .Missing,
+                }
+            }
+            match spell_type(model, contract.result, 256) {
+                .Known(text) => return .Found({
+                    name: name,
+                    detail: f"{label}) -> {text}",
+                    empty_arguments: parameters.is_empty(),
+                    parameters: &&parameters,
+                    ...
+                }),
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return .Missing;
+}
+
+const fn describe_declaration(
+    &descriptions: Vector<SymbolDescription>,
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    declaration: Declaration
+) {
+    match declaration.origin {
+        .Source(source) if source.name_span.end != source.name_span.start => {
+            let module = addressof(modules[source.source]);
+            match (declaration.scope, declaration.kind) {
+                (.Associated(_) | .Receiver(_), .Function(id)) => {
+                    let index = catalog.function_sources[function_source_index(
+                            catalog,
+                            id
+                        )].declaration;
+                    describe_function(&descriptions, *module, module->syntax.functions[index]);
+                },
+                _ => describe_source(
+                    &descriptions,
+                    *module,
+                    source.name_span,
+                    source.signature_span,
+                    source.span.start as usize
+                ),
+            }
+        },
+        .Provided => {
+            for description in descriptions {
+                match description.target {
+                    .Provided(module, name) if module == declaration.module
+                        && name == declaration.name =>
+                        return,
+                    _ => {},
+                }
+            }
+            match provided_description(declaration.module, declaration.name) {
+                .Missing => {},
+                .Present(description) => {
+                    var detail = description;
+                    match provided_signature(catalog, declaration, declaration.name) {
+                        .Found(signature) => { detail.declaration = signature.detail; },
+                        .Missing => {},
+                    }
+                    descriptions.push(&&detail);
+                },
+            }
+        },
+        _ => {},
+    }
+}

@@ -1,0 +1,83 @@
+import std::async using Operation;
+import std::meta using { TypeKind, ValueOperation, is_integer, meta, supports }
+import std::simd using { f32x4, f32x8, mask4, mask8, mask16, mask32, u8x16, u8x32 }
+
+private enum First {
+    Primary,
+    Secondary,
+}
+
+private class Box {
+    n: i32,
+}
+
+private const fn copyable<T>() -> bool => supports<T>(.Copy);
+
+private const fn initializable<T>() -> bool => supports<T>(.Default);
+
+private const fn duplicate<T: copyable>(value: T) -> T => value;
+
+private const fn initial<T: initializable>() -> T => {};
+
+private const fn filled<T: copyable>(count: usize, value: T) -> Vector<T> {
+    var items = Vector<T>::with_capacity(count);
+    for _ in 0..count {
+        items.push(value);
+    }
+    return items;
+}
+
+private const fn properties() {
+    check(supports<i32>(.Copy) && supports<i32>(.Default));
+    check(supports<(String, [i32; 2])>(.Copy));
+    check(!supports<Operation<i32>>(.Copy));
+    check(!supports<Operation<i32>>(.Default));
+    check(!supports<Box>(.Default));
+    check(supports<Vector<Box>>(.Default));
+    const op = ValueOperation::Copy;
+    check(supports<String>(op));
+    check(initial<First>() == .Primary);
+    check(duplicate(42) == 42);
+    let items = filled(3, 42);
+    check(items.length() == 3 && items[2] == 42);
+    check(filled(0, 42).is_empty());
+}
+
+const test "Operations: static answers and concrete construction agree" {
+    properties();
+}
+
+test "Operations: signature predicates and concrete operations agree" {
+    properties();
+}
+
+private const fn category<T>(value: T) -> TypeKind => meta<T>().kind;
+
+private const fn selected<T>(value: T) -> u64 {
+    const integer = is_integer<T>();
+    return const if integer { value as u64 } else { 0u64 };
+}
+
+private const fn categories() {
+    check(is_integer<i8>() && is_integer<i16>() && is_integer<i32>() && is_integer<i64>());
+    check(is_integer<u8>() && is_integer<u16>() && is_integer<u32>() && is_integer<u64>());
+    check(is_integer<usize>() && is_integer<isize>() && !is_integer<bool>());
+    check(meta<isize>().kind == .SignedInteger && meta<usize>().kind == .UnsignedInteger);
+    check(meta<f32>().kind == .Float && meta<f64>().kind == .Float);
+    check(meta<str>().kind == .Str && meta<String>().kind == .String);
+    check(meta<bool>().kind == .Bool && meta<char>().kind == .Char);
+    check(meta<void>().kind == .Void && category("text".chars) == .Chars);
+    check(meta<u8x16>().kind == .Simd && meta<u8x32>().kind == .Simd);
+    check(meta<f32x4>().kind == .Simd && meta<f32x8>().kind == .Simd);
+    check(meta<mask4>().kind == .Mask && meta<mask8>().kind == .Mask);
+    check(meta<mask16>().kind == .Mask && meta<mask32>().kind == .Mask);
+    check(selected("text") == 0 && selected(42) == 42);
+}
+
+const test "Reflection: ordinary classifiers and all builtin categories" {
+    categories();
+}
+
+test "Reflection: concrete selection agrees with static classification" {
+    categories();
+}

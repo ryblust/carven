@@ -1,0 +1,106 @@
+import .fingerprint using fingerprint;
+import .plan using ResolvedTarget;
+import .platform using { file_error, resolve }
+import std::build using BuildError;
+import std::collections using Lookup;
+import std::fs using { FileError, FileLock, create_directories, join, link_status, parent }
+
+// The persistent file keeps one identity for every profile. The OS releases
+// the lease on process exit, including when cleanup cannot run.
+const fn claim_build(root: str, exclusive: bool) -> Lookup<FileLock> throw BuildError {
+    try {
+        let path = resolve(root)?;
+        if link_status(path)? == .Missing {
+            if exclusive => return .Missing;
+            create_directories(path)?;
+        }
+        if link_status(path)? != .Directory => throw BuildError {
+            message: f"build output is not a directory: '{path}'",
+            ...
+        };
+        let lease = FileLock::acquire(join(path, ".carven-lock"), exclusive, false)?;
+        match lease {
+            .Missing => throw BuildError {
+                message: f"build output is in use: '{path}'",
+                ...
+            },
+            .Found(_) => {},
+        }
+        return lease;
+    } catch {
+        FileError(error) => throw file_error(error),
+    }
+}
+
+// Hold leases only while producing this target. The scheduler never waits
+// for an external writer while it owns an unfinished product of its own.
+const fn try_product(
+    target: ResolvedTarget,
+    exclusive: bool
+) -> (Vector<Lookup<FileLock>>, String) throw BuildError {
+    try {
+        let cache = join(resolve(target.layout.scope)?, ".carven-locks");
+        create_directories(cache)?;
+        if link_status(cache)? != .Directory || resolve(cache)? != cache => throw BuildError {
+            message: f"build product locks must use a direct directory: '{cache}'",
+            ...
+        };
+        let state = fingerprint([], [resolve(target.layout.state)?]);
+        let output = fingerprint([], [target.output_identity]);
+        var leases: Vector<Lookup<FileLock>> = [];
+        for name in [f"state-{state}", f"output-{output}"] {
+            let path = join(cache, name);
+            let lease = FileLock::acquire(path, exclusive, false)?;
+            match lease {
+                .Found(_) => leases.push(&&lease),
+                .Missing => return ([], path),
+            }
+        }
+        return (&&leases, "");
+    } catch {
+        FileError(error) => throw file_error(error),
+    }
+}
+
+const fn wait_for_product(path: str) throw BuildError {
+    try {
+        let lease = FileLock::acquire(path, true, true)?;
+        release_build(lease)?;
+    } catch {
+        FileError(error) => throw file_error(error),
+    }
+}
+
+// Cleanup never resolves an existing path through an alias. A relative plan
+// output may contain '..', so check each component of its original spelling.
+const fn clean_root(root: str) -> String throw BuildError {
+    try {
+        var component: String = root;
+        while !component.is_empty() {
+            match link_status(component)? {
+                .File | .Other => throw BuildError {
+                    message: f"cannot clean through a file or symbolic link: '{component}'",
+                    ...
+                },
+                _ => {},
+            }
+            let next = parent(component);
+            if next == component => break;
+            component = next;
+        }
+        return resolve(root)?;
+    } catch {
+        FileError(error) => throw file_error(error),
+    }
+}
+
+const fn release_build(lock: Lookup<FileLock>) throw BuildError {
+    try {
+        match lock {
+            .Found(held) => held.close()?,
+            .Missing => {},
+        }
+    } catch {
+        FileError(error) => throw file_error(error),
+    }
+}

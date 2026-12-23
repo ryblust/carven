@@ -1,0 +1,249 @@
+import .control using { if_body, match_body, try_body }
+import .statement using statements;
+import .type using { annotation, component, failures, path }
+import .writer using Writer;
+import frontend.parsing.tree using { Expression, InterpolationPart }
+import std::meta using active_case;
+
+private const fn interpolation(&out: Writer, parts: [InterpolationPart]) {
+    out.list("parts", parts.length());
+    for part in parts {
+        match part.kind {
+            .Text(text) => {
+                out.node("", "TextPart", part.span);
+                out.value("value", text);
+            },
+            .Hole(value, format) => {
+                out.node("", "InterpolationHole", part.span);
+                out.expression("value", value);
+                if !format.is_empty() {
+                    out.line("format");
+                    out.open();
+                    interpolation(&out, format);
+                    out.close();
+                }
+            },
+        }
+        out.close();
+    }
+    out.close();
+}
+
+const fn expression_node(&out: Writer, label: str, value: Expression, bytes: [u8]) {
+    let span = value.span;
+    match value.kind {
+        .Integer(integer) => {
+            out.node(label, "IntegerExpression", span);
+            out.value("value", integer);
+        },
+        .Floating(number) => {
+            out.node(label, "FloatingExpression", span);
+            out.value("value", number);
+        },
+        .Text(text) => {
+            out.node(label, "TextExpression", span);
+            out.value("value", text);
+            out.source("spelling", bytes, span);
+        },
+        .CString(text) => {
+            out.node(label, "CStringExpression", span);
+            out.value("value", text);
+            out.source("spelling", bytes, span);
+        },
+        .Interpolation(parts) => {
+            out.node(label, "InterpolatedExpression", span);
+            interpolation(&out, parts);
+        },
+        .Character(character) => {
+            out.node(label, "CharacterExpression", span);
+            out.character("value", character);
+            out.source("spelling", bytes, span);
+        },
+        .Boolean(boolean) => {
+            out.node(label, "BooleanExpression", span);
+            out.line(f"value {boolean}");
+        },
+        .Null => out.node(label, "NullExpression", span),
+        .Path(name) => {
+            out.node(label, "NameExpression", span);
+            path(&out, "path", name);
+        },
+        .Group(inner) => {
+            out.node(label, "GroupExpression", span);
+            out.expression("value", inner);
+        },
+        .Range(first, last, inclusive) => {
+            out.node(label, "RangeExpression", span);
+            out.line(f"inclusive {inclusive}");
+            out.expression("start", first);
+            out.expression("end", last);
+        },
+        .Call(callee, arguments) => {
+            out.node(label, "CallExpression", span);
+            out.expression("callee", callee);
+            out.list("arguments", arguments.length());
+            for argument in arguments {
+                out.expression("", argument);
+            }
+            out.close();
+        },
+        .Pipeline(callee, arguments) => {
+            out.node(label, "PipelineExpression", span);
+            out.expression("input", arguments[0]);
+            out.expression("callee", callee);
+            out.list("arguments", arguments.length() - 1);
+            for index in 1..arguments.length() {
+                out.expression("", arguments[index]);
+            }
+            out.close();
+        },
+        .Lambda(lambda) => {
+            out.node(label, "LambdaExpression", span);
+            out.list("captures", lambda.captures.length());
+            for capture in lambda.captures {
+                out.node("", "LambdaCapture", capture.span);
+                out.value("name", capture.name);
+                out.line(f"access {active_case(capture.access).name}");
+                out.close();
+            }
+            out.close();
+            out.list("parameters", lambda.parameters.length());
+            for parameter in lambda.parameters {
+                out.node("", "LambdaParameter", parameter.span);
+                out.target("target", parameter.target);
+                out.line(f"access {active_case(parameter.access).name}");
+                annotation(&out, "type", parameter.value_type);
+                out.close();
+            }
+            out.close();
+            annotation(&out, "result", lambda.result);
+            failures(&out, "failures", lambda.failures);
+            out.node(
+                "body",
+                if lambda.expression_body { "ExpressionBody" } else { "OrdinaryBlock" },
+                lambda.body_span
+            );
+            statements(&out, "statements", lambda.body);
+            out.close();
+        },
+        .Unary(operator, operand) => {
+            out.node(label, "UnaryExpression", span);
+            out.line(f"operator {active_case(operator).name}");
+            out.expression("operand", operand);
+        },
+        .Binary(operator, left, right) => {
+            out.node(label, "BinaryExpression", span);
+            out.line(f"operator {active_case(operator).name}");
+            out.expression("left", left);
+            out.expression("right", right);
+        },
+        .Field(base, member) => {
+            let numeric = !member.name.is_empty()
+                && 0x30 <= member.name.bytes[0]
+                && member.name.bytes[0] <= 0x39;
+            out.node(
+                label,
+                if numeric { "TupleElementExpression" } else { "MemberExpression" },
+                span
+            );
+            out.expression("base", base);
+            if numeric {
+                out.line(f"index {member.name}");
+                out.source("index spelling", bytes, member.span);
+            } else {
+                component(&out, "member", member);
+            }
+        },
+        .Case(name) => {
+            out.node(label, "EnumCaseExpression", span);
+            out.value("name", name);
+        },
+        .ForValue(form, item) => {
+            out.node(label, "ForValue", span);
+            out.expression("source", form.iterable);
+            out.expression("item", item);
+        },
+        .Index(base, index) => {
+            out.node(label, "IndexExpression", span);
+            out.expression("base", base);
+            out.expression("index", index);
+        },
+        .Construct(target, fields, defaults) => {
+            out.node(label, "ConstructExpression", span);
+            annotation(&out, "type", target);
+            out.line(f"defaults {defaults}");
+            out.list("fields", fields.length());
+            for field in fields {
+                out.node("", "Initializer", field.span);
+                out.value("name", field.name);
+                out.expression("value", field.value);
+                out.close();
+            }
+            out.close();
+        },
+        .PositionalConstruct(target, values) => {
+            out.node(label, "ConstructExpression", span);
+            annotation(&out, "type", target);
+            out.list("values", values.length());
+            for value in values {
+                out.expression("", value);
+            }
+            out.close();
+        },
+        .Elements(elements) => {
+            out.node(label, "ArrayExpression", span);
+            out.list("elements", elements.length());
+            for item in elements {
+                out.expression("", item);
+            }
+            out.close();
+        },
+        .Repeat(element, count) => {
+            out.node(label, "RepeatExpression", span);
+            out.expression("element", element);
+            out.expression("count", count);
+        },
+        .Cast(operand, target) => {
+            out.node(label, "CastExpression", span);
+            out.expression("value", operand);
+            out.type_node("type", target);
+        },
+        .Await(operand) => {
+            out.node(label, "AwaitExpression", span);
+            out.expression("operand", operand);
+        },
+        .Propagate(operand) => {
+            out.node(label, "PropagateExpression", span);
+            out.expression("operand", operand);
+        },
+        .Tuple(elements) => {
+            out.node(label, "TupleExpression", span);
+            out.list("elements", elements.length());
+            for item in elements {
+                out.expression("", item);
+            }
+            out.close();
+        },
+        .ConstBlock(block) => {
+            out.node(label, "ConstBlock", span);
+            match block.label {
+                .Anonymous => {},
+                .Named(name) => out.value("label", name),
+            }
+            statements(&out, "body", block.body);
+        },
+        .If(form) => {
+            out.node(label, "IfExpression", span);
+            if_body(&out, form);
+        },
+        .Match(form) => {
+            out.node(label, "MatchExpression", span);
+            match_body(&out, form);
+        },
+        .Try(form) => {
+            out.node(label, "TryExpression", span);
+            try_body(&out, form);
+        },
+    }
+    out.close();
+}

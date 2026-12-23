@@ -1,0 +1,364 @@
+import semantic.observation.values using scalar_text;
+import semantic.body.operand using delivery;
+import semantic.callable.contracts using function_contract;
+import semantic.program.edges using { expression_edge, unknown_name }
+import semantic.program.model using { CheckedProgramView, FunctionID }
+import semantic.type.canonical using TypeID;
+import semantic.type.display using spell_type;
+import semantic.type.query using { TypeModel, program_type_model }
+import source.text using { Span, position_in }
+import std::collections using HashSet;
+
+struct ObservedOperation {
+    line: usize,
+    span: Span,
+    kind: String,
+    left: String,
+    right: String,
+    result: String,
+}
+
+struct ObservedCallee {
+    parent: usize,
+    call: Span,
+    path: String,
+    name: String,
+    selection: Span,
+    parameters: Vector<String>,
+    static_arguments: Vector<String>,
+    result: String,
+    observed: Vector<ObservedOperation>,
+}
+
+struct MissingCall {
+    parent: usize,
+    call: Span,
+    kind: String,
+}
+
+struct SelectedInstance {
+    call: Span,
+    parameters: Vector<String>,
+    static_arguments: Vector<String>,
+    result: String,
+    observed: Vector<ObservedOperation>,
+    callees: Vector<ObservedCallee>,
+    missing: Vector<MissingCall>,
+}
+
+struct OperationReport {
+    state: String,
+    instances: Vector<SelectedInstance>,
+}
+
+private const fn spelling(model: TypeModel, id: TypeID) -> String =>
+    match spell_type(model, .Concrete(id), 256) {
+        .Known(name) => name,
+        _ => "?",
+    };
+
+private struct PendingCall {
+    id: FunctionID,
+    parent: usize,
+    span: Span,
+}
+
+// Each root owns its own breadth-first traversal. A callee's first incoming
+// edge gives one shortest path, even through shared or recursive instances.
+private struct Traversal {
+    seen: HashSet<usize>,
+    pending: Vector<PendingCall>,
+    missing: Vector<MissingCall>,
+    count: usize,
+    limited: bool,
+}
+
+private const fn signature_of(
+    program: CheckedProgramView,
+    id: FunctionID
+) -> (Vector<String>, Vector<String>, String) {
+    let model = program_type_model(program);
+    let signature = function_contract(program.callables, program.functions[id.index]);
+    var parameters: Vector<String> = [];
+    var arguments: Vector<String> = [];
+    for parameter in signature.parameters {
+        parameters.push(spelling(model, parameter.value_type));
+    }
+    for root in program.instance_arguments[id.index] {
+        let value = scalar_text(model, program.constants, program.constants.roots()[root.index]);
+        arguments.push(if value.is_empty() { "?" } else { value });
+    }
+    return (&&parameters, &&arguments, spelling(model, signature.result));
+}
+
+private const fn missing(&walk: Traversal, parent: usize, span: Span, kind: str) {
+    if walk.missing.length() == 64 => walk.limited = true;
+    else => walk.missing.push({ parent, span, String::from_str(kind) });
+}
+
+// Inspect only the runtime projection of a completed body. Ordinary branches
+// can both contribute. Taking a function value is not a call.
+private const fn inspect_body(
+    program: CheckedProgramView,
+    id: FunctionID,
+    source: usize,
+    parent: usize,
+    &walk: Traversal,
+    &remaining: usize
+) -> Vector<ObservedOperation> {
+    let model = program_type_model(program);
+    var observed: Vector<ObservedOperation> = [];
+    match program.functions[id.index].body {
+        .Source(body) => {
+            for expression in body.expressions {
+                if remaining == 0 {
+                    walk.limited = true;
+                    break;
+                }
+                remaining -= 1;
+                var symbol = String {};
+                var left = String {};
+                var right = String {};
+                match expression_edge(program, body, expression) {
+                    .Target(.FunctionValue, _) | .Target(.Closure, _) => continue,
+                    .Target(_, .Instance(target)) => {
+                        let index = target.index;
+                        if !walk.seen.insert(&&index) => continue;
+                        if walk.pending.length() == 64 {
+                            walk.limited = true;
+                            break;
+                        }
+                        walk.pending.push({ target, parent, expression.span });
+                        continue;
+                    },
+                    .Target(_, .Source(_)) => missing(
+                        &walk,
+                        parent,
+                        expression.span,
+                        "source-target"
+                    ),
+                    .Unknown(kind) => missing(&walk, parent, expression.span, unknown_name(kind)),
+                    .None => {},
+                }
+                if walk.limited => break;
+                match expression.kind {
+                    .Binary(op, a, b) if op == .Equal || op == .NotEqual => {
+                        symbol = if op == .Equal { "==" } else { "!=" };
+                        left = spelling(model, body.expressions[a.index].value_type);
+                        right = spelling(model, body.expressions[b.index].value_type);
+                    },
+                    .Default => { symbol = "default"; },
+                    _ => continue,
+                }
+                if walk.count == 64 {
+                    walk.limited = true;
+                    break;
+                }
+                walk.count += 1;
+                observed.push({
+                    line: position_in(program.sources[source], expression.span.start as usize).line,
+                    span: expression.span,
+                    kind: symbol,
+                    left: left,
+                    right: right,
+                    result: spelling(model, expression.value_type)
+                });
+            }
+            if walk.limited => return observed;
+            // A binding consumes its initializer as a value. Reading a place
+            // elsewhere (for example, a comparison) need not require Copy.
+            for region in body.regions {
+                for statement in region.statements {
+                    if remaining == 0 {
+                        walk.limited = true;
+                        break;
+                    }
+                    remaining -= 1;
+                    match statement.kind {
+                        .Bind(_, id) => {
+                            let value = addressof(body.expressions[id.index]);
+                            if delivery(program.type_contents, *value, .Value) != .Copy => continue;
+                            if walk.count == 64 {
+                                walk.limited = true;
+                                break;
+                            }
+                            walk.count += 1;
+                            observed.push({
+                                line: position_in(
+                                    program.sources[source],
+                                    value->span.start as usize
+                                ).line,
+                                span: value->span,
+                                kind: "copy",
+                                result: spelling(model, value->value_type),
+                                ...
+                            });
+                        },
+                        _ => {},
+                    }
+                }
+                if walk.limited => break;
+            }
+        },
+        _ => assert(false, "only source bodies have observed operations"),
+    }
+    return observed;
+}
+
+private const fn describe(
+    program: CheckedProgramView,
+    id: FunctionID,
+    call: Span,
+    source: usize,
+    &report: OperationReport,
+    &remaining: usize
+) {
+    match program.functions[id.index].body {
+        .Source(_) => {},
+        _ => {
+            report.state = "unavailable";
+            return;
+        },
+    }
+    var walk = Traversal {
+        seen: HashSet<usize>::new(),
+        ...
+    };
+    let root = id.index;
+    walk.seen.insert(&&root);
+    let (parameters, arguments, result) = signature_of(program, id);
+    var item = SelectedInstance {
+        call: call,
+        parameters: &&parameters,
+        static_arguments: &&arguments,
+        result: &&result,
+        observed: inspect_body(program, id, source, 0, &walk, &remaining),
+        ...
+    };
+    var next = 0usize;
+    while !walk.limited && next < walk.pending.length() {
+        let edge = walk.pending[next];
+        next += 1;
+        let function = addressof(program.functions[edge.id.index]);
+        let definition = program.callables[function->callable.index].definition;
+        let decl = addressof(program.declarations[definition.index]);
+        let gap: str = match function->body {
+            .Native(_) => "native",
+            .Provided(_) => "provided",
+            .Reserved => "unavailable",
+            .Source(_) => "",
+        };
+        if !gap.is_empty() {
+            missing(&walk, edge.parent, edge.span, gap);
+            continue;
+        }
+        match decl->origin {
+            .Source(site) => {
+                let (inputs, values, output) = signature_of(program, edge.id);
+                let index = item.callees.length() + 1;
+                item.callees.push({
+                    parent: edge.parent,
+                    call: edge.span,
+                    path: program.sources[site.source].path,
+                    name: decl->name,
+                    selection: site.name_span,
+                    parameters: &&inputs,
+                    static_arguments: &&values,
+                    result: &&output,
+                    observed: inspect_body(program, edge.id, site.source, index, &walk, &remaining)
+                });
+            },
+            .Provided => missing(&walk, edge.parent, edge.span, "provided"),
+        }
+    }
+    if walk.limited => report.state = "limited";
+    else if !walk.missing.is_empty() && report.state == "observed" => report.state = "partial";
+    item.missing = (&&walk).missing;
+    report.instances.push(&&item);
+}
+
+const fn capture_operations(
+    program: CheckedProgramView,
+    path: str,
+    at: usize,
+    target: str,
+    name: Span,
+    work: usize
+) -> OperationReport {
+    var report = OperationReport {
+        state: "observed",
+        ...
+    };
+    var seen = HashSet<usize>::new();
+    var remaining = work;
+    for caller in program.functions {
+        if remaining == 0 {
+            report.state = "limited";
+            return report;
+        }
+        remaining -= 1;
+        let definition = program.callables[caller.callable.index].definition;
+        match program.declarations[definition.index].origin {
+            .Source(site) if program.sources[site.source].path == path
+                && site.span.start as usize <= at
+                && at < site.span.end as usize => {},
+            _ => continue,
+        }
+        match caller.body {
+            .Source(body) => {
+                for expression in body.expressions {
+                    if remaining == 0 {
+                        report.state = "limited";
+                        return report;
+                    }
+                    remaining -= 1;
+                    if expression.span.start as usize > at
+                        || at >= expression.span.end as usize
+                        || expression.dispatch =>
+                        continue;
+                    match expression.kind {
+                        .Call(.Instance(id), arguments) => {
+                            // The queried name can itself be an argument of a
+                            // call to the same declaration, including a nested call.
+                            var inside = false;
+                            for argument in arguments {
+                                let span = body.expressions[argument.index].span;
+                                if span.start as usize <= at && at < span.end as usize =>
+                                    inside = true;
+                            }
+                            if inside => continue;
+                            let callable = program.functions[id.index].callable;
+                            let decl = program.callables[callable.index].definition;
+                            match program.declarations[decl.index].origin {
+                                .Source(site) if program.sources[site.source].path == target
+                                    && site.name_span.start == name.start
+                                    && site.name_span.end == name.end => {
+                                    let index = id.index;
+                                    if !seen.insert(&&index) => continue;
+                                    if seen.length() > 16 {
+                                        report.state = "limited";
+                                        return report;
+                                    }
+                                    describe(
+                                        program,
+                                        id,
+                                        expression.span,
+                                        site.source,
+                                        &report,
+                                        &remaining
+                                    );
+                                    if report.state == "limited" => return report;
+                                },
+                                _ => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if seen.is_empty() => report.state = "no_instance";
+    return report;
+}

@@ -1,0 +1,678 @@
+import std::ascii using is_digit;
+import std::collections using { ByteDigest, HashMap, HashSet }
+import std::compiler.installation using compiler;
+import std::fs using {
+    FileError,
+    canonical,
+    create_directory_new,
+    filename,
+    join,
+    link_status,
+    parent,
+    read_text,
+    remove,
+    resolve,
+    signature,
+    status,
+    write_text
+}
+import std::json using { JSONParseError, JSONValue, JSONValueError, encode }
+import std::meta using active_case;
+import std::process using { ProcessError, environment, find_executable, operating_system, run_with }
+import std::utf using { ends_with, lines, starts_with }
+
+private struct TidyError {
+    message: String,
+}
+
+private const fn require(condition: bool, message: str) throw TidyError {
+    if !condition => throw TidyError { message: message };
+}
+
+private const metadata = "carven-native-metadata-v1\n";
+private const link_prefix = "carven-native-link-v4\n";
+
+// The build receipts frame UTF-8 strings with decimal byte lengths.
+private const fn frame(data: str, &offset: usize, path: str) -> str throw TidyError {
+    let bytes = data.bytes;
+    let first = offset;
+    var length = 0usize;
+    while offset < bytes.length() && bytes[offset] != 0x3a {
+        let byte = bytes[offset];
+        if !is_digit(byte) => throw TidyError { message: f"Invalid native receipt {path}" };
+        let digit = (byte - 0x30) as usize;
+        if digit > bytes.length() || length > (bytes.length() - digit) / 10 =>
+            throw TidyError { message: f"Oversized native receipt field in {path}" };
+        length = length * 10 + digit;
+        offset += 1;
+    }
+    if offset == first || offset == bytes.length() || length >= bytes.length() - offset =>
+        throw TidyError { message: f"Truncated native receipt {path}" };
+    let start = offset + 1;
+    offset = start + length;
+    if offset < bytes.length() && (bytes[offset] & 0xc0) == 0x80 =>
+        throw TidyError { message: f"Invalid UTF-8 boundary in {path}" };
+    return str::from_utf8_unchecked(bytes.slice(start, offset));
+}
+
+private const fn count(data: str, &offset: usize, path: str) -> usize throw TidyError {
+    let text = frame(data, &offset, path)?;
+    if text.is_empty() || text.byte_length() > 9 =>
+        throw TidyError { message: f"Invalid native receipt count in {path}" };
+    var result = 0usize;
+    for byte in text.bytes {
+        if !is_digit(byte) =>
+            throw TidyError { message: f"Invalid native receipt count in {path}" };
+        result = result * 10 + (byte - 0x30) as usize;
+    }
+    if result > data.byte_length() =>
+        throw TidyError { message: f"Oversized native receipt count in {path}" };
+    return result;
+}
+
+private struct Input {
+    path: String,
+    stamp: String,
+}
+
+private struct Receipt {
+    values: Vector<String>,
+    inputs: Vector<Input>,
+}
+
+private const fn receipt_payload(text: str, path: str) -> str throw TidyError {
+    if !starts_with(text, link_prefix) => return text;
+    var offset = link_prefix.byte_length();
+    return frame(text, &offset, path)?;
+}
+
+private const fn receipt_values(
+    data: str,
+    &offset: usize,
+    path: str
+) -> Vector<String> throw TidyError {
+    require(
+        starts_with(data, metadata),
+        f"No completed native receipt at {path}. Build this product first."
+    )?;
+    offset = metadata.byte_length();
+    let values = count(data, &offset, path)?;
+    var result: Vector<String> = [];
+    for _ in 0..values {
+        result.push(frame(data, &offset, path)?);
+    }
+    return result;
+}
+
+private const fn record(path: str) -> Receipt throw FileError + TidyError {
+    let text = read_text(path)?;
+    let data = receipt_payload(text, path)?;
+    var offset = 0usize;
+    var result = Receipt {
+        values: receipt_values(data, &offset, path)?,
+        ...
+    };
+    let inputs = count(data, &offset, path)?;
+    for _ in 0..inputs {
+        result.inputs.push({
+            path: frame(data, &offset, path)?,
+            stamp: frame(data, &offset, path)?,
+        });
+    }
+    require(offset == data.byte_length(), f"Trailing native receipt data in {path}")?;
+    return result;
+}
+
+private const fn object_key(source: str) -> String {
+    // This is the empty-file-list form of std::build's carven-content-v2 fingerprint.
+    var digest = ByteDigest::new();
+    digest.update(f"17:carven-content-v21:1{source.byte_length()}:{source}1:0".bytes);
+    let (low, high) = digest.value();
+    return f"{low:016x}{high:016x}";
+}
+
+private const fn is_object(path: str) -> bool => ends_with(path, ".o") || ends_with(path, ".obj");
+
+private const fn linked_objects(
+    path: str,
+    root: str,
+    output: str
+) -> HashMap<String, String> throw FileError + TidyError {
+    let receipt = record(path)?;
+    require(!receipt.inputs.is_empty(), f"No native inputs in {path}")?;
+    let built = receipt.inputs.last();
+    require(
+        join(root, built.path) == output && built.stamp == signature(output)?,
+        f"Product output changed after recording {path}. Build this product first."
+    )?;
+    var objects = HashMap<String, String>::new();
+    for item in receipt.inputs {
+        if is_object(item.path) {
+            let key = resolve(join(root, item.path))?;
+            let stamp = item.stamp;
+            objects.insert(&&key, &&stamp);
+        }
+    }
+    return objects;
+}
+
+private const fn compile_end(values: [String], path: str) -> usize throw TidyError {
+    for index in 1..values.length() {
+        if values[index] == "-c" && values.length() - index >= 5 && values[index + 2] == "-o" =>
+            return index;
+    }
+    throw TidyError { message: f"No supported Clang compile command in {path}" };
+}
+
+private const fn text_prefix(root: str, argument: str) -> String throw FileError + TidyError {
+    let pch = resolve(join(root, argument))?;
+    require(ends_with(pch, ".pch"), f"Unsupported native prefix {pch}")?;
+    let base = str::from_utf8_unchecked(pch.bytes.slice(0, pch.byte_length() - 4));
+    let path = f"{base}.state";
+    let receipt = record(path)?;
+    let end = compile_end(receipt.values, path)?;
+    require(
+        end >= 2
+        && receipt.values[end - 2] == "-x"
+        && receipt.values[end - 1] == "c++-header"
+        && resolve(join(root, receipt.values[end + 3]))? == pch,
+        f"Prefix command in {path} does not build {pch}"
+    )?;
+    let header = resolve(join(root, receipt.values[end + 1]))?;
+    let actual = signature(header)?;
+    for input in receipt.inputs {
+        if join(root, input.path) == header && input.stamp == actual => return header;
+    }
+    throw TidyError {
+        message: f"Prefix input changed after recording {path}. Build this product first."
+    };
+}
+
+private const fn analysis_command(
+    path: str,
+    root: str,
+    source: str,
+    linked: HashMap<String, String>,
+    &prefixes: HashMap<String, String>
+) -> (String, Vector<String>) throw FileError + TidyError {
+    if status(path)? == .Missing => return ("", []);
+    let text = read_text(path)?;
+    let data = receipt_payload(text, path)?;
+    var offset = 0usize;
+    let values = receipt_values(data, &offset, path)?;
+    let end = compile_end(values, path)?;
+    require(
+        end >= 6
+        && resolve(join(root, values[end + 1]))? == source
+        && (values[end - 5] == "-MD" || values[end - 5] == "-MMD")
+        && values[end - 4] == "-MF"
+        && values[end - 2] == "-MT"
+        && values[end - 1] == "object",
+        f"Unsupported object recipe in {path}"
+    )?;
+    var source_stamp = String {};
+    var physical = String {};
+    let inputs = count(data, &offset, path)?;
+    for _ in 0..inputs {
+        let file = frame(data, &offset, path)?;
+        let stamp = frame(data, &offset, path)?;
+        if file == source => source_stamp = stamp;
+        // A shared object can differ from the nominal -o path. Match its
+        // signed input to the link, independently of depfiles and prefixes.
+        if !is_object(file) => continue;
+        let candidate = resolve(join(root, file))?;
+        let expected = linked.find(candidate);
+        if expected == nullptr => continue;
+        require(physical.is_empty(), f"Ambiguous linked object in {path}")?;
+        require(
+            stamp == *expected && signature(candidate)? == stamp,
+            f"Linked object changed after recording {path}. Build this product first."
+        )?;
+        physical = &&candidate;
+    }
+    require(offset == data.byte_length(), f"Trailing native receipt data in {path}")?;
+    if physical.is_empty() => return ("", []);
+    require(
+        !source_stamp.is_empty() && signature(source)? == source_stamp,
+        f"Source changed after recording {path}. Build this product first."
+    )?;
+
+    var arguments: Vector<String> = [];
+    var index = 0usize;
+    let flags = end - 5;
+    while index < flags {
+        let argument = values[index];
+        if argument == "-include-pch" {
+            require(index + 1 < flags, f"Missing prefix argument in {path}")?;
+            let prefix = values[index + 1];
+            let prior = prefixes.find(prefix);
+            let header = if prior == nullptr {
+                let parsed = text_prefix(root, prefix)?;
+                let key = prefix;
+                let value = parsed;
+                prefixes.insert(&&key, &&value);
+                parsed
+            } else { *prior };
+            arguments.append(["-include", header]);
+            index += 2;
+        } else {
+            arguments.push(argument);
+            index += 1;
+        }
+    }
+    return (physical, &&arguments);
+}
+
+private struct Options {
+    product: String,
+    unit: String,
+    profile: String,
+    tool: String,
+    all: bool,
+    warnings_as_errors: bool,
+    help: bool,
+}
+
+private const fn usage() {
+    println(
+        "Usage: carven interpret clang_tidy.cv -- [PRODUCT | --all] [--unit PATH] [--debug | --release] [--clang-tidy PATH] [--warnings-as-errors]"
+    );
+    println(
+        "Analyze generated C++ from the current build. Default selection: enabled products and the project profile."
+    );
+    println(
+        "Name a product explicitly to include it even if disabled. --all includes all ordinary products."
+    );
+    println(
+        "--unit matches one exact generated-relative path or a unique filename. Build the desired product/profile first."
+    );
+    println("For a full audit use carven run --release clang_tidy.cv -- --all.");
+    println("--warnings-as-errors makes any enabled diagnostic warning fail the audit.");
+    println(
+        "Use clang-tidy on PATH or give its executable explicitly. Binary PCH is replayed as a textual include."
+    );
+}
+
+private const fn options(args: [String]) -> Options throw TidyError {
+    var result = Options {};
+    var index = 0usize;
+    while index < args.length() {
+        let argument = args[index];
+        index += 1;
+        match argument {
+            "-h" | "--help" => { result.help = true; },
+            "--all" => { result.all = true; },
+            "--warnings-as-errors" => { result.warnings_as_errors = true; },
+            "--debug" | "--release" => {
+                require(result.profile.is_empty(), "Choose a single build profile.")?;
+                result.profile = argument;
+            },
+            "--unit" | "--clang-tidy" => {
+                require(
+                    index < args.length()
+                    && !args[index].is_empty()
+                    && !starts_with(args[index], "--"),
+                    f"{argument} needs a value."
+                )?;
+                if argument == "--unit" {
+                    require(result.unit.is_empty(), "Choose a single generated unit.")?;
+                    result.unit = args[index];
+                } else {
+                    require(result.tool.is_empty(), "Choose a single clang-tidy executable.")?;
+                    result.tool = args[index];
+                }
+                index += 1;
+            },
+            _ => {
+                require(
+                    !starts_with(argument, "-") && result.product.is_empty(),
+                    f"Unexpected argument {argument}."
+                )?;
+                result.product = argument;
+            },
+        }
+    }
+    require(!result.all || result.product.is_empty(), "Choose a product or --all.")?;
+    return result;
+}
+
+private const fn temporary() -> String throw FileError + ProcessError + TidyError {
+    var base = environment("TMPDIR")?;
+    if base.is_empty() && operating_system() == .Windows => base = environment("TEMP")?;
+    if base.is_empty() && operating_system() != .Windows => base = "/tmp";
+    require(!base.is_empty(), "Set TEMP to a writable temporary directory.")?;
+    let root = canonical(base)?;
+    var ordinal = 0usize;
+    while {
+        let path = join(root, f"carven-clang-tidy-{ordinal}");
+        if create_directory_new(path)? => return path;
+        ordinal += 1;
+    }
+}
+
+private struct Product {
+    name: String,
+    generated: String,
+    objects: String,
+    state: String,
+    output: String,
+    archive: bool,
+    units: Vector<String>,
+}
+
+private const fn capture(
+    tool: str,
+    args: [String],
+    root: str,
+    output: str
+) -> String throw FileError + ProcessError + TidyError {
+    let code = run_with(
+        tool,
+        args,
+        {
+            directory: root,
+            stdout: output,
+            ...
+        }
+    )?;
+    require(code == 0, f"{tool} {args[0]} exited with status {code}.")?;
+    return read_text(output)?;
+}
+
+private const fn manifest_units(
+    name: str,
+    path: str
+) -> Vector<String> throw FileError + TidyError {
+    try {
+        let manifest = JSONValue::parse(read_text(path)?)?;
+        var units: Vector<String> = [];
+        for artifact in manifest.elements_at("artifacts")? {
+            let unit = artifact.get_str("path")?;
+            if artifact.get_str("role")? == "native-source" && ends_with(unit, ".cpp") =>
+                units.push(unit);
+        }
+        return units;
+    } catch {
+        JSONParseError(error) => throw TidyError {
+            message: f"Reading {name} manifest {path}: {active_case(error.kind).name} at byte {error.offset}"
+        },
+        JSONValueError(error) => throw TidyError {
+            message: f"Reading {name} manifest {path}: {active_case(error).name}"
+        },
+    }
+}
+
+private const fn products(
+    root: str,
+    fetched: str,
+    options: Options
+) -> Vector<Product> throw FileError + ProcessError + TidyError {
+    var args: Vector<String> = ["query"];
+    if !options.profile.is_empty() => args.push(options.profile);
+    try {
+        let response = JSONValue::parse(capture(compiler()?, args, root, fetched)?)?;
+        let plan = response.get("project")?;
+        require(plan.get_str("root")? == root, "Run clang-tidy from the project root.")?;
+        let profile = plan.get_str("profile")?;
+        let build_profile = if profile == "Release" { "--release" } else { "--debug" };
+        var result: Vector<Product> = [];
+        for target in plan.elements_at("targets")? {
+            if target.get_str("role")? != "product"
+                || target.get_str("kind")? == "source-library" =>
+                continue;
+            let name = target.get_str("name")?;
+            if !options.product.is_empty() {
+                if name != options.product => continue;
+            } else if !options.all && target.get_bool("disabled")? => continue;
+            let generated = resolve(join(root, target.get_str("generated")?))?;
+            let path = join(generated, "manifest.json");
+            require(
+                status(path)? == .File,
+                f"No generated product for {name}. Run carven build {build_profile} {name} first."
+            )?;
+            result.push({
+                name: name,
+                generated: generated,
+                objects: resolve(join(root, target.get_str("objects")?))?,
+                state: resolve(join(root, target.get_str("state")?))?,
+                output: resolve(join(root, target.get_str("output_path")?))?,
+                archive: target.get_str("kind")? == "static-library",
+                units: manifest_units(name, path)?,
+            });
+        }
+        if result.is_empty() {
+            let message: String = if options.product.is_empty() {
+                "The project has no selected native products."
+            } else { f"Unknown native product {options.product}." };
+            throw TidyError { message: message };
+        }
+        return result;
+    } catch {
+        JSONParseError(error) => throw TidyError {
+            message: f"Reading project query {fetched}: {active_case(error.kind).name} at byte {error.offset}"
+        },
+        JSONValueError(error) => throw TidyError {
+            message: f"Reading project query {fetched}: {active_case(error).name}"
+        },
+    }
+}
+
+private const fn select_unit(&products: Vector<Product>, selector: str) throw TidyError {
+    if selector.is_empty() => return;
+    var matches: Vector<(usize, String)> = [];
+    for index in 0..products.length() {
+        for unit in products[index].units {
+            if unit == selector || filename(unit) == selector => matches.push((index, unit));
+        }
+    }
+    require(!matches.is_empty(), f"No generated unit named {selector} in the selected products.")?;
+    if matches.length() != 1 {
+        eprintln(f"Ambiguous generated unit {selector}. Choose one exact path and product:");
+        for candidate in matches {
+            eprintln(f"  {products[candidate.0].name} --unit {candidate.1}");
+        }
+        throw TidyError { message: "A single generated unit is required." };
+    }
+    let (index, unit) = matches[0];
+    var product = products.remove(index);
+    product.units = [unit];
+    products = [&&product];
+}
+
+private const fn driver_resource(
+    flags: [String],
+    root: str,
+    probe: str,
+    &resources: HashMap<String, String>
+) -> String throw FileError + ProcessError + TidyError {
+    var key = String {};
+    for arg in flags {
+        if arg == "-resource-dir" || starts_with(arg, "-resource-dir=") => return "";
+        key.append_format(f"{arg.byte_length()}:{arg}");
+    }
+    let prior = resources.find(key);
+    if prior != nullptr => return *prior;
+    var query = Vector<String>::from_slice(flags.slice(1, flags.length()));
+    query.push("-print-resource-dir");
+    let reported = lines(capture(flags[0], query, root, probe)?);
+    require(
+        reported.length() == 1 && !reported[0].is_empty(),
+        f"Invalid Clang resource directory from {flags[0]}."
+    )?;
+    let resource = join(root, reported[0]);
+    require(
+        status(resource)? == .Directory,
+        f"Clang resource directory is unavailable: {resource}"
+    )?;
+    // LibTooling otherwise injects the clang-tidy installation's own directory.
+    let replacement = f"-resource-dir={resource}";
+    let stored = replacement;
+    resources.insert(&&key, &&stored);
+    return replacement;
+}
+
+private struct CompileCommand {
+    directory: String,
+    file: String,
+    arguments: Vector<String>,
+}
+
+private const fn append_product(
+    &commands: Vector<CompileCommand>,
+    &prefixes: HashMap<String, String>,
+    &resources: HashMap<String, String>,
+    root: str,
+    probe: str,
+    product: Product,
+    explicit_unit: bool
+) throw FileError + ProcessError + TidyError {
+    let link = join(product.state, if product.archive { "archive.state" } else { "link.state" });
+    let linked = linked_objects(link, root, product.output)?;
+    var matched = HashSet<String>::new();
+    var skipped = 0usize;
+    let initial = commands.length();
+    for unit in product.units {
+        let source = resolve(join(product.generated, unit))?;
+        require(
+            starts_with(source, f"{product.generated}/")
+            && link_status(source)? == .File
+            && canonical(source)? == source,
+            f"Generated source is missing or redirects outside its expected path: {source}"
+        )?;
+        let key = object_key(source);
+        let ordinary = join(product.objects, f"{key}.o");
+        var (object, arguments) = analysis_command(
+            join(product.state, f"objects/{key}.state"),
+            root,
+            source,
+            linked,
+            &prefixes
+        )?;
+        if object.is_empty() {
+            require(
+                !explicit_unit && !linked.contains(ordinary),
+                f"No matching compile receipt for {product.name} unit {unit}. Build this product first."
+            )?;
+            skipped += 1;
+            continue;
+        }
+        matched.insert(&&object);
+        let resource = driver_resource(arguments, root, probe, &resources)?;
+        if !resource.is_empty() => arguments.push(resource);
+        arguments.append(["-c", source]);
+        commands.push({
+            directory: root,
+            file: source,
+            arguments: &&arguments
+        });
+    }
+
+    if !explicit_unit {
+        let owned = join(parent(product.state), f".carven-closed-objects/{product.name}");
+        for item in linked.entries() {
+            if starts_with(item.key, f"{owned}/") && !matched.contains(item.key) =>
+                throw TidyError {
+                    message: f"No generated source receipt for linked object {item.key}. Build this product first."
+                };
+        }
+    }
+    println(
+        f"{product.name}: {commands.length() - initial} generated C++ units selected; {skipped} unlinked."
+    );
+}
+
+private const fn response_file(commands: [CompileCommand]) -> String {
+    var text = String {};
+    for command in commands {
+        text.push('"');
+        for character in command.file.chars {
+            if character == '"' || character == '\\' => text.push('\\');
+            text.push(character);
+        }
+        text.append("\"\n");
+    }
+    return text;
+}
+
+private const fn inspect(
+    root: str,
+    scratch: str,
+    options: Options
+) throw FileError + ProcessError + TidyError {
+    let config = join(root, ".clang-tidy");
+    require(link_status(config)? == .File, "Run from the checkout root containing .clang-tidy.")?;
+    var selected = products(root, join(scratch, "project.json"), options)?;
+    select_unit(&selected, options.unit)?;
+    let tool = if options.tool.is_empty() {
+        try {
+            find_executable("clang-tidy")?
+        } catch {
+            ProcessError(_) => throw TidyError {
+                message: "clang-tidy was not found on PATH. Use --clang-tidy PATH."
+            },
+        }
+    } else { options.tool };
+
+    var commands: Vector<CompileCommand> = [];
+    var prefixes = HashMap<String, String>::new();
+    var resources = HashMap<String, String>::new();
+    let probe = join(scratch, "resource-dir.txt");
+    for product in selected {
+        append_product(
+            &commands,
+            &prefixes,
+            &resources,
+            root,
+            probe,
+            product,
+            !options.unit.is_empty()
+        )?;
+    }
+    require(!commands.is_empty(), "No compiled generated C++ units were selected.")?;
+    let database = join(scratch, "compile_commands.json");
+    try {
+        write_text(database, encode(commands)?.to_json()?)?;
+    } catch {
+        JSONValueError(error) => throw TidyError {
+            message: f"Encoding {database}: {active_case(error).name}"
+        },
+    }
+    let response = join(scratch, "sources.rsp");
+    write_text(response, response_file(commands))?;
+    var args: Vector<String> = [f"-p={scratch}", f"--config-file={config}"];
+    if options.warnings_as_errors => args.push("--warnings-as-errors=*");
+    args.push(f"@{response}");
+    let code = run_with(
+        tool,
+        args,
+        {
+            directory: root,
+            ...
+        }
+    )?;
+    require(code == 0, f"clang-tidy exited with status {code}.")?;
+}
+
+private const fn main(args) throw FileError + ProcessError + TidyError {
+    let selected = options(args)?;
+    if selected.help {
+        usage();
+        return;
+    }
+    let root = canonical(".")?;
+    let scratch = temporary()?;
+    let failure = try {
+        inspect(root, scratch, selected)?;
+        String {}
+    } catch {
+        TidyError(error) => error.message,
+        FileError(error) => error.message,
+        ProcessError(.System(code)) =>
+            f"Cannot launch project query or clang-tidy (system error {code}).",
+    };
+    for name in ["project.json", "compile_commands.json", "sources.rsp", "resource-dir.txt"] {
+        remove(join(scratch, name))?;
+    }
+    remove(scratch)?;
+    if !failure.is_empty() => throw TidyError { message: failure };
+}

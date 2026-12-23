@@ -1,0 +1,174 @@
+import .statement using statements;
+import .type using { annotation, failures, path }
+import .writer using Writer;
+import frontend.parsing.tree using {
+    Constant,
+    Enum,
+    Function,
+    GenericParameter,
+    Parameter,
+    Record,
+    Test
+}
+import source.text using { Span, byte_span }
+import std::meta using active_case;
+
+private const fn generics(&out: Writer, parameters: [GenericParameter]) {
+    out.list("generic_parameters", parameters.length());
+    for parameter in parameters {
+        out.node("", "GenericParameter", parameter.span);
+        out.spanned_value("name", parameter.name, parameter.name_span);
+        out.line(f"kind {active_case(parameter.kind).name}");
+        out.list("bounds", parameter.bounds.length());
+        for bound in parameter.bounds {
+            out.value("bound", bound.name);
+        }
+        out.close();
+        out.close();
+    }
+    out.close();
+}
+
+private const fn parameter(&out: Writer, value: Parameter) {
+    out.node("", "FunctionParameter", value.signature_span);
+    out.target("target", value.target);
+    out.line(f"stage {active_case(value.stage).name}");
+    out.line(f"access {active_case(value.access).name}");
+    annotation(&out, "type", value.value_type);
+    out.close();
+}
+
+const fn function(&out: Writer, value: Function, bytes: [u8]) {
+    let kind = match value.role {
+        .Named => "FunctionDeclaration",
+        .Entry => "ImplicitEntry",
+        .TypeBlock => "TypeStaticBlock",
+    };
+    out.node("", kind, value.span);
+    if value.role == .Named {
+        out.spanned_value("name", value.name, value.name_span);
+        out.range("signature", value.signature_span);
+    }
+    let owner: str = match value.owner {
+        .Module => "Module",
+        .Associated(_) => "Associated",
+        .Receiver(_) => "Receiver",
+    };
+    out.line(f"owner {owner}");
+    out.line(f"visibility {active_case(value.visibility).name}");
+    out.line(f"constant {value.constant}");
+    out.line(f"async {value.asynchronous}");
+    if value.cpp_export => out.line("cpp_export true");
+    generics(&out, value.generic_parameters);
+    out.list("parameters", value.parameters.length());
+    for element in value.parameters {
+        parameter(&out, element);
+    }
+    out.close();
+    annotation(&out, "result", value.result);
+    failures(&out, "failures", value.failures);
+    let body_span = byte_span(value.signature_span.end as usize, value.span.end as usize);
+    match value.body {
+        .Source(body) => {
+            let label = if value.role == .Entry {
+                "TopLevelBody"
+            } else if (body_span.start as usize) < bytes.length()
+                && bytes[body_span.start as usize] == 0x3d
+            {
+                "ExpressionBody"
+            } else {
+                "OrdinaryBlock"
+            };
+            out.node("body", label, body_span);
+            statements(&out, "statements", body);
+        },
+        .Native(native) => {
+            out.node("body", "NativeDeclaration", body_span);
+            out.line(f"implicit {native.implicit}");
+            path(&out, "target", native.target);
+        },
+    }
+    out.close();
+    out.close();
+}
+
+const fn constant(&out: Writer, value: Constant) {
+    out.node("", "ConstantDeclaration", value.span);
+    out.spanned_value("name", value.name, value.name_span);
+    out.range("signature", value.signature_span);
+    out.line(f"visibility {active_case(value.visibility).name}");
+    annotation(&out, "type", value.value_type);
+    out.expression("initializer", value.initializer);
+    out.close();
+}
+
+const fn test_declaration(&out: Writer, value: Test) {
+    out.node("", "TestDeclaration", value.span);
+    match value.name {
+        .Anonymous => out.line("name <anonymous>"),
+        .Named(name) => out.value("name", name),
+    }
+    out.line(f"stage {active_case(value.stage).name}");
+    out.line(f"async {value.asynchronous}");
+    statements(&out, "body", value.body);
+    out.close();
+}
+
+const fn record(&out: Writer, value: Record, members: [usize], functions: [Function], bytes: [u8]) {
+    let name: str = match value.kind {
+        .Struct => "StructDeclaration",
+        .Class => "ClassDeclaration",
+    };
+    out.node("", name, value.span);
+    out.spanned_value("name", value.name, value.name_span);
+    out.range("signature", value.signature_span);
+    out.line(f"visibility {active_case(value.visibility).name}");
+    generics(&out, value.generic_parameters);
+    out.list("members", value.fields.length() + members.length());
+    var field_index = 0usize;
+    var method_index = 0usize;
+    while field_index < value.fields.length() || method_index < members.length() {
+        if field_index < value.fields.length()
+            && (method_index == members.length()
+                || value.fields[field_index].span.start < functions[members[method_index]].span.start)
+        {
+            let field = value.fields[field_index];
+            out.node("", "FieldDeclaration", field.signature_span);
+            out.spanned_value("name", field.name, field.span);
+            annotation(&out, "type", field.value_type);
+            out.close();
+            field_index += 1;
+        } else {
+            function(&out, functions[members[method_index]], bytes);
+            method_index += 1;
+        }
+    }
+    out.close();
+    out.close();
+}
+
+const fn enumeration(&out: Writer, value: Enum) {
+    out.node("", "EnumDeclaration", value.span);
+    out.spanned_value("name", value.name, value.name_span);
+    out.range("signature", value.signature_span);
+    out.line(f"visibility {active_case(value.visibility).name}");
+    generics(&out, value.generic_parameters);
+    annotation(&out, "underlying", value.underlying);
+    out.list("cases", value.cases.length());
+    for item in value.cases {
+        out.node("", "EnumCase", item.span);
+        out.spanned_value("name", item.name, item.name_span);
+        out.list("payload", item.payload.length());
+        for element in item.payload {
+            out.type_node("", element);
+        }
+        out.close();
+        match item.initializer {
+            .Value(value) => out.expression("initializer", value),
+            .None => {},
+        }
+        out.close();
+    }
+    out.close();
+    out.close();
+}

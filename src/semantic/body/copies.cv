@@ -1,0 +1,88 @@
+import .operand using OperandView;
+import semantic.program.catalog using CatalogView;
+import semantic.program.model using { CheckedBody, CheckedOperand, RegionID, ValueID }
+import semantic.type.forms using { FailureRef, TypeRef }
+import semantic.type.identity using same_ref;
+import source.text using Span;
+
+private const fn inspect_value(
+    catalog: CatalogView,
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    operand: CheckedOperand,
+    subject: TypeRef,
+    &copies: Vector<Span>
+) {
+    let expression = addressof(body.expressions[operand.value.index]);
+    if operand.use == .Value && expression->has_place && same_ref(expression->value_type, subject) {
+        copies.push(expression->span);
+        return;
+    }
+    // Do not cross a nested selection, a deferred native operation or a
+    // short-circuit edge. OperandView only exposes unconditional operands.
+    match expression->kind {
+        .Cpp(_) | .Control(_) => return,
+        _ => {},
+    }
+    let operands = OperandView<TypeRef>::of(
+        expression->kind,
+        .Absent,
+        catalog.callables,
+        catalog.functions,
+        operand.use
+    );
+    for index in 0..operands.length() {
+        inspect_value(catalog, body, operands.at(index), subject, &copies);
+    }
+}
+
+private const fn inspect_arm(
+    catalog: CatalogView,
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    region: RegionID,
+    subject: TypeRef,
+    &copies: Vector<Span>
+) {
+    for statement in body.regions[region.index].statements {
+        match statement.kind {
+            .Bind(_, value)
+                | .Return(value)
+                | .Assign(_, _, value)
+                | .Throw(value)
+                | .Expression(value)
+                | .RestoreOwner(_, value) =>
+                inspect_value(catalog, body, { value, .Value }, subject, &copies),
+            _ => {},
+        }
+        if !statement.exits.normal => return;
+    }
+    match body.regions[region.index].result {
+        .Present(value) => inspect_value(catalog, body, { value, .Value }, subject, &copies),
+        .Absent => {},
+    }
+}
+
+// An open arm loses its typed operands when the checker suspends it.
+// Keep only the locations of copies matching a direct query.
+const fn copy_sites(
+    catalog: CatalogView,
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    condition: ValueID,
+    region: RegionID
+) -> Vector<Span> {
+    let query = match body.expressions[condition.index].kind {
+        .Unary(.Not, inner) => inner,
+        _ => condition,
+    };
+    var copies: Vector<Span> = [];
+    match body.expressions[query.index].kind {
+        .Metadata(.Type(request)) => {
+            match (request.use, request.subject) {
+                (.Supports(.Copy), .Bound(_)) =>
+                    inspect_arm(catalog, body, region, request.subject, &copies),
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return copies;
+}

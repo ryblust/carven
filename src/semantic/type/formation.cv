@@ -1,0 +1,849 @@
+import .canonical using {
+    CppName,
+    CppOperand,
+    CppOperation,
+    CppPart,
+    TypeArgument,
+    TypeID,
+    same_type
+}
+import .codes using require_enum_codes;
+import .deduction using validate_arguments;
+import .forms using {
+    failure_terms,
+    failure_term_count,
+    failure_term,
+    ArgumentRef,
+    ArrayExtent,
+    BoundKind,
+    BoundTypeID,
+    FailureAtom,
+    FailureDemand,
+    FailureRef,
+    FailureTerm,
+    TypeDemand,
+    TypeRef,
+    TypeParameter,
+    TypeParameterContract,
+    TypeUseID,
+    application_row,
+    generic_parameters,
+    nominal_instance,
+}
+import .graph using { lift_arguments, parameter_dependent, type_ref }
+import .identity using { require_application, require_bound }
+import .obligations using range_element_supported;
+import .proof using prove;
+import .query using { body_type_model, extent_value, type_model }
+import frontend.parsing.tree using GenericParameterKind;
+import semantic.body.context using { BodyInput, BodyState }
+import semantic.constant.request using { check_extent, observed_extent }
+import semantic.failure.closed using add_failure;
+import semantic.failure.graph using { read_terms, require_failures }
+import semantic.program.catalog using {
+    CatalogView,
+    application_parameters,
+    builtin,
+    declared_callable,
+    predicate_key,
+    require_type
+}
+import semantic.program.inputs using ReadPort;
+import semantic.program.model using { ConstructionRequest, DeclID, ParameterContract }
+import semantic.program.resolution using validate_operation;
+import source.text using { CompileError, Span, compile_error }
+import std::collections using Lookup;
+
+private const fn require_nominal(
+    catalog: CatalogView,
+    application: BoundTypeID,
+    demand: TypeDemand,
+    module: usize,
+    span: Span
+) -> TypeID throw CompileError + ConstructionRequest {
+    let selected = application_row(catalog.type_forms, application);
+    if selected < catalog.type_forms.instances.length()
+        && (demand == .Identity || catalog.type_forms.instances[selected].state == .Ready)
+    {
+        let value = catalog.type_forms.instances[selected].value_type;
+        require_enum_codes(catalog, .Concrete(value), module, span)?;
+        return value;
+    }
+    throw ConstructionRequest::Nominal({
+        application: application,
+        module: module,
+        span: span,
+    });
+}
+
+const fn normalize_failures(
+    input: BodyInput,
+    source: [FailureRef],
+    demand: FailureDemand,
+    &state: BodyState
+) -> Vector<TypeID> throw CompileError + ConstructionRequest {
+    var result: Vector<TypeID> = [];
+    let terms = read_terms(
+        input.catalog.type_forms,
+        input.catalog.callables,
+        source,
+        demand,
+        input.catalog.inputs
+    );
+    for term in terms {
+        let type = match term.atom {
+            .Type(type) => instantiate_ref(
+                input,
+                type,
+                .Identity,
+                input.module,
+                {},
+                demand,
+                &state
+            )?,
+            .Callable(callable) => {
+                throw ConstructionRequest::Contract(callable, .Failures);
+            },
+            .Parameter(_) => {
+                assert(false, "executable failures require a substituted failure parameter");
+            },
+        };
+        var covered = false;
+        for exclusion in term.excluded {
+            if same_type(
+                type,
+                instantiate_ref(input, exclusion, .Identity, input.module, {}, demand, &state)?
+            ) =>
+                covered = true;
+        }
+        if !covered => add_failure(&result, type);
+    }
+    return result;
+}
+
+private const fn form_argument(
+    input: BodyInput,
+    argument: ArgumentRef,
+    demand: TypeDemand,
+    module: usize,
+    span: Span,
+    failures: FailureDemand,
+    &state: BodyState
+) -> TypeArgument throw CompileError + ConstructionRequest =>
+    match argument {
+        .Type(reference) => .Type(
+            instantiate_ref(input, reference, demand, module, span, failures, &state)?
+        ),
+        .Failures(reference) => .Failures(
+            normalize_failures(input, [reference], failures, &state)?
+        ),
+    };
+
+private const fn complete_extent(
+    input: BodyInput,
+    extent: ArrayExtent,
+    &state: BodyState
+) -> usize throw CompileError + ConstructionRequest {
+    match extent_value(body_type_model(input), extent) {
+        .Known(count) => return count,
+        .Pending => {},
+    }
+    return match extent {
+        .Known(count) => count,
+        .Source(source) => {
+            assert(
+                input.module == source.module,
+                "unprepared extents are evaluated in their lexical module"
+            );
+            check_extent(input, source.expression, &state)?
+        },
+    };
+}
+
+const fn instantiate_ref(
+    input: BodyInput,
+    reference: TypeRef,
+    demand: TypeDemand,
+    module: usize,
+    span: Span,
+    failures: FailureDemand,
+    &state: BodyState
+) -> TypeID throw CompileError + ConstructionRequest {
+    match reference {
+        .Concrete(value) => {
+            require_enum_codes(input.catalog, reference, module, span)?;
+            if demand == .Layout {
+                match input.catalog.types[value.index].kind {
+                    .Record(_) | .Enum(_) => {
+                        let instance = nominal_instance(input.catalog.type_forms, value);
+                        if instance != nullptr => return require_nominal(
+                            input.catalog,
+                            instance->application,
+                            demand,
+                            module,
+                            span
+                        )?;
+                    },
+                    .Array(child, _) => {
+                        instantiate_ref(
+                            input,
+                            .Concrete(child),
+                            demand,
+                            module,
+                            span,
+                            failures,
+                            &state
+                        )?;
+                    },
+                    .Tuple(children) => {
+                        for child in children {
+                            instantiate_ref(
+                                input,
+                                .Concrete(child),
+                                demand,
+                                module,
+                                span,
+                                failures,
+                                &state
+                            )?;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            return value;
+        },
+        .Bound(_) => {},
+    }
+    let id = match reference {
+        .Bound(id) => id,
+        _ => {
+            assert(false, "a bound reference has a graph node");
+        },
+    };
+    let catalog = input.catalog;
+    return match catalog.type_forms.nodes[id.index].kind {
+        .Parameter(_) => {
+            assert(false, "canonical formation requires a substituted type reference");
+        },
+        .Pointer(child, access) => require_type(
+            catalog,
+            .Pointer(instantiate_ref(input, child, demand, module, span, failures, &state)?, access)
+        )?,
+        .Slice(child) => require_type(
+            catalog,
+            .Slice(instantiate_ref(input, child, demand, module, span, failures, &state)?)
+        )?,
+        .Array(child, extent) => {
+            let element = instantiate_ref(input, child, demand, module, span, failures, &state)?;
+            let count = complete_extent(input, extent, &state)?;
+            require_type(catalog, .Array(element, count))?
+        },
+        .Tuple(children) => {
+            var elements: Vector<TypeID> = [];
+            for child in children {
+                elements.push(
+                    instantiate_ref(input, child, demand, module, span, failures, &state)?
+                );
+            }
+            if elements.is_empty() {
+                builtin(catalog, .Void)
+            } else {
+                require_type(catalog, .Tuple(&&elements))?
+            }
+        },
+        .Apply(application) => {
+            var arguments: Vector<TypeArgument> = [];
+            for source in application.arguments {
+                arguments.push(
+                    form_argument(input, source, .Identity, module, span, failures, &state)?
+                );
+            }
+            apply_type(catalog, application.definition, arguments, demand, module, span)?
+        },
+        .Callable(shape) => {
+            var parameters: Vector<ParameterContract<TypeID>> = [];
+            for parameter in shape.parameters {
+                parameters.push({
+                    value_type: instantiate_ref(
+                        input,
+                        parameter.value_type,
+                        demand,
+                        module,
+                        span,
+                        failures,
+                        &state
+                    )?,
+                    access: parameter.access,
+                    stage: parameter.stage,
+                });
+            }
+            let result = instantiate_ref(
+                input,
+                shape.result,
+                demand,
+                module,
+                span,
+                failures,
+                &state
+            )?;
+            let types = normalize_failures(input, [shape.failures], failures, &state)?;
+            require_type(
+                catalog,
+                .Callable({
+                    parameters: &&parameters,
+                    result: result,
+                    failures: &&types
+                })
+            )?
+        },
+        .Cpp(name) => require_type(
+            catalog,
+            .CppNamed(instantiate_cpp_name(input, name, demand, module, span, failures, &state)?)
+        )?,
+        .CppQuery(query) => {
+            let operation: CppOperation<CppName<TypeID>> = match query.operation {
+                .Name(name) => .Name(
+                    instantiate_cpp_name(input, name, demand, module, span, failures, &state)?
+                ),
+                .Call(name) => .Call(
+                    instantiate_cpp_name(input, name, demand, module, span, failures, &state)?
+                ),
+                .Construct(name) => .Construct(
+                    instantiate_cpp_name(input, name, demand, module, span, failures, &state)?
+                ),
+                .Invoke => .Invoke,
+                .Index => .Index,
+                .Member(name) => .Member(name),
+                .Method(name) => .Method(name),
+            };
+            var operands: Vector<CppOperand<TypeID>> = [];
+            for operand in query.operands {
+                operands.push({
+                    value_type: instantiate_ref(
+                        input,
+                        operand.value_type,
+                        demand,
+                        module,
+                        span,
+                        failures,
+                        &state
+                    )?,
+                    access: operand.access,
+                });
+            }
+            require_type(
+                catalog,
+                .CppQuery({
+                    operation: operation,
+                    operands: &&operands
+                })
+            )?
+        },
+    };
+}
+
+private const fn instantiate_cpp_name(
+    input: BodyInput,
+    source: CppName<TypeRef>,
+    demand: TypeDemand,
+    module: usize,
+    span: Span,
+    failures: FailureDemand,
+    &state: BodyState
+) -> CppName<TypeID> throw CompileError + ConstructionRequest {
+    var parts: Vector<CppPart<TypeID>> = [];
+    for part in source.parts {
+        var arguments: Vector<TypeID> = [];
+        for argument in part.arguments {
+            arguments.push(
+                instantiate_ref(input, argument, demand, module, span, failures, &state)?
+            );
+        }
+        parts.push({
+            name: part.name,
+            arguments: &&arguments
+        });
+    }
+    return {
+        scope: source.scope,
+        parts: &&parts
+    };
+}
+
+const fn form_cpp_name(
+    input: BodyInput,
+    source: CppName<TypeRef>,
+    failures: FailureDemand,
+    span: Span,
+    &state: BodyState
+) -> CppName<TypeID> throw CompileError + ConstructionRequest =>
+    instantiate_cpp_name(input, source, .Layout, input.module, span, failures, &state)?;
+
+const fn form_type(
+    input: BodyInput,
+    reference: TypeRef,
+    demand: TypeDemand,
+    failures: FailureDemand,
+    span: Span,
+    &state: BodyState
+) -> TypeID throw CompileError + ConstructionRequest =>
+    instantiate_ref(input, reference, demand, input.module, span, failures, &state)?;
+
+private const fn source_parameter(
+    input: BodyInput,
+    parameter: TypeParameter
+) -> Lookup<ArgumentRef> {
+    let callable = match input.environment {
+        .Callable(id) => id,
+        .Instance(id) => input.catalog.functions[id.index].callable,
+        .Module | .Test(_) => { index: input.catalog.callables.length() },
+    };
+    if callable.index == input.catalog.callables.length() => return .Missing;
+    let application = addressof(input.catalog.callable_applications[callable.index]);
+    if declared_callable(input.catalog, application->definition).index == callable.index =>
+        return .Missing;
+    for binding in application_parameters(input.catalog, *application) {
+        if binding.owner.index == parameter.owner.index =>
+            return .Found(binding.arguments[parameter.index]);
+    }
+    return .Missing;
+}
+
+const fn prepare_failures(
+    input: BodyInput,
+    reference: FailureRef,
+    site: Lookup<Span>,
+    &state: BodyState
+) -> FailureRef throw CompileError + ConstructionRequest {
+    var terms: Vector<FailureTerm> = [];
+    let failure_view = failure_terms(input.catalog.type_forms, reference);
+    for term_index in 0..failure_term_count(failure_view) {
+        let source = failure_term(failure_view, term_index);
+        var excluded: Vector<TypeRef> = [];
+        for type in source.excluded {
+            excluded.push(prepare_reference(input, type, site, &state)?);
+        }
+        match source.atom {
+            .Parameter(parameter) => {
+                match source_parameter(input, parameter) {
+                    .Found(.Failures(argument)) => {
+                        let applied = failure_terms(input.catalog.type_forms, argument);
+                        for index in 0..failure_term_count(applied) {
+                            let term = failure_term(applied, index);
+                            var combined = excluded;
+                            combined.append(term.excluded);
+                            terms.push({
+                                atom: term.atom,
+                                excluded: &&combined
+                            });
+                        }
+                        continue;
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+        let atom: FailureAtom = match source.atom {
+            .Type(type) => .Type(prepare_reference(input, type, site, &state)?),
+            _ => source.atom,
+        };
+        terms.push({
+            atom: atom,
+            excluded: &&excluded
+        });
+    }
+    return require_failures(input.catalog.type_forms, { terms: &&terms })?;
+}
+
+// Complete source value occurrences while their lexical scope is still present.
+// A source occurrence retains its recipe. Rechecking an applied body uses the
+// same argument mapping as projecting an ordinary generic template.
+const fn prepare_reference(
+    input: BodyInput,
+    reference: TypeRef,
+    site: Lookup<Span>,
+    &state: BodyState
+) -> TypeRef throw CompileError + ConstructionRequest =>
+    prepare_type(input, reference, site, false, &state)?;
+
+private const fn prepare_type(
+    input: BodyInput,
+    reference: TypeRef,
+    site: Lookup<Span>,
+    refine:bool,
+    &state: BodyState
+) -> TypeRef throw CompileError + ConstructionRequest {
+    match reference {
+        .Concrete(_) => return reference,
+        .Bound(_) => {},
+    }
+    let id = match reference {
+        .Bound(id) => id,
+        .Concrete(_) => {
+            assert(false, "a prepared bound reference has a graph node");
+        },
+    };
+    if refine {
+        for (slot, type) in state.refined {
+            if slot == id.index => return type;
+        }
+    }
+    let source = addressof(input.catalog.type_forms.nodes[id.index]);
+    match source->kind {
+        .Parameter(parameter) => {
+            match source_parameter(input, parameter) {
+                .Found(.Type(argument)) => return argument,
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    let kind: BoundKind = match source->kind {
+        .Parameter(parameter) => .Parameter(parameter),
+        .Pointer(child, access) => .Pointer(
+            prepare_type(input, child, site, refine, &state)?,
+            access
+        ),
+        .Slice(child) => .Slice(prepare_type(input, child, site, refine, &state)?),
+        .Array(child, extent) => {
+            let element = prepare_type(input, child, site, refine, &state)?;
+            let bound: ArrayExtent = match extent {
+                .Source(recipe) if input.catalog.preserve_extent_recipes
+                    && recipe.module == input.module => {
+                    observed_extent(input, recipe.expression, .Preserve);
+                    extent
+                },
+                .Source(_) if input.catalog.preserve_extent_recipes => extent,
+                _ => try {
+                    ArrayExtent::Known(complete_extent(input, extent, &state)?)
+                } catch {
+                    ConstructionRequest(request) => match request {
+                        .StaticBinding(_, _, _) if state.demand != .None => {
+                            state.construction = .CheckOnly;
+                            state.demand = .Incomplete;
+                            extent
+                        },
+                        _ => rethrow,
+                    },
+                },
+            };
+            BoundKind::Array(element, bound)
+        },
+        .Tuple(children) => {
+            var types: Vector<TypeRef> = [];
+            for child in children {
+                types.push(prepare_type(input, child, site, refine, &state)?);
+            }
+            BoundKind::Tuple(&&types)
+        },
+        .Apply(application) => {
+            var arguments: Vector<ArgumentRef> = [];
+            for argument in application.arguments {
+                arguments.push(
+                    match argument {
+                        .Type(type) => .Type(prepare_type(input, type, site, refine, &state)?),
+                        .Failures(failures) => .Failures(
+                            prepare_failures(input, failures, site, &state)?
+                        ),
+                    }
+                );
+            }
+            // Check the source application while its substituted arguments and
+            // the branch assumptions are both available. An open proof does
+            // not prevent lookup on the enclosing type.
+            match site {
+                .Found(span) if !generic_parameters(
+                    input.catalog.type_forms,
+                    application.definition
+                ).is_empty() => {
+                    validate_arguments(
+                        body_type_model(input),
+                        application.definition,
+                        arguments,
+                        span,
+                        state.conditional
+                    )?;
+                },
+                _ => {},
+            }
+            BoundKind::Apply({
+                definition: application.definition,
+                arguments: &&arguments,
+                members: .Unprepared,
+            })
+        },
+        .Callable(shape) => {
+            var parameters: Vector<ParameterContract<TypeRef>> = [];
+            for parameter in shape.parameters {
+                parameters.push({
+                    value_type: prepare_type(input, parameter.value_type, site, refine, &state)?,
+                    access: parameter.access,
+                    stage: parameter.stage,
+                });
+            }
+            BoundKind::Callable({
+                parameters: &&parameters,
+                result: prepare_type(input, shape.result, site, refine, &state)?,
+                failures: prepare_failures(input, shape.failures, site, &state)?,
+            })
+        },
+        .Cpp(name) => .Cpp(prepare_name(input, name, site, &state)?),
+        .CppQuery(query) => {
+            let operation: CppOperation<CppName<TypeRef>> = match query.operation {
+                .Name(name) => .Name(prepare_name(input, name, site, &state)?),
+                .Call(name) => .Call(prepare_name(input, name, site, &state)?),
+                .Construct(name) => .Construct(prepare_name(input, name, site, &state)?),
+                .Invoke => .Invoke,
+                .Index => .Index,
+                .Member(name) => .Member(name),
+                .Method(name) => .Method(name),
+            };
+            var operands: Vector<CppOperand<TypeRef>> = [];
+            for operand in query.operands {
+                operands.push({
+                    value_type: prepare_type(input, operand.value_type, site, refine, &state)?,
+                    access: operand.access,
+                });
+            }
+            BoundKind::CppQuery({
+                operation: operation,
+                operands: &&operands
+            })
+        },
+    };
+    let result = require_bound(input.catalog.type_forms, &&kind)?;
+    match site {
+        .Found(span) => check_refined(input, result, span, &state)?,
+        _ => {},
+    }
+    return result;
+}
+
+const fn check_refined(
+    input:BodyInput,
+    type:TypeRef,
+    span:Span,
+    &state:BodyState
+) throw CompileError+ConstructionRequest {
+    if state.refined.is_empty() && state.construction != .CheckOnly => return;
+    let forms = input.catalog.type_forms;
+    let id = match type {
+        .Bound(value) => value.index,
+        _ => forms.nodes.length(),
+    };
+    if id == forms.nodes.length() => return;
+    match forms.nodes[id].kind {
+        .Apply(app) => {
+            check_predicates(input, app.definition, app.arguments, span, &state)?;
+        },
+        _ => {},
+    }
+}
+
+const fn check_predicates(
+    input:BodyInput,
+    definition:DeclID,
+    arguments:[ArgumentRef],
+    span:Span,
+    &state:BodyState
+) throw CompileError+ConstructionRequest {
+    if state.refined.is_empty() && state.construction != .CheckOnly => return;
+    let parameters = generic_parameters(input.catalog.type_forms, definition);
+    let requested = input.catalog.requested;
+    for i in 0..parameters.length() {
+        if parameters[i].predicates.is_empty() => continue;
+        let argument = match arguments[i] {
+            .Type(value) => prepare_type(input, value, .Missing, true, &state)?,
+            _ => { assert(false); },
+        };
+        for target in parameters[i].predicates {
+            if requested == nullptr || !requested->contains(predicate_key(target, argument)) =>
+                throw ConstructionRequest::Callable(
+                    {
+                        definition: target,
+                        owner: .Module,
+                        arguments: [.Type(argument)]
+                    },
+                    .Predicate(input.module, span)
+                );
+        }
+    }
+}
+
+private const fn prepare_name(
+    input: BodyInput,
+    source: CppName<TypeRef>,
+    site: Lookup<Span>,
+    &state: BodyState
+) -> CppName<TypeRef> throw CompileError + ConstructionRequest {
+    var parts: Vector<CppPart<TypeRef>> = [];
+    for part in source.parts {
+        var arguments: Vector<TypeRef> = [];
+        for argument in part.arguments {
+            arguments.push(prepare_reference(input, argument, site, &state)?);
+        }
+        parts.push({
+            name: part.name,
+            arguments: &&arguments
+        });
+    }
+    return {
+        scope: source.scope,
+        parts: &&parts
+    };
+}
+
+const fn instantiate_type(
+    input: BodyInput,
+    use: TypeUseID,
+    demand: TypeDemand,
+    &state: BodyState
+) -> TypeID throw CompileError + ConstructionRequest =>
+    instantiate_ref(
+        input,
+        type_ref(input.catalog.type_forms, use),
+        demand,
+        input.catalog.type_forms.uses[use.index].module,
+        input.catalog.type_forms.uses[use.index].span,
+        .Closed,
+        &state
+    )?;
+
+const fn apply_type(
+    catalog: CatalogView,
+    definition: DeclID,
+    arguments: [TypeArgument],
+    demand: TypeDemand,
+    module: usize,
+    span: Span
+) -> TypeID throw CompileError + ConstructionRequest {
+    var kinds: Vector<GenericParameterKind> = [];
+    for argument in arguments {
+        kinds.push(
+            match argument {
+                .Type(_) => .Type,
+                .Failures(_) => .Failures
+            }
+        );
+    }
+    check_type_arguments(catalog, definition, kinds, span)?;
+    return match catalog.declarations[definition.index].kind {
+        .Type(value) => value,
+        .Nominal(_) => {
+            let lifted = lift_arguments(catalog.type_forms, arguments)?;
+            let application = require_application(catalog.type_forms, definition, lifted)?;
+            require_nominal(catalog, application, demand, module, span)?
+        },
+        .Vector | .Range => {
+            let element = match arguments[0] {
+                .Type(value) => value,
+                _ => {
+                    assert(false, "an element constructor has one type argument");
+                },
+            };
+            match catalog.declarations[definition.index].kind {
+                .Vector => {
+                    if prove(
+                        type_model(
+                            catalog,
+                            {
+                                inputs: ReadPort::none(),
+                                ...
+                            }
+                        ),
+                        .Concrete(element),
+                        .VectorElement
+                    )
+                    == .No =>
+                        throw compile_error(
+                            span,
+                            "Vector elements cannot contain borrowed storage or operations"
+                        );
+                    require_type(catalog, .Vector(element))?
+                },
+                .Range => {
+                    if !range_element_supported(catalog, element) =>
+                        throw compile_error(span, "Range elements must be builtin integers");
+                    require_type(catalog, .Range(element))?
+                },
+                _ => {
+                    assert(false, "the selected element constructor retains its identity");
+                },
+            }
+        },
+        .Operation => {
+            let success = match arguments[0] {
+                .Type(value) => value,
+                _ => {
+                    assert(false, "operation success is a type argument");
+                },
+            };
+            let failures: Vector<TypeID> = if arguments.length() == 1 {
+                []
+            } else {
+                match arguments[1] {
+                    .Failures(values) => values,
+                    _ => {
+                        assert(false, "operation failures retain their argument domain");
+                    },
+                }
+            };
+            if demand == .Layout => validate_operation(catalog, success, failures, span)?;
+            require_type(catalog, .Operation(success, &&failures))?
+        },
+        _ => {
+            assert(false, "a bound type application retains a constructor");
+        },
+    };
+}
+
+const fn check_parameter_kinds(
+    parameters: [TypeParameterContract],
+    kinds: [GenericParameterKind],
+    span: Span
+) throw CompileError {
+    if parameters.length() != kinds.length() =>
+        throw compile_error(span, "wrong number of type arguments");
+    for index in 0..kinds.length() {
+        if kinds[index] != parameters[index].kind =>
+            throw compile_error(span, "type argument does not match its parameter kind");
+    }
+}
+
+const fn check_type_arguments(
+    catalog: CatalogView,
+    definition: DeclID,
+    kinds: [GenericParameterKind],
+    span: Span
+) -> void throw CompileError {
+    var expected: Vector<GenericParameterKind> = [];
+    var minimum = 0usize;
+    match catalog.declarations[definition.index].kind {
+        .Nominal(_) | .Function(_) => {
+            return check_parameter_kinds(
+                generic_parameters(catalog.type_forms, definition),
+                kinds,
+                span
+            )?;
+        },
+        .Type(_) => {},
+        .Vector | .Range => {
+            expected.push(.Type);
+            minimum = 1;
+        },
+        .Operation => {
+            expected.push(.Type);
+            expected.push(.Failures);
+            minimum = 1;
+        },
+        _ => throw compile_error(span, "the selected declaration is not a type constructor"),
+    }
+    if kinds.length() < minimum || kinds.length() > expected.length() =>
+        throw compile_error(span, "wrong number of type arguments");
+    for index in 0..kinds.length() {
+        if kinds[index] != expected[index] =>
+            throw compile_error(span, "type argument does not match its parameter kind");
+    }
+}

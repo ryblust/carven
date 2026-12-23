@@ -1,0 +1,167 @@
+import .catalog using { Catalog, catalog_view }
+import .heads using { HeadMode, bind_catalog_heads, observe_catalog_heads }
+import .model using { AnalysisError, EntryPolicy }
+import .resolution using lookup;
+import .standard using { associated_factory, time_module }
+import project.model using { ModuleDependency, ParsedModule }
+import semantic.body.integer using duration_unit;
+import semantic.body.receiver using receiver_dependency;
+import semantic.observation.body using observe_member;
+import semantic.observation.model using MemberSite;
+import source.text using CompileError;
+
+// An SDK result type is independent of the implementation of the method.
+// Only check a receiver when a user declaration could own this spelling.
+// An incomplete binding keeps the potential type dependency.
+private const fn declared_method(
+    modules: [ParsedModule],
+    heads: Catalog,
+    module: usize,
+    name: str,
+    site: MemberSite
+) -> bool {
+    for operations in heads.operations_by_owner {
+        for operation in operations {
+            let declaration = addressof(heads.output.declarations[operation.index]);
+            if declaration->name != name => continue;
+            match declaration->scope {
+                .Receiver(_) => {
+                    let catalog = heads;
+                    return match observe_member(modules, &&catalog, module, site, 4096) {
+                        .Source(_, .Method, _) => true,
+                        _ => false,
+                    };
+                },
+                _ => {},
+            }
+        }
+    }
+    return false;
+}
+
+// These heads bind ordinary names; type bodies and static work follow source
+// discovery. No temporary identity escapes this query.
+private const fn collect_standard_dependencies(
+    modules: [ParsedModule],
+    heads: Catalog,
+    mode: HeadMode
+) -> Vector<ModuleDependency> throw AnalysisError {
+    let view = catalog_view(heads);
+    var dependencies: Vector<ModuleDependency> = [];
+    for module in 0..modules.length() {
+        try {
+            for expression in modules[module].syntax.expressions {
+                match expression.kind {
+                    .Integer(text) if duration_unit(text).scale != 0 => dependencies.push({
+                        importer: modules[module].name,
+                        imported: time_module,
+                        span: expression.span,
+                        source_required: true,
+                    }),
+                    .Path(path) => {
+                        if path.global || path.parts.length() != 2 => continue;
+                        let definition = lookup(view, module, path.parts[0].name, expression.span)?;
+                        if definition.index == heads.output.declarations.length() => continue;
+                        match heads.output.declarations[definition.index].kind {
+                            .Type(type) => match heads.output.types[type.index].kind {
+                                .Builtin(kind) => match associated_factory(
+                                    .Builtin(kind),
+                                    path.parts[1].name
+                                ) {
+                                    .Found(factory) if !factory.module.is_empty() =>
+                                        dependencies.push({
+                                            importer: modules[module].name,
+                                            imported: factory.module,
+                                            span: expression.span,
+                                            source_required: true,
+                                        }),
+                                    _ => {},
+                                },
+                                _ => {},
+                            },
+                            _ => {},
+                        }
+                    },
+                    .Call(callee, _) | .Pipeline(callee, _) => {
+                        var selected = callee;
+                        while true {
+                            match modules[module].syntax.expressions[selected.index].kind {
+                                .Group(inner) => { selected = inner; },
+                                _ => break,
+                            }
+                        }
+                        match modules[module].syntax.expressions[selected.index].kind {
+                            .Field(_, part) => {
+                                let target = receiver_dependency(part.name);
+                                if target.is_empty() || modules[module].name == target => continue;
+                                let site = MemberSite {
+                                    name: part.span,
+                                    end: expression.span.end as usize,
+                                    ...
+                                };
+                                if !declared_method(modules, heads, module, part.name, site) =>
+                                    dependencies.push({
+                                        importer: modules[module].name,
+                                        imported: target,
+                                        span: part.span,
+                                        source_required: true,
+                                    });
+                            },
+                            .Path(path) if !path.global && path.parts.length() == 1 => {
+                                let definition = lookup(
+                                    view,
+                                    module,
+                                    path.parts[0].name,
+                                    expression.span
+                                )?;
+                                if definition.index
+                                == heads.output.declarations.length() =>
+                                    continue;
+                                match heads.output.declarations[definition.index].kind {
+                                    .Meta | .Supports | .ActiveCase | .Async(.Timeout) =>
+                                        dependencies.push({
+                                            importer: modules[module].name,
+                                            imported: heads.output.declarations[
+                                                definition.index
+                                            ].module,
+                                            span: expression.span,
+                                            source_required: true,
+                                        }),
+                                    _ => {},
+                                }
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        } catch {
+            CompileError(error) => {
+                match mode {
+                    .Reject => throw AnalysisError {
+                        module: module,
+                        error: error
+                    },
+                    .Recover => {},
+                }
+            },
+        }
+    }
+    return dependencies;
+}
+
+const fn standard_dependencies(
+    modules: [ParsedModule],
+    entries: EntryPolicy
+) -> Vector<ModuleDependency> throw AnalysisError {
+    let heads = bind_catalog_heads(modules, 0, entries)?;
+    return collect_standard_dependencies(modules, heads, .Reject)?;
+}
+
+const fn observation_dependencies(
+    modules: [ParsedModule]
+) -> Vector<ModuleDependency> throw AnalysisError {
+    let heads = observe_catalog_heads(modules, 0)?;
+    return collect_standard_dependencies(modules, heads.catalog, .Recover)?;
+}

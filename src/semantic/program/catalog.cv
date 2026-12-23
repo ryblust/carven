@@ -1,0 +1,858 @@
+import .access using ConflictSet;
+import .closures using closure_source;
+import .inputs using { InputEvidence, ReadPort }
+import .model using {
+    ApplicationDemand,
+    CallableState,
+    CallableHead,
+    CallableApplication,
+    CallableContract,
+    CallableID,
+    Declaration,
+    DeclID,
+    CheckedEnum,
+    CheckedFunction,
+    StaticRootID,
+    ProgramStorage,
+    ResolvedImport,
+    CheckedRecord,
+    CallTarget,
+    StaticRootType,
+    ConstructionRequest,
+    ClosureSource,
+    EntryPolicy,
+}
+import .work using { ConstructionLedger, ConstructionView, ObservationBudget }
+import project.model using ParsedModule;
+import project.path using domain;
+import semantic.callable.contracts using { callable_state, contract_signature }
+import semantic.callable.instances using { InstanceLookupView, find_instance }
+import semantic.callable.product using SourceProduct;
+import semantic.constant.roots using { StaticRootRegistry, StaticRootView }
+import semantic.failure.closed using same_failures;
+import semantic.failure.graph using compare_failures;
+import semantic.flow.access.summary using { AccessChange, AccessSummary, merge_access }
+import semantic.product.fingerprint.input using fingerprint_signature;
+import semantic.type.canonical using {
+    BuiltinType,
+    builtin_id,
+    CallableShape,
+    Type,
+    TypeID,
+    TypeKind,
+    same_cpp_name,
+    same_cpp_query,
+    same_type,
+}
+import semantic.type.contents using { TypeContents, complete_contents }
+import semantic.type.forms using {
+    constrain,
+    ArgumentRef,
+    BoundTypeID,
+    TypeBinding,
+    TypeFormView,
+    TypeRef,
+    FailureRef,
+    nominal_instance,
+    type_form_view,
+}
+import semantic.type.graph using {
+    application_arguments,
+    application_definition,
+    ParameterArguments,
+    parameter_dependent,
+    failure_parameter_dependent,
+    type_callables,
+    failure_callables,
+}
+import semantic.type.identity using { same_ref, same_argument }
+import semantic.type.query using { TypeQueries, prove_same_type, query_model, type_model }
+import source.text using { CompileError, Span, compile_error }
+import std::collections using { HashMap, HashSet }
+
+struct WildcardBinding {
+    symbol: DeclID,
+    ambiguous: bool,
+}
+
+enum ImportBinding {
+    Unavailable,
+    Resolved(DeclID),
+}
+
+struct ExplicitBinding {
+    origin: Span,
+    state: ImportBinding,
+}
+
+struct ModuleScope {
+    name: String,
+    declarations: HashMap<String, DeclID>,
+    implicit_entry: EntryDeclaration,
+    explicit_names: HashMap<String, ExplicitBinding>,
+    wildcards_complete: bool,
+    can_dispatch: bool,
+    wildcard_names: HashMap<String, WildcardBinding>,
+    native_names: HashMap<String, DeclID>,
+    type_expressions: Vector<TypeBinding>,
+}
+
+enum ResultBinding {
+    Shared,
+    Declared,
+    Inferred
+}
+
+struct FunctionSource {
+    forwards: bool,
+    callable: CallableID,
+    result_binding: ResultBinding,
+    declaration: usize,
+}
+
+enum EntryDeclaration {
+    Absent,
+    Present(DeclID),
+    Implicit(DeclID),
+}
+
+// A request records scheduling only. A callable can also exist from an
+// ordinary call, which neither checks the predicate nor requires true.
+const fn predicate_key(definition: DeclID, argument: TypeRef) -> (usize, bool, usize) =>
+    match argument {
+        .Concrete(id) => (definition.index, false, id.index),
+        .Bound(id) => (definition.index, true, id.index),
+    };
+
+struct Catalog {
+    local_evidence: bool,
+    entries: EntryPolicy,
+    observation_budget: ObservationBudget,
+    queries: ptr<&TypeQueries>,
+    bound_source_ends: Vector<usize>,
+    checked_growth_uses: usize,
+    checked_growth_applications: usize,
+    output: ProgramStorage,
+    // Vector is indexed by element TypeID. Other groups are in TypeID order.
+    types_by_kind: [Vector<TypeID>; 13],
+    callables: Vector<CallableHead<TypeRef, FailureRef>>,
+    signature_facts: Vector<InputEvidence>,
+    callables_by_definition: Vector<Vector<CallableID>>,
+    operations_by_owner: Vector<Vector<DeclID>>,
+    requested: HashSet<(usize, bool, usize)>,
+    modules: HashMap<String, usize>,
+    defaults: Vector<DeclID>,
+    scopes: Vector<ModuleScope>,
+    function_sources: Vector<FunctionSource>,
+    closures: Vector<ClosureSource>,
+    closure_sites: HashMap<(usize, usize), usize>,
+    cpp_exports: Vector<CallableID>,
+    roots: StaticRootRegistry,
+    root_types: Vector<StaticRootType>,
+    pending_enum_codes: Vector<bool>,
+    active_enum_codes: Vector<usize>,
+    work: ConstructionLedger,
+}
+
+// A synchronous reader borrows published tables; no owning catalog is copied.
+struct CatalogView {
+    preparing: [SourceProduct],
+    preserve_extent_recipes: bool,
+    queries: ptr<&TypeQueries>,
+    local_evidence: bool,
+    inputs: ReadPort,
+    entries: EntryPolicy,
+    imports: [ResolvedImport],
+    callables: [CallableHead<TypeRef, FailureRef>],
+    signature_facts: [InputEvidence],
+    canonical_callables: [CallableHead<TypeID, TypeID>],
+    callable_applications: [CallableApplication],
+    callables_by_definition: [Vector<CallableID>],
+    operations_by_owner: [Vector<DeclID>],
+    defaults: [DeclID],
+    declarations: [Declaration],
+    modules: ptr<HashMap<String, usize>>,
+    scopes: [ModuleScope],
+    function_sources: [FunctionSource],
+    closures: [ClosureSource],
+    closure_sites: ptr<HashMap<(usize, usize), usize>>,
+    functions: [CheckedFunction],
+    instances: InstanceLookupView,
+    types: [Type],
+    types_by_kind: [Vector<TypeID>],
+    records: [CheckedRecord],
+    enums: [CheckedEnum],
+    type_forms: TypeFormView,
+    requested: ptr<HashSet<(usize, bool, usize)>>,
+    type_contents: [TypeContents],
+    roots: StaticRootView,
+    root_types: [StaticRootType],
+    pending_enum_codes: [bool],
+    forming_enum_codes: bool,
+    cpp_namespaces: [Vector<String>],
+    work: ConstructionView,
+}
+
+const fn catalog_view(catalog: Catalog) -> CatalogView => {
+    preparing: [],
+    preserve_extent_recipes: false,
+    queries: catalog.queries,
+    local_evidence: catalog.local_evidence,
+    inputs: ReadPort::none(),
+    entries: catalog.entries,
+    imports: catalog.output.imports,
+    callables: catalog.callables,
+    signature_facts: catalog.signature_facts,
+    canonical_callables: catalog.output.callables,
+    callable_applications: catalog.output.callable_applications,
+    callables_by_definition: catalog.callables_by_definition,
+    operations_by_owner: catalog.operations_by_owner,
+    defaults: catalog.defaults,
+    declarations: catalog.output.declarations,
+    modules: addressof(catalog.modules),
+    scopes: catalog.scopes,
+    function_sources: catalog.function_sources,
+    closures: catalog.closures,
+    closure_sites: addressof(catalog.closure_sites),
+    functions: catalog.output.functions,
+    instances: catalog.output.instances.lookup(),
+    types: catalog.output.types,
+    types_by_kind: catalog.types_by_kind,
+    records: catalog.output.records,
+    enums: catalog.output.enums,
+    type_forms: type_form_view(catalog.output.type_forms),
+    requested: addressof(catalog.requested),
+    type_contents: catalog.output.type_contents,
+    roots: catalog.roots.view(),
+    root_types: catalog.root_types,
+    pending_enum_codes: catalog.pending_enum_codes,
+    forming_enum_codes: !catalog.active_enum_codes.is_empty(),
+    cpp_namespaces: catalog.output.cpp_namespaces,
+    work: catalog.work.view(),
+};
+
+const fn declared_callable(catalog: CatalogView, definition: DeclID) -> CallableID =>
+    match catalog.declarations[definition.index].kind {
+        .Function(callable) => callable,
+        _ => {
+            assert(false, "a callable definition names a function declaration");
+        },
+    };
+
+private const fn owner_application(catalog: CatalogView, source: TypeRef) -> BoundTypeID {
+    match source {
+        .Bound(id) => return id,
+        .Concrete(type) => {
+            let instance = nominal_instance(catalog.type_forms, type);
+            if instance != nullptr => return instance->application;
+        },
+    }
+    assert(false, "a class owner has a nominal application");
+}
+
+const fn application_parameters(
+    catalog: CatalogView,
+    key: CallableApplication
+) -> Vector<ParameterArguments> {
+    var parameters: Vector<ParameterArguments> = [];
+    match key.owner {
+        .Module => {},
+        .Type(type) => {
+            let application = owner_application(catalog, type);
+            let arguments = application_arguments(catalog.type_forms, application);
+            match closure_source(catalog, key.definition) {
+                .Found(closure) => {
+                    var begin = 0usize;
+                    for (owner, count) in catalog.closures[closure].owners {
+                        parameters.push({
+                            owner: owner,
+                            arguments: Vector<ArgumentRef>::from_slice(
+                                arguments.slice(begin, begin + count)
+                            ),
+                        });
+                        begin += count;
+                    }
+                },
+                .Missing => {},
+            }
+            parameters.push({
+                owner: application_definition(catalog.type_forms, application),
+                arguments: Vector<ArgumentRef>::from_slice(arguments),
+            });
+        },
+    }
+    parameters.push({
+        owner: key.definition,
+        arguments: key.arguments,
+    });
+    return parameters;
+}
+
+// Identity search may inspect unrelated existing applications. Those candidates
+// are not source dependencies; callers observe the selected callable's products.
+private const fn same_callable_argument(
+    catalog: CatalogView,
+    left: ArgumentRef,
+    right: ArgumentRef
+) -> bool {
+    if same_argument(left, right) => return true;
+    return match (left, right) {
+        (.Type(a), .Type(b)) =>
+            prove_same_type(
+                query_model(
+                    type_model(
+                        catalog,
+                        {
+                            inputs: ReadPort::none(),
+                            ...
+                        }
+                    )
+                ),
+                a,
+                b
+            ) == .Yes,
+        (.Failures(a), .Failures(b)) =>
+            compare_failures(
+                query_model(
+                    type_model(
+                        catalog,
+                        {
+                            inputs: ReadPort::none(),
+                            ...
+                        }
+                    )
+                ),
+                a,
+                b
+            ) == .Yes,
+        _ => false,
+    };
+}
+
+private const fn same_callable_application(
+    catalog: CatalogView,
+    left: CallableApplication,
+    right: CallableApplication
+) -> bool {
+    if left.definition.index != right.definition.index
+        || left.arguments.length() != right.arguments.length() =>
+        return false;
+    let owner = match (left.owner, right.owner) {
+        (.Module, .Module) => true,
+        (.Type(a), .Type(b)) =>
+            same_ref(a, b)
+            || prove_same_type(
+                query_model(
+                    type_model(
+                        catalog,
+                        {
+                            inputs: ReadPort::none(),
+                            ...
+                        }
+                    )
+                ),
+                a,
+                b
+            ) == .Yes,
+        _ => false,
+    };
+    if !owner => return false;
+    for index in 0..left.arguments.length() {
+        if !same_callable_argument(catalog, left.arguments[index], right.arguments[index]) =>
+            return false;
+    }
+    return true;
+}
+
+// Declaration identity partitions the candidate set without deciding argument
+// equality. Preserve registration order and the same semantic comparison within
+// each family, including equivalent Bound and Concrete argument recipes.
+private const fn find_callable(catalog: CatalogView, key: CallableApplication) -> CallableID {
+    if key.definition.index < catalog.callables_by_definition.length() {
+        for id in catalog.callables_by_definition[key.definition.index] {
+            if same_callable_application(catalog, catalog.callable_applications[id.index], key) =>
+                return id;
+        }
+    }
+    return { index: catalog.callable_applications.length() };
+}
+
+// Both source heads and later applications enter the identity domain here.
+const fn append_callable_application(&catalog: Catalog, key: CallableApplication) -> CallableID {
+    let id = CallableID { index: catalog.output.callable_applications.length() };
+    while catalog.callables_by_definition.length() <= key.definition.index {
+        catalog.callables_by_definition.push([]);
+    }
+    if catalog.output.type_forms.predicates && !key.arguments.is_empty() {
+        match catalog.output.declarations[key.definition.index].origin {
+            .Source(site) => constrain(
+                &catalog.output.type_forms,
+                key.definition,
+                key.arguments,
+                site.source,
+                site.span
+            ),
+            _ => {},
+        }
+    }
+    catalog.output.callable_applications.push(key);
+    catalog.callables_by_definition[key.definition.index].push(id);
+    catalog.signature_facts.push(.Missing);
+    return id;
+}
+
+const fn require_callable(
+    catalog: CatalogView,
+    key: CallableApplication,
+    demand: ApplicationDemand
+) -> CallableID throw ConstructionRequest {
+    let found = find_callable(catalog, key);
+    if found.index == catalog.callable_applications.length() => throw .Callable(key, demand);
+    return found;
+}
+
+const fn reserve_callable(&catalog: Catalog, key: CallableApplication) -> CallableID {
+    let found = find_callable(catalog_view(catalog), key);
+    if found.index != catalog.output.callable_applications.length() => return found;
+    let id = append_callable_application(&catalog, key);
+    assert(id.index == catalog.callables.length(), "callable keys share the source head domain");
+    catalog.callables.push({
+        definition: key.definition,
+        product: .Unavailable
+    });
+    catalog.output.callables.push({
+        definition: key.definition,
+        product: .Unavailable
+    });
+    return id;
+}
+
+const fn plain_application(key: CallableApplication) -> bool =>
+    match key.owner {
+        .Module => key.arguments.is_empty(),
+        .Type(_) => false,
+    };
+
+const fn application_is_rigid(catalog: CatalogView, callable: CallableID) -> bool {
+    if plain_application(catalog.callable_applications[callable.index]) => return false;
+    var pending: Vector<CallableID> = [callable];
+    var visited: Vector<CallableID> = [];
+    while !pending.is_empty() {
+        let current = pending.pop();
+        var seen = false;
+        for previous in visited {
+            if previous.index == current.index => seen = true;
+        }
+        if seen => continue;
+        visited.push(current);
+        let key = catalog.callable_applications[current.index];
+        match key.owner {
+            .Module => {},
+            .Type(type) => {
+                if parameter_dependent(catalog.type_forms, type) => return true;
+                for dependency in type_callables(catalog.type_forms, type) {
+                    pending.push(dependency);
+                }
+            },
+        }
+        for argument in key.arguments {
+            match argument {
+                .Type(type) => {
+                    if parameter_dependent(catalog.type_forms, type) => return true;
+                    pending.append(type_callables(catalog.type_forms, type));
+                },
+                .Failures(failures) => {
+                    if failure_parameter_dependent(catalog.type_forms, failures) => return true;
+                    pending.append(failure_callables(catalog.type_forms, failures));
+                },
+            }
+        }
+    }
+    return false;
+}
+
+const fn source_slot(catalog: CatalogView, callable: CallableID) -> usize {
+    let count = catalog.function_sources.length();
+    if count == 0 => return count;
+    let original = declared_callable(catalog, catalog.callables[callable.index].definition);
+    let first = catalog.function_sources.first().callable.index;
+    if original.index < first => return count;
+    return original.index - first;
+}
+
+const fn result_binding(catalog: CatalogView, callable: CallableID) -> ResultBinding {
+    let index = source_slot(catalog, callable);
+    return if index < catalog.function_sources.length() { catalog.function_sources[index].result_binding } else { .Shared };
+}
+
+const fn function_source_index(catalog: CatalogView, callable: CallableID) -> usize {
+    let index = source_slot(catalog, callable);
+    assert(index < catalog.function_sources.length(), "a source callable has a source declaration");
+    return index;
+}
+
+const fn signature_fact(facts: [InputEvidence], callable: CallableID) -> InputEvidence =>
+    if callable.index < facts.length() { facts[callable.index] } else { .Missing };
+
+const fn publish_signature(modules: [ParsedModule], &catalog: Catalog, callable: CallableID) {
+    match signature_fact(catalog.signature_facts, callable) {
+        .Known(_, _) => return,
+        .Missing => {},
+    }
+    match catalog.callables[callable.index].product {
+        .Ready(head) => {
+            catalog.signature_facts[callable.index] = fingerprint_signature(
+                catalog_view(catalog),
+                modules,
+                callable,
+                contract_signature(head)
+            );
+        },
+        _ => {},
+    }
+}
+
+// A restored interface can supply a concrete application's first head. If a
+// head already exists, admission proves that the imported signature agrees.
+const fn publish_callable(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    callable: CallableID,
+    &&contract: CallableContract<TypeRef, FailureRef>
+) {
+    catalog.callables[callable.index].product = .Ready(&&contract);
+    catalog.output.callables[callable.index].product = .Unavailable;
+    publish_signature(modules, &catalog, callable);
+}
+
+const fn function_target(catalog: CatalogView, callable: CallableID) -> CallTarget =>
+    match find_instance(
+        catalog.instances,
+        {
+            types: catalog.types,
+            values: {
+                inputs: ReadPort::none(),
+                ...
+            },
+        },
+        {
+            callable: callable,
+            arguments: .Roots([])
+        }
+    ) {
+        .Found(id) => .Instance(id),
+        .Missing => .Source(callable),
+    };
+
+const fn update_failures(&catalog: Catalog, callable: CallableID, &&failures: Vector<FailureRef>) {
+    match catalog.callables[callable.index].product {
+        .Ready(&value) => {
+            assert(
+                !value.failure_explicit,
+                "inference leaves the published failure signature intact"
+            );
+            value.failures = &&failures;
+        },
+        _ => assert(false, "a failure summary follows source signature formation"),
+    }
+    catalog.output.callables[callable.index].product = .Unavailable;
+}
+
+const fn update_stops_test(&catalog: Catalog, callable: CallableID, stops: bool) {
+    match catalog.callables[callable.index].product {
+        .Ready(&value) => { value.stops_test = stops; },
+        _ => assert(false, "a stop summary follows source signature formation"),
+    }
+    catalog.output.callables[callable.index].product = .Unavailable;
+}
+
+const fn prove_returned_storage(&catalog: Catalog, callable: CallableID) {
+    match catalog.callables[callable.index].product {
+        .Ready(&value) => { value.precise_returned_storage = true; },
+        _ => assert(false, "retained storage follows source signature formation"),
+    }
+    catalog.output.callables[callable.index].product = .Unavailable;
+}
+
+// A stable-component probe must leave the current equation untouched.
+const fn publish_access(
+    &catalog: Catalog,
+    callable: CallableID,
+    &&summary: AccessSummary,
+    const publish: bool
+) -> AccessChange {
+    let change = match catalog.callables[callable.index].product {
+        .Ready(&value) => {
+            const if publish { merge_access(&value, &&summary) } else {
+                var probe = value;
+                merge_access(&probe, &&summary)
+            }
+        },
+        _ => {
+            assert(false, "an access summary follows source signature formation");
+        },
+    };
+    if publish && change != .None =>
+        catalog.output.callables[callable.index].product = .Unavailable;
+    return change;
+}
+
+const fn reset_equation(&catalog: Catalog, callable: CallableID) {
+    match catalog.callables[callable.index].product {
+        .Ready(&value) => {
+            if !value.failure_explicit => value.failures.clear();
+            value.mutations.clear();
+            value.writes.clear();
+            value.returned_borrows.clear();
+            value.conflicts = ConflictSet::empty();
+            value.stable_reads.clear();
+            value.stops_test = false;
+        },
+        _ => assert(false, "only a formed equation can be reset"),
+    }
+    catalog.output.callables[callable.index].product = .Unavailable;
+}
+
+// ptr is structural in a type position. Runtime bindings have a separate lookup.
+const fn require_declaration_name(name: str, span: Span) throw CompileError {
+    if name == "ptr" =>
+        throw compile_error(span, "'ptr' is reserved for pointer types in this declaration");
+}
+
+const fn builtin(catalog: CatalogView, kind: BuiltinType) -> TypeID =>
+    builtin_id(catalog.types, kind);
+
+const fn unit_enum(catalog: CatalogView, index: usize) -> bool {
+    for item in catalog.enums[index].cases {
+        if !item.payload.is_empty() => return false;
+    }
+    return true;
+}
+
+const fn selected_case(
+    catalog: CatalogView,
+    owner: TypeID,
+    name: str,
+    span: Span
+) -> usize throw CompileError {
+    var selected = catalog.enums.length();
+    match catalog.types[owner.index].kind {
+        .Enum(index) => { selected = index; },
+        _ => throw compile_error(span, "enum case selection requires an enum type"),
+    }
+    for index in 0..catalog.enums[selected].cases.length() {
+        if catalog.enums[selected].cases[index].name == name => return index;
+    }
+    throw compile_error(span, "unknown enum case");
+}
+
+private const fn same_callable_shape(
+    left: CallableShape<TypeID, Vector<TypeID>>,
+    right: CallableShape<TypeID, Vector<TypeID>>
+) -> bool {
+    if !same_type(left.result, right.result)
+        || !same_failures(left.failures, right.failures)
+        || left.parameters.length() != right.parameters.length() =>
+        return false;
+    for index in 0..left.parameters.length() {
+        let first = left.parameters[index];
+        let second = right.parameters[index];
+        if first.stage != second.stage
+            || first.access != second.access
+            || !same_type(first.value_type, second.value_type) =>
+            return false;
+    }
+    return true;
+}
+
+private const fn same_shape(left: TypeKind, right: TypeKind) -> bool =>
+    match left {
+        .Builtin(a) => match right {
+            .Builtin(b) => a == b,
+            _ => false
+        },
+        .Vector(a) => match right {
+            .Vector(b) => same_type(a, b),
+            _ => false
+        },
+        .Range(a) => match right {
+            .Range(b) => same_type(a, b),
+            _ => false
+        },
+        .Slice(a) => match right {
+            .Slice(b) => same_type(a, b),
+            _ => false
+        },
+        .Operation(success, failures) => match right {
+            .Operation(other, other_failures) =>
+                same_type(success, other) && same_failures(failures, other_failures),
+            _ => false,
+        },
+        .Pointer(target, access) => match right {
+            .Pointer(other, other_access) => same_type(target, other) && access == other_access,
+            _ => false,
+        },
+        .Array(a, count) => match right {
+            .Array(b, other_count) => count == other_count && same_type(a, b),
+            _ => false
+        },
+        .Record(a) => match right {
+            .Record(b) => a == b,
+            _ => false
+        },
+        .Enum(a) => match right {
+            .Enum(b) => a == b,
+            _ => false
+        },
+        .Tuple(a) => match right {
+            .Tuple(b) => {
+                var equal = a.length() == b.length();
+                if equal {
+                    for index in 0..a.length() {
+                        if !same_type(a[index], b[index]) => equal = false;
+                    }
+                }
+                equal
+            },
+            _ => false,
+        },
+        .CppNamed(name) => match right {
+            .CppNamed(other) => same_cpp_name(name, other),
+            _ => false,
+        },
+        .Callable(shape) => match right {
+            .Callable(other) => same_callable_shape(shape, other),
+            _ => false,
+        },
+        .CppQuery(query) => match right {
+            .CppQuery(other) => same_cpp_query(query, other),
+            _ => false,
+        },
+    };
+
+private const vector_kind = 3usize;
+private const empty_type: TypeID = { index: ~0usize };
+
+private const fn kind_index(kind: TypeKind) -> usize =>
+    match kind {
+        .Builtin(_) => 0usize,
+        .Operation(_, _) => 1usize,
+        .Pointer(_, _) => 2usize,
+        .Vector(_) => vector_kind,
+        .Range(_) => 4usize,
+        .Slice(_) => 5usize,
+        .Array(_, _) => 6usize,
+        .Tuple(_) => 7usize,
+        .Record(_) => 8usize,
+        .Enum(_) => 9usize,
+        .CppNamed(_) => 10usize,
+        .CppQuery(_) => 11usize,
+        .Callable(_) => 12usize,
+    };
+
+const fn find_type(catalog: CatalogView, kind: TypeKind) -> TypeID {
+    match kind {
+        .Vector(element) => {
+            let slots: [TypeID] = catalog.types_by_kind[vector_kind];
+            if element.index < slots.length() {
+                let found = slots[element.index];
+                if found.index != empty_type.index => return found;
+            }
+        },
+        _ => {
+            for id in catalog.types_by_kind[kind_index(kind)] {
+                if same_shape(catalog.types[id.index].kind, kind) => return id;
+            }
+        },
+    }
+    return { index: catalog.types.length() };
+}
+
+const fn require_type(catalog: CatalogView, kind: TypeKind) -> TypeID throw ConstructionRequest {
+    let found = find_type(catalog, kind);
+    if found.index == catalog.types.length() => throw .Type(kind);
+    return found;
+}
+
+const fn append_type(&catalog: Catalog, kind: TypeKind) -> TypeID {
+    let id = TypeID { index: catalog.output.types.length() };
+    catalog.output.types.push({ kind: kind });
+    match kind {
+        .Vector(element) => {
+            while catalog.types_by_kind[vector_kind].length() <= element.index {
+                catalog.types_by_kind[vector_kind].push(empty_type);
+            }
+            catalog.types_by_kind[vector_kind][element.index] = id;
+        },
+        _ => catalog.types_by_kind[kind_index(kind)].push(id),
+    }
+    return id;
+}
+
+const fn intern(&catalog: Catalog, kind: TypeKind) -> TypeID {
+    let found = find_type(catalog_view(catalog), kind);
+    if found.index != catalog.output.types.length() => return found;
+    return append_type(&catalog, kind);
+}
+
+const fn complete_type_contents(&catalog: Catalog, changed: [TypeID]) -> void =>
+    complete_contents(
+        {
+            types: catalog.output.types,
+            records: catalog.output.records,
+            enums: catalog.output.enums,
+        },
+        &catalog.output.type_contents,
+        changed
+    );
+
+const fn set_callable_state(&catalog: Catalog, callable: CallableID, state: CallableState) {
+    match state {
+        .Pending => {
+            catalog.callables[callable.index].product = .Unavailable;
+            catalog.signature_facts[callable.index] = .Missing;
+        },
+        .Resolving => {
+            catalog.callables[callable.index].product = .Resolving;
+            catalog.signature_facts[callable.index] = .Missing;
+        },
+        _ => match catalog.callables[callable.index].product {
+            .Ready(&value) => { value.state = state; },
+            _ => assert(false, "ready source states require a completed signature"),
+        },
+    }
+    catalog.output.callables[callable.index].product = .Unavailable;
+}
+
+const fn publish_failure_solution(&catalog: Catalog, callable: CallableID) {
+    match callable_state(catalog.callables, callable) {
+        .HeadReady => set_callable_state(&catalog, callable, .FailuresOnly),
+        .Prepared => set_callable_state(&catalog, callable, .FailureSolved),
+        .FailuresOnly | .FailureSolved | .Closed => {},
+        _ => assert(false, "a stable failure solution requires a completed signature"),
+    }
+}
+
+const fn close_contract(&catalog: Catalog, callable: CallableID) {
+    let state = callable_state(catalog.callables, callable);
+    assert(
+        state == .FailureSolved,
+        "a solved failure closure precedes complete contract admission"
+    );
+    set_callable_state(&catalog, callable, .Closed);
+}
+
+const fn prepare_contract_head(&catalog: Catalog, callable: CallableID) {
+    match callable_state(catalog.callables, callable) {
+        .HeadReady => set_callable_state(&catalog, callable, .Prepared),
+        .FailuresOnly => set_callable_state(&catalog, callable, .FailureSolved),
+        .Prepared | .FailureSolved | .Closed => {},
+        _ => assert(false, "a completed head precedes its prepared source summary"),
+    }
+}
+
+const fn tracked_catalog(catalog: CatalogView, port: ReadPort) -> CatalogView {
+    var result = catalog;
+    result.inputs = port;
+    return result;
+}

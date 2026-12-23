@@ -1,0 +1,44 @@
+import std::async using { cancel_requested, yield_once }
+import std::time using { TimeRangeError, Timeout, timeout as deadline }
+
+private const async fn touch(&started: i32) -> i32 {
+    started += 1;
+    return 42;
+}
+
+private const async fn no_start() -> bool {
+    var started = 0;
+    let expired = try {
+        await deadline(touch(&started), 0ns)?;
+        false
+    } catch {
+        Timeout(_) => true,
+        TimeRangeError(_) => false,
+    };
+    return expired && started == 0;
+}
+
+private async fn cooperative(&closed: bool) -> i32 {
+    while !cancel_requested() {
+        await yield_once();
+    }
+    closed = true;
+    return 17;
+}
+
+private const zero = await no_start();
+
+private async fn main() throw Timeout + TimeRangeError {
+    assert(zero && await no_start());
+    var started = 0;
+    assert(await deadline(touch(&started), 60s)? == 42 && started == 1);
+    var closed = false;
+    let expired = try {
+        await deadline(cooperative(&closed), 1ms)?;
+        false
+    } catch {
+        Timeout(_) => true,
+    };
+    assert(expired && closed);
+    println("async timeout verified");
+}

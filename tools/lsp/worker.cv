@@ -1,0 +1,313 @@
+import .protocol using ProtocolError;
+import tools.workspace.frame using { FrameDecoder, FrameError, encode }
+import tools.workspace.plan using { TransactionResult, read_plan }
+import tools.workspace.project using standalone_project;
+import std::async using { cancel, close, wait_ready }
+import std::channel using ByteChannel;
+import std::fs using { FileError, join, status }
+import std::json using { JSONValue, JSONParseError, JSONValueError }
+import std::process using { Process, ProcessError }
+import std::time using { Duration, TimeRangeError, sleep }
+import std::utf using UTF8Error;
+
+struct WorkerChannels {
+    jobs: ByteChannel,
+    events: ByteChannel,
+}
+
+struct WorkerPolicy {
+    timeout: Duration,
+    byte_limit: usize,
+}
+
+enum WorkerError {
+    Process(ProcessError),
+    File(FileError),
+    Protocol(ProtocolError),
+    JSON(JSONParseError),
+    Value(JSONValueError),
+    UTF8(UTF8Error),
+    Time(TimeRangeError),
+}
+
+private enum WorkerUse {
+    Keep,
+    Discard,
+    Stop
+}
+
+private enum WorkerState {
+    Vacant,
+    Running(Process),
+}
+
+private const fn packet(bytes: [u8]) -> JSONValue throw WorkerError =>
+    try {
+        JSONValue::parse_bytes(bytes)?
+    } catch {
+        JSONParseError(error) => throw .JSON(error),
+        UTF8Error(error) => throw .UTF8(error),
+    };
+
+private const fn field(value: JSONValue, key: str) -> JSONValue throw WorkerError =>
+    try {
+        value.get(key)?
+    } catch {
+        JSONValueError(error) => throw .Value(error),
+    };
+
+private const fn text(value: JSONValue, key: str) -> String throw WorkerError =>
+    try {
+        field(value, key)?.as_string()?
+    } catch {
+        JSONValueError(error) => throw .Value(error),
+    };
+
+private const fn event(
+    id: JSONValue,
+    kind: str,
+    state: str,
+    &&result: JSONValue
+) -> Vector<u8> throw WorkerError {
+    try {
+        var value = JSONValue::object();
+        let key = id;
+        value.set("job", &&key)?;
+        value.set("kind", JSONValue::string(kind))?;
+        value.set("state", JSONValue::string(state))?;
+        value.set("result", &&result)?;
+        let body = value.to_json()?;
+        var bytes: Vector<u8> = [1];
+        bytes.append(body.bytes);
+        return bytes;
+    } catch {
+        JSONValueError(error) => throw .Value(error),
+    }
+}
+
+private const fn request_body(job: JSONValue) -> String throw JSONValueError {
+    let members = job.members()?;
+    var index = members.length();
+    while index != 0 {
+        index -= 1;
+        if members[index].0 == "request" => return members[index].1.to_json()?;
+    }
+    throw .MissingKey;
+}
+
+private async fn exchange(process: Process, &&body: String, limit: usize) -> TransactionResult {
+    if body.byte_length() > limit => return .Limited;
+    try {
+        let frame = encode(body);
+        await process.write_all(Vector<u8>::from_slice(frame.bytes))?;
+        var decoder = FrameDecoder::new(limit);
+        while {
+            match await process.read(65536)? {
+                .End => return .Failed(JSONValue::null()),
+                .Data(bytes) => {
+                    let messages = decoder.feed(bytes)?;
+                    if messages.is_empty() => continue;
+                    if messages.length() != 1 => return .Failed(JSONValue::null());
+                    decoder.finish()?;
+                    return .Complete(JSONValue::parse(messages[0])?);
+                },
+            }
+        }
+    } catch {
+        FrameError(.TooLarge) => return .Limited,
+        ProcessError(_) | FrameError(_) | UTF8Error(_) | JSONParseError(_) =>
+            return .Failed(JSONValue::null()),
+    }
+}
+
+private async fn transaction(
+    process: Process,
+    &&job: JSONValue,
+    querying: bool,
+    limit: usize
+) -> TransactionResult {
+    if querying => return await read_plan(process, limit);
+    var body = String {};
+    try {
+        body = request_body(job)?;
+    } catch {
+        JSONValueError(_) => return .Failed(JSONValue::null()),
+    }
+    return await exchange(process, &&body, limit);
+}
+
+private async fn reap(process: Process) throw WorkerError {
+    // A completed child may race cancellation. Waiting remains mandatory even
+    // when terminate reports that the OS no longer has a live process.
+    try {
+        process.terminate()?;
+    } catch {
+        ProcessError(_) => {},
+    }
+    try {
+        await process.wait()?;
+    } catch {
+        ProcessError(error) => throw .Process(error),
+    }
+}
+
+// A terminal event follows actual child completion and closed async captures.
+private async fn run_transaction(
+    process: Process,
+    &&job: JSONValue,
+    channels: WorkerChannels,
+    policy: WorkerPolicy
+) -> WorkerUse throw WorkerError + TimeRangeError {
+    let kind = text(job, "kind")?;
+    let id = field(job, "job")?;
+    async let running = transaction(process, &&job, kind == "project", policy.byte_limit);
+    async let control = channels.jobs.receive();
+    async let deadline = sleep(policy.timeout);
+    let (ready, _) = await wait_ready(running, control, deadline);
+    if ready == 0 {
+        let completed = await running;
+        await close(running);
+        cancel(control);
+        cancel(deadline);
+        await close(control);
+        await close(deadline);
+        let ok = match completed {
+            .Complete(_) => true,
+            _ => false
+        };
+        if kind == "project" || !ok {
+            await reap(process)?;
+        }
+        let state: str = match completed {
+            .Complete(_) => "complete",
+            .Failed(_) => "failed",
+            .Limited => "limited",
+        };
+        let result = match completed {
+            .Complete(value) | .Failed(value) => value,
+            _ => JSONValue::null(),
+        };
+        if !await channels.events.send(event(id, kind, state, &&result)?) => return .Stop;
+        return if kind == "project" || !ok { .Discard } else { .Keep };
+    } else {
+        var stopping = false;
+        if ready == 1 {
+            match await control {
+                .End => { stopping = true; },
+                .Data(bytes) => {
+                    let command = packet(bytes)?;
+                    let action = text(command, "kind")?;
+                    if action != "abort" => throw WorkerError::Protocol(.Analyzer);
+                },
+            }
+            cancel(deadline);
+        } else {
+            await deadline?;
+            cancel(control);
+        }
+        await reap(process)?;
+        await close(running);
+        await close(control);
+        await close(deadline);
+        if stopping => return .Stop;
+        let state = if ready == 2 { "limited" } else { "cancelled" };
+        if !await channels.events.send(event(id, kind, state, JSONValue::null())?) => return .Stop;
+        return .Discard;
+    }
+}
+
+// The coordinator preserves editor input; this owner alone creates, stops and
+// reaps the native worker. Closing jobs is the only shutdown signal.
+async fn supervise(
+    &&program: String,
+    &&compiler: String,
+    channels: WorkerChannels,
+    policy: WorkerPolicy
+) throw WorkerError {
+    try {
+        var child: WorkerState = .Vacant;
+        while {
+            var bytes: Vector<u8> = [];
+            match await channels.jobs.receive() {
+                .End => break,
+                .Data(value) => { bytes = value; },
+            }
+            let job = packet(bytes)?;
+            let kind = text(job, "kind")?;
+            if kind == "abort" {
+                match child {
+                    .Running(process) => await reap(process)?,
+                    .Vacant => {},
+                }
+                child = .Vacant;
+                continue;
+            }
+
+            if kind == "project" {
+                let root = text(job, "root")?;
+                if status(join(root, "build.cv"))? != .File {
+                    if !await channels.events.send(
+                        event(field(job, "job")?, kind, "complete", standalone_project(root)?)?
+                    ) =>
+                        break;
+                    continue;
+                }
+                match child {
+                    .Running(process) => await reap(process)?,
+                    .Vacant => {},
+                }
+                child = .Vacant;
+                try {
+                    child = .Running(
+                        Process::spawn_in(compiler, ["query", "--dependencies"], root)?
+                    );
+                } catch {
+                    ProcessError(_) => {
+                        if !await channels.events.send(
+                            event(field(job, "job")?, kind, "failed", JSONValue::null())?
+                        ) =>
+                            break;
+                        continue;
+                    },
+                }
+            } else {
+                match child {
+                    .Vacant => {
+                        try {
+                            child = .Running(Process::spawn(program, [])?);
+                        } catch {
+                            ProcessError(_) => {
+                                if !await channels.events.send(
+                                    event(field(job, "job")?, kind, "failed", JSONValue::null())?
+                                ) =>
+                                    break;
+                                continue;
+                            },
+                        }
+                    },
+                    .Running(_) => {},
+                }
+            }
+
+            let disposition = match child {
+                .Running(process) => await run_transaction(process, &&job, channels, policy)?,
+                .Vacant => {
+                    assert(false, "a dispatched transaction has a child process");
+                },
+            };
+            match disposition {
+                .Keep => {},
+                .Discard => { child = .Vacant; },
+                .Stop => break,
+            }
+        }
+        match child {
+            .Running(process) => await reap(process)?,
+            .Vacant => {},
+        }
+    } catch {
+        FileError(error) => throw .File(error),
+        JSONValueError(error) => throw .Value(error),
+        TimeRangeError(error) => throw .Time(error),
+    }
+}

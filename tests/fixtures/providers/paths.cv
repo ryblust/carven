@@ -1,0 +1,10 @@
+import std::fs using { parent, join, filename }
+
+const path = join("folder", "file.cv");
+const directory = parent(path);
+const name = filename(path);
+
+private fn main() {
+    println(directory, path, name);
+    println(parent(join("folder", "file.cv")));
+}

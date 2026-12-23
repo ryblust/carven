@@ -1,0 +1,579 @@
+import .shared_receipts using {
+    CompileReceipt,
+    ProductReceipt,
+    absolute,
+    dependencies,
+    finish,
+    mark,
+    need,
+    object_inputs,
+    relative,
+    snapshot
+}
+import runner.process using { capture, command }
+import runner.support using { BenchmarkError, digest, executable, launch, setting }
+import std::collections using { ByteDigest, HashMap }
+import std::fs using {
+    FileError,
+    copy_file_if_different,
+    create_directories,
+    files,
+    join,
+    parent,
+    read_text,
+    remove,
+    write_text,
+    write_text_atomic
+}
+import std::json using { encode, JSONValue, JSONValueError }
+import std::time using { TimePoint, TimeRangeError }
+import std::utf using { ends_with, starts_with }
+
+private struct View {
+    generated: String,
+    overlay: String,
+    optimization: String,
+}
+
+struct Artifact {
+    file: String,
+    depfile: String,
+}
+
+private struct Action {
+    prefix: Artifact,
+    object: Artifact,
+}
+
+struct Evidence {
+    work: String,
+    report: JSONValue,
+    launches: JSONValue,
+    phases: JSONValue,
+}
+
+fn save(&evidence: Evidence) throw FileError + JSONValueError {
+    let launches = evidence.launches;
+    let phases = evidence.phases;
+    evidence.report.set("launches", &&launches)?;
+    evidence.report.set("phases", &&phases)?;
+    write_text_atomic(join(evidence.work, "receipt.json"), evidence.report.to_json()?)?;
+}
+
+fn observe(
+    &evidence: Evidence,
+    phase: str,
+    label: str,
+    directory: str,
+    argv: [String]
+) -> String throw FileError + BenchmarkError + JSONValueError {
+    let log = join(evidence.work, f"{label}.log");
+    let start = TimePoint::now();
+    let code = launch(
+        argv[0],
+        argv.slice(1, argv.length()),
+        {
+            directory: directory,
+            stdout: log,
+            stderr: log
+        }
+    )?;
+    let elapsed = try {
+        start.elapsed()?.nanoseconds
+    } catch {
+        TimeRangeError(error) => throw BenchmarkError::Time(label, error),
+    };
+    var row = JSONValue::object();
+    row.set("phase", JSONValue::string(phase))?;
+    row.set("label", JSONValue::string(label))?;
+    row.set("argv", encode(argv)?)?;
+    row.set("log", JSONValue::string(log))?;
+    row.set("nanoseconds", JSONValue::integer(elapsed))?;
+    row.set("exit_code", JSONValue::integer(code as i64))?;
+    evidence.launches.push(&&row)?;
+    if code != 0 {
+        save(&evidence)?;
+        throw BenchmarkError::Failed(f"{label} exited with status {code}. See '{log}'");
+    }
+    return log;
+}
+
+private fn freeze(source: str, destination: str, unit: str) throw FileError {
+    create_directories(destination)?;
+    for path in files({
+        root: source,
+        recursive: true,
+        ...
+    })? {
+        let name = relative(source, path);
+        if name == unit
+            || ends_with(name, ".hpp")
+            || ends_with(name, ".h")
+            || ends_with(name, ".inc")
+        {
+            let target = join(destination, name);
+            create_directories(parent(target))?;
+            copy_file_if_different(path, target)?;
+        }
+    }
+}
+
+private fn relocate(path: str, root: str, original: str, view: View, work: str) -> String {
+    let crafts = join(root, "crafts");
+    if path == original => return view.generated;
+    if starts_with(path, f"{original}/") => return join(view.generated, relative(original, path));
+    if path == crafts => return join(work, "crafts");
+    if starts_with(path, f"{crafts}/") => return join(join(work, "crafts"), relative(crafts, path));
+    return path;
+}
+
+private fn recipe(
+    root: str,
+    work: str,
+    original: str,
+    input: CompileReceipt,
+    view: View,
+    prefix: str,
+    output: Artifact
+) -> Vector<String> throw FileError {
+    var argv: Vector<String> = [input.argv[0], f"-I{view.overlay}"];
+    var previous: str = "";
+    for index in 1..input.argv.length() {
+        let argument = input.argv[index].as_str();
+        let value: String = match previous {
+            "-o" => output.file,
+            "-MF" => output.depfile,
+            "-include-pch" => prefix,
+            "-c" => relocate(input.source, root, original, view, work),
+            _ => {
+                if starts_with(argument, "-I") && argument.byte_length() > 2 {
+                    let path = absolute(
+                        root,
+                        str::from_utf8_unchecked(argument.bytes.slice(2, argument.byte_length()))
+                    )?;
+                    let dest: String = if path == root { work } else { relocate(
+                            path,
+                            root,
+                            original,
+                            view,
+                            work
+                        ) };
+                    f"-I{dest}"
+                } else if argument == "-O3" {
+                    view.optimization
+                } else if argument == "-MMD" {
+                    "-MD"
+                } else {
+                    argument
+                }
+            },
+        };
+        argv.push(value);
+        previous = argument;
+    }
+    return argv;
+}
+
+private fn view(
+    work: str,
+    generated: str,
+    overlay: str,
+    optimization: str
+) -> View throw FileError {
+    let directory = join(work, overlay);
+    create_directories(directory)?;
+    return {
+        generated: join(work, generated),
+        overlay: directory,
+        optimization: optimization
+    };
+}
+
+private fn paths_for(
+    root: str,
+    work: str,
+    product: ProductReceipt,
+    view: View,
+    paths: [String]
+) -> Vector<String> {
+    var mapped = Vector<String>::with_capacity(paths.length());
+    for path in paths {
+        mapped.push(relocate(path, root, product.generated, view, work));
+    }
+    return mapped;
+}
+
+private fn key(view: View, input_digest: str, extra: str) -> String {
+    var value = ByteDigest::new();
+    mark(&value, view.generated, view.overlay);
+    mark(&value, view.optimization, input_digest);
+    mark(&value, "additional-input", extra);
+    return finish(value);
+}
+
+private fn build(
+    &evidence: Evidence,
+    root: str,
+    product: ProductReceipt,
+    view: View,
+    input: CompileReceipt,
+    name: str,
+    prefix: str,
+    phase: str,
+    &built: HashMap<String, Artifact>,
+    identity: str
+) -> Artifact throw FileError + BenchmarkError + JSONValueError {
+    let prior = built.find(identity);
+    if prior != nullptr => return *prior;
+    let target = join(evidence.work, f"state/{name}-{identity}");
+    let output = Artifact {
+        file: f"{target}.{name}",
+        depfile: f"{target}.d"
+    };
+    let args = recipe(root, evidence.work, product.generated, input, view, prefix, output)?;
+    // Absolute source includes embedded by the generator can still resolve
+    // checkout files. They are also included in the input stability check.
+    observe(&evidence, phase, f"{phase}-{name}-{identity}", root, args)?;
+    let owned = identity;
+    let recorded = output;
+    built.insert(&&owned, &&recorded);
+    return output;
+}
+
+private class Replay {
+    root: String,
+    products: [ProductReceipt; 2],
+    prefix_inputs: [Vector<String>; 2],
+    body_inputs: [Vector<String>; 2],
+    prefixes: HashMap<String, Artifact>,
+    objects: HashMap<String, Artifact>,
+
+    fn new(
+        root: str,
+        products: [ProductReceipt; 2],
+        prefix_inputs: [Vector<String>; 2],
+        body_inputs: [Vector<String>; 2]
+    ) -> Replay => {
+        root: root,
+        products: products,
+        prefix_inputs: prefix_inputs,
+        body_inputs: body_inputs,
+        prefixes: HashMap<String, Artifact>::new(),
+        objects: HashMap<String, Artifact>::new(),
+    };
+
+    fn action(
+        &self,
+        &evidence: Evidence,
+        arm: usize,
+        view: View,
+        phase: str
+    ) -> Action throw FileError + BenchmarkError + JSONValueError {
+        let product = self.products[arm];
+        let overlay = snapshot(
+            files({
+                root: view.overlay,
+                recursive: true,
+                ...
+            })?
+        )?;
+        let prefix_paths = paths_for(
+            self.root,
+            evidence.work,
+            product,
+            view,
+            self.prefix_inputs[arm]
+        );
+        let prefix_key = key(view, snapshot(prefix_paths)?, overlay);
+        let prefix = build(
+            &evidence,
+            self.root,
+            product,
+            view,
+            product.prefix,
+            "pch",
+            "",
+            phase,
+            &self.prefixes,
+            prefix_key
+        )?;
+        let body_paths = paths_for(self.root, evidence.work, product, view, self.body_inputs[arm]);
+        let body_key = key(view, snapshot(body_paths)?, f"{prefix.file}:{overlay}");
+        let object = build(
+            &evidence,
+            self.root,
+            product,
+            view,
+            product.object,
+            "o",
+            prefix.file,
+            phase,
+            &self.objects,
+            body_key
+        )?;
+        return {
+            prefix: prefix,
+            object: object
+        };
+    }
+
+    fn phase(
+        &self,
+        &evidence: Evidence,
+        label: str,
+        views: [View; 2],
+        expected_prefixes: usize,
+        expected_objects: usize
+    ) -> [Action; 2] throw FileError + BenchmarkError + JSONValueError {
+        let prefixes = self.prefixes.length();
+        let objects = self.objects.length();
+        let actions = [
+            self.action(&evidence, 0, views[0], label)?,
+            self.action(&evidence, 1, views[1], label)?,
+        ];
+        let pch_count = self.prefixes.length() - prefixes;
+        let object_count = self.objects.length() - objects;
+        need(
+            pch_count == expected_prefixes && object_count == expected_objects,
+            f"unexpected Clang launch count for {label}: PCH {pch_count}, objects {object_count}"
+        )?;
+        var products = JSONValue::object();
+        for index in 0..2 {
+            let product = self.products[index];
+            let action = actions[index];
+            let output = join(evidence.work, f"published/{label}/{product.name}");
+            create_directories(output)?;
+            let published = join(output, "body.o");
+            copy_file_if_different(action.object.file, published)?;
+            copy_file_if_different(action.object.depfile, join(output, "body.d"))?;
+            let contents = digest(published)?;
+            need(
+                contents == digest(action.object.file)?,
+                f"published object differs for {label}/{product.name}"
+            )?;
+            var row = JSONValue::object();
+            row.set("object", JSONValue::string(published))?;
+            row.set("object_digest", JSONValue::string(contents))?;
+            row.set("pch", JSONValue::string(action.prefix.file))?;
+            row.set("pch_depfile", JSONValue::string(action.prefix.depfile))?;
+            row.set("depfile", JSONValue::string(action.object.depfile))?;
+            row.set("generated", JSONValue::string(views[index].generated))?;
+            row.set("overlay", JSONValue::string(views[index].overlay))?;
+            row.set("optimization", JSONValue::string(views[index].optimization))?;
+            products.set(product.name, &&row)?;
+        }
+        var row = JSONValue::object();
+        row.set("pch_compiles", JSONValue::unsigned_integer(pch_count as u64))?;
+        row.set("object_compiles", JSONValue::unsigned_integer(object_count as u64))?;
+        row.set("products", &&products)?;
+        evidence.phases.set(label, &&row)?;
+        save(&evidence)?;
+        return actions;
+    }
+}
+
+private struct Closure {
+    count: usize,
+    digest: String,
+}
+
+private fn closure(
+    root: str,
+    depfile: str,
+    generated: str
+) -> Closure throw FileError + BenchmarkError {
+    let paths = dependencies(depfile, root)?;
+    var value = ByteDigest::new();
+    for path in paths {
+        let name: String = if starts_with(path, f"{generated}/") {
+            f"<generated>/{relative(generated, path)}"
+        } else { path };
+        mark(&value, name, digest(path)?);
+    }
+    return {
+        count: paths.length(),
+        digest: finish(value)
+    };
+}
+
+private fn same_command(left: [String], right: [String]) -> bool {
+    if left.length() != right.length() => return false;
+    for index in 0..left.length() {
+        if left[index] != right[index] => return false;
+    }
+    return true;
+}
+
+fn replay_objects(
+    &evidence: Evidence,
+    root: str,
+    products: [ProductReceipt; 2],
+    unit: str,
+    tracked: str
+) -> [String; 2] throw FileError + BenchmarkError + JSONValueError {
+    let work = evidence.work;
+    let source_a = products[0];
+    let source_b = products[1];
+    need(
+        digest(source_a.object.source)? == digest(source_b.object.source)?,
+        "the two generated TUs differ"
+    )?;
+    let body_a = object_inputs(source_a.object, root)?;
+    let body_b = object_inputs(source_b.object, root)?;
+    let prefix_a = dependencies(source_a.prefix.depfile, root)?;
+    let prefix_b = dependencies(source_b.prefix.depfile, root)?;
+    var original = Vector<String>::from_slice(
+        [
+            source_a.object.state,
+            source_b.object.state,
+            source_a.prefix.state,
+            source_b.prefix.state,
+            source_a.object.output,
+            source_b.object.output,
+            source_a.prefix.output,
+            source_b.prefix.output,
+            source_a.prefix.depfile,
+            source_b.prefix.depfile
+        ]
+    );
+    original.append(body_a);
+    original.append(body_b);
+    original.append(prefix_a);
+    original.append(prefix_b);
+    let original_contents = snapshot(original)?;
+    evidence.report.set("accepted_inputs_digest", JSONValue::string(original_contents))?;
+    let compiler = source_a.object.argv[0];
+    let version = capture(compiler, ["--version"], root, join(work, "clang-version.log"))?;
+    evidence.report.set("clang_version", JSONValue::string(version))?;
+    evidence.report.set("clang_digest", JSONValue::string(digest(absolute(root, compiler)?)?))?;
+    var environment = JSONValue::object();
+    for name in [
+        "CPATH",
+        "CPLUS_INCLUDE_PATH",
+        "C_INCLUDE_PATH",
+        "LIBRARY_PATH",
+        "SDKROOT",
+        "DEVELOPER_DIR",
+        "MACOSX_DEPLOYMENT_TARGET",
+        "CCC_OVERRIDE_OPTIONS"
+    ] {
+        environment.set(name, JSONValue::string(setting(name)?))?;
+    }
+    evidence.report.set("environment", &&environment)?;
+    create_directories(join(work, "state"))?;
+    command(
+        executable("cp")?,
+        ["-RL", join(root, "crafts"), join(work, "crafts")],
+        root,
+        join(work, "copy-crafts.log")
+    )?;
+    let base_a = view(work, "base-a/generated", "base-a/overlay", "-O3")?;
+    let base_b = view(work, "base-b/generated", "base-b/overlay", "-O3")?;
+    let common = view(work, "shared/generated", "shared/overlay", "-O3")?;
+    let shadowed = view(work, "shared/generated", "overlay-b", "-O3")?;
+    let reconfigured = view(work, "shared/generated", "shared/overlay", "-O2")?;
+    freeze(source_a.generated, base_a.generated, unit)?;
+    freeze(source_b.generated, base_b.generated, unit)?;
+    freeze(source_a.generated, common.generated, unit)?;
+
+    let placeholder = Artifact {
+        file: "output",
+        depfile: "depfile"
+    };
+    for (left, right) in [(source_a.object, source_b.object), (source_a.prefix, source_b.prefix)] {
+        need(
+            same_command(
+                recipe(root, work, source_a.generated, left, common, "prefix", placeholder)?,
+                recipe(root, work, source_b.generated, right, common, "prefix", placeholder)?
+            ),
+            "the effective Clang recipes differ before sharing"
+        )?;
+    }
+    need(
+        !same_command(
+            recipe(root, work, source_a.generated, source_a.object, common, "prefix", placeholder)?,
+            recipe(
+                root,
+                work,
+                source_a.generated,
+                source_a.object,
+                reconfigured,
+                "prefix",
+                placeholder
+            )?
+        ),
+        "the original native recipe did not use -O3"
+    )?;
+    var runner = Replay::new(root, products, [prefix_a, prefix_b], [body_a, body_b]);
+    let independent = runner.phase(&evidence, "independent-cold", [base_a, base_b], 2, 2)?;
+    let shared = runner.phase(&evidence, "shared-cold", [common, common], 1, 1)?;
+    let prefix = closure(root, independent[0].prefix.depfile, base_a.generated)?;
+    let body = closure(root, independent[0].object.depfile, base_a.generated)?;
+    need(
+        prefix.digest == closure(root, independent[1].prefix.depfile, base_b.generated)?.digest
+        && prefix.digest == closure(root, shared[0].prefix.depfile, common.generated)?.digest
+        && body.digest == closure(root, independent[1].object.depfile, base_b.generated)?.digest
+        && body.digest == closure(root, shared[0].object.depfile, common.generated)?.digest,
+        "the ordered Clang dependency closures differ after relocation"
+    )?;
+    need(
+        shared[0].object.file == shared[1].object.file,
+        "the two consumers did not share an object"
+    )?;
+    runner.phase(&evidence, "shared-warm", [common, common], 0, 0)?;
+    let header = join(common.generated, tracked);
+    let saved = read_text(header)?;
+    need(
+        dependencies(shared[0].object.depfile, root)?.contains(header)
+        && !dependencies(shared[0].prefix.depfile, root)?.contains(header),
+        "the tracked header must belong to the body, outside the PCH"
+    )?;
+    write_text(header, f"{saved}\n// shared-unit common header rewrite\n")?;
+    let changed = runner.phase(&evidence, "shared-header-rewrite", [common, common], 0, 1)?;
+    need(
+        changed[0].object.file == changed[1].object.file
+        && changed[0].object.file != shared[0].object.file,
+        "the common rewrite did not replace both objects"
+    )?;
+    write_text(header, saved)?;
+    runner.phase(&evidence, "restore-header", [common, common], 0, 0)?;
+    let shadow = join(shadowed.overlay, tracked);
+    create_directories(parent(shadow))?;
+    write_text(shadow, f"{saved}\n// shared-unit earlier per-consumer include root\n")?;
+    let obscured = runner.phase(&evidence, "higher-priority-header", [common, shadowed], 1, 1)?;
+    let discovered = dependencies(obscured[1].object.depfile, root)?;
+    need(
+        obscured[0].object.file == shared[0].object.file
+        && discovered.contains(shadow)
+        && !discovered.contains(header),
+        "consumer B did not select its earlier header"
+    )?;
+    remove(shadow)?;
+    runner.phase(&evidence, "restore-search-view", [common, common], 0, 0)?;
+    let adjusted = runner.phase(&evidence, "consumer-config-change", [common, reconfigured], 1, 1)?;
+    need(
+        adjusted[0].object.file == shared[0].object.file
+        && adjusted[1].object.file != shared[1].object.file
+        && adjusted[1].prefix.file != shared[1].prefix.file,
+        "consumer B's optimization change did not run a private PCH and object action"
+    )?;
+    evidence.report.set(
+        "optimization_changed_object_bytes",
+        JSONValue::boolean(digest(adjusted[1].object.file)? != digest(shared[1].object.file)?)
+    )?;
+    need(
+        snapshot(original)? == original_contents,
+        "the original build receipts or dependencies changed during replay"
+    )?;
+    var closures = JSONValue::object();
+    closures.set("body_count", JSONValue::unsigned_integer(body.count as u64))?;
+    closures.set("body_digest", JSONValue::string(body.digest))?;
+    closures.set("pch_count", JSONValue::unsigned_integer(prefix.count as u64))?;
+    closures.set("pch_digest", JSONValue::string(prefix.digest))?;
+    evidence.report.set("normalized_dependencies", &&closures)?;
+    save(&evidence)?;
+    return [
+        join(work, f"published/shared-cold/{source_a.name}/body.o"),
+        join(work, f"published/shared-cold/{source_b.name}/body.o"),
+    ];
+}

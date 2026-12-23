@@ -1,0 +1,13 @@
+import .text using Span;
+import output.diagnostic using WarningCode;
+
+struct SourceEdit {
+    span: Span,
+    replacement: String,
+}
+
+struct SourceRewrite {
+    code: WarningCode,
+    span: Span,
+    edits: Vector<SourceEdit>,
+}

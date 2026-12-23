@@ -1,0 +1,740 @@
+import .admit using { SourceBodyView, source_view, supports_function }
+import .delivery using {
+    BindingUses,
+    copies_failure_payload,
+    iteration_element,
+    transferable_box,
+    trivial_discard_binding
+}
+import .tree using FunctionTree;
+import .validate using validate;
+import .value using ValueLowering;
+import backend.target.local using local_names;
+import backend.target.plan using {
+    TargetPlanView,
+    TargetNameRef,
+    TargetTypeRef,
+    deferred_binding,
+    function_declaration,
+    function_namespace,
+    function_signature,
+    outcome_ref,
+    type_ref,
+}
+import backend.target.tree using {
+    TargetExprID,
+    TargetFunctionView,
+    TargetLabelID,
+    TargetLocalID,
+    TargetLocalType,
+    TargetOptionalStmt,
+    TargetSequenceID,
+    TargetStmtKind,
+}
+import semantic.body.operand using pattern_delivery;
+import semantic.callable.contracts using function_source;
+import semantic.program.model using {
+    CatchID,
+    CheckedBody,
+    CheckedFor,
+    CheckedOptionalRegion,
+    CheckedOptionalValue,
+    CheckedPatternID,
+    CheckedProgramView,
+    CheckedTry,
+    ControlID,
+    FunctionID,
+    RegionID,
+    ValueID,
+}
+import semantic.program.product using CheckedProgram;
+import semantic.type.canonical using TypeID;
+import source.text using { SourceInfo, Span }
+import std::collections using Lookup;
+
+private struct ActiveCatch {
+    id: CatchID,
+    value: TargetExprID,
+}
+
+private class BodyBuilder {
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    body: SourceBodyView,
+    tree: FunctionTree,
+    values: ValueLowering,
+    uses: BindingUses,
+    catches: Vector<ActiveCatch>,
+    loop_steps: Vector<Lookup<TargetLabelID>>,
+
+    const fn new(
+        program: CheckedProgramView,
+        plan: TargetPlanView,
+        id: FunctionID,
+        body: CheckedBody<TypeID, Vector<TypeID>>
+    ) -> BodyBuilder {
+        let source = function_source(
+            program.declarations,
+            program.callables,
+            program.functions[id.index]
+        ).source;
+        let uses = BindingUses::collect(program, body, plan.fragment_contexts[source], false);
+        let values = ValueLowering::new(program, plan, id, source, body, uses);
+        var builder = BodyBuilder {
+            program: program,
+            plan: plan,
+            body: source_view(body),
+            tree: FunctionTree::new(
+                local_names(program, source, plan.fragment_contexts[source], body.bindings)
+            ),
+            values: &&values,
+            uses: &&uses,
+            ...
+        };
+        let function = program.functions[id.index];
+        let parameters = function_signature(plan, id).parameters;
+        for index in 0..function.parameters.length() {
+            let local = function.parameters[index].local_id;
+            let storage = builder.tree.local(
+                {},
+                String::from_str(builder.tree.binding_names()[local]),
+                .Planned(parameters[index])
+            );
+            builder.values.activate_binding(local, storage);
+            if !builder.uses.known() => builder.tree.mark_maybe_unused(storage);
+            builder.tree.parameter({
+                local: storage,
+                unnamed: builder.uses.unused(local),
+            });
+        }
+        return builder;
+    }
+
+    private const fn mark_unused_binding(&self, binding: usize, local: TargetLocalID) {
+        if !self.uses.known() || self.uses.unused(binding) => self.tree.mark_maybe_unused(local);
+    }
+
+    private const fn initialize_binding(
+        &self,
+        sequence: TargetSequenceID,
+        binding: usize,
+        value: ValueID
+    ) {
+        let scope = self.tree.scope(sequence);
+        if trivial_discard_binding(
+            self.program,
+            self.body.bindings[binding],
+            !self.uses.unused(binding)
+        ) {
+            let discarded = self.tree.sequence(scope, true);
+            self.values.discard_result(&self.tree, discarded, value);
+            self.tree.statement(sequence, .Block(discarded));
+            return;
+        }
+        let (initialization, cleanup_scope, first_local) = self.tree.begin_initializer(scope);
+        let (local, scoped) = self.values.prepare_initializer(
+            &self.tree,
+            initialization,
+            value,
+            first_local
+        );
+        let normal = self.body.expressions[value.index].exits.normal;
+        self.tree.end_initializer(scoped);
+        if scoped {
+            if normal {
+                let type = deferred_binding(
+                    self.plan,
+                    self.body.expressions[value.index].value_type,
+                    self.uses.immutable(binding, self.body.bindings[binding].origin)
+                );
+                let local = self.tree.local(
+                    scope,
+                    String::from_str(self.tree.binding_names()[binding]),
+                    .Deferred(type)
+                );
+                self.values.activate_binding(binding, local);
+                self.tree.statement(sequence, .Declare(local, .Absent));
+                let result = self.values.initializer(&self.tree, cleanup_scope, value, binding);
+                self.tree.statement(initialization, .Initialize(local, result));
+                self.tree.statement(sequence, .Block(initialization));
+                self.mark_unused_binding(binding, local);
+            } else {
+                self.tree.statement(sequence, .Block(initialization));
+            }
+            return;
+        }
+        // A plain initializer uses the containing scope. No temporary owner is
+        // retained there except the final storage adopted as the source local.
+        self.tree.statement(sequence, .Sequence(initialization));
+        if !normal => return;
+        match local {
+            .Found(storage) => {
+                self.tree.adopt_local(
+                    storage,
+                    String::from_str(self.tree.binding_names()[binding]),
+                    self.uses.immutable(binding, self.body.bindings[binding].origin)
+                );
+                self.values.activate_binding(binding, storage);
+                self.mark_unused_binding(binding, storage);
+                return;
+            },
+            .Missing => {},
+        }
+        let result = self.values.initializer(&self.tree, scope, value, binding);
+        let storage = self.tree.local(
+            scope,
+            String::from_str(self.tree.binding_names()[binding]),
+            if self.uses.immutable(
+                binding,
+                self.body.bindings[binding].origin
+            ) { .ConstAuto } else { .Auto }
+        );
+        self.values.activate_binding(binding, storage);
+        self.tree.statement(sequence, .Declare(storage, .Present(result)));
+        self.mark_unused_binding(binding, storage);
+    }
+
+    private const fn while_loop(
+        &self,
+        sequence: TargetSequenceID,
+        condition: CheckedOptionalValue,
+        body: RegionID,
+        steps: CheckedOptionalRegion
+    ) {
+        let saved = self.values.checkpoint();
+        let iteration = self.tree.sequence(self.tree.scope(sequence), true);
+        let scope = self.tree.scope(iteration);
+        var enters_body = true;
+        match condition {
+            .Absent => {},
+            .Present(value) => {
+                let selected = self.tree.temporary(scope, .Auto);
+                let initial = self.tree.expression(scope, .Boolean(false));
+                self.tree.statement(iteration, .Declare(selected, .Present(initial)));
+                let evaluation = self.tree.sequence(scope, true);
+                match self.values.condition(&self.tree, evaluation, value) {
+                    .Present(result) => {
+                        let target = self.tree.local_value(self.tree.scope(evaluation), selected);
+                        self.tree.statement(evaluation, .Assign(target, result));
+                    },
+                    .Absent => { enters_body = false; },
+                }
+                self.tree.statement(iteration, .Block(evaluation));
+                // A condition's temporary owners end before either the false
+                // exit or the source body, including on later iterations.
+                self.values.restore(saved);
+                if enters_body {
+                    let value = self.tree.local_value(scope, selected);
+                    let ended = self.tree.expression(scope, .Not(value));
+                    let exit = self.tree.sequence(scope, true);
+                    self.tree.statement(exit, .Break);
+                    let exit_statement = self.tree.detached_statement(scope, .Block(exit));
+                    self.tree.statement(iteration, .If(ended, exit_statement, .Absent));
+                }
+            },
+        }
+        if enters_body {
+            match steps {
+                .Absent => {
+                    self.loop_steps.push(.Missing);
+                    self.region(iteration, body, false);
+                    self.loop_steps.pop();
+                },
+                .Present(id) => {
+                    let exits = self.body.regions[body.index].exits;
+                    let next = if exits.continued {
+                        Lookup<TargetLabelID>::Found(self.tree.label(scope))
+                    } else {
+                        .Missing
+                    };
+                    self.loop_steps.push(next);
+                    let nested = self.tree.sequence(scope, true);
+                    self.region(nested, body, false);
+                    self.tree.statement(iteration, .Block(nested));
+                    self.loop_steps.pop();
+                    match next {
+                        .Found(label) => self.tree.statement(iteration, .Label(label)),
+                        .Missing => {},
+                    }
+                    if exits.normal || exits.continued => self.region(iteration, id, false);
+                },
+            }
+        }
+        self.tree.statement(sequence, .Loop(iteration));
+        self.values.restore(saved);
+    }
+
+    private const fn for_loop(&self, sequence: TargetSequenceID, form: CheckedFor) {
+        let saved = self.values.checkpoint();
+        let prepared = self.tree.sequence(self.tree.scope(sequence), true);
+        self.values.prepare(&self.tree, prepared, form.iterable, .Read);
+        if self.body.expressions[form.iterable.index].exits.normal {
+            let scope = self.tree.scope(prepared);
+            let iterable = self.values.iteration_source(&self.tree, scope, form.iterable);
+            let iteration = self.tree.sequence(scope, true);
+            let binding = self.body.bindings[form.target.holder];
+            let element = iteration_element(
+                self.program,
+                self.body.expressions[form.iterable.index].value_type,
+                binding.value_type
+            );
+            let local = self.tree.local(
+                self.tree.scope(iteration),
+                String::from_str(self.tree.binding_names()[form.target.holder]),
+                if element == .Reference {
+                    .ConstReference
+                } else {
+                    .ConstAuto
+                }
+            );
+            let previous = self.values.enter_binding(form.target.holder, local);
+            match self.body.patterns[form.target.pattern.index].kind {
+                .Binding(_) => {
+                    self.mark_unused_binding(form.target.holder, local);
+                },
+                .Product(_) => {
+                    let subject = self.tree.local_value(self.tree.scope(iteration), local);
+                    let first = self.tree.local_count();
+                    self.bind_pattern(iteration, form.target.pattern, subject);
+                    if self.tree.local_count() == first {
+                        self.tree.mark_maybe_unused(local);
+                    }
+                },
+                _ => assert(false, "an iteration target is a name or tuple product"),
+            }
+            self.loop_steps.push(.Missing);
+            self.region(iteration, form.body, false);
+            self.loop_steps.pop();
+            self.values.restore_binding(form.target.holder, previous);
+            self.tree.statement(prepared, .For(local, iterable, iteration, element == .Snapshot));
+        }
+        // The prepared iterable owns the loop's backing through break, continue
+        // and normal iteration; failures leave the same enclosing cleanup block.
+        self.tree.statement(sequence, .Block(prepared));
+        self.values.restore(saved);
+    }
+
+    private const fn region(
+        &self,
+        sequence: TargetSequenceID,
+        region: RegionID,
+        returned: bool
+    ) -> void {
+        let saved = self.values.checkpoint();
+        for statement in self.body.regions[region.index].statements {
+            let mark = self.values.checkpoint();
+            let scope = self.tree.scope(sequence);
+            match statement.kind {
+                .Bind(target, value) => self.initialize_binding(sequence, target.holder, value),
+                .Assign(place, operation, value) => self.values.assign(
+                    &self.tree,
+                    sequence,
+                    place,
+                    operation,
+                    value
+                ),
+                .RestoreOwner(local, value) => self.values.restore_owner(
+                    &self.tree,
+                    sequence,
+                    local,
+                    value
+                ),
+                .While(condition, body, steps) => self.while_loop(sequence, condition, body, steps),
+                .For(form) => self.for_loop(sequence, form),
+                .Break | .Continue => {
+                    assert(
+                        !self.loop_steps.is_empty(),
+                        "a loop transfer has a containing target loop"
+                    );
+                    let next = self.loop_steps.last();
+                    let kind = match statement.kind {
+                        .Break => TargetStmtKind::Break,
+                        _ => match next {
+                            .Found(label) => .Goto(label),
+                            .Missing => .Continue,
+                        },
+                    };
+                    self.tree.statement(sequence, kind);
+                },
+                .Return(value) => self.values.returned(
+                    &self.tree,
+                    sequence,
+                    value,
+                    self.catches.is_empty()
+                ),
+                .ReturnVoid => self.values.return_void(&self.tree, sequence),
+                .Throw(value) => self.values.throw_value(&self.tree, sequence, value),
+                .Rethrow(id) => {
+                    var index = self.catches.length();
+                    while index != 0 {
+                        index -= 1;
+                        if self.catches[index].id.index == id.index => break;
+                    }
+                    assert(
+                        index < self.catches.length(),
+                        "a rethrow selects an active typed catch"
+                    );
+                    let value = self.catches[index].value;
+                    self.values.escape(&self.tree, sequence, value);
+                },
+                .Expression(value) => {
+                    let block = self.tree.sequence(scope, true);
+                    self.values.discard_result(&self.tree, block, value);
+                    self.tree.statement(sequence, .Block(block));
+                },
+                .Control(control) => self.control(sequence, control),
+                _ => assert(false, "the dispatch predicate selects implemented target statements"),
+            }
+            self.values.restore(mark);
+            if !statement.exits.normal {
+                self.values.restore(saved);
+                return;
+            }
+        }
+        match self.body.regions[region.index].result {
+            .Absent => {},
+            .Present(value) => {
+                if returned =>
+                    self.values.returned(&self.tree, sequence, value, self.catches.is_empty());
+                else => self.values.discard_result(&self.tree, sequence, value);
+            },
+        }
+        self.values.restore(saved);
+    }
+
+    private const fn bind_pattern(
+        &self,
+        sequence: TargetSequenceID,
+        pattern: CheckedPatternID,
+        subject: TargetExprID
+    ) -> void {
+        let scope = self.tree.scope(sequence);
+        match self.body.patterns[pattern.index].kind {
+            .Wildcard => {},
+            .Binding(binding) => {
+                if trivial_discard_binding(
+                    self.program,
+                    self.body.bindings[binding],
+                    !self.uses.unused(binding)
+                ) =>
+                    return;
+                let selected = pattern_delivery(
+                    self.program.type_contents,
+                    self.body.bindings[binding]
+                );
+                let storage = match selected {
+                    .Copy => TargetLocalType::ConstAuto,
+                    .Read => TargetLocalType::ConstReference,
+                    .Write => TargetLocalType::Reference,
+                    .Move => if self.uses.immutable(binding, self.body.bindings[binding].origin) {
+                        TargetLocalType::ConstAuto
+                    } else {
+                        TargetLocalType::Auto
+                    },
+                    .Owned => {
+                        assert(false, "a pattern binding has a selected projection delivery");
+                    },
+                };
+                let local = self.tree.local(
+                    scope,
+                    String::from_str(self.tree.binding_names()[binding]),
+                    storage
+                );
+                self.values.activate_binding(binding, local);
+                let initial = match selected {
+                    .Copy => self.tree.expression(
+                        scope,
+                        .Copy(type_ref(self.body.bindings[binding].value_type), subject)
+                    ),
+                    .Move => self.tree.expression(scope, .Move(subject)),
+                    .Read | .Write => subject,
+                    .Owned => {
+                        assert(false, "a pattern binding has a selected projection delivery");
+                    },
+                };
+                self.tree.statement(sequence, .Declare(local, .Present(initial)));
+                self.mark_unused_binding(binding, local);
+            },
+            .Product(fields) => {
+                for field in fields {
+                    let type = self.body.patterns[pattern.index].value_type;
+                    let value = self.tree.expression(
+                        scope,
+                        .Field(subject, type_ref(type), field.index)
+                    );
+                    self.bind_pattern(sequence, field.pattern, value);
+                }
+            },
+            _ => assert(false, "the selected catch pattern is irrefutable"),
+        }
+    }
+
+    private const fn protected_body(
+        &self,
+        sequence: TargetSequenceID,
+        form: CheckedTry<TypeID, Vector<TypeID>>,
+        span: Span
+    ) -> void {
+        if form.failures.is_empty() {
+            self.region(sequence, form.body, false);
+            return;
+        }
+        let scope = self.tree.scope(sequence);
+        let carrier = outcome_ref(self.plan, self.plan.unit, form.failures);
+        let local = self.tree.temporary(scope, .Receiver(carrier));
+        let exit = self.tree.label(scope);
+        let joined = self.tree.label(scope);
+        self.tree.statement(sequence, .Declare(local, .Absent));
+        self.values.enter_receiver(local, exit);
+        let protected = self.tree.sequence(scope, true);
+        self.region(protected, form.body, false);
+        self.tree.statement(sequence, .Block(protected));
+        if !self.values.leave_receiver() => return;
+
+        // Keep the same selected exits as the compatibility writer: success
+        // joins directly, while a failure label owns an initialized receiver.
+        let normal = self.body.regions[form.body.index].exits.normal;
+        if normal {
+            self.tree.statement(sequence, .Goto(joined));
+        }
+        self.tree.statement(sequence, .Label(exit));
+        let handling = self.tree.sequence(scope, true);
+        let handling_scope = self.tree.scope(handling);
+        let invalid = self.tree.sequence(handling_scope, true);
+        self.tree.statement(invalid, .Trap(.MissingFailure, span));
+        let invalid_statement = self.tree.detached_statement(handling_scope, .Block(invalid));
+        let receiver = self.tree.local_value(handling_scope, local);
+        let empty = self.tree.expression(handling_scope, .Not(receiver));
+        self.tree.statement(handling, .If(empty, invalid_statement, .Absent));
+        var has_join = normal;
+        for arm in form.arms {
+            for alternative in arm.alternatives {
+                for failure in arm.accepted {
+                    let selected = match alternative.kind {
+                        .Wildcard => true,
+                        .Typed(type, _) => type.index == failure.index,
+                    };
+                    if !selected => continue;
+                    let saved = self.values.checkpoint();
+                    let candidate = self.tree.sequence(handling_scope, true);
+                    let candidate_scope = self.tree.scope(candidate);
+                    let outcome = self.tree.local_value(candidate_scope, local);
+                    let query = self.tree.expression(
+                        candidate_scope,
+                        .FailureIf(outcome, type_ref(failure), false)
+                    );
+                    let caught = self.tree.temporary(candidate_scope, .ConstPointer);
+                    self.tree.statement(candidate, .Declare(caught, .Present(query)));
+                    let accepted = self.tree.sequence(candidate_scope, true);
+                    let accepted_scope = self.tree.scope(accepted);
+                    let pointer = self.tree.local_value(accepted_scope, caught);
+                    let payload = self.tree.expression(accepted_scope, .Dereference(pointer));
+                    match alternative.kind {
+                        .Wildcard => {},
+                        .Typed(_, pattern) => self.bind_pattern(accepted, pattern, payload),
+                    }
+                    self.catches.push({
+                        id: arm.id,
+                        value: payload
+                    });
+                    let body = self.tree.sequence(accepted_scope, true);
+                    self.region(body, arm.body, false);
+                    if self.body.regions[arm.body.index].exits.normal {
+                        self.tree.statement(body, .Goto(joined));
+                        has_join = true;
+                    }
+                    let body_statement = self.tree.detached_statement(accepted_scope, .Block(body));
+                    match arm.guard {
+                        .Absent => {
+                            self.tree.append_statement(accepted, body_statement);
+                        },
+                        .Present(guard) => {
+                            self.values.prepare(&self.tree, accepted, guard, .Value);
+                            if self.body.expressions[guard.index].exits.normal {
+                                let condition = self.values.value(
+                                    &self.tree,
+                                    accepted_scope,
+                                    guard
+                                );
+                                self.tree.statement(
+                                    accepted,
+                                    .If(condition, body_statement, .Absent)
+                                );
+                            }
+                        },
+                    }
+                    self.catches.pop();
+                    let accepted_statement = self.tree.detached_statement(
+                        candidate_scope,
+                        .Block(accepted)
+                    );
+                    let condition = self.tree.local_value(candidate_scope, caught);
+                    self.tree.statement(candidate, .If(condition, accepted_statement, .Absent));
+                    self.tree.statement(handling, .Block(candidate));
+                    self.values.restore(saved);
+                }
+            }
+        }
+        for failure in form.remaining {
+            let candidate = self.tree.sequence(handling_scope, true);
+            let candidate_scope = self.tree.scope(candidate);
+            let outcome = self.tree.local_value(candidate_scope, local);
+            let boxed = transferable_box(self.program, failure);
+            let query = self.tree.expression(
+                candidate_scope,
+                .FailureIf(outcome, type_ref(failure), boxed)
+            );
+            let pointer = self.tree.temporary(candidate_scope, .Pointer);
+            self.tree.statement(candidate, .Declare(pointer, .Present(query)));
+            let unhandled = self.tree.sequence(candidate_scope, true);
+            let unhandled_scope = self.tree.scope(unhandled);
+            let value = self.tree.local_value(unhandled_scope, pointer);
+            let payload = self.tree.expression(unhandled_scope, .Dereference(value));
+            let delivered = if copies_failure_payload(self.program, failure, boxed) { payload }
+            else { self.tree.expression(unhandled_scope, .Move(payload)) };
+            self.values.escape(&self.tree, unhandled, delivered);
+            let body = self.tree.detached_statement(candidate_scope, .Block(unhandled));
+            let condition = self.tree.local_value(candidate_scope, pointer);
+            self.tree.statement(candidate, .If(condition, body, .Absent));
+            self.tree.statement(handling, .Block(candidate));
+        }
+        self.tree.statement(handling, .Trap(.Catch, span));
+        let handling_statement = self.tree.detached_statement(scope, .Block(handling));
+        self.tree.append_statement(sequence, handling_statement);
+        if has_join {
+            self.tree.statement(sequence, .Label(joined));
+        }
+    }
+
+    private const fn conditional(
+        &self,
+        sequence: TargetSequenceID,
+        control: ControlID,
+        branch: usize
+    ) -> void {
+        match self.body.controls[control.index].kind {
+            .If(branches, otherwise) => {
+                if branch == branches.length() {
+                    match otherwise {
+                        .Absent => {},
+                        .Present(region) => self.region(sequence, region, false),
+                    }
+                    return;
+                }
+                let selected = branches[branch];
+                var condition: TargetExprID = {};
+                match self.values.condition(&self.tree, sequence, selected.condition) {
+                    .Present(read) => { condition = read; },
+                    .Absent => return,
+                }
+                let scope = self.tree.scope(sequence);
+                let yes = self.tree.sequence(scope, true);
+                self.region(yes, selected.body, false);
+                let yes_statement = self.tree.detached_statement(scope, .Block(yes));
+                let has_alternative = match otherwise {
+                    .Present(_) => true,
+                    .Absent => branch + 1 < branches.length(),
+                };
+                let alternative: TargetOptionalStmt = if has_alternative {
+                    let no = self.tree.sequence(scope, true);
+                    self.conditional(no, control, branch + 1);
+                    .Present(self.tree.detached_statement(scope, .Block(no)))
+                } else { .Absent };
+                self.tree.statement(sequence, .If(condition, yes_statement, alternative));
+            },
+            _ => assert(false, "conditional construction retains its selected control"),
+        }
+    }
+
+    private const fn control(&self, sequence: TargetSequenceID, id: ControlID) -> void {
+        let saved = self.values.checkpoint();
+        let scope = self.tree.scope(sequence);
+        let block = self.tree.sequence(scope, true);
+        match self.body.controls[id.index].kind {
+            .Region(region) => self.region(block, region, false),
+            .If(_, _) => self.conditional(block, id, 0),
+            .Try(form) => self.protected_body(block, form, self.body.controls[id.index].span),
+            .Match(_, _) => assert(
+                false,
+                "the dispatch predicate excludes unmatched target families"
+            ),
+        }
+        self.tree.statement(sequence, .Block(block));
+        self.values.restore(saved);
+    }
+
+    private const fn require_closed(self) {
+        self.values.require_closed();
+        self.tree.require_closed();
+        assert(self.catches.is_empty(), "body catch construction scratch is closed");
+        assert(self.loop_steps.is_empty(), "body loop construction scratch is closed");
+    }
+
+    const fn build(&self) {
+        self.region({}, self.body.region, true);
+        let has_tail = match self.body.regions[self.body.region.index].result {
+            .Absent => false,
+            .Present(_) => true,
+        };
+        if self.body.regions[self.body.region.index].exits.normal
+            && self.values.transports_failure()
+            && !has_tail
+        {
+            self.values.return_void(&self.tree, {});
+        }
+        self.require_closed();
+        self.tree.release_names();
+    }
+
+    const fn finish(&&self) -> (FunctionTree, bool) {
+        let transported = self.values.transports_failure();
+        return ((&&self).tree, transported);
+    }
+}
+
+// There is no raw-table publisher. Only the builder's successful finish can
+// construct this owner; readers receive an immutable target-only view.
+class TargetFunction {
+    namespace: TargetNameRef,
+    name: TargetNameRef,
+    result: TargetTypeRef,
+    storage: FunctionTree,
+
+    const fn lower(
+        program: CheckedProgram,
+        plan: TargetPlanView,
+        id: FunctionID
+    ) -> Lookup<TargetFunction> {
+        let view = program.view();
+        if !supports_function(view, id) => return .Missing;
+        match view.functions[id.index].body {
+            .Source(body) => {
+                var builder = BodyBuilder::new(view, plan, id, body);
+                builder.build();
+                let (storage, transported) = builder.finish();
+                let completed: TargetFunction = {
+                    namespace: function_namespace(plan, id),
+                    name: function_declaration(plan, id),
+                    result: function_signature(plan, id).result,
+                    storage: &&storage,
+                };
+                let source = function_source(
+                    view.declarations,
+                    view.callables,
+                    view.functions[id.index]
+                ).source;
+                validate(completed.view(view.sources.slice(source, source + 1)), transported);
+                return .Found(&&completed);
+            },
+            .Native(_) | .Provided(_) | .Reserved => assert(
+                false,
+                "target construction requires a complete source body"
+            ),
+        }
+    }
+
+    const fn calls(self) -> [FunctionID] => self.storage.calls();
+
+    const fn view(self, source: [SourceInfo]) -> TargetFunctionView =>
+        self.storage.view(self.namespace, self.name, self.result, source);
+}

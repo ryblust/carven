@@ -1,0 +1,128 @@
+import source.display using { append_words, source_column }
+import source.excerpt using { Excerpt, render_excerpt }
+import source.rule using Rule;
+import source.text using { SourcePosition, Span }
+
+enum WarningCode {
+    UnreachableStatement,
+    UnreachableMatchArm,
+    UnreachableCatchArm,
+    UnreachableCatchAlternative,
+    UnusedLambdaCapture,
+    RedundantTake,
+    TestContext,
+    ContextualCase,
+    ExpressionBody,
+    ExcludedCopy,
+}
+
+struct SourceWarning {
+    code: WarningCode,
+    span: Span,
+    message: String,
+}
+
+const fn warning_rule(code: WarningCode) -> Rule =>
+    match code {
+        .UnreachableStatement => Rule { "CV-FLOW-UNREACHABLE", "Unreachable statement", .Warning },
+        .UnreachableMatchArm => Rule {
+            "CV-FLOW-UNREACHABLE-MATCH-ARM",
+            "Unreachable match arm",
+            .Warning
+        },
+        .UnreachableCatchArm => Rule {
+            "CV-EFFECT-CATCH-ARM-UNREACHABLE",
+            "Unreachable handler",
+            .Warning
+        },
+        .UnreachableCatchAlternative => Rule {
+            "CV-EFFECT-CATCH-ALTERNATIVE-UNREACHABLE",
+            "Unreachable alternative",
+            .Warning
+        },
+        .UnusedLambdaCapture => Rule { "CV-LAMBDA-CAPTURE-UNUSED", "Unused capture", .Warning },
+        .ContextualCase => Rule { "CV-LINT-CONTEXTUAL-CASE", "Use contextual case", .Lint },
+        .ExpressionBody => Rule { "CV-LINT-EXPRESSION-BODY", "Use expression body", .Lint },
+        .TestContext => Rule { "CV-LINT-TEST-CONTEXT", "Test context required", .Lint },
+        .ExcludedCopy => Rule {
+            "CV-LINT-EXCLUDED-COPY",
+            "Copy excluded by static condition",
+            .Lint
+        },
+        .RedundantTake => Rule { "CV-LINT-REDUNDANT-TAKE", "Remove redundant Take", .Lint },
+    };
+
+// A child report is already located and must be replayed verbatim. A
+// message still needs the receiving tool's choice of severity and style.
+enum FailureText {
+    Message(String),
+    Rendered(String),
+}
+
+const fn plain_text(failure: FailureText) -> String =>
+    match failure {
+        .Message(text) => error_text(.Command, text),
+        .Rendered(bytes) => bytes,
+    };
+
+enum Site {
+    Command,
+    Path(str),
+    Source(str, SourcePosition, Excerpt),
+}
+
+// Logs keep a single searchable header. On a measured terminal the caller
+// supplies the visible width of the label without its color sequences.
+private const fn heading(
+    location: str,
+    severity: str,
+    message: str,
+    columns: usize,
+    label_width: usize
+) -> String {
+    if label_width == 0
+        || source_column(
+            message.bytes,
+            source_column(location.bytes, 0) + label_width + 2
+        ) <= columns =>
+        return f"{location} {severity} {message}";
+    var text = f"{location}";
+    if source_column(location.bytes, 0) + 1 + label_width > columns => text.push('\n');
+    else => text.push(' ');
+    text.append(severity);
+    text.append("\n  ");
+    append_words(&text, message.bytes, columns, "  ");
+    return text;
+}
+
+const fn render_error(
+    site: Site,
+    message: str,
+    columns: usize,
+    severity: str,
+    label_width: usize
+) -> String =>
+    match site {
+        .Command => f"{severity} {message}\n",
+        .Path(path) => f"{path}: {severity} {message}\n",
+        .Source(path, position, excerpt) => {
+            let frame = render_excerpt(excerpt, columns);
+            let location = f"{path}:{position.line}:{position.column}:";
+            let title = heading(location, severity, message, columns, label_width);
+            f"{title}\n{frame}"
+        },
+    };
+
+const fn error_text(site: Site, message: str) -> String =>
+    render_error(site, message, 80, "error:", 0);
+
+const fn warning_text(site: Site, warning: SourceWarning) -> String =>
+    render_error(site, warning.message, 80, f"warning [{warning_rule(warning.code).id}]:", 0);
+
+const test "Source diagnostics: the location and severity survive narrow terminal layout" {
+    let location = "名称.cv:2:8:";
+    check(heading(location, "error:", "bad", 23, 6) == f"{location} error: bad");
+    check(heading(location, "error:", "bad", 22, 6) == f"{location} error:\n  bad");
+    check(heading(location, "note:", "first site", 16, 5) == f"{location}\nnote:\n  first site");
+    check(heading(location, "note:", "first site", 16, 0) == f"{location} note: first site");
+}

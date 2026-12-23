@@ -1,0 +1,55 @@
+import .model using { Compilation, ModuleDependency, ParsedModule }
+import .path using publish_modules;
+
+// A publication owns the rows whose names and positions were checked.
+// Test selection can change flags and the entry without changing those rows.
+class PublishedProject {
+    project: Compilation,
+    ordered_names: bool,
+
+    const fn publish(&&input: Compilation) -> PublishedProject {
+        var project = &&input;
+        let ordered = publish_modules(&project.modules);
+        return {
+            project: &&project,
+            ordered_names: ordered
+        };
+    }
+
+    const fn view(self) -> ptr<Compilation> => addressof(self.project);
+
+    const fn modules(self) -> [ParsedModule] => self.project.modules;
+
+    const fn dependencies(self) -> [ModuleDependency] => self.project.dependencies;
+
+    const fn names_are_ordered(self) -> bool => self.ordered_names;
+
+    const fn select_test(&self, row: usize, owned: bool) {
+        self.project.modules[row].test_owned = owned;
+    }
+
+    const fn select_entry(&self, row: usize) {
+        self.project.entry = self.project.modules[row].name;
+    }
+
+    const fn take(&&self) -> Compilation => (&&self).project;
+}
+
+class ModuleNames {
+    rows: [ParsedModule],
+    ordered: bool,
+
+    const fn published(project: PublishedProject) -> ModuleNames => {
+        rows: project.modules(),
+        ordered: project.names_are_ordered(),
+    };
+
+    const fn unverified(rows: [ParsedModule]) -> ModuleNames => {
+        rows: rows,
+        ordered: false
+    };
+
+    const fn modules(self) -> [ParsedModule] => self.rows;
+
+    const fn is_ordered(self) -> bool => self.ordered;
+}

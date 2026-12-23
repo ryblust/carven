@@ -1,0 +1,3 @@
+test "CMake builds the test entry" {
+    assert(6 * 7 == 42);
+}

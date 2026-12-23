@@ -1,0 +1,131 @@
+import compilation.analysis using { analyze_project, check_source, source_project }
+import compilation.report using CompilationFailure;
+import evaluation.native.model using limited_input;
+import semantic.program.model using AnalysisError;
+import tests.support.analysis using source_diagnostic;
+import tests.support.execution using execute_test;
+
+test "Construction: positional fields receive context and evaluate in order" {
+    let source = r"""
+        struct Point { x: u8, y: i32 }
+        struct Pair<A, B> { first: A, second: B }
+        struct Triple { first: String, second: i32, third: i32 }
+        struct Stopped {}
+
+        class Cell {
+            value: i32,
+            const fn new(value: i32) -> Cell => Cell { value };
+            const fn defaults() -> Cell => { ... };
+            const fn read(self) -> i32 => self.value;
+        }
+        class Marker {
+            const fn explicit() -> Marker => Marker {};
+            const fn contextual() -> Marker => {};
+            const fn read(self) -> i32 => 7;
+        }
+
+        private const fn mark(&trace: i32, digit: i32) -> i32 {
+            trace = trace * 10 + digit;
+            return digit;
+        }
+        private const fn text(&trace: i32) -> String {
+            mark(&trace, 1);
+            return "owned";
+        }
+        private const fn stop(&trace: i32) -> i32 throw Stopped {
+            mark(&trace, 2);
+            throw Stopped {};
+        }
+
+        const fn main() {
+            var trace = 0;
+            let ordered = Point { mark(&trace, 1) as u8, mark(&trace, 2), };
+            let named = Point { y: mark(&trace, 3), x: mark(&trace, 4) as u8 };
+            println(trace, ordered.x, ordered.y, named.x, named.y);
+
+            let owned: String = "owned";
+            let nested = Pair<Point, String> { { x: 42, ... }, &&owned };
+            let implicit: Point = {};
+            let explicit = Point {};
+            println(nested.first.x, nested.first.y, nested.second, implicit.x, explicit.y);
+            let inferred = Point { 3, 4 };
+            println(inferred.x, inferred.y);
+            println(Cell::new(9).read(), Cell::defaults().read());
+            println(Marker::explicit().read(), Marker::contextual().read());
+
+            trace = 0;
+            let result = try {
+                let triple = Triple { text(&trace), stop(&trace)?, mark(&trace, 3) };
+                triple.third
+            } catch {
+                Stopped(_) => trace,
+            };
+            println(result, trace);
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        let program = (&&checked).program;
+        let expected = "1234 1 2 4 3\n42 0 owned 0 0\n3 4\n9 0\n7 7\n12 12\n";
+        check(execute_test(program, .Static, 20000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 20000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+private fn rejects_construction(source: str, diagnostic: str) {
+    try {
+        check_source(source.bytes, limited_input(1000000, .Empty))?;
+        fail(f"invalid construction was accepted: {source}");
+    } catch {
+        CompilationFailure(failure) => check(source_diagnostic(failure).message == diagnostic),
+    }
+}
+
+test "Construction: positional lists require complete fields and class authority" {
+    let pair = "struct Pair { first: i32, second: bool } fn main() {";
+    let arity = "positional initializer count differs from record fields";
+    let mixed = "positional construction cannot include named fields or a default marker";
+    rejects_construction(f"{pair} let value = Pair {{ 1 }}; }}", arity);
+    rejects_construction(f"{pair} let value = Pair {{ 1, true, 2 }}; }}", arity);
+    rejects_construction(f"{pair} let value: Pair = {{ 1 }}; }}", arity);
+    rejects_construction(f"{pair} let value = Pair {{ 1, second: true }}; }}", mixed);
+    rejects_construction(f"{pair} let value = Pair {{ 1, ... }}; }}", mixed);
+    rejects_construction(
+        f"{pair} let value = {{ 1, true }}; }}",
+        "this expression requires an expected type"
+    );
+    rejects_construction(
+        "class Cell { value: i32 } fn main() { let value = Cell { 7 }; }",
+        "class representation is only accessible in its defining class"
+    );
+    rejects_construction(
+        "class Cell { value: i32 } fn main() { let value: Cell = { 7 }; }",
+        "class representation is only accessible in its defining class"
+    );
+    rejects_construction(
+        "class Cell { value: i32, fn new() -> Cell => Cell {}; } fn main() {}",
+        "class values do not have an implicit default"
+    );
+    rejects_construction(
+        "class Cell { value: i32, fn new() -> Cell => {}; } fn main() {}",
+        "class values do not have an implicit default"
+    );
+    rejects_construction(
+        r"""
+        struct Box { value: String }
+        fn main() {
+            let value = String::from_str("owned");
+            let box = Box { &&value };
+            println(value);
+        }
+        """,
+        "binding is unavailable after Take"
+    );
+}

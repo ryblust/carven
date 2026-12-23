@@ -1,0 +1,433 @@
+import runner.process using Digests;
+import runner.samples using { fields, median_and_mad }
+import runner.support using { BenchmarkError, executable, launch_logged }
+import runner.workspace using new_report;
+import std::ascii using is_whitespace;
+import std::core using NumberParseError;
+import std::fs using { FileError, canonical, filename, files, join, parent, read_text, write_text }
+import std::json using { JSONValue, JSONValueError }
+import std::time using { TimePoint, TimeRangeError }
+import std::utf using { ends_with, LineCursor, starts_with }
+
+private const stages_of_interest: [str; 4] = [
+    "Semantic analysis",
+    "Static values and contracts",
+    "Body materialization",
+    "Execution"
+];
+
+private struct Workload {
+    name: String,
+    input: String,
+    command: String,
+    prefix: String,
+}
+
+private const fn workloads(suite: str) -> Vector<Workload> {
+    if suite == "semantic" => return [
+        {
+            name: "log",
+            input: "examples/log_analyzer/main.cv",
+            command: "interpret",
+            prefix: "carven: interpretation finished in "
+        },
+        {
+            name: "query",
+            input: "build.cv",
+            command: "query",
+            prefix: "carven: query finished in "
+        },
+    ];
+    return const for script in ["build.cv", "install.cv", "bootstrap.cv"] => {
+        name: script,
+        input: script,
+        command: "check",
+        prefix: "carven: check passed in "
+    };
+}
+
+private struct Samples {
+    total_ms: Vector<f64>,
+    wall_ms: Vector<f64>,
+    phases: [Vector<f64>; 4],
+}
+
+private struct Comparison {
+    arms: [Samples; 2],
+    first_output: String,
+}
+
+private fn usage() {
+    println("timings semantic|scripts [--compiler PATH] [--baseline PATH] [--rounds N]");
+    println(
+        "  semantic  Interpret log_analyzer and query the root project using the same Crafts path."
+    );
+    println("  scripts   Check build.cv, install.cv, and bootstrap.cv.");
+    println("Defaults: carven from PATH, no baseline, 4 rounds. Pairs alternate order each round.");
+}
+
+private const fn duration(
+    number: str,
+    unit: str
+) -> JSONValue throw BenchmarkError + JSONValueError {
+    let bounded = starts_with(number, "<");
+    let amount = if bounded { str::from_utf8_unchecked(
+            number.bytes.slice(1, number.byte_length())
+        ) }
+    else { number };
+    let value = try {
+        f64::parse(amount)?
+    } catch {
+        NumberParseError(_) => throw BenchmarkError::Failed(f"invalid timing '{number} {unit}'"),
+    };
+    if value < 0 || (unit != "ms" && unit != "s") =>
+        throw BenchmarkError::Failed(f"invalid timing '{number} {unit}'");
+    var result = JSONValue::object();
+    result.set("milliseconds", JSONValue::real(if unit == "s" { value * 1000 } else { value })?)?;
+    result.set("upper_bound", JSONValue::boolean(bounded))?;
+    return result;
+}
+
+private const fn stage_label(words: [String]) -> String {
+    var label = String {};
+    for word in words {
+        if !label.is_empty() => label.append(" ");
+        label.append(word);
+    }
+    return label;
+}
+
+private const fn stage_depth(line: str) -> usize {
+    var offset = 0usize;
+    while offset < line.byte_length() && is_whitespace(line.bytes[offset]) {
+        offset += 1;
+    }
+    return if offset >= 2 { (offset - 2) / 2 } else { 0usize };
+}
+
+private const fn phase(
+    name: str,
+    depth: usize,
+    number: str,
+    unit: str
+) -> JSONValue throw BenchmarkError + JSONValueError {
+    var result = duration(number, unit)?;
+    result.set("stage", JSONValue::string(name))?;
+    result.set("depth", JSONValue::unsigned_integer(depth as u64))?;
+    return result;
+}
+
+// The CLI uses aligned columns or an indented pair of lines depending on width.
+private const fn read_timings(
+    text: str,
+    prefix: str
+) -> (JSONValue, JSONValue) throw BenchmarkError + JSONValueError {
+    var total = JSONValue::null();
+    var stages = JSONValue::array();
+    var found = false;
+    var count = 0usize;
+    var pending = String {};
+    var depth = 0usize;
+    var cursor = LineCursor::new(text);
+    while {
+        var line: str = "";
+        match cursor.next() {
+            .Missing => break,
+            .Found(value) => { line = value; },
+        }
+        if starts_with(line, prefix) {
+            let suffix = str::from_utf8_unchecked(
+                line.bytes.slice(prefix.byte_length(), line.byte_length())
+            );
+            let words = fields(suffix);
+            if found || words.length() != 2 =>
+                throw BenchmarkError::Failed("invalid timing summary");
+            total = duration(words[0], words[1])?;
+            found = true;
+            continue;
+        }
+        if !found => continue;
+        let words = fields(line);
+        let length = words.length();
+        if length == 0 || words[0] == "Stage" || starts_with(words[0], "---") => continue;
+        if length == 3 && ends_with(words[2], "%)") && !pending.is_empty() {
+            stages.push(phase(pending, depth, words[0], words[1])?)?;
+            pending.clear();
+        } else if length >= 4 && ends_with(words[length - 1], "%") && pending.is_empty() {
+            stages.push(
+                phase(
+                    stage_label(words.slice(0, length - 3)),
+                    stage_depth(line),
+                    words[length - 3],
+                    words[length - 2]
+                )?
+            )?;
+        } else if pending.is_empty() && starts_with(line, "  ") {
+            pending = stage_label(words);
+            depth = stage_depth(line);
+            continue;
+        } else {
+            throw BenchmarkError::Failed(f"invalid timing row '{line}'");
+        }
+        count += 1;
+    }
+    if !found || count == 0 || !pending.is_empty() =>
+        throw BenchmarkError::Failed("no complete timing report");
+    return (&&total, &&stages);
+}
+
+private const fn record(
+    &samples: Samples,
+    stages: JSONValue,
+    execution: bool
+) throw BenchmarkError + JSONValueError {
+    for index in 0..stages_of_interest.length() {
+        let name = stages_of_interest[index];
+        if name == "Execution" && !execution => continue;
+        var found = false;
+        for stage in stages.elements()? {
+            if stage.get_str("stage")? != name => continue;
+            if found || stage.get_bool("upper_bound")? =>
+                throw BenchmarkError::Failed(f"ambiguous timing for {name}");
+            samples.phases[index].push(stage.get("milliseconds")?.as_f64()?);
+            found = true;
+        }
+        if !found => throw BenchmarkError::Failed(f"missing timing for {name}");
+    }
+}
+
+private fn sample(
+    root: str,
+    report: str,
+    compiler: str,
+    arm: usize,
+    work: Workload,
+    round: u64,
+    &comparison: Comparison,
+    &rows: JSONValue
+) -> bool throw FileError + BenchmarkError + JSONValueError {
+    let role = if arm == 0 { "candidate" } else { "baseline" };
+    let log = join(report, f"round-{round}-{work.name}-{role}.log");
+    var arguments: Vector<String> = [work.command, "--timings"];
+    if work.command != "query" => arguments.push(work.input);
+    let started = TimePoint::now();
+    let code = launch_logged(compiler, arguments, root, log)?;
+    let wall = try {
+        started.elapsed()?.nanoseconds
+    } catch {
+        TimeRangeError(error) => throw BenchmarkError::Time(log, error),
+    };
+    var row = JSONValue::object();
+    row.set("role", JSONValue::string(role))?;
+    row.set("compiler", JSONValue::string(compiler))?;
+    row.set("command", JSONValue::string(work.command))?;
+    row.set("input", JSONValue::string(join(root, work.input)))?;
+    row.set("exit_status", JSONValue::integer(code as i64))?;
+    row.set("wall_ns", JSONValue::integer(wall))?;
+    row.set("stdout", JSONValue::string(log))?;
+    row.set("stderr", JSONValue::string(f"{log}.stderr"))?;
+    var valid = code == 0;
+    if valid {
+        try {
+            let (total, stages) = read_timings(read_text(f"{log}.stderr")?, work.prefix)?;
+            record(&comparison.arms[arm], stages, work.command != "check")?;
+            comparison.arms[arm].total_ms.push(total.get("milliseconds")?.as_f64()?);
+            comparison.arms[arm].wall_ms.push((wall as f64) / 1000000);
+            row.set("total", &&total)?;
+            row.set("stages", &&stages)?;
+        } catch {
+            BenchmarkError(error) => {
+                match error {
+                    .Failed(message) => row.set("error", JSONValue::string(message))?,
+                    _ => rethrow,
+                }
+                valid = false;
+            },
+        }
+    }
+    row.set("valid_timings", JSONValue::boolean(valid))?;
+    if comparison.first_output.is_empty() => comparison.first_output = log;
+    let same = comparison.first_output == log
+        || read_text(comparison.first_output)? == read_text(log)?;
+    row.set("stdout_matches", JSONValue::boolean(same))?;
+    rows.push(&&row)?;
+    return valid && same;
+}
+
+private const fn median(values: [f64]) -> JSONValue throw JSONValueError =>
+    JSONValue::real(median_and_mad(values).0)?;
+
+private const fn summary(samples: Samples) -> JSONValue throw JSONValueError {
+    var result = JSONValue::object();
+    result.set("CLI total", median(samples.total_ms)?)?;
+    result.set("Wall", median(samples.wall_ms)?)?;
+    for index in 0..stages_of_interest.length() {
+        if !samples.phases[index].is_empty() =>
+            result.set(stages_of_interest[index], median(samples.phases[index])?)?;
+    }
+    return result;
+}
+
+private fn display(values: JSONValue, name: str, paired: bool) throw JSONValueError {
+    let after = values.get("candidate")?.get(name)?.as_f64()?;
+    if paired {
+        let before = values.get("baseline")?.get(name)?.as_f64()?;
+        println(f"  {name}  {before:.2f} → {after:.2f} ms");
+    } else {
+        println(f"  {name}  {after:.2f} ms");
+    }
+}
+
+private fn inputs(
+    root: str,
+    cases: [Workload],
+    hashes: Digests
+) -> JSONValue throw BenchmarkError + FileError + JSONValueError {
+    var result = JSONValue::object();
+    for work in cases {
+        if work.command == "interpret" {
+            let directory = parent(work.input);
+            for path in files({
+                root: join(root, directory),
+                recursive: false,
+                ...
+            })? {
+                if ends_with(path, ".cv") => result.set(
+                    join(directory, filename(path)),
+                    JSONValue::string(hashes.sha(path)?)
+                )?;
+            }
+        } else {
+            result.set(work.input, JSONValue::string(hashes.sha(join(root, work.input))?))?;
+        }
+    }
+    return result;
+}
+
+private fn measure(
+    project: str,
+    suite: str,
+    compiler: str,
+    baseline: str,
+    rounds: u64
+) throw FileError + BenchmarkError + JSONValueError {
+    let root = parent(project);
+    let report = new_report(project, suite)?;
+    let hashes = Digests::new(report)?;
+    let paired = !baseline.is_empty();
+    let cases = workloads(suite);
+    var identity = JSONValue::object();
+    identity.set("directory", JSONValue::string(root))?;
+    identity.set(
+        "command",
+        JSONValue::string(
+            if suite == "semantic" { "interpret --timings, query --timings" } else { "check --timings" }
+        )
+    )?;
+    identity.set("rounds", JSONValue::unsigned_integer(rounds))?;
+    identity.set("compiler_sha256", JSONValue::string(hashes.sha(compiler)?))?;
+    if paired => identity.set("baseline_sha256", JSONValue::string(hashes.sha(baseline)?))?;
+    let fingerprints = inputs(root, cases, hashes)?;
+    let expected = fingerprints.to_json()?;
+    identity.set("input_sha256", &&fingerprints)?;
+    write_text(join(report, "identity.json"), identity.to_json()?)?;
+
+    var samples: Vector<Comparison> = [];
+    for _ in cases {
+        samples.push({});
+    }
+    let count = if paired { 2usize } else { 1usize };
+    for index in 0..rounds {
+        let round = index + 1;
+        var rows = JSONValue::array();
+        var valid = true;
+        for slot in 0..cases.length() {
+            for turn in 0..count {
+                let arm = if paired && index % 2 == 0 { 1usize - turn } else { turn };
+                let tool = if arm == 0 { compiler } else { baseline };
+                if !sample(root, report, tool, arm, cases[slot], round, &samples[slot], &rows)? =>
+                    valid = false;
+            }
+        }
+        let stable = inputs(root, cases, hashes)?.to_json()? == expected;
+        let path = join(report, f"round-{round}.json");
+        var batch = JSONValue::object();
+        batch.set("round", JSONValue::unsigned_integer(round))?;
+        batch.set("inputs_unchanged", JSONValue::boolean(stable))?;
+        batch.set("samples", &&rows)?;
+        write_text(path, batch.to_json()?)?;
+        if !valid || !stable =>
+            throw BenchmarkError::Failed(f"{suite} timing or output mismatch; see {path}");
+    }
+    var comparison = JSONValue::object();
+    comparison.set("rounds", JSONValue::unsigned_integer(rounds))?;
+    comparison.set("unit", JSONValue::string("ms"))?;
+    var summaries = JSONValue::object();
+    println(if paired { "Medians (baseline → candidate)" } else { "Medians" });
+    for slot in 0..cases.length() {
+        var values = JSONValue::object();
+        values.set("candidate", summary(samples[slot].arms[0])?)?;
+        if paired => values.set("baseline", summary(samples[slot].arms[1])?)?;
+        let name = cases[slot].name;
+        println(name);
+        display(values, "Wall", paired)?;
+        display(values, "CLI total", paired)?;
+        for stage in stages_of_interest {
+            if values.get("candidate")?.has(stage)? => display(values, stage, paired)?;
+        }
+        summaries.set(name, &&values)?;
+    }
+    comparison.set("workloads", &&summaries)?;
+    let path = join(report, "comparison.json");
+    write_text(path, comparison.to_json()?)?;
+    println(path);
+}
+
+fn run_timings(project: str, args: [String]) throw FileError + BenchmarkError {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        usage();
+        return;
+    }
+    let suite = args[0].as_str();
+    if suite != "semantic" && suite != "scripts" =>
+        throw BenchmarkError::Failed(f"unknown timing workload '{suite}'");
+    var compiler = String {};
+    var baseline = String {};
+    var rounds = 4u64;
+    var index = 1usize;
+    while index < args.length() {
+        let flag = args[index].as_str();
+        index += 1;
+        if flag == "--help" || flag == "-h" {
+            usage();
+            return;
+        }
+        if index == args.length() || args[index].is_empty() || starts_with(args[index], "--") =>
+            throw BenchmarkError::Failed(f"{flag} requires a value; see timings --help");
+        let value = args[index].as_str();
+        match flag {
+            "--compiler" => { compiler = value; },
+            "--baseline" => { baseline = canonical(executable(value)?)?; },
+            "--rounds" => {
+                rounds = try {
+                    u64::parse(value)?
+                } catch {
+                    NumberParseError(_) => throw BenchmarkError::Failed(
+                        "--rounds needs a positive integer"
+                    ),
+                };
+                if rounds == 0 => throw BenchmarkError::Failed("--rounds needs a positive integer");
+            },
+            _ => throw BenchmarkError::Failed(f"unknown {suite} option '{flag}'"),
+        }
+        index += 1;
+    }
+    let selected = canonical(
+        executable(if compiler.is_empty() { "carven" } else { compiler.as_str() })?
+    )?;
+    try {
+        measure(project, suite, selected, baseline, rounds)?;
+    } catch {
+        JSONValueError(error) => throw BenchmarkError::Evidence(project, error),
+    }
+}

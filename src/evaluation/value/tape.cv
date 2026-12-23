@@ -1,0 +1,438 @@
+import .access using copy_bytes;
+import .storage using {
+    ChildIDs,
+    Memory,
+    ObjectID,
+    ValueKind,
+    length,
+    store,
+    text,
+    has_object,
+    object_row,
+    object_type
+}
+import evaluation.native.model using NativeHost;
+import evaluation.operation.integer using convert;
+import semantic.callable.carrier using native_carrier_name;
+import semantic.program.model using { CheckedEnum, CheckedRecord, Declaration }
+import semantic.type.canonical using { BuiltinType, Type, TypeID, integer_info, is_c_string_name }
+import semantic.type.forms using TypeParameterContract;
+import source.text using SourceInfo;
+import std::collections using Lookup;
+import std::utf using { UTF8Error, validate_utf8 }
+import "../native/execution.hpp" using carven::evaluation::native;
+
+// The checked declarations own nominal identity. Both program entry and a
+// native activation can borrow these same tables for value conversion.
+struct ValueView {
+    sources: [SourceInfo],
+    types: [Type],
+    declarations: [Declaration],
+    records: [CheckedRecord],
+    enums: [CheckedEnum],
+    parameters: [Vector<TypeParameterContract>],
+    native: NativeHost,
+}
+
+enum ScalarKind {
+    Unsupported,
+    Void,
+    Boolean,
+    I32,
+    U8,
+    Signed,
+    Unsigned,
+}
+
+struct Scalar {
+    kind: ScalarKind,
+    bits: u64,
+}
+
+struct RecordValue {
+    module: String,
+    name: String,
+    fields: Vector<String>,
+}
+
+struct EnumValue {
+    module: String,
+    name: String,
+    member: String,
+    count: usize,
+}
+
+enum Atom {
+    Scalar(Scalar),
+    Text(String),
+    Bytes(Vector<u8>),
+    Record(RecordValue),
+    Sequence(usize),
+    Enum(EnumValue),
+    Native(native::Object),
+}
+
+struct ValueBudget {
+    remaining: usize,
+    per_value: usize,
+    depth: usize,
+    elements: usize,
+}
+
+struct ValueError {
+    message: String,
+}
+
+private const fn scalar_kind(type: BuiltinType) -> ScalarKind =>
+    match type {
+        .Void => .Void,
+        .Bool => .Boolean,
+        .I32 => .I32,
+        .U8 => .U8,
+        _ => {
+            let info = integer_info(type);
+            if info.width == 0 {
+                .Unsupported
+            } else if info.signed {
+                .Signed
+            } else {
+                .Unsigned
+            }
+        },
+    };
+
+private const fn builtin(view: ValueView, type: TypeID) -> Lookup<BuiltinType> =>
+    match view.types[type.index].kind {
+        .Builtin(kind) => .Found(kind),
+        _ => .Missing,
+    };
+
+private const fn scalar(view: ValueView, type: TypeID, unit: bool) -> bool =>
+    match builtin(view, type) {
+        .Found(type) => match scalar_kind(type) {
+            .Unsupported => false,
+            .Void => unit,
+            _ => true,
+        },
+        .Missing => false,
+    };
+
+private const fn import_scalar(view: ValueView, type: TypeID, value: Scalar) -> Lookup<ValueKind> {
+    match builtin(view, type) {
+        .Found(target) => {
+            if scalar_kind(target) != value.kind => return .Missing;
+            match value.kind {
+                .Boolean if value.bits <= 1 => return .Found(.Boolean(value.bits != 0)),
+                .I32 | .U8 | .Signed | .Unsigned => {
+                    let info = integer_info(target);
+                    let carrier = integer_info(if info.signed { .I64 } else { .U64 });
+                    let bits = convert(value.bits, carrier, info);
+                    if convert(bits, info, carrier) != value.bits => return .Missing;
+                    return .Found(.Integer(bits));
+                },
+                _ => {},
+            }
+        },
+        .Missing => {},
+    }
+    return .Missing;
+}
+
+private const fn export_scalar(
+    view: ValueView,
+    memory: Memory,
+    object: ObjectID,
+    type: TypeID
+) -> Lookup<Scalar> {
+    if !has_object(memory.values, object)
+        || object_type(memory, object.index).index != type.index =>
+        return .Missing;
+    match builtin(view, type) {
+        .Found(source) => {
+            let kind = scalar_kind(source);
+            let bits: Lookup<u64> = match object_row(memory, object.index)[0].kind {
+                .Unit if kind == .Void => .Found(0),
+                .Boolean(value) if kind == .Boolean => .Found(if value { 1 } else { 0 }),
+                .Integer(value) => {
+                    let info = integer_info(source);
+                    if info.width == 0 {
+                        .Missing
+                    } else {
+                        let carrier = integer_info(if info.signed { .I64 } else { .U64 });
+                        .Found(convert(value, info, carrier))
+                    }
+                },
+                _ => .Missing,
+            };
+            return match bits {
+                .Found(value) => .Found({
+                    kind: kind,
+                    bits: value
+                }),
+                .Missing => .Missing,
+            };
+        },
+        .Missing => return .Missing,
+    }
+}
+
+private const fn byte_type(view: ValueView, type: TypeID) -> bool =>
+    match view.types[type.index].kind {
+        .Builtin(.U8) => true,
+        _ => false,
+    };
+
+private const fn opaque_name(view: ValueView, type: TypeID) -> String =>
+    match view.types[type.index].kind {
+        .CppNamed(name) if !is_c_string_name(name) => native_carrier_name(
+            name,
+            {
+                sources: view.sources,
+                types: view.types,
+                declarations: view.declarations,
+                records: view.records,
+                enums: view.enums,
+                parameters: view.parameters,
+            }
+        ),
+        _ => String {},
+    };
+
+const fn atom_type(view: ValueView, type: TypeID, unit: bool) -> bool =>
+    match view.types[type.index].kind {
+        .Builtin(.String | .Str) => true,
+        .CppNamed(_) => !opaque_name(view, type).is_empty(),
+        .Vector(element) | .Slice(element) => byte_type(view, element),
+        _ => scalar(view, type, unit),
+    };
+
+private const fn import_bytes(
+    &memory: Memory,
+    bytes: [u8],
+    type: TypeID,
+    element: TypeID,
+    const borrowed: bool
+) -> ValueKind {
+    let count = bytes.length();
+    const if borrowed {
+        if count == 0 => return .EmptySlice;
+    }
+    var children = Vector<ObjectID>::with_capacity(count);
+    for byte in bytes {
+        children.push(
+            store(
+                &memory,
+                {
+                    value_type: element,
+                    kind: .Integer(byte as u64)
+                }
+            )
+        );
+    }
+    const if borrowed {
+        // Only the slice exposes this TypeID. The hidden Elements row
+        // owns storage inside the VM retention graph.
+        let backing = store(
+            &memory,
+            {
+                value_type: type,
+                kind: .Elements(ChildIDs::listed(&&children))
+            }
+        );
+        return .Slice({
+            source: backing,
+            start: 0,
+            length: count,
+            ...
+        });
+    } else {
+        return .Vector({
+            elements: &&children,
+            capacity: count
+        });
+    }
+}
+
+const fn import_atom(
+    view: ValueView,
+    type: TypeID,
+    atom: Atom,
+    &memory: Memory
+) -> Lookup<ObjectID> {
+    var value: ValueKind = .Unit;
+    match atom {
+        .Scalar(scalar) => {
+            match import_scalar(view, type, scalar) {
+                .Found(kind) => { value = kind; },
+                .Missing => return .Missing,
+            }
+        },
+        .Text(text) => {
+            match view.types[type.index].kind {
+                .Builtin(.String) => { value = .Text(text); },
+                .Builtin(.Str) => {
+                    let count = text.byte_length();
+                    // The visible view and hidden text backing freeze together.
+                    let backing = store(
+                        &memory,
+                        {
+                            value_type: type,
+                            kind: .Text(text)
+                        }
+                    );
+                    value = .TextView({
+                        source: backing,
+                        start: 0,
+                        length: count,
+                        ...
+                    });
+                },
+                .CppNamed(_) => {
+                    let name = opaque_name(view, type);
+                    if name.is_empty() => return .Missing;
+                    match view.native {
+                        .Linked(catalog) => {
+                            let carrier = catalog.opaque_text(name.as_str(), text);
+                            if !(carrier.matches_opaque(name.as_str()) as bool) => return .Missing;
+                            value = .Native(carrier);
+                        },
+                        .Empty => return .Missing,
+                    }
+                },
+                _ => return .Missing,
+            }
+        },
+        .Native(object) => {
+            let name = opaque_name(view, type);
+            if name.is_empty() => return .Missing;
+            if object.matches_opaque(name.as_str()) as bool {
+                value = .Native(object);
+            } else {
+                match view.native {
+                    .Linked(catalog) => {
+                        let carrier = catalog.opaque_value(name.as_str(), object);
+                        if !(carrier.matches_opaque(name.as_str()) as bool) => return .Missing;
+                        value = .Native(carrier);
+                    },
+                    .Empty => return .Missing,
+                }
+            }
+        },
+        .Bytes(bytes) => {
+            match view.types[type.index].kind {
+                .Vector(element) if byte_type(view, element) => {
+                    value = import_bytes(&memory, bytes, type, element, false);
+                },
+                .Slice(element) if byte_type(view, element) => {
+                    value = import_bytes(&memory, bytes, type, element, true);
+                },
+                _ => return .Missing,
+            }
+        },
+        .Record(_) | .Sequence(_) | .Enum(_) => return .Missing,
+    }
+    return .Found(
+        store(
+            &memory,
+            {
+                value_type: type,
+                kind: &&value
+            }
+        )
+    );
+}
+
+const fn require_depth(budget: ValueBudget, depth: usize) throw ValueError {
+    if depth > budget.depth =>
+        throw ValueError { message: "hosted result exceeds its nesting limit", };
+}
+
+private const fn reserve_bytes(&budget: ValueBudget, count: usize) throw ValueError {
+    if count > budget.remaining || count > budget.per_value =>
+        throw ValueError { message: "host bytes exceed their call limit", };
+    budget.remaining -= count;
+}
+
+private const fn export_text(
+    memory: Memory,
+    object: ObjectID,
+    &budget: ValueBudget
+) -> Lookup<Atom> throw ValueError {
+    reserve_bytes(&budget, length(memory, object))?;
+    let contents = text(memory, object);
+    try {
+        validate_utf8(contents.bytes)?;
+    } catch {
+        UTF8Error(_) => throw ValueError { message: "host String requires valid UTF-8" },
+    }
+    return .Found(.Text(&&contents));
+}
+
+const fn export_atom(
+    view: ValueView,
+    memory: Memory,
+    object: ObjectID,
+    type: TypeID,
+    &budget: ValueBudget,
+    depth: usize
+) -> Lookup<Atom> throw ValueError {
+    require_depth(budget, depth)?;
+    if !has_object(memory.values, object)
+        || object_type(memory, object.index).index != type.index =>
+        return .Missing;
+    match view.types[type.index].kind {
+        .Builtin(.String | .Str) => {
+            return match object_row(memory, object.index)[0].kind {
+                .Text(_) | .TextView(_) => export_text(memory, object, &budget)?,
+                _ => .Missing,
+            };
+        },
+        .CppNamed(_) => {
+            let name = opaque_name(view, type);
+            if name.is_empty() => return .Missing;
+            return match object_row(memory, object.index)[0].kind {
+                .Native(carrier) if carrier.matches_opaque(name.as_str()) as bool => {
+                    reserve_bytes(&budget, carrier.payload_work() as usize)?;
+                    .Found(.Native(carrier))
+                },
+                _ => .Missing,
+            };
+        },
+        .Slice(element) if byte_type(view, element) => {
+            match object_row(memory, object.index)[0].kind {
+                .Slice(_) | .EmptySlice => {
+                    let count = length(memory, object);
+                    if count != 0 => require_depth(budget, depth + 1)?;
+                    reserve_bytes(&budget, count)?;
+                    return .Found(.Bytes(copy_bytes(memory, object, count)));
+                },
+                _ => return .Missing,
+            }
+        },
+        .Vector(element) if byte_type(view, element) => {
+            match object_row(memory, object.index)[0].kind {
+                .Vector(vector) => {
+                    let count = vector.elements.length();
+                    if count != 0 => require_depth(budget, depth + 1)?;
+                    reserve_bytes(&budget, count)?;
+                    var bytes = Vector<u8>::with_capacity(count);
+                    for child in vector.elements {
+                        if !has_object(memory.values, child)
+                            || object_type(memory, child.index).index != element.index =>
+                            return .Missing;
+                        match object_row(memory, child.index)[0].kind {
+                            .Integer(value) if value <= 255 => bytes.push(value as u8),
+                            _ => return .Missing,
+                        }
+                    }
+                    return .Found(.Bytes(&&bytes));
+                },
+                _ => return .Missing,
+            }
+        },
+        _ => return match export_scalar(view, memory, object, type) {
+            .Found(value) => .Found(.Scalar(value)),
+            .Missing => .Missing,
+        },
+    }
+}

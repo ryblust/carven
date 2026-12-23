@@ -1,0 +1,291 @@
+import .support using { Fixture, JSONFailure, capture, number, read_json, require }
+import runner.samples using { fields, median_and_mad, paired_ratio_range }
+import std::fs using { FileError, create_directories, join, read_bytes, write_bytes, write_text }
+import std::json using { JSONValue, JSONValueError }
+import std::utf using { UTF8Error, decode_utf8_prefix, lines, split_once_char }
+
+const phases: [str] = ["scan", "decode", "parse", "build", "drop"];
+
+struct Observation {
+    elapsed: u64,
+    allocations: JSONValue,
+}
+
+const fn executable(work: str, label: str, instrumented: bool) -> String {
+    let name = if instrumented { "allocations" } else { "stages" };
+    return join(work, f"{label}/build/release/bin/{name}");
+}
+
+const fn repeat(text: str, count: usize) -> String {
+    var result = String {};
+    for _ in 0..count {
+        result.append(text);
+    }
+    return result;
+}
+
+private const fn ascii_json(text: str) -> String throw UTF8Error {
+    var output = String {};
+    var cursor = 0usize;
+    let bytes = text.bytes;
+    while cursor < bytes.length() {
+        let start = cursor;
+        while cursor < bytes.length() && bytes[cursor] < 0x80 {
+            cursor += 1;
+        }
+        output.append(str::from_utf8_unchecked(bytes.slice(start, cursor)));
+        if cursor == bytes.length() => break;
+        match decode_utf8_prefix(bytes.slice(cursor, bytes.length()))? {
+            .Scalar(character, width) => {
+                let code = character as u32;
+                if code < 0x10000 {
+                    output.append_format(f"\\u{code:04x}");
+                } else {
+                    let pair = code - 0x10000;
+                    let upper = 0xd800u32 + (pair >> 10);
+                    let lower = 0xdc00u32 + (pair & 0x3ffu32);
+                    output.append_format(f"\\u{upper:04x}\\u{lower:04x}");
+                }
+                cursor += width;
+            },
+            .End => break,
+        }
+    }
+    return output;
+}
+
+private fn fixture(directory: str, name: str, text: str) -> Fixture throw FileError {
+    let path = join(directory, f"{name}.json");
+    write_text(path, text)?;
+    return {
+        name: name,
+        path: path
+    };
+}
+
+fn fixtures(work: str) -> Vector<Fixture> throw JSONFailure {
+    try {
+        let input = join(work, "carven/workloads/json/events_32.json");
+        let directory = join(work, "inputs");
+        create_directories(directory)?;
+        let events = read_json(input)?;
+        var records: Vector<String> = [];
+        for event in events.elements_at("records")? {
+            records.push(ascii_json(event.to_json()?)?);
+        }
+        var batch = String {};
+        for index in 0..records.length() {
+            if index > 0 => batch.append(",");
+            batch.append(records[index]);
+        }
+        let events256 = f"{{\"schema\":1,\"records\":[{repeat(f"{batch},", 7)}{batch}]}}";
+        var small = String {};
+        for index in 0usize..256 {
+            if index > 0 => small.append(",");
+            small.append_format(f"{{\"id\":{index}}}");
+        }
+        var mixed = String {};
+        for index in 0usize..96 {
+            if index > 0 => mixed.append(",");
+            let item = f"caf\\u00e9 {index:04d} \\\"quoted\\\"\\\\folder\\n\\t\\u00e9\\ud83d\\ude00\\r\\u96ea\\b\\f";
+            mixed.append_format(f"{{\"value\":\"{repeat(item, index % 5 + 1)}\"}}");
+        }
+        let empty = f"{{\"records\":[{repeat("{},", 511)}{{}}]}}";
+        let plain = f"{{\"plain\":\"{repeat("ABCDEFGHIJKLMNOPQRSTUVWXYZ", 8)}\"}}";
+        let escape_free = f"{{\"records\":[{repeat(f"{plain},", 95)}{plain}]}}";
+        let narrow = f"{{\"tree\":{repeat("{\"nested\":[", 31)}true{repeat("]}", 31)}}}";
+        return [
+            {
+                name: "events32",
+                path: input
+            },
+            fixture(directory, "events256", events256)?,
+            fixture(directory, "small_objects", f"{{\"records\":[{small}]}}")?,
+            fixture(directory, "empty_objects", empty)?,
+            fixture(directory, "mixed_strings", f"{{\"records\":[{mixed}]}}")?,
+            fixture(directory, "escape_free", escape_free)?,
+            fixture(directory, "narrow_tree", narrow)?
+        ];
+    } catch {
+        FileError(error) => throw JSONFailure { message: error.message },
+        JSONValueError(_) | UTF8Error(_) => throw JSONFailure {
+            message: "cannot generate timed JSON fixtures"
+        },
+    }
+}
+
+fn truncate(fixture: Fixture, directory: str) -> Fixture throw JSONFailure {
+    try {
+        let bytes = read_bytes(fixture.path)?;
+        var end = bytes.length();
+        while end > 0 && bytes[end - 1] <= 0x20 {
+            end -= 1;
+        }
+        require(end > 0, "cannot truncate empty JSON fixture")?;
+        let name = f"{fixture.name}_missing_close";
+        let path = join(directory, f"{name}.json");
+        write_bytes(path, bytes.slice(0, end - 1))?;
+        return {
+            name: name,
+            path: path
+        };
+    } catch {
+        FileError(error) => throw JSONFailure { message: error.message },
+    }
+}
+
+const fn checksum_text(node: JSONValue) -> u64 throw JSONFailure {
+    try {
+        var size = 0u64;
+        match node.kind() {
+            .String => { size = node.as_str()?.byte_length() as u64; },
+            .Array => {
+                for child in node.elements()? {
+                    size += checksum_text(child)?;
+                }
+            },
+            .Object => {
+                for (key, child) in node.members()? {
+                    size += (key.byte_length() as u64) + checksum_text(child)?;
+                }
+            },
+            _ => {},
+        }
+        return size;
+    } catch {
+        JSONValueError(_) => throw JSONFailure { message: "cannot count decoded JSON text" },
+    }
+}
+
+fn probe_binary(
+    work: str,
+    binary: str,
+    phase: str,
+    input: str,
+    expected: u64,
+    count: u64,
+    batch: u64,
+    option: str,
+    instrumented: bool
+) -> Observation throw JSONFailure {
+    try {
+        var args: Vector<String> = [phase, f"{count}", input, f"{batch}"];
+        if !option.is_empty() => args.push(option);
+        let raw = capture(binary, args, join(work, "probe.out"))?;
+        let rows = lines(raw);
+        require(
+            rows.length() == (if instrumented { 2usize } else { 1usize }),
+            f"{binary} {phase} produced an unexpected number of rows"
+        )?;
+        let sample = fields(rows.last());
+        require(sample.length() == 3, f"{binary} {phase} failed to report a sample")?;
+        require(
+            number(sample[0])? == count && number(sample[2])? == count * expected,
+            f"{binary} {phase} returned the wrong work or checksum: {raw}"
+        )?;
+        let elapsed = number(sample[1])?;
+        if !instrumented => return {
+            elapsed: elapsed,
+            allocations: JSONValue::null()
+        };
+        let allocation = fields(rows[0]);
+        require(allocation.length() >= 3, f"{binary} {phase} failed to report allocations")?;
+        let requests = number(allocation[0])?;
+        let releases = number(allocation[1])?;
+        let volume = number(allocation[2])?;
+        var sizes = JSONValue::object();
+        var actual_requests = 0u64;
+        var actual_volume = 0u64;
+        for index in 3..allocation.length() {
+            let pair = split_once_char(allocation[index], ':');
+            require(pair.found && !sizes.has(pair.before)?, "invalid allocation histogram entry")?;
+            let size = number(pair.before)?;
+            let hits = number(pair.after)?;
+            sizes.set(pair.before, JSONValue::unsigned_integer(hits))?;
+            actual_requests += hits;
+            actual_volume += size * hits;
+        }
+        require(
+            actual_requests == requests && actual_volume == volume,
+            f"{binary} {phase} reported an inconsistent allocation histogram"
+        )?;
+        var report = JSONValue::object();
+        report.set("count", JSONValue::unsigned_integer(count))?;
+        report.set("new", JSONValue::unsigned_integer(requests))?;
+        report.set("delete", JSONValue::unsigned_integer(releases))?;
+        report.set("bytes", JSONValue::unsigned_integer(volume))?;
+        report.set("requests_by_size", &&sizes)?;
+        return {
+            elapsed: elapsed,
+            allocations: &&report
+        };
+    } catch {
+        JSONValueError(_) => throw JSONFailure { message: f"{binary} {phase}: invalid sample" },
+    }
+}
+
+fn probe(
+    work: str,
+    label: str,
+    phase: str,
+    input: str,
+    expected: u64,
+    count: u64,
+    batch: u64,
+    instrumented: bool
+) -> Observation throw JSONFailure =>
+    probe_binary(
+        work,
+        executable(work, label, instrumented),
+        phase,
+        input,
+        expected,
+        count,
+        batch,
+        "",
+        instrumented
+    )?;
+
+const fn stats(rows: [f64], ratios: [f64]) -> JSONValue throw JSONFailure {
+    try {
+        let (midpoint, deviation) = median_and_mad(rows);
+        let (pair, first, last) = paired_ratio_range(ratios);
+        var spread = JSONValue::array();
+        spread.push(JSONValue::real(first)?)?;
+        spread.push(JSONValue::real(last)?)?;
+        var result = JSONValue::object();
+        result.set("median_ns", JSONValue::real(midpoint)?)?;
+        result.set("mad_ns", JSONValue::real(deviation)?)?;
+        result.set("paired", JSONValue::real(pair)?)?;
+        result.set("inner_range", &&spread)?;
+        return result;
+    } catch {
+        JSONValueError(_) => throw JSONFailure { message: "cannot summarize JSON timing samples" },
+    }
+}
+
+const fn verify_retain_release(
+    measured: JSONValue,
+    fixture: str,
+    label: str
+) throw JSONFailure + JSONValueError {
+    let fresh = measured.get("parse")?.get("allocations")?.get(label)?;
+    let build = measured.get("build")?.get("allocations")?.get(label)?;
+    let drop = measured.get("drop")?.get("allocations")?.get(label)?;
+    verify_release_balance(fresh, build, drop, fixture, label)?;
+}
+
+const fn verify_release_balance(
+    fresh: JSONValue,
+    build: JSONValue,
+    drop: JSONValue,
+    fixture: str,
+    label: str
+) throw JSONFailure + JSONValueError {
+    require(
+        fresh.get("requests_by_size")?.to_json()? == build.get("requests_by_size")?.to_json()?
+        && fresh.get_u64("delete")? == build.get_u64("delete")? + drop.get_u64("delete")?
+        && drop.get_u64("new")? == 0,
+        f"{fixture}: allocation and release do not balance for {label}"
+    )?;
+}

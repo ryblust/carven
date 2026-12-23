@@ -1,0 +1,668 @@
+import std::analysis using {
+    AnalysisError,
+    Coverage,
+    Document,
+    Position,
+    Project,
+    Snapshot,
+    review_plan,
+    affected_modules,
+    semantic_impact
+}
+
+private const work = 16000000usize;
+
+// A diamond, a repeated import and a cycle must not multiply the affected roots.
+private const fn reverse_edges() throw AnalysisError {
+    let changes = Snapshot {
+        coverage: .Complete,
+        modules: [
+            {
+                path: "top",
+                consumers: [{ "leaf", {} }],
+                ...
+            },
+            {
+                path: "left",
+                consumers: [{ "top", {} }],
+                ...
+            },
+            {
+                path: "right",
+                consumers: [{ "top", {} }],
+                ...
+            },
+            {
+                path: "other",
+                ...
+            },
+            {
+                path: "leaf",
+                consumers: [{ "left", {} }, { "left", {} }, { "right", {} }],
+                ...
+            },
+        ],
+        ...
+    };
+    let ids = affected_modules(changes, ["leaf", "right"])?;
+    assert(ids.length() == 4);
+    assert(ids[0] == 0 && ids[1] == 1 && ids[2] == 2 && ids[3] == 4);
+}
+
+// A single companion observes both sides of an import in the copied examples.
+private async fn main(args) throw AnalysisError {
+    reverse_edges()?;
+    var project = Project::open(args[0])?;
+    try {
+        let _ = await project.scan(1)?;
+        assert(false, "an exhausted scan cannot be a complete empty project");
+    } catch {
+        AnalysisError(.Incomplete(.Limited)) => {},
+    }
+
+    let snapshot = await project.scan(work)?;
+    assert(snapshot.coverage == .Complete);
+    try {
+        let _ = await project.standard(1)?;
+        assert(false, "an exhausted SDK query cannot claim full coverage");
+    } catch {
+        AnalysisError(.Incomplete(.Limited)) => {},
+    }
+    let library = await project.standard(work)?;
+    assert(library.coverage == .Complete && library.issues.is_empty());
+    var has_rule = false;
+    for rule in library.diagnostics {
+        if rule.code == "CV-ADDRESS-REQUIRED" {
+            assert(rule.category == "Error" && !rule.title.is_empty());
+            has_rule = true;
+        }
+    }
+    assert(has_rule);
+    var sdk_position = Position {};
+    var defaults = 0;
+    var found = 0;
+    for item in library.declarations {
+        if item.default_available => defaults += 1;
+        if item.module == "std::core" && item.name == "swap" {
+            assert(!item.documentation.is_empty());
+            found += 1;
+        }
+        if item.module == "std::fs" && item.name == "read_text" && item.container.is_empty() =>
+            sdk_position = { item.path, item.selection.start, false };
+        if item.module == "std::meta" && item.name == "field" {
+            assert(!item.default_available && item.path.is_empty());
+            found += 1;
+        }
+        if item.module == "std::core" && item.container == "Vector" && item.name == "push" {
+            assert(item.kind == "method" && item.path.is_empty());
+            assert(!item.documentation.is_empty());
+            found += 1;
+        }
+        if item.module == "std::core" && item.container == "i32" && item.name == "parse" {
+            assert(item.kind == "associated" && item.declared_failures == 1);
+            assert(!item.documentation.is_empty());
+            found += 1;
+        }
+        if item.module != "std::json" => continue;
+        if item.container == "JSONValue" {
+            assert(item.kind != "field");
+            if item.name == "parse" {
+                assert(
+                    item.kind == "associated"
+                    && item.declared_failures == 1
+                    && !item.path.is_empty()
+                );
+                found += 1;
+            }
+        }
+        if item.container == "JSONParseError" && item.name == "offset" {
+            assert(item.kind == "field" && item.ordinal == 1);
+            found += 1;
+        }
+    }
+    assert(defaults == 28 && found == 6);
+    // SDK reads do not replace the active project revision.
+    var query: Vector<Position> = [];
+    var consumers = 0;
+    var stream = String {};
+    var entry = 0usize;
+    var main_path = String {};
+    var wire = String {};
+    var has_import = false;
+    for source in snapshot.modules {
+        if source.name == "registry.main" {
+            main_path = source.path;
+            assert(source.entry_targets.contains("registry"));
+        }
+        if source.name == "registry.wire" {
+            wire = source.path;
+            assert(source.targets.contains("registry") && source.entry_targets.is_empty());
+        }
+        if source.imports.contains("registry.catalog") => consumers += 1;
+        for item in source.functions {
+            if source.name == "registry.catalog" && item.name == "register" {
+                assert(item.visibility == "bare" && !item.explicit && item.constant);
+                assert(source.targets.contains("registry"));
+                query.push({ source.path, item.selection.start, false });
+                query.push({ source.path, item.selection.start, true });
+            }
+            if source.name == "stream_collector.workflow" {
+                if item.name == "next_record" => has_import = item.cpp_import;
+                if item.name == "collect" {
+                    assert(item.cpp_export && !item.constant && !item.cpp_import);
+                    assert(source.targets.contains("stream-collector"));
+                    stream = source.path;
+                    entry = item.selection.start;
+                }
+            }
+            if source.name == "registry.wire" && item.name == "decode" {
+                assert(item.explicit && item.failures.length() == 2);
+                assert(item.failures[1].spelling == "UnknownKey");
+            }
+        }
+    }
+    assert(consumers == 2 && query.length() == 2);
+    assert(has_import && !stream.is_empty());
+    query.push({ stream, entry, true });
+    let results = await project.inspect(snapshot.revision, &&query, work)?;
+    assert(results.length() == 3);
+    for answer in results.slice(0, 2) {
+        assert(answer.coverage == .Complete && answer.definitions.length() == 1);
+    }
+    assert(!results[0].source_complete && results[0].references.is_empty());
+    assert(results[1].references.length() == 4);
+    assert(results[1].source_complete && !results[1].native_callers_excluded);
+    assert(results[2].source_complete && results[2].native_callers_excluded);
+    assert(results[2].coverage == .Partial && results[2].references.is_empty());
+
+    let edit = "fn outside() -> i32 => 42;\nconst fn candidate() -> i32 => outside();\n";
+    let blocked = await project.diagnose(snapshot.revision, { stream, edit }, work)?;
+    assert(blocked.coverage == .Complete && blocked.issues.length() == 1);
+    let issue = blocked.issues[0];
+    assert(issue.path == stream && issue.code == "CV-CONST-CALL-REQUIRED");
+    match issue.span {
+        .Found(site) => assert(
+            str::from_utf8_unchecked(edit.bytes.slice(site.start, site.end)) == "outside()"
+        ),
+        .Missing => assert(false),
+    }
+    let valid = f"const {edit}";
+    let fixed = await project.diagnose(snapshot.revision, { stream, valid }, work)?;
+    assert(fixed.coverage == .Complete && fixed.issues.is_empty());
+    // Both modules change together. A single-file check would see the old export.
+    let revision = snapshot.revision;
+    let reader = "import .wire using score; const n = score(); fn main() { println(n); }";
+    let writer = "const fn score() -> i32 => 42;";
+    let caller = Document { main_path, reader };
+    let provider = Document { wire, writer };
+    let affected = affected_modules(snapshot, [wire, wire])?;
+    var reaches_main = false;
+    for id in affected {
+        let path = snapshot.modules[id].path;
+        if path == main_path => reaches_main = true;
+        assert(path != stream);
+    }
+    assert(reaches_main);
+    let shared = await project.validate_entries(
+        revision,
+        [wire, main_path],
+        [caller, provider],
+        work
+    )?;
+    assert(shared.coverage == .Complete && shared.issues.is_empty());
+    assert(shared.reached.length() == 2 && shared.reached[0].length() == 1);
+    let wire_id = shared.reached[0][0];
+    // Only checked built-in operations contribute. Keep the literal value,
+    // operand order and receiver positions independent of source spelling.
+    let sizes = r"""
+        class Custom { fn new() -> Custom => {}; fn length(self) -> usize => 0; }
+        fn measure(items: [i32], text: str, custom: Custom) {
+            println(items.length() == 0, 0 != text.byte_length(), items.length() == 3);
+            println(custom.length() == 0, "items.length() == 0");
+            var buffer: Vector<i32> = [];
+            buffer.push(1);
+            println(buffer.is_empty(), buffer.slice());
+            const if false { println(items.length() == 0); }
+        }
+        fn main(){measure([1],"hi",Custom::new());}
+        """;
+    let measured = await project.trace_entries(
+        snapshot,
+        [main_path],
+        [{ main_path, sizes }],
+        work
+    )?;
+    assert(measured.diagnostics.coverage == .Complete && measured.diagnostics.issues.is_empty());
+    var size_count = 0usize;
+    var methods = 0usize;
+    for item in measured.functions {
+        for method in item.methods {
+            let site = method.receiver;
+            let name = str::from_utf8_unchecked(sizes.bytes.slice(site.start, site.end));
+            assert(item.name == "measure");
+            assert(method.writable == (method.name == "push"));
+            if name == "buffer" => assert(
+                method.name == "push" || method.name == "is_empty" || method.name == "slice"
+            );
+            else if name == "text" => assert(method.name == "byte_length");
+            else => assert(name == "items" && method.name == "length");
+            methods += 1;
+        }
+        for comparison in item.sizes {
+            assert(item.name == "measure");
+            let receiver = comparison.receiver;
+            let name = str::from_utf8_unchecked(sizes.bytes.slice(receiver.start, receiver.end));
+            if comparison.bytes {
+                assert(name == "text" && !comparison.equal && comparison.value == 0);
+            } else {
+                assert(name == "items" && comparison.equal);
+                assert(comparison.value == 0 || comparison.value == 3);
+            }
+            size_count += 1;
+        }
+    }
+    assert(size_count == 3 && methods == 6);
+    assert(snapshot.modules[wire_id].path == wire && shared.reached[1].contains(wire_id));
+    // One entry, two simultaneous overlays. A renamed import keeps the call
+    // spelling, but it must change the checked target and the affected call site.
+    let definitions = "fn first() -> i32 => 1; fn other() -> i32 => 2;";
+    let read = "fn relay() -> i32 => f(); fn main() { println(relay()); }";
+    let a = f"import .wire using first as f; {read}";
+    let b = f"import .wire using other as f; {read}";
+    let before = await project.trace_entries(
+        snapshot,
+        [main_path],
+        [{ main_path, a }, { wire, definitions }],
+        work
+    )?;
+    let after = await project.trace_entries(
+        snapshot,
+        [main_path],
+        [{ wire, definitions }, { main_path, b }],
+        work
+    )?;
+    let delta = semantic_impact(before, after)?;
+    assert(delta.before.changes.length() == 1 && delta.after.changes.length() == 1);
+    let item = delta.after.changes[0];
+    assert(item.bindings && !item.signature && !item.edited);
+    assert(after.functions[item.index].name == "relay");
+    assert(delta.after.affected.length() == 2 && delta.after.uses.length() == 1);
+    let edge = delta.after.uses[0];
+    let user = after.functions[edge.user];
+    assert(user.name == "main" && edge.target == item.index);
+    let site = user.uses[edge.site];
+    assert(
+        site.kind == "call"
+        && str::from_utf8_unchecked(b.bytes.slice(site.span.start, site.span.end)) == "relay()"
+    );
+    let moved = await project.trace_entries(
+        snapshot,
+        [main_path],
+        [{ main_path, f"\n{a}" }, { wire, definitions }],
+        work
+    )?;
+    assert(semantic_impact(before, moved)?.after.affected.is_empty());
+    // Keep the caller text identical. The nested record and constant are declared
+    // in another module. Compare aliases and converging choices with a
+    // genuinely dynamic choice and an unknown parameter.
+    let client = r"""
+        import .wire using { Outer, factor, enabled, config, Mode, slot }
+        fn read() -> i32 => factor;
+        fn fallback() -> i32 => 0;
+        fn inspect(v: Outer) -> i32 => v.item.a;
+        fn via() -> i32 {
+            let f: fn() -> i32 = read;
+            let alias = f;
+            return alias();
+        }
+        fn joined(flag: bool) -> i32 {
+            let f: fn() -> i32 = read;
+            let g = if flag { f } else { f };
+            let selected = match flag { true => g, false => f };
+            let moved = &&selected;
+            return moved();
+        }
+        fn routed() -> i32 {
+            let selected = enabled;
+            let target: fn() -> i32 = if selected { read } else { fallback };
+            let chosen: fn() -> i32 = match selected {
+                true if enabled => target,
+                _ => fallback,
+            };
+            return match chosen { bound => bound() };
+        }
+        fn configured() -> i32 {
+            let options = config;
+            let disabled = options.disabled;
+            let action: fn() -> i32 = match options.mode {
+                .Online(_) if !disabled => read,
+                _ => fallback,
+            };
+            return action();
+        }
+        fn indexed(index: usize) -> i32 {
+            if index > 1 => return uncertain();
+            let table: [fn() -> i32; 2] = [fallback, read];
+            let alias = table;
+            let chosen = alias[slot()];
+            let same: [fn() -> i32; 2] = [read, read];
+            return chosen() + same[index]() + table[index]() + table[through()]();
+        }
+        fn through() -> usize {
+            let saved = slot();
+            return saved;
+        }
+        fn supplied(i: usize) -> usize => i;
+        fn cycle() -> usize => cycle();
+        fn mutable() -> usize { var i = 0usize; return i; }
+        fn early(flag: bool) -> usize { if flag => return 1; return 0; }
+        fn uncertain() -> i32 {
+            let table: [fn() -> i32; 2] = [fallback, read];
+            return table[supplied(0)]() + table[cycle()]()
+                + table[mutable()]() + table[early(true)]();
+        }
+        fn payload(flag: bool) -> i32 {
+            let mode = Mode::Online(flag);
+            let run: fn() -> i32 = match mode {
+                .Online(true) => read,
+                _ => fallback,
+            };
+            return run();
+        }
+        fn choice(flag: bool) -> i32 {
+            let which: fn() -> i32 = if flag { read } else { fallback };
+            return which();
+        }
+        fn opaque(f: fn() -> i32) -> i32 => f();
+        fn main() {
+            println(via(), joined(true), routed(), choice(false), opaque(read));
+            println(configured(), payload(false), indexed(0));
+        }
+        """;
+    let options = r"""
+        const position = if enabled { 1usize } else { 0usize };
+        fn slot() -> usize => position;
+        enum Mode { Offline, Online(bool) }
+        struct Settings { mode: Mode, disabled: bool }
+        const config = Settings {
+            mode: if enabled { Mode::Online(true) } else { Mode::Offline },
+            disabled: false
+        };
+        """;
+    let old = f"const enabled=false;{options} const factor=3; struct Inner {{ a:i32, b:i32 }} struct Outer {{ item:Inner }}";
+    let fresh = f"const enabled=true;{options} const factor=4; struct Inner {{ b:i32, a:i32 }} struct Outer {{ item:Inner }}";
+    let prior = await project.trace_entries(
+        snapshot,
+        [main_path],
+        [{ main_path, client }, { wire, old.as_str() }],
+        work
+    )?;
+    let changed = await project.trace_entries(
+        snapshot,
+        [main_path],
+        [{ main_path, client }, { wire, fresh.as_str() }],
+        work
+    )?;
+    let result = semantic_impact(prior, changed)?.after;
+    assert(result.changes.length() == 6 && result.affected.length() == 13);
+    for change in result.changes {
+        let name = changed.functions[change.index].name;
+        assert(
+            !change.edited
+            && !change.signature
+            && change.bindings == (name == "routed" || name == "configured" || name == "indexed")
+        );
+        assert(change.layouts == (name == "inspect"));
+        assert(
+            change.constants == (name == "read"
+                    || name == "slot"
+                    || name == "routed"
+                    || name == "configured")
+        );
+    }
+    assert(result.unresolved.length() == 5);
+    for id in result.unresolved {
+        let caller = addressof(changed.functions[id]);
+        if caller->name == "uncertain" {
+            let expected = [
+                "table[supplied(0)]()",
+                "table[cycle()]()",
+                "table[mutable()]()",
+                "table[early(true)]()",
+            ];
+            assert(caller->unresolved_sites.length() == expected.length());
+            for i in 0..expected.length() {
+                let unknown = caller->unresolved_sites[i];
+                let span = unknown.span;
+                assert(unknown.kind == "indirect-call");
+                assert(
+                    str::from_utf8_unchecked(
+                        client.bytes.slice(span.start, span.end)
+                    ) == expected[i]
+                );
+            }
+            continue;
+        }
+        assert(caller->unresolved == 1 && caller->unresolved_sites.length() == 1);
+        let unknown = caller->unresolved_sites[0];
+        assert(unknown.kind == "indirect-call");
+        let site = str::from_utf8_unchecked(
+            client.bytes.slice(unknown.span.start, unknown.span.end)
+        );
+        assert(
+            (caller->name == "opaque" && site == "f()")
+            || (caller->name == "payload" && site == "run()")
+            || (caller->name == "indexed" && site == "table[index]()")
+            || (caller->name == "choice" && site == "which()")
+        );
+    }
+    var calls = 0;
+    for use in result.uses {
+        let caller = addressof(changed.functions[use.user]);
+        let edge = caller->uses[use.site];
+        if edge.kind == "indirect-call" {
+            assert(changed.functions[use.target].name == "read");
+            let site = str::from_utf8_unchecked(client.bytes.slice(edge.span.start, edge.span.end));
+            assert(
+                (caller->name == "via" && site == "alias()")
+                || (caller->name == "joined" && site == "moved()")
+                || (caller->name == "configured" && site == "action()")
+                || (caller->name == "indexed"
+                    && (site == "chosen()"
+                        || site == "same[index]()"
+                        || site == "table[through()]()"))
+                || (caller->name == "routed" && site == "bound()")
+            );
+            calls += 1;
+        }
+    }
+    assert(calls == 7);
+    let equivalent = f"const enabled=false;{options} const factor=1+2; const unused=true; struct Inner {{ a:i32, b:i32 }} struct Outer {{ item:Inner }}";
+    let equivalent_review = await project.trace_entries(
+        snapshot,
+        [main_path],
+        [{ main_path, client }, { wire, equivalent.as_str() }],
+        work
+    )?;
+    assert(semantic_impact(prior, equivalent_review)?.after.affected.is_empty());
+    let bad = await project.trace_entries(
+        snapshot,
+        [main_path],
+        [{ main_path, a }, { wire, "fn first() -> bool => true;" }],
+        work
+    )?;
+    assert(bad.diagnostics.issues.length() == 1);
+    try {
+        let _ = semantic_impact(before, bad)?;
+        assert(false);
+    } catch {
+        AnalysisError(.Incomplete(.Partial)) => {},
+        _ => rethrow,
+    }
+
+    let detached = await project.validate(
+        revision,
+        main_path,
+        [{ main_path, "fn main() {}" }],
+        work
+    )?;
+    assert(detached.coverage == .Complete && !detached.reached[0].contains(wire_id));
+    let pair = await project.validate(revision, main_path, [caller, provider], work)?;
+    assert(pair.reached[0].contains(wire_id));
+    assert(pair.coverage == .Complete && pair.issues.is_empty());
+    let runtime = "fn score() -> i32 => 42;";
+    let mismatch = await project.validate(revision, main_path, [{ wire, runtime }, caller], work)?;
+    assert(mismatch.issues.length() == 1 && mismatch.issues[0].path == main_path);
+    let updated = await project.validate_entries(
+        revision,
+        [wire, main_path],
+        [caller, { wire, runtime }],
+        work
+    )?;
+    assert(updated.issues.length() == 1 && updated.issues[0].entry == main_path);
+    let time = "import std::time using TimePoint; const fn now() -> TimePoint => TimePoint::now();";
+    let request = "import .wire using now; const v = now(); fn main() {}";
+    let restricted = await project.validate(
+        revision,
+        main_path,
+        [{ wire, time }, { main_path, request }],
+        work
+    )?;
+    assert(restricted.coverage == .Partial && restricted.issues.is_empty());
+    assert(restricted.unavailable.length() == 1);
+    let operation = restricted.unavailable[0];
+    assert(!operation.message.is_empty() && operation.calls.length() >= 2);
+    let count = operation.calls.length();
+    assert(operation.calls[count - 2].path == wire);
+    let call = operation.calls[count - 1];
+    assert(call.path == main_path);
+    assert(
+        str::from_utf8_unchecked(request.bytes.slice(call.span.start, call.span.end)) == "now()"
+    );
+    let unused = await project.validate(
+        revision,
+        main_path,
+        [caller, provider, { stream, valid }],
+        work
+    )?;
+    assert(unused.coverage == .Partial);
+    let original = await project.validate(revision, main_path, [], work)?;
+    assert(original.coverage == .Complete && original.issues.is_empty());
+    try {
+        let _ = await project.validate(revision, main_path, [caller, caller], work)?;
+        assert(false, "two replacements of a single file have no defined order");
+    } catch {
+        AnalysisError(.Protocol) => {},
+    }
+    let restored = await project.inspect(snapshot.revision, [{ stream, entry, true }], work)?;
+    assert(restored[0].native_callers_excluded);
+    // Unpublished files change the graph, the declaration and the uses together.
+    // A one-request proposal overrides only its own file and cannot leak back.
+    let open_scan = await project.scan_documents(.Debug, [caller, provider], work)?;
+    let open_plan = review_plan(open_scan, [], [provider.path])?;
+    assert(open_plan.entries.length() == 1 && open_plan.entries[0] == caller.path);
+    let open_position = Position { provider.path, "const fn ".byte_length(), true };
+    let open_result = await project.inspect(
+        open_scan.revision,
+        [
+            open_position,
+            { provider.path, provider.text.byte_length(), true },
+            open_position,
+            { caller.path, "import .wire using score; const n = ".byte_length(), false }
+        ],
+        work
+    )?;
+    assert(open_result[1].error == "invalid_position" && open_result[1].coverage == .Partial);
+    assert(
+        open_result[2].source_complete
+        && open_result[0].references.length() == open_result[2].references.length()
+    );
+    assert(
+        open_result[3].definitions[0].path == provider.path && open_result[3].references.is_empty()
+    );
+    assert(open_result[0].source_complete && open_result[0].definitions[0].path == provider.path);
+    assert(!open_result[0].references.is_empty());
+    for site in open_result[0].references {
+        assert(site.path == caller.path);
+        assert(
+            str::from_utf8_unchecked(
+                caller.text.bytes.slice(site.span.start, site.span.end)
+            ) == "score"
+        );
+    }
+    let open_changed = Document { provider.path, "const fn renamed() -> i32 => 1;" };
+    let open_broken = await project.validate(
+        open_scan.revision,
+        caller.path,
+        [open_changed],
+        work
+    )?;
+    assert(!open_broken.issues.is_empty() && open_broken.issues[0].path == caller.path);
+    let open_original = await project.validate(open_scan.revision, caller.path, [], work)?;
+    assert(open_original.coverage == .Complete && open_original.issues.is_empty());
+    let open_restored = await project.inspect(open_scan.revision, [open_position], work)?;
+    assert(open_restored[0].references.length() == open_result[0].references.length());
+    try {
+        let _ = await project.scan_documents(.Release, [provider, provider], work)?;
+        assert(false, "duplicate overlay replaced the first document");
+    } catch {
+        AnalysisError(.Protocol) => {},
+    }
+    try {
+        let _ = await project.inspect(open_scan.revision, [open_position], work)?;
+        assert(false, "failed scan retained an old revision");
+    } catch {
+        AnalysisError(.Stale) => {},
+    }
+    // Resolving an import can return an SDK definition, but it must never
+    // promote that file into the snapshot, even within a single batch.
+    assert(!sdk_position.path.is_empty());
+    let use = Position { main_path, "import std::fs using ".byte_length(), false };
+    let sdk_scan = await project.scan_documents(
+        .Debug,
+        [{ main_path, "import std::fs using read_text; fn main() {}" }],
+        work
+    )?;
+    for positions in [[sdk_position, use], [use, sdk_position]] {
+        try {
+            let _ = await project.inspect(
+                sdk_scan.revision,
+                Vector<Position>::from_slice(positions),
+                work
+            )?;
+            assert(false, "a position outside the scan must invalidate the entire batch");
+        } catch {
+            AnalysisError(.Stale) => {},
+        }
+    }
+    let sdk_target = await project.inspect(sdk_scan.revision, [use], work)?;
+    assert(sdk_target[0].coverage == .Complete && sdk_target[0].definitions.length() == 1);
+    let actual = sdk_target[0].definitions[0];
+    assert(actual.path == sdk_position.path && actual.span.start == sdk_position.offset);
+    try {
+        let _ = await project.inspect(sdk_scan.revision, [sdk_position], work)?;
+        assert(false, "an SDK lookup changed the revision's input set");
+    } catch {
+        AnalysisError(.Stale) => {},
+    }
+    let next = await project.scan_profile(.Release, work)?;
+    match next.profile {
+        .Found(.Release) => {},
+        _ => assert(false, "explicit profile must reach the query host"),
+    }
+    assert(next.revision != snapshot.revision);
+    try {
+        let _ = await project.inspect(snapshot.revision, [], work)?;
+        assert(false, "a refresh invalidates the previous snapshot");
+    } catch {
+        AnalysisError(.Stale) => {},
+    }
+    let again = await project.validate(next.revision, main_path, [provider, caller], work)?;
+    assert(again.coverage == .Complete && again.issues.is_empty());
+    let debug = await project.scan_profile(.Debug, work)?;
+    match debug.profile {
+        .Found(.Debug) => {},
+        _ => assert(false, "refresh did not restore Debug"),
+    }
+    await project.close()?;
+}

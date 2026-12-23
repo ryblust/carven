@@ -1,0 +1,281 @@
+import .async using { require_async_input, require_async_result }
+import .contracts using {
+    SignatureView,
+    definition_source,
+    lexical_owner,
+    module_entry,
+    require_signature,
+}
+import frontend.parsing.tree using Function;
+import semantic.body.binding using { parameter_names, prepare_parameter, register_parameter }
+import semantic.body.context using {
+    missing_return,
+    BodyInput,
+    BodyState,
+    SyntaxView,
+    failure_refs,
+    query_step,
+    publish_region,
+}
+import semantic.body.result using needs_result_inference;
+import semantic.body.stmt using check_group;
+import semantic.failure.graph using { callable_failures, read_terms }
+import semantic.program.catalog using { CatalogView, FunctionSource, builtin }
+import semantic.program.model using {
+    CheckedBody,
+    CheckedStatement,
+    CallableID,
+    BodyEnvironment,
+    ConstructionRequest,
+    NativeLink,
+    ParameterContract,
+    StaticValues,
+}
+import semantic.program.resolution using native_target;
+import semantic.type.canonical using { CppName, TypeID }
+import semantic.type.forms using { FailureRef, TypeRef }
+import semantic.type.identity using same_ref;
+import semantic.type.proof using { contains_callable_view, may }
+import semantic.type.query using body_type_model;
+import source.text using { CompileError, compile_error }
+import std::collections using HashSet;
+
+struct FunctionInput {
+    syntax: SyntaxView,
+    functions: [Function],
+    source: FunctionSource,
+    environment: BodyEnvironment,
+    values: StaticValues,
+}
+
+struct FunctionSummary {
+    callees: Vector<CallableID>,
+    actual: Vector<FailureRef>,
+    direct_stop: bool,
+}
+
+enum FunctionImplementation {
+    Source,
+    Native(CppName<TypeRef>, NativeLink),
+}
+
+struct FunctionCheck {
+    summary: FunctionSummary,
+    implementation: FunctionImplementation,
+    result: TypeRef,
+}
+
+// Realization consumes these operations before a body can be published.
+const fn body_realized(body: CheckedBody<TypeID, Vector<TypeID>>) -> bool {
+    if !body.coverage.is_empty()
+        || !body.constraints.is_empty()
+        || !body.failure_constraints.is_empty() =>
+        return false;
+    for expression in body.expressions {
+        match expression.kind {
+            .Freeze(_)
+                | .Metadata(_)
+                | .ClosureView(.Source(_), _, _)
+                | .FunctionValue(.Source(_))
+                | .Call(.Source(_), _) => return false,
+            _ => {},
+        }
+    }
+    return true;
+}
+
+const fn inspect_function(
+    view: CatalogView,
+    input: FunctionInput,
+    &state: BodyState
+) -> FunctionCheck throw CompileError + ConstructionRequest {
+    let signature = require_signature(view.callables, input.source.callable)?;
+    if needs_result_inference(
+        input.functions[input.source.declaration],
+        input.syntax.expressions
+    ) =>
+        state.function_result = .Inferred(.Infer);
+    return inspect_function_head(view, input, signature, &state)?;
+}
+
+const fn bind_parameters(
+    body_input: BodyInput,
+    declared: Function,
+    parameters: [ParameterContract<TypeRef>],
+    &state: BodyState
+) -> Vector<CheckedStatement> throw CompileError + ConstructionRequest {
+    var static_index = 0usize;
+    var names = HashSet<String>::new();
+    for index in 0..declared.parameters.length() {
+        query_step(&state)?;
+        let target = declared.parameters[index].target;
+        parameter_names(body_input, target, "duplicate parameter name", &names)?;
+        let local = register_parameter(body_input, target, index, parameters[index], &state)?;
+        if parameters[index].stage == .Static {
+            match body_input.environment {
+                .Module | .Callable(_) => {},
+                .Instance(id) => {
+                    let root = body_input.catalog.instances.arguments[id.index][static_index];
+                    state.output.bindings[local].storage = .Constant({
+                        root: root,
+                        ...
+                    });
+                },
+                .Test(_) => assert(false, "a source function requires its own body environment"),
+            }
+            static_index += 1;
+        }
+    }
+
+    var prefix: Vector<CheckedStatement> = [];
+    for index in 0..declared.parameters.length() {
+        prepare_parameter(
+            body_input,
+            declared.parameters[index].target,
+            index,
+            parameters[index],
+            &prefix,
+            &state
+        )?;
+    }
+    return prefix;
+}
+
+const fn inspect_function_head(
+    view: CatalogView,
+    input: FunctionInput,
+    signature: SignatureView<TypeRef, FailureRef>,
+    &state: BodyState
+) -> FunctionCheck throw CompileError + ConstructionRequest {
+    let source = input.source;
+    let definition = view.callables[source.callable.index].definition;
+    let location = definition_source(view.declarations, definition);
+    let source_index = location.source;
+    let inferring = match state.function_result {
+        .Declared | .Instance => false,
+        .Inferred(_) => true,
+    };
+    let failures: Vector<FailureRef> = match state.function_result {
+        .Declared | .Instance => [callable_failures(source.callable)],
+        .Inferred(_) => Vector<FailureRef>::from_slice(signature.declared_failures),
+    };
+    let entry_arguments = module_entry(view.declarations, definition, view.entries);
+    if signature.asynchronous {
+        for index in 0..signature.parameters.length() {
+            let parameter = signature.parameters[index];
+            if parameter.stage == .Static || entry_arguments => continue;
+            require_async_input(
+                view,
+                parameter.value_type,
+                parameter.access,
+                input.functions[source.declaration].parameters[index].span
+            )?;
+        }
+        if !inferring => require_async_result(view, signature.result, location.span)?;
+        for term in read_terms(
+            view.type_forms,
+            view.callables,
+            signature.declared_failures,
+            .Current,
+            view.inputs
+        ) {
+            match term.atom {
+                .Type(type) => require_async_result(view, type, location.span)?,
+                .Parameter(_) | .Callable(_) => {},
+            }
+        }
+    }
+    // Borrow immutable tables for this call; checked output owns all of its data.
+    let body_input = BodyInput {
+        syntax: input.syntax,
+        catalog: view,
+        module: source_index,
+        lexical: lexical_owner(view.declarations, definition),
+        return_target: .Function(signature.result),
+        await_allowed: signature.asynchronous,
+        failures: failures,
+        environment: input.environment,
+        values: input.values,
+        expansion: [],
+        purpose: .Value,
+        enclosing: {}
+    };
+    var prefix = bind_parameters(
+        body_input,
+        input.functions[source.declaration],
+        signature.parameters,
+        &state
+    )?;
+    var actual: Vector<FailureRef> = [];
+    var result = signature.result;
+    let implementation = match input.functions[source.declaration].body {
+        .Native(native) => {
+            if may(body_type_model(body_input), signature.result, .View) => throw compile_error(
+                input.functions[source.declaration].span,
+                "native view returns require a provenance contract that is not supported yet"
+            );
+            actual = Vector<FailureRef>::from_slice(failures);
+            // An opaque external function can forward a test stop from Carven.
+            state.direct_stop = !signature.asynchronous;
+            let link = if native.implicit { NativeLink::Provider(definition) } else { .Symbol };
+            FunctionImplementation::Native(
+                if native.implicit {
+                    CppName<TypeRef> {
+                        scope: .Global,
+                        ...
+                    }
+                } else {
+                    native_target(body_input, native.target, location.span, &state)?
+                },
+                link
+            )
+        },
+        .Source(statements) => {
+            let checked = check_group(
+                body_input,
+                statements,
+                &state,
+                if source.result_binding == .Declared { .Result(
+                        location.span
+                    ) } else { .Conditional }
+            )?;
+            match state.function_result {
+                .Inferred(.Type(type)) => { result = type; },
+                .Declared | .Instance | .Inferred(.Infer) => {},
+            }
+            if inferring
+                && !state.deferred_type_branch
+                && match state.function_result {
+                    .Instance => false,
+                    _ => true,
+                }
+                && !same_ref(result, .Concrete(builtin(view, .Void)))
+                && checked.region.exits.normal =>
+                throw missing_return(input.functions[source.declaration].span);
+            actual = failure_refs(checked.flow);
+            var region = (&&checked).region;
+            if !prefix.is_empty() {
+                prefix.append(region.statements);
+                region.statements = &&prefix;
+            }
+            state.output.region = publish_region(&state, &&region);
+            FunctionImplementation::Source
+        },
+    };
+
+    if contains_callable_view(body_type_model(body_input), result) => throw compile_error(
+        location.span,
+        "non-owning callable view cannot be returned from a function"
+    );
+    if signature.asynchronous && inferring => require_async_result(view, result, location.span)?;
+    let summary = FunctionSummary {
+        callees: state.callees,
+        actual: &&actual,
+        direct_stop: state.direct_stop
+    };
+    return {
+        summary: &&summary,
+        implementation: &&implementation,
+        result: result,
+    };
+}

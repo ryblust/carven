@@ -1,0 +1,140 @@
+import .inspect using PublicDeclaration;
+import .library using { diagnostic_rules, inventory }
+import cli.help using HelpPage;
+import cli.terminal using stdout_width;
+import std::compiler.installation using { ToolchainLayoutError, root }
+import std::fs using { FileError, canonical }
+import std::json using JSONValueError;
+import std::process using { ProcessError, executable }
+import std::utf using starts_with;
+
+private const fn help() -> String {
+    var page = HelpPage::new("Read standard declarations and diagnostics offline.", stdout_width());
+    page.usage(["carven doc <module | name | code>"]);
+    page.table(
+        "Examples",
+        [
+            ("carven doc std::meta", "List public declarations."),
+            ("carven doc Vector", "List a type and its members."),
+            ("carven doc Vector.push", "Read a member signature."),
+            ("carven doc Vector::with_capacity", "Read a factory signature."),
+            ("carven doc CV-BORROW-CONFLICT", "Look up a diagnostic code.")
+        ]
+    );
+    return page.finish();
+}
+
+private const fn diagnostic(name: str) -> bool {
+    for rule in diagnostic_rules() {
+        if name == rule.code {
+            println(rule.code, rule.title);
+            return true;
+        }
+    }
+    return false;
+}
+
+private const fn matches(item: PublicDeclaration, name: str) -> bool {
+    if item.container.is_empty() =>
+        return name == item.name || name == f"{item.module}::{item.name}";
+    let member = f"{item.container}.{item.name}";
+    let associated = f"{item.container}::{item.name}";
+    return name == member
+        || name == associated
+        || name == f"{item.module}::{member}"
+        || name == f"{item.module}::{associated}";
+}
+
+private const fn describe(items: [PublicDeclaration], name: str) -> i32 {
+    var selected: Vector<usize> = [];
+    var module = false;
+    for i in 0..items.length() {
+        if items[i].module == name {
+            if !module => println(name);
+            module = true;
+            if items[i].container.is_empty() => println("  ", items[i].signature);
+        } else if matches(items[i], name) => selected.push(i);
+    }
+    if module => return 0;
+    if selected.is_empty() {
+        eprintln(f"Unknown standard declaration or diagnostic '{name}'. Try carven search --std.");
+        return 1;
+    }
+    if selected.length() > 1 {
+        eprintln(f"Choose a qualified name for '{name}':");
+        for i in selected {
+            let item = addressof(items[i]);
+            if item->container.is_empty() => eprintln(f"  {item->module}::{item->name}");
+            else => eprintln(f"  {item->module}::{item->container}::{item->name}");
+        }
+        return 1;
+    }
+    let item = addressof(items[selected.first()]);
+    let owner = if item->container.is_empty() { item->name } else { item->container };
+    var available = item->default_available;
+    if !item->container.is_empty() {
+        for parent in items {
+            if parent.module == item->module
+                && parent.container.is_empty()
+                && parent.name == owner
+            {
+                available = parent.default_available;
+                break;
+            }
+        }
+    }
+    println(item->module);
+    if available => println(f"{owner} is available by default.");
+    else => println(f"import {item->module} using {owner};");
+    println(item->signature);
+    if !item->documentation.is_empty() => println(item->documentation);
+    if item->container.is_empty() {
+        for child in items {
+            if child.module == item->module && child.container == owner =>
+                println("  ", child.signature);
+        }
+    }
+    return 0;
+}
+
+const fn documentation_command(args: [String], limit: usize) -> i32 {
+    if args.length() != 2 || args[1] == "--help" || args[1] == "-h" {
+        print(help());
+        return if args.length() == 2 { 0 } else { 2 };
+    }
+    let name = args[1];
+    if starts_with(name, "-") || name.is_empty() {
+        eprintln("Expected a standard name or diagnostic code. Try carven help doc.");
+        return 2;
+    }
+    if diagnostic(name) => return 0;
+    try {
+        let data = inventory(root(canonical(executable()?)?)?, limit, 1000000)?;
+        if data.limited || !data.issues.is_empty() {
+            eprintln("Incomplete standard library inventory.");
+            for issue in data.issues {
+                eprintln(issue);
+            }
+            return 2;
+        }
+        return describe(data.entries, name);
+    } catch {
+        FileError(issue) => eprintln(issue.message),
+        ProcessError(_) | ToolchainLayoutError(_) => eprintln("Cannot locate the analyzer SDK."),
+        JSONValueError(_) => eprintln("Cannot read standard declarations."),
+    }
+    return 2;
+}
+
+test "Doc: qualify a member by its declaring type and module" {
+    let item = PublicDeclaration {
+        module: "std::core",
+        container: "Vector",
+        name: "push",
+        ...
+    };
+    check(matches(item, "Vector.push"));
+    check(matches(item, "std::core::Vector::push"));
+    check(!matches(item, "String.push"));
+    check(!matches(item, "push"));
+}

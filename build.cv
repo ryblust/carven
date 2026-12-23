@@ -1,0 +1,174 @@
+import std::build using { BuildTarget, BuildProfiles, TestTarget, project, source_files }
+
+private const distribution_profiles = BuildProfiles {
+    release: [.LTO(.Thin), .PCH(true), .WarningsAsErrors(true)],
+    ...
+};
+
+private const compiler = BuildTarget {
+    name: "carven",
+    groups: ["compiler", "distribution"],
+    sources: [
+        "src/evaluation/native/execution.cpp",
+        "src/evaluation/native/build.cpp",
+        "src/driver/timing.cpp",
+        "src/carven.cv",
+    ],
+    profiles: {
+        debug: [.PCH(true)],
+        release: distribution_profiles.release,
+    },
+    ...
+};
+
+private const formatter = BuildTarget {
+    name: "carven-format",
+    groups: ["format", "distribution"],
+    sources: ["tools/format/main.cv"],
+    profiles: distribution_profiles,
+    disabled: true,
+    ...
+};
+
+private const language_server = BuildTarget {
+    name: "carven-lsp",
+    groups: ["editor", "distribution"],
+    sources: ["tools/lsp/main.cv"],
+    profiles: distribution_profiles,
+    disabled: true,
+    ...
+};
+
+private const analyzer = BuildTarget {
+    name: "carven-analyzer",
+    groups: ["editor", "distribution"],
+    sources: ["src/evaluation/native/execution.cpp", "tools/analyzer/main.cv"],
+    profiles: distribution_profiles,
+    disabled: true,
+    ...
+};
+
+private const hosting = BuildTarget {
+    name: "carven-hosting",
+    groups: ["interop", "distribution"],
+    kind: .StaticLibrary,
+    sources: source_files({
+        files: ["src/evaluation/native/execution.cpp"],
+        trees: ["tools/hosting/src"],
+        ...
+    })?,
+    profiles: {
+        release: [.PCH(true)],
+        ...
+    },
+    options: {
+        settings: [.CppStandard(.Cpp23), .LTO(.Off)],
+        native: {
+            include_dirs: ["tools/hosting/include"],
+            ...
+        },
+    },
+    disabled: true,
+    ...
+};
+
+private const compiler_checks = TestTarget {
+    name: "compiler-checks",
+    groups: ["compiler"],
+    sources: source_files({
+        files: ["src/evaluation/native/execution.cpp"],
+        trees: ["tests/analysis", "tests/execution", "tests/host", "tests/standard"],
+        kind: .Carven,
+    })?,
+    profiles: compiler.profiles,
+    ...
+};
+
+private const format_test = TestTarget {
+    name: "format-cli",
+    groups: ["format"],
+    sources: ["tests/format/main.cv"],
+    arguments: [.ExecutablePath(formatter.name)],
+    ...
+};
+
+private const hosting_test = TestTarget {
+    name: "hosting-cpp",
+    groups: ["interop"],
+    sources: ["tests/hosting/main.cpp", "tests/hosting/pending.cv", "tests/hosting/compiled.cv"],
+    dependencies: [hosting.name],
+    profiles: hosting.profiles,
+    options: hosting.options,
+    ...
+};
+
+private const build_test = TestTarget {
+    name: "build-plan",
+    groups: ["build"],
+    sources: ["tests/build/main.cv"],
+    arguments: [.ExecutablePath(compiler.name)],
+    ...
+};
+
+private const incremental_test = TestTarget {
+    name: "incremental-rebuild",
+    groups: ["build"],
+    sources: ["tests/incremental/main.cv"],
+    arguments: [.ExecutablePath(compiler.name)],
+    ...
+};
+
+private const codegen_test = TestTarget {
+    name: "cpp-codegen",
+    groups: ["compiler"],
+    sources: ["tests/codegen/main.cv"],
+    arguments: [.ExecutablePath(compiler.name)],
+    ...
+};
+
+private const diagnostics_test = TestTarget {
+    name: "cli-diagnostics",
+    groups: ["compiler"],
+    sources: ["tests/driver/main.cv"],
+    arguments: [.ExecutablePath(compiler.name)],
+    ...
+};
+
+private const providers_test = TestTarget {
+    name: "provider-bindings",
+    groups: ["interop"],
+    sources: ["tests/toolchain/providers.cv"],
+    arguments: [.ExecutablePath(compiler.name)],
+    ...
+};
+
+private const editor_test = TestTarget {
+    name: "editor-protocol",
+    groups: ["editor"],
+    sources: ["tests/editor/main.cv"],
+    arguments: [
+        .ExecutablePath(language_server.name),
+        .Text("tests/fixtures/modules/main.cv"),
+        .Text("."),
+        .ExecutablePath(analyzer.name),
+        .ExecutablePath(compiler.name),
+    ],
+    ...
+};
+
+project({
+    profile: .Release,
+    targets: [compiler, formatter, language_server, analyzer, hosting],
+    tests: [
+        compiler_checks,
+        format_test,
+        hosting_test,
+        build_test,
+        incremental_test,
+        codegen_test,
+        diagnostics_test,
+        providers_test,
+        editor_test,
+    ],
+    ...
+})?;

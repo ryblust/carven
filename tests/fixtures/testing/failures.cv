@@ -1,0 +1,44 @@
+struct Fault {}
+
+private fn relay(depth: i32) throw Fault {
+    stop(depth)?;
+}
+
+private fn stop(depth: i32) throw Fault {
+    if depth > 0 {
+        relay(depth - 1)?;
+        return;
+    }
+    require(false, "stop current test");
+}
+
+test "check continues and require crosses recursion and try" {
+    check(false, "keep going");
+    println("continued");
+    try {
+        relay(2)?;
+    } catch {
+        Fault(_) => println("caught"),
+    }
+    println("unreachable");
+}
+
+test "the next test has a fresh frame" {
+    println("next test");
+    check(true);
+}
+
+private async fn stop_async() throw Fault {
+    require(false, "stop awaited helper");
+}
+
+async test "await preserves nonrecoverable test stop" {
+    let pending = stop_async();
+    println("async constructed");
+    try {
+        await pending?;
+    } catch {
+        Fault(_) => println("caught async"),
+    }
+    println("unreachable async");
+}

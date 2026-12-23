@@ -1,0 +1,42 @@
+import .layout using ProductLayout;
+import .platform using cached_text;
+import std::build using BuildProfile;
+import std::fs using { FileError, join, remove, write_text_atomic }
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::meta using active_case;
+
+// The target lease covers ordinary generation, linking and this commit.
+// Readers see a complete manifest of immutable bytes from a successful build.
+const fn commit_interfaces(
+    layout: ProductLayout,
+    target: str,
+    profile: BuildProfile,
+    manifest: str,
+    tests: bool
+) {
+    if tests => return;
+    let directory = join(layout.state, "semantic");
+    let path = join(directory, "interfaces.json");
+    try {
+        if manifest.is_empty() {
+            if !cached_text(path).is_empty() => remove(path)?;
+            return;
+        }
+        let staged = join(directory, "interfaces.pending.json");
+        let pending = cached_text(staged);
+        if pending.is_empty() => return;
+        var index = JSONValue::parse(pending)?;
+        if index.get_str("scope")?.is_empty() {
+            if !cached_text(path).is_empty() => remove(path)?;
+            remove(staged)?;
+            return;
+        }
+        index.set("target", JSONValue::string(target))?;
+        index.set("profile", JSONValue::string(active_case(profile).name))?;
+        let publication = index.to_json()?;
+        if publication != cached_text(path) => write_text_atomic(path, publication)?;
+        remove(staged)?;
+    } catch {
+        FileError(_) | JSONParseError(_) | JSONValueError(_) => {},
+    }
+}

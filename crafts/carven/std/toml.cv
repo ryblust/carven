@@ -1,12 +1,14 @@
-import .toml.key using key_path;
-import .toml.node using { Node, Table, Sequence, TableOrigin, find_member }
+import .quoted using append_quoted;
+import .toml.key using read_key_path;
+import .toml.node using { Node, Sequence, Table, TableOrigin, find_member }
 import .toml.scalar using scalar;
 import .toml.string using read_string;
-import .toml.syntax using { error, spaces, newline, comment, trivia, expect }
-import std::simd.scan using { one_of, find_from }
+import .toml.syntax using { comment, error, expect, newline, spaces, trivia }
+import std::collections using HashMap;
+import std::simd.scan using { find_from, one_of }
 import std::utf using UTF8Error;
 
-export enum TOMLErrorKind {
+export enum TOMLParseErrorKind {
     UnexpectedEnd,
     UnexpectedByte,
     InvalidKey,
@@ -20,9 +22,9 @@ export enum TOMLErrorKind {
     DepthLimit,
 }
 
-// Zero-based UTF-8 byte offset; an incomplete input points at its length.
-export struct TOMLError {
-    kind: TOMLErrorKind,
+// Byte offsets start at zero. `UnexpectedEnd` points to the input length.
+export struct TOMLParseError {
+    kind: TOMLParseErrorKind,
     offset: usize,
 }
 
@@ -30,6 +32,7 @@ export enum TOMLValueError {
     WrongKind,
     MissingKey,
     IndexOutOfBounds,
+    DepthLimit,
 }
 
 export enum TOMLValueKind {
@@ -47,18 +50,101 @@ export enum TOMLValueKind {
 
 private const scalar_end = one_of([0x20, 0x09, 0x0a, 0x0d, 0x23, 0x2c, 0x5d, 0x7d]);
 
-// Child queries copy; text and collection views borrow this value.
+private struct TableHeader {
+    path: [String],
+    array: bool,
+    start: usize,
+}
+
+private struct DocumentCursor {
+    bytes: [u8],
+    offset: usize,
+}
+
+// Only the parser uses these positions. The arena is released before returning
+// an owned value and also when a partially parsed document fails.
+private class TableIndexes {
+    tables: Vector<HashMap<String, usize>>,
+
+    const fn new() -> TableIndexes => { ... };
+
+    const fn member(&self, &table: Table, key: String) -> usize {
+        let length = table.members.length();
+        if length < 32 => return find_member(table.members, key.as_str());
+        if table.parse_index == 0 {
+            if self.tables.length() == 0xffffffffu32 as usize =>
+                return find_member(table.members, key.as_str());
+            var index = HashMap<String, usize>::with_capacity(length);
+            for member in 0..length {
+                let slot = member;
+                index.insert(String::from_str(table.members[member].0.as_str()), &&slot);
+            }
+            self.tables.push(&&index);
+            table.parse_index = self.tables.length() as u32;
+        }
+        let position = (table.parse_index as usize) - 1;
+        let existing = self.tables[position].find(key);
+        if existing != nullptr => return *existing;
+        // Callers append a missing member next. Any failure discards the parse.
+        let slot = length;
+        self.tables[position].insert(String::from_str(key.as_str()), &&slot);
+        return length;
+    }
+}
+
+// `get`, `at` and `as_string` return copies. Views borrow the original value.
+// Key operations treat dots as literal characters.
 export class TOMLValue {
     node: Node,
 
-    const fn parse(text: str) -> TOMLValue throw TOMLError =>
-        { node: TOMLValue::parse_document(text)? };
+    const fn string(text: str) -> TOMLValue => { node: .Text(text) };
+    const fn integer(value: i64) -> TOMLValue => { node: .Integer(value) };
+    const fn real(value: f64) -> TOMLValue => { node: .Float(value) };
+    const fn boolean(value: bool) -> TOMLValue => { node: .Boolean(value) };
 
-    const fn parse_bytes(bytes: [u8]) -> TOMLValue throw TOMLError + UTF8Error =>
+    const fn array() -> TOMLValue => {
+        node: .Array({
+            items: [],
+            tables: false
+        })
+    };
+
+    const fn table() -> TOMLValue => { node: .Table(TOMLValue::empty_table(.Explicit)) };
+
+    // Returns the root table. Dotted keys create nested tables. Duplicate keys are errors.
+    const fn parse(text: str) -> TOMLValue throw TOMLParseError => {
+        node: TOMLValue::parse_document(text)?
+    };
+
+    const fn parse_bytes(bytes: [u8]) -> TOMLValue throw TOMLParseError + UTF8Error =>
         TOMLValue::parse(str::from_utf8(bytes)?)?;
 
-    const fn kind(self) -> TOMLValueKind {
-        return match self.node {
+    const fn validate(text: str) throw TOMLParseError {
+        TOMLValue::parse(text)?;
+    }
+
+    const fn validate_bytes(bytes: [u8]) throw TOMLParseError + UTF8Error =>
+        TOMLValue::validate(str::from_utf8(bytes)?)?;
+
+    // Requires a root table. Writes nested tables inline and discards comments and formatting.
+    const fn to_toml(self) -> String throw TOMLValueError {
+        var output = String {};
+        match self.node {
+            .Table(table) => {
+                for (key, child) in table.members {
+                    append_quoted(key, &output, .TOML);
+                    output.append(" = ");
+                    child.write(&output, 1)?;
+                    output.push('\n');
+                }
+            },
+            _ => throw .WrongKind,
+        }
+        return output;
+    }
+
+    const fn kind(self) -> TOMLValueKind =>
+        match self.node {
             .Text(_) => .String,
             .Integer(_) => .Integer,
             .Float(_) => .Float,
@@ -72,202 +158,252 @@ export class TOMLValue {
             .Array(_) => .Array,
             .Table(_) => .Table,
         };
-    }
 
-    const fn as_str(self) -> str throw TOMLValueError {
+    const fn as_str(self) -> str throw TOMLValueError =>
         match self.node {
-            .Text(text) => return text.as_str(),
-            _ => throw TOMLValueError::WrongKind,
-        }
-    }
+            .Text(text) => text.as_str(),
+            _ => throw .WrongKind,
+        };
 
-    const fn as_i64(self) -> i64 throw TOMLValueError {
+    const fn as_string(self) -> String throw TOMLValueError =>
         match self.node {
-            .Integer(value) => return value,
-            _ => throw TOMLValueError::WrongKind,
-        }
-    }
+            .Text(text) => text,
+            _ => throw .WrongKind,
+        };
 
-    const fn as_f64(self) -> f64 throw TOMLValueError {
+    const fn as_i64(self) -> i64 throw TOMLValueError =>
         match self.node {
-            .Float(value) => return value,
-            _ => throw TOMLValueError::WrongKind,
-        }
-    }
+            .Integer(value) => value,
+            _ => throw .WrongKind,
+        };
 
-    const fn as_bool(self) -> bool throw TOMLValueError {
+    // Accepts only TOML floats. An integer raises `.WrongKind`.
+    const fn as_f64(self) -> f64 throw TOMLValueError =>
         match self.node {
-            .Boolean(value) => return value,
-            _ => throw TOMLValueError::WrongKind,
-        }
-    }
+            .Float(value) => value,
+            _ => throw .WrongKind,
+        };
 
-    const fn date_time_text(self) -> str throw TOMLValueError {
+    const fn as_bool(self) -> bool throw TOMLValueError =>
         match self.node {
-            .DateTime(text, _) => return text.as_str(),
-            _ => throw TOMLValueError::WrongKind,
-        }
-    }
+            .Boolean(value) => value,
+            _ => throw .WrongKind,
+        };
 
-    const fn length(self) -> usize throw TOMLValueError {
-        return match self.node {
+    // Borrows the original spelling of a date, time or date-time, including any offset.
+    const fn date_time_text(self) -> str throw TOMLValueError =>
+        match self.node {
+            .DateTime(text, _) => text.as_str(),
+            _ => throw .WrongKind,
+        };
+
+    // Counts array elements or table members. Scalars, including strings, raise `.WrongKind`.
+    const fn length(self) -> usize throw TOMLValueError =>
+        match self.node {
             .Array(sequence) => sequence.items.length(),
             .Table(table) => table.members.length(),
-            _ => throw TOMLValueError::WrongKind,
+            _ => throw .WrongKind,
         };
-    }
 
-    const fn elements(self) -> [TOMLValue] throw TOMLValueError {
+    const fn elements(self) -> [TOMLValue] throw TOMLValueError =>
         match self.node {
-            .Array(sequence) => return sequence.items,
-            _ => throw TOMLValueError::WrongKind,
-        }
-    }
+            .Array(sequence) => sequence.items,
+            _ => throw .WrongKind,
+        };
 
-    const fn members(self) -> [(String, TOMLValue)] throw TOMLValueError {
+    const fn members(self) -> [(String, TOMLValue)] throw TOMLValueError =>
         match self.node {
-            .Table(table) => return table.members,
-            _ => throw TOMLValueError::WrongKind,
-        }
-    }
+            .Table(table) => table.members,
+            _ => throw .WrongKind,
+        };
 
     const fn at(self, index: usize) -> TOMLValue throw TOMLValueError {
         match self.node {
             .Array(sequence) => {
-                if index >= sequence.items.length() => throw TOMLValueError::IndexOutOfBounds;
+                if index >= sequence.items.length() => throw .IndexOutOfBounds;
                 return sequence.items[index];
             },
-            _ => throw TOMLValueError::WrongKind,
+            _ => throw .WrongKind,
         }
     }
 
     const fn has(self, key: str) -> bool throw TOMLValueError {
         match self.node {
             .Table(table) => return find_member(table.members, key) != table.members.length(),
-            _ => throw TOMLValueError::WrongKind,
+            _ => throw .WrongKind,
         }
     }
 
+    // Copies one member. To read a dotted path, call `get` once per level.
     const fn get(self, key: str) -> TOMLValue throw TOMLValueError {
         match self.node {
             .Table(table) => {
                 let index = find_member(table.members, key);
-                if index == table.members.length() => throw TOMLValueError::MissingKey;
+                if index == table.members.length() => throw .MissingKey;
                 return table.members[index].1;
             },
-            _ => throw TOMLValueError::WrongKind,
+            _ => throw .WrongKind,
+        }
+    }
+
+    const fn push(&self, &&value: TOMLValue) throw TOMLValueError {
+        match self.node {
+            .Array(&sequence) => { sequence.items.push(&&value); },
+            _ => throw .WrongKind,
+        }
+    }
+
+    // Replaces a value in place or appends a new member. A dot in the key is literal.
+    const fn set(&self, key: str, &&value: TOMLValue) throw TOMLValueError {
+        match self.node {
+            .Table(&table) => {
+                let index = find_member(table.members, key);
+                if index == table.members.length() {
+                    table.members.push(&&(key, &&value));
+                } else {
+                    table.members[index].1 = &&value;
+                }
+            },
+            _ => throw .WrongKind,
+        }
+    }
+
+    private const fn write_real(value: f64, &output: String) {
+        if value != value {
+            output.append("nan");
+            return;
+        }
+        if !value.is_finite() {
+            output.append(if value < 0 { "-inf" } else { "inf" });
+            return;
+        }
+
+        let text = f"{value}";
+        output.append(text);
+        for byte in text.bytes {
+            if byte == 0x2e || byte == 0x65 || byte == 0x45 => return;
+        }
+        output.append(".0");
+    }
+
+    private const fn write(self, &output: String, depth: usize) -> void throw TOMLValueError {
+        match self.node {
+            .Text(text) => append_quoted(text, &output, .TOML),
+            .Integer(value) => output.append_format(f"{value}"),
+            .Float(value) => TOMLValue::write_real(value, &output),
+            .Boolean(value) => output.append(if value { "true" } else { "false" }),
+            .DateTime(text, _) => output.append(text),
+            .Array(sequence) => {
+                if depth >= 64 => throw .DepthLimit;
+                output.push('[');
+                var first = true;
+                for item in sequence.items {
+                    if !first => output.append(", ");
+                    first = false;
+                    item.write(&output, depth + 1)?;
+                }
+                output.push(']');
+            },
+            .Table(table) => {
+                if depth >= 64 => throw .DepthLimit;
+                output.push('{');
+                var first = true;
+                for (key, child) in table.members {
+                    if !first => output.append(", ");
+                    first = false;
+                    append_quoted(key, &output, .TOML);
+                    output.append(" = ");
+                    child.write(&output, depth + 1)?;
+                }
+                output.push('}');
+            },
         }
     }
 
     private const fn empty_table(origin: TableOrigin) -> Table => {
         members: [],
-        origin: origin
+        origin: origin,
+        ...
     };
 
-    private const fn assign_node(
-        &node: Node,
-        path: Vector<String>,
-        index: usize,
-        context: usize,
-        &&value: Node,
-        offset: usize
-    ) -> void throw TOMLError {
-        match node {
-            .Table(&table) => {
-                if table.origin == .Inline => throw error(.TableRedefined, offset);
-                if index > context {
-                    if table.origin == .Explicit => throw error(.TableRedefined, offset);
-                    table.origin = .Dotted;
-                }
-                TOMLValue::assign(&table, path, index, context, &&value, offset)?;
-            },
-            .Array(&sequence) => {
-                if !sequence.tables || index > context => throw error(.TableRedefined, offset);
-                let last = sequence.items.length() - 1;
-                TOMLValue::assign_node(
-                    &sequence.items[last].node,
-                    path,
-                    index,
-                    context,
-                    &&value,
-                    offset
-                )?;
-            },
-            _ => throw error(.TableRedefined, offset),
-        }
-    }
-
     private const fn assign(
+        &indexes: TableIndexes,
         &table: Table,
-        path: Vector<String>,
+        path: [String],
         index: usize,
-        context: usize,
         &&value: Node,
         offset: usize
-    ) -> void throw TOMLError {
+    ) -> void throw TOMLParseError {
         let key = path[index].as_str();
-        let member = find_member(table.members, key);
+        let member = indexes.member(&table, path[index]);
         if index + 1 == path.length() {
             if member != table.members.length() => throw error(.DuplicateKey, offset);
             let child = TOMLValue { node: &&value };
-            let entry = (key as String, &&child);
-            table.members.push(&&entry);
+            table.members.push(&&(key, &&child));
             return;
         }
 
         if member == table.members.length() {
             let child = TOMLValue { node: .Table(TOMLValue::empty_table(.Dotted)) };
-            let entry = (key as String, &&child);
-            table.members.push(&&entry);
+            table.members.push(&&(key, &&child));
         }
 
-        TOMLValue::assign_node(
-            &table.members[member].1.node,
-            path,
-            index + 1,
-            context,
-            &&value,
-            offset
-        )?;
-    }
-
-    private const fn header_node(
-        &node: Node,
-        path: Vector<String>,
-        index: usize,
-        array: bool,
-        offset: usize
-    ) -> void throw TOMLError {
-        match node {
-            .Table(&table) => {
-                if table.origin == .Inline => throw error(.TableRedefined, offset);
-                TOMLValue::header(&table, path, index, array, offset)?;
-            },
-            .Array(&sequence) => {
-                if !sequence.tables => throw error(.TableRedefined, offset);
-                let last = sequence.items.length() - 1;
-                TOMLValue::header_node(&sequence.items[last].node, path, index, array, offset)?;
+        match table.members[member].1.node {
+            .Table(&child) if child.origin == .Implicit || child.origin == .Dotted => {
+                child.origin = .Dotted;
+                TOMLValue::assign(&indexes, &child, path, index + 1, &&value, offset)?;
             },
             _ => throw error(.TableRedefined, offset),
         }
     }
 
-    private const fn header(
-        &table: Table,
-        path: Vector<String>,
+    private const fn header_node(
+        &indexes: TableIndexes,
+        &node: Node,
+        header: TableHeader,
         index: usize,
-        array: bool,
-        offset: usize
-    ) -> void throw TOMLError {
-        let key = path[index].as_str();
-        let member = find_member(table.members, key);
-        let last = index + 1 == path.length();
+        &cursor: DocumentCursor
+    ) -> void throw TOMLParseError {
+        match node {
+            .Table(&table) => {
+                if table.origin == .Inline => throw error(.TableRedefined, header.start);
+                if index == header.path.length() {
+                    TOMLValue::end_line(&cursor)?;
+                    TOMLValue::document_entries(&indexes, &table, header.path.length(), &cursor)?;
+                } else {
+                    TOMLValue::header(&indexes, &table, header, index, &cursor)?;
+                }
+            },
+            .Array(&sequence) => {
+                if !sequence.tables => throw error(.TableRedefined, header.start);
+                TOMLValue::header_node(
+                    &indexes,
+                    &sequence.items.last().node,
+                    header,
+                    index,
+                    &cursor
+                )?;
+            },
+            _ => throw error(.TableRedefined, header.start),
+        }
+    }
+
+    private const fn header(
+        &indexes: TableIndexes,
+        &table: Table,
+        header: TableHeader,
+        index: usize,
+        &cursor: DocumentCursor
+    ) -> void throw TOMLParseError {
+        let key = header.path[index].as_str();
+        let member = indexes.member(&table, header.path[index]);
+        let last = index + 1 == header.path.length();
 
         if member == table.members.length() {
             var node = Node::Table(
                 TOMLValue::empty_table(if last { .Explicit } else { .Implicit })
             );
-            if last && array {
+            if last && header.array {
                 var sequence = Sequence {
                     items: [],
                     tables: true
@@ -277,33 +413,40 @@ export class TOMLValue {
                 node = .Array(&&sequence);
             }
             let child = TOMLValue { node: &&node };
-            let entry = (key as String, &&child);
-            table.members.push(&&entry);
-            if last => return;
+            table.members.push(&&(key, &&child));
         } else if last {
             match table.members[member].1.node {
                 .Table(&existing) => {
-                    if array || existing.origin != .Implicit => throw error(
-                        .TableRedefined,
-                        offset
-                    );
+                    if header.array || existing.origin != .Implicit =>
+                        throw error(.TableRedefined, header.start);
                     existing.origin = .Explicit;
                 },
                 .Array(&sequence) => {
-                    if !array || !sequence.tables => throw error(.TableRedefined, offset);
+                    if !header.array || !sequence.tables =>
+                        throw error(.TableRedefined, header.start);
                     let node = Node::Table(TOMLValue::empty_table(.Explicit));
                     let child = TOMLValue { node: &&node };
                     sequence.items.push(&&child);
                 },
-                _ => throw error(.TableRedefined, offset),
+                _ => throw error(.TableRedefined, header.start),
             }
-            return;
         }
 
-        TOMLValue::header_node(&table.members[member].1.node, path, index + 1, array, offset)?;
+        TOMLValue::header_node(
+            &indexes,
+            &table.members[member].1.node,
+            header,
+            index + 1,
+            &cursor
+        )?;
     }
 
-    private const fn read_value(bytes: [u8], &offset: usize, depth: usize) -> Node throw TOMLError {
+    private const fn read_value(
+        &indexes: TableIndexes,
+        bytes: [u8],
+        &offset: usize,
+        depth: usize
+    ) -> Node throw TOMLParseError {
         if offset == bytes.length() => throw error(.UnexpectedEnd, offset);
 
         match bytes[offset] {
@@ -317,7 +460,7 @@ export class TOMLValue {
                 };
                 trivia(bytes, &offset)?;
                 while offset < bytes.length() && bytes[offset] != 0x5d {
-                    let node = TOMLValue::read_value(bytes, &offset, depth + 1)?;
+                    let node = TOMLValue::read_value(&indexes, bytes, &offset, depth + 1)?;
                     let child = TOMLValue { node: &&node };
                     sequence.items.push(&&child);
                     trivia(bytes, &offset)?;
@@ -332,23 +475,27 @@ export class TOMLValue {
                 if depth >= 64 => throw error(.DepthLimit, offset);
                 offset += 1;
                 var table = TOMLValue::empty_table(.Explicit);
+                var path: Vector<String> = [];
                 spaces(bytes, &offset);
                 while offset < bytes.length() && bytes[offset] != 0x7d {
                     let start = offset;
-                    let path = key_path(bytes, &offset)?;
+                    read_key_path(bytes, &offset, &path)?;
                     if depth + path.length() > 64 => throw error(.DepthLimit, start);
                     expect(bytes, &offset, 0x3d)?;
                     spaces(bytes, &offset);
-                    let node = TOMLValue::read_value(bytes, &offset, depth + path.length())?;
-                    TOMLValue::assign(&table, path, 0, 0, &&node, start)?;
+                    let node = TOMLValue::read_value(
+                        &indexes,
+                        bytes,
+                        &offset,
+                        depth + path.length()
+                    )?;
+                    TOMLValue::assign(&indexes, &table, path, 0, &&node, start)?;
                     spaces(bytes, &offset);
                     if offset == bytes.length() || bytes[offset] != 0x2c => break;
                     offset += 1;
                     spaces(bytes, &offset);
-                    if offset < bytes.length() && bytes[offset] == 0x7d => throw error(
-                        .UnexpectedByte,
-                        offset
-                    );
+                    if offset < bytes.length() && bytes[offset] == 0x7d =>
+                        throw error(.UnexpectedByte, offset);
                 }
                 expect(bytes, &offset, 0x7d)?;
                 table.origin = .Inline;
@@ -366,59 +513,82 @@ export class TOMLValue {
             && bytes[start + 7] == 0x2d
             && bytes.length() - offset >= 4
             && bytes[offset] == 0x20
-            && bytes[offset + 3] == 0x3a {
+            && bytes[offset + 3] == 0x3a
+        {
             offset = find_from(bytes, offset + 1, scalar_end);
         }
         if offset == start => throw error(.UnexpectedByte, offset);
         return scalar(str::from_utf8_unchecked(bytes.slice(start, offset)), start)?;
     }
 
-    private const fn parse_document(text: str) -> Node throw TOMLError {
-        let bytes = text.bytes;
-        var offset: usize = 0;
-        var root = TOMLValue::empty_table(.Explicit);
-        var context: Vector<String> = [];
-
-        while {
-            trivia(bytes, &offset)?;
-            if offset == bytes.length() => return .Table(&&root);
-            let start = offset;
-            if bytes[offset] == 0x5b {
-                offset += 1;
-                let array = offset < bytes.length() && bytes[offset] == 0x5b;
-                if array => offset += 1;
-                let path = key_path(bytes, &offset)?;
-                expect(bytes, &offset, 0x5d)?;
-                if array => expect(bytes, &offset, 0x5d)?;
-                TOMLValue::header(&root, path, 0, array, start)?;
-                context = path;
-            } else {
-                let relative = key_path(bytes, &offset)?;
-                expect(bytes, &offset, 0x3d)?;
-                spaces(bytes, &offset);
-                var path = context;
-                path.append(relative);
-                if path.length() > 64 => throw error(.DepthLimit, start);
-                let node = TOMLValue::read_value(bytes, &offset, path.length())?;
-                TOMLValue::assign(&root, path, 0, context.length(), &&node, start)?;
-            }
-
-            spaces(bytes, &offset);
-            if offset < bytes.length() && bytes[offset] == 0x23 => comment(bytes, &offset)?;
-            if offset < bytes.length() {
-                if bytes[offset] != 0x0a && bytes[offset] != 0x0d => throw error(
-                    .UnexpectedByte,
-                    offset
-                );
-                newline(bytes, &offset)?;
-            }
+    private const fn end_line(&cursor: DocumentCursor) throw TOMLParseError {
+        let bytes = cursor.bytes;
+        spaces(bytes, &cursor.offset);
+        if cursor.offset < bytes.length() && bytes[cursor.offset] == 0x23 =>
+            comment(bytes, &cursor.offset)?;
+        if cursor.offset < bytes.length() {
+            let byte = bytes[cursor.offset];
+            if byte != 0x0a && byte != 0x0d => throw error(.UnexpectedByte, cursor.offset);
+            newline(bytes, &cursor.offset)?;
         }
+    }
+
+    // A header lends its selected table for this block. The next header is
+    // left unread so no ancestor can grow while this table is borrowed.
+    private const fn document_entries(
+        &indexes: TableIndexes,
+        &table: Table,
+        prefix: usize,
+        &cursor: DocumentCursor
+    ) throw TOMLParseError {
+        let bytes = cursor.bytes;
+        var path: Vector<String> = [];
+        while {
+            trivia(bytes, &cursor.offset)?;
+            let start = cursor.offset;
+            if start == bytes.length() || bytes[start] == 0x5b => return;
+            read_key_path(bytes, &cursor.offset, &path)?;
+            expect(bytes, &cursor.offset, 0x3d)?;
+            spaces(bytes, &cursor.offset);
+            let depth = prefix + path.length();
+            if depth > 64 => throw error(.DepthLimit, start);
+            let node = TOMLValue::read_value(&indexes, bytes, &cursor.offset, depth)?;
+            TOMLValue::assign(&indexes, &table, path, 0, &&node, start)?;
+            TOMLValue::end_line(&cursor)?;
+        }
+    }
+
+    private const fn parse_document(text: str) -> Node throw TOMLParseError {
+        let bytes = text.bytes;
+        var cursor = DocumentCursor {
+            bytes: bytes,
+            ...
+        };
+        var root = TOMLValue::empty_table(.Explicit);
+        var indexes = TableIndexes::new();
+        TOMLValue::document_entries(&indexes, &root, 0, &cursor)?;
+        var path: Vector<String> = [];
+        while cursor.offset < bytes.length() {
+            let start = cursor.offset;
+            cursor.offset += 1;
+            let array = cursor.offset < bytes.length() && bytes[cursor.offset] == 0x5b;
+            if array => cursor.offset += 1;
+            read_key_path(bytes, &cursor.offset, &path)?;
+            expect(bytes, &cursor.offset, 0x5d)?;
+            if array => expect(bytes, &cursor.offset, 0x5d)?;
+            TOMLValue::header(
+                &indexes,
+                &root,
+                {
+                    path: path,
+                    array: array,
+                    start: start
+                },
+                0,
+                &cursor
+            )?;
+        }
+        return .Table(&&root);
     }
 }
 
-export const fn validate(text: str) throw TOMLError {
-    let _ = TOMLValue::parse(text)?;
-}
-
-export const fn validate_bytes(bytes: [u8]) throw TOMLError + UTF8Error =>
-    validate(str::from_utf8(bytes)?)?;

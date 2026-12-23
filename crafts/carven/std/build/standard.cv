@@ -1,0 +1,17 @@
+import .platform using canonical;
+import std::build using BuildError;
+import std::compiler.providers using { Provider, standard_providers }
+import std::fs using join;
+
+const fn providers(sdk: str) -> Vector<Provider> throw BuildError {
+    let root = join(sdk, "carven");
+    var result: Vector<Provider> = [];
+    for item in standard_providers {
+        result.push({
+            source: canonical(join(root, item.source))?,
+            header: canonical(join(root, item.header))?,
+            system_libraries: item.system_libraries,
+        });
+    }
+    return result;
+}

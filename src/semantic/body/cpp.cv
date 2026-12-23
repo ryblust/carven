@@ -1,0 +1,124 @@
+import .call using { SourceArgument, source_argument }
+import .context using {
+    BodyInput,
+    BodyState,
+    ValueFact,
+    append_value,
+    check_write_access,
+    observes_member,
+    require_resolved,
+    storage_fact
+}
+import .expr using { check_expression, check_take_operand }
+import frontend.parsing.tree using ExprID;
+import semantic.program.model using { ConstructionRequest, ValueID }
+import semantic.type.canonical using { CppName, CppOperand, CppOperation }
+import semantic.type.forms using TypeRef;
+import semantic.type.identity using { require_bound }
+import semantic.type.query using ExpectedType;
+import source.text using { CompileError, Span }
+
+struct CppArguments {
+    values: Vector<ValueID>,
+    operands: Vector<CppOperand<TypeRef>>,
+}
+
+struct CppSite {
+    operation: CppOperation<CppName<TypeRef>>,
+    span: Span,
+}
+
+const fn observe_cpp_member(
+    state: BodyState,
+    span: Span,
+    receiver: TypeRef,
+    callable: bool
+) throw ConstructionRequest {
+    if observes_member(state, span) => throw .Observed(.ExternalMember(receiver, callable));
+}
+
+const fn cpp_argument(
+    input: BodyInput,
+    source: SourceArgument,
+    &arguments: CppArguments,
+    &state: BodyState
+) throw CompileError + ConstructionRequest {
+    let none = ExpectedType::Infer;
+    let span = input.syntax.expressions[source.expression.index].span;
+    let value = if source.access == .Take {
+        check_take_operand(input, source.expression, &state, none, false)?
+    } else {
+        check_expression(input, source.expression, &state, none)?
+    };
+    require_resolved(&state, value, span);
+    if source.access == .Write => check_write_access(state, value, span)?;
+    arguments.values.push(value);
+    arguments.operands.push({
+        value_type: state.output.expressions[value.index].value_type,
+        access: source.access,
+    });
+}
+
+const fn cpp_arguments(
+    input: BodyInput,
+    sources: [ExprID],
+    &state: BodyState
+) -> CppArguments throw CompileError + ConstructionRequest {
+    var result = CppArguments {};
+    for source in sources {
+        cpp_argument(input, source_argument(input, source)?, &result, &state)?;
+    }
+    return result;
+}
+
+const fn cpp_operation(
+    input: BodyInput,
+    site: CppSite,
+    arguments: CppArguments,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let value_type = require_bound(
+        input.catalog.type_forms,
+        .CppQuery({
+            operation: site.operation,
+            operands: arguments.operands,
+        })
+    )?;
+    let fact = match site.operation {
+        .Member(_) | .Index => storage_fact(state, arguments.values[0]),
+        _ => ValueFact {},
+    };
+    return append_value(&state, .Cpp(arguments.values), value_type, site.span, fact);
+}
+
+const fn cpp_invoke(
+    input: BodyInput,
+    value: ValueID,
+    arguments: [ExprID],
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let value_type = state.output.expressions[value.index].value_type;
+    require_resolved(&state, value, span);
+    var operands = CppArguments {
+        values: [value],
+        operands: [
+            {
+                value_type: value_type,
+                access: .Read
+            }
+        ],
+    };
+    for argument in arguments {
+        cpp_argument(input, source_argument(input, argument)?, &operands, &state)?;
+    }
+    return cpp_operation(
+        input,
+        {
+            operation: .Invoke,
+            span: span
+        },
+        operands,
+        &state
+    )?;
+}

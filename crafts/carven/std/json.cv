@@ -1,20 +1,11 @@
-import .json.node using Node;
-import .json.serialize using serialize_value;
-import .json.string using { begin_string, read_string_contents }
-
-import .json.syntax using {
-    SyntaxState,
-    SyntaxEvent,
-    syntax_state,
-    next_event,
-    read_string,
-    validate_number,
-}
-
+import .json.string using { begin_string, read_string_contents, skip_string_contents }
+import .json.syntax using { SyntaxState, SyntaxEvent, next_event, validate_number }
+import .quoted using append_quoted;
 import std::core using NumberParseError;
+import std::meta using { field, meta }
 import std::utf using UTF8Error;
 
-export enum JSONErrorKind {
+export enum JSONParseErrorKind {
     UnexpectedEnd,
     UnexpectedByte,
     InvalidEscape,
@@ -26,9 +17,9 @@ export enum JSONErrorKind {
     DepthLimit,
 }
 
-// Zero-based byte offset; UnexpectedEnd points at the input length.
-export struct JSONError {
-    kind: JSONErrorKind,
+// Byte offsets start at zero. `UnexpectedEnd` points to the input length.
+export struct JSONParseError {
+    kind: JSONParseErrorKind,
     offset: usize,
 }
 
@@ -49,7 +40,7 @@ export enum JSONValueKind: u8 {
     Object,
 }
 
-private const fn find_member(members: Vector<(String, JSONValue)>, key: str) -> usize {
+const fn find_member(members: [(String, JSONValue)], key: str) -> usize {
     var index = members.length();
     while index != 0 {
         index -= 1;
@@ -58,45 +49,92 @@ private const fn find_member(members: Vector<(String, JSONValue)>, key: str) -> 
     return members.length();
 }
 
-// Child queries copy; text and collection views borrow this value.
+private const fn require_member(
+    members: [(String, JSONValue)],
+    key: str
+) -> usize throw JSONValueError {
+    let index = find_member(members, key);
+    if index == members.length() => throw .MissingKey;
+    return index;
+}
+
+private enum Node {
+    Null,
+    Boolean(bool),
+    Number(String),
+    Text(String),
+    Array(Vector<JSONValue>),
+    Object(Vector<(String, JSONValue)>),
+}
+
+// `get`, `at` and `as_string` return copies. Views borrow the original value.
+// Object lookups use the last occurrence of a key.
 export class JSONValue {
     node: Node,
 
     const fn null() -> JSONValue => { node: .Null };
     const fn boolean(value: bool) -> JSONValue => { node: .Boolean(value) };
 
-    const fn number(text: str) -> JSONValue throw JSONError {
+    // Accepts a single JSON number without surrounding whitespace. Preserves its spelling,
+    // even when the value exceeds the range of `f64`.
+    const fn number(text: str) -> JSONValue throw JSONParseError {
         validate_number(text.bytes)?;
-        return { node: .Number(text as String) };
+        return { node: .Number(text) };
     }
 
     const fn integer(value: i64) -> JSONValue => { node: .Number(f"{value}") };
     const fn unsigned_integer(value: u64) -> JSONValue => { node: .Number(f"{value}") };
 
+    // NaN and infinities raise `.NumberConversion`.
     const fn real(value: f64) -> JSONValue throw JSONValueError {
-        if !value.is_finite() => throw JSONValueError::NumberConversion;
+        if !value.is_finite() => throw .NumberConversion;
         return { node: .Number(f"{value}") };
     }
 
-    const fn string(text: str) -> JSONValue => { node: .Text(text as String) };
+    const fn string(text: str) -> JSONValue => { node: .Text(text) };
     const fn array() -> JSONValue => { node: .Array([]) };
     const fn object() -> JSONValue => { node: .Object([]) };
 
-    const fn parse(text: str) -> JSONValue throw JSONError {
-        var state = syntax_state();
+    // Reads one complete JSON value. Arrays and objects can nest up to 64 levels in total.
+    const fn parse(text: str) -> JSONValue throw JSONParseError {
+        var state = SyntaxState {};
         let event = next_event(text.bytes, &state)?;
-        let result = JSONValue::read_value(text.bytes, &state, event)?;
+        var result = JSONValue::null();
+        JSONValue::read_value(text.bytes, &state, event, &result, 0)?;
         assert(next_event(text.bytes, &state)? == .Complete);
         return result;
     }
 
-    const fn parse_bytes(bytes: [u8]) -> JSONValue throw JSONError + UTF8Error =>
+    const fn parse_bytes(bytes: [u8]) -> JSONValue throw JSONParseError + UTF8Error =>
         JSONValue::parse(str::from_utf8(bytes)?)?;
 
-    const fn to_json(self) -> String throw JSONValueError => serialize_value(self)?;
+    // Checks the entire document without building a value tree.
+    const fn validate(text: str) throw JSONParseError {
+        let bytes = text.bytes;
+        var state = SyntaxState {};
+        while {
+            match next_event(bytes, &state)? {
+                .Complete => return,
+                .KeyBegin | .StringBegin =>
+                    skip_string_contents(bytes, &state.offset)?,
+                _ => {},
+            }
+        }
+    }
 
-    const fn kind(self) -> JSONValueKind {
-        return match self.node {
+    const fn validate_bytes(bytes: [u8]) throw JSONParseError + UTF8Error =>
+        JSONValue::validate(str::from_utf8(bytes)?)?;
+
+    // Writes compact JSON in member order, preserving duplicate keys and number spellings.
+    // More than 64 levels of nested containers raise `.DepthLimit`.
+    const fn to_json(self) -> String throw JSONValueError {
+        var output = String {};
+        self.write(&output, 0)?;
+        return output;
+    }
+
+    const fn kind(self) -> JSONValueKind =>
+        match self.node {
             .Null => .Null,
             .Boolean(_) => .Boolean,
             .Number(_) => .Number,
@@ -104,44 +142,48 @@ export class JSONValue {
             .Array(_) => .Array,
             .Object(_) => .Object,
         };
-    }
 
-    const fn as_bool(self) -> bool throw JSONValueError {
+    const fn as_bool(self) -> bool throw JSONValueError =>
         match self.node {
-            .Boolean(value) => return value,
-            _ => throw JSONValueError::WrongKind,
-        }
-    }
+            .Boolean(value) => value,
+            _ => throw .WrongKind,
+        };
 
-    const fn as_str(self) -> str throw JSONValueError {
+    const fn as_str(self) -> str throw JSONValueError =>
         match self.node {
-            .Text(text) => return text.as_str(),
-            _ => throw JSONValueError::WrongKind,
-        }
-    }
+            .Text(text) => text.as_str(),
+            _ => throw .WrongKind,
+        };
 
-    const fn number_text(self) -> str throw JSONValueError {
+    const fn as_string(self) -> String throw JSONValueError =>
         match self.node {
-            .Number(text) => return text.as_str(),
-            _ => throw JSONValueError::WrongKind,
-        }
-    }
+            .Text(text) => text,
+            _ => throw .WrongKind,
+        };
 
+    const fn number_text(self) -> str throw JSONValueError =>
+        match self.node {
+            .Number(text) => text.as_str(),
+            _ => throw .WrongKind,
+        };
+
+    // Requires integer syntax. Even `1.0` and `1e2` raise `.NumberConversion`.
     const fn as_i64(self) -> i64 throw JSONValueError {
         let text = self.number_text()?;
         return try {
             i64::parse(text)?
         } catch {
-            NumberParseError(_) => throw JSONValueError::NumberConversion,
+            NumberParseError(_) => throw .NumberConversion,
         };
     }
 
+    // Any minus sign, fraction or exponent raises `.NumberConversion`.
     const fn as_u64(self) -> u64 throw JSONValueError {
         let text = self.number_text()?;
         return try {
             u64::parse(text)?
         } catch {
-            NumberParseError(_) => throw JSONValueError::NumberConversion,
+            NumberParseError(_) => throw .NumberConversion,
         };
     }
 
@@ -150,112 +192,144 @@ export class JSONValue {
         return try {
             f64::parse(text)?
         } catch {
-            NumberParseError(_) => throw JSONValueError::NumberConversion,
+            NumberParseError(_) => throw .NumberConversion,
         };
     }
 
-    const fn length(self) -> usize throw JSONValueError {
-        return match self.node {
+    // Counts array elements or object members, including duplicate keys.
+    // Scalars, including strings, raise `.WrongKind`.
+    const fn length(self) -> usize throw JSONValueError =>
+        match self.node {
             .Array(items) => items.length(),
             .Object(members) => members.length(),
-            _ => throw JSONValueError::WrongKind,
+            _ => throw .WrongKind,
         };
+
+    const fn elements(self) -> [JSONValue] throw JSONValueError =>
+        match self.node {
+            .Array(items) => items,
+            _ => throw .WrongKind,
+        };
+
+    // Borrows every member in order, including repeated keys.
+    const fn members(self) -> [(String, JSONValue)] throw JSONValueError =>
+        match self.node {
+            .Object(members) => members,
+            _ => throw .WrongKind,
+        };
+
+    // Borrow the array stored at the last occurrence of key in this object.
+    const fn elements_at(self, key: str) -> [JSONValue] throw JSONValueError {
+        let entries = self.members()?;
+        return entries[require_member(entries, key)?].1.elements()?;
     }
 
-    const fn elements(self) -> [JSONValue] throw JSONValueError {
-        match self.node {
-            .Array(items) => return items,
-            _ => throw JSONValueError::WrongKind,
-        }
-    }
-
-    const fn members(self) -> [(String, JSONValue)] throw JSONValueError {
-        match self.node {
-            .Object(members) => return members,
-            _ => throw JSONValueError::WrongKind,
-        }
+    // Borrow the object stored at the last occurrence of key in this object.
+    const fn members_at(self, key: str) -> [(String, JSONValue)] throw JSONValueError {
+        let entries = self.members()?;
+        return entries[require_member(entries, key)?].1.members()?;
     }
 
     const fn at(self, index: usize) -> JSONValue throw JSONValueError {
         match self.node {
             .Array(items) => {
-                if index >= items.length() => throw JSONValueError::IndexOutOfBounds;
+                if index >= items.length() => throw .IndexOutOfBounds;
                 return items[index];
             },
-            _ => throw JSONValueError::WrongKind,
+            _ => throw .WrongKind,
         }
     }
 
     const fn push(&self, &&value: JSONValue) throw JSONValueError {
         match self.node {
             .Array(&items) => { items.push(&&value); },
-            _ => throw JSONValueError::WrongKind,
+            _ => throw .WrongKind,
         }
     }
 
     const fn set_at(&self, index: usize, &&value: JSONValue) throw JSONValueError {
         match self.node {
             .Array(&items) => {
-                if index >= items.length() => throw JSONValueError::IndexOutOfBounds;
+                if index >= items.length() => throw .IndexOutOfBounds;
                 items[index] = &&value;
             },
-            _ => throw JSONValueError::WrongKind,
+            _ => throw .WrongKind,
         }
     }
 
     const fn remove_at(&self, index: usize) throw JSONValueError {
         match self.node {
             .Array(&items) => {
-                if index >= items.length() => throw JSONValueError::IndexOutOfBounds;
+                if index >= items.length() => throw .IndexOutOfBounds;
                 items.remove(index);
             },
-            _ => throw JSONValueError::WrongKind,
+            _ => throw .WrongKind,
         }
     }
 
-    const fn has(self, key: str) -> bool throw JSONValueError {
-        return match self.node {
-            .Object(members) => find_member(members, key) != members.length(),
-            _ => throw JSONValueError::WrongKind,
-        };
-    }
-
-    const fn get(self, key: str) -> JSONValue throw JSONValueError {
+    const fn has(self, key: str) -> bool throw JSONValueError =>
         match self.node {
-            .Object(members) => {
-                let index = find_member(members, key);
-                if index == members.length() => throw JSONValueError::MissingKey;
-                return members[index].1;
-            },
-            _ => throw JSONValueError::WrongKind,
-        }
+            .Object(members) => find_member(members, key) != members.length(),
+            _ => throw .WrongKind,
+        };
+
+    // Copies the last matching value. Use `set` to write back changes.
+    const fn get(self, key: str) -> JSONValue throw JSONValueError {
+        let entries = self.members()?;
+        return entries[require_member(entries, key)?].1;
     }
 
+    const fn get_bool(self, key: str) -> bool throw JSONValueError {
+        let entries = self.members()?;
+        return entries[require_member(entries, key)?].1.as_bool()?;
+    }
+
+    const fn get_str(self, key: str) -> str throw JSONValueError {
+        let entries = self.members()?;
+        return entries[require_member(entries, key)?].1.as_str()?;
+    }
+
+    const fn get_string(self, key: str) -> String throw JSONValueError {
+        let entries = self.members()?;
+        return entries[require_member(entries, key)?].1.as_string()?;
+    }
+
+    const fn get_i64(self, key: str) -> i64 throw JSONValueError {
+        let entries = self.members()?;
+        return entries[require_member(entries, key)?].1.as_i64()?;
+    }
+
+    const fn get_u64(self, key: str) -> u64 throw JSONValueError {
+        let entries = self.members()?;
+        return entries[require_member(entries, key)?].1.as_u64()?;
+    }
+
+    // Appends a new member even if the key already exists.
     const fn append_member(&self, key: str, &&value: JSONValue) throw JSONValueError {
         match self.node {
             .Object(&members) => {
-                let member = (key as String, &&value);
-                members.push(&&member);
+                members.push(&&(key, &&value));
             },
-            _ => throw JSONValueError::WrongKind,
+            _ => throw .WrongKind,
         }
     }
 
+    // Replaces the last matching value in place or appends a new member if the key is absent.
     const fn set(&self, key: str, &&value: JSONValue) throw JSONValueError {
         match self.node {
             .Object(&members) => {
                 let index = find_member(members, key);
                 if index == members.length() {
-                    let member = (key as String, &&value);
-                    members.push(&&member);
+                    members.push(&&(key, &&value));
                 } else {
                     members[index].1 = &&value;
                 }
             },
-            _ => throw JSONValueError::WrongKind,
+            _ => throw .WrongKind,
         }
     }
 
+    // Removes every occurrence of the key and returns the number removed.
     const fn erase(&self, key: str) -> usize throw JSONValueError {
         match self.node {
             .Object(&members) => {
@@ -271,91 +345,205 @@ export class JSONValue {
                 }
                 return removed;
             },
-            _ => throw JSONValueError::WrongKind,
+            _ => throw .WrongKind,
         }
     }
 
-    // Recursion builds the tree from checked events; syntax alone limits depth.
+    private const fn write(self, &output: String, depth: usize) -> void throw JSONValueError {
+        match self.node {
+            .Null => output.append("null"),
+            .Boolean(value) => output.append(if value { "true" } else { "false" }),
+            .Number(text) => output.append(text),
+            .Text(text) => append_quoted(text, &output, .JSON),
+            .Array(items) => {
+                if depth == 64 => throw .DepthLimit;
+                output.push('[');
+                var first = true;
+                for item in items {
+                    if first => first = false;
+                    else => output.push(',');
+                    item.write(&output, depth + 1)?;
+                }
+                output.push(']');
+            },
+            .Object(members) => {
+                if depth == 64 => throw .DepthLimit;
+                output.push('{');
+                var first = true;
+                for (key, child) in members {
+                    if first => first = false;
+                    else => output.push(',');
+                    append_quoted(key, &output, .JSON);
+                    output.push(':');
+                    child.write(&output, depth + 1)?;
+                }
+                output.push('}');
+            },
+        }
+    }
+
+    private const fn read_member(
+        bytes: [u8],
+        &state: SyntaxState,
+        &member: (String, JSONValue)
+    ) throw JSONParseError {
+        read_string_contents(bytes, &state.offset, &member.0)?;
+        let element = next_event(bytes, &state)?;
+        JSONValue::read_value(bytes, &state, element, &member.1, 0)?;
+    }
+
+    // Establish a container's child slot before descending so a completed subtree
+    // can stay in place. The caller publishes the tree after validation.
     private const fn read_value(
         bytes: [u8],
         &state: SyntaxState,
-        event: SyntaxEvent
-    ) -> JSONValue throw JSONError {
+        event: SyntaxEvent,
+        &destination: JSONValue,
+        previous_object_width: usize
+    ) throw JSONParseError {
         match event {
-            .Null => return { node: .Null },
-            .Boolean(value) => return { node: .Boolean(value) },
-            .Number(start, end) => {
-                return {
-                    node: .Number(str::from_utf8_unchecked(bytes.slice(start, end)) as String)
-                };
+            .Null => {
+                destination = { node: .Null };
+                return;
             },
-            .StringBegin(is_key) => {
-                assert(is_key == false);
-                let text = read_string(bytes, &state)?;
-                return { node: .Text(&&text) };
+            .True | .False => {
+                destination = { node: .Boolean(event == .True) };
+                return;
+            },
+            .Number => {
+                destination = {
+                    node: .Number(
+                        String::from_utf8_unchecked(bytes.slice(state.number_start, state.offset))
+                    )
+                };
+                return;
+            },
+            .StringBegin => {
+                destination = { node: .Text(String {}) };
+                match destination.node {
+                    .Text(&text) => read_string_contents(bytes, &state.offset, &text)?,
+                    _ => assert(false),
+                }
+                return;
             },
             .ArrayBegin => {
                 var result: Vector<JSONValue> = [];
+                let start = state.offset;
+                var previous_width = 0usize;
                 while {
                     let element = next_event(bytes, &state)?;
                     match element {
-                        .ArrayEnd => return { node: .Array(&&result) },
+                        .ArrayEnd => {
+                            destination = { node: .Array(&&result) };
+                            return;
+                        },
                         _ => {
-                            let child = JSONValue::read_value(bytes, &state, element)?;
-                            result.push(&&child);
+                            let index = result.length();
+                            // Sample four completed elements once. The remaining input may
+                            // include siblings of this array, so bound the extra space.
+                            if index == 4 && previous_width != 0 && element == .ObjectBegin {
+                                let used = state.offset - start;
+                                let remaining = bytes.length() - state.offset;
+                                if remaining / 6 >= used => result.reserve(index * 8);
+                                else if remaining / 2 >= used => result.reserve(index * 4);
+                            }
+                            result.push({ node: .Null });
+                            JSONValue::read_value(
+                                bytes,
+                                &state,
+                                element,
+                                &result[index],
+                                previous_width
+                            )?;
+                            previous_width = match element {
+                                .ObjectBegin => match result[index].node {
+                                    .Object(members) => members.length(),
+                                    _ => 0,
+                                },
+                                _ => 0,
+                            };
                         },
                     }
                 }
             },
             .ObjectBegin => {
                 var result: Vector<(String, JSONValue)> = [];
-                while {
-                    match next_event(bytes, &state)? {
-                        .ObjectEnd => return { node: .Object(&&result) },
-                        .StringBegin(is_key) => {
-                            assert(is_key);
-                            let key = read_string(bytes, &state)?;
-                            let element = next_event(bytes, &state)?;
-                            let child = JSONValue::read_value(bytes, &state, element)?;
-                            let member = (&&key, &&child);
-                            result.push(&&member);
-                        },
-                        _ => assert(false),
+                var more = next_event(bytes, &state)? == .KeyBegin;
+
+                // The third key proves a third slot is needed. Until then,
+                // keep both members local even for the first object in an array.
+                if more {
+                    var first = (String {}, JSONValue::null());
+                    JSONValue::read_member(bytes, &state, &first)?;
+                    if next_event(bytes, &state)? == .ObjectEnd {
+                        destination = { node: .Object([&&first]) };
+                        return;
                     }
+                    var second = (String {}, JSONValue::null());
+                    JSONValue::read_member(bytes, &state, &second)?;
+                    more = next_event(bytes, &state)? == .KeyBegin;
+                    let capacity = if !more { 2usize } else if previous_object_width >= 5
+                        && previous_object_width <= 8
+                    {
+                        previous_object_width
+                    } else { 4usize };
+                    result.reserve(capacity);
+                    result.push(&&first);
+                    result.push(&&second);
                 }
+
+                while more {
+                    result.push((String {}, JSONValue { node: .Null }));
+                    JSONValue::read_member(bytes, &state, &result.last())?;
+                    more = next_event(bytes, &state)? == .KeyBegin;
+                }
+                destination = { node: .Object(&&result) };
+                return;
             },
             _ => assert(false),
         }
-        return { node: .Null };
     }
 }
-
-private const fn validate_input(bytes: [u8]) throw JSONError {
-    var state = syntax_state();
-    while {
-        match next_event(bytes, &state)? {
-            .Complete => return,
-            _ => {},
-        }
-    }
-}
-
-// str already establishes UTF-8 validity. All JSON syntax is still checked.
-export const fn validate(text: str) throw JSONError => validate_input(text.bytes)?;
-
-export const fn validate_bytes(bytes: [u8]) throw JSONError + UTF8Error =>
-    validate(str::from_utf8(bytes)?)?;
 
 // Exactly one quoted string. The result owns independent decoded storage.
-export const fn decode_string(text: str) -> String throw JSONError {
+export const fn decode_string(text: str) -> String throw JSONParseError {
     var offset: usize = 0;
     begin_string(text.bytes, &offset)?;
-    let result = read_string_contents(text.bytes, &offset)?;
+    var result = String {};
+    read_string_contents(text.bytes, &offset, &result)?;
     if offset != text.byte_length() {
-        throw JSONError {
+        throw JSONParseError {
             kind: .TrailingInput,
             offset: offset
         };
     }
     return result;
+}
+
+// Uses struct field names as object keys and encodes arrays, slices and vectors as arrays.
+// Supports booleans, strings and finite numbers. Unsupported types raise `.WrongKind`.
+export const fn encode<T>(value: T) -> JSONValue throw JSONValueError {
+    const match meta<T>().kind {
+        .Bool => return JSONValue::boolean(value),
+        .Str => return JSONValue::string(value),
+        .String => return JSONValue::string(value.as_str()),
+        .SignedInteger => return JSONValue::integer(value as i64),
+        .UnsignedInteger => return JSONValue::unsigned_integer(value as u64),
+        .Float => return JSONValue::real(value as f64)?,
+        .Array | .Slice | .Vector => {
+            var result = JSONValue::array();
+            for element in value {
+                result.push(encode(element)?)?;
+            }
+            return result;
+        },
+        .Struct => {
+            var result = JSONValue::object();
+            const for member in meta<T>().fields {
+                result.append_member(member.name, encode(field(value, member))?)?;
+            }
+            return result;
+        },
+        _ => throw .WrongKind,
+    }
 }

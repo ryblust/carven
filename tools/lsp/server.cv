@@ -1,1411 +1,1605 @@
-import .calls using call_hierarchy;
-import .decorations using { decorations, semantic_provider, document_highlights }
-import .edits using { workspace_edit, edit_response }
-import .folding using folding_ranges;
-import .protocol using { ProtocolError, byte_offset, range, Outbox, apply_change }
-import .symbols using symbols;
-import std::json using { JSONValue, JSONValueKind, JSONValueError }
-import std::utf using starts_with;
+import .decorations using {
+    angle_header,
+    definitions,
+    hover,
+    needs_member,
+    needs_type,
+    semantic_provider,
+    semantic_tokens
+}
+import .diagnostics using { analysis_context, diagnostic_overlays, publish_diagnostics }
+import .method using { DocumentMethod, parse_method }
+import .protocol using { Outbox, ProtocolError, initialization_result }
+import .references using {
+    local_references,
+    needs_project_references,
+    references_request,
+    report_reference_scope
+}
+import .request using { Query, document_query, interactive_result, prepare_edit, symbol_request }
+import .watches using Watches;
+import semantic.observation.model using ObservationQuery;
+import tools.workspace.files using { SourceScope, include_plan }
+import tools.workspace.frame using { FrameDecoder, FrameError }
+import tools.workspace.observation using { Observation, constant_previews, observation }
+import tools.workspace.project using {
+    FileChange,
+    FileChangeKind,
+    nested_project,
+    project_dependencies,
+    project_root
+}
+import tools.workspace.query using { parse_query_kind, query_spelling }
+import tools.workspace.state using { Document, DocumentIdentity, Workspace, WorkspaceLimits }
+import tools.workspace.uri using { URIError, path_from_uri }
+import std::collections using Lookup;
+import std::fs using { FileError, filename, resolve }
+import std::json using { JSONValue, JSONValueError, JSONParseError }
+import std::utf using UTF8Error;
 
-struct Document {
-    uri: String,
-    text: String,
-    version: i64,
+private enum DemandState {
+    Pending,
+    Failed(String),
+    DeclarationOnly(String),
 }
 
-private fn text_field(value: JSONValue, key: str) -> String throw JSONValueError {
-    let child = value.get(key)?;
-    return child.as_str()? as String;
-}
-
-private fn markdown_text(text: str) -> String {
-    var result = String {};
-    for scalar in text.chars {
-        if scalar == '&' {
-            result.append("&amp;");
-        } else if scalar == '<' {
-            result.append("&lt;");
-        } else if scalar == '>' {
-            result.append("&gt;");
-        } else {
-            if scalar == '\\'
-                || scalar == '`'
-                || scalar == '*'
-                || scalar == '_'
-                || scalar == '['
-                || scalar == ']' {
-                result.push('\\');
-            }
-            result.push(scalar);
-        }
-    }
-    return result;
-}
-
-private fn integer_field(value: JSONValue, key: str) -> i64 throw JSONValueError {
-    let child = value.get(key)?;
-    return child.as_i64()?;
-}
-
-private fn number(value: JSONValue, key: str) -> usize throw JSONValueError {
-    let child = value.get(key)?;
-    return child.as_u64()? as usize;
-}
-
-private fn capability(value: JSONValue, path: [str]) -> bool throw JSONValueError {
-    var current = value;
-    for key in path {
-        if current.kind() != JSONValueKind::Object || !current.has(key)? => return false;
-        current = current.get(key)?;
-    }
-    return current.kind() == JSONValueKind::Boolean && current.as_bool()?;
-}
-
-private fn object_capability(value: JSONValue, path: [str]) -> bool throw JSONValueError {
-    var current = value;
-    for key in path {
-        if current.kind() != JSONValueKind::Object || !current.has(key)? => return false;
-        current = current.get(key)?;
-    }
-    return current.kind() == JSONValueKind::Object;
-}
-
-struct Job {
-    request: JSONValue,
+private struct Demand {
     id: JSONValue,
     uri: String,
-    text: String,
-    generation: i64,
-    query: bool,
+    path: String,
+    snapshot: u64,
+    kind: Query,
+    bytes: usize,
+    state: DemandState,
+}
+
+private const fn automatic(query: Query) -> bool =>
+    match query {
+        .Tokens(_, _) | .Symbols => true,
+        _ => false,
+    };
+
+private const fn shares_query(kind: Query, query: ObservationQuery) -> bool =>
+    match (query, kind) {
+        (_, .Workspace(_)) | (_, .Completion(_, _)) | (_, .Symbols) | (_, .Rename(_, _)) => false,
+        (.Bindings, _) => true,
+        (.TypeAt(at), .Hover(position)) | (.TypeAt(at), .Definition(position)) => at == position,
+        _ => false,
+    };
+
+private enum Subscribers {
+    Request(JSONValue),
+    Symbols(String),
+
+}
+
+private const fn includes(subscribers: Subscribers, demand: Demand) -> bool throw JSONValueError =>
+    match (subscribers, demand.kind) {
+        (.Request(id), _) => same_id(id, demand.id)?,
+        (.Symbols(uri), .Symbols) => uri == demand.uri,
+        _ => false,
+    };
+
+private enum ActiveWork {
+    Idle,
+    Project(u64, String, bool),
+    Observation(u64, u64, String, ObservationQuery, bool),
+
+    Interactive(u64, u64, Subscribers, bool),
+}
+
+private struct DiagnosticWork {
+    job: u64,
+    snapshot: u64,
+    document: DocumentIdentity,
+    bytes: usize,
     cancelled: bool,
 }
 
-struct WatchRegistration {
-    request_id: String,
-    id: String,
-    signature: String,
-    wanted: bool,
-    confirmed: bool,
+enum Dispatch {
+    Idle,
+    Output,
+    Job(JSONValue),
+    Diagnostic(JSONValue),
 }
 
-struct Server {
-    documents: Vector<Document>,
+private const fn text(value: JSONValue, key: str) -> String throw JSONValueError =>
+    value.get_string(key)?;
+
+private const fn same_id(left: JSONValue, right: JSONValue) -> bool throw JSONValueError =>
+    left.to_json()? == right.to_json()?;
+
+enum WorkspaceInputError {
+    URI(URIError),
+    Encoding(UTF8Error),
+    Project(FileError),
+}
+
+private const fn file_path(uri: str) -> String throw WorkspaceInputError =>
+    try {
+        resolve(path_from_uri(uri)?)?
+    } catch {
+        URIError(error) => throw .URI(error),
+        UTF8Error(error) => throw .Encoding(error),
+        FileError(_) => throw .URI(.Invalid),
+    };
+
+private const fn changed_path(
+    uri: str,
+    kind: FileChangeKind
+) -> FileChange throw WorkspaceInputError {
+    try {
+        let spelling = path_from_uri(uri)?;
+        var physical = String {};
+        try {
+            physical = resolve(spelling)?;
+        } catch {
+            FileError(_) => {},
+        }
+        return {
+            spelling: spelling,
+            physical: physical,
+            kind: kind
+        };
+    } catch {
+        URIError(error) => throw .URI(error),
+        UTF8Error(error) => throw .Encoding(error),
+    }
+}
+
+private const fn watched_input(value: JSONValue) -> Lookup<FileChange> throw JSONValueError {
+    let tag = value.get_i64("type")?;
+    if tag < 1 || tag > 3 => return .Missing;
+    let kind = match tag {
+        1 => FileChangeKind::Created,
+        2 => FileChangeKind::Changed,
+        _ => FileChangeKind::Deleted,
+    };
+    return try {
+        .Found(changed_path(text(value, "uri")?, kind)?)
+    } catch {
+        WorkspaceInputError(_) => .Missing,
+    };
+}
+
+private const fn message(kind: str) -> JSONValue throw JSONValueError {
+    var value = JSONValue::object();
+    value.set("kind", JSONValue::string(kind))?;
+    return value;
+}
+
+private const fn answer(
+    &outbox: Outbox,
+    workspace: Workspace,
+    demand: Demand,
+    observation: Observation,
+    markdown: bool
+) throw JSONValueError + ProtocolError {
+    if demand.snapshot != workspace.snapshot() {
+        outbox.reject(demand.id, -32801, "Content modified")?;
+        return;
+    }
+    let selected = workspace.document(demand.uri);
+    if selected.is_empty() {
+        outbox.reject(demand.id, -32801, "Content modified")?;
+        return;
+    }
+    match selected[0] {
+        .Open(document) => {
+            if observation.state == .Limited {
+                outbox.reject(demand.id, -32803, "Observation resource budget exhausted")?;
+                return;
+            }
+            var result = match demand.kind {
+                .Completion(_, _) | .Symbols | .Workspace(_) | .Rename(_, _) =>
+                    throw ProtocolError::Analyzer,
+                .Tokens(begin, end) => semantic_tokens(observation, document.text, begin, end)?,
+                .Definition(at) => definitions(observation, document, at)?,
+                .References(at, include) => local_references(observation, document, at, include)?,
+                .Hover(at) => hover(
+                    observation,
+                    document.text,
+                    document.lines,
+                    at,
+                    markdown,
+                    document.previews
+                )?,
+            };
+            match (demand.kind, demand.state) {
+                (.Hover(_), .DeclarationOnly(reason)) if result.kind() != .Null => {
+                    var contents = result.get("contents")?;
+                    let previous = contents.get_string("value")?;
+                    contents.set(
+                        "value",
+                        JSONValue::string(f"{previous}\n\nType unavailable: {reason}")
+                    )?;
+                    result.set("contents", &&contents)?;
+                },
+                _ => {},
+            }
+            outbox.reply(demand.id, result)?;
+        },
+        _ => outbox.reject(demand.id, -32801, "Content modified")?,
+    }
+}
+
+private const fn answer_interactive(
+    &outbox: Outbox,
+    workspace: Workspace,
+    demand: Demand,
+    state: str,
+    result: JSONValue
+) throw JSONValueError + ProtocolError {
+    match state {
+        "failed" => return outbox.reject(demand.id, -32803, "Analysis worker unavailable")?,
+        "cancelled" => return outbox.reject(demand.id, -32800, "Request cancelled")?,
+        "complete" => {
+            if result.get_u64("snapshot")? != demand.snapshot
+                || result.get_str("path")? != demand.path =>
+                throw ProtocolError::Analyzer;
+            // Editing requires a complete proof. Never return a partial list of edits.
+            match demand.kind {
+                .Rename(_, replacement) => {
+                    if result.has("error")? =>
+                        return outbox.reject(demand.id, -32803, result.get_str("error")?)?;
+                    if result.get_str("state")? != "complete" || !result.has("items")? =>
+                        return outbox.reject(demand.id, -32803, "Rename coverage is incomplete")?;
+                    let items = result.get("items")?;
+                    let valid = items.kind() == .Object
+                        && match replacement {
+                            .Missing => items.has("range")? && items.has("placeholder")?,
+                            .Found(_) => items.has("documentChanges")? && !items.has("changes")?,
+                        };
+                    if !valid => return outbox.reject(demand.id, -32803, "Invalid rename reply")?;
+                    return outbox.reply(demand.id, items)?;
+                },
+                _ => {},
+            }
+            if result.has("symbols")? || result.has("items")? || result.has("signature")? {
+                let reply = interactive_result(demand.kind, workspace, demand.uri, result)?;
+                match demand.kind {
+                    .References(_, _) => report_reference_scope(&outbox, result)?,
+                    _ => {},
+                }
+                return outbox.reply(demand.id, reply)?;
+            }
+        },
+        "limited" => {},
+        _ => throw ProtocolError::Analyzer,
+    }
+    outbox.reject(demand.id, -32803, "Request unavailable within the analysis budget")?;
+}
+
+class Server {
+    workspace: Workspace,
     outbox: Outbox,
-    pending: Vector<Job>,
-    active: Vector<Job>,
-    generation: i64,
-    roots: JSONValue,
-    xmake: String,
+    watches: Watches,
+    demands: Vector<Demand>,
+    folders: Vector<String>,
+    roots: Vector<String>,
+    project_jobs: Vector<String>,
+    active: ActiveWork,
+    diagnostic: Lookup<DiagnosticWork>,
+    controls: Vector<Dispatch>,
+    sequence: u64,
+    pending_bytes: usize,
+    inflight_bytes: usize,
     target: String,
-    published: Vector<String>,
-    revision: i64,
-    document_changes: bool,
-    quick_fixes: bool,
-    related_diagnostics: bool,
-    dynamic_watches: bool,
-    token_refresh: bool,
-    hint_refresh: bool,
-    folding_options: JSONValue,
-    hover_markdown: bool,
-    refresh_sequence: usize,
-    watch_registrations: Vector<WatchRegistration>,
-    status_notifications: bool,
-    watch_sequence: usize,
-    context_generation: i64,
+    sdk: String,
     initialized: bool,
     shutdown: bool,
-}
+    token_refresh: bool,
+    project_status: bool,
+    dynamic_watches: bool,
+    relative_watches: bool,
+    hover_markdown: bool,
+    hierarchical_symbols: bool,
+    versioned_diagnostics: bool,
+    document_changes: bool,
 
-fn new_server() -> Server => {
-    documents: [],
-    outbox: Outbox::new(),
-    pending: [],
-    active: [],
-    generation: 0,
-    roots: JSONValue::array(),
-    xmake: "xmake",
-    target: "",
-    published: [],
-    revision: 0,
-    document_changes: false,
-    quick_fixes: false,
-    related_diagnostics: false,
-    dynamic_watches: false,
-    token_refresh: false,
-    hint_refresh: false,
-    folding_options: JSONValue::object(),
-    hover_markdown: false,
-    refresh_sequence: 0,
-    watch_registrations: [],
-    status_notifications: false,
-    watch_sequence: 0,
-    context_generation: 0,
-    initialized: false,
-    shutdown: false
-};
+    const fn new(sdk: String, limits: WorkspaceLimits) -> Server => {
+        workspace: Workspace::new(limits),
+        outbox: Outbox::new(),
+        watches: Watches::new(),
+        sdk: sdk,
+        active: .Idle,
+        diagnostic: .Missing,
+        ...
+    };
 
-// Only live queries and state transitions preserve an observation boundary.
-// Requeueing after cancellation joins adjacent update runs by the same rule.
-private fn queue_job(&self: Server, job: Job) throw JSONValueError {
-    var queued = job;
-    if !job.query && text_field(job.request, "method")? == "update" {
-        var scan = self.pending.length();
-        while scan > 0 {
-            --scan;
-            if self.pending[scan].query
-                || text_field(self.pending[scan].request, "method")? != "update" {
-                break;
-            }
-            if self.pending[scan].uri == job.uri {
-                let open = self.pending[scan].request.get("open")?;
-                if open.as_bool()? => queued.request.set("open", &&JSONValue::boolean(true))?;
-                self.pending.remove(scan);
-                break;
-            }
-        }
-    }
-    self.pending.push(queued);
-}
+    const fn is_shutdown(self) -> bool => self.shutdown;
+    const fn output(&self) -> Vector<Vector<u8>> => self.outbox.drain();
 
-private fn find(self: Server, uri: str) -> usize {
-    for index in 0..self.documents.length() {
-        if self.documents[index].uri == uri => return index;
-    }
-    return self.documents.length();
-}
+    private const fn pinned_observation(self) -> String =>
+        match self.active {
+            .Observation(_, _, path, .TypeAt(_), false) => path,
+            _ => String {},
+        };
 
-private fn publish(&self: Server, result: JSONValue) throw JSONValueError + ProtocolError {
-    let diagnostics = result.get("diagnostics")?;
-    var sources = self.documents;
-    if result.has("documents")? {
-        let documents = result.get("documents")?;
-        for index in 0..documents.length()? {
-            let source = documents.at(index)?;
-            let uri = text_field(source, "uri")?;
-            if find(self, uri.as_str()) != self.documents.length() => continue;
-            sources.push(&&Document {
-                uri: uri,
-                text: text_field(source, "text")?,
-                version: 0
-            });
-        }
-    }
-    // Clear obsolete URI spellings before publishing the current document state.
-    for uri in self.published {
-        var retained = false;
-        for current in sources {
-            if uri == current.uri {
-                retained = true;
-                break;
-            }
-        }
-        if retained => continue;
+    private const fn status(&self, state: str, detail: str) throw JSONValueError {
+        if !self.project_status => return;
         var params = JSONValue::object();
-        params.set("uri", &&JSONValue::string(uri.as_str()))?;
-        params.set("diagnostics", &&JSONValue::array())?;
-        var message = JSONValue::object();
-        message.set("jsonrpc", &&JSONValue::string("2.0"))?;
-        message.set("method", &&JSONValue::string("textDocument/publishDiagnostics"))?;
-        message.set("params", &&params)?;
-        self.outbox.send(message)?;
+        params.set("state", JSONValue::string(state))?;
+        params.set("detail", JSONValue::string(detail))?;
+        var value = JSONValue::object();
+        value.set("jsonrpc", JSONValue::string("2.0"))?;
+        value.set("method", JSONValue::string("carven/projectStatus"))?;
+        value.set("params", &&params)?;
+        self.outbox.send(value)?;
     }
-    var published: Vector<String> = [];
-    for document in sources {
-        var items = JSONValue::array();
-        for index in 0..diagnostics.length()? {
-            let diagnostic = diagnostics.at(index)?;
-            if text_field(diagnostic, "uri")? != document.uri
-                || integer_field(diagnostic, "version")? != document.version {
-                continue;
-            }
-            var item = JSONValue::object();
-            item.set(
-                "range",
-                &&range(
-                    document.text.as_str(),
-                    integer_field(diagnostic, "start")? as usize,
-                    integer_field(diagnostic, "end")? as usize
-                )?
-            )?;
-            var description = text_field(diagnostic, "message")?;
-            let notes = diagnostic.get("notes")?;
-            for note in 0..notes.length()? {
-                let value = notes.at(note)?;
-                description = f"{description}\n{value.as_str()?}";
-            }
-            item.set("message", &&JSONValue::string(description.as_str()))?;
-            if self.related_diagnostics {
-                let related = diagnostic.get("related")?;
-                var information = JSONValue::array();
-                for index in 0..related.length()? {
-                    let value = related.at(index)?;
-                    let uri = value.get("uri")?;
-                    let text = result.get("texts")?.get(uri.as_str()?)?;
-                    var location = JSONValue::object();
-                    location.set("uri", &&value.get("uri")?)?;
-                    location.set(
-                        "range",
-                        &&range(text.as_str()?, number(value, "start")?, number(value, "end")?)?
-                    )?;
-                    var detail = JSONValue::object();
-                    detail.set("location", &&location)?;
-                    detail.set("message", &&value.get("message")?)?;
-                    information.push(&&detail)?;
-                }
-                item.set("relatedInformation", &&information)?;
-            }
-            item.set("severity", &&diagnostic.get("severity")?)?;
-            item.set("code", &&diagnostic.get("code")?)?;
-            item.set("source", &&JSONValue::string("carven"))?;
-            items.push(&&item)?;
-        }
-        var params = JSONValue::object();
-        params.set("uri", &&JSONValue::string(document.uri.as_str()))?;
-        if find(self, document.uri.as_str()) != self.documents.length() {
-            params.set("version", &&JSONValue::integer(document.version))?;
-        }
-        params.set("diagnostics", &&items)?;
-        var notification = JSONValue::object();
-        notification.set("jsonrpc", &&JSONValue::string("2.0"))?;
-        notification.set("method", &&JSONValue::string("textDocument/publishDiagnostics"))?;
-        notification.set("params", &&params)?;
-        self.outbox.send(notification)?;
-        published.push(document.uri);
-    }
-    self.published = published;
-}
 
-fn handle(&self: Server, &&message: JSONValue) -> bool throw JSONValueError + ProtocolError {
-    if message.kind() != JSONValueKind::Object {
-        self.outbox.reject(JSONValue::null(), -32600, "Invalid request")?;
-        return false;
+    private const fn input_ready(&self, path: str) throw JSONValueError {
+        if self.workspace.readiness() != .Ready
+            || !self.workspace.project_available(path)
+            || !self.project_jobs.is_empty() =>
+            return;
+        match self.active {
+            .Project(_, _, _) => return,
+            _ => {}
+        }
+        self.status("ready", "Editor input accepted")?;
     }
-    var id = JSONValue::null();
-    let requested = message.has("id")?;
-    if requested => id = message.get("id")?;
-    if requested
-        && id.kind() != JSONValueKind::Null
-        && id.kind() != JSONValueKind::Number
-        && id.kind() != JSONValueKind::String {
-        self.outbox.reject(JSONValue::null(), -32600, "Invalid request id")?;
-        return false;
-    }
-    if !message.has("method")?
-        && requested
-        && id.kind() == JSONValueKind::String
-        && (starts_with(id.as_str()?, "carven/watch/")
-            || starts_with(id.as_str()?, "carven/refresh/"))
-        && (message.has("result")? || message.has("error")?) {
-        if starts_with(id.as_str()?, "carven/watch/") {
-            watch_completed(&self, id.as_str()?, message.has("error")?)?;
-        }
-        if message.has("error")? {
-            var params = JSONValue::object();
-            params.set("type", &&JSONValue::integer(2))?;
-            params.set(
-                "message",
-                &&JSONValue::string("Client could not apply Carven workspace update")
-            )?;
-            var notification = JSONValue::object();
-            notification.set("jsonrpc", &&JSONValue::string("2.0"))?;
-            notification.set("method", &&JSONValue::string("window/logMessage"))?;
-            notification.set("params", &&params)?;
-            self.outbox.send(notification)?;
-        }
-        return false;
-    }
-    if !message.has("method")? || !message.has("jsonrpc")? {
-        self.outbox.reject(id, -32600, "Invalid request")?;
-        return false;
-    }
-    try {
-        if text_field(message, "jsonrpc")? != "2.0" {
-            self.outbox.reject(id, -32600, "Invalid JSON-RPC version")?;
-            return false;
-        }
-        let method = text_field(message, "method")?;
-        if method == "exit" => return true;
-        if method == "initialize" && !self.initialized {
-            let params = message.get("params")?;
-            if params.has("workspaceFolders")? {
-                let folders = params.get("workspaceFolders")?;
-                if folders.kind() == JSONValueKind::Array {
-                    for index in 0..folders.length()? {
-                        let folder = folders.at(index)?;
-                        self.roots.push(&&folder.get("uri")?)?;
-                    }
-                }
-            }
-            if self.roots.length()? == 0 && params.has("rootUri")? {
-                let root = params.get("rootUri")?;
-                if root.kind() == JSONValueKind::String && !root.as_str()?.is_empty() {
-                    self.roots.push(&&root)?;
-                }
-            }
-            if params.has("initializationOptions")? {
-                let options = params.get("initializationOptions")?;
-                if options.kind() == JSONValueKind::Object {
-                    if options.has("projectStatus")? {
-                        self.status_notifications = options.get("projectStatus")?.as_bool()?;
-                    }
-                    if options.has("xmakePath")? => self.xmake = text_field(options, "xmakePath")?;
-                    if options.has("target")? => self.target = text_field(options, "target")?;
-                }
-            }
-            self.dynamic_watches = capability(
-                params,
-                ["capabilities", "workspace", "didChangeWatchedFiles", "dynamicRegistration"]
-            )?
-                && capability(
-                    params,
-                    ["capabilities", "workspace", "didChangeWatchedFiles", "relativePatternSupport"]
-                )?;
-            self.token_refresh = capability(
-                params,
-                ["capabilities", "workspace", "semanticTokens", "refreshSupport"]
-            )?;
-            self.hint_refresh = capability(
-                params,
-                ["capabilities", "workspace", "inlayHint", "refreshSupport"]
-            )?;
-            if object_capability(params, ["capabilities", "textDocument", "foldingRange"])? {
-                let client = params.get("capabilities")?.get("textDocument")?;
-                self.folding_options = client.get("foldingRange")?;
-            }
-            if object_capability(params, ["capabilities", "textDocument", "hover"])? {
-                let hover = params.get("capabilities")?.get("textDocument")?.get("hover")?;
-                if hover.has("contentFormat")? {
-                    let formats = hover.get("contentFormat")?;
-                    for index in 0..formats.length()? {
-                        let format = formats.at(index)?;
-                        if format.as_str()? == "markdown" {
-                            self.hover_markdown = true;
-                            break;
-                        }
-                        if format.as_str()? == "plaintext" => break;
-                    }
-                }
-            }
-            var capabilities = JSONValue::object();
-            var synchronization = JSONValue::object();
-            synchronization.set("openClose", &&JSONValue::boolean(true))?;
-            synchronization.set("change", &&JSONValue::integer(2))?;
-            var save = JSONValue::object();
-            save.set("includeText", &&JSONValue::boolean(false))?;
-            synchronization.set("save", &&save)?;
-            capabilities.set("textDocumentSync", &&synchronization)?;
-            var folders = JSONValue::object();
-            folders.set("supported", &&JSONValue::boolean(true))?;
-            folders.set("changeNotifications", &&JSONValue::boolean(true))?;
-            var workspace = JSONValue::object();
-            workspace.set("workspaceFolders", &&folders)?;
-            capabilities.set("workspace", &&workspace)?;
-            var commands = JSONValue::object();
-            var names = JSONValue::array();
-            names.push(&&JSONValue::string("carven.reload"))?;
-            commands.set("commands", &&names)?;
-            capabilities.set("executeCommandProvider", &&commands)?;
-            self.related_diagnostics = capability(
-                params,
-                ["capabilities", "textDocument", "publishDiagnostics", "relatedInformation"]
-            )?;
-            self.document_changes = capability(
-                params,
-                ["capabilities", "workspace", "workspaceEdit", "documentChanges"]
-            )?;
-            if capability(params, ["capabilities", "textDocument", "rename", "prepareSupport"])? {
-                var rename = JSONValue::object();
-                rename.set("prepareProvider", &&JSONValue::boolean(true))?;
-                capabilities.set("renameProvider", &&rename)?;
-            } else {
-                capabilities.set("renameProvider", &&JSONValue::boolean(true))?;
-            }
-            var signatures = JSONValue::object();
-            var signature_triggers = JSONValue::array();
-            signature_triggers.push(&&JSONValue::string("("))?;
-            signature_triggers.push(&&JSONValue::string(","))?;
-            signatures.set("triggerCharacters", &&signature_triggers)?;
-            capabilities.set("signatureHelpProvider", &&signatures)?;
-            capabilities.set(
-                "documentSymbolProvider",
-                &&JSONValue::boolean(capability(
-                    params,
-                    [
-                        "capabilities",
-                        "textDocument",
-                        "documentSymbol",
-                        "hierarchicalDocumentSymbolSupport"
-                    ]
-                )?)
-            )?;
-            capabilities.set("workspaceSymbolProvider", &&JSONValue::boolean(true))?;
-            capabilities.set("semanticTokensProvider", &&semantic_provider()?)?;
-            capabilities.set("inlayHintProvider", &&JSONValue::boolean(true))?;
-            capabilities.set("documentHighlightProvider", &&JSONValue::boolean(true))?;
-            capabilities.set("foldingRangeProvider", &&JSONValue::boolean(true))?;
-            capabilities.set("callHierarchyProvider", &&JSONValue::boolean(true))?;
-            capabilities.set("documentFormattingProvider", &&JSONValue::boolean(true))?;
-            self.quick_fixes = object_capability(
-                params,
-                ["capabilities", "textDocument", "codeAction", "codeActionLiteralSupport"]
-            )?;
-            if self.quick_fixes {
-                var action_kinds = JSONValue::array();
-                action_kinds.push(&&JSONValue::string("quickfix"))?;
-                action_kinds.push(&&JSONValue::string("source.organizeImports"))?;
-                var actions = JSONValue::object();
-                actions.set("codeActionKinds", &&action_kinds)?;
-                actions.set("resolveProvider", &&JSONValue::boolean(false))?;
-                capabilities.set("codeActionProvider", &&actions)?;
-            }
-            capabilities.set("hoverProvider", &&JSONValue::boolean(true))?;
-            capabilities.set("definitionProvider", &&JSONValue::boolean(true))?;
-            capabilities.set("referencesProvider", &&JSONValue::boolean(true))?;
-            var completion = JSONValue::object();
-            var triggers = JSONValue::array();
-            triggers.push(&&JSONValue::string("."))?;
-            triggers.push(&&JSONValue::string(":"))?;
-            completion.set("triggerCharacters", &&triggers)?;
-            capabilities.set("completionProvider", &&completion)?;
-            capabilities.set("positionEncoding", &&JSONValue::string("utf-16"))?;
-            var result = JSONValue::object();
-            result.set("capabilities", &&capabilities)?;
-            self.outbox.reply(id, result)?;
-            self.initialized = true;
-            return false;
-        }
-        if method == "initialize" || self.shutdown {
-            if requested => self.outbox.reject(id, -32600, "Invalid lifecycle request")?;
-            return false;
-        }
-        if !self.initialized {
-            if requested => self.outbox.reject(id, -32002, "Server is not initialized")?;
-            return false;
-        }
-        if method == "shutdown" {
-            self.shutdown = true;
-            for job in self.pending {
-                if job.query && !job.cancelled {
-                    self.outbox.reject(job.id, -32803, "Server shutting down")?;
-                }
-            }
-            for index in 0..self.active.length() {
-                if self.active[index].query && !self.active[index].cancelled {
-                    self.outbox.reject(self.active[index].id, -32803, "Server shutting down")?;
-                    self.active[index].cancelled = true;
-                }
-            }
-            self.pending.clear();
-            self.outbox.reply(id, JSONValue::null())?;
-            return false;
-        }
-        if method == "initialized" {
-            queue_workspace(&self, true)?;
-            return false;
-        }
-        if method == "workspace/didChangeWatchedFiles" || method == "textDocument/didSave" {
-            // BuildPlan source membership can depend on any project declaration.
-            queue_workspace(&self, true)?;
-            return false;
-        }
-        if method == "workspace/didChangeWorkspaceFolders" {
-            let params = message.get("params")?;
-            let event = params.get("event")?;
-            let removed = event.get("removed")?;
-            let added = event.get("added")?;
-            var roots = JSONValue::array();
-            for index in 0..self.roots.length()? {
-                let root = self.roots.at(index)?;
-                var keep = true;
-                for other in 0..removed.length()? {
-                    let folder = removed.at(other)?;
-                    if root.as_str()? == text_field(folder, "uri")? => keep = false;
-                }
-                if keep => roots.push(&&root)?;
-            }
-            for index in 0..added.length()? {
-                let folder = added.at(index)?;
-                roots.push(&&folder.get("uri")?)?;
-            }
-            self.roots = roots;
-            queue_workspace(&self, true)?;
-            return false;
-        }
-        if method == "workspace/executeCommand" {
-            let params = message.get("params")?;
-            if text_field(params, "command")? == "carven.reload" {
-                queue_workspace(&self, true)?;
-                self.outbox.reply(id, JSONValue::null())?;
-            } else {
-                self.outbox.reject(id, -32602, "Unknown command")?;
-            }
-            return false;
-        }
-        if method == "$/cancelRequest" {
-            let params = message.get("params")?;
-            let cancelled = params.get("id")?;
-            let key = cancelled.to_json()?;
-            let queued = self.pending;
-            self.pending.clear();
-            for job in queued {
-                if job.query && job.id.to_json()? == key {
-                    self.outbox.reject(cancelled, -32800, "Request cancelled")?;
-                } else {
-                    queue_job(&self, job)?;
-                }
-            }
-            for index in 0..self.active.length() {
-                if self.active[index].query
-                    && self.active[index].id.to_json()? == key
-                    && !self.active[index].cancelled {
-                    self.outbox.reject(cancelled, -32800, "Request cancelled")?;
-                    self.active[index].cancelled = true;
-                }
-            }
-            return false;
-        }
-        if method == "textDocument/didOpen" || method == "textDocument/didChange" {
-            let params = message.get("params")?;
-            let document = params.get("textDocument")?;
-            let uri = text_field(document, "uri")?;
-            let version = integer_field(document, "version")?;
-            let index = find(self, uri.as_str());
-            var text = String {};
-            if method == "textDocument/didOpen" {
-                if index != self.documents.length() => return false;
-                text = text_field(document, "text")?;
-            } else {
-                if index == self.documents.length()
-                    || version <= self.documents[index].version => return false;
-                text = self.documents[index].text;
-                let changes = params.get("contentChanges")?;
-                if changes.length()? == 0 => return false;
-                for change_index in 0..changes.length()? {
-                    let change = changes.at(change_index)?;
-                    text = apply_change(text.as_str(), change)?;
-                }
-            }
-            var request = JSONValue::object();
-            request.set("method", &&JSONValue::string("update"))?;
-            request.set("uri", &&JSONValue::string(uri.as_str()))?;
-            request.set("version", &&JSONValue::integer(version))?;
-            request.set("open", &&JSONValue::boolean(method == "textDocument/didOpen"))?;
-            request.set("text", &&JSONValue::string(text.as_str()))?;
 
-            if index == self.documents.length() {
-                self.documents.push(&&Document {
-                    uri: uri,
-                    text: text,
-                    version: version
-                });
+    private const fn input_limited(&self) throw JSONValueError =>
+        self.status(
+            "error",
+            if self.workspace.readiness() == .Resync {
+                "Reduce open input and restart the server to resynchronize editor text"
             } else {
-                self.documents[index].text = text;
-                self.documents[index].version = version;
+                "Document input exceeds its byte budget; reduce, reopen or close it"
             }
-            ++self.generation;
-            let job = Job {
-                request: request,
-                id: JSONValue::null(),
-                uri: uri,
-                text: "",
-                generation: self.generation,
-                query: false,
-                cancelled: false
+        )?;
+
+    private const fn refresh(&self) throw JSONValueError {
+        if !self.token_refresh => return;
+        self.sequence += 1;
+        var value = JSONValue::object();
+        value.set("jsonrpc", JSONValue::string("2.0"))?;
+        value.set("id", JSONValue::string(f"carven-tokens-{self.sequence}"))?;
+        value.set("method", JSONValue::string("workspace/semanticTokens/refresh"))?;
+        self.outbox.send(value)?;
+    }
+
+    private const fn abort_unneeded(&self) throw JSONValueError {
+        let transition: (ActiveWork, bool) = match self.active {
+            .Idle => (ActiveWork::Idle, false),
+            .Project(job, root, cancelled) => {
+                let abort = !cancelled && (self.shutdown || self.project_jobs.contains(root));
+                (ActiveWork::Project(job, root, cancelled || abort), abort)
+            },
+            .Observation(job, snapshot, path, query, cancelled) => {
+                var required = false;
+                for demand in self.demands {
+                    if demand.snapshot == snapshot && demand.path == path {
+                        if !shares_query(demand.kind, query) => continue;
+                        required = true;
+                        break;
+                    }
+                }
+                let abort = !cancelled && !required;
+                (ActiveWork::Observation(job, snapshot, path, query, cancelled || abort), abort)
+            },
+            .Interactive(job, snapshot, subscribers, cancelled) => {
+                var required = false;
+                for demand in self.demands {
+                    if demand.snapshot == snapshot && includes(subscribers, demand)? =>
+                        required = true;
+                }
+                let abort = !cancelled && !required;
+                (ActiveWork::Interactive(job, snapshot, subscribers, cancelled || abort), abort)
+            },
+        };
+        let (next, abort) = &&transition;
+        self.active = &&next;
+        if abort => self.controls.push(.Job(message("abort")?));
+        match self.diagnostic {
+            .Found(&work) if !work.cancelled
+                && (self.shutdown
+                    || work.snapshot != self.workspace.snapshot()
+                    || !self.project_jobs.is_empty()) => {
+                work.cancelled = true;
+                self.controls.push(.Diagnostic(message("abort")?));
+            },
+            _ => {},
+        }
+    }
+
+    private const fn diagnostic_bytes(self) -> usize =>
+        match self.diagnostic {
+            .Found(work) => work.bytes,
+            .Missing => 0usize
+        };
+
+    private const fn invalidate_demands(&self) throw JSONValueError {
+        for demand in self.demands {
+            self.outbox.reject(demand.id, -32801, "Content modified")?;
+        }
+        self.demands.clear();
+        self.pending_bytes = 0;
+        self.abort_unneeded()?;
+        self.refresh()?;
+    }
+
+    private const fn refresh_projects(&self, roots: [String]) throw JSONValueError {
+        for root in roots {
+            if !self.project_jobs.contains(root) => self.project_jobs.push(root);
+        }
+        self.abort_unneeded()?;
+        self.status(
+            if roots.is_empty() { "ready" } else { "loading" },
+            if roots.is_empty() {
+                "Standalone editor input accepted"
+            } else {
+                "Reading the declared project plan"
+            }
+        )?;
+    }
+
+    private const fn document_project(self, path: str) -> String =>
+        try {
+            nested_project(path, self.folders)?
+        } catch {
+            FileError(_) => String {}
+        };
+
+    private const fn open_project(&self, path: str) throw JSONValueError {
+        let owner = self.document_project(path);
+        if owner.is_empty() || self.roots.contains(owner) => return;
+        self.roots.push(owner);
+        self.refresh_projects([owner])?;
+    }
+
+    // On close or a manifest boundary change, retire unreferenced plans and watches.
+    private const fn sync_projects(&self) throw JSONValueError {
+        var roots: Vector<String> = [];
+        for folder in self.folders {
+            let root = try {
+                project_root(folder)?
+            } catch {
+                FileError(_) => folder
             };
-            queue_job(&self, job)?;
+            if !roots.contains(root) => roots.push(root);
+        }
+        for path in self.workspace.open_paths() {
+            let owner = self.document_project(path);
+            if !owner.is_empty() && !roots.contains(owner) => roots.push(owner);
+        }
+        for prior in self.roots {
+            if roots.contains(prior) => continue;
+            self.workspace.forget_project(prior);
+            self.watches.forget(&self.outbox, prior)?;
+        }
+        var index = 0usize;
+        while index < self.project_jobs.length() {
+            if roots.contains(self.project_jobs[index]) => index += 1;
+            else => self.project_jobs.remove(index);
+        }
+        var added: Vector<String> = [];
+        for root in roots {
+            if !self.roots.contains(root) => added.push(root);
+        }
+        self.roots = &&roots;
+        if !added.is_empty() => self.refresh_projects(added)?;
+    }
+
+    private const fn watched_files(&self, params: JSONValue) throw JSONValueError {
+        var affected: Vector<String> = [];
+        var changed = false;
+        var boundaries = false;
+        for item in params.elements_at("changes")? {
+            match watched_input(item)? {
+                .Missing => {},
+                .Found(path) => {
+                    changed = true;
+                    if path.kind != .Changed && filename(path.spelling) == "build.cv" =>
+                        boundaries = true;
+                    for root in self.roots {
+                        if !affected.contains(root)
+                            && self.workspace.project_affected(root, path) =>
+                            affected.push(root);
+                    }
+                },
+            }
+        }
+        if changed {
+            self.workspace.changed_files();
+            self.invalidate_demands()?;
+        }
+        if !affected.is_empty() => self.refresh_projects(affected)?;
+        if boundaries => self.sync_projects()?;
+    }
+
+    private const fn add_root(&self, uri: str) throw WorkspaceInputError {
+        let folder = file_path(uri)?;
+        if !self.folders.contains(folder) => self.folders.push(folder);
+    }
+
+    private const fn initialize(
+        &self,
+        id: JSONValue,
+        params: JSONValue
+    ) throw JSONValueError + WorkspaceInputError {
+        if params.has("workspaceFolders")? {
+            let folders = params.get("workspaceFolders")?;
+            if folders.kind() == .Array {
+                for folder in folders.elements()? {
+                    self.add_root(text(folder, "uri")?)?;
+                }
+            }
+        }
+        if self.folders.is_empty() && params.has("rootUri")? {
+            let uri = params.get("rootUri")?;
+            if uri.kind() == .String => self.add_root(uri.as_str()?)?;
+        }
+        if params.has("initializationOptions")? {
+            let options = params.get("initializationOptions")?;
+            if options.kind() == .Object {
+                if options.has("target")? => self.target = text(options, "target")?;
+                if options.has("projectStatus")? =>
+                    self.project_status = options.get_bool("projectStatus")?;
+            }
+        }
+        if params.has("capabilities")? {
+            let capabilities = params.get("capabilities")?;
+            if capabilities.has("textDocument")? {
+                let document = capabilities.get("textDocument")?;
+                if document.has("documentSymbol")? {
+                    let symbols = document.get("documentSymbol")?;
+                    if symbols.has("hierarchicalDocumentSymbolSupport")? =>
+                        self.hierarchical_symbols = symbols.get_bool(
+                            "hierarchicalDocumentSymbolSupport"
+                        )?;
+                }
+                if document.has("publishDiagnostics")? {
+                    let diagnostics = document.get("publishDiagnostics")?;
+                    if diagnostics.has("versionSupport")? =>
+                        self.versioned_diagnostics = diagnostics.get_bool("versionSupport")?;
+                }
+                if document.has("hover")? {
+                    let hover = document.get("hover")?;
+                    if hover.has("contentFormat")? {
+                        for format in hover.elements_at("contentFormat")? {
+                            if format.as_str()? == "markdown" => self.hover_markdown = true;
+                        }
+                    }
+                }
+            }
+            if capabilities.has("workspace")? {
+                let workspace = capabilities.get("workspace")?;
+                if workspace.has("workspaceEdit")? {
+                    let edits = workspace.get("workspaceEdit")?;
+                    self.document_changes = edits.has("documentChanges")?
+                        && edits.get_bool("documentChanges")?;
+                }
+                if workspace.has("didChangeWatchedFiles")? {
+                    let watches = workspace.get("didChangeWatchedFiles")?;
+                    if watches.has("dynamicRegistration")? {
+                        self.dynamic_watches = watches.get_bool("dynamicRegistration")?;
+                    }
+                    if watches.has("relativePatternSupport")? {
+                        self.relative_watches = watches.get_bool("relativePatternSupport")?;
+                    }
+                }
+                if workspace.has("semanticTokens")? {
+                    let tokens = workspace.get("semanticTokens")?;
+                    if tokens.has("refreshSupport")? =>
+                        self.token_refresh = tokens.get_bool("refreshSupport")?;
+                }
+            }
+        }
+
+        self.outbox.reply(id, initialization_result(semantic_provider()?, self.document_changes)?)?;
+        self.initialized = true;
+    }
+
+    private const fn open(&self, value: JSONValue) throw JSONValueError + WorkspaceInputError {
+        let uri = text(value, "uri")?;
+        let document = Document {
+            uri: uri,
+            path: file_path(uri)?,
+            text: text(value, "text")?,
+            version: value.get_i64("version")?,
+            ...
+        };
+        if !self.workspace.newer(uri, document.version) => return;
+        let path = document.path;
+        let identity = DocumentIdentity {
+            uri: uri,
+            path: path,
+            version: document.version
+        };
+        match self.workspace.update(&&document, self.inflight_bytes + self.diagnostic_bytes()) {
+            .Changed => {
+                self.invalidate_demands()?;
+                self.open_project(path)?;
+                self.input_ready(path)?;
+            },
+            .Unchanged => {},
+            .Limited => {
+                self.invalidate_demands()?;
+                self.input_limited()?;
+                publish_diagnostics(&self.outbox, identity, [], self.versioned_diagnostics)?;
+            },
+        }
+    }
+
+    private const fn change(&self, params: JSONValue) throw JSONValueError + ProtocolError {
+        let value = params.get("textDocument")?;
+        let uri = text(value, "uri")?;
+        let version = value.get_i64("version")?;
+        let changes = params.get("contentChanges")?;
+        var document = Document {};
+        match prepare_edit(self.workspace, uri, version, changes, &document)? {
+            .Ignored => return,
+            .FullRequired => {
+                self.status(
+                    "error",
+                    "A full document update is required after its input budget was exceeded"
+                )?;
+                return;
+            },
+            .Ready => {},
+        }
+        let path = document.path;
+        let identity = DocumentIdentity {
+            uri: uri,
+            path: path,
+            version: version
+        };
+        match self.workspace.edit(&&document, self.inflight_bytes + self.diagnostic_bytes()) {
+            .Changed => {
+                self.invalidate_demands()?;
+                self.input_ready(path)?;
+            },
+            .Unchanged => {},
+            .Limited => {
+                self.invalidate_demands()?;
+                self.input_limited()?;
+                publish_diagnostics(&self.outbox, identity, [], self.versioned_diagnostics)?;
+            },
+        }
+    }
+
+    private const fn ready_for_query(&self, id: JSONValue) -> bool throw JSONValueError {
+        match self.workspace.readiness() {
+            .Ready => {},
+            .Conflict => {
+                self.outbox.reject(
+                    id,
+                    -32803,
+                    "Open URIs contain different text for the same source file"
+                )?;
+                return false;
+            },
+            .Limited => {
+                self.outbox.reject(id, -32803, "Workspace input exceeds its byte budget")?;
+                return false;
+            },
+            .Resync => {
+                self.outbox.reject(
+                    id,
+                    -32803,
+                    "Reduce open input and restart the server to resynchronize editor text"
+                )?;
+                return false;
+            },
+        }
+        return true;
+    }
+
+    private const fn enqueue(
+        &self,
+        id: JSONValue,
+        params: JSONValue,
+        method: DocumentMethod
+    ) throw JSONValueError + ProtocolError {
+        if !self.document_changes && (method == .Rename || method == .PrepareRename) {
+            self.outbox.reject(id, -32803, "Rename requires versioned document changes")?;
+            return;
+        }
+        let uri = text(params.get("textDocument")?, "uri")?;
+        match document_query(&self.outbox, self.workspace, id, uri, params, method)? {
+            .Missing => {},
+            .Found((path, kind)) => self.submit(id, uri, path, kind)?,
+        }
+    }
+
+    private const fn submit(
+        &self,
+        id: JSONValue,
+        uri: String,
+        path: String,
+        kind: Query
+    ) throw JSONValueError {
+        let bytes = id.to_json()?.byte_length()
+        + uri.byte_length()
+        + path.byte_length()
+        + match kind {
+            .Workspace(name) | .Rename(_, .Found(name)) => name.byte_length(),
+            _ => 0usize
+        } + 128;
+        let keep = self.pinned_observation();
+        if !self.workspace.admit(
+            bytes,
+            self.pending_bytes + self.inflight_bytes + self.diagnostic_bytes(),
+            keep
+        ) {
+            self.outbox.reject(id, -32803, "Workspace request budget exhausted")?;
+            return;
+        }
+        self.pending_bytes += bytes;
+        self.demands.push({
+            id: id,
+            uri: uri,
+            path: path,
+            snapshot: self.workspace.snapshot(),
+            kind: kind,
+            bytes: bytes,
+            state: .Pending,
+        });
+        self.abort_unneeded()?;
+    }
+
+    private const fn search_request(self, name: str) -> JSONValue throw JSONValueError {
+        var folders = JSONValue::array();
+        var scope = SourceScope {};
+        for folder in self.folders {
+            folders.push(JSONValue::string(folder))?;
+        }
+        for root in self.roots {
+            if self.folders.is_empty() => folders.push(JSONValue::string(root))?;
+            match self.workspace.project(root) {
+                .Declared(project) if project.model.has("targets")? => include_plan(
+                    &scope,
+                    root,
+                    project.model
+                )?,
+                _ => {},
+            }
+        }
+        var exclude = JSONValue::array();
+        for path in scope.excluded {
+            exclude.push(JSONValue::string(path))?;
+        }
+        var inputs = JSONValue::array();
+        for path in scope.explicit {
+            inputs.push(JSONValue::string(path))?;
+        }
+        var query = JSONValue::object();
+        query.set("kind", JSONValue::string(query_spelling(.Workspace)))?;
+        query.set("name", JSONValue::string(name))?;
+        query.set("folders", &&folders)?;
+        query.set("exclude", &&exclude)?;
+        query.set("explicit", &&inputs)?;
+        return self.workspace.analysis_request("", "", self.sdk, JSONValue::null(), &&query)?;
+    }
+
+    private const fn cancel_request(&self, id: JSONValue) throw JSONValueError {
+        for index in 0..self.demands.length() {
+            if !same_id(self.demands[index].id, id)? => continue;
+            self.outbox.reject(id, -32800, "Request cancelled")?;
+            self.pending_bytes -= self.demands[index].bytes;
+            self.demands.remove(index);
+            self.abort_unneeded()?;
+            return;
+        }
+    }
+
+    const fn handle(
+        &self,
+        value: JSONValue
+    ) -> bool throw JSONValueError + ProtocolError + WorkspaceInputError {
+        if !value.has("method")? {
+            if self.dynamic_watches && !self.shutdown {
+                let reply = self.watches.response(&self.outbox, value)?;
+                if !reply.refresh.is_empty() {
+                    self.watches.project(
+                        &self.outbox,
+                        reply.refresh,
+                        self.workspace.project_watch(reply.refresh),
+                        self.relative_watches
+                    )?;
+                }
+                if reply.declined {
+                    self.status("error", "The client declined a file watch registration")?;
+                }
+            }
             return false;
         }
-        if method == "textDocument/didClose" {
-            let params = message.get("params")?;
-            let document = params.get("textDocument")?;
-            let uri = text_field(document, "uri")?;
-            let index = find(self, uri.as_str());
-            if index == self.documents.length() => return false;
-            var request = JSONValue::object();
-            request.set("method", &&JSONValue::string("close"))?;
-            request.set("uri", &&JSONValue::string(uri.as_str()))?;
-            ++self.generation;
-            self.pending.push(&&Job {
-                request: request,
-                id: JSONValue::null(),
-                uri: uri,
-                text: "",
-                generation: self.generation,
-                query: false,
-                cancelled: false
-            });
-            self.documents.remove(index);
-            for published in 0..self.published.length() {
-                if self.published[published] == uri {
-                    self.published.remove(published);
+        let method = parse_method(text(value, "method")?);
+        let id = if value.has("id")? { value.get("id")? } else { JSONValue::null() };
+        let params = if value.has("params")? { value.get("params")? } else { JSONValue::object() };
+        match method {
+            .Exit => return true,
+            .Initialize => {
+                if self.initialized => self.outbox.reject(id, -32600, "Already initialized")?;
+                else => self.initialize(id, params)?;
+                return false;
+            },
+            _ => {},
+        }
+        if !self.initialized || self.shutdown {
+            if id.kind() != .Null => self.outbox.reject(id, -32002, "Server is not ready")?;
+            return false;
+        }
+        match method {
+            .WorkspaceSymbols | .Document(_) if !self.ready_for_query(id)? => return false,
+            _ => {},
+        }
+        match method {
+            .Initialized => {
+                self.sync_projects()?;
+                if self.roots.is_empty() =>
+                    self.status("ready", "Standalone editor input accepted")?;
+                if self.dynamic_watches =>
+                    self.watches.sources(&self.outbox, self.roots, self.relative_watches)?;
+            },
+            .Open => self.open(params.get("textDocument")?)?,
+            .Change => self.change(params)?,
+            .Close => {
+                let uri = text(params.get("textDocument")?, "uri")?;
+                let opened = !self.workspace.document(uri).is_empty();
+                self.workspace.close(uri);
+                self.sync_projects()?;
+                self.invalidate_demands()?;
+                if opened => publish_diagnostics(
+                    &self.outbox,
+                    {
+                        uri: uri,
+                        ...
+                    },
+                    [],
+                    false
+                )?;
+                self.input_ready(file_path(uri)?)?;
+            },
+            .Watch => self.watched_files(params)?,
+            .WorkspaceSymbols => self.submit(id, "", "", .Workspace(text(params, "query")?))?,
+            .Document(query) => self.enqueue(id, params, query)?,
+            .Cancel => self.cancel_request(params.get("id")?)?,
+            .Execute => {
+                if text(params, "command")? == "carven.reload" {
+                    self.sync_projects()?;
+                    self.workspace.changed_files();
+                    self.invalidate_demands()?;
+                    let roots = self.roots;
+                    self.refresh_projects(roots)?;
+                    self.outbox.reply(id, JSONValue::null())?;
+                } else {
+                    self.outbox.reject(id, -32601, "Unknown command")?;
+                }
+            },
+            .Shutdown => {
+                self.shutdown = true;
+                for demand in self.demands {
+                    self.outbox.reject(demand.id, -32800, "Server shutting down")?;
+                }
+                self.demands.clear();
+                self.pending_bytes = 0;
+                self.project_jobs.clear();
+                self.abort_unneeded()?;
+                self.outbox.reply(id, JSONValue::null())?;
+            },
+            .Unknown => {
+                if id.kind() != .Null =>
+                    self.outbox.reject(id, -32601, "Method not supported by this server")?;
+            },
+            .SetTrace | .Exit | .Initialize => {},
+        }
+        return false;
+    }
+
+    const fn reject_message(&self, id: JSONValue, code: i64, detail: str) throw JSONValueError =>
+        self.outbox.reject(id, code, detail)?;
+
+    private const fn serve_cached(&self) -> bool throw JSONValueError + ProtocolError {
+        for index in 0..self.demands.length() {
+            let demand = self.demands[index];
+            let cached = self.workspace.cached(demand.path);
+            match demand.state {
+                .Failed(reason) => self.outbox.reject(demand.id, -32803, reason)?,
+                .DeclarationOnly(reason) => {
+                    if cached.is_empty() => self.outbox.reject(demand.id, -32803, reason)?;
+                    else => answer(
+                        &self.outbox,
+                        self.workspace,
+                        demand,
+                        cached[0].value,
+                        self.hover_markdown
+                    )?;
+                },
+                .Pending => {
+                    match demand.kind {
+                        .Completion(_, _) | .Symbols | .Workspace(_) | .Rename(_, _) => continue,
+                        _ => {},
+                    }
+                    if cached.is_empty() => continue;
+                    let waiting = match demand.kind {
+                        .Hover(at) =>
+                            cached[0].value.state != .Limited && needs_type(cached[0].value, at),
+                        .Definition(at) =>
+                            !angle_header(cached[0].value, at).is_empty()
+                            || (cached[0].value.state != .Limited
+                                && needs_member(cached[0].value, at)),
+                        .References(at, _) => needs_project_references(cached[0].value, at),
+                        _ => false,
+                    };
+                    if waiting => continue;
+                    answer(
+                        &self.outbox,
+                        self.workspace,
+                        demand,
+                        cached[0].value,
+                        self.hover_markdown
+                    )?;
+                },
+            }
+            self.pending_bytes -= demand.bytes;
+            self.demands.remove(index);
+            return true;
+        }
+        return false;
+    }
+
+    private const fn analysis_job(
+        &self,
+        &&request: JSONValue,
+        keep: str
+    ) -> Lookup<(JSONValue, usize)> throw JSONValueError {
+        var job = message("observe")?;
+        self.sequence += 1;
+        job.set("job", JSONValue::unsigned_integer(self.sequence))?;
+        // The envelope already has its braces. Charge the additional member and its value.
+        let frame = job.to_json()?.byte_length() + ",\"request\":".byte_length()
+        + request.to_json()?.byte_length();
+        let limit = self.workspace.budget().input_bytes;
+        var bytes = frame + limit;
+        let reserved = self.pending_bytes + self.diagnostic_bytes();
+        if !self.workspace.admit(bytes, reserved, keep) => return .Missing;
+        var input = &&request;
+        let query = input.get("query")?;
+        let kind = parse_query_kind(query.get_str("kind")?);
+        if kind == .Completion || kind == .Type {
+            let evidence = self.workspace.array_extents(input.get_str("path")?);
+            if !evidence.is_empty() {
+                let value = JSONValue::string(evidence);
+                let extra = value.to_json()?.byte_length() + ",\"array_extents\":".byte_length();
+                if frame <= limit
+                    && extra <= limit - frame
+                    && self.workspace.fits(bytes + extra, reserved)
+                {
+                    input.set("array_extents", &&value)?;
+                    bytes += extra;
+                }
+            }
+        }
+        job.set("request", &&input)?;
+        return .Found((&&job, bytes));
+    }
+
+    private const fn interactive_job(
+        &self,
+        index: usize,
+        &&request: JSONValue
+    ) -> Dispatch throw JSONValueError {
+        match self.analysis_job(&&request, "")? {
+            .Found((job, bytes)) => {
+                self.inflight_bytes = bytes;
+                let demand = self.demands[index];
+                let subscribers: Subscribers = match demand.kind {
+                    .Symbols => .Symbols(demand.uri),
+                    _ => .Request(demand.id),
+                };
+                self.active = .Interactive(self.sequence, demand.snapshot, &&subscribers, false);
+                return .Job(job);
+            },
+            .Missing => {
+                if self.diagnostic_bytes() != 0 => return .Idle;
+                self.demands[index].state = .Failed("Workspace request budget exhausted");
+                return .Output;
+            },
+        }
+    }
+
+    private const fn diagnostic_job(&self) -> Dispatch throw JSONValueError {
+        if self.diagnostic_bytes() != 0 => return .Idle;
+        var document = DocumentIdentity {};
+        match self.workspace.pending_diagnostics() {
+            .Found(pending) => { document = pending; },
+            .Missing => return .Idle,
+        }
+        let snapshot = self.workspace.snapshot();
+        match analysis_context(self.workspace, document.path, self.sdk, self.roots, self.target)? {
+            .Ready(root, configuration) => {
+                let request = self.workspace.diagnostic_request(
+                    document.path,
+                    root,
+                    self.sdk,
+                    configuration
+                )?;
+                match self.analysis_job(&&request, "")? {
+                    .Found((job, bytes)) => {
+                        self.diagnostic = .Found({
+                            job: self.sequence,
+                            snapshot: snapshot,
+                            document: document,
+                            bytes: bytes,
+                            ...
+                        });
+                        return .Diagnostic(job);
+                    },
+                    .Missing => {},
+                }
+            },
+            .Unavailable(_) => {},
+        }
+        self.workspace.complete_diagnostics(document, snapshot, .Missing, self.pending_bytes);
+        publish_diagnostics(&self.outbox, document, [], self.versioned_diagnostics)?;
+        return .Output;
+    }
+
+    private const fn cached_angle_header(self, path: str, offset: usize) -> String {
+        let cached = self.workspace.cached(path);
+        return if cached.is_empty() { "" } else { angle_header(cached[0].value, offset) };
+    }
+
+    const fn next_job(&self) -> Dispatch throw JSONValueError + ProtocolError {
+        if !self.controls.is_empty() {
+            return self.controls.remove(0);
+        }
+        if self.shutdown => return .Idle;
+        // A targeted type request does not block already available binding facts.
+        if self.serve_cached()? => return .Output;
+        match self.active {
+            .Idle => {},
+            _ => return .Idle
+        }
+        if !self.project_jobs.is_empty() {
+            if self.diagnostic_bytes() != 0 => return .Idle;
+            let root = self.project_jobs[0];
+            self.project_jobs.remove(0);
+            self.sequence += 1;
+            self.inflight_bytes = self.workspace.budget().input_bytes;
+            if !self.workspace.admit(self.inflight_bytes, self.pending_bytes, "") {
+                self.inflight_bytes = 0;
+                self.status("error", "Project query exceeds the workspace byte budget")?;
+                return .Output;
+            }
+            self.active = .Project(self.sequence, root, false);
+            var job = message("project")?;
+            job.set("job", JSONValue::unsigned_integer(self.sequence))?;
+            job.set("root", JSONValue::string(root))?;
+            return .Job(job);
+        }
+
+        while !self.demands.is_empty() {
+            var index = 0usize;
+            for i in 0..self.demands.length() {
+                if !automatic(self.demands[i].kind) {
+                    index = i;
                     break;
                 }
             }
-            var notification = JSONValue::object();
-            var cleared = JSONValue::object();
-            cleared.set("uri", &&JSONValue::string(uri.as_str()))?;
-            cleared.set("diagnostics", &&JSONValue::array())?;
-            notification.set("jsonrpc", &&JSONValue::string("2.0"))?;
-            notification.set("method", &&JSONValue::string("textDocument/publishDiagnostics"))?;
-            notification.set("params", &&cleared)?;
-            self.outbox.send(notification)?;
-            return false;
-        }
-        if method == "textDocument/formatting" || method == "textDocument/codeAction" {
-            if method == "textDocument/codeAction" && !self.quick_fixes {
-                self.outbox.reject(id, -32601, "Code action literals are required")?;
-                return false;
+            let demand = self.demands[index];
+            match demand.kind {
+                .Workspace(name) => {
+                    let request = self.search_request(name)?;
+                    return self.interactive_job(index, &&request)?;
+                },
+                .Symbols => {
+                    let request = symbol_request(
+                        self.workspace,
+                        demand.uri,
+                        self.hierarchical_symbols
+                    )?;
+                    return self.interactive_job(index, &&request)?;
+                },
+                _ => {},
             }
-            let params = message.get("params")?;
-            let uri = text_field(params.get("textDocument")?, "uri")?;
-            let index = find(self, uri.as_str());
-            if index == self.documents.length() {
-                self.outbox.reply(id, JSONValue::array())?;
-                return false;
+            var root = String {};
+            var configuration = JSONValue::null();
+            match analysis_context(
+                self.workspace,
+                demand.path,
+                self.sdk,
+                self.roots,
+                self.target
+            )? {
+                .Ready(directory, options) => {
+                    root = directory;
+                    configuration = options;
+                },
+                .Unavailable(error) => {
+                    self.outbox.reject(demand.id, -32803, error)?;
+                    self.pending_bytes -= demand.bytes;
+                    self.demands.remove(index);
+                    return .Output;
+                },
             }
-            var request = JSONValue::object();
-            request.set(
-                "method",
-                &&JSONValue::string(
-                    if method == "textDocument/formatting" { "formatting" } else { "codeActions" }
-                )
+            match demand.kind {
+                .Rename(at, replacement) => {
+                    var query = JSONValue::object();
+                    let kind = match replacement {
+                        .Missing => query_spelling(.PrepareRename),
+                        .Found(name) => {
+                            query.set("new_name", JSONValue::string(name))?;
+                            query_spelling(.Rename)
+                        },
+                    };
+                    query.set("kind", JSONValue::string(kind))?;
+                    query.set("offset", JSONValue::unsigned_integer(at as u64))?;
+                    let request = self.workspace.analysis_request(
+                        demand.path,
+                        root,
+                        self.sdk,
+                        JSONValue::null(),
+                        &&query
+                    )?;
+                    return self.interactive_job(index, &&request)?;
+                },
+                .References(at, include) if !self.workspace.cached(demand.path).is_empty() => {
+                    let request = references_request(
+                        self.workspace,
+                        demand.path,
+                        root,
+                        self.sdk,
+                        configuration,
+                        at,
+                        include
+                    )?;
+                    return self.interactive_job(index, &&request)?;
+                },
+                .Definition(at) => {
+                    let header = self.cached_angle_header(demand.path, at);
+                    if !header.is_empty() {
+                        var query = JSONValue::object();
+                        query.set("kind", JSONValue::string(query_spelling(.Header)))?;
+                        query.set("header", JSONValue::string(header))?;
+                        query.set("toolchain", JSONValue::string(self.sdk))?;
+                        var request = JSONValue::object();
+                        request.set("path", JSONValue::string(demand.path))?;
+                        request.set("root", JSONValue::string(root))?;
+                        request.set("snapshot", JSONValue::unsigned_integer(demand.snapshot))?;
+                        request.set("configuration", &&configuration)?;
+                        request.set("query", &&query)?;
+                        request.set(
+                            "input_bytes",
+                            JSONValue::unsigned_integer(self.workspace.budget().input_bytes as u64)
+                        )?;
+                        return self.interactive_job(index, &&request)?;
+                    }
+                },
+                .Completion(at, signature) => {
+                    var query = JSONValue::object();
+                    query.set("kind", JSONValue::string(query_spelling(.Completion)))?;
+                    if signature => query.set("signature", JSONValue::boolean(true))?;
+                    query.set("offset", JSONValue::unsigned_integer(at as u64))?;
+                    let request = self.workspace.analysis_request(
+                        demand.path,
+                        root,
+                        self.sdk,
+                        configuration,
+                        &&query
+                    )?;
+                    return self.interactive_job(index, &&request)?;
+                },
+                _ => {},
+            }
+            let query = match demand.kind {
+                .Hover(at) | .Definition(at) if !self.workspace.cached(demand.path).is_empty() =>
+                    ObservationQuery::TypeAt(at),
+                _ => .Bindings,
+            };
+            let request = self.workspace.observation_request(
+                demand.path,
+                root,
+                self.sdk,
+                configuration,
+                query
             )?;
-            request.set("uri", &&JSONValue::string(uri.as_str()))?;
-            if method == "textDocument/codeAction" {
-                let context = params.get("context")?;
-                var quick_fix = true;
-                var organize = false;
-                if context.has("only")? {
-                    quick_fix = false;
-                    let only = context.get("only")?;
-                    for item in 0..only.length()? {
-                        let kind = only.at(item)?;
-                        if kind.as_str()? == "" || kind.as_str()? == "quickfix" {
-                            quick_fix = true;
-                        }
-                        if kind.as_str()? == ""
-                            || kind.as_str()? == "source"
-                            || kind.as_str()? == "source.organizeImports" {
-                            organize = true;
-                        }
+            let keep = match query {
+                .TypeAt(_) => demand.path,
+                .Bindings => String {}
+            };
+            var job = JSONValue::null();
+            match self.analysis_job(&&request, keep)? {
+                .Found((candidate, bytes)) => {
+                    job = candidate;
+                    self.inflight_bytes = bytes;
+                },
+                .Missing => {
+                    if self.diagnostic_bytes() != 0 => return .Idle;
+                    match query {
+                        .TypeAt(_) => {
+                            self.demands[index].state = .DeclarationOnly(
+                                "Workspace type-query budget exhausted"
+                            );
+                        },
+                        .Bindings => {
+                            self.outbox.reject(
+                                demand.id,
+                                -32803,
+                                "Workspace snapshot budget exhausted"
+                            )?;
+                            self.pending_bytes -= demand.bytes;
+                            self.demands.remove(index);
+                        },
+                    }
+                    return .Output;
+                },
+            }
+            self.active = .Observation(self.sequence, demand.snapshot, demand.path, query, false);
+            return .Job(job);
+        }
+        return self.diagnostic_job()?;
+    }
+
+    private const fn finish_diagnostics(
+        &self,
+        work: DiagnosticWork,
+        event: JSONValue
+    ) throw JSONValueError + ProtocolError {
+        let snapshot = work.snapshot;
+        let document = work.document;
+        if work.cancelled || self.shutdown || snapshot != self.workspace.snapshot() => return;
+        let state = text(event, "state")?;
+        let result = event.get("result")?;
+        var issues: [JSONValue] = [];
+        var proof: Lookup<Vector<String>> = .Missing;
+        if state == "complete" {
+            if result.get_u64("snapshot")? != snapshot
+                || result.get_str("path")? != document.path =>
+                throw ProtocolError::Analyzer;
+            issues = result.elements_at("issues")?;
+            proof = diagnostic_overlays(result)?;
+        }
+        if !self.workspace.complete_diagnostics(
+            document,
+            snapshot,
+            &&proof,
+            self.pending_bytes + self.inflight_bytes
+        ) =>
+            return;
+        publish_diagnostics(&self.outbox, document, issues, self.versioned_diagnostics)?;
+        if state == "complete" {
+            try {
+                let previews = constant_previews(result)?;
+                let bytes = previews.1;
+                let extents = if result.has("array_extents")? { result.get_string(
+                        "array_extents"
+                    )? } else { String {} };
+                self.workspace.retain_facts(
+                    document,
+                    snapshot,
+                    (&&previews).0,
+                    bytes,
+                    &&extents,
+                    self.pending_bytes + self.inflight_bytes
+                );
+            } catch {
+                JSONValueError(_) => {},
+            }
+        }
+    }
+
+    const fn complete(&self, event: JSONValue) throw JSONValueError + ProtocolError {
+        let id = event.get_u64("job")?;
+        let diagnostic = match self.diagnostic {
+            .Found(work) => id == work.job,
+            .Missing => false,
+        };
+        if diagnostic {
+            let completed = self.diagnostic;
+            self.diagnostic = .Missing;
+            match completed {
+                .Found(work) => self.finish_diagnostics(work, event)?,
+                .Missing => {},
+            }
+            return;
+        }
+        let active = self.active;
+        var expected = 0u64;
+        match active {
+            .Idle => return,
+            .Project(job, _, _)
+                | .Observation(job, _, _, _, _)
+                | .Interactive(job, _, _, _) => {
+                expected = job;
+            },
+        }
+        if id != expected => return;
+        self.active = .Idle;
+        self.inflight_bytes = 0;
+        if self.shutdown => return;
+        let state = text(event, "state")?;
+        let result = event.get("result")?;
+        match active {
+            .Idle => {},
+            .Interactive(_, snapshot, subscribers, cancelled) => {
+                if cancelled || snapshot != self.workspace.snapshot() => return;
+                var index = 0usize;
+                while index < self.demands.length() {
+                    let demand = self.demands[index];
+                    if demand.snapshot != snapshot || !includes(subscribers, demand)? {
+                        ++index;
+                        continue;
+                    }
+                    answer_interactive(&self.outbox, self.workspace, demand, state, result)?;
+                    self.pending_bytes -= demand.bytes;
+                    self.demands.remove(index);
+                }
+            },
+            .Project(_, root, cancelled) => {
+                if cancelled || !self.roots.contains(root) => return;
+                let watch = project_dependencies(result, root)?;
+                let model = if state == "complete" && result.has("project")? {
+                    result.get("project")?
+                } else if state == "complete" { result } else { JSONValue::null() };
+                let accepted = self.workspace.set_project(root, model, watch)?;
+                if self.dynamic_watches && accepted {
+                    self.watches.project(
+                        &self.outbox,
+                        root,
+                        self.workspace.project_watch(root),
+                        self.relative_watches
+                    )?;
+                }
+                for index in 0..self.demands.length() {
+                    self.demands[index].snapshot = self.workspace.snapshot();
+                }
+                self.refresh()?;
+                if state == "complete" {
+                    if accepted {
+                        self.status("ready", "Project input accepted")?;
+                    } else {
+                        self.status(
+                            "error",
+                            "Project declaration exceeds the workspace byte budget"
+                        )?;
+                    }
+                } else {
+                    self.status("error", "The declared project plan could not be queried")?;
+                }
+            },
+            .Observation(_, snapshot, path, query, cancelled) => {
+                if cancelled || snapshot != self.workspace.snapshot() => return;
+                var reason = match state.as_str() {
+                    "limited" => "Observation resource budget exhausted",
+                    _ => "Analysis worker unavailable",
+                };
+                if state == "complete" {
+                    if result.get_u64("snapshot")?
+                    != snapshot =>
+                        throw ProtocolError::Analyzer;
+                    let observed = observation(result)?;
+                    let publish = match query {
+                        .Bindings => true,
+                        .TypeAt(at) => observed.state != .Limited && !needs_type(observed, at),
+                    };
+                    if publish {
+                        if self.workspace.retain(
+                            snapshot,
+                            path,
+                            &&observed,
+                            self.pending_bytes + self.diagnostic_bytes()
+                        )? =>
+                            return;
+                        reason = "Workspace result budget exhausted";
+                    } else {
+                        reason = if observed.state == .Limited {
+                            "Type observation resource budget exhausted"
+                        } else {
+                            "Type information unavailable"
+                        };
                     }
                 }
-                if !quick_fix && !organize {
-                    self.outbox.reply(id, JSONValue::array())?;
-                    return false;
+                for index in 0..self.demands.length() {
+                    let demand = self.demands[index];
+                    if demand.snapshot != snapshot
+                        || demand.path != path
+                        || !shares_query(demand.kind, query)
+                    {
+                        continue;
+                    }
+                    self.demands[index].state = match query {
+                        .TypeAt(_) => .DeclarationOnly(reason),
+                        .Bindings => .Failed(reason),
+                    };
                 }
-                request.set("quickFix", &&JSONValue::boolean(quick_fix))?;
-                request.set("organizeImports", &&JSONValue::boolean(organize))?;
-                let visible = params.get("range")?;
-                let start = visible.get("start")?;
-                let end = visible.get("end")?;
-                let begin = byte_offset(
-                    self.documents[index].text.as_str(),
-                    number(start, "line")?,
-                    number(start, "character")?
-                )?;
-                let finish = byte_offset(
-                    self.documents[index].text.as_str(),
-                    number(end, "line")?,
-                    number(end, "character")?
-                )?;
-                if begin > finish => throw ProtocolError::InvalidParams;
-                request.set("start", &&JSONValue::unsigned_integer(begin as u64))?;
-                request.set("end", &&JSONValue::unsigned_integer(finish as u64))?;
-                request.set("documentChanges", &&JSONValue::boolean(self.document_changes))?;
-                var versions = JSONValue::object();
-                for document in self.documents {
-                    versions.set(document.uri.as_str(), &&JSONValue::integer(document.version))?;
-                }
-                request.set("documentVersions", &&versions)?;
-            }
-            self.pending.push(&&Job {
-                request: request,
-                id: id,
-                uri: uri,
-                text: self.documents[index].text,
-                generation: self.generation,
-                query: true,
-                cancelled: false
-            });
-            return false;
+            },
         }
-        if method == "textDocument/semanticTokens/full"
-            || method == "textDocument/semanticTokens/range"
-            || method == "textDocument/inlayHint" {
-            let params = message.get("params")?;
-            let document = params.get("textDocument")?;
-            let uri = text_field(document, "uri")?;
-            let index = find(self, uri.as_str());
-            if index == self.documents.length() {
-                self.outbox.reply(id, JSONValue::null())?;
-                return false;
-            }
-            var request = JSONValue::object();
-            request.set(
-                "method",
-                &&JSONValue::string(
-                    if method == "textDocument/inlayHint" { "inlayHints" } else { "semanticTokens" }
-                )
-            )?;
-            request.set("uri", &&JSONValue::string(uri.as_str()))?;
-            if method != "textDocument/semanticTokens/full" {
-                let visible = params.get("range")?;
-                let start = visible.get("start")?;
-                let end = visible.get("end")?;
-                let begin = byte_offset(
-                    self.documents[index].text.as_str(),
-                    number(start, "line")?,
-                    number(start, "character")?
-                )?;
-                let finish = byte_offset(
-                    self.documents[index].text.as_str(),
-                    number(end, "line")?,
-                    number(end, "character")?
-                )?;
-                if begin > finish => throw ProtocolError::InvalidParams;
-                request.set("start", &&JSONValue::unsigned_integer(begin as u64))?;
-                request.set("end", &&JSONValue::unsigned_integer(finish as u64))?;
-            }
-            self.pending.push(&&Job {
-                request: request,
-                id: id,
-                uri: uri,
-                text: self.documents[index].text,
-                generation: self.generation,
-                query: true,
-                cancelled: false
-            });
-            return false;
-        }
-        if method == "textDocument/documentSymbol"
-            || method == "workspace/symbol"
-            || method == "textDocument/foldingRange" {
-            let params = message.get("params")?;
-            var request = JSONValue::object();
-            var uri: String = "";
-            if method != "workspace/symbol" {
-                let document = params.get("textDocument")?;
-                uri = text_field(document, "uri")?;
-                request.set(
-                    "method",
-                    &&JSONValue::string(if method == "textDocument/foldingRange" {
-                        "foldingRanges"
-                    } else {
-                        "documentSymbols"
-                    })
-                )?;
-                if method == "textDocument/foldingRange" {
-                    let options = self.folding_options;
-                    request.set("foldingOptions", &&options)?;
-                }
-                request.set("uri", &&JSONValue::string(uri.as_str()))?;
-            } else {
-                request.set("method", &&JSONValue::string("workspaceSymbols"))?;
-                request.set("query", &&JSONValue::string(text_field(params, "query")?.as_str()))?;
-            }
-            self.pending.push(&&Job {
-                request: request,
-                id: id,
-                uri: uri,
-                text: "",
-                generation: self.generation,
-                query: true,
-                cancelled: false
-            });
-            return false;
-        }
-        if method == "callHierarchy/incomingCalls" || method == "callHierarchy/outgoingCalls" {
-            let params = message.get("params")?;
-            let item = params.get("item")?;
-            let data = item.get("data")?;
-            let generation = integer_field(data, "generation")?;
-            if generation != self.generation {
-                self.outbox.reject(
-                    id,
-                    -32801,
-                    "Workspace changed since call hierarchy preparation"
-                )?;
-                return false;
-            }
-            let uri = text_field(item, "uri")?;
-            let offset = integer_field(data, "offset")?;
-            if offset < 0 => throw ProtocolError::InvalidParams;
-            var request = JSONValue::object();
-            request.set(
-                "method",
-                &&JSONValue::string(if method == "callHierarchy/incomingCalls" {
-                    "incomingCalls"
-                } else {
-                    "outgoingCalls"
-                })
-            )?;
-            request.set("uri", &&JSONValue::string(uri.as_str()))?;
-            request.set("context", &&JSONValue::string(text_field(data, "context")?.as_str()))?;
-            request.set("offset", &&JSONValue::integer(offset))?;
-            self.pending.push(&&Job {
-                request: request,
-                id: id,
-                uri: uri,
-                text: "",
-                generation: self.generation,
-                query: true,
-                cancelled: false
-            });
-            return false;
-        }
-        if method == "textDocument/hover"
-            || method == "textDocument/definition"
-            || method == "textDocument/references"
-            || method == "textDocument/completion"
-            || method == "textDocument/prepareRename"
-            || method == "textDocument/rename"
-            || method == "textDocument/signatureHelp"
-            || method == "textDocument/documentHighlight"
-            || method == "textDocument/prepareCallHierarchy" {
-            let params = message.get("params")?;
-            let document = params.get("textDocument")?;
-            let uri = text_field(document, "uri")?;
-            let index = find(self, uri.as_str());
-            if index == self.documents.length() {
-                self.outbox.reply(id, JSONValue::null())?;
-                return false;
-            }
-            let point = params.get("position")?;
-            let line = integer_field(point, "line")?;
-            let character = integer_field(point, "character")?;
-            if line < 0 || character < 0 {
-                self.outbox.reject(id, -32602, "Invalid position")?;
-                return false;
-            }
-            let offset = byte_offset(
-                self.documents[index].text.as_str(),
-                line as usize,
-                character as usize
-            )?;
-            var request = JSONValue::object();
-            let query_method = if method == "textDocument/definition" {
-                "definition"
-            } else if method == "textDocument/references" {
-                "references"
-            } else if method == "textDocument/completion" {
-                "completion"
-            } else if method == "textDocument/prepareRename" {
-                "prepareRename"
-            } else if method == "textDocument/rename" {
-                "rename"
-            } else if method == "textDocument/documentHighlight" {
-                "documentHighlights"
-            } else if method == "textDocument/prepareCallHierarchy" {
-                "prepareCallHierarchy"
-            } else if method == "textDocument/signatureHelp" {
-                "signatureHelp"
-            } else {
-                "hover"
-            };
-            request.set("method", &&JSONValue::string(query_method))?;
-            if method == "textDocument/references" {
-                let context = params.get("context")?;
-                let include = context.get("includeDeclaration")?;
-                if include.kind() != JSONValueKind::Boolean => throw ProtocolError::InvalidParams;
-                request.set("includeDeclaration", &&include)?;
-            }
-            if method == "textDocument/rename" {
-                request.set(
-                    "newName",
-                    &&JSONValue::string(text_field(params, "newName")?.as_str())
-                )?;
-                request.set("documentChanges", &&JSONValue::boolean(self.document_changes))?;
-                var versions = JSONValue::object();
-                for document in self.documents {
-                    versions.set(document.uri.as_str(), &&JSONValue::integer(document.version))?;
-                }
-                request.set("documentVersions", &&versions)?;
-            }
-            request.set("uri", &&JSONValue::string(uri.as_str()))?;
-            request.set("offset", &&JSONValue::unsigned_integer(offset as u64))?;
-            request.set("revision", &&JSONValue::integer(self.revision))?;
-            self.pending.push(&&Job {
-                request: request,
-                id: id,
-                uri: uri,
-                text: self.documents[index].text,
-                generation: self.generation,
-                query: true,
-                cancelled: false
-            });
-            return false;
-        }
-        if requested => self.outbox.reject(id, -32601, "Method not found")?;
-    } catch {
-        JSONValueError(_) => {
-            if requested => self.outbox.reject(id, -32602, "Invalid params")?;
-        },
-        ProtocolError(error) => {
-            match error {
-                .InvalidPosition => {
-                    if requested => self.outbox.reject(id, -32602, "Invalid position")?;
-                },
-                .InvalidParams => {
-                    if requested => self.outbox.reject(id, -32602, "Invalid params")?;
-                },
-                _ => throw error,
-            }
-        },
     }
-    return false;
 }
 
-// At most one analyzer transaction is in flight. Every query after the same update
-// waits behind that single analysis; later updates cannot cross its request barrier.
-fn next_job(&self: Server) -> JSONValue throw JSONValueError {
-    if !self.active.is_empty() || self.shutdown => return JSONValue::null();
-    while !self.pending.is_empty() {
-        var job = self.pending[0];
-        self.pending.remove(0);
-        if job.cancelled => continue;
-        job.request.set("revision", &&JSONValue::integer(self.revision))?;
-        let request = job.request;
-        self.active.push(&&job);
-        return request;
-    }
-    return JSONValue::null();
-}
-
-fn complete(&self: Server, result: JSONValue) throw JSONValueError + ProtocolError {
-    if self.active.is_empty() => throw ProtocolError::Analyzer;
-    let job = self.active[0];
-    self.active.clear();
-    if integer_field(result, "revision")? < 0 => throw ProtocolError::Analyzer;
-    self.revision = integer_field(result, "revision")?;
-    if self.shutdown => return;
-    if !job.query {
-        if text_field(job.request, "method")? == "workspace" && result.has("warnings")? {
-            let warnings = result.get("warnings")?;
-            if integer_field(job.request, "contextGeneration")? == self.context_generation {
-                var detail = if self.target.is_empty() {
-                    "Default targets" as String
-                } else {
-                    self.target
-                };
-                if warnings.length()? != 0 => detail = warnings.at(0)?.as_str()? as String;
-                project_status(
-                    &self,
-                    if warnings.length()? == 0 { "ready" } else { "error" },
-                    detail.as_str()
-                )?;
+test "LSP: a late result cannot replace tokens for the latest unsaved text" {
+    try {
+        var server = Server::new(
+            "/sdk",
+            {
+                input_bytes: 4096,
+                retained_bytes: 16384,
+                work: 100,
             }
-            for index in 0..warnings.length()? {
-                var params = JSONValue::object();
-                params.set("type", &&JSONValue::integer(2))?;
-                params.set("message", &&warnings.at(index)?)?;
-                var message = JSONValue::object();
-                message.set("jsonrpc", &&JSONValue::string("2.0"))?;
-                message.set("method", &&JSONValue::string("window/logMessage"))?;
-                message.set("params", &&params)?;
-                self.outbox.send(message)?;
-            }
-        }
-        if text_field(job.request, "method")? == "workspace"
-            && integer_field(job.request, "contextGeneration")? == self.context_generation
-            && self.dynamic_watches
-            && result.has("watchers")? {
-            update_watches(&self, &&result.get("watchers")?)?;
-        }
-        // Any project edit invalidates old diagnostics, including dependent files.
-        if job.generation == self.generation {
-            publish(&self, result)?;
-            if self.token_refresh => refresh(&self, "workspace/semanticTokens/refresh")?;
-            if self.hint_refresh => refresh(&self, "workspace/inlayHint/refresh")?;
-        }
-        return;
-    }
-    if job.cancelled => return;
-    let method = text_field(job.request, "method")?;
-    if (method == "formatting" || method == "codeActions" || method == "completion")
-        && job.generation != self.generation {
-        self.outbox.reject(job.id, -32801, "Workspace changed during edit query")?;
-        return;
-    }
-    if result.has("queryError")? {
-        self.outbox.reject(
-            job.id,
-            integer_field(result, "queryErrorCode")?,
-            text_field(result, "queryError")?.as_str()
+        );
+        server.handle(
+            JSONValue::parse(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#
+            )?
         )?;
-        return;
-    }
-    // Syntax queries remain valid when another project source changes.
-    if method == "documentSymbols" || method == "foldingRanges" {
-        if job.generation != self.generation {
-            let index = find(self, job.uri.as_str());
-            var current = false;
-            if index != self.documents.length() {
-                let text = self.documents[index].text.as_str();
-                current = result.has("text")? && result.get("text")?.as_str()? == text;
+        server.output();
+        server.handle(
+            JSONValue::parse(
+                r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/hello-editor-test.cv","version":1,"text":"fn old() {}"}}}"#
+            )?
+        )?;
+        server.handle(
+            JSONValue::parse(
+                r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/semanticTokens/full","params":{"textDocument":{"uri":"file:///tmp/hello-editor-test.cv"}}}"#
+            )?
+        )?;
+
+        var decoder = FrameDecoder::new(16 * 1024 * 1024);
+        for stale in [true, false] {
+            let job = match server.next_job()? {
+                .Job(value) => value,
+                _ => fail("the outstanding token request must reach the worker"),
+            };
+            if stale {
+                server.handle(
+                    JSONValue::parse(
+                        r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///tmp/hello-editor-test.cv","version":2},"contentChanges":[{"text":"\nfn latest() {}"}]}}"#
+                    )?
+                )?;
+                // Let cancellation reach the worker, then deliver its late completion.
+                server.next_job()?;
+                server.handle(
+                    JSONValue::parse(
+                        r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/semanticTokens/full","params":{"textDocument":{"uri":"file:///tmp/hello-editor-test.cv"}}}"#
+                    )?
+                )?;
             }
-            if !current {
-                self.outbox.reject(job.id, -32801, "Document changed during syntax query")?;
-                return;
+
+            // Return the name's byte span from each worker transaction.
+            let (start, end) = if stale { (3, 6) } else { (4, 10) };
+            var result = JSONValue::parse(
+                f"{{\"state\":\"complete\",\"descriptions\":[],\"occurrences\":[{{\"start\":{start},\"end\":{end},\"kind\":0,\"modifiers\":0,\"target\":null,\"description\":null}}]}}"
+            )?;
+            result.set("snapshot", job.get("request")?.get("snapshot")?)?;
+            var completed = JSONValue::object();
+            completed.set("job", job.get("job")?)?;
+            completed.set("state", JSONValue::string("complete"))?;
+            completed.set("result", &&result)?;
+            server.complete(completed)?;
+            if !stale {
+                server.next_job()?;
             }
-        }
-        if method == "documentSymbols" {
-            self.outbox.reply(job.id, symbols(result, true)?)?;
-        } else {
-            self.outbox.reply(job.id, folding_ranges(result, job.request.get("foldingOptions")?)?)?;
-        }
-        return;
-    }
-    if method == "formatting" || method == "codeActions" {
-        self.outbox.reply(job.id, edit_response(result, job.request, method == "codeActions")?)?;
-        return;
-    }
-    if method == "semanticTokens" || method == "inlayHints" {
-        if job.generation != self.generation {
-            self.outbox.reject(job.id, -32801, "Workspace changed during decoration query")?;
-        } else {
-            self.outbox.reply(job.id, decorations(result, method == "semanticTokens")?)?;
-        }
-        return;
-    }
-    if method == "prepareCallHierarchy" || method == "incomingCalls" || method == "outgoingCalls" {
-        if job.generation != self.generation {
-            self.outbox.reject(job.id, -32801, "Workspace changed during call hierarchy query")?;
-        } else {
-            self.outbox.reply(job.id, call_hierarchy(result, job.request, job.generation)?)?;
-        }
-        return;
-    }
-    if method == "documentHighlights" {
-        if job.generation != self.generation {
-            self.outbox.reject(job.id, -32801, "Workspace changed during document query")?;
-        } else {
-            self.outbox.reply(job.id, document_highlights(result)?)?;
-        }
-        return;
-    }
-    if method == "workspaceSymbols" {
-        if job.generation != self.generation {
-            self.outbox.reject(job.id, -32801, "Workspace changed during symbol query")?;
-        } else {
-            self.outbox.reply(job.id, symbols(result, false)?)?;
-        }
-        return;
-    }
-    if method == "signatureHelp" {
-        let signature = result.get("signature")?;
-        if signature.kind() == JSONValueKind::Null {
-            self.outbox.reply(job.id, JSONValue::null())?;
-            return;
-        }
-        var response = JSONValue::object();
-        if signature.has("activeParameter")? {
-            response.set("activeParameter", &&signature.get("activeParameter")?)?;
-        }
-        var signatures = JSONValue::array();
-        signatures.push(&&signature)?;
-        response.set("signatures", &&signatures)?;
-        response.set("activeSignature", &&JSONValue::integer(0))?;
-        self.outbox.reply(job.id, response)?;
-        return;
-    }
-    if method == "prepareRename" || method == "rename" {
-        let renamed = result.get("rename")?;
-        if renamed.kind() == JSONValueKind::Null {
-            if method == "rename" {
-                self.outbox.reject(job.id, -32803, "No editable symbol at this position")?;
-            } else {
-                self.outbox.reply(job.id, JSONValue::null())?;
-            }
-            return;
-        }
-        if method == "prepareRename" {
-            var response = JSONValue::object();
-            response.set(
-                "range",
-                &&range(
-                    job.text.as_str(),
-                    integer_field(renamed, "start")? as usize,
-                    integer_field(renamed, "end")? as usize
-                )?
-            )?;
-            response.set("placeholder", &&renamed.get("placeholder")?)?;
-            self.outbox.reply(job.id, response)?;
-            return;
-        }
-        if job.generation != self.generation {
-            self.outbox.reject(job.id, -32801, "Project changed during rename")?;
-            return;
-        }
-        let documents = renamed.get("documents")?;
-        self.outbox.reply(job.id, workspace_edit(documents, job.request)?)?;
-        return;
-    }
-    if method == "definition" || method == "references" {
-        let locations = result.get("locations")?;
-        let texts = result.get("texts")?;
-        var response = JSONValue::array();
-        for index in 0..locations.length()? {
-            let location = locations.at(index)?;
-            let uri = location.get("uri")?;
-            let text = texts.get(uri.as_str()?)?;
-            var item = JSONValue::object();
-            item.set("uri", &&location.get("uri")?)?;
-            item.set(
-                "range",
-                &&range(
-                    text.as_str()?,
-                    integer_field(location, "start")? as usize,
-                    integer_field(location, "end")? as usize
-                )?
-            )?;
-            response.push(&&item)?;
-        }
-        self.outbox.reply(job.id, response)?;
-        return;
-    }
-    if method == "completion" {
-        let completion = result.get("completion")?;
-        let candidates = completion.get("items")?;
-        var items = JSONValue::array();
-        for index in 0..candidates.length()? {
-            var item = candidates.at(index)?;
-            var edit = JSONValue::object();
-            edit.set(
-                "range",
-                &&range(
-                    job.text.as_str(),
-                    integer_field(completion, "start")? as usize,
-                    integer_field(completion, "end")? as usize
-                )?
-            )?;
-            edit.set(
-                "newText",
-                &&(if item.has("insertText")? {
-                    item.get("insertText")?
-                } else {
-                    item.get("label")?
-                })
-            )?;
-            item.set("textEdit", &&edit)?;
-            if item.has("importEdits")? {
-                let imports = item.get("importEdits")?;
-                var additional = JSONValue::array();
-                for index in 0..imports.length()? {
-                    let imported = imports.at(index)?;
-                    let start = imported.get("start")?;
-                    let end = imported.get("end")?;
-                    var change = JSONValue::object();
-                    change.set(
-                        "range",
-                        &&range(
-                            job.text.as_str(),
-                            start.as_u64()? as usize,
-                            end.as_u64()? as usize
-                        )?
-                    )?;
-                    change.set("newText", &&imported.get("replacement")?)?;
-                    additional.push(&&change)?;
+
+            var responses = 0usize;
+            for frame in server.output() {
+                for text in decoder.feed(frame)? {
+                    let response = JSONValue::parse(text)?;
+                    if !response.has("id")? || response.has("method")? => continue;
+                    responses += 1;
+                    let id = response.get_i64("id")?;
+                    if stale {
+                        check(id == 2 && response.get("error")?.get_i64("code")? == -32801);
+                    } else {
+                        check(id == 3);
+                        let result = response.get("result")?;
+                        let tokens = result.elements_at("data")?;
+                        require(tokens.length() == 5);
+                        check(tokens[0].as_u64()? == 1);
+                        check(tokens[1].as_u64()? == 3);
+                        check(tokens[2].as_u64()? == 6);
+                    }
                 }
-                item.erase("importEdits")?;
-                item.set("additionalTextEdits", &&additional)?;
             }
-            items.push(&&item)?;
+            check(responses == 1);
         }
-        var response = JSONValue::object();
-        response.set("isIncomplete", &&JSONValue::boolean(false))?;
-        response.set("items", &&items)?;
-        self.outbox.reply(job.id, response)?;
-        return;
+        decoder.finish()?;
+    } catch {
+        JSONParseError(_) => fail("valid protocol fixture was rejected"),
+        JSONValueError(_) => fail("protocol fields were unavailable"),
+        ProtocolError(_) | FrameError(_) | UTF8Error(_) => fail(
+            "valid editor protocol was rejected"
+        ),
+        WorkspaceInputError(.URI(_)) => fail("valid file URI was rejected"),
+        WorkspaceInputError(.Encoding(_)) => fail("valid protocol text was rejected"),
+        WorkspaceInputError(.Project(_)) => fail("the temporary directory could not be resolved"),
     }
-    let hover = result.get("hover")?;
-    if hover.kind() == JSONValueKind::Null {
-        self.outbox.reply(job.id, JSONValue::null())?;
-        return;
-    }
-    var contents = JSONValue::object();
-    contents.set(
-        "kind",
-        &&JSONValue::string(if self.hover_markdown { "markdown" } else { "plaintext" })
-    )?;
-    let description = hover.get("text")?;
-    let documentation = hover.get("documentation")?;
-    let notes = documentation.as_str()?;
-    let text = description.as_str()?;
-    if self.hover_markdown {
-        let suffix = if notes.is_empty() { "" as String } else { f"\n\n{markdown_text(notes)}" };
-        contents.set("value", &&JSONValue::string(f"```carven\n{text}\n```{suffix}"))?;
-    } else if notes.is_empty() {
-        contents.set("value", &&JSONValue::string(text))?;
-    } else {
-        contents.set("value", &&JSONValue::string(f"{text}\n\n{notes}"))?;
-    }
-    var response = JSONValue::object();
-    response.set("contents", &&contents)?;
-    response.set(
-        "range",
-        &&range(
-            job.text.as_str(),
-            integer_field(hover, "start")? as usize,
-            integer_field(hover, "end")? as usize
-        )?
-    )?;
-    self.outbox.reply(job.id, response)?;
 }
 
-private fn project_status(&self: Server, state: str, detail: str) throw JSONValueError {
-    if !self.status_notifications => return;
-    var params = JSONValue::object();
-    params.set("state", &&JSONValue::string(state))?;
-    params.set("detail", &&JSONValue::string(detail))?;
-    var message = JSONValue::object();
-    message.set("jsonrpc", &&JSONValue::string("2.0"))?;
-    message.set("method", &&JSONValue::string("carven/projectStatus"))?;
-    message.set("params", &&params)?;
-    self.outbox.send(message)?;
-}
-
-private fn queue_workspace(&self: Server, configure: bool) throw JSONValueError {
-    project_status(
-        &self,
-        "loading",
-        if configure { "Loading projects" } else { "Refreshing project sources" }
-    )?;
-    var request = JSONValue::object();
-    request.set("method", &&JSONValue::string("workspace"))?;
-    let roots = self.roots;
-    request.set("roots", &&roots)?;
-    request.set("xmake", &&JSONValue::string(self.xmake.as_str()))?;
-    request.set("target", &&JSONValue::string(self.target.as_str()))?;
-    var refresh = configure;
-    if !self.pending.is_empty() {
-        let last = self.pending.length() - 1;
-        if text_field(self.pending[last].request, "method")? == "workspace" {
-            let previous = self.pending[last].request.get("configure")?;
-            refresh = refresh || previous.as_bool()?;
-            self.pending.remove(last);
-        }
-    }
-    request.set("configure", &&JSONValue::boolean(refresh))?;
-    ++self.generation;
-    ++self.context_generation;
-    request.set("contextGeneration", &&JSONValue::integer(self.context_generation))?;
-    self.pending.push(&&Job {
-        request: request,
-        id: JSONValue::null(),
-        uri: "",
-        text: "",
-        generation: self.generation,
-        query: false,
-        cancelled: false
-    });
-}
-
-private fn watch_request(&self: Server, method: str, &&params: JSONValue) throw JSONValueError {
-    ++self.watch_sequence;
-    var request = JSONValue::object();
-    request.set("jsonrpc", &&JSONValue::string("2.0"))?;
-    request.set("id", &&JSONValue::string(f"carven/watch/{self.watch_sequence}"))?;
-    request.set("method", &&JSONValue::string(method))?;
-    request.set("params", &&params)?;
-    self.outbox.send(request)?;
-}
-
-private fn update_watches(&self: Server, &&watchers: JSONValue) throw JSONValueError {
-    for index in 0..self.watch_registrations.length() {
-        self.watch_registrations[index].wanted = false;
-    }
-
-    var registrations = JSONValue::array();
-    for index in 0..watchers.length()? {
-        var watcher = watchers.at(index)?;
-        let signature = watcher.to_json()?;
-        var found = false;
-        for existing in 0..self.watch_registrations.length() {
-            if self.watch_registrations[existing].signature == signature {
-                self.watch_registrations[existing].wanted = true;
-                found = true;
-                break;
+test "LSP: a reference reply preserves known locations and reports incomplete coverage" {
+    try {
+        let workspace = Workspace::new({});
+        let demand = Demand {
+            id: JSONValue::integer(1),
+            path: "/refs/provider.cv",
+            kind: .References(3, false),
+            ...
+        };
+        var outbox = Outbox::new();
+        var decoder = FrameDecoder::new(4096);
+        for (worker, coverage, rows, warning, error) in [
+            ("complete", "complete", true, false, 0),
+            ("complete", "partial", false, true, 0),
+            ("complete", "limited", true, true, 0),
+            ("complete", "limited", false, false, -32803),
+            ("failed", "", false, false, -32803),
+            ("cancelled", "", false, false, -32800),
+        ] {
+            var result = JSONValue::null();
+            if worker == "complete" {
+                result = JSONValue::object();
+                result.set("snapshot", JSONValue::integer(0))?;
+                result.set("path", JSONValue::string(demand.path))?;
+                result.set("state", JSONValue::string(coverage))?;
+                if coverage != "limited" || rows {
+                    result.set("source_complete", JSONValue::boolean(coverage != "limited"))?;
+                    result.set(
+                        "native_callers_excluded",
+                        JSONValue::boolean(coverage == "partial")
+                    )?;
+                    var items = JSONValue::array();
+                    if rows => items.push(JSONValue::object())?;
+                    result.set("items", &&items)?;
+                }
             }
-        }
-        if found => continue;
-
-        let registration_id = f"carven/project/{self.watch_sequence + 1}/{index}";
-        var selected = JSONValue::array();
-        selected.push(&&watcher)?;
-        var options = JSONValue::object();
-        options.set("watchers", &&selected)?;
-        var registration = JSONValue::object();
-        registration.set("id", &&JSONValue::string(registration_id.as_str()))?;
-        registration.set("method", &&JSONValue::string("workspace/didChangeWatchedFiles"))?;
-        registration.set("registerOptions", &&options)?;
-        registrations.push(&&registration)?;
-        self.watch_registrations.push(&&WatchRegistration {
-            request_id: f"carven/watch/{self.watch_sequence + 1}",
-            id: registration_id,
-            signature: signature,
-            wanted: true,
-            confirmed: false
-        });
-    }
-
-    if registrations.length()? > 0 {
-        var params = JSONValue::object();
-        params.set("registrations", &&registrations)?;
-        watch_request(&self, "client/registerCapability", &&params)?;
-    }
-    retire_watches(&self)?;
-}
-
-private fn watch_completed(&self: Server, request_id: str, failed: bool) throw JSONValueError {
-    var found = false;
-    var index = self.watch_registrations.length();
-    while index > 0 {
-        --index;
-        if self.watch_registrations[index].request_id == request_id {
-            found = true;
-            if failed {
-                self.watch_registrations.remove(index);
-            } else {
-                self.watch_registrations[index].confirmed = true;
+            answer_interactive(&outbox, workspace, demand, worker, result)?;
+            var notices = 0;
+            var replies = 0;
+            for frame in outbox.drain() {
+                for body in decoder.feed(frame)? {
+                    let value = JSONValue::parse(body)?;
+                    if value.has("method")? {
+                        check(value.get_str("method")? == "window/logMessage");
+                        notices += 1;
+                        continue;
+                    }
+                    replies += 1;
+                    check(value.get_i64("id")? == 1);
+                    if error != 0 => check(value.get("error")?.get_i64("code")? == error as i64);
+                    else => check(value.elements_at("result")?.is_empty() != rows);
+                }
             }
+            check(replies == 1 && notices == if warning { 1 } else { 0 });
         }
-    }
-    if !found || failed => return;
-    retire_watches(&self)?;
-}
-
-private fn retire_watches(&self: Server) throw JSONValueError {
-    // Preserve coverage until replacement watches are accepted. Unchanged watches
-    // keep their registrations throughout project reconfiguration.
-    for registration in self.watch_registrations {
-        if registration.wanted && !registration.confirmed => return;
-    }
-
-    var registrations = JSONValue::array();
-    var index = self.watch_registrations.length();
-    while index > 0 {
-        --index;
-        if self.watch_registrations[index].wanted
-            || !self.watch_registrations[index].confirmed => continue;
-        var registration = JSONValue::object();
-        registration.set("id", &&JSONValue::string(self.watch_registrations[index].id.as_str()))?;
-        registration.set("method", &&JSONValue::string("workspace/didChangeWatchedFiles"))?;
-        registrations.push(&&registration)?;
-        self.watch_registrations.remove(index);
-    }
-    if registrations.length()? > 0 {
-        var params = JSONValue::object();
-        params.set("unregisterations", &&registrations)?;
-        watch_request(&self, "client/unregisterCapability", &&params)?;
+        decoder.finish()?;
+    } catch {
+        JSONParseError(_) | JSONValueError(_) | ProtocolError(_) | FrameError(_) | UTF8Error(_) =>
+            fail("invalid response to reference query"),
     }
 }
 
-private fn refresh(&self: Server, method: str) throw JSONValueError {
-    ++self.refresh_sequence;
-    var request = JSONValue::object();
-    request.set("jsonrpc", &&JSONValue::string("2.0"))?;
-    request.set("id", &&JSONValue::string(f"carven/refresh/{self.refresh_sequence}"))?;
-    request.set("method", &&JSONValue::string(method))?;
-    self.outbox.send(request)?;
+test "LSP: an incomplete analyzer reply can never authorize edits" {
+    try {
+        let demand = Demand {
+            id: JSONValue::integer(1),
+            path: "/refs/main.cv",
+            kind: .Rename(3, .Found("total")),
+            ...
+        };
+        var outbox = Outbox::new();
+        var decoder = FrameDecoder::new(4096);
+        for status in ["partial", "limited"] {
+            var result = JSONValue::object();
+            result.set("snapshot", JSONValue::integer(0))?;
+            result.set("path", JSONValue::string(demand.path))?;
+            result.set("state", JSONValue::string(status))?;
+            var edit = JSONValue::object();
+            edit.set("documentChanges", JSONValue::array())?;
+            result.set("items", &&edit)?;
+            answer_interactive(&outbox, Workspace::new({}), demand, "complete", result)?;
+            let frames = outbox.drain();
+            require(frames.length() == 1);
+            let messages = decoder.feed(frames[0])?;
+            require(messages.length() == 1);
+            let response = JSONValue::parse(messages[0])?;
+            check(!response.has("result")? && response.get("error")?.get_i64("code")? == -32803);
+        }
+        decoder.finish()?;
+    } catch {
+        JSONParseError(_) | JSONValueError(_) | ProtocolError(_) | FrameError(_) | UTF8Error(_) =>
+            fail("invalid response to incomplete rename"),
+    }
 }

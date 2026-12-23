@@ -1,0 +1,10 @@
+import .left using first;
+import .owner using { is_null, window }
+import .right using second;
+
+private fn main() {
+    println(is_null(), window[0]);
+    let left = first();
+    let right = second();
+    println(left[0], right[1], addressof(left[0]) == addressof(right[0]));
+}

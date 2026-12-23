@@ -1,0 +1,202 @@
+import .index using Coverage;
+import .inputs using CheckedInputs;
+import compilation.reuse using digest;
+import project.model using Compilation;
+import semantic.body.receiver using { intrinsic_method, receiver_family }
+import semantic.callable.contracts using definition_source;
+import semantic.program.edges using { body_edges, edge_name, unknown_name }
+import semantic.program.identity using { function_identity, signature_identity }
+import semantic.program.model using { CheckedBody, CheckedProgramView, FunctionID, ValueID }
+import semantic.type.canonical using { Intrinsic, TypeID }
+import semantic.type.query using { TypeModel, program_type_model, shape }
+import source.text using { Span, span_bytes }
+
+struct BoundUse {
+    target: String,
+    kind: String,
+    span: Span,
+}
+
+struct SizeComparison {
+    span: Span,
+    receiver: Span,
+    bytes: bool,
+    equal: bool,
+    value: u64,
+}
+
+// Only methods with a checked intrinsic receiver contract appear here.
+struct BoundMethod {
+    span: Span,
+    receiver: Span,
+    name: String,
+    writable: bool,
+}
+
+struct UnresolvedUse {
+    kind: String,
+    span: Span,
+}
+
+struct BoundFunction {
+    entry: String,
+    path: String,
+    name: String,
+    selection: Span,
+    identity: String,
+    signature: String,
+    source: String,
+    constants: String,
+    layouts: String,
+    uses: Vector<BoundUse>,
+    sizes: Vector<SizeComparison>,
+    methods: Vector<BoundMethod>,
+    unresolved_sites: Vector<UnresolvedUse>,
+}
+
+// Function IDs are local to an assembly. Only encode identities that a
+// project source actually uses, including concrete static arguments.
+private const fn key(program: CheckedProgramView, &keys: Vector<String>, id: FunctionID) -> String {
+    if keys[id.index].is_empty() {
+        let text = function_identity(program, id);
+        keys[id.index] = digest(text.bytes);
+    }
+    return keys[id.index];
+}
+
+private const fn capture_method(
+    model: TypeModel,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    span: Span,
+    base: ValueID,
+    operation: Intrinsic,
+    &row: BoundFunction
+) {
+    let receiver = addressof(body.expressions[base.index]);
+    // An implicit array-to-slice conversion occupies the receiver's entire span.
+    if span.end <= receiver->span.end => return;
+    match receiver_family(shape(model, .Concrete(receiver->value_type))) {
+        .Found(family) => match intrinsic_method(family, operation) {
+            .Found(method) => row.methods.push(
+                { span, receiver->span, method.name, method.use == .Write }
+            ),
+            .Missing => {},
+        },
+        .Missing => {},
+    }
+}
+
+// Inspect the checked operations of the selected instance. In particular,
+// a user method named length and a capacity query are different operations.
+private const fn capture_operations(
+    model: TypeModel,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    &row: BoundFunction
+) {
+    for expression in body.expressions {
+        match expression.kind {
+            .Intrinsic(operation, args) if !args.is_empty() =>
+                capture_method(model, body, expression.span, args[0], operation, &row),
+            .Index(base, .First) =>
+                capture_method(model, body, expression.span, base, .SequenceFirst, &row),
+            .Index(base, .Last) =>
+                capture_method(model, body, expression.span, base, .SequenceLast, &row),
+            .Binary(op, left, right) if op == .Equal || op == .NotEqual => {
+                let (size, literal) = match body.expressions[left.index].kind {
+                    .Integer(_) => (right, left),
+                    _ => (left, right),
+                };
+                match (body.expressions[size.index].kind, body.expressions[literal.index].kind) {
+                    (.Intrinsic(method, args), .Integer(n))
+                    if method == .SequenceLength || method == .StringByteLength => {
+                        row.sizes.push(
+                            {
+                                expression.span,
+                                body.expressions[args[0].index].span,
+                                method == .StringByteLength,
+                                op == .Equal,
+                                n
+                            }
+                        );
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+const fn capture_functions(
+    program: CheckedProgramView,
+    project: Compilation,
+    owners: Coverage,
+    captured: usize,
+    entry: str,
+    work: usize,
+    &rows: Vector<BoundFunction>
+) -> bool {
+    if program.functions.length() > work => return false;
+    var inputs = CheckedInputs::new(work - program.functions.length());
+    let model = program_type_model(program);
+    var keys: Vector<String> = [];
+    for _ in program.functions {
+        keys.push("");
+    }
+    for i in 0..program.functions.length() {
+        let function = addressof(program.functions[i]);
+        let definition = program.callables[function->callable.index].definition;
+        let decl = addressof(program.declarations[definition.index]);
+        match decl->origin {
+            .Source(_) => {},
+            .Provided => continue,
+        }
+        let origin = definition_source(program.declarations, definition);
+        let file = addressof(project.modules[origin.source].source);
+        let local = owners.paths.find(file->path);
+        if local == nullptr || *local >= captured => continue;
+        let id = FunctionID { i };
+        let signature = signature_identity(program, id);
+        var row = BoundFunction {
+            entry: entry,
+            path: file->path,
+            name: decl->name,
+            selection: origin.name_span,
+            identity: key(program, &keys, id),
+            signature: digest(signature.bytes),
+            source: digest(span_bytes(file->bytes, origin.span)),
+            ...
+        };
+        match function->body {
+            .Source(body) => {
+                if !inputs.capture(program, *function, body, &row.constants, &row.layouts) =>
+                    return false;
+                capture_operations(model, body, &row);
+                let edges = body_edges(program, body);
+                for edge in edges.unresolved {
+                    row.unresolved_sites.push(
+                        { String::from_str(unknown_name(edge.kind)), edge.span }
+                    );
+                }
+                for edge in edges.targets {
+                    row.uses.push(
+                        { key(program, &keys, edge.target), edge_name(edge.kind), edge.span }
+                    );
+                }
+            },
+            .Native(native) => {
+                let kind = match native.link {
+                    .Symbol => unknown_name(.NativeSymbol),
+                    .Provider(_) => unknown_name(.NativeProvider),
+                };
+                row.unresolved_sites.push({ String::from_str(kind), origin.name_span });
+            },
+            .Reserved => row.unresolved_sites.push(
+                { String::from_str(unknown_name(.ReservedBody)), origin.name_span }
+            ),
+            .Provided(_) => continue,
+        }
+        rows.push(&&row);
+    }
+    return true;
+}

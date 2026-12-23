@@ -1,45 +1,44 @@
 # AGENTS.md
 
-Carven compiles `.cv` source files to C++ using xmake.
+Carven is a self-hosted compiler. It interprets `.cv` files and generates
+C++ for native builds.
 
 ## Documentation
 
-- `docs/README.md`: document scope and maintenance.
-- `docs/development/conventions.md`: C++ source layout, modules,
-  naming, ownership, and failure handling.
-- `docs/compiler/README.md`: pipeline, semantic representations,
-  ownership, publication, and dependencies.
-- `docs/compiler/backend/README.md`: target-program construction,
-  realization, and emission.
-- `docs/development/testing.md`: test responsibilities, evidence,
-  fixtures, and validation.
-- `xmake/README.md`: formatting, generated-code analysis, and module-build support.
+- `docs/README.md` and `docs/zh/README.md` cover the language and tools.
+- `docs/development/conventions.md` covers modules, naming, ownership and failures.
+- `docs/compiler/README.md` describes analysis, execution and C++ generation.
+- `docs/development/testing.md` covers test scope, fixtures and measurements.
+- `docs/development/roadmap.md` tracks open work and acceptance criteria.
+- `tests/integration/README.md` covers CMake, Xmake and external consumers.
+- `website/AGENTS.md` covers the bilingual website and browser Playground.
 
 ## Build and validation
 
-- Use `./xmakew` (`.\xmakew.ps1` on Windows) for developement
-- Build the compiler with `./xmakew build` before testing.
+- Use a matching Carven installation. Run commands from the repository root.
+- Build the compiler with `carven build --release carven` before testing.
 - Run the relevant test groups or the full suite.
-- Select the applicable test commands:
 
-```shell
-./xmakew test -g internal
-./xmakew test -g language
-./xmakew test -g crafts
-./xmakew test -g interop
-./xmakew test -g cli
-./xmakew test -g format
-./xmakew test -g workspace
-./xmakew test
+```sh
+carven test -g compiler
+carven test -g build
+carven test -g format
+carven test -g editor
+carven test -g interop
+carven test --release
 ```
+
+For changes to the language or standard library, check existing uses across
+the repository, editor behavior and both languages of the documentation.
+Run `carven interpret reference.cv -- --check` to verify the API reference.
 
 ## Build-state recovery
 
-For unexpected compiler, module, BMI, dependency-order, or apparently impossible
-type errors, clean and rebuild, then reproduce the failure before diagnosing
-implementation code:
+For unexpected compiler, toolchain or dependency errors, check the active
+installation and reproduce with a clean build before changing the compiler.
 
-```shell
-./xmakew clean
-./xmakew build
+```sh
+carven clean --release
+carven interpret bootstrap.cv
+build/release/bin/carven interpret tests/run.cv
 ```

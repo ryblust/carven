@@ -1,0 +1,628 @@
+import .catalog using { EntryDeclaration, Catalog, CatalogView, require_type }
+import .model using {
+    AnalysisError,
+    CallableID,
+    DeclarationScope,
+    LexicalOwner,
+    DeclID,
+    StaticValues,
+    ConstructionRequest,
+}
+import frontend.parsing.tree using { SourcePath, SyntaxArgument, SyntaxTypeID, TypeAnnotation }
+import project.model using ParsedModule;
+import project.path using domain;
+import semantic.body.context using { BodyInput, BodyState, contains_operation }
+import semantic.callable.contracts using callable_audience;
+import semantic.constant.initialization using check_annotation;
+import semantic.failure.closed using {
+    add_failure,
+    has_failure,
+    require_failure_type,
+    require_nominal_failure,
+}
+import semantic.type.binding using bind_nominal_declaration;
+import semantic.type.canonical using {
+    CppName,
+    CppPart,
+    NamePart,
+    TypeArgument,
+    Type,
+    TypeID,
+    valid_cpp_identifier,
+}
+import semantic.type.completion using { complete_type_query, complete_types }
+import semantic.type.deduction using validate_arguments;
+import semantic.type.formation using apply_type;
+import semantic.type.forms using { ArgumentRef, TypeRef }
+import semantic.type.identity using require_application;
+import semantic.type.query using body_type_model;
+import source.text using { CompileError, Span, compile_error }
+
+const fn lookup(
+    catalog: CatalogView,
+    module: usize,
+    name: String,
+    span: Span
+) -> DeclID throw CompileError {
+    catalog.inputs.read_name(module, .Module, .Module, name);
+    // An unavailable import still shadows ordinary defaults and native names.
+    let missing = DeclID { index: catalog.declarations.length() };
+    let explicit_name = catalog.scopes[module].explicit_names.find(name);
+    if explicit_name != nullptr {
+        match explicit_name->state {
+            .Resolved(declaration) => return declaration,
+            .Unavailable => return missing,
+        }
+    }
+    let own = catalog.scopes[module].declarations.find(name);
+    if own != nullptr => return *own;
+    if !catalog.scopes[module].wildcards_complete => return missing;
+    let wildcard = catalog.scopes[module].wildcard_names.find(name);
+    if wildcard != nullptr {
+        if wildcard->ambiguous =>
+            throw compile_error(span, "name is ambiguous between wildcard imports");
+        return wildcard->symbol;
+    }
+    for provided in catalog.defaults {
+        if catalog.declarations[provided.index].name == name => return provided;
+    }
+    let native = catalog.scopes[module].native_names.find(name);
+    return if native != nullptr { *native } else { missing };
+}
+
+const fn standard_declaration(
+    catalog: CatalogView,
+    module_name: str,
+    name: str,
+    span: Span
+) -> DeclID throw CompileError {
+    let modules = catalog.modules;
+    assert(modules != nullptr, "catalog views borrow the module index");
+    let module = modules->find(module_name);
+    if module == nullptr {
+        throw compile_error(span, "the standard operation's source module is unavailable");
+    }
+    let definition = lookup(catalog, *module, name, span)?;
+    if definition.index == catalog.declarations.length() =>
+        throw compile_error(span, "the standard operation's declaration is unavailable");
+    return definition;
+}
+
+const fn standard_function(
+    catalog: CatalogView,
+    module_name: str,
+    name: str,
+    span: Span
+) -> CallableID throw CompileError {
+    let definition = standard_declaration(catalog, module_name, name, span)?;
+    if catalog.declarations[definition.index].visibility != .Export =>
+        throw compile_error(span, "the standard operation requires an exported function");
+    return match catalog.declarations[definition.index].kind {
+        .Function(callable) => callable,
+        _ => throw compile_error(
+            span,
+            "the standard operation requires an ordinary source function"
+        ),
+    };
+}
+
+const fn standard_nominal(
+    input: BodyInput,
+    arguments: [ArgumentRef],
+    module_name: str,
+    name: str,
+    span: Span
+) -> TypeRef throw CompileError + ConstructionRequest {
+    let catalog = input.catalog;
+    let definition = standard_declaration(catalog, module_name, name, span)?;
+    if catalog.declarations[definition.index].visibility != .Export =>
+        throw compile_error(span, "the standard operation requires an exported type");
+    match catalog.declarations[definition.index].kind {
+        .Nominal(_) => {},
+        _ => throw compile_error(span, "the standard operation requires an ordinary nominal type"),
+    }
+    validate_arguments(body_type_model(input), definition, arguments, span, [])?;
+    return .Bound(require_application(catalog.type_forms, definition, arguments)?);
+}
+
+const fn entry_declaration(catalog: CatalogView, module: usize) -> EntryDeclaration {
+    if catalog.entries == .Hosted => return .Absent;
+    match catalog.scopes[module].implicit_entry {
+        .Implicit(selected) => return .Implicit(selected),
+        _ => {},
+    }
+    let selected = catalog.scopes[module].declarations.find("main");
+    if selected == nullptr => return .Absent;
+    return .Present(*selected);
+}
+
+private struct ResolvedPath {
+    global: bool,
+    parts: Vector<NamePart>,
+}
+
+enum CppLookup {
+    Absent,
+    Name(CppName<TypeID>),
+}
+
+const fn require_cpp_identifier(name: str, span: Span) throw CompileError {
+    if !valid_cpp_identifier(name) =>
+        throw compile_error(span, "external name cannot be represented as a C++ identifier");
+}
+
+private const fn require_cpp_name<T>(name: CppName<T>, span: Span) throw CompileError {
+    for part in name.parts {
+        require_cpp_identifier(part.name, span)?;
+    }
+}
+
+const fn type_only(argument: TypeArgument, span: Span) -> TypeID throw CompileError =>
+    match argument {
+        .Type(value) => value,
+        .Failures(_) => throw compile_error(
+            span,
+            "this argument requires a type, not a failure set"
+        ),
+    };
+
+private const fn resolved_arguments(
+    catalog: CatalogView,
+    module: usize,
+    arguments: [SyntaxArgument],
+    span: Span
+) -> Vector<TypeArgument> throw CompileError + ConstructionRequest {
+    var resolved: Vector<TypeArgument> = [];
+    for argument in arguments {
+        resolved.push(
+            match argument {
+                .Type(value) => TypeArgument::Type(syntax_type(catalog, module, value)?),
+                .Projection(_) => throw compile_error(
+                    span,
+                    "type projections require a function argument"
+                ),
+                .Failures(clause) => {
+                    var failures: Vector<TypeID> = [];
+                    match clause {
+                        .Inferred => throw compile_error(
+                            span,
+                            "a failure-set argument must be explicit"
+                        ),
+                        .Explicit(members) => {
+                            for member in members {
+                                let value = syntax_type(catalog, module, member)?;
+                                require_nominal_failure(catalog, value, span)?;
+                                if has_failure(failures, value) => throw compile_error(
+                                    span,
+                                    "failure set contains the same type more than once"
+                                );
+                                add_failure(&failures, value);
+                            }
+                        },
+                    }
+                    TypeArgument::Failures(&&failures)
+                },
+            }
+        );
+    }
+    return resolved;
+}
+
+private const fn resolve_path(
+    catalog: CatalogView,
+    module: usize,
+    path: SourcePath,
+    span: Span
+) -> ResolvedPath throw CompileError + ConstructionRequest {
+    var parts: Vector<NamePart> = [];
+    for part in path.parts {
+        parts.push({
+            name: part.name,
+            arguments: resolved_arguments(catalog, module, part.arguments, span)?
+        });
+    }
+    return {
+        global: path.global,
+        parts: &&parts
+    };
+}
+
+private const fn cpp_parts(
+    parts: [NamePart],
+    span: Span
+) -> Vector<CppPart<TypeID>> throw CompileError {
+    var converted: Vector<CppPart<TypeID>> = [];
+    for part in parts {
+        var arguments: Vector<TypeID> = [];
+        for argument in part.arguments {
+            arguments.push(type_only(argument, span)?);
+        }
+        converted.push({
+            name: part.name,
+            arguments: &&arguments
+        });
+    }
+    return converted;
+}
+
+const fn validate_operation(
+    catalog: CatalogView,
+    success: TypeID,
+    failures: [TypeID],
+    span: Span
+) -> void throw CompileError {
+    if contains_operation(catalog.type_contents, success) =>
+        throw compile_error(span, "an operation success type cannot contain another operation");
+    for failure in failures {
+        require_failure_type(catalog, failure, span)?;
+    }
+}
+
+private const fn select_cpp_prefix(
+    catalog: CatalogView,
+    module: usize,
+    global: bool,
+    first: String,
+    span: Span
+) -> CppLookup throw CompileError {
+    if global => return .Name({
+        scope: .Global,
+        ...
+    });
+    let selected = lookup(catalog, module, first, span)?;
+    if selected.index != catalog.declarations.length() {
+        return match catalog.declarations[selected.index].kind {
+            .CppName(prefix) => .Name(prefix),
+            _ => .Absent,
+        };
+    }
+    if !catalog.cpp_namespaces[module].is_empty() => return .Name({
+        scope: .Module(module),
+        ...
+    });
+    return .Absent;
+}
+
+const fn select_cpp_name(
+    catalog: CatalogView,
+    module: usize,
+    path: SourcePath,
+    span: Span
+) -> CppLookup throw CompileError {
+    if path.parts.is_empty() => throw compile_error(span, "an external path requires a name");
+    return match select_cpp_prefix(catalog, module, path.global, path.parts.first().name, span)? {
+        .Absent => .Absent,
+        .Name(prefix) => .Name(qualify_cpp_source_name(prefix, path, span)?),
+    };
+}
+
+const fn qualify_cpp_source_name(
+    prefix: CppName<TypeID>,
+    path: SourcePath,
+    span: Span
+) -> CppName<TypeID> throw CompileError {
+    var name = prefix;
+    let start = if name.parts.is_empty() { 0usize } else { 1usize };
+    for index in start..path.parts.length() {
+        name.parts.push({
+            name: path.parts[index].name,
+            ...
+        });
+    }
+    require_cpp_name(name, span)?;
+    return name;
+}
+
+const fn prepare_cpp_name(
+    input: BodyInput,
+    selected: CppName<TypeID>,
+    path: SourcePath,
+    span: Span,
+    &state: BodyState
+) -> CppName<TypeRef> throw CompileError + ConstructionRequest {
+    var name = CppName<TypeRef> {
+        scope: selected.scope,
+        ...
+    };
+    for part in selected.parts {
+        var arguments: Vector<TypeRef> = [];
+        for type in part.arguments {
+            arguments.push(.Concrete(type));
+        }
+        name.parts.push({
+            name: part.name,
+            arguments: &&arguments
+        });
+    }
+    assert(name.parts.length() >= path.parts.length(), "a native alias retains its path prefix");
+    let prefix = name.parts.length() - path.parts.length();
+    for index in 0..path.parts.length() {
+        var arguments: Vector<TypeRef> = [];
+        for argument in path.parts[index].arguments {
+            match argument {
+                .Type(type) => arguments.push(
+                    match check_annotation(input, .Explicit(type), &state)? {
+                        .Type(reference) => reference,
+                        .Infer => {
+                            assert(false, "a C++ type argument is explicit");
+                        },
+                    }
+                ),
+                .Projection(_) | .Failures(_) => throw compile_error(
+                    span,
+                    "C++ type arguments require ordinary types"
+                ),
+            }
+        }
+        name.parts[prefix + index].arguments = &&arguments;
+    }
+    return name;
+}
+
+private const fn external_name(
+    catalog: CatalogView,
+    module: usize,
+    path: ResolvedPath,
+    span: Span
+) -> CppLookup throw CompileError {
+    if path.parts.is_empty() => throw compile_error(span, "an external path requires a name");
+    match select_cpp_prefix(catalog, module, path.global, path.parts.first().name, span)? {
+        .Name(prefix) => {
+            var name = prefix;
+            let suffix = cpp_parts(path.parts, span)?;
+            let start = if name.parts.is_empty() {
+                0usize
+            } else {
+                name.parts.last().arguments = suffix.first().arguments;
+                1usize
+            };
+            for index in start..suffix.length() {
+                name.parts.push(suffix[index]);
+            }
+            require_cpp_name(name, span)?;
+            return .Name(&&name);
+        },
+        .Absent => return .Absent,
+    }
+}
+
+private const fn path_type(
+    catalog: CatalogView,
+    module: usize,
+    path: ResolvedPath,
+    span: Span
+) -> TypeID throw CompileError + ConstructionRequest {
+    if path.parts.is_empty() => throw compile_error(span, "a type path requires a name");
+    if !path.global {
+        let selected = lookup(catalog, module, path.parts[0].name, span)?;
+        if selected.index != catalog.declarations.length() {
+            match catalog.declarations[selected.index].kind {
+                .Type(value) => {
+                    if path.parts.length() != 1 =>
+                        throw compile_error(span, "a Carven type does not contain nested types");
+                    if !path.parts[0].arguments.is_empty() =>
+                        throw compile_error(span, "this type does not accept type arguments");
+                    return value;
+                },
+                .Nominal(_) | .Vector | .Range | .Operation => {
+                    if path.parts.length() != 1 =>
+                        throw compile_error(span, "a Carven type does not contain nested types");
+                    return apply_type(
+                        catalog,
+                        selected,
+                        path.parts[0].arguments,
+                        .Layout,
+                        module,
+                        span
+                    )?;
+                },
+                .CppName(_) => {},
+                _ => throw compile_error(span, "the selected declaration is not a type"),
+            }
+        }
+    }
+    match external_name(catalog, module, path, span)? {
+        .Name(name) => return require_type(catalog, .CppNamed(name))?,
+        .Absent => throw compile_error(span, "unknown type name"),
+    }
+}
+
+const fn native_target(
+    input: BodyInput,
+    path: SourcePath,
+    span: Span,
+    &state: BodyState
+) -> CppName<TypeRef> throw CompileError + ConstructionRequest {
+    if path.parts.is_empty() =>
+        throw compile_error(span, "a native function target requires a name");
+    var name = CppName<TypeID> {
+        scope: .Global,
+        ...
+    };
+    for part in path.parts {
+        name.parts.push({
+            name: part.name,
+            ...
+        });
+    }
+    require_cpp_name(name, span)?;
+    return prepare_cpp_name(input, name, path, span, &state)?;
+}
+
+const fn syntax_type(
+    catalog: CatalogView,
+    module: usize,
+    source: SyntaxTypeID
+) -> TypeID throw CompileError + ConstructionRequest {
+    catalog.inputs.read(.TypeSyntax(module, source, .Concrete), .Require);
+    return match catalog.scopes[module].type_expressions[source.index] {
+        .Bound(use) => {
+            let source = catalog.type_forms.uses[use.index];
+            match source.type {
+                .Concrete(value) => value,
+                .Bound(_) => match source.resolved {
+                    .Resolved(value) => value,
+                    .Unresolved => throw ConstructionRequest::TypeQuery(use),
+                },
+            }
+        },
+        .FailureParameter(_) => {
+            assert(false, "failure parameters are read through their failure expressions");
+        },
+        .Unbound | .RecordQualifier(_) => {
+            assert(false, "all source type uses are bound before concrete formation");
+        },
+    };
+}
+
+const fn annotation(
+    catalog: CatalogView,
+    module: usize,
+    value: TypeAnnotation
+) -> TypeID throw CompileError + ConstructionRequest =>
+    match value {
+        .Inferred => { index: catalog.types.length() },
+        .Explicit(id) => syntax_type(catalog, module, id)?,
+    };
+
+const fn complete_type_request(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    request: ConstructionRequest,
+    values: StaticValues
+) -> bool throw AnalysisError + ConstructionRequest =>
+    match request {
+        .SourceNominal(definition) => {
+            bind_nominal_declaration(modules, &catalog, definition)?;
+            true
+        },
+        .TypeQuery(query) => {
+            complete_type_query(modules, &catalog, query, values)?;
+            true
+        },
+        _ => complete_types(modules, &catalog, request, values)?,
+    };
+
+private const fn same_scope(left: DeclarationScope, right: DeclarationScope) -> bool =>
+    match left {
+        .Module => match right {
+            .Module => true,
+            _ => false
+        },
+        .Associated(owner) => match right {
+            .Associated(other) => owner.index == other.index,
+            _ => false,
+        },
+        .Receiver(owner) => match right {
+            .Receiver(other) => owner.index == other.index,
+            _ => false,
+        },
+    };
+
+const fn record_index(catalog: CatalogView, value: TypeID) -> usize =>
+    match catalog.types[value.index].kind {
+        .Record(index) => index,
+        _ => {
+            assert(false, "record operations require a nominal record type");
+        },
+    };
+
+const fn enum_index(catalog: CatalogView, value: TypeID) -> usize =>
+    match catalog.types[value.index].kind {
+        .Enum(index) => index,
+        _ => {
+            assert(false, "enum operations require a nominal enum type");
+        },
+    };
+
+const fn record_declaration(catalog: CatalogView, value: TypeID) -> DeclID =>
+    catalog.records[record_index(catalog, value)].declaration;
+
+private const fn inside_class(lexical: LexicalOwner, owner: DeclID) -> bool =>
+    match lexical {
+        .Class(selected) => selected.index == owner.index,
+        .Module => false,
+    };
+
+const fn representation_allowed(
+    catalog: CatalogView,
+    lexical: LexicalOwner,
+    value: TypeID
+) -> bool =>
+    match catalog.types[value.index].kind {
+        .Record(index) =>
+            catalog.records[index].kind != .Class
+            || inside_class(lexical, catalog.records[index].declaration),
+        _ => true,
+    };
+
+private const fn operation_visible(
+    catalog: CatalogView,
+    module: usize,
+    lexical: LexicalOwner,
+    owner: DeclID,
+    operation: DeclID
+) -> bool {
+    if catalog.declarations[operation.index].visibility == .Private =>
+        return inside_class(lexical, owner);
+    return match callable_audience(catalog.declarations, operation) {
+        .Private => catalog.declarations[owner.index].module == catalog.scopes[module].name,
+        .Craft =>
+            domain(catalog.declarations[owner.index].module) == domain(catalog.scopes[module].name),
+        .Export => true,
+    };
+}
+
+const fn visible_operation(
+    catalog: CatalogView,
+    module: usize,
+    lexical: LexicalOwner,
+    scope: DeclarationScope,
+    operation: DeclID
+) -> bool =>
+    same_scope(catalog.declarations[operation.index].scope, scope)
+    && match scope {
+        .Associated(owner) | .Receiver(owner) => operation_visible(
+            catalog,
+            module,
+            lexical,
+            owner,
+            operation
+        ),
+        .Module => false,
+    };
+
+const fn lookup_operation(
+    catalog: CatalogView,
+    module: usize,
+    lexical: LexicalOwner,
+    scope: DeclarationScope,
+    name: str,
+    span: Span
+) -> DeclID throw CompileError {
+    catalog.inputs.read_name(module, lexical, scope, name);
+    let owner = match scope {
+        .Associated(owner) | .Receiver(owner) => owner,
+        .Module => {
+            assert(false, "operation lookup requires a nominal owner");
+        },
+    };
+    if owner.index >= catalog.operations_by_owner.length() =>
+        return { index: catalog.declarations.length() };
+    for operation in catalog.operations_by_owner[owner.index] {
+        let index = operation.index;
+        if catalog.declarations[index].name != name => continue;
+        if !same_scope(catalog.declarations[index].scope, scope) => throw compile_error(
+            span,
+            "operation selection does not match its associated or receiver form"
+        );
+        if !operation_visible(catalog, module, lexical, owner, operation) => throw compile_error(
+            span,
+            if catalog.declarations[index].visibility == .Private {
+                "private operations are visible only within their defining class"
+            } else { "operation is not visible from this module" }
+        );
+        return operation;
+    }
+    return { index: catalog.declarations.length() };
+}

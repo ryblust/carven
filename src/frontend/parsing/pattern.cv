@@ -1,0 +1,368 @@
+import .expression using infix_expression;
+import .recovery using { checkpoint, rewind }
+import .state using {
+    ParserState,
+    accept,
+    append_pattern,
+    append_type,
+    component,
+    current,
+    expect,
+    spelling
+}
+import .tree using { OptionalExpr, PatternField, PatternID, PatternKind, TypeAnnotation }
+import .type using { constraint_type, source_path }
+import frontend.lexing.text using { decode_character, decode_text }
+import frontend.lexing.token using { Token, TokenKind }
+import source.text using { CompileError, Span, byte_span, compile_error }
+
+private const fn case_pattern(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    qualifier: TypeAnnotation,
+    name: String,
+    name_span: Span,
+    start: usize
+) -> PatternID throw CompileError {
+    var payload: Vector<PatternID> = [];
+    if accept(tokens, &state, .LeftParen) {
+        while current(tokens, state).kind != .RightParen {
+            payload.push(read_pattern(bytes, tokens, &state)?);
+            if !accept(tokens, &state, .Comma) => break;
+        }
+        expect(tokens, &state, .RightParen, "expected ')' after enum payload patterns")?;
+    }
+    let pattern = append_pattern(
+        &state,
+        .Case(qualifier, name, &&payload),
+        byte_span(start, tokens[state.position - 1].span.end as usize)
+    );
+    state.output.patterns[pattern.index].name_span = name_span;
+    return pattern;
+}
+
+private const fn record_pattern(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    qualifier: TypeAnnotation,
+    start: usize
+) -> PatternID throw CompileError {
+    var fields: Vector<PatternField> = [];
+    var rest = false;
+    while current(tokens, state).kind != .RightBrace {
+        if accept(tokens, &state, .Ellipsis) {
+            rest = true;
+            accept(tokens, &state, .Comma);
+            break;
+        }
+        let field_start = current(tokens, state).span.start as usize;
+        if current(tokens, state).kind == .AndAnd => throw compile_error(
+            current(tokens, state).span,
+            "Take pattern bindings are not supported"
+        );
+        let writable = accept(tokens, &state, .Ampersand);
+        let field = expect(tokens, &state, .Identifier, "expected a record field name")?;
+        let name = spelling(bytes, field.span);
+        let span = byte_span(field_start, field.span.end as usize);
+        let pattern = if writable {
+            append_pattern(&state, .Binding(name, .Write), span)
+        } else if accept(tokens, &state, .Colon) {
+            read_pattern(bytes, tokens, &state)?
+        } else {
+            append_pattern(&state, .Binding(name, .Read), field.span)
+        };
+        fields.push({
+            name: name,
+            pattern: pattern,
+            span: span
+        });
+        if !accept(tokens, &state, .Comma) => break;
+    }
+    let end = expect(tokens, &state, .RightBrace, "expected '}' after record pattern fields")?;
+    return append_pattern(
+        &state,
+        .Record(qualifier, &&fields, rest),
+        byte_span(start, end.span.end as usize)
+    );
+}
+
+private const fn pattern_atom(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> PatternID throw CompileError {
+    let token = current(tokens, state);
+    state.position += 1;
+    match token.kind {
+        .Identifier | .ColonColon => {
+            state.position -= 1;
+            let path = source_path(bytes, tokens, &state, .Type)?;
+            if accept(tokens, &state, .LeftBrace) {
+                let type_id = append_type(
+                    &state,
+                    .Named(&&path),
+                    {
+                        start: token.span.start,
+                        end: tokens[state.position - 2].span.end
+                    }
+                );
+                return record_pattern(
+                    bytes,
+                    tokens,
+                    &state,
+                    .Explicit(type_id),
+                    token.span.start as usize
+                )?;
+            }
+            if !path.global && path.parts.length() == 1 && path.parts[0].arguments.is_empty() {
+                let name = path.parts[0].name;
+                return append_pattern(
+                    &state,
+                    if name == "_" { .Wildcard } else { .Binding(name, .Read) },
+                    token.span
+                );
+            }
+            var owner = &&path;
+            let member = owner.parts.pop();
+            if owner.parts.is_empty() || !member.arguments.is_empty() => throw compile_error(
+                token.span,
+                "an enum case pattern requires a type and a simple case name"
+            );
+            let type_id = append_type(
+                &state,
+                .Named(&&owner),
+                {
+                    start: token.span.start,
+                    end: tokens[state.position - 1].span.end
+                }
+            );
+            return case_pattern(
+                bytes,
+                tokens,
+                &state,
+                .Explicit(type_id),
+                member.name,
+                member.span,
+                token.span.start as usize
+            )?;
+        },
+        .LeftBrace => return record_pattern(
+            bytes,
+            tokens,
+            &state,
+            .Inferred,
+            token.span.start as usize
+        )?,
+        .Dot => {
+            let name_span = current(tokens, state).span;
+            let name = component(bytes, tokens, &state)?;
+            return case_pattern(
+                bytes,
+                tokens,
+                &state,
+                .Inferred,
+                name,
+                name_span,
+                token.span.start as usize
+            )?;
+        },
+        .Integer => return append_pattern(
+            &state,
+            .Integer(spelling(bytes, token.span)),
+            token.span
+        ),
+        .Floating => return append_pattern(
+            &state,
+            .Floating(spelling(bytes, token.span)),
+            token.span
+        ),
+        .Minus => {
+            let number = current(tokens, state);
+            if number.kind != .Integer && number.kind != .Floating =>
+                throw compile_error(number.span, "expected a number after '-' in pattern");
+            state.position += 1;
+            var text: String = "-";
+            text.append(spelling(bytes, number.span));
+            let kind = if number.kind == .Integer {
+                PatternKind::Integer(&&text)
+            } else {
+                PatternKind::Floating(&&text)
+            };
+            return append_pattern(
+                &state,
+                kind,
+                {
+                    start: token.span.start,
+                    end: number.span.end
+                }
+            );
+        },
+        .Character => return append_pattern(
+            &state,
+            .Character(decode_character(bytes, token.span)?),
+            token.span
+        ),
+        .Text => return append_pattern(&state, .Text(decode_text(bytes, token.span)?), token.span),
+        .CStringLiteral => throw compile_error(
+            token.span,
+            "C string literals are not supported in patterns"
+        ),
+        .True => return append_pattern(&state, .Boolean(true), token.span),
+        .False => return append_pattern(&state, .Boolean(false), token.span),
+        .Is => {
+            let type = constraint_type(bytes, tokens, &state)?;
+            return append_pattern(
+                &state,
+                .Constraint(type),
+                {
+                    start: token.span.start,
+                    end: state.output.types[type.index].span.end
+                }
+            );
+        },
+        .LeftBracket => {
+            var elements: Vector<PatternID> = [];
+            while current(tokens, state).kind != .RightBracket {
+                elements.push(read_pattern(bytes, tokens, &state)?);
+                if !accept(tokens, &state, .Comma) => break;
+            }
+            let end = expect(tokens, &state, .RightBracket, "expected ']' after array pattern")?;
+            return append_pattern(
+                &state,
+                .Array(&&elements),
+                {
+                    start: token.span.start,
+                    end: end.span.end
+                }
+            );
+        },
+        .LeftParen => {
+            var elements: Vector<PatternID> = [];
+            var tuple = false;
+            if current(tokens, state).kind != .RightParen {
+                elements.push(read_pattern(bytes, tokens, &state)?);
+                while accept(tokens, &state, .Comma) {
+                    tuple = true;
+                    if current(tokens, state).kind == .RightParen => break;
+                    elements.push(read_pattern(bytes, tokens, &state)?);
+                }
+            }
+            let end = expect(tokens, &state, .RightParen, "expected ')' after tuple pattern")?;
+            if elements.length() == 1 && !tuple => return elements[0];
+            return append_pattern(
+                &state,
+                .Tuple(&&elements),
+                {
+                    start: token.span.start,
+                    end: end.span.end
+                }
+            );
+        },
+        .Ampersand => {
+            let name = expect(tokens, &state, .Identifier, "expected a binding name after '&'")?;
+            return append_pattern(
+                &state,
+                .Binding(spelling(bytes, name.span), .Write),
+                {
+                    start: token.span.start,
+                    end: name.span.end
+                }
+            );
+        },
+        .AndAnd => throw compile_error(token.span, "Take pattern bindings are not supported"),
+        _ => throw compile_error(
+            token.span,
+            "expected a record, enum case, tuple, literal, binding, or '_' pattern"
+        ),
+    }
+}
+
+private const fn range_end(kind: TokenKind) -> bool =>
+    match kind {
+        .FatArrow | .If | .Pipe | .Comma | .RightParen | .RightBracket | .RightBrace | .End => true,
+        _ => false,
+    };
+
+private const fn range_pattern(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> PatternID throw CompileError {
+    if current(tokens, state).kind == .Is => return pattern_atom(bytes, tokens, &state)?;
+    let saved = checkpoint(state);
+    let start = current(tokens, state).span.start as usize;
+    var begin = OptionalExpr::None;
+    var range = false;
+    try {
+        let kind = current(tokens, state).kind;
+        if kind != .DotDot && kind != .DotDotEqual {
+            begin = .Value(infix_expression(bytes, tokens, &state, 8, false)?);
+        }
+        let next = current(tokens, state).kind;
+        range = next == .DotDot || next == .DotDotEqual;
+    } catch {
+        CompileError(_) => {},
+    }
+    if !range {
+        rewind(&state, saved);
+        return pattern_atom(bytes, tokens, &state)?;
+    }
+    let operation = current(tokens, state);
+    state.position += 1;
+    var end = OptionalExpr::None;
+    if !range_end(current(tokens, state).kind) {
+        end = .Value(infix_expression(bytes, tokens, &state, 8, false)?);
+    }
+    let has_begin = match begin {
+        .None => false,
+        .Value(_) => true
+    };
+    let has_end = match end {
+        .None => false,
+        .Value(_) => true
+    };
+    if (!has_begin && !has_end) || (operation.kind == .DotDotEqual && !has_end) =>
+        throw compile_error(
+            operation.span,
+            "range pattern requires a bound and an inclusive upper bound cannot be omitted"
+        );
+    return append_pattern(
+        &state,
+        .Range(begin, end, operation.kind == .DotDotEqual),
+        byte_span(start, tokens[state.position - 1].span.end as usize)
+    );
+}
+
+const fn read_pattern(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> PatternID throw CompileError {
+    if state.depth >= 128 => throw compile_error(
+        current(tokens, state).span,
+        "pattern nesting exceeds the initial compiler limit"
+    );
+    state.depth += 1;
+    let first = range_pattern(bytes, tokens, &state)?;
+    if !accept(tokens, &state, .Pipe) {
+        state.depth -= 1;
+        return first;
+    }
+    var alternatives: Vector<PatternID> = [first];
+    while {
+        alternatives.push(range_pattern(bytes, tokens, &state)?);
+        if !accept(tokens, &state, .Pipe) => break;
+    }
+    let pattern = append_pattern(
+        &state,
+        .Or(&&alternatives),
+        {
+            start: state.output.patterns[first.index].span.start,
+            end: tokens[state.position - 1].span.end,
+        }
+    );
+    state.depth -= 1;
+    return pattern;
+}

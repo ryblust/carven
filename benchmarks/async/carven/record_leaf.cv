@@ -1,0 +1,26 @@
+import std::async using yield_once;
+
+private struct Pair {
+    first: u64,
+    second: u64,
+}
+
+private async fn successor(value: u64) -> Pair {
+    await yield_once();
+    return {
+        first: value,
+        second: value + 1
+    };
+}
+
+private export(cpp) async fn sum_pairs(count: u64) -> u64 {
+    var sum = 0u64;
+    for index in 0..count {
+        let next = successor(index);
+        await yield_once();
+        let pair = await next;
+        sum += pair.first + pair.second;
+    }
+    return sum;
+}
+

@@ -1,0 +1,512 @@
+import .contracts using contract_gate;
+import .library_contracts using { library_gate, strict_contract }
+import .library_product using build_libraries;
+import .library_witnesses using { partial_input, selection_inputs }
+import .measurement using { executable, fixtures, probe_binary, repeat, stats, truncate }
+import .product using build_product;
+import .support using {
+    Fixture,
+    JSONFailure,
+    arguments,
+    number,
+    option,
+    read_json,
+    replay_paths,
+    require,
+    save,
+    sha256,
+    study_driver,
+    tool
+}
+import runner.order using CaseOrder;
+import std::fs using {
+    FileError,
+    create_directories,
+    create_directory_new,
+    join,
+    read_bytes,
+    resolve,
+    parent,
+    write_bytes,
+    write_text
+}
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+
+private const event_sha = "ac9cad2b8450f83005d3d7ab81ddd1c3a42e96d06d36a933b399d8509c0e30c6";
+
+private struct Engine {
+    label: String,
+    binary: String,
+    command: String,
+}
+
+private struct Stage {
+    mode: String,
+    expected: u64,
+}
+
+private struct Settings {
+    rounds: u64,
+    minimum_ms: u64,
+    batch: u64,
+}
+
+private const fn field_name(name: str) -> str =>
+    match name {
+        "events32" => "message",
+        "events256" => "request_id",
+        "small_objects" | "empty_objects" | "narrow_tree" => "id",
+        "mixed_strings" => "value",
+        "escape_free" => "plain",
+        "duplicates" => "label",
+        _ => "",
+    };
+
+private const fn checksum(node: JSONValue) -> u64 throw JSONValueError {
+    var total = 1u64;
+    match node.kind() {
+        .Number => { total += node.number_text()?.byte_length() as u64; },
+        .String => { total += node.as_str()?.byte_length() as u64; },
+        .Array => {
+            for child in node.elements()? {
+                total += checksum(child)?;
+            }
+        },
+        .Object => {
+            for (key, child) in node.members()? {
+                total += (key.byte_length() as u64) + checksum(child)?;
+            }
+        },
+        _ => {},
+    }
+    return total;
+}
+
+private const fn selected(doc: JSONValue, key: str) -> u64 throw JSONValueError {
+    if !doc.has("records")? => return 0;
+    let records = doc.elements_at("records")?;
+    if records.is_empty() => return 0;
+    let members = records[0].members()?;
+    var index = members.length();
+    while index > 0 {
+        index -= 1;
+        if members[index].0 != key => continue;
+        let node = members[index].1;
+        let text = if node.kind() == .Number { node.number_text()? } else { node.as_str()? };
+        var value = 0xcbf29ce484222325u64;
+        for byte in text.bytes {
+            value = (value ^ (byte as u64)) * 0x100000001b3u64;
+        }
+        return value;
+    }
+    return 0;
+}
+
+private fn inputs(work: str) -> Vector<Fixture> throw JSONFailure + FileError {
+    var result = fixtures(work)?;
+    let directory = join(work, "inputs");
+    let duplicates = join(directory, "duplicates.json");
+    let member = r#"{"duplicate":1.02000E+999,"dupli\u0063ate":-0,"label":"caf\u00e9","values":[-1.25e-11111,18446744073709551616]}"#;
+    write_text(duplicates, f"{{\"records\":[{repeat(f"{member},", 63)}{member}]}}")?;
+    result.push({
+        name: "duplicates",
+        path: duplicates
+    });
+    let originals = result;
+    for name in ["events32", "narrow_tree", "mixed_strings"] {
+        for fixture in originals {
+            if fixture.name == name => result.push(truncate(fixture, directory)?);
+        }
+    }
+    return result;
+}
+
+private const fn engines(work: str, external: str, mode: str) -> [Engine; 3] =>
+    [
+        {
+            label: "carven",
+            binary: executable(work, "carven", false),
+            command: mode
+        },
+        {
+            label: "cpp",
+            binary: executable(work, "cpp", false),
+            command: if mode == "scan" { "strict" } else { mode }
+        },
+        {
+            label: if mode == "scan" || mode == "pick" { "simdjson" } else { "yyjson" },
+            binary: external,
+            command: mode
+        },
+    ];
+
+private fn checks(fixture: Fixture) -> Vector<Stage> throw JSONFailure + JSONValueError {
+    let key = field_name(fixture.name);
+    if key.is_empty() => return [
+        {
+            mode: "scan",
+            expected: 0
+        }
+    ];
+    let tree = read_json(fixture.path)?;
+    return [
+        {
+            mode: "scan",
+            expected: 1
+        },
+        {
+            mode: "pick",
+            expected: selected(tree, key)?
+        },
+        {
+            mode: "build",
+            expected: 1
+        },
+        {
+            mode: "walk",
+            expected: checksum(tree)?
+        },
+        {
+            mode: "drop",
+            expected: 1
+        }
+    ];
+}
+
+private const fn expected_selection(path: str, data: str, key: str) -> u64 throw JSONFailure =>
+    try {
+        selected(JSONValue::parse(data)?, key)?
+    } catch {
+        JSONParseError(error) => throw JSONFailure {
+            message: f"invalid selection input {path} at byte {error.offset}"
+        },
+        JSONValueError(_) => throw JSONFailure { message: f"invalid selection '{key}' in {path}" },
+    };
+
+private fn selections(work: str, external: str, batch: u64) -> u64 throw JSONFailure + FileError {
+    let providers = engines(work, external, "pick");
+    let directory = join(work, "contracts");
+    for index in 0..selection_inputs.length() {
+        let (data, key) = selection_inputs[index];
+        let path = join(directory, f"select-{index}.json");
+        write_text(path, data)?;
+        let expected = expected_selection(path, data, key)?;
+        for provider in providers {
+            probe_binary(
+                work,
+                provider.binary,
+                provider.command,
+                path,
+                expected,
+                1,
+                batch,
+                key,
+                false
+            )?;
+        }
+    }
+    let partial = join(directory, "partial.json");
+    write_bytes(partial, partial_input.bytes)?;
+    let expected = expected_selection(partial, r#"{"records":[{"id":7}]}"#, "id")?;
+    probe_binary(work, external, "pick", partial, expected, 1, batch, "id", false)?;
+    probe_binary(work, external, "scan", partial, 0, 1, batch, "", false)?;
+    return selection_inputs.length() as u64;
+}
+
+private fn sample_stage(
+    work: str,
+    players: [Engine],
+    input: Fixture,
+    stage: Stage,
+    settings: Settings,
+    &order: CaseOrder
+) -> JSONValue throw JSONFailure + JSONValueError {
+    let key = if stage.mode == "pick" { field_name(input.name) } else { "" };
+    let goal = if stage.mode == "drop"
+        && settings.minimum_ms > 3
+    { 3u64 } else { settings.minimum_ms };
+    var counts: [u64; 4] = [0; 4];
+    var labels: Vector<String> = [];
+    for index in 0..players.length() {
+        let engine = players[index];
+        labels.push(engine.label);
+        var count = settings.batch * 8;
+        while probe_binary(
+            work,
+            engine.binary,
+            engine.command,
+            input.path,
+            stage.expected,
+            count,
+            settings.batch,
+            key,
+            false
+        )?.elapsed / 1000000 < goal {
+            require(
+                count <= (1u64 << 25),
+                f"{engine.label} {stage.mode}: calibration reached iteration limit"
+            )?;
+            count *= 2;
+        }
+        counts[index] = count;
+    }
+    labels.push("repeat");
+    counts[3] = counts[0];
+
+    var log = JSONValue::array();
+    var measurements: Vector<[u64; 4]> = [];
+    for round in 0..settings.rounds + 2 {
+        var samples: [u64; 4] = [0; 4];
+        var row = JSONValue::object();
+        for index in order.shuffled(4) {
+            let engine = players[if index == 3 { 0usize } else { index }];
+            let observation = probe_binary(
+                work,
+                engine.binary,
+                engine.command,
+                input.path,
+                stage.expected,
+                counts[index],
+                settings.batch,
+                key,
+                false
+            )?;
+            require(observation.elapsed > 0, "stage clock reported zero")?;
+            samples[index] = observation.elapsed;
+            row.set(labels[index], JSONValue::unsigned_integer(observation.elapsed))?;
+        }
+        if round >= 2 {
+            measurements.push(samples);
+            log.push(&&row)?;
+        }
+    }
+    var counts_report = JSONValue::object();
+    var summary = JSONValue::object();
+    for index in 0usize..4 {
+        var elapsed: Vector<f64> = [];
+        var ratios: Vector<f64> = [];
+        for row in measurements {
+            let duration = (row[index] as f64) / (counts[index] as f64);
+            elapsed.push(duration);
+            ratios.push(duration / ((row[0] as f64) / (counts[0] as f64)));
+        }
+        let details = stats(elapsed, ratios)?;
+        var entry = JSONValue::object();
+        entry.set("median_ns", details.get("median_ns")?)?;
+        entry.set("mad_ns", details.get("mad_ns")?)?;
+        entry.set("ratio_to_carven", details.get("paired")?)?;
+        summary.set(labels[index], &&entry)?;
+        counts_report.set(labels[index], JSONValue::unsigned_integer(counts[index]))?;
+    }
+    var result = JSONValue::object();
+    result.set("counts", &&counts_report)?;
+    result.set("checksum_per_iteration", JSONValue::unsigned_integer(stage.expected))?;
+    result.set("rows_ns", &&log)?;
+    result.set("summary", &&summary)?;
+    if stage.mode == "build" || stage.mode == "walk" || stage.mode == "drop" {
+        var allocations = JSONValue::object();
+        for engine in players {
+            let external = engine.label == "yyjson";
+            let binary: String = if external { engine.binary } else { executable(
+                    work,
+                    engine.label,
+                    true
+                ) };
+
+            let allocation = probe_binary(
+                work,
+                binary,
+                engine.command,
+                input.path,
+                stage.expected,
+                settings.batch,
+                settings.batch,
+                if external { "allocations" } else { "" },
+                true
+            )?.allocations;
+            var entry = JSONValue::object();
+            entry.set("count", allocation.get("count")?)?;
+            entry.set("requests", allocation.get("new")?)?;
+            entry.set("releases", allocation.get("delete")?)?;
+            entry.set("bytes", allocation.get("bytes")?)?;
+            entry.set("requests_by_size", allocation.get("requests_by_size")?)?;
+            allocations.set(engine.label, &&entry)?;
+        }
+        result.set("allocations", &&allocations)?;
+    }
+    return result;
+}
+
+private const fn verify_release(
+    stages: JSONValue,
+    fixture: str
+) throw JSONFailure + JSONValueError {
+    for label in ["carven", "cpp", "yyjson"] {
+        let build = stages.get("build")?.get("allocations")?.get(label)?;
+        let walk = stages.get("walk")?.get("allocations")?.get(label)?;
+        let drop = stages.get("drop")?.get("allocations")?.get(label)?;
+        require(
+            build.get_u64("requests")? == build.get_u64("releases")? + drop.get_u64("releases")?
+            && drop.get_u64("requests")? == 0
+            && walk.get_u64("requests")? == 0
+            && walk.get_u64("releases")? == 0,
+            f"{fixture}: allocation/release imbalance in {label}"
+        )?;
+    }
+}
+
+private fn main(args) throw JSONFailure {
+    try {
+        let cli = arguments(
+            args,
+            [
+                "--compiler",
+                "--cxx",
+                "--cc",
+                "--dependencies",
+                "--work",
+                "--replay",
+                "--baseline",
+                "--rounds",
+                "--minimum-ms",
+                "--batch"
+            ],
+            ["--contracts-only", "--help", "-h"]
+        )?;
+        if cli.has("--help")? || cli.has("-h")? {
+            println(
+                "usage: json libraries --dependencies DIR --work DIR [--compiler PATH] [--cxx PATH] [--cc PATH] [--replay DIR] [--baseline FILE] [--rounds N] [--minimum-ms N] [--batch N] [--contracts-only]"
+            );
+            return;
+        }
+        let source = option(cli, "--dependencies", "")?;
+        let destination = option(cli, "--work", "")?;
+        require(
+            !source.is_empty() && !destination.is_empty(),
+            "--dependencies and --work are required"
+        )?;
+        let work = resolve(destination)?;
+        create_directories(parent(work))?;
+        require(create_directory_new(work)?, f"comparison work directory already exists: {work}")?;
+        let settings = Settings {
+            rounds: number(option(cli, "--rounds", "16")?)?,
+            minimum_ms: number(option(cli, "--minimum-ms", "25")?)?,
+            batch: number(option(cli, "--batch", "16")?)?,
+        };
+        require(
+            settings.batch > 0
+            && settings.batch <= (1u64 << 23)
+            && settings.rounds > 0
+            && settings.rounds <= (~0u64) - 2
+            && settings.minimum_ms > 0,
+            "rounds, minimum time and batch must be positive and representable"
+        )?;
+
+        var paths = replay_paths()?;
+        paths.replay = option(cli, "--replay", paths.replay)?;
+        paths.baseline = option(cli, "--baseline", paths.baseline)?;
+        let compiler = tool(option(cli, "--compiler", "carven")?)?;
+        let native = study_driver(compiler, "")?;
+        let cxx = tool(option(cli, "--cxx", native)?)?;
+        let cc = tool(option(cli, "--cc", join(parent(native), "clang"))?)?;
+        let hash_log = join(work, "sha256.log");
+        require(
+            sha256(paths.events, hash_log)? == event_sha,
+            "events32 is no longer the frozen event corpus"
+        )?;
+
+        var receipt = build_product(
+            work,
+            compiler,
+            cxx,
+            paths,
+            {
+                stage_source: paths.owning,
+                ...
+            }
+        )?;
+        let (external, libraries) = build_libraries(
+            work,
+            resolve(source)?,
+            paths.adapter,
+            cc,
+            cxx
+        )?;
+        receipt.set("external", &&libraries)?;
+        receipt.set("benchmark_sha256", JSONValue::string(sha256(paths.owning, hash_log)?))?;
+
+        let cases = inputs(work)?;
+        var contracts = contract_gate(work, paths.baseline, join(paths.replay, "corpus"), cases)?;
+        strict_contract(work, &contracts)?;
+        let total = library_gate(work, external, &contracts)?;
+        let selected_count = selections(work, external, settings.batch)?;
+
+        for fixture in cases {
+            for stage in checks(fixture)? {
+                let key = if stage.mode == "pick" { field_name(fixture.name) } else { "" };
+                for engine in engines(work, external, stage.mode) {
+                    probe_binary(
+                        work,
+                        engine.binary,
+                        engine.command,
+                        fixture.path,
+                        stage.expected,
+                        settings.batch,
+                        settings.batch,
+                        key,
+                        false
+                    )?;
+                }
+            }
+        }
+
+        var result = JSONValue::object();
+        result.set("rounds", JSONValue::unsigned_integer(settings.rounds))?;
+        result.set("minimum_ms", JSONValue::unsigned_integer(settings.minimum_ms))?;
+        result.set("batch", JSONValue::unsigned_integer(settings.batch))?;
+        result.set("receipt", &&receipt)?;
+        result.set("contracts", &&contracts)?;
+        result.set("selection_contracts", JSONValue::unsigned_integer(selected_count))?;
+        result.set("partial_read_distinguished_from_full_validation", JSONValue::boolean(true))?;
+        result.set("cases", JSONValue::object())?;
+        save(join(work, "contracts.json"), result)?;
+        println(f"Contract gates passed: {total} frames");
+        if cli.has("--contracts-only")? => return;
+
+        var case_report = JSONValue::object();
+        var order = CaseOrder::seeded(20261122u32);
+        for fixture in cases {
+            var entry = JSONValue::object();
+            entry.set("sha256", JSONValue::string(sha256(fixture.path, hash_log)?))?;
+            entry.set(
+                "bytes",
+                JSONValue::unsigned_integer(read_bytes(fixture.path)?.length() as u64)
+            )?;
+            var stages = JSONValue::object();
+            for stage in checks(fixture)? {
+                println(f"Measuring {fixture.name} {stage.mode}");
+                stages.set(
+                    stage.mode,
+                    sample_stage(
+                        work,
+                        engines(work, external, stage.mode),
+                        fixture,
+                        stage,
+                        settings,
+                        &order
+                    )?
+                )?;
+            }
+            if stages.has("build")? => verify_release(stages, fixture.name)?;
+            entry.set("stages", &&stages)?;
+            case_report.set(fixture.name, &&entry)?;
+            let completed = case_report;
+            result.set("cases", &&completed)?;
+            save(join(work, "comparison.json"), result)?;
+        }
+        println(join(work, "comparison.json"));
+    } catch {
+        FileError(error) => throw JSONFailure { message: error.message },
+        JSONValueError(_) => throw JSONFailure { message: "cannot record JSON library comparison" },
+    }
+}

@@ -1,0 +1,824 @@
+import .plan using { TargetPlanView, api_signature_layout }
+import backend.cpp.native using native_owner;
+import backend.product.artifact using {
+    ModuleBody,
+    RuntimeContext,
+    ambient_lookup,
+    api_outcome_layout,
+    execution_layout,
+    type_header_demands
+}
+import semantic.callable.contracts using { call_stable_read, function_contract }
+import semantic.product.archive.model using LayoutDemand;
+import semantic.program.identity using function_identity;
+import semantic.program.model using { CheckedBody, CheckedProgramView, FunctionID, crosses_module }
+import semantic.program.structure using body_layout_roots;
+import semantic.type.canonical using { CppName, TypeID }
+import semantic.type.forms using nominal_instance;
+import semantic.type.graph using application_arguments;
+
+const no_api_consumer = ~0usize;
+
+struct LayoutInputs {
+    placements: [usize],
+    declarations: [String],
+    bodies: [LayoutDemand],
+}
+
+struct LayoutPlan {
+    entry_consumer: usize,
+    api_consumers: Vector<usize>,
+    provider_consumers: Vector<usize>,
+    provider_records: Vector<bool>,
+    constant_consumers: Vector<usize>,
+    // Each row retains the original complete-use consumer, independent of placement.
+    needed_records: Vector<Vector<bool>>,
+    needed_enums: Vector<Vector<bool>>,
+    type_headers: Vector<u8>,
+    native_consumers: Vector<Vector<usize>>,
+    native_bindings: Vector<Vector<usize>>,
+    // Name-only uses, indexed as records followed by enums, per consumer.
+    forwards: Vector<Vector<usize>>,
+    external_records: Vector<String>,
+    shared_records: Vector<bool>,
+    shared_enums: Vector<bool>,
+    shared_functions: Vector<bool>,
+    shared_contexts: Vector<bool>,
+    records: Vector<Vector<bool>>,
+    enums: Vector<Vector<bool>>,
+    contexts: Vector<Vector<bool>>,
+}
+
+private const fn add_consumer(&plan: LayoutPlan, program: CheckedProgramView) -> usize {
+    let index = plan.needed_records.length();
+    plan.needed_records.push(flags(program.records.length()));
+    plan.needed_enums.push(flags(program.enums.length()));
+    plan.type_headers.push(0);
+    plan.native_consumers.push([]);
+    plan.forwards.push([]);
+    return index;
+}
+
+private struct TypeDemand {
+    type: TypeID,
+    source: usize,
+    context: usize,
+    consumer: usize,
+    complete: bool,
+    enum_cases: bool,
+}
+
+private const fn flags(count: usize) -> Vector<bool> {
+    var result: Vector<bool> = [];
+    for _ in 0..count {
+        result.push(false);
+    }
+    return result;
+}
+
+private const fn declaration_owner(program: CheckedProgramView, declaration: usize) -> usize =>
+    match program.declarations[declaration].origin {
+        .Source(origin) => origin.source,
+        .Provided => program.sources.length(),
+    };
+
+private const fn demand(
+    &pending: Vector<TypeDemand>,
+    type: TypeID,
+    source: usize,
+    context: usize,
+    complete: bool,
+    consumer: usize
+) {
+    pending.push({
+        type: type,
+        source: source,
+        context: context,
+        complete: complete,
+        consumer: consumer,
+        ...
+    });
+}
+
+const fn layout_demands(program: CheckedProgramView) -> Vector<LayoutDemand> {
+    var result: Vector<LayoutDemand> = [];
+    for index in 0..program.functions.length() {
+        let id = FunctionID { index: index };
+        match program.functions[index].body {
+            .Source(body) => result.push({
+                consumer: function_identity(program, id),
+                function: id,
+                types: body_layout_roots(body),
+            }),
+            _ => {},
+        }
+    }
+    return result;
+}
+
+private const fn body_demands(
+    &pending: Vector<TypeDemand>,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    source: usize
+) {
+    for type in body_layout_roots(body) {
+        demand(&pending, type, source, source, true, source);
+    }
+}
+
+// Concrete closures can cross a source interface as an inferred result.
+// Calls into their generated bodies need a declaration in the defining module.
+private const fn share_body_targets(
+    program: CheckedProgramView,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    source: usize,
+    &shared: Vector<bool>
+) {
+    for expression in body.expressions {
+        match expression.kind {
+            .Call(.Instance(target), _)
+                | .FunctionValue(.Instance(target))
+                | .ClosureView(.Instance(target), _, _) => {
+                if shared[target.index] => continue;
+                let owner = native_owner(program, target);
+                if owner != source && owner < program.sources.length() =>
+                    shared[target.index] = true;
+            },
+            _ => {},
+        }
+    }
+}
+
+// A declaration only needs names unless the ABI selects ReadArg from a
+// complete layout. The public header and individual callers use the same rule.
+private const fn declaration_demands(
+    &pending: Vector<TypeDemand>,
+    program: CheckedProgramView,
+    target: TargetPlanView,
+    called: FunctionID,
+    consumer: usize
+) {
+    let count = program.sources.length();
+    let owner = native_owner(program, called);
+    let signature = function_contract(program.callables, program.functions[called.index]);
+    demand(&pending, signature.result, count, owner, false, consumer);
+    for index in 0..program.functions[called.index].parameters.length() {
+        let selected = program.functions[called.index].parameters[index];
+        let parameter = signature.parameters[selected.source_index];
+        let complete = parameter.access == .Read
+            && target.types.adaptive_read[parameter.value_type.index]
+            && !call_stable_read(program.callables, program.functions, .Instance(called), index);
+        demand(&pending, parameter.value_type, count, owner, complete, consumer);
+    }
+    for failure in signature.failures {
+        demand(&pending, failure, count, owner, false, consumer);
+    }
+}
+
+const fn consumer_contexts(plan: LayoutPlan, consumer: usize, count: usize) -> Vector<bool> {
+    var contexts = flags(count);
+    if consumer == no_api_consumer => return contexts;
+    for source in plan.native_consumers[consumer] {
+        contexts[source] = true;
+    }
+    return contexts;
+}
+
+// A propagated type can occur in a module with unrelated imports. Only
+// an explicit binding of the qualified path establishes a local origin.
+const fn binds_native_name(
+    program: CheckedProgramView,
+    bindings: [Vector<usize>],
+    owner: usize,
+    name: CppName<TypeID>
+) -> bool {
+    if owner >= bindings.length() => return false;
+    for index in bindings[owner] {
+        match program.declarations[index].kind {
+            .CppName(prefix) => {
+                if prefix.parts.length() > name.parts.length() => continue;
+                var matched = true;
+                for part in 0..prefix.parts.length() {
+                    if prefix.parts[part].name != name.parts[part].name {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched => return true;
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+private const fn demand_native_context(
+    &plan: LayoutPlan,
+    program: CheckedProgramView,
+    consumer: usize,
+    source: usize
+) {
+    if source >= program.sources.length() => return;
+    for prior in plan.native_consumers[consumer] {
+        if prior == source => return;
+    }
+    plan.native_consumers[consumer].push(source);
+}
+
+private const fn native_context(
+    &plan: LayoutPlan,
+    program: CheckedProgramView,
+    source: usize,
+    context: usize
+) {
+    if context >= program.sources.length() {
+        // Support values have no occurrence context. Their native declarations
+        // conservatively retain authored environments, never raw fragments.
+        for selected in 0..program.sources.length() {
+            if source == program.sources.length() => plan.shared_contexts[selected] = true;
+            else => plan.contexts[source][selected] = true;
+        }
+    } else if source == program.sources.length() {
+        plan.shared_contexts[context] = true;
+    } else {
+        plan.contexts[source][context] = true;
+    }
+}
+
+private const fn native_name(
+    &plan: LayoutPlan,
+    program: CheckedProgramView,
+    &pending: Vector<TypeDemand>,
+    name: CppName<TypeID>,
+    source: usize,
+    context: usize,
+    consumer: usize
+) {
+    native_context(&plan, program, source, context);
+    match name.scope {
+        .Global => {},
+        .Module(owner) => native_context(&plan, program, source, owner),
+    }
+    for part in name.parts {
+        for argument in part.arguments {
+            pending.push({
+                type: argument,
+                source: source,
+                context: context,
+                complete: true,
+                consumer: consumer,
+                enum_cases: true,
+                ...
+            });
+        }
+    }
+}
+
+// Only runtime references and the unique frozen backing graph contribute to
+// layout publication. Source visibility and implementation ownership stay separate.
+const fn plan_layout(
+    program: CheckedProgramView,
+    target: TargetPlanView,
+    exposed: [bool],
+    inputs: LayoutInputs,
+    boundaries: [FunctionID],
+    contexts: [RuntimeContext],
+    bodies: [ModuleBody],
+    displays: [TypeID]
+) -> LayoutPlan {
+    let count = program.sources.length();
+    var plan = LayoutPlan {
+        entry_consumer: no_api_consumer,
+        shared_records: flags(program.records.length()),
+        shared_enums: flags(program.enums.length()),
+        shared_functions: flags(program.functions.length()),
+        shared_contexts: flags(count),
+        ...
+    };
+    for _ in 0..count {
+        plan.native_bindings.push([]);
+        plan.records.push(flags(program.records.length()));
+        plan.enums.push(flags(program.enums.length()));
+        plan.contexts.push(flags(count));
+    }
+    for index in 0..program.declarations.length() {
+        match program.declarations[index].kind {
+            .CppName(_) => {
+                let owner = declaration_owner(program, index);
+                if owner < count => plan.native_bindings[owner].push(index);
+            },
+            _ => {},
+        }
+    }
+    // Implementations and signatures each reserve a slot for provided support.
+    for _ in 0..2 * (count + 1) {
+        add_consumer(&plan, program);
+    }
+    for _ in 0..count + 1 {
+        plan.constant_consumers.push(no_api_consumer);
+    }
+    var pending: Vector<TypeDemand> = [];
+    // Explicit source inputs deliver declarations even without an executable consumer.
+    var declared = flags(count);
+    for source in 0..count {
+        declared[source] = inputs.declarations.contains(program.sources[source].path);
+    }
+    // Declaration and interface reachability fix placement before any body is read.
+    // Private layouts stay after their owner's opaque native fragments.
+    for index in 0..program.types.length() {
+        let declaration = match program.types[index].kind {
+            .Record(record) => program.records[record].declaration.index,
+            .Enum(enumeration) => program.enums[enumeration].declaration.index,
+            _ => program.declarations.length(),
+        };
+        if declaration == program.declarations.length() => continue;
+        let owner = declaration_owner(program, declaration);
+        // Outlined operations are definitions in the owner, even when no
+        // function in that module directly reads the payload.
+        let lifecycle = match program.types[index].kind {
+            .Enum(enumeration) => target.types.outlined_enums[enumeration],
+            _ => false,
+        };
+        // A generic declaration does not publish every specialization the
+        // checker happened to construct. Actual readers demand their layouts.
+        if !lifecycle
+            && owner < count
+            && contexts[owner] == .Generated
+            && program.cpp_source_fragments.is_empty()
+            && !declared[owner]
+        {
+            if program.declarations[declaration].visibility == .Craft => continue;
+            let instance = nominal_instance(program.type_forms, { index: index });
+            if instance != nullptr
+                && !application_arguments(program.type_forms, instance->application).is_empty() =>
+                continue;
+        }
+        let published = program.declarations[declaration].visibility != .Private;
+        demand(
+            &pending,
+            { index: index },
+            if published { count } else { owner },
+            owner,
+            true,
+            owner
+        );
+    }
+    for source in 0..count {
+        plan.contexts[source][source] = true;
+    }
+    let first_api_consumer = plan.needed_records.length();
+    if !boundaries.is_empty() {
+        for _ in 0..count {
+            plan.api_consumers.push(no_api_consumer);
+        }
+        for exported in boundaries {
+            let owner = native_owner(program, exported);
+            let signature = function_contract(program.callables, program.functions[exported.index]);
+            let first = pending.length();
+            let consumer = count + 1 + owner;
+            if api_signature_layout(program, signature.result) {
+                demand(&pending, signature.result, count, owner, true, consumer);
+            }
+            for failure in signature.failures {
+                demand(&pending, failure, count, owner, true, consumer);
+            }
+            let parameter_start = pending.length();
+            for parameter in signature.parameters {
+                if api_signature_layout(program, parameter.value_type) {
+                    demand(&pending, parameter.value_type, count, owner, true, consumer);
+                }
+            }
+            let end = pending.length();
+            let outcome = !signature.asynchronous
+                && (signature.stops_test || !signature.failures.is_empty());
+            if first == end && !outcome && !signature.asynchronous => continue;
+            if plan.api_consumers[owner] == no_api_consumer {
+                plan.api_consumers[owner] = add_consumer(&plan, program);
+            }
+            let api = plan.api_consumers[owner];
+            if signature.asynchronous => plan.type_headers[api] |= execution_layout;
+            if outcome => plan.type_headers[api] |= api_outcome_layout;
+            for index in first..end {
+                if index >= parameter_start {
+                    // The public adapter needs complete parameter types. Internal
+                    // declarations use their own signature demands below.
+                    pending[index].consumer = api;
+                    pending[index].enum_cases = true;
+                } else {
+                    pending.push({
+                        type: pending[index].type,
+                        source: count,
+                        context: owner,
+                        complete: true,
+                        consumer: api,
+                        enum_cases: true,
+                        ...
+                    });
+                }
+            }
+        }
+    }
+
+    let end_api_consumer = plan.needed_records.length();
+    if !program.cpp_providers.is_empty() {
+        for _ in 0..count {
+            plan.provider_consumers.push(no_api_consumer);
+        }
+        plan.provider_records = flags(program.records.length());
+    }
+    for provider in program.cpp_providers {
+        let owner = provider.source;
+        for imported in provider.declarations {
+            let signature = function_contract(program.callables, program.functions[imported.index]);
+            let first = pending.length();
+            var types: Vector<TypeID> = [signature.result];
+            types.append(signature.failures);
+            for parameter in signature.parameters {
+                types.push(parameter.value_type);
+            }
+            for type in types {
+                match program.types[type.index].kind {
+                    .Builtin(kind) if type_header_demands(.Builtin(kind), true, false) == 0 =>
+                        continue,
+                    _ => {},
+                }
+                pending.push({
+                    type: type,
+                    source: count,
+                    context: owner,
+                    complete: true,
+                    enum_cases: true,
+                    ...
+                });
+            }
+            if first == pending.length() && !signature.asynchronous => continue;
+            if plan.provider_consumers[owner] == no_api_consumer =>
+                plan.provider_consumers[owner] = add_consumer(&plan, program);
+            let consumer = plan.provider_consumers[owner];
+            if signature.asynchronous => plan.type_headers[consumer] |= execution_layout;
+            for index in first..pending.length() {
+                pending[index].consumer = consumer;
+            }
+        }
+    }
+    let end_provider_consumer = plan.needed_records.length();
+    // The adapter reads escaped failures, including elements behind slices.
+    // It shares their definitions without importing the entry function's body.
+    if !displays.is_empty() {
+        let owner = match program.entry {
+            .Present(id) => native_owner(program, id),
+            .Absent => { assert(false, "entry displays require an entry"); },
+        };
+        plan.entry_consumer = add_consumer(&plan, program);
+        for type in displays {
+            demand(&pending, type, count, owner, true, plan.entry_consumer);
+        }
+    }
+    for scenario in program.tests {
+        if scenario.stage == .Runtime => share_body_targets(
+            program,
+            scenario.body,
+            scenario.origin.source,
+            &plan.shared_functions
+        );
+    }
+    for index in 0..program.functions.length() {
+        if program.functions[index].evaluation_only => continue;
+        let called = FunctionID { index: index };
+        let declaration = program.callables[program.functions[index].callable.index].definition;
+        var published = plan.shared_functions[index]
+            || crosses_module(program.functions[index].readers)
+            || program.declarations[declaration.index].visibility != .Private;
+        for boundary in boundaries {
+            if boundary.index == index => published = true;
+        }
+        let logical = native_owner(program, called);
+        if published {
+            plan.shared_functions[index] = true;
+            declaration_demands(&pending, program, target, called, count + 1 + logical);
+        }
+        if logical >= count && !published => continue;
+        let owner = target.units[index];
+        let source = if published { count } else { owner };
+        let signature = function_contract(program.callables, program.functions[index]);
+        demand(&pending, signature.result, source, owner, true, owner);
+        for parameter in program.functions[index].parameters {
+            demand(
+                &pending,
+                signature.parameters[parameter.source_index].value_type,
+                source,
+                owner,
+                true,
+                owner
+            );
+        }
+        for failure in signature.failures {
+            demand(&pending, failure, source, owner, true, owner);
+        }
+        if !inputs.bodies.is_empty() => continue;
+        match program.functions[index].body {
+            .Source(body) => body_demands(&pending, body, owner),
+            .Native(_) | .Provided(_) | .Reserved => {},
+        }
+    }
+    for source in 0..bodies.length() {
+        if !bodies[source].local_signatures => continue;
+        for called in bodies[source].references {
+            declaration_demands(&pending, program, target, called, source);
+        }
+    }
+    // Persistent generation already collected these roots, including retained bodies.
+    for root in inputs.bodies {
+        let owner = target.units[root.function.index];
+        if owner >= count => continue;
+        for type in root.types {
+            demand(&pending, type, owner, owner, true, owner);
+        }
+    }
+    for scenario in program.tests {
+        if scenario.stage == .Runtime =>
+            body_demands(&pending, scenario.body, scenario.origin.source);
+    }
+    for index in 0..program.constants.values().length() {
+        if target.constants.owners[index] > count => continue;
+        let owner = target.constants.owners[index];
+        let type = program.constants.values()[index].value_type;
+        pending.push({
+            type: type,
+            source: owner,
+            context: owner,
+            complete: true,
+            consumer: owner,
+            ...
+        });
+        if exposed[index] {
+            if plan.constant_consumers[owner] == no_api_consumer {
+                plan.constant_consumers[owner] = add_consumer(&plan, program);
+            }
+            demand(&pending, type, count, owner, true, plan.constant_consumers[owner]);
+        }
+    }
+    var seen: Vector<Vector<u8>> = [];
+    for _ in 0..plan.needed_records.length() {
+        var row: Vector<u8> = [];
+        for _ in program.types {
+            row.push(0);
+        }
+        seen.push(&&row);
+    }
+    let first_module_header = count + 1;
+    while !pending.is_empty() {
+        let current = pending.pop();
+        let provider = end_api_consumer <= current.consumer
+            && current.consumer < end_provider_consumer;
+        let level = if !current.complete { 1u8 } else if current.enum_cases { 3u8 } else { 2u8 };
+        // Native environment requirements are occurrence-contextual even when
+        // structural type identity is shared by several source environments.
+        let boundary = first_api_consumer <= current.consumer
+            && current.consumer < end_provider_consumer;
+        match program.types[current.type.index].kind {
+            .CppNamed(name) => {
+                native_context(&plan, program, current.source, current.context);
+                demand_native_context(&plan, program, current.consumer, current.context);
+                if !binds_native_name(program, plan.native_bindings, current.context, name) =>
+                    plan.type_headers[current.consumer] |= ambient_lookup;
+                match name.scope {
+                    .Module(owner) => {
+                        native_context(&plan, program, current.source, owner);
+                        if boundary =>
+                            demand_native_context(&plan, program, current.consumer, owner);
+                    },
+                    .Global => {},
+                }
+            },
+            .CppQuery(_) => {
+                native_context(&plan, program, current.source, current.context);
+                if boundary =>
+                    demand_native_context(&plan, program, current.consumer, current.context);
+            },
+            _ => {},
+        }
+        // Shared uses and physical users have distinct layout obligations.
+        let shift = if current.source == count { 2u8 } else { 0u8 };
+        let previous = seen[current.consumer][current.type.index];
+        if ((previous >> shift) & 3u8) >= level => continue;
+        let mask = 3u8 << shift;
+        seen[current.consumer][current.type.index] = (previous & ~mask) | (level << shift);
+        plan.type_headers[current.consumer] |= type_header_demands(
+            program.types[current.type.index].kind,
+            current.complete,
+            boundary
+        );
+        // A generated module declaration includes the nominal definition it needs.
+        // That definition owns its field and payload prerequisites. Native templates
+        // that can inspect cases still need the full closure at the use site.
+        let definition_owns_children = current.consumer >= first_module_header
+            && current.consumer < first_module_header + count
+            && contexts[current.consumer - first_module_header] == .Generated
+            && !current.enum_cases;
+        let first_child = pending.length();
+        match program.types[current.type.index].kind {
+            .Record(record) => {
+                if !current.complete {
+                    plan.forwards[current.consumer].push(record);
+                    continue;
+                }
+                plan.needed_records[current.consumer][record] = true;
+                if provider => plan.provider_records[record] = true;
+                let declaration = program.records[record].declaration.index;
+                let owner = declaration_owner(program, declaration);
+                let shared = owner != current.source
+                    || program.declarations[declaration].visibility != .Private;
+                if shared => plan.shared_records[record] = true;
+                else => plan.records[owner][record] = true;
+                if definition_owns_children => continue;
+                for field in program.records[record].fields {
+                    demand(
+                        &pending,
+                        field.value_type,
+                        if shared { count } else { owner },
+                        owner,
+                        true,
+                        current.consumer
+                    );
+                }
+            },
+            .Enum(enumeration) => {
+                if !current.complete {
+                    plan.forwards[current.consumer].push(program.records.length() + enumeration);
+                    continue;
+                }
+                let numeric = match program.enums[enumeration].profile {
+                    .Numeric(_) => true,
+                    .Payload => false,
+                };
+                // Authored C++ and public Hosting descriptors may spell cases.
+                let reader = current.consumer % (count + 1);
+                let native = current.consumer < 2 * (count + 1)
+                    && reader < count
+                    && contexts[reader] != .Generated;
+                if numeric && !current.enum_cases && !native {
+                    // A fixed underlying type completes the enum. No case reader
+                    // means no definition file, even for a by-value field.
+                    plan.forwards[current.consumer].push(program.records.length() + enumeration);
+                    continue;
+                }
+                plan.needed_enums[current.consumer][enumeration] = true;
+                let declaration = program.enums[enumeration].declaration.index;
+                let owner = declaration_owner(program, declaration);
+                // Numeric definitions use only their fixed underlying type. File
+                // placement stays independent of which consumers emit cases.
+                let shared = numeric
+                    || program.declarations[declaration].visibility != .Private
+                    || owner != current.source;
+                if shared => plan.shared_enums[enumeration] = true;
+                else => plan.enums[owner][enumeration] = true;
+                if definition_owns_children => continue;
+                for item in program.enums[enumeration].cases {
+                    for value in item.payload {
+                        demand(
+                            &pending,
+                            value,
+                            if shared { count } else { owner },
+                            owner,
+                            true,
+                            current.consumer
+                        );
+                    }
+                }
+            },
+            .Pointer(value, _) | .Slice(value) => demand(
+                &pending,
+                value,
+                current.source,
+                current.context,
+                provider && current.complete,
+                current.consumer
+            ),
+            .Vector(value) | .Range(value) | .Array(value, _) => demand(
+                &pending,
+                value,
+                current.source,
+                current.context,
+                current.complete,
+                current.consumer
+            ),
+            .Tuple(values) => {
+                for value in values {
+                    demand(
+                        &pending,
+                        value,
+                        current.source,
+                        current.context,
+                        current.complete,
+                        current.consumer
+                    );
+                }
+            },
+            .Operation(result, failures) => {
+                demand(
+                    &pending,
+                    result,
+                    current.source,
+                    current.context,
+                    current.complete,
+                    current.consumer
+                );
+                for failure in failures {
+                    demand(
+                        &pending,
+                        failure,
+                        current.source,
+                        current.context,
+                        current.complete,
+                        current.consumer
+                    );
+                }
+            },
+            .Callable(signature) => {
+                demand(
+                    &pending,
+                    signature.result,
+                    current.source,
+                    current.context,
+                    current.complete,
+                    current.consumer
+                );
+                for failure in signature.failures {
+                    demand(
+                        &pending,
+                        failure,
+                        current.source,
+                        current.context,
+                        current.complete,
+                        current.consumer
+                    );
+                }
+                for parameter in signature.parameters {
+                    demand(
+                        &pending,
+                        parameter.value_type,
+                        current.source,
+                        current.context,
+                        current.complete
+                        || (parameter.access == .Read
+                            && target.types.adaptive_read[parameter.value_type.index]),
+                        current.consumer
+                    );
+                }
+            },
+            .CppNamed(name) => native_name(
+                &plan,
+                program,
+                &pending,
+                name,
+                current.source,
+                current.context,
+                current.consumer
+            ),
+            .CppQuery(query) => {
+                match query.operation {
+                    .Name(name) | .Call(name) | .Construct(name) => native_name(
+                        &plan,
+                        program,
+                        &pending,
+                        name,
+                        current.source,
+                        current.context,
+                        current.consumer
+                    ),
+                    _ => {},
+                }
+                for operand in query.operands {
+                    pending.push({
+                        type: operand.value_type,
+                        source: current.source,
+                        context: current.context,
+                        complete: true,
+                        consumer: current.consumer,
+                        enum_cases: true,
+                        ...
+                    });
+                }
+            },
+            .Builtin(_) => {},
+        }
+        if current.enum_cases {
+            for child in first_child..pending.length() {
+                pending[child].enum_cases = true;
+            }
+        }
+    }
+    for source in 0..count {
+        for record in 0..program.records.length() {
+            if plan.shared_records[record] => plan.records[source][record] = false;
+        }
+        for enumeration in 0..program.enums.length() {
+            if plan.shared_enums[enumeration] => plan.enums[source][enumeration] = false;
+        }
+        for context in 0..count {
+            if plan.shared_contexts[context] => plan.contexts[source][context] = false;
+        }
+    }
+    return plan;
+}

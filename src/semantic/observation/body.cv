@@ -1,0 +1,825 @@
+import .declarations using {
+    declared_member,
+    declared_member_count,
+    declared_operation,
+    declared_source_owner
+}
+import .description using external_cpp_name;
+import .factories using { BuiltinMember, factory_completions }
+import .model using { DocumentFacts, MemberSite, SymbolKind, TypeFact }
+import .receivers using { method_completion, receiver_completions }
+import .scope using binding_end;
+import .type using { describe_type, type_fact }
+import evaluation.execution.model using Transfer;
+import evaluation.execution.stack using Machine;
+import frontend.parsing.tree using ParameterAccess;
+import project.model using ParsedModule;
+import semantic.body.context using { QueryTarget, query_span }
+import semantic.body.receiver using { receiver_family, receiver_method }
+import semantic.callable.contracts using { definition_source, failure_stable, require_signature }
+import semantic.program.catalog using {
+    Catalog,
+    CatalogView,
+    catalog_view,
+    declared_callable,
+    function_source_index
+}
+import semantic.program.closures using closure_target;
+import semantic.program.heads using prepare_observation_types;
+import semantic.program.instance using static_values;
+import semantic.program.model using {
+    AnalysisError,
+    BodyObservation,
+    CompletionReceiver,
+    ConstructionRequest,
+    DeclID,
+    DeclarationSource,
+    ObservedArgument,
+    ObservedMember,
+    ObservedOwner
+}
+import semantic.program.resolution using visible_operation;
+import semantic.program.session using { ObservedBodySource, observe_body_source }
+import semantic.type.canonical using { Intrinsic, TypeID, intrinsic_documentation }
+import semantic.type.display using spell_closure;
+import semantic.type.forms using { FailureRef, NominalInput, TypeRef }
+import semantic.type.query using {
+    TypeModel,
+    cpp_type_name,
+    field_type,
+    is_builtin,
+    representation_allowed,
+    shape,
+    type_model
+}
+import source.text using { Span, span_bytes, span_text }
+import std::collections using { HashMap, Lookup }
+
+private const fn body_source(
+    catalog: Catalog,
+    module: usize,
+    target: QueryTarget,
+    parsed: ParsedModule
+) -> Lookup<ObservedBodySource> {
+    let span = query_span(target);
+    for constant in parsed.syntax.constants {
+        let selected = match target {
+            .Binding(_) =>
+                constant.name_span.start == span.start && constant.name_span.end == span.end,
+            .Completion(_, _) | .Member(_) | .Members(_, _) =>
+                constant.span.start <= span.start && span.end <= constant.span.end,
+        };
+        if selected => return .Found(
+            .Initializer(
+                {
+                    source: module,
+                    initializer: constant.initializer,
+                    annotation: constant.value_type,
+                },
+                constant.span
+            )
+        );
+    }
+    for block in parsed.syntax.const_blocks {
+        let bound = parsed.syntax.expressions[block.index].span;
+        if bound.start <= span.start && span.end <= bound.end => return .Found(
+            .Initializer(
+                {
+                    source: module,
+                    initializer: block,
+                    annotation: .Inferred,
+                },
+                bound
+            )
+        );
+    }
+    for source in catalog.function_sources {
+        let definition = catalog.callables[source.callable.index].definition;
+        let location = definition_source(catalog.output.declarations, definition);
+        if location.source == module
+            && location.span.start <= span.start
+            && span.end <= location.span.end =>
+            return .Found(.Function(source));
+    }
+    for index in 0..parsed.syntax.tests.length() {
+        let range = parsed.syntax.tests[index].span;
+        if range.start <= span.start && span.end <= range.end => return .Found(.Test(index));
+    }
+    return .Missing;
+}
+
+// A group checks a source prefix once. Use the same enclosing syntax
+// as a single query, including a closure's inferred signature and body.
+private const fn observation_end(
+    parsed: ParsedModule,
+    source: ObservedBodySource,
+    span: Span,
+    member_end: usize
+) -> usize =>
+    match source {
+        // The test is the type-binding unit. An enclosing lambda may need its
+        // complete syntax to infer a signature before the checker can observe.
+        .Test(index) => parsed.syntax.tests[index].span.end as usize,
+        .Initializer(_, span) => span.end as usize,
+        .Function(function) => {
+            let syntax = addressof(parsed.syntax.functions[function.declaration]);
+            let written = if span.end <= syntax->signature_span.end {
+                syntax->signature_span.end as usize
+            } else {
+                match syntax->body {
+                    .Source(statements) => binding_end(parsed.syntax, statements, span),
+                    .Native(_) => syntax->signature_span.end as usize,
+                }
+            };
+            member_end.max(written)
+        },
+    };
+
+private const fn inspect_body(
+    modules: [ParsedModule],
+    &&input: Catalog,
+    module: usize,
+    target: QueryTarget,
+    member_end: usize,
+    budget: usize
+) -> Lookup<((Catalog, Machine), BodyObservation, usize)> throw Transfer {
+    let span = query_span(target);
+    var catalog = &&input;
+    let selected = addressof(modules[module]);
+    var source = ObservedBodySource::Test(0);
+    match body_source(catalog, module, target, *selected) {
+        .Found(value) => { source = value; },
+        .Missing => return .Missing,
+    }
+
+    try {
+        prepare_observation_types(modules, &catalog)?;
+    } catch {
+        AnalysisError(_) => return .Missing,
+    }
+
+    let end = observation_end(*selected, source, span, member_end);
+    return observe_body_source(modules, &&catalog, module, source, target, end, budget)?;
+}
+
+private const fn describe_binding(
+    catalog: Catalog,
+    machine: Machine,
+    value: TypeRef,
+    budget: usize
+) -> TypeFact {
+    let view = catalog_view(catalog);
+    let model = type_model(view, static_values(machine));
+    try {
+        match closure_target(view, value)? {
+            .Missing => return describe_type(model, value, budget),
+            .Found(callable) => {
+                let head = require_signature(view.callables, callable)?;
+                let failures_known = failure_stable(view.callables, callable);
+                let failures: [FailureRef] = if failures_known {
+                    match view.callables[callable.index].product {
+                        .Ready(contract) => contract.failures,
+                        _ => [],
+                    }
+                } else { [] };
+                return type_fact(
+                    spell_closure(
+                        model,
+                        head.parameters.slice(1, head.parameters.length()),
+                        head.result,
+                        failures,
+                        failures_known,
+                        budget
+                    )
+                );
+            },
+        }
+    } catch {
+        ConstructionRequest(_) => return .Unavailable,
+    }
+}
+
+const fn observe_binding_type(
+    modules: [ParsedModule],
+    &&catalog: Catalog,
+    module: usize,
+    target: Span,
+    budget: usize
+) -> TypeFact =>
+    try {
+        match inspect_body(modules, &&catalog, module, .Binding(target), 0, budget)? {
+            .Found(observed) => match observed.1 {
+                .Binding(value) => describe_binding(observed.0.0, observed.0.1, value, observed.2),
+                .Constant(value, literal) => {
+                    let type = describe_binding(observed.0.0, observed.0.1, value, observed.2);
+                    match type {
+                        .Known(name) if literal.start < literal.end => .KnownLiteral(
+                            name,
+                            String::from_utf8_unchecked(
+                                span_bytes(modules[module].source.bytes, literal)
+                            )
+                        ),
+                        _ => type,
+                    }
+                },
+                _ => .Unavailable,
+            },
+            .Missing => .Unavailable,
+        }
+    } catch {
+        Transfer(transfer) => match transfer {
+            .Interrupted(_) => .Limited,
+            _ => .Unavailable,
+        },
+    };
+
+enum MemberFact {
+    Unavailable,
+    Source(DeclarationSource, SymbolKind, Lookup<usize>),
+    Intrinsic(String, String, SymbolKind, Lookup<DeclarationSource>),
+    External(String, String, SymbolKind),
+}
+
+private const fn type_text(model: TypeModel, type: TypeRef, budget: usize) -> String =>
+    match describe_type(model, type, budget) {
+        .Known(text) => text,
+        _ => "",
+    };
+
+private const fn access_text(access: ParameterAccess) -> str =>
+    match access {
+        .Read => "",
+        .Write => "&",
+        .Take => "&&",
+    };
+
+private const fn intrinsic_signature(
+    model: TypeModel,
+    name: str,
+    operation: Intrinsic,
+    owner: ObservedOwner,
+    parameters: [ObservedArgument],
+    result: TypeRef,
+    failures: [TypeRef],
+    budget: usize
+) -> MemberFact {
+    let allowance = budget / (2 + parameters.length() + failures.length());
+    let owner_type = match owner {
+        .Associated(type) | .Receiver(type, _) => type,
+    };
+    let qualifier = type_text(model, owner_type, allowance);
+    if qualifier.is_empty() => return .Unavailable;
+    var signature = match owner {
+        .Associated(_) => f"fn {qualifier}::{name}(",
+        .Receiver(_, access) => f"fn {qualifier}::{name}({access_text(access)}self",
+    };
+    var separator: str = match owner {
+        .Associated(_) => "",
+        .Receiver(_, _) => ", ",
+    };
+    for parameter in parameters {
+        let type = type_text(model, parameter.value_type, allowance);
+        if type.is_empty() => return .Unavailable;
+        signature.append(separator);
+        if !parameter.name.is_empty() => signature.append_format(f"{parameter.name}: ");
+        signature.append_format(f"{access_text(parameter.access)}{type}");
+        separator = ", ";
+    }
+    signature.append(")");
+    if !is_builtin(model, result, .Void) {
+        let type = type_text(model, result, allowance);
+        if type.is_empty() => return .Unavailable;
+        signature.append_format(f" -> {type}");
+    }
+    separator = " throw ";
+    for failure in failures {
+        let type = type_text(model, failure, allowance);
+        if type.is_empty() => return .Unavailable;
+        signature.append_format(f"{separator}{type}");
+        separator = " + ";
+    }
+    return .Intrinsic(&&signature, intrinsic_documentation(operation), .Method, .Missing);
+}
+
+private const fn intrinsic_projection(
+    model: TypeModel,
+    name: str,
+    operation: Lookup<Intrinsic>,
+    owner: TypeRef,
+    result: TypeRef,
+    budget: usize
+) -> MemberFact {
+    let qualifier = type_text(model, owner, budget / 2);
+    let type = if is_builtin(model, result, .StrCharsView) {
+        String::from_str("character view")
+    } else {
+        type_text(model, result, budget / 2)
+    };
+    if qualifier.is_empty() || type.is_empty() => return .Unavailable;
+    return .Intrinsic(
+        f"{qualifier}.{name}: {type}",
+        match operation {
+            .Found(value) => intrinsic_documentation(value),
+            .Missing => ""
+        },
+        .Property,
+        .Missing
+    );
+}
+
+private const fn nominal_member_fact(
+    modules: [ParsedModule],
+    catalog: Catalog,
+    declaration: DeclID,
+    index: usize,
+    kind: SymbolKind
+) -> MemberFact =>
+    match declared_source_owner(modules, catalog_view(catalog), declaration, kind == .Property) {
+        .Found(owner) if index < declared_member_count(modules, owner) =>
+            .Source(declared_member(modules, owner, index), kind, .Missing),
+        _ => .Unavailable,
+    };
+
+struct DotMethod {
+    function: usize,
+    name: String,
+    declaration: DeclarationSource,
+    empty_arguments: bool,
+}
+
+struct DotMembers {
+    nominal: Lookup<NominalInput>,
+    methods: Vector<DotMethod>,
+    builtins: Vector<BuiltinMember>,
+    limited: bool,
+}
+
+private const fn receiver_methods(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    module: usize,
+    receiver: CompletionReceiver,
+    owner: DeclID,
+    fields: bool,
+    &remaining: usize
+) -> DotMembers {
+    var result = DotMembers {};
+    if fields {
+        result.nominal = declared_source_owner(modules, catalog, owner, true);
+        match result.nominal {
+            .Missing => { result.limited = true; },
+            .Found(_) => {},
+        }
+    }
+    if owner.index >= catalog.operations_by_owner.length() => return result;
+    for operation in catalog.operations_by_owner[owner.index] {
+        if remaining == 0 {
+            result.limited = true;
+            break;
+        }
+        --remaining;
+        if !visible_operation(catalog, module, receiver.lexical, .Receiver(owner), operation) =>
+            continue;
+        match declared_operation(catalog, operation) {
+            .Found(declaration) => {
+                let callable = declared_callable(catalog, operation);
+                let source = catalog.function_sources[function_source_index(catalog, callable)];
+                let function = modules[declaration.source].syntax.functions[source.declaration];
+                if receiver.const_required && !function.constant => continue;
+                let applicable = match function.parameters[0].access {
+                    .Read => true,
+                    .Write => receiver.write,
+                    .Take => receiver.take,
+                };
+                if applicable => result.methods.push({
+                    function: source.declaration,
+                    name: catalog.declarations[operation.index].name,
+                    declaration: declaration,
+                    empty_arguments: function.parameters.length() == 1
+                        && function.generic_parameters.is_empty(),
+                });
+            },
+            .Missing => { result.limited = true; },
+        }
+    }
+    return result;
+}
+
+private const fn receiver_members(
+    modules: [ParsedModule],
+    view: CatalogView,
+    model: TypeModel,
+    module: usize,
+    receiver: CompletionReceiver,
+    call: str,
+    &remaining: usize
+) -> DotMembers {
+    let owner = receiver.type;
+    let form = shape(model, owner);
+    match form {
+        .Record(id, _, _) => return receiver_methods(
+            modules,
+            view,
+            module,
+            receiver,
+            id,
+            representation_allowed(model, receiver.lexical, owner),
+            &remaining
+        ),
+        .Parameter(_) | .CppNamed | .CppQuery => return {
+            limited: true,
+            ...
+        },
+        .Tuple(count) => {
+            var result = DotMembers {};
+            for index in 0..count {
+                if remaining == 0 {
+                    result.limited = true;
+                    break;
+                }
+                --remaining;
+                result.builtins.push({
+                    name: f"{index}",
+                    property: true,
+                    detail: type_text(model, field_type(model, owner, index), remaining),
+                    ...
+                });
+            }
+            return result;
+        },
+        _ => {},
+    }
+    return match receiver_family(form) {
+        .Found(family) => {
+            let element = match form {
+                .Vector(type) | .Slice(type) | .Array(type, _) => type_text(model, type, remaining),
+                _ => String {},
+            };
+            let qualifier = type_text(model, owner, remaining);
+            DotMembers {
+                builtins: receiver_completions(family, qualifier, element, receiver.write, call),
+                limited: qualifier.is_empty(),
+                ...
+            }
+        },
+        .Missing => DotMembers {},
+    };
+}
+
+const fn observe_dot_owner(
+    modules: [ParsedModule],
+    &&catalog: Catalog,
+    module: usize,
+    marker: Span,
+    call: str,
+    &remaining: usize
+) -> DotMembers =>
+    try {
+        // A declared type belongs only to this probe. It does not resolve
+        // the initializer in the catalog, even across construction retries.
+        var declarations = HashMap<usize, TypeID>::new();
+        let target = QueryTarget::Completion(marker, addressof(&declarations));
+        match inspect_body(modules, &&catalog, module, target, 0, remaining)? {
+            .Found(observed) => {
+                remaining = observed.2;
+                let view = catalog_view(observed.0.0);
+                match observed.1 {
+                    .Completion(.Receiver(receiver)) =>
+                        receiver_members(
+                            modules,
+                            view,
+                            type_model(view, static_values(observed.0.1)),
+                            module,
+                            receiver,
+                            call,
+                            &remaining
+                        ),
+                    .Completion(.Cases(declaration)) => {
+                        let owner = declared_source_owner(modules, view, declaration, false);
+                        match owner {
+                            .Found(selected) => DotMembers {
+                                nominal: .Found(selected),
+                                ...
+                            },
+                            .Missing => DotMembers {
+                                limited: true,
+                                ...
+                            },
+                        }
+                    },
+                    .Completion(.Empty) => DotMembers {},
+                    _ => DotMembers {
+                        limited: true,
+                        ...
+                    },
+                }
+            },
+            .Missing => DotMembers {
+                limited: true,
+                ...
+            },
+        }
+    } catch {
+        Transfer(_) => DotMembers {
+            limited: true,
+            ...
+        },
+    };
+
+private const fn method_fact(
+    catalog: Catalog,
+    id: DeclID,
+    source: DeclarationSource
+) -> MemberFact {
+    let view = catalog_view(catalog);
+    let index = function_source_index(view, declared_callable(view, id));
+    return .Source(source, .Method, .Found(view.function_sources[index].declaration));
+}
+
+private const fn source_member_fact(
+    modules: [ParsedModule],
+    catalog: Catalog,
+    member: ObservedMember
+) -> MemberFact =>
+    match member {
+        .Method(id) => match declared_operation(catalog_view(catalog), id) {
+            .Found(declaration) => method_fact(catalog, id, declaration),
+            .Missing => .Unavailable,
+        },
+        .Field(id, index, _) => nominal_member_fact(modules, catalog, id, index, .Property),
+        .EnumCase(owner, index) => nominal_member_fact(modules, catalog, owner, index, .EnumCase),
+    };
+
+const fn observe_member(
+    modules: [ParsedModule],
+    &&catalog: Catalog,
+    module: usize,
+    site: MemberSite,
+    budget: usize
+) -> MemberFact =>
+    try {
+        match inspect_body(modules, &&catalog, module, .Member(site.name), site.end, budget)? {
+            .Found(observed) => match observed.1 {
+                .SourceMember(member) => source_member_fact(modules, observed.0.0, member),
+                .ExternalMember(receiver, callable) => {
+                    let model = type_model(catalog_view(observed.0.0), static_values(observed.0.1));
+                    let type = match shape(model, receiver) {
+                        .CppNamed => external_cpp_name(cpp_type_name(model, receiver)),
+                        _ => String {},
+                    };
+                    .External(
+                        String::from_utf8_unchecked(
+                            span_bytes(modules[module].source.bytes, site.name)
+                        ),
+                        if type.is_empty() { "" } else { f"Receiver type: {type}" },
+                        if callable { .Method } else { .Property }
+                    )
+                },
+                .BuiltinMethod(.Associated(owner)) => {
+                    let model = type_model(catalog_view(observed.0.0), static_values(observed.0.1));
+                    let name = span_text(modules[module].source.bytes, site.name);
+                    match shape(model, owner) {
+                        .Builtin(kind) => {
+                            let members = factory_completions(
+                                .Builtin(kind),
+                                type_text(model, owner, observed.2),
+                                "",
+                                name
+                            );
+                            if members.length() == 1 {
+                                .Intrinsic(
+                                    members[0].detail,
+                                    members[0].documentation,
+                                    .Method,
+                                    .Missing
+                                )
+                            } else { .Unavailable }
+                        },
+                        _ => .Unavailable,
+                    }
+                },
+                .BuiltinMethod(.Receiver(owner, _)) => {
+                    let model = type_model(catalog_view(observed.0.0), static_values(observed.0.1));
+                    let name = span_text(modules[module].source.bytes, site.name);
+                    match receiver_family(shape(model, owner)) {
+                        .Found(family) => match receiver_method(family, name) {
+                            .Found(method) => {
+                                let member = method_completion(
+                                    method,
+                                    type_text(model, owner, observed.2),
+                                    "",
+                                    false
+                                );
+                                .Intrinsic(member.detail, member.documentation, .Method, .Missing)
+                            },
+                            .Missing => .Unavailable,
+                        },
+                        .Missing => .Unavailable,
+                    }
+                },
+                .IntrinsicProjection(operation, owner, result) => intrinsic_projection(
+                    type_model(catalog_view(observed.0.0), static_values(observed.0.1)),
+                    span_text(modules[module].source.bytes, site.name),
+                    operation,
+                    owner,
+                    result,
+                    observed.2
+                ),
+                .Intrinsic(operation, owner, parameters, result, failures) => intrinsic_signature(
+                    type_model(catalog_view(observed.0.0), static_values(observed.0.1)),
+                    span_text(modules[module].source.bytes, site.name),
+                    operation,
+                    owner,
+                    parameters,
+                    result,
+                    failures,
+                    observed.2
+                ),
+                .Completion(_) | .Members(_) | .Binding(_) | .Constant(_, _) => .Unavailable,
+            },
+            .Missing => .Unavailable,
+        }
+    } catch {
+        Transfer(_) => .Unavailable,
+    };
+
+private const fn source_span(parsed: ParsedModule, source: ObservedBodySource) -> Span =>
+    match source {
+        .Function(fn_source) => parsed.syntax.functions[fn_source.declaration].span,
+        .Test(index) => parsed.syntax.tests[index].span,
+        .Initializer(_, span) => span,
+    };
+
+private struct ReferenceBody {
+    source: ObservedBodySource,
+    last: Span,
+    end: usize,
+    offsets: HashMap<u32, usize>,
+}
+
+private enum QueueResult {
+    Queued,
+    Missing,
+    Limited
+}
+
+private const fn queue_member(
+    catalog: Catalog,
+    module: usize,
+    parsed: ParsedModule,
+    site: MemberSite,
+    &range: Span,
+    &bodies: HashMap<u32, ReferenceBody>,
+    &remaining: usize
+) -> QueueResult {
+    if range.start > site.name.start || site.name.end > range.end {
+        let cost = catalog.function_sources.length() + parsed.syntax.constants.length()
+        + parsed.syntax.tests.length() + 1;
+        if cost > remaining {
+            return .Limited;
+        }
+        remaining -= cost;
+        match body_source(catalog, module, .Member(site.name), parsed) {
+            .Missing => return .Missing,
+            .Found(source) => {
+                range = source_span(parsed, source);
+                let start = range.start;
+                bodies.insert(
+                    &&start,
+                    {
+                        source: source,
+                        last: site.name,
+                        offsets: HashMap<u32, usize>::new(),
+                        ...
+                    }
+                );
+            },
+        }
+    }
+    let body = bodies.find_mut(range.start);
+    assert(body != nullptr, "a candidate belongs to a queued body");
+    let start = site.name.start;
+    let slot = body->offsets.length();
+    body->offsets.insert(&&start, &&slot);
+    if site.name.end > body->last.end => body->last = site.name;
+    if site.end > body->end => body->end = site.end;
+    return .Queued;
+}
+
+private const fn resolve_reference_body(
+    modules: [ParsedModule],
+    catalog: Catalog,
+    module: usize,
+    body: ReferenceBody,
+    &remaining: usize,
+    &facts: DocumentFacts
+) {
+    let cost = catalog.output.declarations.length();
+    if cost > remaining {
+        facts.state = .Limited;
+        return;
+    }
+    remaining -= cost;
+    var base = catalog;
+    try {
+        match observe_body_source(
+            modules,
+            &&base,
+            module,
+            body.source,
+            .Members(body.last, addressof(body.offsets)),
+            observation_end(modules[module], body.source, body.last, body.end),
+            remaining
+        )? {
+            .Found(observed) => {
+                remaining = observed.2;
+                match observed.1 {
+                    .Members(hits) => {
+                        if hits.length() != body.offsets.length() => facts.state = .Partial;
+                        for hit in hits {
+                            match source_member_fact(modules, observed.0.0, hit.1) {
+                                .Source(decl, role, _) | .Intrinsic(_, _, role, .Found(decl)) =>
+                                    facts.occurrences.push({
+                                        span: hit.0,
+                                        kind: role,
+                                        shared: match hit.1 {
+                                            .Field(_, _, shared) => shared,
+                                            _ => false,
+                                        },
+                                        target: .Source(
+                                            modules[decl.source].source.path,
+                                            decl.name_span
+                                        ),
+                                        ...
+                                    }),
+                                _ => { facts.state = .Partial; },
+                            }
+                        }
+                    },
+                    _ => { facts.state = .Partial; },
+                }
+            },
+            .Missing => { facts.state = .Partial; },
+        }
+    } catch {
+        Transfer(transfer) => match transfer {
+            .Interrupted(_) => { facts.state = .Limited; },
+            _ => { facts.state = .Partial; },
+        },
+        AnalysisError(_) => { facts.state = .Partial; },
+    }
+}
+
+struct MemberSearch {
+    catalog: Catalog,
+    prepared: Lookup<bool>,
+}
+
+// Group the outstanding positions by body. Stop a body check as soon as its
+// last requested declaration is known, before forming unrelated call results.
+const fn resolve_member_references(
+    modules: [ParsedModule],
+    &search: MemberSearch,
+    module: usize,
+    spelling: str,
+    &remaining: usize,
+    &facts: DocumentFacts
+) {
+    if facts.members.is_empty() || facts.state == .Limited => return;
+    let parsed = addressof(modules[module]);
+    var bodies = HashMap<u32, ReferenceBody>::new();
+    var range = Span {};
+    for site in facts.members {
+        if span_text(parsed->source.bytes, site.name) != spelling => continue;
+        match queue_member(search.catalog, module, *parsed, site, &range, &bodies, &remaining) {
+            .Limited => {
+                facts.state = .Limited;
+                return;
+            },
+            .Missing => { facts.state = .Partial; },
+            .Queued => {},
+        }
+    }
+
+    if bodies.is_empty() => return;
+    match search.prepared {
+        .Missing => {
+            try {
+                prepare_observation_types(modules, &search.catalog)?;
+                search.prepared = .Found(true);
+            } catch {
+                AnalysisError(_) => { search.prepared = .Found(false); },
+            }
+        },
+        .Found(_) => {},
+    }
+
+    if search.prepared != .Found(true) {
+        facts.state = .Partial;
+        return;
+    }
+    for entry in bodies.entries() {
+        resolve_reference_body(modules, search.catalog, module, entry.value, &remaining, &facts);
+        if facts.state == .Limited => return;
+    }
+}

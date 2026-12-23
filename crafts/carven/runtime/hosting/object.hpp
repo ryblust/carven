@@ -125,7 +125,9 @@ struct ObjectAccess final {
 
     static auto copy_value(const ObjectRef<void>& reference) noexcept -> ObjectRef<void> {
         const auto state = reference.state.lock();
-        return state && state->address != nullptr && state->copy != nullptr
+        // Borrowed references have no copy operation. Copying the handle
+        // needs no access to their independently revocable address.
+        return state && state->copy != nullptr && state->address != nullptr
             ? state->copy(state->address)
             : reference;
     }

@@ -1,0 +1,248 @@
+import .clang_trace using { process_action, process_usage }
+import .shared_receipts using {
+    absolute,
+    artifact_entries,
+    compiled_source,
+    executable_objects,
+    need,
+    production_witness,
+    relative
+}
+import runner.support using { BenchmarkError, parse_evidence, read_evidence }
+import std::collections using HashMap;
+import std::fs using { FileError, canonical, filename, join, link_status, parent, read_text }
+import std::json using { JSONValue, JSONValueError }
+import std::utf using { ends_with, LineCursor, starts_with }
+
+private struct NodeCost {
+    actions: u64,
+    cpu_us: u64,
+    named_lookup_actions: u64,
+    named_lookup_cpu_us: u64,
+}
+
+private const fn record_cost(&cost: NodeCost, cpu: u64, lookup: bool) {
+    if lookup {
+        cost.named_lookup_actions += 1;
+        cost.named_lookup_cpu_us += cpu;
+    } else {
+        cost.actions += 1;
+        cost.cpu_us += cpu;
+    }
+}
+
+private const fn node_cost(cost: NodeCost) -> JSONValue throw JSONValueError {
+    var result = JSONValue::object();
+    result.set("actions", JSONValue::unsigned_integer(cost.actions))?;
+    result.set("cpu_us", JSONValue::unsigned_integer(cost.cpu_us))?;
+    result.set("named_lookup_actions", JSONValue::unsigned_integer(cost.named_lookup_actions))?;
+    result.set("named_lookup_cpu_us", JSONValue::unsigned_integer(cost.named_lookup_cpu_us))?;
+    return result;
+}
+
+private const fn node_sources(manifest: JSONValue) -> HashMap<String, String> throw JSONValueError {
+    var sources = HashMap<String, String>::new();
+    for unit in manifest.elements_at("native_units")? {
+        let path = unit.get_string("path")?;
+        let source = unit.get("source")?;
+        if !starts_with(path, "/") && ends_with(path, ".cpp") && source.kind() == .String =>
+            sources.insert(&&path, source.as_string()?);
+    }
+    return sources;
+}
+
+private fn node_origin(
+    directory: str,
+    ordinary: str,
+    runner: str,
+    ordinary_sources: HashMap<String, String>,
+    runner_sources: HashMap<String, String>
+) -> (String, String) throw FileError + JSONValueError + BenchmarkError {
+    let state = join(directory, "production.state");
+    let witness = parse_evidence(state, production_witness(state)?)?;
+    // Header variants keep the main source at the recipe's original path.
+    var main = join(directory, "source.cpp");
+    if link_status(main)? == .Missing => main = join(parent(directory), "source.cpp");
+    let producer = read_text(main)?;
+    var unit = String {};
+    var source = String {};
+    for file in witness.elements_at("files")? {
+        let path = file.as_str()?;
+        let first = ordinary_sources.find(path);
+        let second = runner_sources.find(path);
+        if first == nullptr || second == nullptr || *first != *second => continue;
+        if read_text(join(ordinary, path))? != producer
+            || read_text(join(runner, path))? != producer =>
+            continue;
+        need(unit.is_empty(), f"ambiguous manifest source in '{state}'")?;
+        unit = path;
+        source = *first;
+    }
+    need(!unit.is_empty(), f"no matching manifest source in '{state}'")?;
+    return (&&unit, &&source);
+}
+
+fn node_report(work: str, target: str, traces: [String]) throw FileError + BenchmarkError {
+    need(
+        !target.is_empty() && filename(target) == target && target != "." && target != "..",
+        f"invalid executable target '{target}'"
+    )?;
+    const scope = "build/release";
+    let release = join(work, scope);
+    let suite = f"{target}.test";
+    let ordinary = join(release, f"generated/{target}");
+    let runner = join(release, f"generated/{suite}");
+    let ordinary_link = join(release, f"state/{target}/link.state");
+    let runner_link = join(release, f"state/{suite}/link.state");
+    try {
+        let base = read_evidence(join(ordinary, "manifest.json"))?;
+        let tested = read_evidence(join(runner, "manifest.json"))?;
+        let workspace = base.get("workspace")?.get_string("root")?;
+        need(
+            starts_with(workspace, "/") && tested.get("workspace")?.get_str("root")? == workspace,
+            f"ordinary and inline manifests disagree on the measured workspace in '{work}'"
+        )?;
+        let linked = executable_objects(
+            ordinary_link,
+            workspace,
+            join(workspace, f"{scope}/bin/{target}")
+        )?;
+        let tested_links = executable_objects(
+            runner_link,
+            workspace,
+            join(workspace, f"{scope}/bin/{suite}")
+        )?;
+        let ordinary_sources = node_sources(base)?;
+        let runner_sources = node_sources(tested)?;
+        var runner_slots = HashMap<String, usize>::new();
+        for index in 0..tested_links.length() {
+            let path: String = tested_links[index];
+            if runner_slots.contains(path) => continue;
+            let slot = index;
+            runner_slots.insert(&&path, &&slot);
+        }
+
+        var common = HashMap<String, usize>::new();
+        var objects: Vector<JSONValue> = [];
+        let storage = join(workspace, f"{scope}/state/.carven-closed-objects");
+        for index in 0..linked.length() {
+            let object: String = linked[index];
+            let slot = runner_slots.find(object);
+            if slot == nullptr || common.contains(object) => continue;
+            var row = JSONValue::object();
+            row.set("object", JSONValue::string(object))?;
+            row.set("ordinary_slot", JSONValue::unsigned_integer(index as u64))?;
+            row.set("inline_slot", JSONValue::unsigned_integer(*slot as u64))?;
+            if starts_with(object, f"{storage}/") && filename(object) == "unit.o" {
+                let directory = join(work, relative(workspace, parent(object)));
+                let (unit, source) = node_origin(
+                    directory,
+                    ordinary,
+                    runner,
+                    ordinary_sources,
+                    runner_sources
+                )?;
+                row.set("unit", JSONValue::string(unit))?;
+                row.set("source_module", JSONValue::string(source))?;
+            }
+            row.set("phases", JSONValue::object())?;
+            common.insert(&&object, objects.length());
+            objects.push(&&row);
+        }
+
+        // Clang writes a temporary object before the producer publishes it.
+        // Count its CPU under the node selected by both real link commands.
+        for role in [target, suite] {
+            let state = join(release, f"state/{role}/objects");
+            let generated = join(workspace, f"{scope}/generated/{role}");
+            for pointer in artifact_entries(state)? {
+                if !ends_with(pointer, ".state.node") => continue;
+                let key = read_text(pointer)?;
+                let node = join(storage, f"{target}/objects/{key}.o");
+                let selected = common.find(node);
+                if selected == nullptr => continue;
+                let index = *selected;
+                let receipt = str::from_utf8_unchecked(
+                    pointer.bytes.slice(0, pointer.byte_length() - 5)
+                );
+                let (source, _) = compiled_source(receipt)?;
+                if !starts_with(source, f"{generated}/") => continue;
+                let unit = relative(generated, source);
+                let origin = if role == target { ordinary_sources.find(
+                        unit
+                    ) } else { runner_sources.find(unit) };
+                if origin == nullptr => continue;
+                objects[index].set("unit", JSONValue::string(unit))?;
+                objects[index].set("source_module", JSONValue::string(*origin))?;
+                let action = join(workspace, f"{scope}/state/{role}/objects/{filename(receipt)}");
+                for suffix in [".pending.o", ".inputs"] {
+                    let slot = index;
+                    common.insert(f"{action}{suffix}", &&slot);
+                }
+            }
+        }
+
+        var phases = JSONValue::object();
+        for path in traces {
+            let trace = canonical(path)?;
+            let name = filename(trace);
+            need(ends_with(name, ".csv"), f"expected Clang CSV at '{trace}'")?;
+            let suffix = if ends_with(name, "-clang.csv") { "-clang.csv" } else { ".csv" };
+            let phase = str::from_utf8_unchecked(
+                name.bytes.slice(0, name.byte_length() - suffix.byte_length())
+            );
+            need(
+                !phase.is_empty() && !phases.has(phase)?,
+                f"duplicate or missing phase name for '{trace}'"
+            )?;
+            var costs = Vector<NodeCost>::with_capacity(objects.length());
+            for _ in 0..objects.length() {
+                costs.push(NodeCost {});
+            }
+            var total = NodeCost {};
+            let trace_text = read_text(trace)?;
+            var cursor = LineCursor::new(trace_text);
+            while {
+                match cursor.next() {
+                    .Missing => break,
+                    .Found(line) => {
+                        let (action, path, offset) = process_action(line);
+                        let lookup = ends_with(path, ".state.inputs");
+                        if action != .Object && !lookup => continue;
+                        let physical = absolute(workspace, path)?;
+                        let index = common.find(physical);
+                        if index == nullptr => continue;
+                        let (cpu, _, _) = process_usage(line, offset, trace)?;
+                        record_cost(&costs[*index], cpu, lookup);
+                        record_cost(&total, cpu, lookup);
+                    },
+                }
+            }
+            for index in 0..objects.length() {
+                var costs_by_phase = objects[index].get("phases")?;
+                costs_by_phase.set(phase, node_cost(costs[index])?)?;
+                objects[index].set("phases", &&costs_by_phase)?;
+            }
+            var aggregate = node_cost(total)?;
+            aggregate.set("trace", JSONValue::string(trace))?;
+            phases.set(phase, &&aggregate)?;
+        }
+        var rows = JSONValue::array();
+        for row in objects {
+            let record = row;
+            rows.push(&&record)?;
+        }
+        var report = JSONValue::object();
+        report.set("target", JSONValue::string(target))?;
+        report.set("workspace", JSONValue::string(workspace))?;
+        report.set("ordinary_link_state", JSONValue::string(ordinary_link))?;
+        report.set("inline_link_state", JSONValue::string(runner_link))?;
+        report.set("ordinary_objects", JSONValue::unsigned_integer(linked.length() as u64))?;
+        report.set("inline_objects", JSONValue::unsigned_integer(tested_links.length() as u64))?;
+        report.set("common_objects", &&rows)?;
+        report.set("phases", &&phases)?;
+        println(report.to_json()?);
+    } catch {
+        JSONValueError(error) => throw BenchmarkError::Evidence(work, error),
+    }
+}

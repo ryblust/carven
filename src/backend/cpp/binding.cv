@@ -1,0 +1,117 @@
+import .context using BodyView;
+import .pattern using { PatternView, ProjectionRoot, write_projection }
+import .spelling using { indent, numbered, owned_type, type_name }
+import backend.lowering.delivery using { snapshot_data, trivial_discard_binding }
+import backend.lowering.pattern using { PatternBinding, pattern_plan }
+import backend.target.plan using TargetPlanView;
+import semantic.body.operand using pattern_delivery;
+import semantic.program.model using { CheckedPatternID, CheckedProgramView }
+import semantic.type.contents using TypeContents;
+
+const fn binding_attribute(context: BodyView, local: usize) -> str =>
+    if !context.uses.known() || context.uses.unused(local) { "[[maybe_unused]] " } else { "" };
+
+private const fn binding_local(
+    view: PatternView,
+    program: CheckedProgramView,
+    &text: String,
+    context: BodyView,
+    binding: PatternBinding,
+    root: ProjectionRoot,
+    depth: usize
+) -> void {
+    let value_type = context.bindings[binding.local].value_type;
+    let selected = pattern_delivery(program.type_contents, context.bindings[binding.local]);
+    indent(&text, depth);
+    text.append(binding_attribute(context, binding.local));
+    match selected {
+        .Write => text.append("auto& "),
+        .Read => {
+            if view.plan.types.adaptive_read[value_type.index] {
+                text.append("::carven::runtime::ReadArg<");
+                type_name(view.plan, &text, value_type);
+                text.append("> ");
+            } else {
+                text.append("const auto& ");
+            }
+        },
+        .Copy | .Move | .Owned => owned_type(
+            view.plan,
+            view.types,
+            &text,
+            value_type,
+            selected == .Copy
+            || context.uses.immutable(binding.local, context.bindings[binding.local].origin)
+        ),
+    }
+    text.append(context.binding_names[binding.local]);
+    text.append(" = ");
+    // Each projection initializes its own local. A sibling may still own storage.
+    let transfer = (selected == .Move || selected == .Owned)
+        && (view.plan.fragment_contexts[context.source] || !snapshot_data(program, value_type));
+    if transfer => text.append("::std::move(");
+    match binding.projection {
+        .Direct(path) => write_projection(view, root, path, &text),
+        .Selected => numbered(&text, "*cv_pattern", binding.local, ""),
+    }
+    if transfer => text.append(")");
+    text.append(";\n");
+}
+
+const fn product_bindings(
+    program: CheckedProgramView,
+    context: BodyView,
+    pattern: CheckedPatternID
+) -> Vector<PatternBinding> {
+    match context.patterns[pattern.index].kind {
+        .Binding(_) => return [],
+        .Product(_) => {},
+        _ => assert(false, "a binding target is a name or tuple product"),
+    }
+    var bindings = pattern_plan(context.patterns, pattern);
+    var index = bindings.length();
+    while index != 0 {
+        --index;
+        let local = bindings[index].local;
+        if trivial_discard_binding(program, context.bindings[local], !context.uses.unused(local)) =>
+            bindings.remove(index);
+    }
+    return bindings;
+}
+
+const fn selection_targets(
+    contents: [TypeContents],
+    plan: TargetPlanView,
+    &text: String,
+    context: BodyView,
+    bindings: [PatternBinding],
+    depth: usize
+) {
+    for binding in bindings {
+        match binding.projection {
+            .Direct(_) => continue,
+            .Selected => {},
+        }
+        let selected = pattern_delivery(contents, context.bindings[binding.local]);
+        indent(&text, depth);
+        if selected != .Write && selected != .Move && selected != .Owned {
+            text.append("const ");
+        }
+        type_name(plan, &text, context.bindings[binding.local].value_type);
+        numbered(&text, "* cv_pattern", binding.local, " = nullptr;\n");
+    }
+}
+
+const fn write_bindings(
+    view: PatternView,
+    program: CheckedProgramView,
+    &text: String,
+    context: BodyView,
+    bindings: [PatternBinding],
+    root: ProjectionRoot,
+    depth: usize
+) {
+    for binding in bindings {
+        binding_local(view, program, &text, context, binding, root, depth);
+    }
+}

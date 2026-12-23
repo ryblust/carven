@@ -1,0 +1,16 @@
+import std::build using { project, source_files }
+
+project({
+    targets: [
+        {
+            name: "hello",
+            sources: source_files({
+                files: ["src/app.cv"],
+                trees: ["src"],
+                ...
+            })?,
+            ...
+        },
+    ],
+    ...
+})?;

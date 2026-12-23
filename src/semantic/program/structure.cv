@@ -1,0 +1,115 @@
+import .model using { CheckedBody, CheckedProgramView }
+import evaluation.value.real using { real_bits, real32_bits }
+import evaluation.value.storage using { ObjectID, Value, value_children, dense_values }
+import semantic.type.canonical using TypeID;
+import std::collections using { ByteDigest, HashSet }
+
+private const fn layout_root(&roots: Vector<TypeID>, &seen: HashSet<usize>, type: TypeID) {
+    let index = type.index;
+    if seen.insert(&&index) => roots.push(type);
+}
+
+// Retain the actual implementation consumer's roots, not the session's type
+// arena. Layout traversal and persistent generation demands share this read set.
+const fn body_layout_roots(body: CheckedBody<TypeID, Vector<TypeID>>) -> Vector<TypeID> {
+    var roots: Vector<TypeID> = [];
+    var seen = HashSet<usize>::new();
+    for binding in body.bindings {
+        layout_root(&roots, &seen, binding.value_type);
+    }
+    for expression in body.expressions {
+        layout_root(&roots, &seen, expression.value_type);
+        for failure in expression.pending {
+            layout_root(&roots, &seen, failure);
+        }
+    }
+    for pattern in body.patterns {
+        layout_root(&roots, &seen, pattern.value_type);
+    }
+    return roots;
+}
+
+const fn frozen_children(values: [Value], value: ObjectID) -> Vector<ObjectID> =>
+    match values[value.index].kind {
+        .Slice(view) => [view.source],
+        .TextView(view) => [view.source],
+        .Range(first, last, _) => [first, last],
+        _ => {
+            var result: Vector<ObjectID> = [];
+            value_children(dense_values(values), value).append_to(&result);
+            &&result
+        },
+    };
+
+const fn atom(&digest: ByteDigest, text: str) {
+    digest.update(f"{text.byte_length()}:".bytes);
+    digest.update(text.bytes);
+}
+
+const fn finish(digest: ByteDigest) -> String {
+    let (first, second) = digest.value();
+    return f"{first:016x}{second:016x}";
+}
+
+const fn frozen_node(
+    &digest: ByteDigest,
+    program: CheckedProgramView,
+    value: Value,
+    names: [String]
+) {
+    match value.kind {
+        .Unit => atom(&digest, "unit"),
+        .Integer(bits) => atom(&digest, f"integer:{bits}"),
+        .Real(number) => atom(&digest, f"real:{real_bits(number)}"),
+        .Real32(number) => atom(&digest, f"real32:{real32_bits(number)}"),
+        .Boolean(value) => atom(&digest, if value { "true" } else { "false" }),
+        .Character(value) => atom(&digest, f"character:{value as u32}"),
+        .Text(text) => {
+            atom(&digest, "text");
+            atom(&digest, text);
+        },
+        .Elements(_) => atom(&digest, "elements"),
+        .Enum(selected, _) => match program.types[value.value_type.index].kind {
+            .Enum(index) => match program.enums[index].profile {
+                .Numeric(profile) => atom(&digest, f"enum:{profile.values[selected]}"),
+                .Payload => atom(&digest, f"enum:{selected}"),
+            },
+            _ => assert(false, "a frozen enum has a checked enum type"),
+        },
+        .Vector(vector) => atom(&digest, f"vector:{vector.capacity}"),
+        .EmptySlice => atom(&digest, "empty-slice"),
+        .Slice(view) => {
+            atom(&digest, f"slice:{view.start}:{view.length}");
+            atom(&digest, names[view.source.index]);
+        },
+        .TextView(view) => {
+            atom(&digest, f"text-view:{view.start}:{view.length}");
+            atom(&digest, names[view.source.index]);
+        },
+        .Range(first, last, inclusive) => {
+            atom(&digest, if inclusive { "inclusive" } else { "exclusive" });
+            atom(&digest, names[first.index]);
+            atom(&digest, names[last.index]);
+        },
+        .Bytes(bytes) => {
+            atom(&digest, "bytes");
+            for lane in bytes.to_array() {
+                atom(&digest, f"{lane}");
+            }
+        },
+        .Floats(lanes) => {
+            atom(&digest, "floats");
+            for lane in lanes.to_array() {
+                atom(&digest, f"{real32_bits(lane)}");
+            }
+        },
+        .Mask(mask) => {
+            atom(&digest, "mask");
+            atom(&digest, f"{mask.bits()}");
+        },
+        .Pointer(.Null) => atom(&digest, "null"),
+        .Pointer(.Address(_, _)) | .Callable(_) | .Native(_) | .Operation(_) | .Pending(_) =>
+            assert(false, "module constants contain only frozen data"),
+    }
+}
+

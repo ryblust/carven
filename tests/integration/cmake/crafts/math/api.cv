@@ -1,0 +1,4 @@
+import "value.hpp";
+
+private import(cpp) fn raw() -> i32 = ::math::raw;
+export fn answer() -> i32 => raw() + 2;

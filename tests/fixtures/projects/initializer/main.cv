@@ -1,0 +1,84 @@
+import "probe.hpp" using initializer_probe as probe;
+
+private fn make_string() -> String =>
+    String::from_str(
+        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    );
+
+private fn inspect(text: String) -> i32 => probe::observe(text.as_str()) as i32;
+private fn released(scalar: i32) -> bool => probe::released(scalar) as bool;
+
+private fn caller() -> bool {
+    let scalar = inspect(make_string());
+    return released(scalar);
+}
+
+private fn discarded_result() -> bool {
+    let unused = inspect(make_string());
+    return released(7);
+}
+
+private fn watched_string() -> String {
+    let text = make_string();
+    let unused = inspect(text);
+    return text;
+}
+
+private fn retained_owner() -> bool {
+    let unused = watched_string();
+    return !released(7);
+}
+
+private fn mark(&count: i32) -> i32 {
+    count += 1;
+    return count;
+}
+
+private fn unused_scalars() -> bool {
+    var count = 0;
+    let unused = mark(&count);
+    let conditional = if true { mark(&count) } else { 0 };
+    return count == 2;
+}
+
+private fn discarded_fields() -> bool {
+    let (_, scalar, _) = (0, 7, true);
+    let (_, alive, _) = (watched_string(), !(probe::released(scalar) as bool), false);
+    return alive && !(probe::released(scalar) as bool);
+}
+
+private enum Measurement {
+    Value(i32),
+}
+
+private class Plain {
+    value: i32,
+
+    fn new(value: i32) -> Plain => { value: value };
+
+    fn discard(self) -> bool {
+        let _ = self;
+        return probe::released(7) as bool;
+    }
+}
+
+private fn measure(&count: i32) -> Measurement => .Value(mark(&count));
+
+private fn discarded_aggregates() -> bool {
+    var count = 0;
+    let plain = Plain::new(mark(&count));
+    let _ = measure(&count);
+    return count == 2 && plain.discard();
+}
+
+private fn main() {
+    println(
+        caller()
+        && discarded_result()
+        && retained_owner()
+        && unused_scalars()
+        && discarded_fields()
+        && released(7)
+        && discarded_aggregates()
+    );
+}

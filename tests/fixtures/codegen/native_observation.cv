@@ -1,0 +1,59 @@
+import "native_observation.hpp" using native_observation as native;
+
+private fn number(token: native::Token) -> i32 => token.number as i32;
+
+private fn converted() -> i32 => native::choice();
+
+private fn verify(text: str, marker: i32) => assert(text == "ok" && marker == 22);
+
+private fn read_parcel(value: native::Parcel) -> i32 => value.number as i32;
+
+private enum Stopped {
+    Early
+}
+
+private fn interrupted() -> i32 throw Stopped {
+    throw .Early;
+}
+
+private fn main() {
+    var total = 0;
+    for item in [native::ticket(10), native::ticket(20)] {
+        total += item.number as i32;
+    }
+    assert(total == 32);
+
+    for item in [native::parcel(5), native::parcel(6)] {
+        total += item.number as i32;
+    }
+    assert(total == 43);
+
+    var order = 0;
+    for item in [native::first(), native::second()] {
+        order = order * 10 + (item.number as i32);
+    }
+    assert(order == 12);
+
+    var owned: native::Parcel = native::parcel(5);
+    owned = native::parcel(read_parcel(owned) + 2);
+    assert(read_parcel(owned) == 7 && read_parcel(native::parcel(12)) == 12);
+    assert(native::category(native::parcel(3)) as i32 == 1);
+    try {
+        owned = native::parcel(interrupted()?);
+    } catch {
+        Stopped(_) => {},
+    }
+    assert(read_parcel(owned) == 7);
+    assert(number(native::choice()) == 22);
+    verify(native::text(), native::choice());
+    assert(converted() == 22 && native::choice() as i32 == 22);
+    let label = native::label();
+    assert(label == 42 && label != 2 && 41 < label);
+    assert(native::visit(1) < native::visit(2) && native::trace() == 12);
+    let text = f"[{label:>6}] {native::label()}";
+    assert(text == "[ label] label");
+    var table = native::label();
+    native::increment(&table[label]);
+    assert(table[label] as i32 == 43 && label[native::label()] as i32 == 42);
+    println("native comparison and formatting verified");
+}

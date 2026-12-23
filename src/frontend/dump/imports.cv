@@ -1,0 +1,71 @@
+import .type using path;
+import .writer using Writer;
+import frontend.parsing.tree using { HeaderImport, Import }
+
+private const fn module_import(&out: Writer, value: Import) {
+    out.node("", "ModuleImport", value.span);
+    match value.reference.origin {
+        .Root => out.line("module_reference Root"),
+        .Relative => out.line("module_reference ParentRelative"),
+        .Craft(name) => out.value("module_reference Craft", name),
+    }
+    out.list("components", value.reference.components.length());
+    for component in value.reference.components {
+        out.value("component", component);
+    }
+    out.close();
+    out.line(f"wildcard {value.wildcard}");
+    out.list("selections", value.selections.length());
+    for selected in value.selections {
+        out.node("", "ImportSelection", selected.span);
+        out.spanned_value("name", selected.name, selected.name_span);
+        if selected.local_span.start != selected.name_span.start {
+            out.spanned_value("alias", selected.local_name, selected.local_span);
+        }
+        out.close();
+    }
+    out.close();
+    out.close();
+}
+
+private const fn header_import(&out: Writer, value: HeaderImport) {
+    out.node("", "CppHeaderImport", value.span);
+    match value.path {
+        .Angle(header) => out.value("cpp_header Angle", header),
+        .Quoted(header) => out.value("cpp_header Quote", header),
+    }
+    match value.selection {
+        .None => out.line("selection <absent>"),
+        .Open(namespace) => path(&out, "open_namespace", namespace),
+        .Explicit(names) => {
+            out.list("selections", names.length());
+            for name in names {
+                out.node("", "CppImportSelection", name.span);
+                path(&out, "target", name.path);
+                out.value("local_name", name.local_name);
+                out.close();
+            }
+            out.close();
+        },
+    }
+    out.close();
+}
+
+const fn imports(&out: Writer, modules: [Import], headers: [HeaderImport]) {
+    out.list("imports", modules.length() + headers.length());
+    var module_index = 0usize;
+    var header_index = 0usize;
+    while module_index < modules.length() || header_index < headers.length() {
+        if module_index < modules.length()
+            && (header_index == headers.length()
+                || modules[module_index].span.start < headers[header_index].span.start)
+        {
+            module_import(&out, modules[module_index]);
+            module_index += 1;
+        } else {
+            header_import(&out, headers[header_index]);
+            header_index += 1;
+        }
+    }
+    out.close();
+}

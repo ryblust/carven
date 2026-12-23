@@ -1,0 +1,296 @@
+import .clang_trace using { process_action, process_cost, process_usage }
+import .shared_receipts using { absolute, compiled_source }
+import .workspace using { relocate_kit, stage_kit, within }
+import runner.process using Digests;
+import runner.support using { BenchmarkError, elapsed_ns, executable, launch_logged, read_evidence }
+import runner.workspace using { new_report, new_workspace }
+import std::collections using { HashMap, Lookup }
+import std::fs using {
+    FileError,
+    canonical,
+    copy_file_if_different,
+    create_directories,
+    entries,
+    join,
+    parent,
+    read_text,
+    rename_new,
+    status,
+    write_text
+}
+import std::json using { encode, JSONValue, JSONValueError }
+import std::process using operating_system;
+import std::time using TimePoint;
+import std::utf using { ends_with, LineCursor, starts_with }
+
+private const primer = r"""
+    import std::fs using { FileError, read_text }
+    import std::io using { StdoutError, write_stdout }
+    import std::process using { ProcessError, arguments, run }
+    fn main() throw FileError + StdoutError + ProcessError {
+        let values = arguments()?;
+        write_stdout(read_text(values[0])?)?;
+        assert(run("/usr/bin/true", [])? == 0);
+    }
+    """;
+
+private struct UnitCost {
+    source: String,
+    actions: u64,
+    cpu_us: u64,
+}
+
+private const declaration = r"""
+    import std::build using BuildPlan;
+    const plan: BuildPlan = {
+        profile: .Release,
+        targets: [{ name: "on-demand", sources: ["alternate_app.cv"], disabled: true, ... }],
+        ...
+    };
+    """;
+private const script = r"""
+    import .plan using plan;
+    import std::build using BuildError;
+    import std::build.project using ResolvedProject;
+    import std::process using { ProcessError, arguments }
+    private fn main(args) -> i32 throw BuildError + ProcessError {
+        let raw = arguments()?;
+        assert(raw.length() == args.length() + 4);
+        assert(raw[0] == "interpret" && raw[1] == "--timings");
+        assert(raw[2] == "script.cv" && raw[3] == "--");
+        for i in 0..args.length() {
+            assert(raw[i + 4] == args[i]);
+        }
+        let project = ResolvedProject::resolve(plan, { profile: .Found(.Debug), ... })?;
+        return project.run({ target: "on-demand", arguments: Vector<String>::from_slice(args), ... })?;
+    }
+    """;
+private const project_entry = r"""
+    import .plan using plan;
+    import std::build using project;
+    project(plan)?;
+    """;
+
+private fn program_cost(
+    fixture: str,
+    trace: str
+) -> JSONValue throw FileError + BenchmarkError + JSONValueError {
+    let scope = join(fixture, "build/debug");
+    let manifest = read_evidence(join(scope, "generated/on-demand/manifest.json"))?;
+    // The fixture may have been archived after the run. The native receipts
+    // and Clang output still use the physical paths from the measured run.
+    let workspace: String = manifest.get("workspace")?.get_str("root")?;
+    let generated = join(workspace, "build/debug/generated/on-demand");
+    let objects = join(workspace, "build/debug/objects/on-demand");
+    var units: Vector<UnitCost> = [];
+    var sources = HashMap<String, usize>::new();
+    for unit in manifest.elements_at("native_units")? {
+        let source = unit.get_str("path")?;
+        if starts_with(source, "/") || !ends_with(source, ".cpp") => continue;
+        let path = absolute(generated, source)?;
+        if !starts_with(path, f"{generated}/") || sources.contains(path) =>
+            throw BenchmarkError::Failed(f"invalid program generated unit {source}");
+        sources.insert(&&path, units.length());
+        units.push({
+            source: source,
+            ...
+        });
+    }
+    if units.is_empty() => throw BenchmarkError::Failed(f"no generated units in {scope}");
+
+    var outputs = HashMap<String, Lookup<usize>>::new();
+    for receipt in entries(join(scope, "state/on-demand/objects"))? {
+        if !ends_with(receipt, ".state") => continue;
+        let (source, output) = compiled_source(receipt)?;
+        let physical = absolute(workspace, output)?;
+        if source.is_empty()
+            || !starts_with(physical, f"{objects}/")
+            || !ends_with(physical, ".o")
+            || outputs.contains(physical) =>
+            throw BenchmarkError::Failed(f"invalid program object receipt {receipt}");
+        let unit = sources.find(absolute(workspace, source)?);
+        let owner: Lookup<usize> = if unit == nullptr { .Missing } else { .Found(*unit) };
+        outputs.insert(&&physical, &&owner);
+    }
+
+    let trace_text = read_text(trace)?;
+    var cursor = LineCursor::new(trace_text);
+    while {
+        var line: str = "";
+        match cursor.next() {
+            .Missing => break,
+            .Found(value) => { line = value; },
+        }
+        let (action, path, offset) = process_action(line);
+        if action != .Object => continue;
+        let physical = absolute(workspace, path)?;
+        if !starts_with(physical, f"{objects}/") => continue;
+        let matched = outputs.find(physical);
+        if matched == nullptr =>
+            throw BenchmarkError::Failed(f"no program object receipt for {path} in {trace}");
+        match *matched {
+            .Missing => {},
+            .Found(index) => {
+                let (cpu, _, _) = process_usage(line, offset, trace)?;
+                units[index].actions += 1;
+                units[index].cpu_us += cpu;
+            },
+        }
+    }
+
+    var actions = 0u64;
+    var cpu_us = 0u64;
+    var rows = JSONValue::array();
+    for unit in units {
+        var row = JSONValue::object();
+        row.set("source", JSONValue::string(unit.source))?;
+        row.set("actions", JSONValue::unsigned_integer(unit.actions))?;
+        row.set("cpu_us", JSONValue::unsigned_integer(unit.cpu_us))?;
+        rows.push(&&row)?;
+        actions += unit.actions;
+        cpu_us += unit.cpu_us;
+    }
+    var result = JSONValue::object();
+    result.set("unit_count", JSONValue::unsigned_integer(units.length() as u64))?;
+    result.set("actions", JSONValue::unsigned_integer(actions))?;
+    result.set("cpu_us", JSONValue::unsigned_integer(cpu_us))?;
+    result.set("units", &&rows)?;
+    let version = join(scope, "state/on-demand/native/cxx-version");
+    if status(version)? == .File =>
+        result.set("cxx_version", JSONValue::string(read_text(version)?))?;
+    return result;
+}
+
+private fn sample(
+    work: str,
+    report: str,
+    compiler: str,
+    fixture: str,
+    interpreted: bool
+) -> JSONValue throw FileError + BenchmarkError + JSONValueError {
+    let scratch = join(work, "scratch/project");
+    let cache = join(work, "cache");
+    let prime = join(work, "primer");
+    create_directories(scratch)?;
+    create_directories(cache)?;
+    for name in ["build.cv", "script.cv", "plan.cv", "alternate_app.cv"] {
+        copy_file_if_different(join(fixture, name), join(scratch, name))?;
+    }
+    create_directories(prime)?;
+    write_text(join(prime, "prime.cv"), primer)?;
+    write_text(join(prime, "input.txt"), "SDK native cache primer\n")?;
+    let env: Vector<String> = ["CARVEN_BUILD_JOBS=1", f"XDG_CACHE_HOME={cache}"];
+    for profile in ["--debug", "--release"] {
+        let log = join(report, f"prime{profile}.log");
+        var args = env;
+        args.append([compiler, "run", profile, "prime.cv", "--", "input.txt"]);
+        if launch_logged("/usr/bin/env", args, prime, log)? != 0
+            || read_text(log)? != "SDK native cache primer\n" =>
+            throw BenchmarkError::Failed(f"provider warmup failed; see {log}");
+    }
+    let log = join(report, "case.log");
+    var args = env;
+    args.append(
+        [
+            "CC_PRINT_PROC_STAT=1",
+            f"CC_PRINT_PROC_STAT_FILE={join(report, "case-clang.csv")}",
+            compiler,
+        ]
+    );
+    if interpreted => args.append(["interpret", "--timings", "script.cv"]);
+    else => args.append(["run", "--timings", "on-demand", "--debug"]);
+    args.append(["--", "", "--release"]);
+    let start = TimePoint::now();
+    let code = launch_logged("/usr/bin/env", args, scratch, log)?;
+    let elapsed = elapsed_ns(start, report)?;
+    if code != 0 || read_text(log)? != "alternate app\n[]\n[--release]\n" =>
+        throw BenchmarkError::Failed(f"script-arguments failed; see {log}");
+    process_cost(report, "case")?;
+    var result = JSONValue::object();
+    result.set("wall_ns", JSONValue::integer(elapsed))?;
+    result.set("native", read_evidence(join(report, "case-cpu.json"))?)?;
+    result.set("program", program_cost(scratch, join(report, "case-clang.csv"))?)?;
+    result.set("command", encode(args)?)?;
+    return result;
+}
+
+fn run_script_arguments(project: str, args: [String]) throw FileError + BenchmarkError {
+    if args.length() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        println(
+            "carven interpret run.cv -- script-arguments BASELINE_COMPILER CANDIDATE_COMPILER WORK_DIRECTORY"
+        );
+        println(
+            "Compare interpreted dispatch and project run for two installed kits, each in A/B/B/A order."
+        );
+        return;
+    }
+    if args.length() != 3 || operating_system() != .MacOS => throw BenchmarkError::Usage;
+    let checkout = parent(project);
+    let base = canonical(args[2])?;
+    let tools = [canonical(executable(args[0])?)?, canonical(executable(args[1])?)?];
+    for root in [checkout, parent(parent(tools[0])), parent(parent(tools[1]))] {
+        if within(base, root) => throw BenchmarkError::Failed(
+            f"choose a workspace outside the checkout and the measured toolchains: {base}"
+        );
+    }
+    let report = new_report(project, "script-arguments")?;
+    let work = new_workspace(base, "carven-script-arguments")?;
+    let sources = join(checkout, "tests/fixtures/build/arguments");
+    let fixture = join(work, "source");
+    create_directories(fixture)?;
+    copy_file_if_different(join(sources, "alternate_app.cv"), join(fixture, "alternate_app.cv"))?;
+    write_text(join(fixture, "plan.cv"), declaration)?;
+    write_text(join(fixture, "script.cv"), script)?;
+    write_text(join(fixture, "build.cv"), project_entry)?;
+    let active = join(work, "kit");
+    let compiler = join(active, "bin/carven");
+    let output = join(report, "comparison.json");
+    try {
+        let digests = Digests::new(report)?;
+        var result = JSONValue::object();
+        result.set("workload", JSONValue::string("host-dispatch-v1"))?;
+        for name in ["build.cv", "script.cv", "plan.cv", "alternate_app.cv"] {
+            result.set(name, JSONValue::string(digests.sha(join(fixture, name))?))?;
+        }
+        for index in 0usize..2 {
+            let arm = ["baseline", "candidate"][index];
+            result.set(arm, stage_kit(tools[index], join(work, arm), join(report, arm))?)?;
+        }
+        var samples = JSONValue::array();
+        let order = ["baseline", "candidate", "candidate", "baseline"];
+        for mode in ["interpret", "project"] {
+            for index in 0..order.length() {
+                let arm = order[index];
+                let name = f"{mode}-{index + 1}";
+                let trial = join(report, name);
+                create_directories(trial)?;
+                let stored = join(work, arm);
+                relocate_kit(stored, active)?;
+                let expected = result.get(arm)?;
+                if digests.sha(compiler)? != expected.get_str("sha256")?
+                    || read_text(join(active, ".carven-toolchain"))? != expected.get_str("seal")? =>
+                    throw BenchmarkError::Failed(f"unexpected active toolchain for {arm}");
+                var row = sample(work, trial, compiler, fixture, mode == "interpret")?;
+                row.set("mode", JSONValue::string(mode))?;
+                row.set("arm", JSONValue::string(arm))?;
+                let archive = join(work, name);
+                create_directories(archive)?;
+                for directory in ["scratch", "primer", "cache"] {
+                    if !rename_new(join(work, directory), join(archive, directory))? =>
+                        throw BenchmarkError::Failed(f"cannot preserve sample in {archive}");
+                }
+                row.set("workspace", JSONValue::string(archive))?;
+                relocate_kit(active, stored)?;
+                println(
+                    f"{arm} {row.get_i64("wall_ns")? / 1000000} ms, {row.get("native")?.get("objects")?.get_u64("actions")?} object compilations"
+                );
+                samples.push(&&row)?;
+            }
+        }
+        result.set("samples", &&samples)?;
+        write_text(output, result.to_json()?)?;
+    } catch {
+        JSONValueError(error) => throw BenchmarkError::Evidence(output, error),
+    }
+    println(f"Results: {output}");
+}

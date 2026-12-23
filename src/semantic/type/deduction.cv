@@ -1,0 +1,475 @@
+import .canonical using CallableShape;
+import .forms using {
+    same_failure_ref,
+    failure_terms,
+    failure_term_count,
+    failure_term,
+    ArgumentRef,
+    FailureRef,
+    TypeRef,
+    generic_parameters,
+}
+import .graph using RecipeWalk;
+import .identity using same_ref;
+import .query using {
+    TypeModel,
+    body_type_model,
+    callable_shape,
+    record_definition,
+    shape,
+    prove_same_type,
+    nominal_arguments,
+    field_type,
+    operation_failures
+}
+import semantic.body.context using BodyInput;
+import semantic.body.reference using view_type;
+import semantic.failure.graph using compare_failures;
+import semantic.program.closures using closure_target;
+import semantic.program.model using { DeclID, CallableApplication, ConstructionRequest }
+import source.text using { CompileError, Span, compile_error }
+import std::collections using Lookup;
+
+// Missing evidence is local to one call; it is never a type or failure recipe.
+enum DeducedArgument {
+    Missing,
+    Value(ArgumentRef),
+}
+
+private struct TypePair {
+    formal: TypeRef,
+    actual: TypeRef,
+}
+
+const fn deduced_arguments(count: usize) -> Vector<DeducedArgument> {
+    var result = Vector<DeducedArgument>::with_capacity(count);
+    for _ in 0..count {
+        result.push(.Missing);
+    }
+    return result;
+}
+
+private const fn merge_argument(
+    model: TypeModel,
+    &arguments: Vector<DeducedArgument>,
+    index: usize,
+    value: ArgumentRef,
+    span: Span
+) -> void throw CompileError {
+    match arguments[index] {
+        .Missing => {
+            arguments[index] = .Value(value);
+        },
+        .Value(previous) => {
+            let compatible = match (previous, value) {
+                (.Type(left), .Type(right)) => prove_same_type(model, left, right),
+                (.Failures(left), .Failures(right)) => compare_failures(model, left, right),
+                _ => throw compile_error(span, "generic argument evidence has inconsistent kinds"),
+            };
+            if compatible == .No =>
+                throw compile_error(span, "generic argument evidence conflicts");
+        },
+    }
+}
+
+const fn deduce_failures(
+    model: TypeModel,
+    owner: DeclID,
+    formal: FailureRef,
+    actual: FailureRef,
+    &arguments: Vector<DeducedArgument>,
+    span: Span
+) -> void throw CompileError {
+    let terms = failure_terms(model.forms, formal);
+    if failure_term_count(terms) != 1 => return;
+    let term = failure_term(terms, 0);
+    if !term.excluded.is_empty() => return;
+    match term.atom {
+        .Parameter(parameter) if parameter.owner.index == owner.index => merge_argument(
+            model,
+            &arguments,
+            parameter.index,
+            .Failures(actual),
+            span
+        )?,
+        _ => {},
+    }
+}
+
+private const fn callable_evidence(
+    input: BodyInput,
+    model: TypeModel,
+    type: TypeRef,
+    span: Span
+) -> Lookup<CallableShape<TypeRef, FailureRef>> throw CompileError + ConstructionRequest {
+    match callable_shape(model, type)? {
+        .Found(signature) => return .Found(signature),
+        .Missing => {},
+    }
+    return match closure_target(input.catalog, type)? {
+        .Found(target) => callable_shape(model, view_type(input, target, 1, span)?)?,
+        .Missing => .Missing,
+    };
+}
+
+const fn deduce_type(
+    input: BodyInput,
+    owner: DeclID,
+    formal: TypeRef,
+    actual: TypeRef,
+    &arguments: Vector<DeducedArgument>,
+    span: Span
+) -> void throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    var pending: Vector<TypePair> = [
+        {
+            formal: formal,
+            actual: actual
+        }
+    ];
+    var visited: Vector<TypePair> = [];
+    while !pending.is_empty() {
+        let pair = pending.pop();
+        var seen = false;
+        for previous in visited {
+            if same_ref(pair.formal, previous.formal) && same_ref(pair.actual, previous.actual) =>
+                seen = true;
+        }
+        if seen => continue;
+        visited.push(pair);
+        match shape(model, pair.formal) {
+            .Parameter(parameter) if parameter.owner.index == owner.index => merge_argument(
+                model,
+                &arguments,
+                parameter.index,
+                .Type(pair.actual),
+                span
+            )?,
+            .Pointer(child, _) => match shape(model, pair.actual) {
+                .Pointer(actual_child, _) => pending.push({
+                    formal: child,
+                    actual: actual_child
+                }),
+                _ => {},
+            },
+            .Slice(child) => match shape(model, pair.actual) {
+                .Slice(actual_child)
+                    | .Array(actual_child, _)
+                    | .Vector(actual_child) => pending.push({
+                    formal: child,
+                    actual: actual_child
+                }),
+                _ => {},
+            },
+            .Array(child, _) => match shape(model, pair.actual) {
+                .Array(actual_child, _) => pending.push({
+                    formal: child,
+                    actual: actual_child
+                }),
+                _ => {},
+            },
+            .Vector(child) => match shape(model, pair.actual) {
+                .Vector(actual_child) => pending.push({
+                    formal: child,
+                    actual: actual_child
+                }),
+                _ => {},
+            },
+            .Range(child) => match shape(model, pair.actual) {
+                .Range(actual_child) => pending.push({
+                    formal: child,
+                    actual: actual_child
+                }),
+                _ => {},
+            },
+            .Operation(child) => match shape(model, pair.actual) {
+                .Operation(actual_child) => {
+                    pending.push({
+                        formal: child,
+                        actual: actual_child
+                    });
+                    deduce_failures(
+                        model,
+                        owner,
+                        operation_failures(model, pair.formal)?,
+                        operation_failures(model, pair.actual)?,
+                        &arguments,
+                        span
+                    )?;
+                },
+                _ => {},
+            },
+            .Callable => match (
+                callable_shape(model, pair.formal)?,
+                callable_evidence(input, model, pair.actual, span)?
+            ) {
+                (.Found(expected), .Found(actual))
+                if expected.parameters.length() == actual.parameters.length() => {
+                    pending.push({
+                        formal: expected.result,
+                        actual: actual.result
+                    });
+                    for index in 0..expected.parameters.length() {
+                        let formal = expected.parameters[index];
+                        let supplied = actual.parameters[index];
+                        if formal.stage != supplied.stage || formal.access != supplied.access =>
+                            throw compile_error(
+                                span,
+                                "callable parameter access or stage does not match"
+                            );
+                        pending.push({
+                            formal: formal.value_type,
+                            actual: supplied.value_type
+                        });
+                    }
+                    deduce_failures(
+                        model,
+                        owner,
+                        expected.failures,
+                        actual.failures,
+                        &arguments,
+                        span
+                    )?;
+                },
+                _ => {},
+            },
+            .Tuple(count) => match shape(model, pair.actual) {
+                .Tuple(actual_count) if actual_count == count => {
+                    for index in 0..count {
+                        pending.push({
+                            formal: field_type(model, pair.formal, index),
+                            actual: field_type(model, pair.actual, index)
+                        });
+                    }
+                },
+                _ => {},
+            },
+            .Record(definition, _, _) | .Enum(definition) => {
+                let matches = match shape(model, pair.actual) {
+                    .Record(other, _, _) | .Enum(other) => other.index == definition.index,
+                    _ => false,
+                };
+                if !matches => continue;
+                let formals = nominal_arguments(model, pair.formal);
+                let actuals = nominal_arguments(model, pair.actual);
+                for index in 0..formals.length() {
+                    match (formals[index], actuals[index]) {
+                        (.Type(left), .Type(right)) => pending.push({
+                            formal: left,
+                            actual: right
+                        }),
+                        (.Failures(left), .Failures(right)) => deduce_failures(
+                            model,
+                            owner,
+                            left,
+                            right,
+                            &arguments,
+                            span
+                        )?,
+                        _ => assert(false, "matching nominal applications retain argument kinds"),
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+const fn complete_deduction(
+    arguments: [DeducedArgument],
+    span: Span
+) -> Vector<ArgumentRef> throw CompileError {
+    var result = Vector<ArgumentRef>::with_capacity(arguments.length());
+    for argument in arguments {
+        match argument {
+            .Value(value) => result.push(value),
+            .Missing => throw compile_error(
+                span,
+                "generic arguments need explicit types or unambiguous evidence"
+            ),
+        }
+    }
+    return result;
+}
+
+const fn partial_arguments(
+    identity: [ArgumentRef],
+    arguments: [DeducedArgument]
+) -> Vector<ArgumentRef> {
+    assert(
+        identity.length() == arguments.length(),
+        "deduction retains the declared parameter domain"
+    );
+    var result = Vector<ArgumentRef>::with_capacity(arguments.length());
+    for index in 0..arguments.length() {
+        result.push(
+            match arguments[index] {
+                .Missing => identity[index],
+                .Value(value) => value,
+            }
+        );
+    }
+    return result;
+}
+
+private enum InferenceWork {
+    Type(TypeRef),
+    Failures(FailureRef),
+}
+
+private const fn same_work(left: InferenceWork, right: InferenceWork) -> bool =>
+    match (left, right) {
+        (.Type(first), .Type(second)) => same_ref(first, second),
+        (.Failures(first), .Failures(second)) => same_failure_ref(first, second),
+        _ => false,
+    };
+
+const fn needs_deduction(
+    model: TypeModel,
+    type: TypeRef,
+    owner: DeclID,
+    arguments: [DeducedArgument]
+) -> bool {
+    var pending: Vector<InferenceWork> = [.Type(type)];
+    var visited: Vector<InferenceWork> = [];
+    while !pending.is_empty() {
+        let work = pending.pop();
+        var seen = false;
+        for prior in visited {
+            if same_work(prior, work) => seen = true;
+        }
+        if seen => continue;
+        visited.push(work);
+        match work {
+            .Failures(id) => {
+                let failure_view = failure_terms(model.forms, id);
+                for term_index in 0..failure_term_count(failure_view) {
+                    let term = failure_term(failure_view, term_index);
+                    match term.atom {
+                        .Parameter(parameter) if parameter.owner.index == owner.index => {
+                            match arguments[parameter.index] {
+                                .Missing => return true,
+                                .Value(_) => {},
+                            }
+                        },
+                        .Type(child) => pending.push(.Type(child)),
+                        _ => {},
+                    }
+                    for excluded in term.excluded {
+                        pending.push(.Type(excluded));
+                    }
+                }
+            },
+            .Type(reference) => {
+                match reference {
+                    .Concrete(_) => {},
+                    .Bound(id) => {
+                        match model.forms.nodes[id.index].kind {
+                            .Parameter(parameter) if parameter.owner.index == owner.index => {
+                                match arguments[parameter.index] {
+                                    .Missing => return true,
+                                    .Value(_) => {},
+                                }
+                            },
+                            .Pointer(child, _) | .Slice(child) | .Array(child, _) => pending.push(
+                                .Type(child)
+                            ),
+                            .Tuple(children) => {
+                                for child in children {
+                                    pending.push(.Type(child));
+                                }
+                            },
+                            .Apply(application) => {
+                                for argument in application.arguments {
+                                    pending.push(
+                                        match argument {
+                                            .Type(child) => InferenceWork::Type(child),
+                                            .Failures(child) => .Failures(child),
+                                        }
+                                    );
+                                }
+                            },
+                            .Callable(signature) => {
+                                for parameter in signature.parameters {
+                                    pending.push(.Type(parameter.value_type));
+                                }
+                                pending.push(.Type(signature.result));
+                                pending.push(.Failures(signature.failures));
+                            },
+                            .Cpp(name) => {
+                                for part in name.parts {
+                                    for argument in part.arguments {
+                                        pending.push(.Type(argument));
+                                    }
+                                }
+                            },
+                            .CppQuery(query) => {
+                                match query.operation {
+                                    .Name(name) | .Call(name) | .Construct(name) => {
+                                        for part in name.parts {
+                                            for argument in part.arguments {
+                                                pending.push(.Type(argument));
+                                            }
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                                for operand in query.operands {
+                                    pending.push(.Type(operand.value_type));
+                                }
+                            },
+                            .Parameter(_) => {},
+                        }
+                    },
+                }
+            },
+        }
+    }
+    return false;
+}
+
+const fn validate_arguments(
+    model: TypeModel,
+    owner: DeclID,
+    arguments: [ArgumentRef],
+    span: Span,
+    slots: [(usize,bool)]
+) -> bool throw CompileError {
+    var complete=true;
+    let parameters = generic_parameters(model.forms, owner);
+    if parameters.length() != arguments.length() =>
+        throw compile_error(span, "generic argument count differs from its declaration");
+    for index in 0..parameters.length() {
+        match (parameters[index].kind, arguments[index]) {
+            (.Type, .Type(value)) => {
+                if !parameters[index].predicates.is_empty()
+                    && RecipeWalk::depends_on(model.forms, value, slots)
+                {
+                    complete=false;
+                }
+            },
+            (.Failures, .Failures(_)) => {},
+            _ => throw compile_error(span, "generic argument kind differs from its parameter"),
+        }
+    }
+    return complete;
+}
+
+const fn validate_call_arguments(
+    model: TypeModel,
+    key: CallableApplication,
+    span: Span,
+    slots: [(usize, bool)]
+) -> bool throw CompileError {
+    let ready = match key.owner {
+        .Module => true,
+        .Type(owner) => validate_arguments(
+            model,
+            record_definition(model, owner),
+            nominal_arguments(model, owner),
+            span,
+            slots
+        )?,
+    };
+    return validate_arguments(model, key.definition, key.arguments, span, slots)? && ready;
+}

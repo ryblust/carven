@@ -1,0 +1,20 @@
+import <cstdint>;
+
+#[cpp] ---
+namespace preparation_fixture {
+    inline auto offset(std::int32_t) -> std::int32_t { return 10; }
+    inline auto offset(std::int64_t) -> std::int32_t { return 20; }
+}
+---
+
+private import(cpp) fn offset(value: i32) -> i32 = ::preparation_fixture::offset;
+
+private fn apply(value: i32, const active: bool) -> i32 {
+    const if active {
+        return offset(1) + value;
+    } else {
+        return value;
+    }
+}
+
+fn dispatch(value: i32) -> i32 => apply(value, true);

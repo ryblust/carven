@@ -1,10 +1,40 @@
+import .fs.path using { parent as native_parent, join as native_join, filename as native_filename }
+import std::collections using Lookup;
+import std::core using NumberParseError;
 import std::io using ReadResult;
-import std::utf using UTF8Error;
+import std::utf using { UTF8Error, UTF8TextDecoder, split_char }
 import <carven/std/fs/native.hpp> using carven::standard::fs;
 
-export enum FileError {
+export enum FileOperation {
+    Resolve,
+    Remove,
+    List,
+    Status,
+    Open,
+    Read,
+    Close,
+    Write,
+    Create,
+    Replace,
+    Copy(String),
+    Signature,
+    CreateDirectories,
+    Rename(String),
+    ReadLink,
+    CreateLink,
+}
+
+export enum FileErrorCause {
     System(i32),
     InvalidUTF8(UTF8Error)
+}
+
+// For copies and renames, `path` identifies the source and `operation` carries the destination.
+export struct FileError {
+    operation: FileOperation,
+    path: String,
+    cause: FileErrorCause,
+    message: String,
 }
 
 export enum PathKind {
@@ -17,63 +47,166 @@ export enum PathKind {
 export struct DirectoryScan {
     root: str,
     recursive: bool,
+    // Skips this subtree by resolved path. An empty string disables the exclusion.
     excluded_root: str
 }
 
-private const fn checked(code: i32) throw FileError {
-    if code != 0 => throw FileError::System(code);
+private const fn failure(operation: FileOperation, path: str, cause: FileErrorCause) -> FileError {
+    let action = match operation {
+        .Resolve => "resolve",
+        .Remove => "remove",
+        .List => "list",
+        .Status => "inspect",
+        .Open => "open",
+        .Read => "read",
+        .Close => "close",
+        .Write => "write",
+        .Create => "create file",
+        .Replace => "replace",
+        .Copy(_) => "copy",
+        .Signature => "read metadata for",
+        .CreateDirectories => "create directories at",
+        .Rename(_) => "rename",
+        .ReadLink => "read symbolic link",
+        .CreateLink => "create symbolic link",
+    };
+    let subject = match operation {
+        .Copy(destination) | .Rename(destination) => f"'{path}' to '{destination}'",
+        _ => f"'{path}'",
+    };
+    let reason = match cause {
+        .System(code) => f"system error {code}",
+        .InvalidUTF8(error) => f"invalid UTF-8 at byte {error.offset}",
+    };
+    return {
+        operation: operation,
+        path: path,
+        cause: cause,
+        message: f"cannot {action} {subject}: {reason}",
+    };
 }
 
+private const fn checked(code: i32, operation: FileOperation, path: str) throw FileError {
+    if code != 0 => throw failure(operation, path, .System(code));
+}
+
+// Returns an absolute path with symbolic links resolved. The target must exist.
 export const fn canonical(path: str) -> String throw FileError {
     var result = fs::canonical(path);
-    checked(result.code as i32)?;
-    return (&result).take_path() as String;
+    checked(result.code as i32, .Resolve, path)?;
+    return (&result).take_path();
 }
 
+// Returns an absolute path, resolving existing links and normalizing any missing suffix.
 export const fn resolve(path: str) -> String throw FileError {
     var result = fs::resolve(path);
-    checked(result.code as i32)?;
-    return (&result).take_path() as String;
+    checked(result.code as i32, .Resolve, path)?;
+    return (&result).take_path();
 }
 
-export const fn parent(path: str) -> String => fs::parent(path) as String;
-export const fn join(base: str, path: str) -> String => fs::join(base, path) as String;
+export const fn parent(path: str) -> String => native_parent(path);
+// An absolute second path replaces the base. Joining does not access the filesystem.
+export const fn join(base: str, path: str) -> String => native_join(base, path);
+export const fn filename(path: str) -> String => native_filename(path);
 
+// Removes a file, link or empty directory. Returns false if the entry is absent.
 export const fn remove(path: str) -> bool throw FileError {
     let result = fs::remove(path);
-    checked(result.code as i32)?;
+    checked(result.code as i32, .Remove, path)?;
     return result.removed as bool;
 }
 
-export const fn files(scan: DirectoryScan) -> Vector<String> throw FileError {
-    var result = fs::files(scan.root, scan.recursive, scan.excluded_root);
-    checked(result.code as i32)?;
-    return (&result).take_paths() as Vector<String>;
+// Sorted immediate children. No recursion and no symlink traversal.
+export const fn entries(directory: str) -> Vector<String> throw FileError {
+    var result = fs::entries(directory);
+    checked(result.code as i32, .List, directory)?;
+    return (&result).take_paths();
 }
 
+// Inspects the entry itself. Symbolic links have kind `.Other`, even when dangling.
+export const fn link_status(path: str) -> PathKind throw FileError {
+    let result = fs::link_status(path);
+    checked(result.code as i32, .Status, path)?;
+    return match result.kind as i32 {
+        0 => .Missing,
+        1 => .File,
+        2 => .Directory,
+        _ => .Other,
+    };
+}
+
+// Returns sorted paths to regular files, including links to files. Recursive scans skip links
+// to subdirectories.
+export const fn files(scan: DirectoryScan) -> Vector<String> throw FileError {
+    var result = fs::files(scan.root, scan.recursive, scan.excluded_root);
+    checked(result.code as i32, .List, scan.root)?;
+    return (&result).take_paths();
+}
+
+// Native include search can enter directory aliases that a normal scan skips.
+const fn native_files(scan: DirectoryScan) -> Lookup<Vector<String>> throw FileError {
+    var result = fs::native_files(scan.root, scan.recursive, scan.excluded_root);
+    checked(result.code as i32, .List, scan.root)?;
+    if result.opaque as bool => return .Missing;
+    return .Found((&result).take_paths());
+}
+
+// Copies share a cursor. Closing any copy closes the file for all of them.
 export class FileReader {
     native: fs::Reader,
+    path: String,
 
     const fn open(path: str) -> FileReader throw FileError {
         var result = fs::open(path);
-        checked(result.code as i32)?;
-        return { native: (&result).take_reader() };
+        checked(result.code as i32, .Open, path)?;
+        return {
+            native: (&result).take_reader(),
+            path: path
+        };
     }
 
+    // The byte limit must be positive. Keep reading until `.End`, even after a short read.
     const fn read(self, limit: usize) -> ReadResult<Vector<u8>> throw FileError {
         assert(limit > 0);
         var result = fs::read(self.native, limit);
-        checked(result.code as i32)?;
-        let bytes = (&result).take_bytes() as Vector<u8>;
+        checked(result.code as i32, .Read, self.path)?;
+        let bytes: Vector<u8> = (&result).take_bytes();
         if bytes.is_empty() => return .End;
         return .Data(&&bytes);
     }
 
+    // Observe the total size of an open regular file without moving the cursor.
+    // The size can change while the file is being read, and may be unavailable.
+    const fn size(self) -> Lookup<u64> {
+        let bytes = fs::size(self.native) as u64;
+        return if bytes == ~0u64 { .Missing } else { .Found(bytes) };
+    }
+
     const fn close(self) throw FileError {
-        checked(fs::close(self.native) as i32)?;
+        checked(fs::close(self.native) as i32, .Close, self.path)?;
     }
 }
 
+class FileLock {
+    native: fs::Reader,
+    path: String,
+
+    const fn acquire(path: str, exclusive: bool, wait: bool) -> Lookup<FileLock> throw FileError {
+        var result = fs::lock_file(path, exclusive, wait);
+        if result.code as i32 == -1 => return .Missing;
+        checked(result.code as i32, .Open, path)?;
+        return .Found({
+            native: (&result).take_reader(),
+            path: path
+        });
+    }
+
+    const fn close(self) throw FileError {
+        checked(fs::close(self.native) as i32, .Close, self.path)?;
+    }
+}
+
+// Read the complete file as bytes.
 export const fn read_bytes(path: str) -> Vector<u8> throw FileError {
     let reader = FileReader::open(path)?;
     var result = Vector<u8> {};
@@ -87,26 +220,93 @@ export const fn read_bytes(path: str) -> Vector<u8> throw FileError {
     return result;
 }
 
+// Encoding failures retain the byte offset reported by the UTF-8 validator.
 export const fn read_text(path: str) -> String throw FileError {
-    let bytes = read_bytes(path)?;
+    let reader = FileReader::open(path)?;
+    var decoder = UTF8TextDecoder::new();
+    while {
+        match reader.read(65536)? {
+            .Data(bytes) => decoder.feed(bytes),
+            .End => break,
+        }
+    }
+    reader.close()?;
     return try {
-        str::from_utf8(bytes)? as String
+        decoder.finish()?
     } catch {
-        UTF8Error(error) => throw FileError::InvalidUTF8(error)
+        UTF8Error(error) => throw failure(.Read, path, .InvalidUTF8(error))
     };
 }
 
+// Truncates the file first. Use `write_bytes_atomic` to avoid exposing partial data.
 export const fn write_bytes(path: str, bytes: [u8]) throw FileError {
-    checked(fs::write_bytes(path, bytes) as i32)?;
+    checked(fs::write_bytes(path, bytes) as i32, .Write, path)?;
 }
 
+// Writes UTF-8 without adding a newline. An existing file is truncated first.
 export const fn write_text(path: str, text: str) throw FileError {
     write_bytes(path, text.bytes)?;
 }
 
+// Publish a complete new file. An existing path is preserved and returns false.
+export const fn write_text_new(path: str, text: str) -> bool throw FileError {
+    let result = fs::write_new(path, text.bytes);
+    checked(result.code as i32, .Create, path)?;
+    return result.created as bool;
+}
+
+// Replace the path entry after all bytes have been written.
+export const fn write_bytes_atomic(path: str, bytes: [u8]) throw FileError {
+    checked(fs::write_atomic(path, bytes) as i32, .Replace, path)?;
+}
+
+// Replaces the path entry only after writing all UTF-8 bytes.
+export const fn write_text_atomic(path: str, text: str) throw FileError {
+    write_bytes_atomic(path, text.bytes)?;
+}
+
+// Returns false for an identical regular file, preserving its timestamps. Otherwise replaces
+// the destination entry, including a symlink, after copying. The parent directory must exist.
+export const fn copy_file_if_different(source: str, destination: str) -> bool throw FileError {
+    let result = fs::copy_file_if_different(source, destination);
+    let code = result.code as i32;
+    if code != 0 => throw failure(.Copy(destination), source, .System(code));
+    return result.copied as bool;
+}
+
+// Publish a completed file on the same filesystem without a copy.
+const fn rename_replace(source: str, destination: str) throw FileError {
+    let code = fs::rename_replace(source, destination) as i32;
+    if code != 0 => throw failure(.Rename(destination), source, .System(code));
+}
+
+// Moves an entry within one filesystem. Returns false if the destination exists, including a
+// dangling symlink. Cross-filesystem moves fail.
+export const fn rename_new(source: str, destination: str) -> bool throw FileError {
+    let result = fs::rename_new(source, destination);
+    let code = result.code as i32;
+    if code != 0 => throw failure(.Rename(destination), source, .System(code));
+    return result.created as bool;
+}
+
+// Read the stored target spelling without following the link.
+export const fn read_link(path: str) -> String throw FileError {
+    var result = fs::read_link(path);
+    checked(result.code as i32, .ReadLink, path)?;
+    return (&result).take_path();
+}
+
+// Returns false and leaves the existing entry untouched if `path` is already in use.
+export const fn symlink_new(target: str, path: str) -> bool throw FileError {
+    let result = fs::symlink_new(target, path);
+    checked(result.code as i32, .CreateLink, path)?;
+    return result.created as bool;
+}
+
+// Follows symbolic links. A missing target yields `.Missing`.
 export const fn status(path: str) -> PathKind throw FileError {
     let result = fs::status(path);
-    checked(result.code as i32)?;
+    checked(result.code as i32, .Status, path)?;
     return match result.kind as i32 {
         0 => .Missing,
         1 => .File,
@@ -115,6 +315,46 @@ export const fn status(path: str) -> PathKind throw FileError {
     };
 }
 
+// Uses file identity, size and timestamps. Missing entries yield an empty string.
+export const fn signature(path: str) -> String throw FileError {
+    var result = fs::signature(path);
+    checked(result.code as i32, .Signature, path)?;
+    return (&result).take_path();
+}
+
+// At the exact absolute path of a readable regular file, equal revisions prove
+// equal contents. An unsupported host, an alias, or an unavailable revision yields Missing.
+export const fn content_revision(path: str) -> Lookup<String> {
+    let revision: String = fs::content_revision(path);
+    return if revision.is_empty() { .Missing } else { .Found(revision) };
+}
+
+// Build receipts for an initially unknown set of inputs may only use
+// revisions older than the action. The POSIX signature ends with st_ctim.
+const fn posix_revision(revision: str) -> (u64, u64) {
+    try {
+        let fields = split_char(revision, ':');
+        if fields.length() != 9 || fields[0] != "fs-signature-v1" => return (0, 0);
+        let sec = u64::parse(fields[7])?;
+        let nanos = u64::parse(fields[8])?;
+        if sec > 18446744072u64 || nanos >= 1000000000u64 => return (0, 0);
+        return (u64::parse(fields[1])?, sec * 1000000000u64 + nanos);
+    } catch {
+        NumberParseError(_) => { return (0, 0); },
+    }
+}
+
+// Physical spelling of an absolute path to a singly linked regular file.
+// Unsupported hosts and unverified entries return an empty string.
+const fn single_link_path(path: str) -> String => fs::single_link_path(path);
+
+// Creates one directory under an existing parent. Returns false if the path is taken.
+export const fn create_directory_new(path: str) -> bool throw FileError {
+    let result = fs::create_directory_new(path);
+    checked(result.code as i32, .CreateDirectories, path)?;
+    return result.created as bool;
+}
+
 export const fn create_directories(path: str) throw FileError {
-    checked(fs::create_directories(path) as i32)?;
+    checked(fs::create_directories(path) as i32, .CreateDirectories, path)?;
 }

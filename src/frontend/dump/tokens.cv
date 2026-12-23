@@ -1,0 +1,18 @@
+import .text using { bounds, quote, quote_span }
+import frontend.lexing.token using Token;
+import std::meta using active_case;
+
+const fn render_tokens(path: str, bytes: [u8], tokens: [Token]) -> String {
+    var output = f"Tokens {quote(path.bytes)}\n";
+    let count = tokens.length();
+    let end = if count != 0 && tokens.last().kind == .End { count - 1 } else { count };
+    if end == 0 => output.append("└─ <empty>\n");
+    for index in 0..end {
+        let token = tokens[index];
+        let branch = if index + 1 == end { "└─ " } else { "├─ " };
+        output.append_format(
+            f"{branch}{active_case(token.kind).name} {bounds(token.span)} {quote_span(bytes, token.span)}\n"
+        );
+    }
+    return output;
+}

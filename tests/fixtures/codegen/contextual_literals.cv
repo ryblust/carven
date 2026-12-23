@@ -1,0 +1,58 @@
+import std::meta using active_case;
+
+private enum TokenKind {
+    Fn,
+    Reserved
+}
+
+private struct Keyword {
+    text: str,
+    kind: TokenKind
+}
+
+private struct Code {
+    value: i32
+}
+
+private const words: [Keyword] = [{ "fn", .Fn }, { "is", .Reserved }];
+private const delay = 1ms;
+private const minimum = -(9223372036854775808ns);
+
+private fn mark(&trace: i32, digit: i32) -> i32 {
+    trace = trace * 10 + digit;
+    return digit;
+}
+
+private fn read(code: Code) -> i32 => code.value;
+
+private fn main() {
+    println(
+        words[0].text,
+        active_case(words[0].kind).name,
+        words[1].text,
+        active_case(words[1].kind).name
+    );
+
+    var trace = 0;
+    let first: Code = { mark(&trace, 1) };
+    let selected = match true {
+        true => {
+            mark(&trace, 2);
+            2
+        },
+        false => { first.value },
+    };
+    let value = first.value;
+    println(trace, first.value, selected, read({ value }));
+
+    let ms = 7us;
+    let s = 1ns;
+    println(
+        delay.nanoseconds,
+        (-2s).nanoseconds,
+        ms.nanoseconds,
+        s.nanoseconds,
+        minimum.nanoseconds,
+        (9223372036854775807ns).nanoseconds
+    );
+}

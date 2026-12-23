@@ -1,0 +1,47 @@
+struct Surface {
+    Surface: i32,
+    template: i32,
+    carven_fields: i32,
+    carven_fields_inventory: i32,
+    salutation: i32
+}
+
+struct carven_fields_owner {}
+
+struct Reflected<T> {
+    value: T
+}
+
+struct Hidden {
+    internal: i32
+}
+
+struct Denied {
+    code: i32
+}
+
+private import(cpp) fn check(value: i32, owner: Surface) -> i32 throw Denied;
+
+private import(cpp) fn read_reflected(value: Reflected<i32>) -> i32;
+
+private export(cpp) fn make(salutation: i32) -> Surface => {
+    Surface: 2,
+    template: 3,
+    carven_fields: 5,
+    carven_fields_inventory: 7,
+    salutation: salutation
+};
+
+private export(cpp) fn empty_fields() -> carven_fields_owner => {};
+
+private export(cpp) fn generic_fields(value: i32) -> i32 => read_reflected({ value: value });
+
+private export(cpp) fn recover(&input: Surface) -> i32 {
+    input.salutation += 1;
+    let hidden = Hidden { internal: input.salutation };
+    return try {
+        check(hidden.internal, input)?
+    } catch {
+        Denied(value) => value.code,
+    };
+}

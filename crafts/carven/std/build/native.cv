@@ -1,0 +1,482 @@
+import .artifacts using claim_closed_storage;
+import .cache using { SDKDirectories, sdk_directories }
+import .fingerprint using metadata_key;
+import .objects using { DriverProbe, native_identity, native_search_roots }
+import .plan using { ResolvedPlan, append_paths }
+import .platform using { canonical, file_error, process_error, read_environment, resolve }
+import .prefix using { SharedPrefix, prefix_plan, sdk_prefix, shared_arguments }
+import .search using {
+    SearchDelta,
+    SearchEntries,
+    context_identity,
+    direct_view,
+    inside,
+    search_identity,
+    search_inventory
+}
+import .settings using compile_flags;
+import .standard using providers;
+import std::build using BuildError;
+import std::collections using { HashMap, HashSet, Lookup }
+import std::compiler.providers using Provider;
+import std::compiler using PrecompiledHeader;
+import std::compiler.installation using {
+    NativeTools,
+    ToolchainLayoutError,
+    bundled_native_tools,
+    compiler,
+    layout_message
+}
+import std::fs using { FileError, join, parent }
+import std::process using {
+    OperatingSystem,
+    ProcessError,
+    environment_set,
+    find_executable,
+    operating_system
+}
+import std::utf using { ends_with, starts_with }
+
+struct LibraryAction {
+    arguments: Vector<String>,
+    identity: String,
+    share: bool,
+    persistent: bool,
+}
+
+struct Preparation {
+    arguments: Vector<String>,
+    generated_arguments: Vector<String>,
+    archiver: String,
+    platform: String,
+    triple: String,
+    compiler_identity: String,
+    bundled_identity: String,
+    native_root: String,
+    identity: String,
+    reusable: bool,
+    complete_dependencies: bool,
+    full_depfile: bool,
+    search_delta: SearchDelta,
+    jobs: usize,
+    package_headers: Vector<String>,
+    pch: Lookup<PrecompiledHeader>,
+    shared: SharedPrefix,
+    direct_view: bool,
+    providers: Vector<Provider>,
+    libraries: HashMap<String, LibraryAction>,
+    sdk: String,
+    sdk_inputs: Vector<String>,
+    sdk_directories: SDKDirectories,
+}
+
+private const fn selected_tools(declared: str) -> NativeTools throw BuildError =>
+    try {
+        if declared.is_empty() { bundled_native_tools(compiler()?)? }
+        else { NativeTools {
+                cxx: find_executable(declared)?,
+                ...
+            } }
+    } catch {
+        FileError(error) => throw file_error(error),
+        ProcessError(error) => throw process_error(
+            f"cannot locate the selected compiler '{declared}'",
+            error
+        ),
+        ToolchainLayoutError(error) => throw BuildError {
+            message: f"{layout_message(error)}. Install the complete Carven bundle or set cxx in build.cv",
+            ...
+        },
+    };
+
+private const fn native_archiver(tools: NativeTools) -> String throw BuildError {
+    if !tools.archiver.is_empty() => return tools.archiver;
+    let configured = read_environment("AR")?;
+    let name = if configured.is_empty() { "ar" } else { configured.as_str() };
+    return try {
+        find_executable(name)?
+    } catch {
+        ProcessError(error) => throw process_error(f"cannot find archiver '{name}'", error),
+    };
+}
+
+const fn stock_apple(cxx: str) -> bool {
+    if operating_system() != .MacOS || cxx != "/usr/bin/clang++" => return false;
+    for name in [
+        "SDKROOT",
+        "TOOLCHAINS",
+        "DEVELOPER_DIR",
+        "xcrun_log",
+        "xcrun_verbose",
+        "xcrun_nocache",
+        "CCC_OVERRIDE_OPTIONS"
+    ] {
+        if environment_set(name) => return false;
+    }
+    return true;
+}
+
+private const fn isolated_environment() -> bool {
+    for name in [
+        "CPATH",
+        "CPLUS_INCLUDE_PATH",
+        "C_INCLUDE_PATH",
+        "INCLUDE",
+        "COMPILER_PATH",
+        "GCC_EXEC_PREFIX",
+        "LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "DYLD_FALLBACK_FRAMEWORK_PATH"
+    ] {
+        if environment_set(name) => return false;
+    }
+    return true;
+}
+
+const fn supports_authored_reuse(plan: ResolvedPlan) -> bool {
+    if plan.profile != .Release
+        || !isolated_environment()
+        || environment_set("CCC_OVERRIDE_OPTIONS") =>
+        return false;
+    return try {
+        let tools = selected_tools(plan.cxx)?;
+        !tools.identity.is_empty()
+        || (stock_apple(tools.cxx) && native_archiver(tools)? == "/usr/bin/ar")
+    } catch {
+        BuildError(_) => false,
+    };
+}
+
+private const fn untracked_packages(
+    candidates: [String],
+    search_roots: [String]
+) -> Vector<String> throw BuildError {
+    var physical_roots: Vector<String> = [];
+    for root in search_roots {
+        physical_roots.push(resolve(root)?);
+    }
+    var packages = HashSet<String>::new();
+    for candidate in candidates {
+        let physical = resolve(candidate)?;
+        var tracked = false;
+        for root in physical_roots {
+            if inside(physical, root) || inside(root, physical) {
+                tracked = true;
+                break;
+            }
+        }
+        if !tracked {
+            let prefix = f"{candidate}/";
+            packages.insert(&&prefix);
+        }
+    }
+    return packages.into_values();
+}
+
+// Keep the ordinary search arguments in their driver order.
+private const fn append_include_arguments(
+    &arguments: Vector<String>,
+    includes: [String],
+    declared: [String],
+    root: str,
+    &search_roots: HashSet<String>
+) throw BuildError {
+    for path in includes {
+        arguments.push(f"-I{path}");
+    }
+    arguments.append(["-Icrafts", "-I."]);
+    for path in declared {
+        let directory = canonical(join(root, path))?;
+        arguments.push(f"-I{directory}");
+        append_paths(&search_roots, [directory]);
+    }
+}
+
+// A source plan ends with its selected product. Earlier rows are only
+// source libraries, whose sources and headers use the product's compile context.
+const fn prepare(
+    plan: ResolvedPlan,
+    work_identity: str,
+    includes: [String],
+    declared_pch: Lookup<PrecompiledHeader>,
+    artifacts: HashSet<String>,
+    publish_prefix: bool,
+    &probe: DriverProbe
+) -> Preparation throw BuildError {
+    let target = addressof(plan.targets[plan.order.last()]);
+    let layout = addressof(target->layout);
+    let generated = layout->generated;
+    var reusable = read_environment("CCC_OVERRIDE_OPTIONS")?.is_empty();
+    let tools = selected_tools(plan.cxx)?;
+    let cxx = tools.cxx;
+    let bundled_identity = tools.identity;
+    let archiver = if target->kind == .StaticLibrary { native_archiver(tools)? } else { String {} };
+    let default_flags = target->compile_flags.is_empty();
+    if !default_flags {
+        reusable = reusable
+            && target->kind == .StaticLibrary
+            && target->compile_flags.length() == 1
+            && target->compile_flags[0] == "-std=c++23"
+            && stock_apple(cxx)
+            && archiver == "/usr/bin/ar";
+    }
+    let native_root = join(layout->state, "native");
+    let compiler = native_identity(
+        cxx,
+        native_root,
+        reusable,
+        plan.jobs,
+        bundled_identity,
+        &probe
+    )?;
+    let bundled = !bundled_identity.is_empty();
+    let complete_dependencies = stock_apple(cxx) && compiler.apple;
+    let pch: Lookup<PrecompiledHeader> = if default_flags
+        && target->settings.pch
+        && reusable
+        && operating_system() == .MacOS
+        && (bundled || compiler.apple)
+    {
+        match declared_pch {
+            .Found(hint) => prefix_plan(hint, generated)?,
+            .Missing => .Missing,
+        }
+    } else {
+        .Missing
+    };
+    let deliver = bundled
+        && default_flags
+        && target->compile_inputs.is_empty()
+        && target->kind == .Executable
+        && plan.profile == .Release;
+    // Each consumer verifies its own search order before selecting an immutable SDK prefix.
+    let prefix_cache = if deliver {
+        join(layout->scope, "state/.carven-closed-prefix/project")
+    } else { join(layout->scope, "state/pch.cache") };
+    let shared_header = match pch {
+        .Found(hint) if (deliver && claim_closed_storage(prefix_cache)) || !bundled =>
+            sdk_prefix(
+                hint,
+                generated,
+                includes,
+                prefix_cache,
+                publish_prefix || deliver,
+                deliver
+            )?,
+        _ => String {},
+    };
+    let sdk = resolve(includes[0])?;
+    let provider_sources = providers(sdk)?;
+    let explicit_includes = stock_apple(cxx)
+        && match declared_pch {
+            .Found(hint) => hint.explicit_includes,
+            .Missing => false,
+        };
+    let native_roots: Vector<String> = if reusable { native_search_roots()? } else { [] };
+    var search_roots = HashSet<String>::new();
+    append_paths(&search_roots, [plan.root, plan.crafts_root]);
+    append_paths(&search_roots, target->header_roots);
+    append_paths(&search_roots, native_roots);
+    append_paths(&search_roots, includes);
+    for source in target->sources {
+        if !ends_with(source, ".cv") => append_paths(&search_roots, [parent(source)]);
+    }
+    for dependency in target->dependencies {
+        for source in plan.targets[dependency].sources {
+            if !ends_with(source, ".cv") => append_paths(&search_roots, [parent(source)]);
+        }
+    }
+
+    let standard: str = match target->settings.cpp_standard {
+        .Cpp20 => "-std=c++20",
+        .Cpp23 => "-std=c++23",
+    };
+    var arguments: Vector<String> = [cxx, standard, f"-I{generated}"];
+    var flags: Vector<String> = [];
+    if explicit_includes
+        && reusable
+        && native_roots.is_empty()
+        && default_flags
+        && target->defines.is_empty()
+        && target->include_dirs.is_empty()
+        && target->headers.is_empty()
+    {
+        arguments.push("-D_LIBCPP_REMOVE_TRANSITIVE_INCLUDES");
+        flags.push("-DCARVEN_LINKED_RUNTIME");
+    }
+    append_include_arguments(&arguments, includes, target->include_dirs, plan.root, &search_roots)?;
+    for definition in target->defines {
+        flags.push(f"-D{definition}");
+    }
+    flags.append(compile_flags(target->settings, plan.profile));
+    flags.append(target->compile_flags);
+    arguments.append(flags);
+
+    var inventories = HashMap<String, SearchEntries>::new();
+    var libraries = HashMap<String, LibraryAction>::new();
+    let persistent = complete_dependencies
+        && isolated_environment()
+        && default_flags
+        && target->defines.is_empty()
+        && target->include_dirs.is_empty()
+        && target->headers.is_empty();
+    // Only the toolchain owns a search scope independent of the product.
+    if default_flags && reusable && !inside(sdk, work_identity) && !inside(work_identity, sdk) {
+        for provider in provider_sources {
+            if inside(provider.source, work_identity) => continue;
+            // Multiple headers can select one implementation. All must belong to the SDK
+            // before its object can persist across projects.
+            let existing = libraries.find_mut(provider.source);
+            if existing != nullptr {
+                existing->persistent = existing->persistent && inside(provider.header, sdk);
+                continue;
+            }
+            var roots = HashSet<String>::new();
+            append_paths(&roots, [sdk]);
+            append_paths(&roots, native_roots);
+            append_paths(&roots, [parent(provider.source)]);
+            var share = true;
+            for root in roots.values() {
+                let physical = resolve(root)?;
+                if inside(physical, work_identity) || inside(work_identity, physical) =>
+                    share = false;
+            }
+            let search = match search_identity(
+                roots.values(),
+                work_identity,
+                artifacts,
+                &inventories
+            )? {
+                .Found(search) => search,
+                .Missing => {
+                    reusable = false;
+                    String {}
+                },
+            };
+            var scoped: Vector<String> = [cxx, standard, f"-I{sdk}"];
+            scoped.append(flags);
+            let shared_sdk = persistent
+                && share
+                && inside(provider.source, sdk)
+                && inside(provider.header, sdk);
+            // The SDK source and include paths are absolute. Keep its DWARF
+            // compilation directory stable across independent consumers.
+            if shared_sdk => scoped.push(f"-fdebug-compilation-dir={sdk}");
+            let source = provider.source;
+            libraries.insert(
+                &&source,
+                {
+                    arguments: &&scoped,
+                    identity: metadata_key([compiler.identity, search]),
+                    share: share,
+                    persistent: shared_sdk,
+                }
+            );
+        }
+    }
+
+    var identity = compiler.identity;
+    var search_delta = SearchDelta {};
+    var shared = SharedPrefix { ... };
+    var direct = false;
+    if reusable {
+        match search_inventory(search_roots.values(), work_identity, artifacts, &inventories)? {
+            .Found(inventory) => {
+                if deliver && !shared_header.is_empty() {
+                    let root = resolve(generated)?;
+                    let entries = inventories.find(root);
+                    if entries != nullptr => direct = direct_view(*entries, root);
+                }
+                identity = context_identity(
+                    join(native_root, "compile-context"),
+                    compiler.identity,
+                    inventory,
+                    complete_dependencies,
+                    bundled && default_flags && target->compile_inputs.is_empty(),
+                    &search_delta
+                )?;
+            },
+            .Missing => { reusable = false; },
+        }
+    }
+    if reusable && !shared_header.is_empty() {
+        var scoped = shared_arguments(arguments, generated)?;
+        // Only the bundled driver and its immutable Runtime prefix can share
+        // instantiations required by non-dependent inline definitions.
+        if deliver => scoped.push("-fpch-instantiate-templates");
+        var roots = HashSet<String>::new();
+        append_paths(&roots, native_roots);
+        for argument in scoped {
+            if starts_with(argument, "-I") {
+                let path = str::from_utf8_unchecked(
+                    argument.bytes.slice(2, argument.byte_length())
+                );
+                append_paths(&roots, [resolve(path)?]);
+            }
+        }
+        match search_identity(roots.values(), work_identity, artifacts, &inventories)? {
+            .Found(inventory) => {
+                shared = {
+                    header: shared_header,
+                    arguments: scoped,
+                    root: prefix_cache,
+                    identity: metadata_key([compiler.identity, inventory]),
+                    publish: publish_prefix || deliver,
+                    immutable: deliver,
+                };
+            },
+            .Missing => { reusable = false; },
+        }
+    }
+
+    var sdk_inputs: Vector<String> = [];
+    var directories = SDKDirectories {};
+    if persistent && reusable {
+        let found = inventories.find(sdk);
+        if found != nullptr && found->aliases.is_empty() {
+            sdk_inputs.push(sdk);
+            sdk_inputs.append(found->paths);
+            sdk_inputs.append(compiler.inputs);
+            directories = sdk_directories(sdk, found->paths);
+        }
+    }
+    var generated_arguments: Vector<String> = [];
+    if !target->generated_source_root.is_empty() && default_flags && complete_dependencies {
+        let physical = resolve(generated)?;
+        let logical = target->generated_source_root;
+        generated_arguments = arguments;
+        generated_arguments.push(f"-ffile-prefix-map={physical}/={logical}/");
+        if generated != physical =>
+            generated_arguments.push(f"-ffile-prefix-map={generated}/={logical}/");
+    }
+    return {
+        arguments: &&arguments,
+        generated_arguments: &&generated_arguments,
+        platform: compiler.platform,
+        triple: compiler.triple,
+        compiler_identity: compiler.identity,
+        bundled_identity: bundled_identity,
+        archiver: archiver,
+        native_root: native_root,
+        identity: &&identity,
+        reusable: reusable,
+        complete_dependencies: complete_dependencies,
+        full_depfile: complete_dependencies || bundled,
+        search_delta: &&search_delta,
+        jobs: plan.jobs,
+        package_headers: if reusable && complete_dependencies && default_flags {
+            untracked_packages(compiler.package_headers, search_roots.values())?
+        } else { [] },
+        pch: pch,
+        direct_view: direct && !shared.identity.is_empty(),
+        shared: &&shared,
+        providers: &&provider_sources,
+        libraries: &&libraries,
+        sdk: sdk,
+        sdk_inputs: &&sdk_inputs,
+        sdk_directories: &&directories,
+    };
+}

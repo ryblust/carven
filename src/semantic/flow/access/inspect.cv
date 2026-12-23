@@ -1,0 +1,266 @@
+import .borrow using { check_failure_scope, check_return, include_temporary, }
+import .call using replay_calls;
+import .local using add_local;
+import .place using ContainedReference;
+import .region using { RegionResult, walk_region }
+import .replay using ReplayPass;
+import .state using {
+    AccessDelivery,
+    AccessInput,
+    AccessResult,
+    AccessState,
+    ValueFact,
+    may_contain,
+}
+import .summary using AccessSummary;
+import .terminal using finish_body;
+import semantic.program.access using { ConflictSet, PlaceProjection }
+import semantic.program.closures using { closure_type, closure_write_field }
+import semantic.program.model using { CheckedBody, root_return_binding }
+import semantic.type.forms using { FailureRef, TypeRef }
+import semantic.type.query using { field_type, shape }
+import source.text using CompileError;
+
+private const fn capture_borrows(
+    &state: AccessState,
+    parameter: usize,
+    type: TypeRef,
+    &path: Vector<PlaceProjection>,
+    &result: Vector<ContainedReference>
+) {
+    match shape(state.model, type) {
+        .Record(_, _, count) | .Tuple(count) => {
+            for field in 0..count {
+                path.push(.Field(field));
+                let write = closure_write_field(state.catalog, type, field);
+                if write {
+                    result.push({
+                        destination: path,
+                        source: {
+                            root: .ParameterReferent(parameter),
+                            path: path
+                        },
+                        mapping: .Whole,
+                    });
+                } else {
+                    let child = field_type(state.model, type, field);
+                    if may_contain(&state, child, .View)
+                        || may_contain(&state, child, .Operation) =>
+                        capture_borrows(&state, parameter, child, &path, &result);
+                }
+                path.pop();
+            }
+        },
+        .Array(element, _) => {
+            path.push(.Element);
+            capture_borrows(&state, parameter, element, &path, &result);
+            path.pop();
+        },
+        _ => result.push({
+            destination: path,
+            source: {
+                root: .ParameterReferent(parameter),
+                path: path
+            },
+            mapping: .Subtree,
+        }),
+    }
+}
+
+private const fn parameter_borrows(
+    &state: AccessState,
+    index: usize,
+    type: TypeRef
+) -> Vector<ContainedReference> {
+    if !may_contain(&state, type, .View) && !may_contain(&state, type, .Operation) => return [];
+    if !closure_type(state.catalog, type) {
+        return [
+            {
+                destination: [],
+                source: {
+                    root: .ParameterReferent(index),
+                    path: []
+                },
+                mapping: .Subtree,
+            },
+        ];
+    }
+    // Preserve the individual loans of captured owners, including nested
+    // closures. A retained Write place is distinct from a borrowed view.
+    var result: Vector<ContainedReference> = [];
+    var path: Vector<PlaceProjection> = [];
+    capture_borrows(&state, index, type, &path, &result);
+    return result;
+}
+
+// An admission with stable callees can collect the executable delivery in the same walk.
+// The two products have independent consumers and share the local loan state.
+private const fn inspect(
+    input: AccessInput,
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    admission: bool,
+    const summarize: bool,
+    deliver: bool,
+    replay: ReplayPass
+) -> AccessResult throw CompileError {
+    let identity = if deliver {
+        if admission && input.role == .Function {
+            root_return_binding(body.expressions, body.regions[body.region.index])
+        } else { 0usize }
+    } else { 0usize };
+    var state = AccessState {
+        catalog: input.catalog,
+        equations: input.equations,
+        parameters: input.parameters,
+        model: input.model,
+        replay: replay,
+        role: input.role,
+        output: {
+            bindings: body.bindings,
+            expressions: body.expressions,
+            patterns: body.patterns,
+            controls: body.controls,
+            regions: body.regions,
+        },
+        root: body.region,
+        scopes: [body.region],
+        facts: [],
+        admission: admission,
+        immediate: admission || (deliver && !summarize),
+        summarize: summarize,
+        deliver: deliver,
+        next_revision: 1,
+        products: {
+            summary: {
+                conflicts: ConflictSet::empty(),
+                ...
+            },
+            delivery: {
+                return_identity: identity,
+                ...
+            }
+        },
+        ...
+    };
+    let record = replay.record;
+    if record != nullptr && !record->calls.is_empty() {
+        replay_calls(&state, &*record)?;
+        return (&&state).products;
+    }
+
+    state.facts = Vector<ValueFact>::with_capacity(body.expressions.length());
+    for _ in body.expressions {
+        state.facts.push({});
+    }
+    // Source construction and projection keep parameters in the leading slots.
+    // Solver revisits need not rediscover them among the body's local bindings.
+    for id in 0..body.bindings.length() {
+        match body.bindings[id].origin {
+            .Parameter(index) => {
+                var fact = ValueFact {
+                    borrows: parameter_borrows(&state, index, body.bindings[id].value_type),
+                    ...
+                };
+                if may_contain(&state, body.bindings[id].value_type, .Operation)
+                    || may_contain(&state, body.bindings[id].value_type, .CallableView) =>
+                    fact.holds.push({
+                        destination: [],
+                        source: {
+                            root: .ParameterHold(index),
+                            path: []
+                        },
+                        mapping: .Subtree,
+                    });
+                add_local(&state, id, fact);
+            },
+            _ => break,
+        }
+    }
+
+    var result = RegionResult {};
+    let normal = walk_region(&state, body.region, &result)?;
+    finish_body(&state, normal, result.flow);
+    check_failure_scope(&state, result.flow, 0)?;
+    if state.role == .Function && normal {
+        match body.regions[body.region.index].result {
+            .Present(value) => check_return(
+                &state,
+                result.fact,
+                body.expressions[value.index].value_type,
+                body.expressions[value.index].span
+            )?,
+            .Absent => {},
+        }
+    }
+    return (&&state).products;
+}
+
+// Final consumers receive the complete executable delivery product.
+const fn inspect_access(
+    input: AccessInput,
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    admission: bool
+) -> AccessDelivery throw CompileError {
+    let result = inspect(input, body, admission, false, true, {})?;
+    return (&&result).delivery;
+}
+
+// A solver round consumes only monotone contract facts; it still performs every
+// flow, borrow, ownership and admission check against current callee contracts.
+const fn summarize_access(
+    input: AccessInput,
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    admission: bool,
+    replay: ReplayPass,
+    delivery: ptr<&AccessDelivery>
+) -> AccessSummary throw CompileError {
+    let result = inspect(input, body, admission, true, delivery != nullptr, replay)?;
+    if delivery != nullptr => *delivery = result.delivery;
+    return (&&result).summary;
+}
+
+const fn apply_access<T, F>(&body: CheckedBody<T, F>, result: AccessDelivery) {
+    // Access can be applied again to a body which already carries backing IDs.
+    for &expression in body.expressions {
+        if !expression.temporary_backings.is_empty() => expression.temporary_backings = [];
+    }
+    for (expression, backing) in result.backings {
+        include_temporary(&body.expressions[expression.index].temporary_backings, backing);
+    }
+    for restored in result.restores {
+        body.regions[restored.region.index].statements[restored.statement].kind = .RestoreOwner(
+            restored.local,
+            restored.value
+        );
+    }
+    body.return_identity = result.return_identity;
+}
+
+test "Access delivery replaces old backing IDs and preserves first observation order" {
+    var body = CheckedBody<usize, usize> {};
+    body.expressions.push({
+        temporary_backings: [{ index: 7 }],
+        ...
+    });
+    body.expressions.push({});
+    let delivery = AccessDelivery {
+        backings: [
+            ({ index: 1 }, { index: 0 }),
+            ({ index: 1 }, { index: 1 }),
+            ({ index: 1 }, { index: 0 })
+        ],
+        ...
+    };
+    apply_access(&body, delivery);
+    assert(body.expressions[0].temporary_backings.is_empty(), "clear the old backing");
+    let values = body.expressions[1].temporary_backings;
+    assert(
+        values.length() == 2 && values[0].index == 0 && values[1].index == 1,
+        "keep ordered distinct backings"
+    );
+    apply_access(&body, {});
+    assert(
+        body.expressions[1].temporary_backings.is_empty(),
+        "an empty delivery clears the prior result"
+    );
+}

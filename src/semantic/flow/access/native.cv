@@ -1,0 +1,65 @@
+import .path using projected_type;
+import .state using { AccessState, may_contain }
+import semantic.program.access using PlaceProjection;
+import semantic.program.closures using closure_write_field;
+import semantic.program.model using ValueID;
+import semantic.type.forms using TypeRef;
+import semantic.type.query using { extent_value, field_type, shape }
+import source.text using { CompileError, Span, compile_error }
+
+private const fn stores_callable_view(&state: AccessState, type: TypeRef) -> bool {
+    if !may_contain(&state, type, .CallableView) => return false;
+    match shape(state.model, type) {
+        .Array(child, extent) => {
+            match extent_value(state.model, extent) {
+                .Known(0) => return false,
+                _ => {},
+            }
+            return stores_callable_view(&state, child);
+        },
+        .Tuple(count) => {
+            for index in 0..count {
+                if stores_callable_view(&state, field_type(state.model, type, index)) =>
+                    return true;
+            }
+            return false;
+        },
+        _ => return true,
+    }
+}
+
+private const fn captures_write_place(
+    state: AccessState,
+    type: TypeRef,
+    path: [PlaceProjection]
+) -> bool {
+    var current = type;
+    for projection in path {
+        match projection {
+            .Field(index) if closure_write_field(state.catalog, current, index) => return true,
+            _ => {},
+        }
+        match projected_type(state.model, current, projection) {
+            .Known(inner) => { current = inner; },
+            .Unknown => return false,
+        }
+    }
+    return false;
+}
+
+const fn require_native_operand(
+    &state: AccessState,
+    value: ValueID,
+    span: Span
+) throw CompileError {
+    if !state.admission => return;
+    let type = state.output.expressions[value.index].value_type;
+    let fact = state.facts[value.index];
+    if (may_contain(&state, type, .CallableView) && !fact.holds.is_empty())
+        || stores_callable_view(&state, type) =>
+        throw compile_error(span, "tracked borrows cannot cross an undeclared C++ contract");
+    for reference in fact.borrows {
+        if captures_write_place(state, type, reference.destination) =>
+            throw compile_error(span, "tracked borrows cannot cross an undeclared C++ contract");
+    }
+}

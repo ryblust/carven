@@ -1,0 +1,283 @@
+import source.text using { CompileError, Span }
+import std::ascii using is_digit;
+import std::collections using Lookup;
+
+enum SpecificationPart {
+    Text(String),
+    Argument(usize),
+}
+
+enum FormatMeasure {
+    Absent,
+    Literal(usize),
+    Argument(usize),
+}
+
+// Alignment, sign and presentation use zero for an absent option. Fill always
+// holds its actual scalar, including an explicitly selected NUL fill.
+struct FormatSpecification {
+    fill: char,
+    alignment: char,
+    sign: char,
+    alternate: bool,
+    zero_pad: bool,
+    width: FormatMeasure,
+    precision: FormatMeasure,
+    locale: bool,
+    presentation: char,
+}
+
+const fn has_measure(value: FormatMeasure) -> bool =>
+    match value {
+        .Absent => false,
+        _ => true,
+    };
+
+const fn default_specification(value: FormatSpecification) -> bool =>
+    value.alignment == '\0'
+    && value.sign == '\0'
+    && !value.alternate
+    && !value.zero_pad
+    && !has_measure(value.width)
+    && !has_measure(value.precision)
+    && !value.locale
+    && value.presentation == '\0';
+
+struct IntegerFormat {
+    base: u64,
+    uppercase: bool,
+    zero_pad: bool,
+}
+
+const fn floating_format(value: FormatSpecification) -> bool =>
+    !value.locale
+    && match value.presentation {
+        '\0' | 'a' | 'A' | 'e' | 'E' | 'f' | 'F' | 'g' | 'G' => true,
+        _ => false,
+    };
+
+// Both execution and native lowering use the same numeric presentation rules.
+const fn integer_format(specification: FormatSpecification) -> Lookup<IntegerFormat> {
+    if specification.alignment != '\0'
+        || specification.sign != '\0'
+        || specification.alternate
+        || has_measure(specification.precision)
+        || specification.locale =>
+        return .Missing;
+    let base: u64 = match specification.presentation {
+        '\0' | 'd' => 10,
+        'b' | 'B' => 2,
+        'o' => 8,
+        'x' | 'X' => 16,
+        _ => 0,
+    };
+    if base == 0 => return .Missing;
+    return .Found({
+        base: base,
+        uppercase: specification.presentation == 'B' || specification.presentation == 'X',
+        zero_pad: specification.zero_pad,
+    });
+}
+
+enum FormatPart {
+    Text(String),
+    Field(usize, FormatSpecification),
+}
+
+private enum SpecificationToken {
+    Scalar(char),
+    Argument(usize),
+}
+
+private const fn character(tokens: [SpecificationToken], index: usize) -> char {
+    if index == tokens.length() => return '\0';
+    return match tokens[index] {
+        .Scalar(value) => value,
+        .Argument(_) => '\0',
+    };
+}
+
+private const fn alignment(value: char) -> bool => value == '<' || value == '>' || value == '^';
+
+private const fn specification_error(span: Span) -> CompileError => {
+    span: span,
+    message: "invalid standard format specification",
+    ...
+};
+
+private const fn measure(
+    tokens: [SpecificationToken],
+    &index: usize,
+    span: Span
+) -> FormatMeasure throw CompileError {
+    if index == tokens.length() => return .Absent;
+    match tokens[index] {
+        .Argument(argument) => {
+            index += 1;
+            return .Argument(argument);
+        },
+        .Scalar(_) => {},
+    }
+    if !is_digit(character(tokens, index)) => return .Absent;
+    var value = 0usize;
+    while index < tokens.length() {
+        let scalar = character(tokens, index);
+        if !is_digit(scalar) => break;
+        let digit = (scalar as u32 - 0x30) as usize;
+        if value > (~0usize - digit) / 10 => throw specification_error(span);
+        value = value * 10 + digit;
+        index += 1;
+    }
+    return .Literal(value);
+}
+
+// This is the common standard grammar, not the executor's supported subset.
+// Type-dependent formatter validation remains at the consuming boundary.
+const fn parse_specification(
+    parts: [SpecificationPart],
+    span: Span
+) -> FormatSpecification throw CompileError {
+    var tokens: Vector<SpecificationToken> = [];
+    for part in parts {
+        match part {
+            .Text(text) => {
+                for scalar in text.chars {
+                    tokens.push(.Scalar(scalar));
+                }
+            },
+            .Argument(index) => tokens.push(.Argument(index)),
+        }
+    }
+    var result = FormatSpecification {
+        fill: ' ',
+        width: .Absent,
+        precision: .Absent,
+        ...
+    };
+    var index = 0usize;
+    if tokens.length() > 1 && alignment(character(tokens, 1)) {
+        match tokens[0] {
+            .Scalar(fill) => {
+                if fill == '{' || fill == '}' => throw specification_error(span);
+                result.fill = fill;
+                result.alignment = character(tokens, 1);
+                index = 2;
+            },
+            .Argument(_) => throw specification_error(span),
+        }
+    } else if alignment(character(tokens, 0)) {
+        result.alignment = character(tokens, 0);
+        index = 1;
+    }
+    let sign = character(tokens, index);
+    if sign == '+' || sign == '-' || sign == ' ' {
+        result.sign = sign;
+        index += 1;
+    }
+    if character(tokens, index) == '#' {
+        result.alternate = true;
+        index += 1;
+    }
+    if character(tokens, index) == '0' {
+        result.zero_pad = true;
+        index += 1;
+    }
+    if character(tokens, index) == '0' => throw specification_error(span);
+    result.width = measure(tokens, &index, span)?;
+    if character(tokens, index) == '.' {
+        index += 1;
+        result.precision = measure(tokens, &index, span)?;
+        match result.precision {
+            .Absent => throw specification_error(span),
+            _ => {},
+        }
+    }
+    if character(tokens, index) == 'L' {
+        result.locale = true;
+        index += 1;
+    }
+    if index < tokens.length() {
+        match tokens[index] {
+            .Scalar(presentation) => {
+                if presentation == '\0' || presentation == '{' || presentation == '}' =>
+                    throw specification_error(span);
+                result.presentation = presentation;
+                index += 1;
+            },
+            .Argument(_) => throw specification_error(span),
+        }
+    }
+    if index != tokens.length() => throw specification_error(span);
+    return result;
+}
+
+private const fn append_decimal(&output: String, value: usize) {
+    let table: [char; 10] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+    var remaining = value;
+    var digits: [char; 20] = {};
+    var count = 0usize;
+    while {
+        digits[count] = table[remaining % 10];
+        count += 1;
+        remaining /= 10;
+        if remaining == 0 => break;
+    }
+    while count != 0 {
+        count -= 1;
+        output.push(digits[count]);
+    }
+}
+
+private const fn serialize_measure(&output: String, value: FormatMeasure) {
+    match value {
+        .Absent => {},
+        .Literal(number) => append_decimal(&output, number),
+        .Argument(index) => {
+            output.push('{');
+            append_decimal(&output, index);
+            output.push('}');
+        },
+    }
+}
+
+private const fn serialize_specification(&output: String, value: FormatSpecification) {
+    if value.alignment != '\0' {
+        output.push(value.fill);
+        output.push(value.alignment);
+    }
+    if value.sign != '\0' => output.push(value.sign);
+    if value.alternate => output.push('#');
+    if value.zero_pad => output.push('0');
+    serialize_measure(&output, value.width);
+    match value.precision {
+        .Absent => {},
+        _ => {
+            output.push('.');
+            serialize_measure(&output, value.precision);
+        },
+    }
+    if value.locale => output.push('L');
+    if value.presentation != '\0' => output.push(value.presentation);
+}
+
+const fn serialize(parts: [FormatPart]) -> String {
+    var output = String {};
+    for part in parts {
+        match part {
+            .Text(text) => {
+                for scalar in text.chars {
+                    if scalar == '{' || scalar == '}' => output.push(scalar);
+                    output.push(scalar);
+                }
+            },
+            .Field(argument, specification) => {
+                output.push('{');
+                append_decimal(&output, argument);
+                output.push(':');
+                serialize_specification(&output, specification);
+                output.push('}');
+            },
+        }
+    }
+    return output;
+}

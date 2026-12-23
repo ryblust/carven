@@ -1,0 +1,188 @@
+import .analysis using { analyze_project, begin_build }
+import .report using { CompilationFailure, compilation_failure }
+import .reuse using digest;
+import evaluation.native.model using ExecutionInput;
+import output.capture using CapturedOutput;
+import project.model using Compilation;
+import semantic.product.archive.model using DefinitionArchive;
+import semantic.product.codec.binary using { ProductError, Reader, Writer }
+import semantic.program.model using AnalysisFailure;
+import semantic.program.product using Analysis;
+import source.file using { SourceLimit, read_source_bytes }
+import std::compiler.timing using { begin_phase, end_phase }
+import std::fs using {
+    FileError,
+    canonical,
+    create_directories,
+    join,
+    link_status,
+    parent,
+    resolve,
+    write_bytes_atomic,
+}
+import std::process using { ProcessError, environment, image_identity, operating_system }
+import std::utf using starts_with;
+
+private const archive_version = "carven-build-script-v1";
+private const archive_limit = 32usize * 1024 * 1024;
+
+private struct ScriptSlot {
+    path: String,
+    key: String,
+}
+
+private const fn within(path: str, root: str) -> bool =>
+    path == root || root == "/" || starts_with(path, f"{root}/");
+
+private const fn cache_directory(project: str) -> String throw FileError + ProcessError {
+    let configured = environment("XDG_CACHE_HOME")?;
+    let home = if configured.is_empty() { environment("HOME")? } else { "" };
+    let base: String = if !configured.is_empty() { configured } else if starts_with(home, "/") {
+        join(home, if operating_system() == .MacOS { "Library/Caches" } else { ".cache" })
+    } else { "" };
+    if !starts_with(base, "/") => return "";
+    let directory = join(resolve(base)?, "carven/build-script-v1");
+    return if within(directory, project) || within(project, directory) { "" } else { directory };
+}
+
+private const fn text(digest: (u64, u64)) -> String => f"{digest.0:016x}{digest.1:016x}";
+
+private const fn script_slot(project: Compilation) -> ScriptSlot {
+    let compiler = image_identity();
+    if compiler.is_empty() => return {};
+    try {
+        if environment("CARVEN_BUILD_SCRIPT_CACHE")? == "0" => return {};
+        let root = canonical(".")?;
+        let directory = cache_directory(root)?;
+        if directory.is_empty() => return {};
+        var key = Writer::fingerprint();
+        key.text(archive_version);
+        key.text(compiler);
+        key.text(root);
+        key.text(project.entry);
+        let slot = text(key.digest());
+        key.count(project.modules.length());
+        for module in project.modules {
+            key.text(module.name);
+            key.text(module.source.path);
+            key.boolean(module.explicit_root);
+            key.boolean(module.test_owned);
+            key.count(module.source.bytes.length());
+            key.append(module.source.bytes);
+        }
+        return {
+            path: join(directory, f"{slot}.bin"),
+            key: text(key.digest())
+        };
+    } catch {
+        FileError(_) | ProcessError(_) => return {},
+    }
+}
+
+private const fn read_archive(slot: ScriptSlot) -> DefinitionArchive {
+    try {
+        if link_status(slot.path)? != .File || canonical(slot.path)? != slot.path => return {};
+        let bytes = read_source_bytes(slot.path, archive_limit)?;
+        var file = Reader::archive(bytes);
+        if file.text_view()? != archive_version || file.text_view()? != slot.key => return {};
+        let seal = file.text_view()?;
+        let size = file.count()?;
+        let packet = file.take(size)?;
+        file.finish()?;
+        if digest(packet) != seal => return {};
+
+        var input = Reader::archive(packet);
+        var owners: Vector<String> = [];
+        for _ in 0..input.sequence()? {
+            owners.push(input.text()?);
+        }
+        let definition_size = input.count()?;
+        let definitions = input.take(definition_size)?;
+        input.finish()?;
+        return {
+            bytes: Vector<u8>::from_slice(definitions),
+            owners: &&owners,
+            ...
+        };
+    } catch {
+        FileError(_) | SourceLimit(_) | ProductError(_) => return {},
+    }
+}
+
+private const fn write_archive(slot: ScriptSlot, definitions: DefinitionArchive) {
+    if definitions.bytes.is_empty()
+        || definitions.bytes.length() >= archive_limit
+        || !definitions.retained.is_empty() =>
+        return;
+    var packet = Writer::archive();
+    packet.count(definitions.owners.length());
+    for owner in definitions.owners {
+        packet.text(owner);
+    }
+    packet.count(definitions.bytes.length());
+    packet.append(definitions.bytes);
+    var file = Writer::archive();
+    file.text(archive_version);
+    file.text(slot.key);
+    file.text(digest(packet.view()));
+    file.count(packet.position());
+    if file.position() + packet.position() > archive_limit => return;
+    file.append(packet.view());
+    try {
+        let directory = parent(slot.path);
+        create_directories(directory)?;
+        if canonical(directory)? != directory => return;
+        write_bytes_atomic(slot.path, file.view())?;
+    } catch {
+        FileError(_) => {},
+    }
+}
+
+const fn analyze_build_script(
+    project: Compilation,
+    input: ExecutionInput
+) -> Analysis throw CompilationFailure {
+    let slot = script_slot(project);
+    if slot.path.is_empty() => return analyze_project(project, input, .Production)?;
+
+    begin_phase("Read script archive");
+    let prior = read_archive(slot);
+    end_phase("Read script archive");
+    let replay = !prior.bytes.is_empty();
+    var current: Vector<bool> = [];
+    for _ in project.modules {
+        current.push(true);
+    }
+    begin_phase("Semantic analysis");
+    var assembly = begin_build(
+        project,
+        input,
+        .Production,
+        prior,
+        true,
+        {
+            enabled: replay,
+            same_surface: replay,
+            unchanged: current,
+            closed_sources: current,
+        }
+    )?;
+    let product = try {
+        assembly.materialize(project.modules, .All)?;
+        if replay { assembly.finish_for_execution(project.modules)? }
+        else { assembly.finish(project.modules)? }
+    } catch {
+        AnalysisFailure(failure) => throw compilation_failure(
+            project,
+            failure,
+            CapturedOutput::new()
+        ),
+    };
+    end_phase("Semantic analysis");
+    if !replay && product.analysis.cacheable {
+        begin_phase("Publish script archive");
+        write_archive(slot, product.definitions);
+        end_phase("Publish script archive");
+    }
+    return (&&product).analysis;
+}

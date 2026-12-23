@@ -1,5 +1,16 @@
-import .utf.scan using { UTF8State, push_utf8, feed_utf8, check_utf8_complete }
-import std::simd.bytes using find_byte;
+import .utf.scan using {
+    UTF8State,
+    check_utf8_complete,
+    feed_utf8,
+    push_utf8,
+    utf8_at_boundary,
+    utf8_missing,
+    utf8_sequence_start,
+}
+import std::ascii using is_whitespace;
+import std::collections using Lookup;
+import std::simd using { mask32, u8x16, u8x32 }
+import std::simd.bytes using { equal_bytes, find_byte }
 
 export enum UTF8ErrorKind {
     InvalidLead,
@@ -10,6 +21,8 @@ export enum UTF8ErrorKind {
     Truncated
 }
 
+// Both positions count bytes from zero across all chunks. `offset` marks the rejected byte
+// or the end of truncated input. `sequence_start` marks the start of the sequence.
 export struct UTF8Error {
     kind: UTF8ErrorKind,
     offset: usize,
@@ -20,13 +33,14 @@ export struct UnicodeScalarError {
     value: u32
 }
 
-export const fn char_from_u32(value: u32) -> char throw UnicodeScalarError {
-    return match value {
+// Rejects surrogate code points (U+D800–U+DFFF) and values above U+10FFFF.
+export const fn char_from_u32(value: u32) -> char throw UnicodeScalarError =>
+    match value {
         0xd800..=0xdfff | 0x110000.. => throw UnicodeScalarError { value: value },
         _ => char::from_u32_unchecked(value),
     };
-}
 
+// Validates the entire input and returns a view that borrows the bytes.
 export const fn from_utf8(bytes: [u8]) -> str throw UTF8Error {
     validate_utf8(bytes)?;
     return str::from_utf8_unchecked(bytes);
@@ -40,14 +54,68 @@ export class UTF8Validator {
     // A rejected byte leaves the caller's state unchanged.
     const fn push(&self, byte: u8) throw UTF8Error => push_utf8(&self.state, byte)?;
 
-    // A block boundary can split a scalar; check_complete checks for a pending scalar.
+    // A scalar can span chunks. Call `check_complete()` after the final chunk.
     const fn feed(&self, bytes: [u8]) throw UTF8Error => feed_utf8(&self.state, bytes)?;
 
     const fn check_complete(self) throw UTF8Error => check_utf8_complete(self.state)?;
 
-    const fn is_complete(self) -> bool => self.state.remaining == 0;
+    const fn is_complete(self) -> bool => utf8_at_boundary(self.state);
 
+    // Counts accepted bytes, including the start of an unfinished scalar.
     const fn processed_bytes(self) -> usize => self.state.offset;
+}
+
+// A text reader can finish its I/O before reporting the first encoding error.
+// Only the bytes of an unfinished scalar have to survive the next read.
+class UTF8TextDecoder {
+    state: UTF8State,
+    text: String,
+    partial: Vector<u8>,
+    error: Lookup<UTF8Error>,
+
+    const fn new() -> UTF8TextDecoder => {
+        state: {},
+        text: "",
+        partial: [],
+        error: .Missing
+    };
+
+    const fn feed(&self, bytes: [u8]) {
+        match self.error {
+            .Found(_) => return,
+            .Missing => {},
+        }
+        let start = self.state.offset;
+        let needed = utf8_missing(self.state);
+        try {
+            feed_utf8(&self.state, bytes)?;
+        } catch {
+            UTF8Error(error) => {
+                self.error = .Found(error);
+                return;
+            },
+        }
+
+        var begin = 0usize;
+        if needed != 0 {
+            begin = bytes.length().min(needed);
+            self.partial.append(bytes.slice(0, begin));
+            if begin < needed => return;
+            self.text.append(str::from_utf8_unchecked(self.partial));
+            self.partial.clear();
+        }
+        let end = utf8_sequence_start(self.state) - start;
+        self.text.append(str::from_utf8_unchecked(bytes.slice(begin, end)));
+        if end < bytes.length() => self.partial.append(bytes.slice(end, bytes.length()));
+    }
+
+    const fn finish(&&self) -> String throw UTF8Error {
+        match self.error {
+            .Found(error) => throw error,
+            .Missing => check_utf8_complete(self.state)?,
+        }
+        return (&&self).text;
+    }
 }
 
 export const fn validate_utf8(bytes: [u8]) throw UTF8Error {
@@ -66,6 +134,8 @@ export enum UTF8DecodeResult {
     Scalar(char, usize),
 }
 
+// Returns the first scalar and its byte width, leaving later bytes unchecked.
+// Empty input returns `.End`. An incomplete first scalar reports `.Truncated`.
 export const fn decode_utf8_prefix(bytes: [u8]) -> UTF8DecodeResult throw UTF8Error {
     var state = UTF8State {};
     var scalar: u32 = 0;
@@ -81,7 +151,8 @@ export const fn decode_utf8_prefix(bytes: [u8]) -> UTF8DecodeResult throw UTF8Er
         } else {
             scalar = (scalar << 6) | ((byte & 63) as u32);
         }
-        if state.remaining == 0 => return .Scalar(char::from_u32_unchecked(scalar), state.offset);
+        if utf8_at_boundary(state) =>
+            return .Scalar(char::from_u32_unchecked(scalar), state.offset);
     }
 
     check_utf8_complete(state)?;
@@ -125,149 +196,281 @@ export const fn encode_utf8(character: char) -> UTF8Encoded {
     };
 }
 
-// Bind the encoding result before retaining this view; it borrows that result.
+// Borrows the first `width` bytes. Keep the encoding result alive while using the view.
 export const fn encoded_bytes(encoded: UTF8Encoded) -> [u8] {
     assert(encoded.width >= 1 && encoded.width <= 4);
     return encoded.bytes.slice(0, encoded.width);
 }
 
-export const fn to_string(bytes: [u8]) -> String throw UTF8Error {
-    return str::from_utf8(bytes)? as String;
-}
+export const fn to_string(bytes: [u8]) -> String throw UTF8Error => from_utf8(bytes)?;
 
-export enum TextError {
+// The caller must supply valid UTF-8. The result owns its text.
+export const fn to_string_unchecked(bytes: [u8]) -> String =>
+    str::from_utf8_unchecked(bytes);
+
+export enum TextSliceError {
     OutOfBounds,
     NotCharBoundary,
-    EmptySeparator
 }
 
+export struct EmptySeparator {}
+
+// Both slices borrow the input. If the separator is absent, `before` holds the entire input
+// and `after` is empty.
 export struct TextSplit {
     found: bool,
     before: str,
     after: str
 }
 
-private const fn boundary(text: str, offset: usize) -> bool {
-    return offset == text.byte_length() || (text.bytes[offset] & 0xc0) != 0x80;
-}
+private const fn boundary(text: str, offset: usize) -> bool =>
+    offset == text.byte_length() || (text.bytes[offset] & 0xc0) != 0x80;
 
-// Offsets are UTF-8 byte offsets. The result borrows the original text.
-export const fn substring(text: str, start: usize, end: usize) -> str throw TextError {
-    if start > end || end > text.byte_length() => throw TextError::OutOfBounds;
-    if !boundary(text, start) || !boundary(text, end) => throw TextError::NotCharBoundary;
+// Borrows the byte range `[start, end)`. Both offsets must lie on UTF-8 scalar boundaries.
+export const fn substring(text: str, start: usize, end: usize) -> str throw TextSliceError {
+    if start > end || end > text.byte_length() => throw .OutOfBounds;
+    if !boundary(text, start) || !boundary(text, end) => throw .NotCharBoundary;
     return str::from_utf8_unchecked(text.bytes.slice(start, end));
 }
 
+// Borrow the original UTF-8 text without leading or trailing ASCII whitespace.
+export const fn trim_ascii(text: str) -> str {
+    let bytes = text.bytes;
+    var start = 0usize;
+    var end = bytes.length();
+    while start < end && is_whitespace(bytes[start]) {
+        start += 1;
+    }
+    while start < end && is_whitespace(bytes[end - 1]) {
+        end -= 1;
+    }
+    // Both cuts cross only single-byte scalars.
+    return str::from_utf8_unchecked(bytes.slice(start, end));
+}
+
+private const fn mismatch_from_end(bytes: [u8], start: usize, pattern: [u8]) -> usize {
+    var end = pattern.length();
+    while end > 0 {
+        end -= 1;
+        if bytes[start + end] != pattern[end] => return end;
+    }
+    return pattern.length();
+}
+
 private const fn matches_at(bytes: [u8], start: usize, pattern: [u8]) -> bool {
-    var offset: usize = 0;
-    while pattern.length() - offset >= 32 {
-        if (u8x32::load(bytes, start + offset)
-            != u8x32::load(pattern, offset)).any() => return false;
-        offset += 32;
+    let length = pattern.length();
+    if length >= 16 && length <= 32 {
+        // Two in-bounds loads cover the entire pattern, including any overlap.
+        let last = length - 16;
+        let head = u8x16::load(bytes, start) == u8x16::load(pattern, 0);
+        let tail = u8x16::load(bytes, start + last) == u8x16::load(pattern, last);
+        return (head & tail).all();
     }
-
-    while offset < pattern.length() {
-        if bytes[start + offset] != pattern[offset] => return false;
-        ++offset;
-    }
-
-    return true;
+    return equal_bytes(bytes.slice(start, start + length), pattern);
 }
 
-export const fn starts_with(text: str, prefix: str) -> bool {
-    return prefix.byte_length() <= text.byte_length() && matches_at(text.bytes, 0, prefix.bytes);
-}
+export const fn starts_with(text: str, prefix: str) -> bool =>
+    prefix.byte_length() <= text.byte_length() && matches_at(text.bytes, 0, prefix.bytes);
 
 export const fn ends_with(text: str, suffix: str) -> bool {
     if suffix.byte_length() > text.byte_length() => return false;
     return matches_at(text.bytes, text.byte_length() - suffix.byte_length(), suffix.bytes);
 }
 
-export const fn split_once(text: str, separator: str) -> TextSplit throw TextError {
-    if separator.is_empty() => throw TextError::EmptySeparator;
-    if separator.byte_length() <= text.byte_length() {
-        let candidates_end = text.byte_length() - separator.byte_length() + 1;
-        var start: usize = 0;
-        while start < candidates_end {
-            start += find_byte(text.bytes.slice(start, candidates_end), separator.bytes[0]);
-            if start == candidates_end => break;
-            if matches_at(text.bytes, start, separator.bytes) {
-                // A complete match of valid UTF-8 starts and ends at character boundaries.
-                return {
-                    found: true,
-                    before: str::from_utf8_unchecked(text.bytes.slice(0, start)),
-                    after: str::from_utf8_unchecked(
-                        text.bytes.slice(start + separator.byte_length(), text.byte_length())
-                    )
-                };
+private const fn find_tail(
+    text: [u8],
+    pattern: [u8],
+    begin: usize,
+    candidates_end: usize
+) -> Lookup<usize> {
+    var start = begin;
+    while start < candidates_end {
+        if text[start] == pattern[0] {
+            if matches_at(text, start, pattern) => return .Found(start);
+        } else if text.length() - start >= 16 {
+            // The first lane already missed. The loop checks that any hit is a valid start.
+            start += (u8x16::load(text, start) == pattern[0]).first_or(16);
+            continue;
+        }
+        ++start;
+    }
+    return .Missing;
+}
+
+// The first exact match is a UTF-8 byte offset. An empty pattern matches at zero.
+export const fn find(text: str, pattern: str) -> Lookup<usize> {
+    let bytes = text.bytes;
+    let needle = pattern.bytes;
+    if needle.is_empty() => return .Found(0);
+    if needle.length() > bytes.length() => return .Missing;
+    let end = bytes.length() - needle.length() + 1;
+    let first = needle[0];
+    if needle.length() == 1 {
+        let offset = find_byte(bytes, first);
+        return if offset == end { .Missing } else { .Found(offset) };
+    }
+    if end < 32 => return find_tail(bytes, needle, 0, end);
+
+    // Prefer a different byte near the end to reject shared prefixes early.
+    var anchor = needle.length() - 1;
+    while anchor > 1 && needle[anchor] == first {
+        anchor -= 1;
+    }
+    var start = 0usize;
+    while end - start >= 32 {
+        let heads = u8x32::load(bytes, start) == first;
+        let tails = u8x32::load(bytes, start + anchor) == needle[anchor];
+        let matches = heads & tails;
+        // Empty masks can skip both blocks. Otherwise visit candidates in address order.
+        if end - start >= 64 {
+            let next_heads = u8x32::load(bytes, start + 32) == first;
+            let next_tails = u8x32::load(bytes, start + 32 + anchor) == needle[anchor];
+            if !(matches | (next_heads & next_tails)).any() {
+                start += 64;
+                if !(heads | next_heads).any() =>
+                    start += find_byte(bytes.slice(start, end), first);
+                continue;
             }
-            ++start;
+        }
+        var candidates = matches.bits();
+        while candidates != 0 {
+            let offset = start + mask32::from_bits(candidates).first_or(0);
+            if needle.length() < 32 {
+                let mismatch = mismatch_from_end(bytes, offset, needle);
+                if mismatch == needle.length() => return .Found(offset);
+                // The next block can reject the same near-match in parallel.
+                anchor = mismatch;
+            } else if matches_at(bytes, offset, needle) {
+                return .Found(offset);
+            }
+            candidates &= candidates - 1u32;
+        }
+        start += 32;
+    }
+    return find_tail(bytes, needle, start, end);
+}
+
+export const fn contains(text: str, pattern: str) -> bool =>
+    match find(text, pattern) {
+        .Found(_) => true,
+        .Missing => false,
+    };
+
+export const fn split_once(text: str, separator: str) -> TextSplit throw EmptySeparator {
+    if separator.is_empty() => throw EmptySeparator {};
+    return split_nonempty(text, separator);
+}
+
+export const fn split_once_char(text: str, separator: char) -> TextSplit {
+    let encoded = encode_utf8(separator);
+    let bytes = encoded_bytes(encoded);
+    return split_at(text, find(text, str::from_utf8_unchecked(bytes)), bytes.length());
+}
+
+private const fn split_nonempty(text: str, separator: str) -> TextSplit =>
+    split_at(text, find(text, separator), separator.byte_length());
+
+private const fn split_at(text: str, offset: Lookup<usize>, width: usize) -> TextSplit =>
+    match offset {
+        .Found(start) => {
+            found: true,
+            before: str::from_utf8_unchecked(text.bytes.slice(0, start)),
+            after: str::from_utf8_unchecked(text.bytes.slice(start + width, text.byte_length()))
+        },
+        .Missing => {
+            found: false,
+            before: text,
+            after: ""
+        },
+    };
+
+// Keeps empty fields, including one after a trailing separator.
+// Use `TextSplitCursor` to borrow fields one at a time.
+export const fn split(text: str, separator: str) -> Vector<String> throw EmptySeparator {
+    var fields = TextSplitCursor::new(text, separator)?;
+    return collect_fields(&fields);
+}
+
+// Keeps empty fields, including one after a trailing separator.
+// Use `TextSplitCursor` to borrow fields one at a time.
+export const fn split_char(text: str, separator: char) -> Vector<String> {
+    var fields = TextSplitCursor::by_char(text, separator);
+    return collect_fields(&fields);
+}
+
+private const fn collect_fields(&fields: TextSplitCursor) -> Vector<String> {
+    var parts: Vector<String> = [];
+    while {
+        match fields.next() {
+            .Found(field) => parts.push(field),
+            .Missing => return parts,
         }
     }
-
-    return {
-        found: false,
-        before: text,
-        after: ""
-    };
 }
 
-// The returned fields own their content; empty fields are retained.
-export const fn split(text: str, separator: str) -> Vector<String> throw TextError {
-    var parts: Vector<String> = [];
-    var remaining = text;
-    while {
-        let part = split_once(remaining, separator)?;
-        parts.push(part.before as String);
-        if !part.found => return parts;
-        remaining = part.after;
-    }
+private enum Separator {
+    Text(str),
+    Scalar(char),
 }
 
-export enum TextSplitField {
-    Value(str),
-    End
-}
-
-// Keep the same source and separator for one traversal. Only offsets are stored.
 export class TextSplitCursor {
-    offset: usize,
+    remaining: str,
+    separator: Separator,
     finished: bool,
 
-    const fn new() -> TextSplitCursor => {
-        offset: 0,
-        finished: false
+    const fn new(text: str, separator: str) -> TextSplitCursor throw EmptySeparator {
+        if separator.is_empty() => throw EmptySeparator {};
+        return {
+            remaining: text,
+            separator: .Text(separator),
+            ...
+        };
+    }
+
+    const fn by_char(text: str, separator: char) -> TextSplitCursor => {
+        remaining: text,
+        separator: .Scalar(separator),
+        ...
     };
 
-    const fn next(&self, text: str, separator: str) -> TextSplitField throw TextError {
-        if separator.is_empty() => throw TextError::EmptySeparator;
-        if self.finished => return .End;
-        let part = split_once(substring(text, self.offset, text.byte_length())?, separator)?;
-        if part.found {
-            self.offset += part.before.byte_length() + separator.byte_length();
-        } else {
-            self.finished = true;
-        }
-        return .Value(part.before);
+    // An empty field returns `.Found("")`. Only the end of iteration returns `.Missing`.
+    const fn next(&self) -> Lookup<str> {
+        if self.finished => return .Missing;
+        let field = match self.separator {
+            .Text(pattern) => split_nonempty(self.remaining, pattern),
+            .Scalar(value) => split_once_char(self.remaining, value),
+        };
+        self.remaining = field.after;
+        self.finished = !field.found;
+        return .Found(field.before);
     }
 }
 
 // LF and CRLF delimit lines. A final delimiter does not add a phantom line.
-export const fn lines(text: str) -> Vector<String> {
-    var result: Vector<String> = [];
-    var start: usize = 0;
-    while start < text.byte_length() {
-        let end = start + find_byte(text.bytes.slice(start, text.byte_length()), 0x0a);
-        if end == text.byte_length() => break;
-        var limit = end;
-        if limit > start && text.bytes[limit - 1] == 0x0d => --limit;
-        result.push(str::from_utf8_unchecked(text.bytes.slice(start, limit)) as String);
-        start = end + 1;
-    }
-    if start < text.byte_length() {
-        result.push(
-            str::from_utf8_unchecked(text.bytes.slice(start, text.byte_length())) as String
+export class LineCursor {
+    remaining: str,
+
+    const fn new(text: str) -> LineCursor => { remaining: text };
+
+    const fn next(&self) -> Lookup<str> {
+        if self.remaining.is_empty() => return .Missing;
+        let line = split_once_char(self.remaining, '\n');
+        self.remaining = line.after;
+        if line.found && ends_with(line.before, "\r") => return .Found(
+            str::from_utf8_unchecked(line.before.bytes.slice(0, line.before.byte_length() - 1))
         );
+        return .Found(line.before);
     }
-    return result;
+}
+
+// Splits on LF or CRLF and omits the line endings. A final line ending adds no extra line.
+export const fn lines(text: str) -> Vector<String> {
+    var cursor = LineCursor::new(text);
+    var result: Vector<String> = [];
+    while {
+        match cursor.next() {
+            .Found(line) => result.push(line),
+            .Missing => return result,
+        }
+    }
 }

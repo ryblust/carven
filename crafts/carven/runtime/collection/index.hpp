@@ -45,4 +45,18 @@ constexpr auto checked_index_offset(Index index, std::size_t extent, SourceSite 
     return static_cast<std::size_t>(index);
 }
 
+struct LastIndex {};
+inline constexpr LastIndex last_index {};
+
+template<typename T>
+concept SequenceIndex = Integer<T> || std::same_as<T, LastIndex>;
+
+constexpr auto checked_index_offset(LastIndex, std::size_t extent, SourceSite site) noexcept
+    -> std::size_t {
+    if (extent == 0) {
+        detail::index_trap(0, extent, site);
+    }
+    return extent - 1;
+}
+
 } // namespace carven::runtime

@@ -1,0 +1,40 @@
+import .measurement using repeat;
+
+const partial_input = r#"{"records":[{"id":7}],"skip":[false,]}"#;
+
+const fn strict_inputs() -> Vector<Vector<u8>> {
+    var result: Vector<Vector<u8>> = [];
+    for document in [
+        "1 false",
+        "1\u{0}",
+        "true false",
+        "  -0.100E+9999 \r\n",
+        partial_input,
+        r#"{"records":[{"id":7}],"skip":"\uD800"}"#,
+        r#"{"records":[{"id":7}],"skip":1e+}"#
+    ] {
+        result.push(Vector<u8>::from_slice(document.bytes));
+    }
+
+    var invalid_utf8 = Vector<u8>::from_slice(r#"{"records":[{"id":7}],"skip":""#.bytes);
+    invalid_utf8.push(0xff);
+    invalid_utf8.append("\"}".bytes);
+    result.push(&&invalid_utf8);
+
+    result.push(Vector<u8>::from_slice(r#"{"records":[{"id":7}]} garbage"#.bytes));
+    let maximum_depth = f"{repeat("[", 64)}1e400{repeat("]", 64)}";
+    let excessive_depth = f"{repeat("[", 65)}0{repeat("]", 65)}";
+    result.push(Vector<u8>::from_slice(maximum_depth.bytes));
+    result.push(Vector<u8>::from_slice(excessive_depth.bytes));
+    return result;
+}
+
+const selection_inputs: [(str, str)] = [
+    (r#"{"records":[{"message":"caf\u00e9\u0000\uD83D\uDE00"}]}"#, "message"),
+    (r#"{"records":[{"number":-0.0100E+9999}]}"#, "number"),
+    (r#"{"records":[{"before":[{"skip":"unused"}],"late":12345},{"late":7}]}"#, "late"),
+    (r#"{"records":[{}]}"#, "missing"),
+    (r#"{"records":[]}"#, "missing"),
+    (r#"{"other":[]}"#, "missing")
+];
+

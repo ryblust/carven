@@ -1,0 +1,550 @@
+import .symbols using { Declaration, summarize }
+import project.load using { SourceFiles, source_name }
+import project.model using { ModuleError, ParsedModule, RecoveredModule }
+import project.path using imported_module_name;
+import project.prepare using parse_module_recovering;
+import semantic.program.standard using provided_import;
+import source.file using { SourceLimit, read_source_bytes }
+import source.text using { SourceInfo, SourceSnapshot, Span, source_info }
+import tools.workspace.files using { Selection, SourceScope, add, walk }
+import tools.workspace.uri using contains_path;
+import std::collections using { HashMap, HashSet }
+import std::fs using { FileError, filename, join, parent }
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::order using { lexical_less, sorted_indices }
+import std::parallel using map;
+import std::simd.bytes using equal_bytes;
+import std::utf using { UTF8Error, ends_with, starts_with, validate_utf8 }
+
+struct SourceImport {
+    module: String,
+    span: Span,
+}
+
+struct Summary {
+    root: String,
+    info: SourceInfo,
+    bytes: Vector<u8>,
+    items: Vector<Declaration>,
+    imports: Vector<SourceImport>,
+    issues: usize,
+}
+
+struct Catalog {
+    files: Vector<Summary>,
+    incomplete: Vector<String>,
+}
+
+private const fn snapshot(root: str, path: String, &&bytes: Vector<u8>) -> Summary {
+    let files = SourceFiles {
+        root: root,
+        ...
+    };
+    let name = try {
+        source_name(files, path)?
+    } catch {
+        ModuleError(_) => String {}
+    };
+    let info = source_info(path, bytes, name);
+    return {
+        root: root,
+        info: info,
+        bytes: &&bytes,
+        ...
+    };
+}
+
+// Limit the number of trees awaiting publication. The input borrows from
+// catalog files only until the ordered map completes.
+private const batch_size = 64usize;
+
+private struct Input {
+    name: str,
+    path: str,
+    bytes: [u8],
+}
+
+private const fn parse(input: Input) -> RecoveredModule =>
+    parse_module_recovering(
+        input.name,
+        {
+            path: input.path,
+            bytes: Vector<u8>::from_slice(input.bytes)
+        }
+    );
+
+private const fn outline(
+    module: ParsedModule,
+    issues: usize
+) -> (Vector<Declaration>, Vector<SourceImport>, usize) {
+    var imports: Vector<SourceImport> = [];
+    for item in module.syntax.imports {
+        let target = imported_module_name(module.name, item.reference);
+        if !provided_import(target, item) => imports.push({ &&target, item.path_span });
+    }
+    return (summarize(module.syntax), &&imports, issues);
+}
+
+private const fn summarize_input(input: Input) {
+    let parsed = parse(input);
+    return outline(parsed.module, parsed.issues.length());
+}
+
+private const fn publish(
+    &file: Summary,
+    &&row: (Vector<Declaration>, Vector<SourceImport>, usize)
+) {
+    let (items, imports, issues) = &&row;
+    file.items = &&items;
+    file.imports = &&imports;
+    file.issues = issues;
+}
+
+private const fn describe(&catalog: Catalog, indices: [usize], retain: ptr<&Binding>) {
+    // Dispatch in reverse so popping the last owner publishes in input order.
+    var inputs: [Input; batch_size] = {};
+    for j in 0..indices.length() {
+        let file = addressof(catalog.files[indices[j]]);
+        inputs[indices.length() - 1 - j] = { file->info.module, file->info.path, file->bytes };
+    }
+    let slots = if indices.length() < 8 { 1usize } else { 4usize };
+    if retain == nullptr {
+        var rows = map(inputs.slice(0, indices.length()), summarize_input, slots);
+        for i in indices {
+            publish(&catalog.files[i], rows.pop());
+        }
+    } else {
+        var modules = map(inputs.slice(0, indices.length()), parse, slots);
+        for i in indices {
+            let parsed = modules.pop();
+            publish(&catalog.files[i], outline(parsed.module, parsed.issues.length()));
+            retain->supply(&&parsed);
+        }
+    }
+}
+
+private const fn contents(
+    path: String,
+    overlays: HashMap<String, String>,
+    limit: usize
+) -> Vector<u8> throw FileError + SourceLimit + UTF8Error {
+    let text = overlays.find(path);
+    if text != nullptr {
+        if text->byte_length() > limit => throw SourceLimit {
+            path: path,
+            limit: limit
+        };
+        return Vector<u8>::from_slice(text->bytes);
+    }
+    let bytes = read_source_bytes(path, limit)?;
+    validate_utf8(bytes)?;
+    return bytes;
+}
+
+// Keep only the current set. Exact bytes also cover unsaved changes, withdrawals
+// and a disk change with a reused timestamp.
+const fn refresh_catalog(
+    &catalog: Catalog,
+    scope: SourceScope,
+    edits: JSONValue,
+    limit: usize,
+    defer_parse: bool
+) throw JSONValueError {
+    var selected = Selection {
+        seen: HashSet<String>::new(),
+        ...
+    };
+    catalog.incomplete.clear();
+    for root in scope.roots {
+        try {
+            walk(&selected, root, [], scope.excluded)?;
+        } catch {
+            FileError(error) => catalog.incomplete.push(error.message),
+        }
+    }
+    if !scope.standard.is_empty() {
+        try {
+            walk(&selected, join(scope.standard, "crafts/carven/std"), [], [])?;
+        } catch {
+            FileError(error) => catalog.incomplete.push(error.message),
+        }
+    }
+    for path in scope.explicit {
+        add(&selected, path);
+    }
+    var overlays = HashMap<String, String>::new();
+    for edit in edits.elements()? {
+        let path = edit.get_string("path")?;
+        if !ends_with(path, ".cv") => continue;
+        let text = edit.get_string("text")?;
+        overlays.insert(&&path, &&text);
+    }
+    var old = Vector<Summary>::with_capacity(catalog.files.length());
+    while !catalog.files.is_empty() {
+        old.push(catalog.files.pop());
+    }
+    var changed: Vector<usize> = [];
+    var remaining = limit;
+    for i in sorted_indices(selected.paths) {
+        let path = selected.paths[i];
+        var root = "";
+        if contains_path(scope.standard, path) => root = scope.standard.as_str();
+        for folder in scope.roots {
+            if contains_path(folder, path) && folder.byte_length() > root.byte_length() =>
+                root = folder.as_str();
+        }
+        if root.is_empty() => continue;
+        var bytes: Vector<u8> = [];
+        try {
+            bytes = contents(path, overlays, remaining)?;
+        } catch {
+            FileError(error) => {
+                catalog.incomplete.push(error.message);
+                continue;
+            },
+            UTF8Error(_) => {
+                catalog.incomplete.push(f"{path}: invalid UTF-8");
+                continue;
+            },
+            SourceLimit(_) => {
+                catalog.incomplete.push(f"{path}: source budget exceeded");
+                continue;
+            },
+        }
+        remaining -= bytes.length();
+        while !old.is_empty() && lexical_less(old.last().info.path, path) {
+            old.pop();
+        }
+        if !old.is_empty()
+            && old.last().info.path == path
+            && old.last().root == root
+            && equal_bytes(old.last().bytes, bytes)
+        {
+            catalog.files.push(old.pop());
+        } else {
+            catalog.files.push(snapshot(root, path, &&bytes));
+            if !defer_parse {
+                changed.push(catalog.files.length() - 1);
+                if changed.length() == batch_size {
+                    describe(&catalog, changed, nullptr);
+                    changed.clear();
+                }
+            }
+        }
+    }
+    if !changed.is_empty() => describe(&catalog, changed, nullptr);
+}
+
+class Binding {
+    path: String,
+    target: String,
+    refs: bool,
+    sdk: String,
+    modules: HashMap<String, Vector<RecoveredModule>>,
+
+    const fn new(path: String, target: String, refs: bool, sdk: String) -> Binding => {
+        path,
+        target,
+        refs,
+        sdk,
+        HashMap<String, Vector<RecoveredModule>>::new()
+    };
+
+    const fn selects(self, root: str) -> bool => self.sdk == root;
+
+    const fn selected_target(self, name: str) -> bool => self.target == name;
+
+    const fn requested(self) -> bool => self.refs || !self.path.is_empty();
+
+    // The same module spelling can designate several candidate files.
+    // Keep ownership until normal source resolution selects the exact path.
+    const fn supply(&self, &&parsed: RecoveredModule) {
+        let name = parsed.module.name;
+        let prior = self.modules.find_mut(name);
+        if prior != nullptr => prior->push(&&parsed);
+        else => self.modules.insert(&&name, [&&parsed]);
+    }
+
+    const fn candidates(&self, name: String) -> ptr<&Vector<RecoveredModule>> =>
+        self.modules.find_mut(name);
+
+    const fn roots(
+        self,
+        entries: [Entry],
+        paths: HashMap<String, usize>,
+        count: usize
+    ) -> Vector<usize> {
+        var selected: Vector<usize> = [];
+        if self.refs {
+            for i in 0..entries.length() {
+                if self.target.is_empty() || self.selected_target(entries[i].name) =>
+                    selected.push(count+i);
+            }
+        }
+        let focus = paths.find(self.path);
+        if focus != nullptr => selected.push(*focus);
+        return selected;
+    }
+}
+
+struct Membership {
+    targets: Vector<String>,
+    // Direct plan roots are distinct from transitive target membership.
+    entry_targets: Vector<String>,
+    script: bool,
+    nested: bool,
+}
+
+struct Coverage {
+    paths: HashMap<String, usize>,
+    membership: Vector<Membership>,
+    missing: Vector<String>,
+    // Project declarations include repeats. A selected target counts distinct paths
+    // across its dependency closure, or -1 when no target was selected.
+    native: usize,
+    target_native: i64,
+    entries: Vector<Entry>,
+}
+
+struct Entry {
+    name: String,
+    path: String,
+    role: String,
+    kind: String,
+    files: usize,
+}
+
+// Discovery has already selected the physical SDK source. Only publish a
+// snapshot for a returned site, without making it a project or target root.
+const fn include_site(&catalog: Catalog, &owners: Coverage, sdk: str, module: ParsedModule) {
+    if !starts_with(module.name, "crafts.carven.std.")
+        || owners.paths.contains(module.source.path)
+        || !contains_path(join(sdk, "crafts/carven/std"), module.source.path) =>
+        return;
+    let path = module.source.path;
+    let index = catalog.files.length();
+    var file = Summary {
+        root: sdk,
+        info: source_info(path, module.source.bytes, module.name),
+        bytes: module.source.bytes,
+        ...
+    };
+    publish(&file, outline(module, 0));
+    catalog.files.push(&&file);
+    owners.paths.insert(&&path, &&index);
+    owners.membership.push({});
+}
+
+private struct Edges {
+    visited: usize,
+    next: Vector<usize>,
+    missing: Vector<String>,
+}
+
+// A second candidate invalidates the first, independently of traversal order.
+// The file count is outside the range of all source nodes.
+const fn register_module(
+    &nodes: HashMap<String, usize>,
+    &&name: String,
+    index: usize,
+    count: usize
+) -> bool {
+    let known = nodes.find_mut(name);
+    if known != nullptr {
+        *known = count;
+        return false;
+    }
+    let node = index;
+    return nodes.insert(&&name, &&node);
+}
+
+// Resolve only source edges. Supplemental files never turn into roots.
+const fn coverage(
+    &catalog: Catalog,
+    root: str,
+    plan: JSONValue,
+    &binding: Binding
+) -> Coverage throw JSONValueError {
+    var result = Coverage {
+        paths: HashMap<String, usize>::new(),
+        target_native: -1,
+        ...
+    };
+    var nested: Vector<String> = [];
+    for i in 0..catalog.files.length() {
+        let path = catalog.files[i].info.path;
+        if filename(path) == "build.cv"
+            && parent(path) != root
+            && !contains_path(join(root, "crafts/carven"), path) =>
+            nested.push(parent(path));
+        let index = i;
+        result.paths.insert(&&path, &&index);
+        result.membership.push({});
+    }
+    for i in 0..catalog.files.length() {
+        for directory in nested {
+            if contains_path(directory, catalog.files[i].info.path) =>
+                result.membership[i].nested = true;
+        }
+    }
+    let project = plan.has("project")?;
+    if !project && !binding.requested() => return result;
+    if plan.has("scripts")? {
+        for script in plan.elements_at("scripts")? {
+            let index = result.paths.find(script.as_string()?);
+            if index != nullptr => result.membership[*index].script = true;
+        }
+    }
+
+    // Source and target edges use the same reachability walk. Module
+    // identity already accounts for the optional src/ prefix.
+    let declaration = if project { plan.get("project")? } else { JSONValue::object() };
+    let targets: [JSONValue] = if project { declaration.elements_at("targets")? } else { [] };
+    let count = catalog.files.length();
+    var nodes = HashMap<String, usize>::new();
+    var edges: Vector<Edges> = [];
+    for i in 0..count {
+        edges.push({});
+        let name = catalog.files[i].info.module;
+        if name.is_empty() => continue;
+        if starts_with(name, "crafts.carven.") && !binding.selects(catalog.files[i].root) =>
+            continue;
+        register_module(&nodes, &&name, i, count);
+    }
+    var native: Vector<Vector<String>> = [];
+    var plans = HashMap<String, usize>::new();
+    for target in targets {
+        let name = target.get_string("name")?;
+        let node = edges.length();
+        plans.insert(&&name, &&node);
+        native.push([]);
+        edges.push({});
+    }
+    for i in 0..targets.length() {
+        let target = targets[i];
+        let name = target.get_string("name")?;
+        var first = String {};
+        for key in ["sources", "test_sources", "dependencies"] {
+            if !target.has(key)? => continue;
+            for source in target.elements_at(key)? {
+                let path = source.as_string()?;
+                if key != "dependencies" {
+                    if !ends_with(path, ".cv") {
+                        result.native += 1;
+                        native[i].push(&&path);
+                        continue;
+                    }
+                    if first.is_empty() => first = path;
+                }
+                let to = if key == "dependencies" { plans.find(path) } else { result.paths.find(
+                        path
+                    ) };
+                if to == nullptr => edges[count+i].missing.push(path);
+                else {
+                    edges[count+i].next.push(*to);
+                    if *to < count {
+                        let owners = addressof(result.membership[*to]);
+                        if !owners->entry_targets.contains(name) {
+                            result.membership[*to].entry_targets.push(name);
+                        }
+                    }
+                }
+            }
+        }
+        result.entries.push(
+            { name, first, target.get_string("role")?, target.get_string("kind")?, 0 }
+        );
+    }
+    // Expand the selected closure first. Supplemental files still contribute
+    // declarations and coverage, without retaining their syntax trees.
+    var required = binding.roots(result.entries, result.paths, count);
+    var cursor = 0usize;
+    var wave = Vector<usize>::with_capacity(batch_size);
+    while cursor < count || !required.is_empty() {
+        let retain = !required.is_empty();
+        wave.clear();
+        while wave.length() < batch_size
+            && (if retain { !required.is_empty() } else { cursor < count })
+        {
+            var i = cursor;
+            if retain => i = required.pop();
+            else => cursor += 1;
+            if edges[i].visited != 0 => continue;
+            edges[i].visited = 1;
+            if i < count => wave.push(i);
+            else => required.append(edges[i].next);
+        }
+        if wave.is_empty() => continue;
+        if binding.requested() {
+            describe(&catalog, wave, if retain { addressof(&binding) } else { nullptr });
+        }
+        for i in wave {
+            for site in catalog.files[i].imports {
+                let dependency = site.module.as_str();
+                let to = nodes.find(dependency);
+                // SDK imports may supply syntax to this request, but never add
+                // project ownership. Discovery still decides if source is needed.
+                if starts_with(dependency, "crafts.carven.") {
+                    if retain && to != nullptr && *to != count => required.push(*to);
+                    continue;
+                }
+                if to == nullptr => edges[i].missing.push(f"unresolved {dependency}");
+                else if *to == count => edges[i].missing.push(f"ambiguous module {dependency}");
+                else => edges[i].next.push(*to);
+            }
+            if retain => required.append(edges[i].next);
+        }
+    }
+    for i in 0..targets.length() {
+        let name = result.entries[i].name;
+        let selected = binding.selected_target(name);
+        var inputs = HashSet<String>::new();
+        var pending: Vector<usize> = [count+i];
+        while !pending.is_empty() {
+            let node = pending.pop();
+            if edges[node].visited == i+2 => continue;
+            edges[node].visited = i+2;
+            if node < count {
+                result.membership[node].targets.push(name);
+                result.entries[i].files += 1;
+            } else if selected {
+                for source in native[node-count] {
+                    let path = source;
+                    inputs.insert(&&path);
+                }
+            }
+            pending.append(edges[node].next);
+            for reason in edges[node].missing {
+                result.missing.push(f"{name}: {reason}");
+            }
+        }
+        if selected => result.target_native = inputs.length() as i64;
+    }
+    return result;
+}
+
+test "Analyzer: native inputs count distinct paths in the selected dependency closure" {
+    try {
+        let plan = JSONValue::parse(
+            r"""
+            {"project":{"targets":[
+                {"name":"app","role":"product","kind":"executable","dependencies":["a","b"]},
+                {"name":"a","role":"product","kind":"library","sources":["a.cpp","shared.cpp"],"dependencies":["base"]},
+                {"name":"b","role":"product","kind":"library","test_sources":["shared.cpp"],"dependencies":["base"]},
+                {"name":"base","role":"product","kind":"library","sources":["base.cpp"]},
+                {"name":"other","role":"product","kind":"library","sources":["other.cpp"]},
+                {"name":"pure","role":"product","kind":"executable"}
+            ]}}
+            """
+        )?;
+        for (target, expected) in [("app", 3i64), ("base", 1i64), ("pure", 0i64), ("", -1i64)] {
+            var catalog = Catalog {};
+            var binding = Binding::new("", target, true, "");
+            let scope = coverage(&catalog, "", plan, &binding)?;
+            check(scope.native == 5 && scope.target_native == expected);
+            check(scope.missing.is_empty());
+        }
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => fail("invalid target inventory"),
+    }
+}

@@ -1,0 +1,24 @@
+import "../native/real.hpp";
+
+// Representation transfer uses owned scalars; VM addresses stay inside Memory.
+import(cpp) const fn real_bits(value: f64) -> u64 = ::carven::evaluation::native::real_bits;
+
+import(cpp) const fn real64_from_bits(value: u64) -> f64 =
+::carven::evaluation::native::real64_from_bits;
+
+import(cpp) const fn real32_from_bits(value: u32) -> f32 =
+::carven::evaluation::native::real32_from_bits;
+
+import(cpp) const fn real32_bits(value: f32) -> u32 =
+::carven::evaluation::native::real32_bits;
+
+import(cpp) const fn format_real(
+    single: bool,
+    bits: u64,
+    sign: u32,
+    alternate: bool,
+    precision: i32,
+    presentation: u32,
+    limit: usize
+) -> String =
+::carven::evaluation::native::format_real;

@@ -1,0 +1,58 @@
+import frontend.parsing.tree using ParameterAccess;
+import semantic.type.canonical using { CppName, CppOperand, CppQuery, TypeID }
+
+// This is a call-local projection of the checked contract. It owns no source facts.
+enum NativeOperation {
+    Function(String),
+    Method(String),
+    Field(String),
+    Conversion(String),
+    Unsupported,
+    Provider(String, String),
+}
+
+struct NativeRequest {
+    operation: NativeOperation,
+    parameters: [CppOperand<TypeID>],
+    result: TypeID,
+    failures: [TypeID],
+    asynchronous: bool,
+    place: bool,
+}
+
+// Template arguments and module-owned targets need their own exact registered
+// identity. They are not silently erased into a matching unqualified name.
+const fn native_name(name: CppName<TypeID>) -> String {
+    match name.scope {
+        .Module(_) => return String {},
+        .Global => {},
+    }
+    var result = String {};
+    for part in name.parts {
+        if !part.arguments.is_empty() => return String {};
+        if !result.is_empty() => result.append("::");
+        result.append(part.name);
+    }
+    return result;
+}
+
+const fn query_request(query: CppQuery<TypeID>, result: TypeID, place: bool) -> NativeRequest => {
+    operation: match query.operation {
+        .Call(name) => .Function(native_name(name)),
+        .Method(name) => .Method(name),
+        .Member(name) => .Field(name),
+        .Name(_) | .Construct(_) | .Invoke | .Index => .Unsupported,
+    },
+    parameters: query.operands,
+    result: result,
+    failures: [],
+    asynchronous: false,
+    place: place,
+};
+
+const fn native_access(access: ParameterAccess) -> u8 =>
+    match access {
+        .Read => 0u8,
+        .Write => 1u8,
+        .Take => 2u8,
+    };

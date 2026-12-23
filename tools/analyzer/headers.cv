@@ -1,0 +1,185 @@
+import .target using selected_target;
+import tools.workspace.uri using uri_from_path;
+import std::compiler.installation using { ToolchainLayoutError, bundled_cxx }
+import std::compiler.paths using product_include_paths;
+import std::fs using { FileError, canonical, create_directory_new, join, read_text, remove, status }
+import std::json using { JSONValue, JSONValueError }
+import std::process using { ProcessError, environment, executable, operating_system, run_with }
+import std::utf using {
+    LineCursor,
+    TextSliceError,
+    ends_with,
+    split_once_char,
+    starts_with,
+    substring
+}
+
+// The driver's implicit paths can depend on the working directory. Keep one
+// root at a time and always check the live filesystem in search order.
+class HeaderSearch {
+    root: String,
+    directories: Vector<String>,
+
+    const fn new() -> HeaderSearch => { ... };
+
+    const fn lookup(
+        &self,
+        request: JSONValue,
+        query: JSONValue
+    ) -> String throw JSONValueError + FileError + TextSliceError {
+        let header = query.get_str("header")?;
+        if header.is_empty() || header.byte_length() > 4096 || starts_with(header, "/") =>
+            return "";
+        for byte in header.bytes {
+            if byte < 0x20 || byte == 0x3e || byte == 0x5c => return "";
+        }
+        let configuration = request.get("configuration")?;
+        let root = request.get_str("root")?;
+        let sdk = query.get_str("toolchain")?;
+        if root.is_empty() || sdk.is_empty() => return "";
+        let target = selected_target(configuration)?;
+        var generated = String {};
+        if configuration.has("declaration")? {
+            if target.kind() == .Null || !target.has("native_include_dirs")? => return "";
+            generated = join(root, target.get_str("generated")?);
+            let path = existing(generated, header)?;
+            if !path.is_empty() => return path;
+        }
+        for directory in product_include_paths(root, sdk, generated) {
+            if directory.is_empty() || directory == generated => continue;
+            let path = existing(directory, header)?;
+            if !path.is_empty() => return path;
+        }
+        if target.kind() != .Null {
+            for item in target.elements_at("native_include_dirs")? {
+                let path = existing(join(root, item.as_str()?), header)?;
+                if !path.is_empty() => return path;
+            }
+        }
+
+        // Never execute a compiler named by a workspace.
+        if configuration.has("cxx")? && !configuration.get_str("cxx")?.is_empty() => return "";
+        if self.root != root {
+            // A failed or empty probe must not evict the previous root or
+            // turn a transient toolchain problem into a cached miss.
+            let directories: Vector<String> = try {
+                system_directories(root)?
+            } catch {
+                FileError(_) | ProcessError(_) | ToolchainLayoutError(_) | TextSliceError(_) =>
+                    [],
+            };
+            if directories.is_empty() => return "";
+            self.directories = directories;
+            self.root = root;
+        }
+        for directory in self.directories {
+            const suffix = " (framework directory)";
+            if ends_with(directory, suffix) {
+                let pair = split_once_char(header, '/');
+                if !pair.found || pair.before.is_empty() => continue;
+                let base = substring(directory, 0, directory.byte_length() - suffix.byte_length())?;
+                let framework = join(join(root, base), f"{pair.before}.framework");
+                for name in ["Headers", "PrivateHeaders"] {
+                    let path = existing(join(framework, name), pair.after)?;
+                    if !path.is_empty() => return path;
+                }
+            } else {
+                let path = existing(join(root, directory), header)?;
+                if !path.is_empty() => return path;
+            }
+        }
+        return "";
+    }
+}
+
+private const fn existing(directory: str, header: str) -> String throw FileError {
+    let path = join(directory, header);
+    return if status(path)? == .File { canonical(path)? } else { "" };
+}
+
+// Read xclang's search order for an empty input. No requested header or
+// workspace option is passed to the driver.
+private const fn system_directories(
+    root: str
+) -> Vector<String> throw FileError + ProcessError + ToolchainLayoutError + TextSliceError {
+    if !environment("CCC_OVERRIDE_OPTIONS")?.is_empty()
+        || !environment("DYLD_INSERT_LIBRARIES")?.is_empty() =>
+        return [];
+    let driver = bundled_cxx(executable()?)?;
+    let windows = operating_system() == .Windows;
+    let empty: str = if windows { "NUL" } else { "/dev/null" };
+    let temporary = environment(if windows { "TEMP" } else { "TMPDIR" })?;
+    if windows && temporary.is_empty() => return [];
+    for index in 0..8 {
+        let scratch = join(
+            if temporary.is_empty() { "/tmp" } else { temporary.as_str() },
+            f"carven-search-{index}"
+        );
+        if !create_directory_new(scratch)? => continue;
+        let log = join(scratch, "search.txt");
+        let text = try {
+            let exit = run_with(
+                driver,
+                ["-E", "-v", "-x", "c++", empty as String, "-o", empty as String],
+                {
+                    directory: root,
+                    stderr: log,
+                    ...
+                }
+            )?;
+            if exit == 0 { read_text(log)? } else { String {} }
+        } catch {
+            FileError(_) | ProcessError(_) => String {},
+        };
+        remove(log)?;
+        remove(scratch)?;
+        var paths: Vector<String> = [];
+        var reading = false;
+        var input = LineCursor::new(text);
+        while {
+            match input.next() {
+                .Missing => break,
+                .Found(line) => {
+                    if line == "#include <...> search starts here:" => reading = true;
+                    else if reading && line == "End of search list." => return paths;
+                    else if reading && starts_with(line, " ") {
+                        paths.push(substring(line, 1, line.byte_length())?);
+                    }
+                },
+            }
+        }
+        break;
+    }
+    return [];
+}
+
+const fn header_definition(
+    &search: HeaderSearch,
+    request: JSONValue,
+    query: JSONValue
+) -> JSONValue throw JSONValueError {
+    let path = try {
+        search.lookup(request, query)?
+    } catch {
+        JSONValueError(_) | FileError(_) | TextSliceError(_) => String {},
+    };
+    var items = JSONValue::array();
+    if !path.is_empty() {
+        var point = JSONValue::object();
+        point.set("line", JSONValue::integer(0))?;
+        point.set("character", JSONValue::integer(0))?;
+        var range = JSONValue::object();
+        let end = point;
+        range.set("start", &&point)?;
+        range.set("end", &&end)?;
+        var location = JSONValue::object();
+        location.set("uri", JSONValue::string(uri_from_path(path)))?;
+        location.set("range", &&range)?;
+        items.push(&&location)?;
+    }
+    var response = JSONValue::object();
+    response.set("path", request.get("path")?)?;
+    response.set("snapshot", request.get("snapshot")?)?;
+    response.set("items", &&items)?;
+    return response;
+}

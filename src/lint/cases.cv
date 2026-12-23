@@ -1,0 +1,238 @@
+import frontend.lexing.scan using lex;
+import frontend.parsing.tree using { ExprID, Expression, Function, SyntaxFile, fixed_signature }
+import project.model using { Compilation, ParsedModule }
+import semantic.callable.contracts using { function_contract, function_source }
+import semantic.program.model using { CheckedBody, CheckedFunction, CheckedProgramView, ValueID }
+import semantic.type.canonical using TypeID;
+import source.rewrite using { SourceEdit, SourceRewrite }
+import source.text using { CompileError, Span, span_bytes }
+import std::collections using { HashMap, HashSet }
+import std::simd.scan using { one_of, prefix_end }
+
+private const horizontal = one_of(" \t".bytes);
+
+// A checked constructor spans the entire call. Its source path ends before
+// the payload, and the same path can also occur as a standalone unit case.
+private const fn qualified_paths(syntax: SyntaxFile) -> HashMap<(u32, u32), ExprID> {
+    var paths = HashMap<(u32, u32), ExprID>::new();
+    for index in 0..syntax.expressions.length() {
+        let expression = syntax.expressions[index];
+        var callee = ExprID { index: index };
+        match expression.kind {
+            .Path(_) => {},
+            .Call(target, _) => { callee = target; },
+            _ => continue,
+        }
+        match syntax.expressions[callee.index].kind {
+            .Path(path) if path.parts.length() > 1 && path.parts.last().arguments.is_empty() => {
+                paths.insert((expression.span.start, expression.span.end), &&callee);
+            },
+            _ => {},
+        }
+    }
+    return paths;
+}
+
+// Coalesce tokens across horizontal space. Preserve comments and line breaks
+// between an owner, its arguments, the separator and the member.
+private const fn qualifier_edits(bytes: [u8], prefix: Span) -> Vector<SourceEdit> {
+    try {
+        let scanned = lex(span_bytes(bytes, prefix))?;
+        let count = scanned.tokens.length() - 1;
+        if count == 0 || scanned.tokens[count - 1].kind != .ColonColon => return [];
+        var edits: Vector<SourceEdit> = [];
+        for index in 0..count {
+            let token = scanned.tokens[index].span;
+            let span = Span {
+                start: prefix.start + token.start,
+                end: prefix.start + token.end
+            };
+            if !edits.is_empty()
+                && prefix_end(
+                    bytes,
+                    edits.last().span.end as usize,
+                    horizontal
+                ) == span.start as usize
+            {
+                edits.last().span.end = span.end;
+            } else {
+                edits.push({
+                    span: span,
+                    replacement: ""
+                });
+            }
+        }
+        if prefix_end(bytes, edits.last().span.end as usize, horizontal) == prefix.end as usize =>
+            edits.last().span.end = prefix.end;
+        edits.last().replacement = ".";
+        return edits;
+    } catch {
+        CompileError(_) => return [],
+    }
+}
+
+private class CaseSites {
+    expressions: [Expression],
+    bytes: [u8],
+    program: CheckedProgramView,
+    paths: HashMap<(u32, u32), ExprID>,
+    emitted: HashSet<u32>,
+    rewrites: Vector<SourceRewrite>,
+
+    const fn record(&self, span: Span, owner: usize, item: usize) {
+        let site = self.paths.find((span.start, span.end));
+        if site == nullptr => return;
+        let callee = self.expressions[site->index];
+        match callee.kind {
+            .Path(path) => {
+                let member = path.parts.last();
+                if self.program.enums[owner].cases[item].name != member.name => return;
+                let start = callee.span.start;
+                if !self.emitted.insert(&&start) => return;
+                var edits = qualifier_edits(
+                    self.bytes,
+                    {
+                        start: callee.span.start,
+                        end: member.span.start
+                    }
+                );
+                if !edits.is_empty() => self.rewrites.push({
+                    code: .ContextualCase,
+                    span: callee.span,
+                    edits: &&edits
+                });
+            },
+            _ => {},
+        }
+    }
+
+    const fn value(
+        &self,
+        body: CheckedBody<TypeID, Vector<TypeID>>,
+        id: ValueID,
+        expected: TypeID,
+        returned: bool
+    ) {
+        let expression = body.expressions[id.index];
+        if expression.value_type.index != expected.index => return;
+        match expression.kind {
+            .EnumCase(item, _) => match self.program.types[expected.index].kind {
+                .Enum(owner) => self.record(expression.span, owner, item),
+                _ => {},
+            },
+            .Control(control) if returned => match body.controls[control.index].kind {
+                .Match(_, arms) => {
+                    for arm in arms {
+                        match body.regions[arm.body.index].result {
+                            .Present(tail) => self.value(body, tail, expected, true),
+                            .Absent => {},
+                        }
+                    }
+                },
+                _ => {},
+            },
+            _ => {},
+        }
+    }
+
+    const fn collect(
+        &self,
+        function: CheckedFunction,
+        body: CheckedBody<TypeID, Vector<TypeID>>,
+        syntax: Function
+    ) {
+        let contract = function_contract(self.program.callables, function);
+        let returns = match syntax.result {
+            .Explicit(_) => true,
+            .Inferred => false
+        };
+        let single_failure = contract.failure_explicit
+            && contract.failures.length() == 1
+            && match syntax.failures {
+                .Explicit(types) => types.length() == 1,
+                .Inferred => false
+            };
+        for region in body.regions {
+            for statement in region.statements {
+                match statement.kind {
+                    .Return(value) if returns => self.value(body, value, contract.result, true),
+                    .Throw(value) if single_failure => self.value(
+                        body,
+                        value,
+                        contract.failures[0],
+                        false
+                    ),
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    const fn for_source(
+        module: ParsedModule,
+        source: usize,
+        program: CheckedProgramView
+    ) -> Vector<SourceRewrite> {
+        var signatures = HashMap<(u32, u32), usize>::new();
+        for index in 0..module.syntax.functions.length() {
+            let function = module.syntax.functions[index];
+            if fixed_signature(module.syntax, function) {
+                let selected = index;
+                signatures.insert((function.name_span.start, function.name_span.end), &&selected);
+            }
+        }
+        var sites = CaseSites {
+            expressions: module.syntax.expressions,
+            bytes: module.source.bytes,
+            program: program,
+            paths: qualified_paths(module.syntax),
+            emitted: HashSet<u32>::new(),
+            rewrites: [],
+        };
+        for function in program.functions {
+            match function.body {
+                .Source(body) => {
+                    let origin = function_source(program.declarations, program.callables, function);
+                    if origin.source != source => continue;
+                    let signature = signatures.find((origin.name_span.start, origin.name_span.end));
+                    if signature != nullptr =>
+                        sites.collect(function, body, module.syntax.functions[*signature]);
+                },
+                _ => {},
+            }
+        }
+        return (&&sites).rewrites;
+    }
+}
+
+const fn contextual_case_edits(
+    project: Compilation,
+    source: usize,
+    program: CheckedProgramView
+) -> Vector<SourceRewrite> => CaseSites::for_source(project.modules[source], source, program);
+
+const test "Lint: shortening a qualified case preserves comments around its owner and separator" {
+    let simple = "E< i32 > ::  ";
+    let joined = qualifier_edits(
+        simple.bytes,
+        {
+            start: 0,
+            end: simple.byte_length() as u32
+        }
+    );
+    require(joined.length() == 1);
+    check(joined[0].span.start == 0 && joined[0].span.end as usize == simple.byte_length());
+    check(joined[0].replacement == ".");
+
+    let separated = "E // owner\n :: // separator\n ";
+    let edits = qualifier_edits(
+        separated.bytes,
+        {
+            start: 0,
+            end: separated.byte_length() as u32
+        }
+    );
+    require(edits.length() == 2);
+    check(edits[0].span.start == 0 && edits[0].span.end == 1 && edits[0].replacement.is_empty());
+    check(edits[1].span.start == 12 && edits[1].span.end == 14 && edits[1].replacement == ".");
+}

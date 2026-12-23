@@ -1,0 +1,186 @@
+import .suite using { Benchmark, measure, probe_result, start, summarize }
+import .workspace using copy_tree;
+import runner.support using { BenchmarkError, expect_rejection, identify, launch_logged }
+import std::fs using {
+    FileError,
+    copy_file_if_different,
+    filename,
+    files,
+    join,
+    read_bytes,
+    read_text,
+    remove,
+    signature,
+    status,
+    write_bytes,
+    write_text
+}
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::process using operating_system;
+import std::utf using { contains, ends_with }
+
+private const cases = [
+    "no_changes",
+    "identical_content_rewrite",
+    "private_function_edit",
+    "public_interface_edit",
+    "add_module",
+    "remove_module",
+];
+
+private fn sources(fixture: str, workspace: str, case_name: str, edited: bool) throw FileError {
+    let library = match (case_name, edited) {
+        ("private_function_edit", true) => "library_private_edit.cv.fixture",
+        ("public_interface_edit", true) => "library_public_edit.cv.fixture",
+        ("private_function_edit" | "public_interface_edit", false) => "src/library.cv",
+        _ => "",
+    };
+    let target = join(workspace, "src/library.cv");
+    if !library.is_empty() => copy_file_if_different(join(fixture, library), target)?;
+    if case_name == "identical_content_rewrite" && edited =>
+        write_bytes(target, read_bytes(join(fixture, "src/library.cv"))?)?;
+
+    let extra = join(workspace, "src/extra.cv");
+    if (case_name == "remove_module" && !edited) || (case_name == "add_module" && edited) =>
+        copy_file_if_different(join(fixture, "extra.cv.fixture"), extra)?;
+    if (case_name == "remove_module" && edited) || (case_name == "add_module" && !edited) =>
+        remove(extra)?;
+}
+
+// The accepted compile command associates an implementation TU with its native object.
+private fn unrelated_object(workspace: str) -> String throw FileError + BenchmarkError {
+    let receipts = join(workspace, "build/debug/state/hello/objects");
+    for file in files({
+        root: receipts,
+        ...
+    })? {
+        if !ends_with(file, ".state") || !contains(read_text(file)?, "/modules/unrelated.cpp") =>
+            continue;
+        let name = filename(file);
+        let stem = str::from_utf8_unchecked(name.bytes.slice(0, name.byte_length() - 6));
+        let object = join(workspace, f"build/debug/objects/hello/{stem}.o");
+        if status(object)? == .File => return object;
+    }
+    throw BenchmarkError::Failed("the baseline did not build an independent module object");
+}
+
+private fn verify_source_set(workspace: str, extra: bool) throw FileError + BenchmarkError {
+    let manifest = join(workspace, "build/debug/generated/hello/manifest.json");
+    try {
+        let product = JSONValue::parse(read_text(manifest)?)?;
+        var present = false;
+        for input in product.elements_at("inputs")? {
+            if ends_with(input.get_str("path")?, "/src/extra.cv") => present = true;
+        }
+        if present != extra => throw BenchmarkError::Failed("the product has a stale source set");
+    } catch {
+        JSONParseError(error) => throw BenchmarkError::ParseEvidence(manifest, error),
+        JSONValueError(error) => throw BenchmarkError::Evidence(manifest, error),
+    }
+}
+
+private fn reject_interface(benchmark: Benchmark) throw FileError + BenchmarkError {
+    let library = join(benchmark.workspace, "src/library.cv");
+    let suffix = if operating_system() == .Windows { ".exe" } else { "" };
+    let binary = join(benchmark.workspace, f"build/debug/bin/hello{suffix}");
+    let previous = signature(binary)?;
+    let original = read_bytes(library)?;
+    write_text(
+        library,
+        """
+        struct Value { replacement: i32 }
+        fn make_value(number: i32) -> Value => { replacement: number };
+        """
+    )?;
+    try {
+        expect_rejection(
+            benchmark.compiler,
+            ["build", "hello"],
+            benchmark.workspace,
+            join(benchmark.output, "rejected.log"),
+            "unknown record field 'number'"
+        )?;
+        if signature(binary)? != previous =>
+            throw BenchmarkError::Failed("a rejected interface edit replaced the executable");
+    } catch {
+        FileError(_) | BenchmarkError(_) => {
+            write_bytes(library, original)?;
+            rethrow;
+        },
+    }
+    write_bytes(library, original)?;
+    let log = join(benchmark.output, "rejected-restored.log");
+    if launch_logged(benchmark.compiler, ["build", "hello"], benchmark.workspace, log)? != 0 =>
+        throw BenchmarkError::Failed(f"baseline after rejection did not build (see {log}.stderr)");
+    probe_result(
+        binary,
+        benchmark.workspace,
+        [],
+        join(benchmark.output, "rejected-restored-output.log"),
+        "42\n"
+    )?;
+    verify_source_set(benchmark.workspace, false)?;
+}
+
+private fn run_case(
+    project: str,
+    compiler: str,
+    case_name: str,
+    output: str,
+    replay: str
+) throw FileError + BenchmarkError {
+    let fixture = join(project, "compiler/fixtures/incremental");
+    let work = if replay.is_empty() { String {} } else { join(replay, case_name) };
+    var benchmark = start(case_name, compiler, join(output, case_name), work, true)?;
+    let workspace = benchmark.workspace.as_str();
+    copy_tree(join(fixture, "src"), join(workspace, "src"))?;
+    write_bytes(join(workspace, "build.cv"), read_bytes(join(fixture, "build.cv"))?)?;
+    sources(fixture, workspace, case_name, false)?;
+    identify(
+        case_name,
+        compiler,
+        fixture,
+        workspace,
+        benchmark.output,
+        "build hello --timings",
+        "Debug O0 LTO off PCH off"
+    )?;
+    measure(&benchmark, 0, "cold", "42\n")?;
+    verify_source_set(workspace, case_name == "remove_module")?;
+    let stable_sources = case_name != "add_module" && case_name != "remove_module";
+    let object = if stable_sources { unrelated_object(workspace)? } else { String {} };
+    let stable_contents = case_name == "no_changes" || case_name == "identical_content_rewrite";
+    let phase = if stable_contents { "unchanged" } else { "edited" };
+    let expected = if case_name == "private_function_edit" { "43\n" } else { "42\n" };
+    for sample in 0usize..3 {
+        let previous = if stable_sources { signature(object)? } else { String {} };
+        sources(fixture, workspace, case_name, true)?;
+        measure(&benchmark, sample, phase, expected)?;
+        verify_source_set(workspace, case_name == "add_module")?;
+        if stable_sources && signature(object)? != previous =>
+            throw BenchmarkError::Failed(f"{case_name} rebuilt the independent module");
+        sources(fixture, workspace, case_name, false)?;
+        measure(&benchmark, sample, "restored", "42\n")?;
+        verify_source_set(workspace, case_name == "remove_module")?;
+    }
+    if case_name == "public_interface_edit" => reject_interface(benchmark)?;
+    summarize(benchmark, ["cold", phase, "restored"])?;
+    println(f"Results: {benchmark.output}/summary.json");
+}
+
+fn run_incremental(
+    project: str,
+    compiler: str,
+    selected: str,
+    output: str,
+    replay: str
+) throw FileError + BenchmarkError {
+    var matched = false;
+    for case_name in cases {
+        if selected.is_empty() || selected == case_name {
+            matched = true;
+            run_case(project, compiler, case_name, output, replay)?;
+        }
+    }
+    if !matched => throw BenchmarkError::Failed(f"unknown incremental case '{selected}'");
+}

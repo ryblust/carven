@@ -1,0 +1,96 @@
+import .context using { ReferenceTable, Encoder, write_expression_origin }
+import .identity using definition_key;
+import project.model using ParsedModule;
+import semantic.product.codec.binary using Writer;
+import semantic.product.fingerprint.types using write_callable;
+import semantic.product.fingerprint.value using fingerprint_static;
+import semantic.program.catalog using CatalogView;
+import semantic.program.model using { CheckedTest, SourceOccurrence, StaticValues }
+import std::collections using ByteDigest;
+
+// Root identity names its source occurrence and execution application. Equal
+// independent objects keep distinct roots; physical arena positions are absent.
+const fn root_key(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    values: StaticValues,
+    tests: [CheckedTest],
+    occurrence: SourceOccurrence,
+    source: usize
+) -> String {
+    var output = Writer::new();
+    output.text(modules[source].name);
+    match occurrence.environment {
+        .Module => output.byte(0),
+        .Callable(callable) => {
+            output.byte(1);
+            write_callable(&output, catalog, modules, callable);
+        },
+        .Instance(instance) => {
+            output.byte(2);
+            write_callable(&output, catalog, modules, catalog.functions[instance.index].callable);
+            let arguments = catalog.instances.arguments[instance.index];
+            output.count(arguments.length());
+            for argument in arguments {
+                match fingerprint_static(catalog, values, modules, argument, .TypeDependency) {
+                    .Known(first, second) => {
+                        output.integer(first);
+                        output.integer(second);
+                    },
+                    .Missing => assert(false, "instance identity has stable completed arguments"),
+                }
+            }
+        },
+        .Test(test_id) => {
+            output.byte(3);
+            // Test ordinals are local to their source module.
+            let origin = tests[test_id.index].origin;
+            output.text(modules[origin.source].name);
+            var ordinal = 0usize;
+            for index in 0..test_id.index {
+                if tests[index].origin.source == origin.source => ordinal += 1;
+            }
+            output.count(ordinal);
+        },
+    }
+
+    var encoder = Encoder {
+        output: Writer::new(),
+        references: ReferenceTable::new(),
+        modules: modules,
+        declarations: catalog.declarations,
+        source: source,
+        ...
+    };
+    match occurrence.site {
+        .Expression(expression) => {
+            output.byte(0);
+            encoder.source = expression.source;
+            write_expression_origin(&encoder, expression.initializer);
+        },
+        .Parameter(definition, index) => {
+            output.byte(1);
+            output.text(definition_key(catalog.declarations, definition));
+            output.count(index);
+        },
+        .Binding(index) => {
+            output.byte(2);
+            output.count(index);
+        },
+    }
+
+    output.count(occurrence.expansion.length());
+    for step in occurrence.expansion {
+        write_expression_origin(&encoder, step.site);
+        encoder.output.count(step.ordinal);
+    }
+    let origin_output = (&&encoder).output;
+    let origin = origin_output.finish();
+    output.append(origin);
+    let bytes = output.finish();
+
+    var digest = ByteDigest::new();
+    digest.update(bytes);
+    let (first, second) = digest.value();
+    return f"{first}_{second}";
+}

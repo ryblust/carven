@@ -1,0 +1,597 @@
+import .constant using { TargetConstantPlan, TargetConstantPlanView, constant_plan, constant_view }
+import .local using reserved_local;
+import .name using {
+    TargetNamePlan,
+    TargetNamePlanView,
+    archive_macro_guard,
+    encode,
+    member_identifier,
+    runtime_symbol_name,
+    stored_name_spelling,
+}
+import .type using {
+    TargetTypePlan,
+    TargetTypePlanView,
+    read_reference_parameter,
+    stored_type_spelling,
+}
+import backend.product.artifact using provided_runtime;
+import output.capture using OutputStream;
+import semantic.callable.contracts using { call_parameter, call_stable_read, function_contract }
+import semantic.program.model using { CheckedBody, CheckedFunction, CheckedProgramView, FunctionID }
+import semantic.program.product using CheckedProgram;
+import semantic.type.canonical using TypeID;
+import semantic.type.proof using prove;
+import semantic.type.query using program_type_model;
+
+struct TargetNameRef {
+    index: usize,
+}
+
+struct TargetTypeRef {
+    index: usize,
+}
+
+enum TargetSymbol {
+    Show,
+    PutCharacter,
+    Trap,
+    StandardOutput,
+    StandardError,
+    IntegerNegate,
+    IntegerAdd,
+    IntegerSubtract,
+    IntegerMultiply,
+    IntegerDivide,
+    IntegerRemainder,
+    IntegerLeftShift,
+    IntegerRightShift,
+}
+
+struct TargetSignature {
+    result: TargetTypeRef,
+    parameters: Vector<TargetTypeRef>,
+}
+
+struct TargetSignatureView {
+    result: TargetTypeRef,
+    parameters: [TargetTypeRef],
+}
+
+enum TargetCarrier {
+    Outcome,
+    AsyncOperation,
+    Completion,
+}
+
+struct TargetCarrierEntry {
+    kind: TargetCarrier,
+    result: TypeID,
+    failures: Vector<TypeID>,
+    type: TargetTypeRef,
+}
+
+struct TargetDeferredType {
+    storage: TargetTypeRef,
+    result: TargetTypeRef,
+}
+
+struct TargetDeferredEntry {
+    value_type: TypeID,
+    immutable: bool,
+    type: TargetDeferredType,
+}
+
+struct TargetPlanView {
+    names: TargetNamePlanView,
+    types: TargetTypePlanView,
+    native_aliases: [String],
+    archive_alias_guard: str,
+    units: [usize],
+    archive_scopes: [bool],
+    fragment_contexts: [bool],
+    signatures: [TargetSignature],
+    short_calls: [bool],
+    equality_enums: [bool],
+    hosted_records: [bool],
+    hosted_enums: [bool],
+    carriers: [TargetCarrierEntry],
+    deferred: [TargetDeferredEntry],
+    constants: TargetConstantPlanView,
+    fields: [Vector<String>],
+    void_type: TargetTypeRef,
+    unit: TypeID,
+}
+
+// These shapes can expose a source nominal through a typed C++ signature.
+const fn nominal_boundary(program: CheckedProgramView, type: TypeID) -> bool =>
+    match program.types[type.index].kind {
+        .Record(_)
+            | .Enum(_)
+            | .Vector(_)
+            | .Slice(_)
+            | .Array(_, _)
+            | .Tuple(_)
+            | .Callable(_)
+            | .Pointer(_, _) => true,
+        _ => false,
+    };
+
+const fn api_signature_layout(program: CheckedProgramView, type: TypeID) -> bool =>
+    match program.types[type.index].kind {
+        .Builtin(.String) | .CppNamed(_) => true,
+        _ => nominal_boundary(program, type),
+    };
+
+const fn type_ref(type: TypeID) -> TargetTypeRef => { index: type.index };
+
+const fn type_spelling(plan: TargetPlanView, type: TargetTypeRef) -> str =>
+    stored_type_spelling(plan.types, type);
+
+const fn name_spelling(plan: TargetPlanView, name: TargetNameRef) -> str =>
+    stored_name_spelling(plan.names, name);
+
+const fn function_name(plan: TargetPlanView, function: FunctionID) -> TargetNameRef =>
+    plan.names.functions[function.index];
+
+// The callee is parenthesized to suppress ADL. C++ lookup still sees
+// a binding in its own initializer, including names escaped by local_names.
+const fn call_name(
+    plan: TargetPlanView,
+    scope: str,
+    target: FunctionID,
+    bindings: [String]
+) -> TargetNameRef {
+    if plan.short_calls[target.index]
+        && scope == name_spelling(plan, function_namespace(plan, target))
+    {
+        let local = function_declaration(plan, target);
+        let spelling = name_spelling(plan, local);
+        if !reserved_local(spelling) && !bindings.contains(spelling) => return local;
+    }
+    return function_name(plan, target);
+}
+
+const fn function_declaration(plan: TargetPlanView, function: FunctionID) -> TargetNameRef =>
+    plan.names.function_declarations[function.index];
+
+const fn function_namespace(plan: TargetPlanView, function: FunctionID) -> TargetNameRef =>
+    plan.names.function_namespaces[function.index];
+
+const fn symbol_name(plan: TargetPlanView, name: TargetSymbol) -> TargetNameRef =>
+    runtime_symbol_name(plan.names, name);
+
+const fn output_name(plan: TargetPlanView, stream: OutputStream) -> TargetNameRef =>
+    symbol_name(
+        plan,
+        match stream {
+            .Standard => .StandardOutput,
+            .Error => .StandardError,
+        }
+    );
+
+const fn field_spelling(plan: TargetPlanView, record: usize, index: usize) -> str =>
+    plan.fields[record][index].as_str();
+
+const fn void_ref(plan: TargetPlanView) -> TargetTypeRef => plan.void_type;
+
+const fn deferred_binding(
+    plan: TargetPlanView,
+    type: TypeID,
+    immutable: bool
+) -> TargetDeferredType {
+    for deferred in plan.deferred {
+        if deferred.value_type.index == type.index && deferred.immutable == immutable =>
+            return deferred.type;
+    }
+    assert(false, "every deferred binding has a planned initializer type");
+}
+
+const fn function_signature(plan: TargetPlanView, function: FunctionID) -> TargetSignatureView => {
+    result: plan.signatures[function.index].result,
+    parameters: plan.signatures[function.index].parameters,
+};
+
+const fn same_failures(left: [TypeID], right: [TypeID]) -> bool {
+    if left.length() != right.length() => return false;
+    for index in 0..left.length() {
+        if left[index].index != right[index].index => return false;
+    }
+    return true;
+}
+
+const fn carrier_ref(
+    plan: TargetPlanView,
+    kind: TargetCarrier,
+    result: TypeID,
+    failures: [TypeID]
+) -> TargetTypeRef {
+    for carrier in plan.carriers {
+        if carrier.kind == kind
+            && carrier.result.index == result.index
+            && same_failures(carrier.failures, failures) =>
+            return carrier.type;
+    }
+    assert(false, "every target carrier is chosen by the global type plan");
+}
+
+const fn outcome_ref(plan: TargetPlanView, result: TypeID, failures: [TypeID]) -> TargetTypeRef =>
+    carrier_ref(plan, .Outcome, result, failures);
+
+private const fn source_void(program: CheckedProgramView) -> TypeID {
+    for index in 0..program.types.length() {
+        match program.types[index].kind {
+            .Builtin(.Void) => return { index: index },
+            _ => {},
+        }
+    }
+    assert(false, "a published program has its unit type");
+}
+
+private const fn is_void(program: CheckedProgramView, type: TypeID) -> bool =>
+    match program.types[type.index].kind {
+        .Builtin(.Void) => true,
+        _ => false
+    };
+
+// Equality support follows the completed language capability, independent of
+// which module's bodies happen to be emitted in this compilation.
+const fn enum_equalities(program: CheckedProgramView) -> Vector<bool> {
+    let model = program_type_model(program);
+    var result: Vector<bool> = [];
+    for _ in program.enums {
+        result.push(false);
+    }
+    for index in 0..program.types.length() {
+        match program.types[index].kind {
+            .Enum(enumeration) => {
+                result[enumeration] = prove(model, .Concrete({ index:index }), .Equality) == .Yes;
+            },
+            _ => {},
+        }
+    }
+    return result;
+}
+
+// Boundary signatures publish the nominal types a C++ caller can reach.
+// The ordinary layout plan remains the sole storage owner.
+const fn hosted_layouts(
+    program: CheckedProgramView,
+    boundaries: [FunctionID]
+) -> (Vector<bool>, Vector<bool>) {
+    var pending: Vector<TypeID> = [];
+    for id in boundaries {
+        let signature = function_contract(program.callables, program.functions[id.index]);
+        if nominal_boundary(program, signature.result) => pending.push(signature.result);
+        pending.append(signature.failures);
+        for parameter in signature.parameters {
+            if nominal_boundary(program, parameter.value_type) =>
+                pending.push(parameter.value_type);
+        }
+    }
+    if pending.is_empty() => return ([], []);
+
+    var records: Vector<bool> = [];
+    var enums: Vector<bool> = [];
+    for _ in program.records {
+        records.push(false);
+    }
+    for _ in program.enums {
+        enums.push(false);
+    }
+    while !pending.is_empty() {
+        let type = pending.pop();
+        match program.types[type.index].kind {
+            .Record(index) => {
+                if records[index] => continue;
+                records[index] = true;
+                for field in program.records[index].fields {
+                    pending.push(field.value_type);
+                }
+            },
+            .Enum(index) => {
+                if enums[index] => continue;
+                enums[index] = true;
+                for item in program.enums[index].cases {
+                    pending.append(item.payload);
+                }
+            },
+            .Vector(element) | .Slice(element) | .Array(element, _) | .Pointer(element, _) =>
+                pending.push(element),
+            .Tuple(elements) => pending.append(elements),
+            .Callable(signature) => {
+                pending.push(signature.result);
+                pending.append(signature.failures);
+                for parameter in signature.parameters {
+                    pending.push(parameter.value_type);
+                }
+            },
+            _ => {},
+        }
+    }
+    return (&&records, &&enums);
+}
+
+class TargetPlan {
+    names: TargetNamePlan,
+    types: TargetTypePlan,
+    native_aliases: Vector<String>,
+    archive_alias_guard: String,
+    units: Vector<usize>,
+    archive_scopes: Vector<bool>,
+    fragment_contexts: Vector<bool>,
+    signatures: Vector<TargetSignature>,
+    short_calls: Vector<bool>,
+    equality_enums: Vector<bool>,
+    hosted_records: Vector<bool>,
+    hosted_enums: Vector<bool>,
+    carriers: Vector<TargetCarrierEntry>,
+    deferred: Vector<TargetDeferredEntry>,
+    constants: TargetConstantPlan,
+    fields: Vector<Vector<String>>,
+    void_type: TargetTypeRef,
+    unit: TypeID,
+
+    private const fn carrier(
+        &self,
+        program: CheckedProgramView,
+        kind: TargetCarrier,
+        result: TypeID,
+        failures: [TypeID]
+    ) -> TargetTypeRef {
+        for carrier in self.carriers {
+            if carrier.kind == kind
+                && carrier.result.index == result.index
+                && same_failures(carrier.failures, failures) =>
+                return carrier.type;
+        }
+        var text: String = match kind {
+            .Outcome => "::carven::runtime::Outcome<",
+            .AsyncOperation => "::carven::runtime::execution::AsyncOperation<",
+            .Completion => "::carven::runtime::execution::Completion<",
+        };
+        text.append(
+            if is_void(program, result) {
+                "void"
+            } else {
+                stored_type_spelling(self.types.view(), { index: result.index })
+            }
+        );
+        for failure in failures {
+            text.append(", ");
+            text.append(stored_type_spelling(self.types.view(), { index: failure.index }));
+        }
+        text.append(">");
+        let type = self.types.add(&&text);
+        self.carriers.push({
+            kind: kind,
+            result: result,
+            failures: Vector<TypeID>::from_slice(failures),
+            type: type,
+        });
+        return type;
+    }
+
+    private const fn deferred_type(&self, type: TypeID, immutable: bool) -> void {
+        for deferred in self.deferred {
+            if deferred.value_type.index == type.index && deferred.immutable == immutable => return;
+        }
+        var value_text = String {};
+        if immutable => value_text.append("const ");
+        value_text.append(stored_type_spelling(self.types.view(), { index: type.index }));
+        let storage_text = f"::carven::runtime::DeferredResult<{value_text}>";
+        let result_text = f"typename {storage_text}::FactoryResult";
+        let result = self.types.add(&&result_text);
+        let storage = self.types.add(&&storage_text);
+        self.deferred.push({
+            value_type: type,
+            immutable: immutable,
+            type: {
+                storage: storage,
+                result: result
+            },
+        });
+    }
+
+    private const fn body_types(
+        &self,
+        program: CheckedProgramView,
+        body: CheckedBody<TypeID, Vector<TypeID>>,
+        unit: TypeID,
+    ) {
+        for region in body.regions {
+            for statement in region.statements {
+                match statement.kind {
+                    .Bind(_, value) => {
+                        let type = body.expressions[value.index].value_type;
+                        self.deferred_type(type, false);
+                        self.deferred_type(type, true);
+                    },
+                    _ => {},
+                }
+            }
+        }
+        for control in body.controls {
+            match control.kind {
+                .Try(attempt) => {
+                    self.carrier(program, .Outcome, unit, attempt.failures);
+                },
+                _ => {},
+            }
+        }
+    }
+
+    private const fn parameter(
+        &self,
+        program: CheckedProgramView,
+        id: FunctionID,
+        index: usize
+    ) -> TargetTypeRef {
+        let parameter = call_parameter(program.callables, program.functions, .Instance(id), index);
+        var text = String {};
+        let stable = parameter.access == .Read
+            && call_stable_read(program.callables, program.functions, .Instance(id), index);
+        if read_reference_parameter(program, self.types.view(), parameter, stable) {
+            text.append("const ");
+            text.append(
+                stored_type_spelling(self.types.view(), { index: parameter.value_type.index })
+            );
+            text.append("&");
+        } else if parameter.access == .Read
+            && self.types.view().adaptive_read[parameter.value_type.index]
+        {
+            text.append("::carven::runtime::ReadArg<");
+            text.append(
+                stored_type_spelling(self.types.view(), { index: parameter.value_type.index })
+            );
+            text.append(">");
+        } else {
+            if parameter.access == .Read => text.append("const ");
+            text.append(
+                stored_type_spelling(self.types.view(), { index: parameter.value_type.index })
+            );
+            if parameter.access == .Write => text.append("&");
+        }
+        return self.types.add(&&text);
+    }
+
+    private const fn native_alias(&self, type: TargetTypeRef) -> TargetTypeRef {
+        let spelling: String = stored_type_spelling(self.types.view(), type);
+        let name = f"carven_detail_type_p{encode(spelling)}";
+        let declaration = f"using {name} = {spelling};\n";
+        if !self.native_aliases.contains(declaration) {
+            if self.native_aliases.is_empty() =>
+                archive_macro_guard(&self.archive_alias_guard, "carven_detail_archive_abi");
+            self.native_aliases.push(declaration);
+            archive_macro_guard(&self.archive_alias_guard, name);
+        }
+        let qualified = f"::carven_detail_archive_abi::{name}";
+        return self.types.add(&&qualified);
+    }
+
+    const fn build(
+        owner: CheckedProgram,
+        boundaries: [FunctionID],
+        owned_scopes: [bool],
+        &&units: Vector<usize>
+    ) -> TargetPlan {
+        let program = owner.view();
+        let equality_enums = enum_equalities(program);
+        let (hosted_records, hosted_enums) = hosted_layouts(program, boundaries);
+        let names = TargetNamePlan::build_native_owners(program, owned_scopes);
+        var types = TargetTypePlan::build(program, names.view(), hosted_enums);
+        let void_spelling: String = "void";
+        let void_type = types.add(&&void_spelling);
+        let unit = source_void(program);
+        var plan = TargetPlan {
+            units: &&units,
+            names: &&names,
+            types: &&types,
+            archive_scopes: Vector<bool>::from_slice(owned_scopes),
+            constants: constant_plan(program),
+            equality_enums: &&equality_enums,
+            hosted_records: &&hosted_records,
+            hosted_enums: &&hosted_enums,
+            void_type: void_type,
+            unit: unit,
+            ...
+        };
+        // Fragments share macro state only within their emitted translation unit.
+        for _ in program.sources {
+            plan.fragment_contexts.push(false);
+        }
+        for fragment in program.cpp_source_fragments {
+            plan.fragment_contexts[fragment.source] = true;
+        }
+        for index in 0..program.records.length() {
+            let planned = plan.names.view();
+            let owner = stored_name_spelling(planned, planned.record_declarations[index]);
+            var fields = Vector<String>::with_capacity(program.records[index].fields.length());
+            for field in program.records[index].fields {
+                fields.push(member_identifier(field.name, owner));
+            }
+            plan.fields.push(&&fields);
+        }
+        for index in 0..program.functions.length() {
+            let id = FunctionID { index: index };
+            let function = program.functions[index];
+            let contract = function_contract(program.callables, function);
+            let outcome = plan.carrier(program, .Outcome, contract.result, contract.failures);
+            let asynchronous = plan.carrier(
+                program,
+                .AsyncOperation,
+                contract.result,
+                contract.failures
+            );
+            plan.carrier(program, .Completion, contract.result, contract.failures);
+            var parameters: Vector<TargetTypeRef> = [];
+            for parameter in 0..function.parameters.length() {
+                parameters.push(plan.parameter(program, id, parameter));
+            }
+            var result: TargetTypeRef = if contract.asynchronous {
+                asynchronous
+            } else if !contract.failures.is_empty() || contract.stops_test {
+                outcome
+            } else if is_void(program, contract.result) {
+                plan.void_type
+            } else {
+                { index: contract.result.index }
+            };
+            let declaration = program.declarations[program.callables[function.callable.index].definition.index];
+            match declaration.origin {
+                .Source(source) if !owned_scopes.is_empty() && owned_scopes[source.source] => {
+                    result = plan.native_alias(result);
+                    for parameter in 0..parameters.length() {
+                        parameters[parameter] = plan.native_alias(parameters[parameter]);
+                    }
+                },
+                _ => {},
+            }
+            plan.signatures.push({
+                result: result,
+                parameters: &&parameters
+            });
+            match function.body {
+                .Source(body) => {
+                    plan.short_calls.push(true);
+                    plan.body_types(program, body, unit);
+                },
+                .Native(_) => plan.short_calls.push(false),
+                .Provided(identity) => {
+                    plan.short_calls.push(false);
+                    plan.names.select_function(index, provided_runtime(identity).0);
+                },
+                .Reserved => plan.short_calls.push(true),
+            }
+        }
+
+        for scenario in program.tests {
+            plan.carrier(program, .AsyncOperation, unit, []);
+            plan.carrier(program, .Completion, unit, []);
+            plan.carrier(program, .Outcome, unit, []);
+            plan.body_types(program, scenario.body, unit);
+        }
+        return plan;
+    }
+
+    const fn view(self) -> TargetPlanView => {
+        names: self.names.view(),
+        types: self.types.view(),
+        native_aliases: self.native_aliases,
+        archive_alias_guard: self.archive_alias_guard,
+        units: self.units,
+        archive_scopes: self.archive_scopes,
+        fragment_contexts: self.fragment_contexts,
+        signatures: self.signatures,
+        short_calls: self.short_calls,
+        equality_enums: self.equality_enums,
+        hosted_records: self.hosted_records,
+        hosted_enums: self.hosted_enums,
+        carriers: self.carriers,
+        deferred: self.deferred,
+        constants: constant_view(self.constants),
+        fields: self.fields,
+        void_type: self.void_type,
+        unit: self.unit,
+    };
+}

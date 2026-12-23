@@ -1,0 +1,11 @@
+import std::json using { JSONParseError, JSONValue }
+import std::toml using { TOMLParseError, TOMLValue }
+
+private fn main(args) throw JSONParseError + TOMLParseError {
+    JSONValue::validate("{\"name\":\"alternate app\"}")?;
+    TOMLValue::validate("name = 'alternate app'")?;
+    println("alternate app");
+    for argument in args {
+        println(f"[{argument}]");
+    }
+}

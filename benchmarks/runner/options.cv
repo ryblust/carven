@@ -1,0 +1,191 @@
+import .support using BenchmarkError;
+import std::core using NumberParseError;
+import std::utf using { split_once_char, starts_with }
+
+const product_usage = "[--work DIR] [--carven PROGRAM] [--sdk DIR] [--cxx PROGRAM] [--rustc PROGRAM] [--swiftc PROGRAM] [--go PROGRAM] [--stringzilla DIR] [--cargo PROGRAM] [--cargo-cache DIR] [--glaze DIR] [--async-simple DIR] [--python PROGRAM] [--prepare-only|--measure-only] [--output FILE] [--cases CASE...] [--rounds N] [--minimum-ms N]";
+
+const all_cases: [str] = [
+    "count_digits_33",
+    "count_digits_65536",
+    "count_floats_4099",
+    "match_bytes_1024",
+    "sync",
+    "ready",
+    "yield",
+    "stored",
+    "stored_yield",
+    "join2_ready",
+    "join2_yield",
+    "events_32_valid",
+    "events_32_trailing",
+    "events_32_dom",
+    "events_32_tree",
+];
+
+private const text_cases: [str] = [
+    "text_find_short",
+    "text_find_sparse",
+    "text_find_dense",
+    "text_find_missing",
+    "text_short",
+    "text_short_pair",
+    "text_qualified",
+    "text_descriptor"
+];
+
+const fn search_cases() -> [str] => text_cases.slice(0, 4);
+
+const fn product_cases(suite: str) -> [str] =>
+    match suite {
+        "simd" => all_cases.slice(0, 3),
+        "control" => all_cases.slice(3, 4),
+        "async" => all_cases.slice(4, 11),
+        "json" => all_cases.slice(11, 15),
+        "text" => text_cases,
+        "runtime" => all_cases,
+        _ => [],
+    };
+
+const fn selected(cases: [String], suite: str) -> bool =>
+    intersects(cases, product_cases(suite));
+
+const fn searches(cases: [String]) -> bool => intersects(cases, search_cases());
+
+private const fn intersects(cases: [String], candidates: [str]) -> bool {
+    for name in candidates {
+        if cases.contains(name) => return true;
+    }
+    return false;
+}
+
+enum ProductMode {
+    Compare,
+    Prepare,
+    Measure,
+}
+
+struct ProductOptions {
+    work: String,
+    output: String,
+    carven: String,
+    sdk: String,
+    cxx: String,
+    rustc: String,
+    swiftc: String,
+    go: String,
+    stringzilla: String,
+    cargo: String,
+    cargo_cache: String,
+    glaze: String,
+    async_simple: String,
+    python: String,
+    mode: ProductMode,
+    cases: Vector<String>,
+    rounds: usize,
+    minimum_ms: u64,
+}
+
+private const fn positive(name: str, value: str) -> u64 throw BenchmarkError {
+    try {
+        let number = u64::parse(value)?;
+        if number != 0 => return number;
+    } catch {
+        NumberParseError(_) => {},
+    }
+    throw .Failed(f"{name} requires a positive integer");
+}
+
+private const fn push_case(
+    &cases: Vector<String>,
+    allowed: [str],
+    value: str
+) throw BenchmarkError {
+    if !allowed.contains(value) =>
+        throw .Failed(f"product case '{value}' is outside the selected suite");
+    cases.push(value);
+}
+
+const fn parse_products(args: [String], suite: str) -> ProductOptions throw BenchmarkError {
+    let allowed = product_cases(suite);
+    if allowed.is_empty() => throw .Failed(f"unknown product suite '{suite}'");
+    var options = ProductOptions {
+        carven: "carven",
+        rustc: "rustc",
+        cargo: "cargo",
+        rounds: 16,
+        minimum_ms: 30,
+        ...
+    };
+    var index = 0usize;
+    while index < args.length() {
+        let argument = args[index].as_str();
+        index += 1;
+        let option = split_once_char(argument, '=');
+        let name = option.before;
+        if name == "--prepare-only" || name == "--measure-only" {
+            if option.found || options.mode != .Compare =>
+                throw .Failed("choose at most one of --prepare-only and --measure-only");
+            options.mode = if name == "--prepare-only" { .Prepare } else { .Measure };
+            continue;
+        }
+        if name == "--cases" {
+            options.cases = [];
+            if option.found => push_case(&options.cases, allowed, option.after)?;
+            while index < args.length() && !starts_with(args[index], "-") {
+                push_case(&options.cases, allowed, args[index])?;
+                index += 1;
+            }
+            if options.cases.is_empty() => throw .Failed("--cases requires one or more case names");
+            continue;
+        }
+        let value: str = if option.found {
+            option.after
+        } else {
+            if index == args.length() || starts_with(args[index], "--") =>
+                throw .Failed(f"{name} requires a value");
+            index += 1;
+            args[index - 1].as_str()
+        };
+        match name {
+            "--carven" => { options.carven = value; },
+            "--sdk" => { options.sdk = value; },
+            "--cxx" => { options.cxx = value; },
+            "--rustc" => { options.rustc = value; },
+            "--swiftc" => { options.swiftc = value; },
+            "--go" => { options.go = value; },
+            "--stringzilla" => { options.stringzilla = value; },
+            "--cargo" => { options.cargo = value; },
+            "--cargo-cache" => { options.cargo_cache = value; },
+            "--glaze" => { options.glaze = value; },
+            "--async-simple" => { options.async_simple = value; },
+            "--python" => { options.python = value; },
+            "--work" => { options.work = value; },
+            "--output" => { options.output = value; },
+            "--rounds" => {
+                let rounds = positive(name, value)?;
+                if rounds > (~0usize) as u64 => throw .Failed("--rounds must fit in usize");
+                options.rounds = rounds as usize;
+            },
+            "--minimum-ms" => {
+                let milliseconds = positive(name, value)?;
+                if milliseconds > (~0u64) / 1000000 => throw .Failed("--minimum-ms is too large");
+                options.minimum_ms = milliseconds;
+            },
+            _ => throw .Failed(f"unknown product option '{name}'"),
+        }
+    }
+    if options.cases.is_empty() && options.mode != .Measure {
+        for name in allowed {
+            options.cases.push(name);
+        }
+    }
+    let search = options.mode != .Measure && searches(options.cases);
+    if !search && (!options.go.is_empty() || !options.stringzilla.is_empty()) =>
+        throw .Failed("--go and --stringzilla require preparing a text search case");
+    if !search
+        && !options.swiftc.is_empty()
+        && (options.mode == .Measure
+            || !(selected(options.cases, "simd") || selected(options.cases, "control"))) =>
+        throw .Failed("--swiftc requires preparing a SIMD, control or text search case");
+    return options;
+}

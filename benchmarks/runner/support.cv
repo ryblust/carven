@@ -1,0 +1,194 @@
+import std::collections using ByteDigest;
+import std::compiler.installation using { ToolchainLayoutError, bundled_cxx, root }
+import std::fs using { FileError, files, join, read_bytes, read_text, status, write_text }
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::meta using active_case;
+import std::process using {
+    ProcessError,
+    RunOptions,
+    environment,
+    find_executable,
+    operating_system,
+    run_with,
+}
+import std::time using { TimePoint, TimeRangeError }
+import std::utf using { EmptySeparator, contains }
+
+enum BenchmarkError {
+    Usage,
+    Failed(String),
+    Process(String, ProcessError),
+    SDK(ToolchainLayoutError),
+    Time(String, TimeRangeError),
+    Edit(String, EmptySeparator),
+    ParseEvidence(String, JSONParseError),
+    Evidence(String, JSONValueError),
+}
+
+const fn parse_evidence(path: str, text: str) -> JSONValue throw BenchmarkError =>
+    try {
+        JSONValue::parse(text)?
+    } catch {
+        JSONParseError(error) => throw .ParseEvidence(path, error),
+    };
+
+fn read_evidence(path: str) -> JSONValue throw FileError + BenchmarkError =>
+    parse_evidence(path, read_text(path)?)?;
+
+fn elapsed_ns(start: TimePoint, action: str) -> i64 throw BenchmarkError =>
+    try {
+        start.elapsed()?.nanoseconds
+    } catch {
+        TimeRangeError(error) => throw .Time(action, error),
+    };
+
+const fn digest_bytes(bytes: [u8]) -> String {
+    var value = ByteDigest::new();
+    value.update(bytes);
+    let (first, second) = value.value();
+    return f"{first:016x}{second:016x}";
+}
+
+fn digest(path: str) -> String throw FileError => digest_bytes(read_bytes(path)?);
+
+fn tree_digest(directory: str, excluded_root: str) -> String throw FileError {
+    var value = ByteDigest::new();
+    for path in files({
+        root: directory,
+        recursive: true,
+        excluded_root: excluded_root
+    })? {
+        let relative = str::from_utf8_unchecked(
+            path.bytes.slice(directory.byte_length(), path.byte_length())
+        );
+        value.update(f"{relative.byte_length()}:{relative}:{digest(path)?}\n".bytes);
+    }
+    let (first, second) = value.value();
+    return f"{first:016x}{second:016x}";
+}
+
+fn executable(name: str) -> String throw BenchmarkError =>
+    try {
+        find_executable(name)?
+    } catch {
+        ProcessError(error) => throw .Process(f"find executable {name}", error),
+    };
+
+fn native_driver(program: str) -> String throw FileError + BenchmarkError =>
+    try {
+        bundled_cxx(program)?
+    } catch {
+        ToolchainLayoutError(error) => throw BenchmarkError::SDK(error),
+    };
+
+fn setting(name: str) -> String throw BenchmarkError =>
+    try {
+        environment(name)?
+    } catch {
+        ProcessError(error) => throw .Process(f"read environment variable {name}", error),
+    };
+
+fn launch(program: str, args: [String], options: RunOptions) -> i32 throw BenchmarkError =>
+    try {
+        run_with(program, args, options)?
+    } catch {
+        ProcessError(error) => throw .Process(f"run {program}, output {options.stdout}", error),
+    };
+
+fn launch_logged(
+    program: str,
+    args: [String],
+    directory: str,
+    log: str
+) -> i32 throw BenchmarkError =>
+    launch(
+        program,
+        args,
+        {
+            directory: directory,
+            stdout: log,
+            stderr: f"{log}.stderr"
+        }
+    )?;
+
+fn identify(
+    suite: str,
+    compiler: str,
+    source: str,
+    workspace: str,
+    output: str,
+    command: str,
+    profile: str
+) throw FileError + BenchmarkError {
+    let sdk = try {
+        root(compiler)?
+    } catch {
+        ToolchainLayoutError(error) => throw BenchmarkError::SDK(error),
+    };
+    let path = join(output, "identity.json");
+    try {
+        var identity = JSONValue::object();
+        identity.set("suite", JSONValue::string(suite))?;
+        identity.set("compiler", JSONValue::string(compiler))?;
+        identity.set("compiler_digest", JSONValue::string(digest(compiler)?))?;
+        identity.set("sdk", JSONValue::string(sdk))?;
+        identity.set(
+            "sdk_digest",
+            JSONValue::string(tree_digest(join(sdk, "crafts/carven"), "")?)
+        )?;
+        identity.set(
+            "source_digest",
+            JSONValue::string(tree_digest(source, join(source, "build"))?)
+        )?;
+        let build_plan = join(workspace, "build.cv");
+        if status(build_plan)? == .File =>
+            identity.set("build_plan_digest", JSONValue::string(digest(build_plan)?))?;
+        identity.set("digest_algorithm", JSONValue::string("Carven ByteDigest"))?;
+        identity.set("profile", JSONValue::string(profile))?;
+        identity.set("workspace", JSONValue::string(workspace))?;
+        identity.set("command", JSONValue::string(command))?;
+        var settings = JSONValue::object();
+        for name in [
+            "SDKROOT",
+            "MACOSX_DEPLOYMENT_TARGET",
+            "CPATH",
+            "CPLUS_INCLUDE_PATH",
+            "LIBRARY_PATH",
+            "CCC_OVERRIDE_OPTIONS",
+            "DEVELOPER_DIR"
+        ] {
+            settings.set(name, JSONValue::string(setting(name)?))?;
+        }
+        identity.set("environment", &&settings)?;
+        identity.set("os", JSONValue::string(active_case(operating_system()).name))?;
+        let cxx = native_driver(compiler)?;
+        identity.set("cxx", JSONValue::string(cxx))?;
+        identity.set("cxx_source", JSONValue::string("bundled-xclang"))?;
+        let cxx_version = join(output, "cxx-version.txt");
+        launch(
+            cxx,
+            ["--version"],
+            {
+                stdout: cxx_version,
+                ...
+            }
+        )?;
+        identity.set("cxx_version", JSONValue::string(read_text(cxx_version)?))?;
+        identity.set("cxx_digest", JSONValue::string(digest(cxx)?))?;
+        write_text(path, identity.to_json()?)?;
+    } catch {
+        JSONValueError(error) => throw BenchmarkError::Evidence(path, error),
+    }
+}
+
+fn expect_rejection(
+    compiler: str,
+    args: [String],
+    workspace: str,
+    log: str,
+    message: str
+) throw FileError + BenchmarkError {
+    let code = launch_logged(compiler, args, workspace, log)?;
+    if code == 0 || message.is_empty() || !contains(read_text(f"{log}.stderr")?, message) =>
+        throw BenchmarkError::Failed(f"expected diagnosis in {log}.stderr");
+}

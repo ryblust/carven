@@ -1,0 +1,255 @@
+import semantic.program.model using {
+    CallableID,
+    CheckedBody,
+    CheckedCatchAlternative,
+    CheckedCatchArm,
+    CheckedControlKind,
+    CheckedExpressionKind,
+    FailureRequirement,
+}
+import semantic.type.forms using { FailureRef, TypeForms, TypeFormView, TypeRef }
+import semantic.type.graph using {
+    RecipeDependencies,
+    RecipeWalk,
+    Substitution,
+    substitute,
+    substitute_failures
+}
+
+const fn append_callables(&result: Vector<CallableID>, source: [CallableID]) {
+    for callable in source {
+        var found = false;
+        for prior in result {
+            if prior.index == callable.index => found = true;
+        }
+        if !found => result.push(callable);
+    }
+}
+
+const fn body_callables(
+    forms: TypeFormView,
+    body: CheckedBody<TypeRef, Vector<FailureRef>>
+) -> RecipeDependencies {
+    var walk = RecipeWalk::new();
+    for binding in body.bindings {
+        walk.add_type(forms, binding.value_type);
+    }
+    for expression in body.expressions {
+        walk.add_type(forms, expression.value_type);
+        walk.add_failures(forms, expression.pending);
+        match expression.kind {
+            .ClosureView(.Source(callable), _, _)
+                | .FunctionValue(.Source(callable))
+                | .Call(.Source(callable), _) => walk.add_callable(callable),
+            .Metadata(.Type(query)) => walk.add_type(forms, query.subject),
+            _ => {},
+        }
+    }
+    for pattern in body.patterns {
+        walk.add_type(forms, pattern.value_type);
+    }
+    for control in body.controls {
+        match control.kind {
+            .Try(form) => {
+                walk.add_failures(forms, form.failures);
+                walk.add_failures(forms, form.remaining);
+                for arm in form.arms {
+                    walk.add_failures(forms, arm.accepted);
+                    for alternative in arm.alternatives {
+                        match alternative.kind {
+                            .Typed(type, _) => walk.add_type(forms, type),
+                            .Wildcard => {},
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    for query in body.coverage {
+        walk.add_type(forms, query.value_type);
+    }
+    for constraint in body.constraints {
+        walk.add_type(forms, constraint.expected);
+    }
+    for constraint in body.failure_constraints {
+        match constraint.requirement {
+            .Subset(references) => walk.add_failures(forms, references),
+            .Empty | .Nonempty => {},
+        }
+    }
+    return walk.finish();
+}
+
+const fn substitute_callable(substitution: Substitution, callable: CallableID) -> CallableID {
+    for replacement in substitution.callables {
+        if replacement.source.index == callable.index => return replacement.target;
+    }
+    return callable;
+}
+
+const fn substitute_failure_refs(
+    &forms: TypeForms,
+    references: [FailureRef],
+    substitution: Substitution
+) -> Vector<FailureRef> {
+    var result: Vector<FailureRef> = [];
+    for reference in references {
+        result.push(substitute_failures(&forms, reference, substitution));
+    }
+    return result;
+}
+
+private const fn expression_kind(
+    &forms: TypeForms,
+    source: CheckedExpressionKind,
+    substitution: Substitution
+) -> CheckedExpressionKind =>
+    match source {
+        .Metadata(.Type(query)) => .Metadata(
+            .Type({
+                subject: substitute(&forms, query.subject, substitution),
+                source: query.source,
+                expansion: query.expansion,
+                use: query.use,
+            })
+        ),
+        .ClosureView(.Source(callable), value, stateless) => .ClosureView(
+            .Source(substitute_callable(substitution, callable)),
+            value,
+            stateless
+        ),
+        .FunctionValue(.Source(callable)) => .FunctionValue(
+            .Source(substitute_callable(substitution, callable))
+        ),
+        .Call(.Source(callable), arguments) => .Call(
+            .Source(substitute_callable(substitution, callable)),
+            arguments
+        ),
+        .ClosureView(.Instance(_), _, _)
+            | .FunctionValue(.Instance(_))
+            | .Call(.Instance(_), _) => {
+            assert(false, "a source product retains callable applications");
+        },
+        _ => source,
+    };
+
+private const fn control_kind(
+    &forms: TypeForms,
+    source: CheckedControlKind<TypeRef, Vector<FailureRef>>,
+    substitution: Substitution
+) -> CheckedControlKind<TypeRef, Vector<FailureRef>> =>
+    match source {
+        .If(_, _) | .Match(_, _) | .Region(_) => source,
+        .Try(form) => {
+            var arms: Vector<CheckedCatchArm<TypeRef, Vector<FailureRef>>> = [];
+            for arm in form.arms {
+                var alternatives: Vector<CheckedCatchAlternative<TypeRef>> = [];
+                for alternative in arm.alternatives {
+                    alternatives.push({
+                        span: alternative.span,
+                        kind: match alternative.kind {
+                            .Wildcard => .Wildcard,
+                            .Typed(type, pattern) => .Typed(
+                                substitute(&forms, type, substitution),
+                                pattern
+                            ),
+                        },
+                    });
+                }
+                arms.push({
+                    id: arm.id,
+                    accepted: substitute_failure_refs(&forms, arm.accepted, substitution),
+                    alternatives: &&alternatives,
+                    guard: arm.guard,
+                    body: arm.body,
+                });
+            }
+            .Try({
+                body: form.body,
+                failures: substitute_failure_refs(&forms, form.failures, substitution),
+                arms: &&arms,
+                remaining: substitute_failure_refs(&forms, form.remaining, substitution),
+            })
+        },
+    };
+
+private const fn failure_requirement(
+    &forms: TypeForms,
+    source: FailureRequirement<Vector<FailureRef>>,
+    substitution: Substitution
+) -> FailureRequirement<Vector<FailureRef>> =>
+    match source {
+        .Empty | .Nonempty => source,
+        .Subset(references) => .Subset(substitute_failure_refs(&forms, references, substitution)),
+    };
+
+// Value, binding and control IDs stay in the definition's local domain. Only
+// semantic types, failure terms and bound callable applications are replaced.
+const fn substitute_body(
+    &forms: TypeForms,
+    source: CheckedBody<TypeRef, Vector<FailureRef>>,
+    substitution: Substitution
+) -> CheckedBody<TypeRef, Vector<FailureRef>> {
+    var result = source;
+    for index in 0..source.bindings.length() {
+        result.bindings[index].value_type = substitute(
+            &forms,
+            source.bindings[index].value_type,
+            substitution
+        );
+    }
+    for index in 0..source.expressions.length() {
+        result.expressions[index].kind = expression_kind(
+            &forms,
+            source.expressions[index].kind,
+            substitution
+        );
+        result.expressions[index].value_type = substitute(
+            &forms,
+            source.expressions[index].value_type,
+            substitution
+        );
+        result.expressions[index].pending = substitute_failure_refs(
+            &forms,
+            source.expressions[index].pending,
+            substitution
+        );
+    }
+    for index in 0..source.patterns.length() {
+        result.patterns[index].value_type = substitute(
+            &forms,
+            source.patterns[index].value_type,
+            substitution
+        );
+    }
+    for index in 0..source.controls.length() {
+        result.controls[index].kind = control_kind(
+            &forms,
+            source.controls[index].kind,
+            substitution
+        );
+    }
+    for index in 0..source.coverage.length() {
+        result.coverage[index].value_type = substitute(
+            &forms,
+            source.coverage[index].value_type,
+            substitution
+        );
+    }
+    for index in 0..source.constraints.length() {
+        result.constraints[index].expected = substitute(
+            &forms,
+            source.constraints[index].expected,
+            substitution
+        );
+    }
+    for index in 0..source.failure_constraints.length() {
+        result.failure_constraints[index].requirement = failure_requirement(
+            &forms,
+            source.failure_constraints[index].requirement,
+            substitution
+        );
+    }
+    return result;
+}

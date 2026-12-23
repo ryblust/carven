@@ -1,0 +1,365 @@
+import .model using { CheckedProgramView, DeclID, FunctionID }
+import evaluation.operation.integer using convert;
+import evaluation.value.real using { real32_bits, real_bits }
+import evaluation.value.storage using {
+    ObjectID,
+    value_bits,
+    value_byte_at,
+    value_element,
+    value_length,
+    value_real,
+    value_real32,
+    value_truth,
+    dense_values,
+}
+import semantic.callable.contracts using function_contract;
+import semantic.type.canonical using { CppName, CppQuery, TypeArgument, TypeID, integer_info }
+import semantic.type.forms using nominal_instance;
+import semantic.type.graph using closed_arguments;
+import std::core using swap;
+import std::meta using active_case;
+import std::order using lexical_less;
+
+const fn insert_unique_key(&values: Vector<String>, &&value: String) {
+    if values.contains(value) => return;
+    values.push(&&value);
+    var index = values.length() - 1;
+    while index != 0 && lexical_less(values[index], values[index - 1]) {
+        swap(&values[index], &values[index - 1]);
+        index -= 1;
+    }
+}
+
+private class KeyWriter {
+    program: CheckedProgramView,
+    text: String,
+
+    const fn new(program: CheckedProgramView) -> KeyWriter => {
+        program: program,
+        ...
+    };
+
+    private const fn atom(&self, value: str) -> void {
+        self.text.append_format(f"{value.byte_length()}:");
+        self.text.append(value);
+    }
+
+    private const fn declaration(&self, id: DeclID) -> void {
+        let declaration = self.program.declarations[id.index];
+        self.atom(declaration.module);
+        match declaration.scope {
+            .Module => self.atom("module"),
+            .Associated(owner) | .Receiver(owner) => {
+                self.atom(
+                    match declaration.scope {
+                        .Associated(_) => "associated",
+                        _ => "receiver",
+                    }
+                );
+                self.declaration(owner);
+            },
+        }
+        self.atom(declaration.name);
+    }
+
+    private const fn failure_types(&self, types: [TypeID]) -> void {
+        var keys: Vector<String> = [];
+        for type in types {
+            var writer = KeyWriter::new(self.program);
+            writer.type(type);
+            let key = (&&writer).text;
+            insert_unique_key(&keys, &&key);
+        }
+        self.atom("failures");
+        for key in keys {
+            self.atom(key);
+        }
+        self.atom("end");
+    }
+
+    private const fn arguments(&self, arguments: [TypeArgument]) -> void {
+        for argument in arguments {
+            match argument {
+                .Type(type) => self.type(type),
+                .Failures(failures) => self.failure_types(failures),
+            }
+        }
+        self.atom("end");
+    }
+
+    private const fn nominal(&self, id: TypeID, declaration: DeclID) -> void {
+        self.atom("nominal");
+        self.declaration(declaration);
+        let instance = nominal_instance(self.program.type_forms, id);
+        if instance != nullptr {
+            for argument in closed_arguments(self.program.type_forms, instance->application) {
+                match argument {
+                    .Type(type) => self.type(type),
+                    .Failures(failures) => self.failure_types(failures),
+                }
+            }
+        }
+        self.atom("end");
+    }
+
+    private const fn native_name(&self, name: CppName<TypeID>) -> void {
+        match name.scope {
+            .Global => self.atom("global"),
+            .Module(module) => {
+                self.atom(self.program.sources[module].module);
+                for path in self.program.cpp_namespaces[module] {
+                    self.atom(path);
+                }
+            },
+        }
+        for part in name.parts {
+            self.atom(part.name);
+            for argument in part.arguments {
+                self.type(argument);
+            }
+            self.atom("end");
+        }
+        self.atom("end");
+    }
+
+    private const fn query(&self, query: CppQuery<TypeID>) -> void {
+        match query.operation {
+            .Name(name) => {
+                self.atom("name");
+                self.native_name(name);
+            },
+            .Call(name) => {
+                self.atom("call");
+                self.native_name(name);
+            },
+            .Construct(name) => {
+                self.atom("construct");
+                self.native_name(name);
+            },
+            .Invoke => self.atom("invoke"),
+            .Index => self.atom("index"),
+            .Member(name) => {
+                self.atom("member");
+                self.atom(name);
+            },
+            .Method(name) => {
+                self.atom("method");
+                self.atom(name);
+            },
+        }
+        for operand in query.operands {
+            self.atom(active_case(operand.access).name);
+            self.type(operand.value_type);
+        }
+        self.atom("end");
+    }
+
+    private const fn type(&self, id: TypeID) -> void {
+        match self.program.types[id.index].kind {
+            .Builtin(kind) => {
+                self.atom("builtin");
+                self.atom(active_case(kind).name);
+            },
+            .Pointer(target, access) => {
+                self.atom("pointer");
+                self.atom(active_case(access).name);
+                self.type(target);
+            },
+            .Vector(element) => {
+                self.atom("vector");
+                self.type(element);
+            },
+            .Slice(element) => {
+                self.atom("slice");
+                self.type(element);
+            },
+            .Array(element, extent) => {
+                self.atom("array");
+                self.atom(f"{extent}");
+                self.type(element);
+            },
+            .Range(element) => {
+                self.atom("range");
+                self.type(element);
+            },
+            .Tuple(elements) => {
+                self.atom("tuple");
+                for element in elements {
+                    self.type(element);
+                }
+                self.atom("end");
+            },
+            .Operation(result, failures) => {
+                self.atom("operation");
+                self.type(result);
+                self.failure_types(failures);
+            },
+            .Callable(signature) => {
+                self.atom("callable");
+                for parameter in signature.parameters {
+                    self.atom(active_case(parameter.stage).name);
+                    self.atom(active_case(parameter.access).name);
+                    self.type(parameter.value_type);
+                }
+                self.atom("end");
+                self.type(signature.result);
+                self.failure_types(signature.failures);
+            },
+            .Record(record) => self.nominal(id, self.program.records[record].declaration),
+            .Enum(enumeration) => self.nominal(id, self.program.enums[enumeration].declaration),
+            .CppNamed(name) => {
+                self.atom("native");
+                self.native_name(name);
+            },
+            .CppQuery(query) => {
+                self.atom("query");
+                self.query(query);
+            },
+        }
+    }
+
+    // The readable name has already encoded the complete root type. Its
+    // schema and each selected case determine all nested element types.
+    const fn value(&self, id: ObjectID, const typed: bool) -> void {
+        let values = self.program.constants.values();
+        let type = values[id.index].value_type;
+        if typed => self.type(type);
+        match self.program.types[type.index].kind {
+            .Builtin(kind) => {
+                let info = integer_info(kind);
+                if info.width != 0 {
+                    self.atom(f"{convert(value_bits(dense_values(values), id), info, info)}");
+                } else {
+                    match kind {
+                        .Bool => self.atom(
+                            if value_truth(dense_values(values), id) { "true" } else { "false" }
+                        ),
+                        .F32 => self.atom(f"{real32_bits(value_real32(dense_values(values), id))}"),
+                        .F64 => self.atom(f"{real_bits(value_real(dense_values(values), id))}"),
+                        .Char => match values[id.index].kind {
+                            .Character(character) => self.atom(f"{character as u32}"),
+                            _ => assert(false, "a character key has a checked value"),
+                        },
+                        .Str | .StrCharsView => {
+                            self.atom(f"{value_length(dense_values(values), id)}");
+                            for index in 0..value_length(dense_values(values), id) {
+                                self.atom(f"{value_byte_at(dense_values(values), id, index)}");
+                            }
+                        },
+                        .Void => self.atom("unit"),
+                        _ => assert(false, "static instance keys have admitted scalar types"),
+                    }
+                }
+            },
+            .Pointer(_, _) => {
+                match values[id.index].kind {
+                    .Pointer(.Null) => self.atom("null"),
+                    _ => assert(false, "a frozen pointer key is null"),
+                }
+            },
+            .Slice(element) | .Array(element, _) => {
+                let bytes = match self.program.types[element.index].kind {
+                    .Builtin(.U8) => true,
+                    _ => false,
+                };
+                self.atom(f"{value_length(dense_values(values), id)}");
+                for index in 0..value_length(dense_values(values), id) {
+                    if bytes => self.atom(f"{value_byte_at(dense_values(values), id, index)}");
+                    else => self.value(value_element(dense_values(values), id, index), typed);
+                }
+            },
+            .Tuple(_) | .Record(_) | .Enum(_) => {
+                match values[id.index].kind {
+                    .Enum(selected, _) => {
+                        let enumeration = match self.program.types[type.index].kind {
+                            .Enum(index) => index,
+                            _ => {
+                                assert(false, "an enum value has its nominal type");
+                            },
+                        };
+                        self.atom(self.program.enums[enumeration].cases[selected].name);
+                    },
+                    _ => {},
+                }
+                self.atom(f"{value_length(dense_values(values), id)}");
+                for index in 0..value_length(dense_values(values), id) {
+                    self.value(value_element(dense_values(values), id, index), typed);
+                }
+            },
+            .Callable(_) => match values[id.index].kind {
+                .Callable(.Function(.Source(target))) => {
+                    self.declaration(self.program.callables[target.index].definition);
+                },
+                .Callable(.Function(.Instance(fnid))) => self.function(fnid),
+                _ => assert(false, "a static argument names a source function"),
+            },
+            _ => assert(false, "only admitted static values form an instance identity"),
+        }
+    }
+
+    const fn finish(&&self) -> String => (&&self).text;
+
+    const fn function(&self, id: FunctionID) -> void {
+        let function = self.program.functions[id.index];
+        self.declaration(self.program.callables[function.callable.index].definition);
+        match function.application {
+            .Module(arguments) => {
+                self.atom("module");
+                self.arguments(arguments);
+            },
+            .Type(owner, arguments) => {
+                self.type(owner);
+                self.arguments(arguments);
+            },
+            .Unformed => assert(false, "function names consume a closed execution identity"),
+        }
+        for root in self.program.instance_arguments[id.index] {
+            self.value(self.program.constants.roots()[root.index], true);
+        }
+    }
+
+    const fn signature(&self, id: FunctionID) {
+        let function = addressof(self.program.functions[id.index]);
+        let head = addressof(self.program.callables[function->callable.index]);
+        let declaration = addressof(self.program.declarations[head->definition.index]);
+        let view = function_contract(self.program.callables, *function);
+        self.atom(active_case(declaration->visibility).name);
+        self.atom(f"{view.constant} {view.asynchronous} {view.failure_explicit}");
+        for parameter in view.parameters {
+            self.atom(active_case(parameter.stage).name);
+            self.atom(active_case(parameter.access).name);
+            self.type(parameter.value_type);
+        }
+        self.atom("end");
+        self.type(view.result);
+        self.failure_types(view.failures);
+    }
+
+    const fn type_key(program: CheckedProgramView, id: TypeID) -> String {
+        var writer = KeyWriter::new(program);
+        writer.type(id);
+        return (&&writer).text;
+    }
+}
+
+const fn type_identity(program: CheckedProgramView, id: TypeID) -> String =>
+    KeyWriter::type_key(program, id);
+
+// The internal declarator already spells the static argument's type.
+const fn static_payload(program: CheckedProgramView, id: ObjectID) -> String {
+    var key = KeyWriter::new(program);
+    key.value(id, false);
+    return key.finish();
+}
+
+const fn function_identity(program: CheckedProgramView, id: FunctionID) -> String {
+    var key = KeyWriter::new(program);
+    key.function(id);
+    return key.finish();
+}
+
+const fn signature_identity(program: CheckedProgramView, id: FunctionID) -> String {
+    var key = KeyWriter::new(program);
+    key.signature(id);
+    return key.finish();
+}

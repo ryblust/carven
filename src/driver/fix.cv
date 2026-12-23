@@ -1,0 +1,124 @@
+import .model using DriverError;
+import compilation.report using CompilationFailure;
+import evaluation.native.model using execution_input;
+import frontend.lexing.concrete using ConcreteTokens;
+import lint.project using { entry_source, inspect_lint }
+import project.load using { load_project_from, load_project_concrete_from, toolchain }
+import project.model using { Compilation, LoadError }
+import semantic.program.product using Analysis;
+import source.order using later_first;
+import source.rewrite using SourceEdit;
+import std::fs using { FileError, write_bytes_atomic }
+import std::simd.bytes using equal_bytes;
+import "../evaluation/native/value.hpp" using carven::evaluation::native;
+
+private const fn entry_edits(analysis: Analysis, source: usize) -> Vector<SourceEdit> {
+    var result: Vector<SourceEdit> = [];
+    for finding in analysis.warnings {
+        if finding.source == source => result.append(finding.edits);
+    }
+    return result;
+}
+
+private const fn apply_edits(bytes: [u8], edits: [SourceEdit]) -> Vector<u8> throw DriverError {
+    var starts: Vector<u32> = [];
+    for edit in edits {
+        starts.push(edit.span.start);
+    }
+    let order = later_first(starts);
+    var result: Vector<u8> = [];
+    var cursor = 0usize;
+    for index in order {
+        let edit = edits[index];
+        let start = edit.span.start as usize;
+        let end = edit.span.end as usize;
+        if start < cursor || end < start || end > bytes.length() =>
+            throw .Product("source edits overlap or fall outside the checked source");
+        result.append(bytes.slice(cursor, start));
+        result.append(edit.replacement.bytes);
+        cursor = end;
+    }
+    result.append(bytes.slice(cursor, bytes.length()));
+    return result;
+}
+
+// Compare resolved modules as well as bytes so a new file shadowing a dependency
+// invalidates the preview even if the previously selected file still exists.
+private const fn same_inputs(left: Compilation, right: Compilation, changed: usize) -> bool {
+    if left.entry != right.entry || left.modules.length() != right.modules.length() => return false;
+    for index in 0..left.modules.length() {
+        let a = addressof(left.modules[index]);
+        let b = addressof(right.modules[index]);
+        if a->name != b->name || a->source.path != b->source.path => return false;
+        if index != changed && !equal_bytes(a->source.bytes, b->source.bytes) => return false;
+    }
+    return true;
+}
+
+const fn fix_source(
+    path: str,
+    dry_run: bool
+) throw LoadError + CompilationFailure + FileError + DriverError {
+    let sdk = toolchain()?;
+    var concrete = ConcreteTokens {};
+    let project = load_project_concrete_from(path, ".", sdk, [], &concrete)?;
+    let source = entry_source(project);
+    let original = addressof(project.modules[source].source);
+    // Both checks can repeat pure bindings, but neither may observe or change the host.
+    let input = execution_input(
+        1000000,
+        .Linked(native::standard_catalog(native::CatalogMode::NoEnvironment))
+    );
+    let edits = entry_edits(inspect_lint(project, input, concrete)?, source);
+    if edits.is_empty() {
+        if dry_run => print(str::from_utf8_unchecked(original->bytes));
+        return;
+    }
+
+    let bytes = apply_edits(original->bytes, edits)?;
+    var preview_concrete = ConcreteTokens {};
+    let preview = load_project_concrete_from(
+        path,
+        ".",
+        sdk,
+        [
+            {
+                path: original->path,
+                bytes: bytes
+            }
+        ],
+        &preview_concrete
+    )?;
+    if !same_inputs(project, preview, source)
+        || !equal_bytes(preview.modules[source].source.bytes, bytes) =>
+        throw DriverError::Product("source inputs changed while preparing the rewrite");
+    if !entry_edits(inspect_lint(preview, input, preview_concrete)?, source).is_empty() =>
+        throw DriverError::Product("the rewrite did not resolve all proposed edits");
+
+    if dry_run {
+        print(str::from_utf8_unchecked(bytes));
+    } else {
+        let current = load_project_from(path, ".", sdk, [])?;
+        if !same_inputs(project, current, project.modules.length()) =>
+            throw DriverError::Product("source inputs changed before the rewrite could be saved");
+        write_bytes_atomic(original->path, bytes)?;
+    }
+}
+
+const test "Fix: later insertions precede replacements at the same offset" {
+    let edits: [SourceEdit; 2] = [{ { 1, 2 }, "R" }, { { 1, 1 }, "I" }];
+    try {
+        check(equal_bytes(apply_edits("ab".bytes, edits)?, "aIR".bytes));
+        let inserts: [SourceEdit; 2] = [{ { 1, 1 }, "I" }, { { 1, 1 }, "J" }];
+        check(equal_bytes(apply_edits("ab".bytes, inserts)?, "aJIb".bytes));
+    } catch {
+        DriverError(_) => fail("insertion should be applied first"),
+    }
+    try {
+        let _ = apply_edits("ab".bytes, [edits[1], edits[0]])?;
+        fail("a replacement already consumed this byte");
+    } catch {
+        DriverError(.Product(_)) => {},
+        DriverError(_) => fail("expected overlapping edits"),
+    }
+}

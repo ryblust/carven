@@ -1,0 +1,7 @@
+import .kinds using { First as Selected, make }
+
+fn stable() -> i32 {
+    let value: Selected = make();
+    value;
+    return 17;
+}

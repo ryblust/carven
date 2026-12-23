@@ -1,0 +1,449 @@
+import .artifact using { EmissionKind, module_artifact }
+import .plan using { Origin, Preparation, empty_flags }
+import backend.cpp.entry using test_names;
+import backend.cpp.lifecycle using lifecycle_owner;
+import backend.cpp.metadata using { enum_metadata_path, metadata_lookup }
+import backend.cpp.native using { native_owner, native_provider_namespace }
+import backend.cpp.provider using provider_path;
+import backend.target.constant using constant_label;
+import backend.target.plan using { function_name, name_spelling }
+import backend.target.type using native_type_name;
+import semantic.program.boundary using { cpp_namespace, public_identifier }
+import semantic.program.edges using { BodyEdges, UnknownEdge, body_edges, edge_name, unknown_name }
+import semantic.program.identity using function_identity;
+import semantic.program.model using { CheckedProgramView, FunctionID }
+import source.order using later_first;
+import source.text using Span;
+import std::json using { JSONValue, JSONValueError }
+
+private enum RootReason {
+    Entry,
+    CppExport,
+    PublicLibrary,
+    OpaqueCpp,
+}
+
+private enum BodyKind {
+    Source,
+    Native,
+    Provided,
+    Reserved,
+}
+
+private struct RuntimeInstance {
+    id: String,
+    name: String,
+    owner: String,
+    source: String,
+    unit: String,
+    target: String,
+    abi_target: String,
+    span: Span,
+    body: BodyKind,
+    emitted: bool,
+    roots: Vector<RootReason>,
+    edges: BodyEdges,
+}
+
+private struct RuntimeTest {
+    id: String,
+    owner: String,
+    name: String,
+    source: String,
+    unit: String,
+    target: String,
+    span: Span,
+    emitted: bool,
+    edges: BodyEdges,
+}
+
+private struct RuntimeSupport {
+    kind: String,
+    unit: String,
+    owner_unit: String,
+    target: String,
+}
+
+private struct OpaqueFragment {
+    owner: String,
+    unit: String,
+    span: Span,
+}
+
+private const fn close_instances(
+    instances: [RuntimeInstance],
+    tests: [RuntimeTest]
+) -> Vector<bool> {
+    var reachable = empty_flags(instances.length());
+    var pending: Vector<FunctionID> = [];
+    for index in 0..instances.length() {
+        if !instances[index].roots.is_empty() => pending.push({ index: index });
+    }
+    for test_case in tests {
+        for edge in test_case.edges.targets {
+            pending.push(edge.target);
+        }
+    }
+    while !pending.is_empty() {
+        let target = pending.pop().index;
+        if reachable[target] => continue;
+        reachable[target] = true;
+        for edge in instances[target].edges.targets {
+            if !reachable[edge.target.index] => pending.push(edge.target);
+        }
+    }
+    return reachable;
+}
+
+private const fn backing_unit(program: CheckedProgramView, owner: usize) -> String =>
+    if owner < program.sources.length() { module_artifact(program, owner, false) }
+    else { "carven/constants.cpp" };
+
+private const fn support_edges(
+    program: CheckedProgramView,
+    prepared: Preparation
+) -> Vector<RuntimeSupport> {
+    let plan = prepared.plan.view();
+    var result: Vector<RuntimeSupport> = [];
+    for provider in program.cpp_providers {
+        let unit = module_artifact(program, provider.source, false);
+        let header = provider_path(program.sources[provider.source].module);
+        result.push({
+            kind: "provider-contract",
+            unit: unit,
+            target: header,
+            ...
+        });
+    }
+    for index in 0..prepared.artifacts.length() {
+        let artifact = prepared.artifacts[index];
+        match prepared.origins[index] {
+            Origin::Module(source) => {
+                for enumeration in 0..program.enums.length() {
+                    if !plan.types.outlined_enums[enumeration]
+                        || !prepared.layouts.needed_enums[source][enumeration] =>
+                        continue;
+                    let owner = lifecycle_owner(program, enumeration);
+                    result.push({
+                        kind: "enum-lifecycle",
+                        unit: artifact.path,
+                        owner_unit: module_artifact(program, owner, false),
+                        target: name_spelling(plan, plan.names.enums[enumeration])
+                    });
+                }
+            },
+            _ => {},
+        }
+    }
+    for body in prepared.bodies {
+        for enumeration in body.enum_metadata {
+            result.push({
+                kind: "enum-reflection",
+                unit: body.path,
+                owner_unit: enum_metadata_path,
+                target: metadata_lookup(enumeration)
+            });
+        }
+        for value in body.constants {
+            result.push({
+                kind: "frozen-backing",
+                unit: body.path,
+                owner_unit: backing_unit(program, plan.constants.owners[value.index]),
+                target: plan.constants.names[value.index]
+            });
+        }
+    }
+    for root in plan.constants.root_order {
+        let frozen = program.frozen_roots[root];
+        let value = program.constants.roots()[root];
+        result.push({
+            kind: if prepared.pools.external_roots[root] { "exposed-frozen-root" }
+            else { "frozen-root" },
+            unit: module_artifact(program, frozen.source, false),
+            owner_unit: backing_unit(program, plan.constants.owners[value.index]),
+            target: f"::carven::generated::cv_constant_root{constant_label(frozen.key)}"
+        });
+    }
+    return result;
+}
+
+private const fn root_name(reason: RootReason) -> str =>
+    match reason {
+        .Entry => "entry",
+        .CppExport => "cpp-export",
+        .PublicLibrary => "public-library",
+        .OpaqueCpp => "opaque-cpp",
+    };
+
+private const fn body_name(kind: BodyKind) -> str =>
+    match kind {
+        .Source => "source",
+        .Native => "native",
+        .Provided => "provided",
+        .Reserved => "reserved",
+    };
+
+private const fn write_span(&row: JSONValue, span: Span) throw JSONValueError {
+    row.set("start", JSONValue::unsigned_integer(span.start as u64))?;
+    row.set("end", JSONValue::unsigned_integer(span.end as u64))?;
+}
+
+private const fn append_edges(
+    source: str,
+    body: BodyEdges,
+    instances: [RuntimeInstance],
+    &edges: JSONValue,
+    &unresolved: JSONValue
+) throw JSONValueError {
+    for edge in body.targets {
+        var row = JSONValue::object();
+        row.set("from", JSONValue::string(source))?;
+        row.set("to", JSONValue::string(instances[edge.target.index].id))?;
+        row.set("kind", JSONValue::string(edge_name(edge.kind)))?;
+        write_span(&row, edge.span)?;
+        edges.push(&&row)?;
+    }
+    for edge in body.unresolved {
+        var row = JSONValue::object();
+        row.set("from", JSONValue::string(source))?;
+        row.set("kind", JSONValue::string(unknown_name(edge.kind)))?;
+        row.set("detail", JSONValue::string(edge.detail))?;
+        write_span(&row, edge.span)?;
+        unresolved.push(&&row)?;
+    }
+}
+
+class RuntimeReachability {
+    kind: EmissionKind,
+    instances: Vector<RuntimeInstance>,
+    reachable: Vector<bool>,
+    tests: Vector<RuntimeTest>,
+    support: Vector<RuntimeSupport>,
+    fragments: Vector<OpaqueFragment>,
+
+    const fn empty(kind: EmissionKind) -> RuntimeReachability => {
+        kind: kind,
+        ...
+    };
+
+    const fn observe(program: CheckedProgramView, prepared: Preparation) -> RuntimeReachability {
+        let plan = prepared.plan.view();
+        var emitted = empty_flags(program.sources.length());
+        for origin in prepared.origins {
+            match origin {
+                .Module(source) => { emitted[source] = true; },
+                _ => {},
+            }
+        }
+        var opaque = empty_flags(program.sources.length());
+        var fragments: Vector<OpaqueFragment> = [];
+        for fragment in program.cpp_source_fragments {
+            opaque[fragment.source] = true;
+            fragments.push({
+                owner: program.sources[fragment.source].module,
+                unit: module_artifact(program, fragment.source, false),
+                span: fragment.span
+            });
+        }
+        var exported = empty_flags(program.functions.length());
+        for function in program.cpp_exports {
+            exported[function.index] = true;
+        }
+        let entry = match program.entry {
+            .Present(id) if prepared.kind == .Program => id.index,
+            _ => program.functions.length(),
+        };
+        let library = prepared.kind == .Program && entry == program.functions.length();
+        var instances: Vector<RuntimeInstance> = [];
+        for index in 0..program.functions.length() {
+            let id = FunctionID { index };
+            let function = program.functions[index];
+            let declaration = program.declarations[program.callables[function.callable.index].definition.index];
+            var row = RuntimeInstance {
+                id: function_identity(program, id),
+                name: declaration.name,
+                owner: declaration.module,
+                target: name_spelling(plan, function_name(plan, id)),
+                body: .Reserved,
+                ...
+            };
+            let owner = native_owner(program, id);
+            if owner < program.sources.length() {
+                row.unit = module_artifact(program, plan.units[index], false);
+                row.source = program.sources[owner].path;
+                if library && declaration.visibility != .Private => row.roots.push(.PublicLibrary);
+                if opaque[owner] => row.roots.push(.OpaqueCpp);
+            }
+            match declaration.origin {
+                .Source(origin) => { row.span = origin.span; },
+                .Provided => {},
+            }
+            if index == entry => row.roots.push(.Entry);
+            if exported[index] {
+                row.roots.push(.CppExport);
+                let namespace = cpp_namespace("carven::api", declaration.module);
+                row.abi_target = f"::{namespace}::{public_identifier(declaration.name)}";
+            }
+            match function.body {
+                .Source(body) => {
+                    row.body = .Source;
+                    row.edges = body_edges(program, body);
+                    row.emitted = owner < emitted.length() && emitted[owner];
+                },
+                .Native(native) => {
+                    row.body = .Native;
+                    row.emitted = owner < emitted.length() && emitted[owner];
+                    let unresolved: UnknownEdge = match native.link {
+                        .Symbol => {
+                            kind: .NativeSymbol,
+                            span: row.span,
+                            detail: native_type_name(
+                                program,
+                                plan.names,
+                                plan.types.adaptive_read,
+                                native.target
+                            )
+                        },
+                        .Provider(target) => {
+                            kind: .NativeProvider,
+                            span: row.span,
+                            detail: native_provider_namespace(program, target)
+                        },
+                    };
+                    row.edges.unresolved.push(unresolved);
+                },
+                .Provided(_) => { row.body = .Provided; },
+                .Reserved => row.edges.unresolved.push({
+                    kind: .ReservedBody,
+                    span: row.span,
+                    ...
+                }),
+            }
+            instances.push(row);
+        }
+
+        var tests: Vector<RuntimeTest> = [];
+        if prepared.kind == .Tests {
+            let names = test_names(program);
+            for index in 0..program.tests.length() {
+                let test_case = program.tests[index];
+                if test_case.stage != .Runtime => continue;
+                let source = test_case.origin.source;
+                let owner = program.sources[source].module;
+                let span = test_case.origin.span;
+                tests.push({
+                    id: f"test:{owner}:{span.start}:{span.end}",
+                    owner: owner,
+                    name: match test_case.origin.name {
+                        .Named(name) => name,
+                        .Anonymous => ""
+                    },
+                    source: program.sources[source].path,
+                    unit: module_artifact(program, source, false),
+                    target: f"::carven::generated::{names[index]}",
+                    span: span,
+                    emitted: emitted[source],
+                    edges: body_edges(program, test_case.body)
+                });
+            }
+        }
+
+        let reachable = close_instances(instances, tests);
+        return {
+            kind: prepared.kind,
+            instances: &&instances,
+            reachable: &&reachable,
+            tests: &&tests,
+            support: support_edges(program, prepared),
+            fragments: &&fragments
+        };
+    }
+
+    const fn json(self) -> JSONValue throw JSONValueError {
+        var instances = JSONValue::array();
+        var tests = JSONValue::array();
+        var edges = JSONValue::array();
+        var support = JSONValue::array();
+        var unresolved = JSONValue::array();
+        var identities: Vector<String> = [];
+        for instance in self.instances {
+            identities.push(instance.id);
+        }
+        for index in later_first(identities) {
+            let instance = self.instances[index];
+            var row = JSONValue::object();
+            var roots = JSONValue::array();
+            for reason in instance.roots {
+                roots.push(JSONValue::string(root_name(reason)))?;
+            }
+            row.set("id", JSONValue::string(instance.id))?;
+            row.set("name", JSONValue::string(instance.name))?;
+            row.set("owner", JSONValue::string(instance.owner))?;
+            row.set("source", JSONValue::string(instance.source))?;
+            row.set("unit", JSONValue::string(instance.unit))?;
+            row.set("target", JSONValue::string(instance.target))?;
+            if !instance.abi_target.is_empty() =>
+                row.set("abi_target", JSONValue::string(instance.abi_target))?;
+            row.set("body", JSONValue::string(body_name(instance.body)))?;
+            row.set("emitted", JSONValue::boolean(instance.emitted))?;
+            row.set("reachable", JSONValue::boolean(self.reachable[index]))?;
+            row.set("root_reasons", &&roots)?;
+            write_span(&row, instance.span)?;
+            instances.push(&&row)?;
+            append_edges(instance.id, instance.edges, self.instances, &edges, &unresolved)?;
+        }
+        for test_case in self.tests {
+            var row = JSONValue::object();
+            row.set("id", JSONValue::string(test_case.id))?;
+            row.set("name", JSONValue::string(test_case.name))?;
+            row.set("owner", JSONValue::string(test_case.owner))?;
+            row.set("source", JSONValue::string(test_case.source))?;
+            row.set("unit", JSONValue::string(test_case.unit))?;
+            row.set("target", JSONValue::string(test_case.target))?;
+            row.set("emitted", JSONValue::boolean(test_case.emitted))?;
+            write_span(&row, test_case.span)?;
+            tests.push(&&row)?;
+            append_edges(test_case.id, test_case.edges, self.instances, &edges, &unresolved)?;
+        }
+        for dependency in self.support {
+            var row = JSONValue::object();
+            row.set("kind", JSONValue::string(dependency.kind))?;
+            row.set("unit", JSONValue::string(dependency.unit))?;
+            row.set("owner_unit", JSONValue::string(dependency.owner_unit))?;
+            row.set("target", JSONValue::string(dependency.target))?;
+            support.push(&&row)?;
+        }
+        for fragment in self.fragments {
+            var row = JSONValue::object();
+            row.set("from", JSONValue::string(fragment.unit))?;
+            row.set("kind", JSONValue::string(unknown_name(.OpaqueFragment)))?;
+            row.set("detail", JSONValue::string(fragment.owner))?;
+            write_span(&row, fragment.span)?;
+            unresolved.push(&&row)?;
+        }
+        var value = JSONValue::object();
+        value.set("schema", JSONValue::unsigned_integer(1))?;
+        value.set(
+            "kind",
+            JSONValue::string(if self.kind == .Program { "program" } else { "tests" })
+        )?;
+        value.set("instances", &&instances)?;
+        value.set("tests", &&tests)?;
+        value.set("edges", &&edges)?;
+        value.set("support", &&support)?;
+        value.set("unresolved", &&unresolved)?;
+        return value;
+    }
+}
+
+const fn observe_runtime(
+    program: CheckedProgramView,
+    prepared: Preparation
+) -> RuntimeReachability =>
+    RuntimeReachability::observe(program, prepared);
+
+const fn empty_reachability(kind: EmissionKind) -> RuntimeReachability =>
+    RuntimeReachability::empty(kind);
+
+const fn reachability_json(report: RuntimeReachability) -> JSONValue throw JSONValueError =>
+    report.json()?;

@@ -1,0 +1,528 @@
+import .binding using {
+    parameter_names,
+    pending_name,
+    pending_target,
+    prepare_parameter,
+    register_parameter
+}
+import .builtin using inspect_output;
+import .context using {
+    BodyInput,
+    BodyState,
+    ValueFact,
+    append_value,
+    body_state,
+    check_write_access,
+    failure_refs,
+    local_index,
+    publish_region,
+    register_binding,
+    record_call,
+}
+import .name using { named_value, source_arguments }
+import .scope using combined_scope;
+import .stmt using check_block;
+import frontend.parsing.tree using { ExprID, Lambda, LambdaCapture, ParameterAccess }
+import semantic.callable.check using FunctionCheck;
+import semantic.callable.contracts using { SignatureView, callable_state, require_signature }
+import semantic.constant.initialization using check_annotation;
+import semantic.program.catalog using { CatalogView, application_parameters, builtin }
+import semantic.program.closures using { closure_environment, closure_site, closure_target }
+import semantic.program.model using {
+    CallableID,
+    CheckedInitializer,
+    CheckedStatement,
+    ConstructionRequest,
+    DeclID,
+    ParameterContract,
+    ValueID,
+}
+import semantic.program.resolution using lookup;
+import semantic.type.canonical using CallableShape;
+import semantic.type.forms using { ArgumentRef, FailureRef, TypeRef }
+import semantic.type.identity using { require_bound, same_ref }
+import semantic.type.proof using contains_callable_view;
+import semantic.type.query using {
+    ExpectedType,
+    body_type_model,
+    callable_shape,
+    field_type,
+    shape,
+}
+import source.text using { CompileError, Span, compile_error }
+import std::collections using { HashSet, Lookup }
+
+struct CaptureBinding {
+    name: String,
+    field: usize,
+    access: ParameterAccess,
+    environment: TypeRef,
+    used: bool,
+}
+
+const fn capture_index(state: BodyState, name: str) -> usize {
+    for index in 0..state.captures.length() {
+        if state.captures[index].name == name => return index;
+    }
+    return state.captures.length();
+}
+
+const fn capture_value(
+    input: BodyInput,
+    capture: CaptureBinding,
+    span: Span,
+    &state: BodyState
+) -> ValueID {
+    let receiver = append_value(
+        &state,
+        .Local(0),
+        capture.environment,
+        span,
+        {
+            has_place: true,
+            ...
+        }
+    );
+    let field = field_type(body_type_model(input), capture.environment, capture.field);
+    let selected = append_value(
+        &state,
+        .Field(receiver, capture.field),
+        field,
+        span,
+        {
+            has_place: true,
+            ...
+        }
+    );
+    if capture.access != .Write => return selected;
+    let target = match shape(body_type_model(input), field) {
+        .Pointer(type, .Write) => type,
+        _ => {
+            assert(false, "a Write capture stores a Write pointer");
+        },
+    };
+    return append_value(
+        &state,
+        .Dereference(selected),
+        target,
+        span,
+        {
+            has_place: true,
+            writable: true,
+            ...
+        }
+    );
+}
+
+private const fn capture_source(
+    input: BodyInput,
+    site: ExprID,
+    capture: LambdaCapture,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let local = local_index(state, capture.name);
+    if local != state.locals.length() {
+        let binding = state.output.bindings[state.locals[local].id];
+        if capture.access == .Write {
+            match binding.origin {
+                .Selection(_) => throw compile_error(
+                    capture.span,
+                    "a selection alias cannot be captured with Write access"
+                ),
+                _ => {},
+            }
+        }
+        if state.locals[local].stage == .Static {
+            match binding.origin {
+                .Constant => throw compile_error(
+                    capture.span,
+                    "a lambda capture requires a runtime binding"
+                ),
+                _ => {},
+            }
+        }
+    } else if capture_index(state, capture.name) == state.captures.length() {
+        for pending in state.unresolved {
+            if pending.name == capture.name =>
+                throw ConstructionRequest::StaticBinding(input.module, capture.span, []);
+        }
+        throw compile_error(capture.span, "a lambda capture requires a visible runtime binding");
+    }
+    let value = named_value(input, site, capture.name, capture.span, .Infer, &state)?;
+    let type = state.output.expressions[value.index].value_type;
+    if contains_callable_view(body_type_model(input), type) =>
+        throw compile_error(capture.span, "a lambda cannot capture a callable view");
+    if capture.access == .Write => check_write_access(state, value, capture.span)?;
+    return value;
+}
+
+private const fn capture_initializer(
+    input: BodyInput,
+    site: ExprID,
+    capture: LambdaCapture,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let value = capture_source(input, site, capture, &state)?;
+    if capture.access != .Write => return value;
+    let type = state.output.expressions[value.index].value_type;
+    let pointer = require_bound(input.catalog.type_forms, .Pointer(type, .Write))?;
+    return append_value(&state, .AddressOf(value), pointer, capture.span, ValueFact {});
+}
+
+private const fn expected_signature(
+    input: BodyInput,
+    expected: ExpectedType
+) -> Lookup<CallableShape<TypeRef, FailureRef>> throw ConstructionRequest =>
+    match expected {
+        .Type(type) => callable_shape(body_type_model(input), type)?,
+        .Infer => .Missing,
+    };
+
+const fn closure_arguments(input: BodyInput) -> (Vector<(DeclID, usize)>, Vector<ArgumentRef>) {
+    let parent = match input.environment {
+        .Callable(id) => Lookup<CallableID>::Found(id),
+        .Instance(id) => .Found(input.catalog.functions[id.index].callable),
+        .Module | .Test(_) => .Missing,
+    };
+    var owners: Vector<(DeclID, usize)> = [];
+    var arguments: Vector<ArgumentRef> = [];
+    match parent {
+        .Found(id) => {
+            for parameter in application_parameters(
+                input.catalog,
+                input.catalog.callable_applications[id.index]
+            ) {
+                if parameter.arguments.is_empty() => continue;
+                owners.push((parameter.owner, parameter.arguments.length()));
+                arguments.append(parameter.arguments);
+            }
+        },
+        .Missing => {},
+    }
+    return (&&owners, &&arguments);
+}
+
+// An unknown callable view withholds parameter types, never their scope.
+const fn pending_lambda(
+    input: BodyInput,
+    site: ExprID,
+    lambda: Lambda,
+    &outer: BodyState
+) throw CompileError + ConstructionRequest {
+    var state = body_state(false);
+    state.closure_body = true;
+    state.construction = .CheckOnly;
+    state.demand = .Checking;
+    state.function_result = .Inferred(.Infer);
+    var names = HashSet<String>::new();
+    for capture in lambda.captures {
+        var name = capture.name;
+        if !names.insert(&&name) => throw compile_error(capture.span, "duplicate lambda capture");
+        try {
+            let value = capture_source(input, site, capture, &outer)?;
+            let type = outer.output.expressions[value.index].value_type;
+            let writable = capture.access == .Write;
+            let local = register_binding(
+                &state,
+                capture.name,
+                capture.span,
+                type,
+                .Local(writable)
+            );
+            state.locals.push({
+                value_type: type,
+                stage: .Runtime,
+                mutable: writable,
+                id: local,
+                parameter: .None,
+                source: .None,
+            });
+        } catch {
+            ConstructionRequest(request) => match request {
+                .StaticBinding(_, _, _) => pending_name(capture.name, &state),
+                _ => rethrow,
+            },
+        }
+    }
+    for parameter in lambda.parameters {
+        parameter_names(input, parameter.target, "duplicate lambda parameter", &names)?;
+        match check_annotation(input, parameter.value_type, &state)? {
+            .Infer => pending_target(input, parameter.target, &state),
+            .Type(type) => {
+                let contract = ParameterContract<TypeRef> {
+                    value_type: type,
+                    access: parameter.access,
+                    stage: .Runtime
+                };
+                let index = state.output.bindings.length();
+                register_parameter(input, parameter.target, index, contract, &state)?;
+                var prefix: Vector<CheckedStatement> = [];
+                prepare_parameter(input, parameter.target, index, contract, &prefix, &state)?;
+            },
+        }
+    }
+    var nested = input;
+    nested.enclosing = {
+        bindings: outer.output.bindings,
+        locals: outer.locals,
+        pending: outer.unresolved
+    };
+    check_block(nested, lambda.body, &state)?;
+}
+
+const fn check_lambda(
+    input: BodyInput,
+    site: ExprID,
+    lambda: Lambda,
+    span: Span,
+    &state: BodyState,
+    expected: ExpectedType
+) -> ValueID throw CompileError + ConstructionRequest {
+    let (owners, inherited) = closure_arguments(input);
+    var arguments = inherited;
+
+    var initializers: Vector<CheckedInitializer> = [];
+    var capture_access: Vector<ParameterAccess> = [];
+    var names = HashSet<String>::new();
+    for capture in lambda.captures {
+        let name = capture.name;
+        if !names.insert(&&name) => throw compile_error(capture.span, "duplicate lambda capture");
+        let value = capture_initializer(input, site, capture, &state)?;
+        arguments.push(.Type(state.output.expressions[value.index].value_type));
+        capture_access.push(capture.access);
+        initializers.push({
+            field: initializers.length(),
+            value: value
+        });
+    }
+    let source = match closure_site(input.catalog, input.module, site) {
+        .Found(source) => source,
+        .Missing => {
+            let context = expected_signature(input, expected)?;
+            var parameters: Vector<ParameterContract<TypeRef>> = [];
+            for index in 0..lambda.parameters.length() {
+                let parameter = lambda.parameters[index];
+                let type = match check_annotation(input, parameter.value_type, &state)? {
+                    .Type(type) => type,
+                    .Infer => match context {
+                        .Found(signature) if index < signature.parameters.length() =>
+                            signature.parameters[index].value_type,
+                        _ => throw compile_error(
+                            parameter.span,
+                            "an untyped lambda parameter requires an expected callable view"
+                        ),
+                    },
+                };
+                parameters.push({
+                    value_type: type,
+                    access: parameter.access,
+                    stage: .Runtime
+                });
+            }
+            let returned = check_annotation(input, lambda.result, &state)?;
+            let result = match returned {
+                .Type(type) => type,
+                .Infer => match context {
+                    .Found(signature) => signature.result,
+                    .Missing => .Concrete(builtin(input.catalog, .Void)),
+                },
+            };
+            let infers_result = match (returned, context) {
+                (.Infer, .Missing) => true,
+                _ => false,
+            };
+            var failures: Vector<FailureRef> = [];
+            let failure_explicit = match lambda.failures {
+                .Inferred => false,
+                .Explicit(_) => {
+                    let clauses = source_arguments(
+                        input,
+                        [.Failures(lambda.failures)],
+                        span,
+                        &state
+                    )?;
+                    match clauses[0] {
+                        .Failures(clause) => failures.push(clause),
+                        .Type(_) => assert(false, "the requested lambda clause contains failures"),
+                    }
+                    true
+                },
+            };
+            let enclosing = combined_scope(
+                input.enclosing,
+                {
+                    bindings: state.output.bindings,
+                    pending: state.unresolved,
+                    locals: state.locals
+                }
+            );
+            throw ConstructionRequest::Closure({
+                module: input.module,
+                site: site,
+                span: span,
+                lexical: input.lexical,
+                enclosing: &&enclosing,
+                owners: &&owners,
+                arguments: &&arguments,
+                capture_access: &&capture_access,
+                parameters: &&parameters,
+                result: result,
+                infers_result: infers_result,
+                failures: &&failures,
+                failure_explicit: failure_explicit,
+            });
+        },
+    };
+    return materialize_closure(input, source, arguments, &&initializers, span, &state)?;
+}
+
+const fn materialize_closure(
+    input: BodyInput,
+    source: usize,
+    arguments: [ArgumentRef],
+    &&initializers: Vector<CheckedInitializer>,
+    span: Span,
+    &state: BodyState
+) -> ValueID throw ConstructionRequest {
+    let type = closure_environment(input.catalog, source, arguments)?;
+    match closure_target(input.catalog, type)? {
+        .Found(target) => {
+            require_signature(input.catalog.callables, target)?;
+            record_call(&state, target);
+            match input.environment {
+                .Test(_) if state.admission
+                    && callable_state(input.catalog.callables, target) != .Closed =>
+                    throw .Contract(target, .Admission),
+                _ => {},
+            }
+        },
+        .Missing => assert(false, "a lambda environment has a callable"),
+    }
+    return append_value(&state, .Construct(&&initializers), type, span, ValueFact {});
+}
+
+// Builtin adapters take the same empty environment as a stateless lambda.
+const fn synthetic_parameters(
+    signature: SignatureView<TypeRef, FailureRef>,
+    span: Span,
+    &state: BodyState
+) -> Vector<ValueID> {
+    register_binding(&state, "_", span, signature.parameters[0].value_type, .Parameter(0));
+    var operands: Vector<ValueID> = [];
+    for index in 1..signature.parameters.length() {
+        let type = signature.parameters[index].value_type;
+        let binding = register_binding(&state, "_", span, type, .Parameter(index));
+        operands.push(
+            append_value(
+                &state,
+                .Local(binding),
+                type,
+                span,
+                {
+                    has_place: true,
+                    ...
+                }
+            )
+        );
+    }
+    return operands;
+}
+
+const fn inspect_closure(
+    input: BodyInput,
+    closure: usize,
+    signature: SignatureView<TypeRef, FailureRef>,
+    &state: BodyState
+) -> FunctionCheck throw CompileError + ConstructionRequest {
+    let site = input.syntax.expressions[input.catalog.closures[closure].site.index];
+    match site.kind {
+        .Path(path) if path.parts.length() == 1 => {
+            let selected = lookup(input.catalog, input.module, path.parts[0].name, site.span)?;
+            match input.catalog.declarations[selected.index].kind {
+                .Print(mode) => return inspect_output(
+                    input,
+                    signature,
+                    .Print(mode),
+                    site.span,
+                    &state
+                ),
+                .Report(kind) => return inspect_output(
+                    input,
+                    signature,
+                    .Report(kind),
+                    site.span,
+                    &state
+                ),
+                _ => assert(false, "a builtin adapter retains its selected declaration"),
+            }
+        },
+        _ => {},
+    }
+    let lambda = match site.kind {
+        .Lambda(lambda) => lambda,
+        _ => {
+            assert(false, "a registered closure has lambda syntax");
+        },
+    };
+    let environment = signature.parameters[0].value_type;
+    register_binding(&state, "_", site.span, environment, .Parameter(0));
+    var names = HashSet<String>::new();
+    for index in 0..lambda.captures.length() {
+        let name = lambda.captures[index].name;
+        names.insert(&&name);
+        state.captures.push({
+            name: lambda.captures[index].name,
+            field: index,
+            access: lambda.captures[index].access,
+            environment: environment,
+            ...
+        });
+    }
+
+    for index in 0..lambda.parameters.length() {
+        let target = lambda.parameters[index].target;
+        parameter_names(input, target, "duplicate lambda parameter", &names)?;
+        register_parameter(input, target, index + 1, signature.parameters[index + 1], &state)?;
+    }
+    var prefix: Vector<CheckedStatement> = [];
+    for index in 0..lambda.parameters.length() {
+        prepare_parameter(
+            input,
+            lambda.parameters[index].target,
+            index + 1,
+            signature.parameters[index + 1],
+            &prefix,
+            &state
+        )?;
+    }
+
+    state.closure_body = true;
+    let checked = check_block(input, lambda.body, &state)?;
+    let result = match state.function_result {
+        .Inferred(.Type(type)) => type,
+        _ => signature.result,
+    };
+    if contains_callable_view(body_type_model(input), result) =>
+        throw compile_error(site.span, "a lambda cannot return a callable view");
+    if !same_ref(result, .Concrete(builtin(input.catalog, .Void))) && checked.region.exits.normal =>
+        throw CompileError {
+            code: .MissingReturn,
+            span: site.span,
+            message: "lambda can complete without returning its declared value",
+            ...
+        };
+    let actual = failure_refs(checked.flow);
+    var region = (&&checked).region;
+    prefix.append(region.statements);
+    region.statements = &&prefix;
+    state.output.region = publish_region(&state, &&region);
+    return {
+        summary: {
+            callees: state.callees,
+            actual: &&actual,
+            direct_stop: state.direct_stop
+        },
+        implementation: .Source,
+        result: result,
+    };
+}

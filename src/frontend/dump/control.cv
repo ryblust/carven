@@ -1,0 +1,165 @@
+import .statement using statements;
+import .type using annotation;
+import .writer using Writer;
+import frontend.parsing.tree using { BranchBody, IfForm, MatchForm, Pattern, TryForm }
+import std::meta using active_case;
+
+private const fn branch(&out: Writer, label: str, body: BranchBody) {
+    let kind = if body.braced { "OrdinaryBlock" } else { "BranchBody" };
+    out.node(label, kind, body.span);
+    statements(&out, "statements", body.statements);
+    out.optional("tail", body.tail);
+    out.close();
+}
+
+const fn if_body(&out: Writer, form: IfForm) {
+    out.line(f"stage {active_case(form.stage).name}");
+    out.list("branches", form.branches.length());
+    for item in form.branches {
+        out.line("IfBranch");
+        out.open();
+        out.expression("condition", item.condition);
+        match item.tested_type {
+            .Explicit(type) => out.type_node("tested_type", type),
+            .Inferred => {},
+        }
+        branch(&out, "body", item.body);
+        out.close();
+    }
+    out.close();
+    match form.otherwise {
+        .None => out.line("else <absent>"),
+        .Value(body) => branch(&out, "else", body),
+    }
+}
+
+const fn match_body(&out: Writer, form: MatchForm) {
+    out.line(f"stage {active_case(form.stage).name}");
+    out.expression("subject", form.subject);
+    out.list("arms", form.arms.length());
+    for arm in form.arms {
+        out.node("", "MatchArm", arm.span);
+        out.pattern("pattern", arm.pattern);
+        out.optional("guard", arm.guard);
+        branch(&out, "body", arm.body);
+        out.close();
+    }
+    out.close();
+}
+
+const fn try_body(&out: Writer, form: TryForm) {
+    branch(&out, "body", form.body);
+    out.list("catches", form.arms.length());
+    for arm in form.arms {
+        out.node("", "CatchArm", arm.span);
+        out.list("alternatives", arm.alternatives.length());
+        for alternative in arm.alternatives {
+            match alternative.kind {
+                .Wildcard => out.node("", "WildcardCatchPattern", alternative.span),
+                .Typed(type, pattern) => {
+                    out.node("", "TypedCatchPattern", alternative.span);
+                    out.type_node("type", type);
+                    out.pattern("pattern", pattern);
+                },
+            }
+            out.close();
+        }
+        out.close();
+        out.optional("guard", arm.guard);
+        branch(&out, "body", arm.body);
+        out.close();
+    }
+    out.close();
+}
+
+const fn pattern_node(&out: Writer, label: str, value: Pattern, bytes: [u8]) {
+    let span = value.span;
+    match value.kind {
+        .Wildcard => out.node(label, "WildcardPattern", span),
+        .Binding(name, access) => {
+            out.node(label, "BindingPattern", span);
+            out.spanned_value("name", name, value.name_span);
+            out.line(f"access {active_case(access).name}");
+        },
+        .Constraint(type) => {
+            out.node(label, "ConstraintPattern", span);
+            out.type_node("type", type);
+        },
+        .Integer(integer) => {
+            out.node(label, "IntegerPattern", span);
+            out.value("value", integer);
+        },
+        .Floating(number) => {
+            out.node(label, "FloatingPattern", span);
+            out.value("value", number);
+        },
+        .Text(text) => {
+            out.node(label, "TextPattern", span);
+            out.value("value", text);
+            out.source("spelling", bytes, span);
+        },
+        .Character(character) => {
+            out.node(label, "CharacterPattern", span);
+            out.character("value", character);
+            out.source("spelling", bytes, span);
+        },
+        .Boolean(boolean) => {
+            out.node(label, "BooleanPattern", span);
+            out.line(f"value {boolean}");
+        },
+        .Case(type, name, patterns) => {
+            out.node(label, "CasePattern", span);
+            annotation(&out, "type", type);
+            out.spanned_value("name", name, value.name_span);
+            out.list("payload", patterns.length());
+            for pattern in patterns {
+                out.pattern("", pattern);
+            }
+            out.close();
+        },
+        .Tuple(elements) => {
+            out.node(label, "TuplePattern", span);
+            out.list("elements", elements.length());
+            for pattern in elements {
+                out.pattern("", pattern);
+            }
+            out.close();
+        },
+        .Array(elements) => {
+            out.node(label, "ArrayPattern", span);
+            out.list("elements", elements.length());
+            for pattern in elements {
+                out.pattern("", pattern);
+            }
+            out.close();
+        },
+        .Record(type, fields, remaining) => {
+            out.node(label, "RecordPattern", span);
+            annotation(&out, "type", type);
+            out.line(f"remaining {remaining}");
+            out.list("fields", fields.length());
+            for field in fields {
+                out.node("", "RecordPatternField", field.span);
+                out.value("name", field.name);
+                out.pattern("pattern", field.pattern);
+                out.close();
+            }
+            out.close();
+        },
+        .Or(alternatives) => {
+            out.node(label, "OrPattern", span);
+            out.list("alternatives", alternatives.length());
+            for alternative in alternatives {
+                out.pattern("", alternative);
+            }
+            out.close();
+        },
+        .Range(first, last, inclusive) => {
+            out.node(label, "RangePattern", span);
+            out.line(f"inclusive {inclusive}");
+            out.optional("start", first);
+            out.optional("end", last);
+        },
+    }
+    out.close();
+}

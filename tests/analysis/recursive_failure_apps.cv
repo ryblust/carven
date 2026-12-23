@@ -1,0 +1,132 @@
+import compilation.report using CompilationFailure;
+import evaluation.native.model using limited_input;
+import tests.support.analysis using { check_test_source, source_diagnostic }
+import tests.support.execution using interpret;
+
+test "Access: mutual failure substitution respects the budget and rejects growth" {
+    let source = r"""
+        import std::async using Operation;
+        async fn leaf(value: i32) -> i32 => value;
+        private async fn left<throw E>(&&pending: Operation<i32, throw E>, recur: bool) -> i32 {
+            if recur { return (await right(left(&&pending, false), false))?; }
+            return (await pending)?;
+        }
+        private async fn right<throw E>(&&pending: Operation<i32, throw E>, recur: bool) -> i32 {
+            if recur { return (await left(right(&&pending, false), false))?; }
+            return (await pending)?;
+        }
+        async fn main() { println(await left(leaf(67), true)); }
+        """;
+    try {
+        check_test_source(source.bytes, limited_input(4, .Empty))?;
+        fail("unresolved recursive application construction must be bounded");
+    } catch {
+        CompilationFailure(failure) => {
+            require(failure.issues.length() == 1);
+            match failure.issues[0] {
+                .Interrupted(error, .Construction) => match error.location {
+                    .Source(span, _) => {
+                        let first = span.start as usize;
+                        let remaining = str::from_utf8_unchecked(
+                            source.bytes.slice(first, source.byte_length())
+                        );
+                        check(error.message == "construction work budget exhausted");
+                        check(remaining.byte_length() >= 16);
+                        check(
+                            str::from_utf8_unchecked(
+                                remaining.bytes.slice(0, 16)
+                            ) == "private async fn"
+                        );
+                    },
+                    .Path => fail("expected the expanding declaration's span"),
+                },
+                .Source(error) => fail(error.message),
+                _ => fail("expected a scoped construction budget diagnostic"),
+            }
+        },
+    }
+    try {
+        check_test_source(source.bytes, limited_input(1000000, .Empty))?;
+        fail("mutually recursive failure arguments must stop growing");
+    } catch {
+        CompilationFailure(failure) => check(
+            source_diagnostic(failure).message
+            == "recursive failure substitution grows a conditional effect expression"
+        ),
+    }
+}
+
+test "Access: recursive applications stabilize inferred failure arguments" {
+    let source = r"""
+        import std::async using Operation;
+        async fn leaf(value: i32) -> i32 => value;
+        private async fn forwarded<throw E>(&&pending: Operation<i32, throw E>) -> i32 => (await pending)?;
+        private async fn repeat<throw E>(&&pending: Operation<i32, throw E>, again: bool) -> i32 {
+            if again {
+                return (await repeat(forwarded(&&pending), false))?;
+            }
+            return (await pending)?;
+        }
+        async fn main() { println(await repeat(leaf(67), true)); }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(1000000, .Empty))?;
+        check(output.text(.Standard) == "67\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Access: stabilized failure arguments preserve additional outcomes" {
+    let source = r"""
+        import std::async using Operation;
+        enum Extra { Added }
+        async fn leaf(value: i32) -> i32 => value;
+        private async fn forwarded<throw E>(&&pending: Operation<i32, throw E>, reject: bool) -> i32 {
+            if reject { throw Extra::Added; }
+            return (await pending)?;
+        }
+        private async fn repeat<throw E>(&&pending: Operation<i32, throw E>, again: bool, reject: bool) -> i32 {
+            if again {
+                return (await repeat(forwarded(&&pending, reject), false, reject))?;
+            }
+            return (await pending)?;
+        }
+        async fn main() {
+            let accepted = try { await repeat(leaf(67), true, false)? } catch { Extra(_) => 0 };
+            let rejected = try { await repeat(leaf(67), true, true)? } catch { Extra(_) => 17 };
+            println(accepted, rejected);
+        }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(1000000, .Empty))?;
+        check(output.text(.Standard) == "67 17\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Access: recursive failure substitution rejects growing conditional effects" {
+    let source = r"""
+        import std::async using Operation;
+        async fn leaf(value: i32) -> i32 => value;
+        private async fn forwarded<throw E>(&&pending: Operation<i32, throw E>, recur: bool) -> i32 {
+            if recur { return (await repeat(&&pending, false))?; }
+            return (await pending)?;
+        }
+        private async fn repeat<throw E>(&&pending: Operation<i32, throw E>, again: bool) -> i32 {
+            if again { return (await repeat(forwarded(&&pending, false), false))?; }
+            return (await pending)?;
+        }
+        async fn main() { println(await repeat(leaf(67), true)); }
+        """;
+    try {
+        check_test_source(source.bytes, limited_input(1000000, .Empty))?;
+        fail("an unresolved recursive effect expression cannot introduce fresh applications");
+    } catch {
+        CompilationFailure(failure) => check(
+            source_diagnostic(failure).message
+            == "recursive failure substitution grows a conditional effect expression"
+        ),
+    }
+}

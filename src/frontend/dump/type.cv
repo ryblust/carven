@@ -1,0 +1,105 @@
+import .writer using Writer;
+import frontend.parsing.tree using {
+    FailureClause,
+    PathPart,
+    SourcePath,
+    SyntaxArgument,
+    TypeAnnotation,
+    TypeSyntax,
+}
+import std::meta using active_case;
+
+const fn annotation(&out: Writer, label: str, selection: TypeAnnotation) {
+    match selection {
+        .Inferred => out.line(f"{label} <inferred>"),
+        .Explicit(id) => out.type_node(label, id),
+    }
+}
+
+const fn failures(&out: Writer, label: str, selection: FailureClause) {
+    match selection {
+        .Inferred => out.line(f"{label} <inferred>"),
+        .Explicit(types) => {
+            out.list(label, types.length());
+            for id in types {
+                out.type_node("", id);
+            }
+            out.close();
+        },
+    }
+}
+
+const fn component(&out: Writer, label: str, part: PathPart) {
+    out.node(label, "PathComponent", part.span);
+    out.value("name", part.name);
+    if !part.arguments.is_empty() {
+        out.list("type_arguments", part.arguments.length());
+        for argument in part.arguments {
+            match argument {
+                .Projection(id) => out.expression("projection", id),
+                .Type(id) => out.type_node("type", id),
+                .Failures(clause) => failures(&out, "failures", clause),
+            }
+        }
+        out.close();
+    }
+    out.close();
+}
+
+const fn path(&out: Writer, label: str, value: SourcePath) {
+    let qualification = if value.global { "Global" } else { "Relative" };
+    out.line(f"{label} {qualification}");
+    out.open();
+    for part in value.parts {
+        component(&out, "", part);
+    }
+    out.close();
+}
+
+const fn type_node(&out: Writer, label: str, value: TypeSyntax) {
+    match value.kind {
+        .Named(name) => {
+            out.node(label, "NamedType", value.span);
+            path(&out, "path", name);
+        },
+        .Pointer(element, access) => {
+            out.node(label, "PointerType", value.span);
+            out.line(f"access {active_case(access).name}");
+            out.type_node("pointee", element);
+        },
+        .Slice(element) => {
+            out.node(label, "SliceType", value.span);
+            out.type_node("element", element);
+        },
+        .Array(element, count) => {
+            out.node(label, "ArrayType", value.span);
+            out.type_node("element", element);
+            out.expression("extent", count);
+        },
+        .Callable(signature) => {
+            out.node(label, "CallableType", value.span);
+            out.list("parameters", signature.parameters.length());
+            for parameter in signature.parameters {
+                out.node("", "CallableTypeParameter", parameter.span);
+                out.line(f"access {active_case(parameter.access).name}");
+                out.type_node("type", parameter.value_type);
+                out.close();
+            }
+            out.close();
+            out.type_node("result", signature.result);
+            match signature.failures {
+                .Explicit(_) => failures(&out, "failures", signature.failures),
+                .Inferred => {},
+            }
+        },
+        .Tuple(elements) => {
+            out.node(label, "TupleType", value.span);
+            out.list("elements", elements.length());
+            for id in elements {
+                out.type_node("", id);
+            }
+            out.close();
+        },
+    }
+    out.close();
+}

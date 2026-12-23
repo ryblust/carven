@@ -1,0 +1,481 @@
+import .clang_trace using { NativeAction, process_action, process_cost }
+import .shared_receipts using {
+    absolute,
+    compiled_source,
+    linked_objects,
+    need,
+    recorded_tool,
+    relative
+}
+import .workspace using { copy_tree, discard_output }
+import runner.process using Digests;
+import runner.support using { BenchmarkError, executable, launch_logged, read_evidence }
+import runner.workspace using new_report;
+import std::collections using HashSet;
+import std::compiler.installation using { ToolchainLayoutError, root }
+import std::core using NumberParseError;
+import std::fs using {
+    FileError,
+    canonical,
+    create_directories,
+    files,
+    join,
+    parent,
+    read_text,
+    remove,
+    status,
+    write_text
+}
+import std::json using { JSONValue, JSONValueError }
+import std::process using operating_system;
+import std::utf using { contains, ends_with, LineCursor, starts_with }
+
+private const roles = ["coral", "birch", "coral.test", "birch.test", "bridge.test"];
+private const outputs = [
+    "ordinary-coral",
+    "ordinary-birch",
+    "inline-coral",
+    "inline-birch",
+    "explicit-bridge"
+];
+private const original_header = "#pragma once\n#define NATIVE_PROBE_VALUE 40\n";
+private const edited_header = "#pragma once\n#define NATIVE_PROBE_VALUE 52\n";
+private const rejection = "NATIVE_PRODUCER_SHADOW_REJECTION";
+
+private struct Request {
+    compiler: String,
+    jobs: u64,
+    require_shared: bool,
+    warm_only: bool,
+}
+
+private struct ProducerStudy {
+    compiler: String,
+    jobs: u64,
+    root: String,
+    report: String,
+    rows: JSONValue,
+    require_shared: bool,
+}
+
+private enum PhaseKind {
+    Observe,
+    Producer,
+    Unchanged,
+    Named(str),
+    Relink(str),
+    RejectShadow,
+}
+
+private struct LinkInput {
+    path: String,
+    sha256: String,
+}
+
+private fn request(args: [String]) -> Request throw FileError + BenchmarkError {
+    var result = Request {
+        jobs: 1,
+        ...
+    };
+    var selected = String {};
+    var index = 0usize;
+    while index < args.length() {
+        let argument = args[index].as_str();
+        index += 1;
+        match argument {
+            "--require-shared" => { result.require_shared = true; },
+            "--warm-only" => { result.warm_only = true; },
+            "--jobs" => {
+                need(index < args.length(), "--jobs needs a positive integer")?;
+                result.jobs = try {
+                    u64::parse(args[index])?
+                } catch {
+                    NumberParseError(_) => throw BenchmarkError::Failed(
+                        "--jobs needs a positive integer"
+                    ),
+                };
+                need(result.jobs != 0, "--jobs needs a positive integer")?;
+                index += 1;
+            },
+            _ => {
+                need(
+                    selected.is_empty() && !starts_with(argument, "-"),
+                    "expected one kit or compiler path"
+                )?;
+                selected = argument;
+            },
+        }
+    }
+    let compiler: String = if selected.is_empty() { executable("carven")? }
+    else if status(selected)? == .Directory { join(selected, "bin/carven") }
+    else { executable(selected)? };
+    result.compiler = canonical(compiler)?;
+    return result;
+}
+
+// A role-local materialization has the same source as a native compile receipt.
+private fn object_slots(root: str) -> HashSet<String> throw FileError + BenchmarkError {
+    var result = HashSet<String>::new();
+    let source = join(root, "probe.cpp");
+    for role in roles {
+        let directory = join(root, f"build/release/state/{role}/objects");
+        for path in files({
+            root: directory,
+            ...
+        })? {
+            if !ends_with(path, ".state")
+                || !starts_with(read_text(path)?, "carven-native-metadata-v1\n") =>
+                continue;
+            let (input, output) = compiled_source(path)?;
+            if input.is_empty() || absolute(root, input)? != source => continue;
+            need(!output.is_empty(), f"missing authored output in {path}")?;
+            result.insert(absolute(root, output)?);
+        }
+    }
+    return result;
+}
+
+private fn output_actions(root: str, trace: str, kind: NativeAction, output: str) -> u64 {
+    var count = 0u64;
+    let local = relative(root, output);
+    var cursor = LineCursor::new(trace);
+    while {
+        match cursor.next() {
+            .Missing => break,
+            .Found(line) => {
+                let (action, path, _) = process_action(line);
+                if action == kind && (path == local || path == output) => count += 1;
+            },
+        }
+    }
+    return count;
+}
+
+private fn authored_outputs(root: str, trace: str, slots: HashSet<String>) -> Vector<String> {
+    var outputs: Vector<String> = [];
+    for path in slots.values() {
+        for _ in 0..output_actions(root, trace, .Object, path) {
+            outputs.push(path);
+        }
+    }
+    return outputs;
+}
+
+private fn links(
+    root: str,
+    report: str,
+    phase: str,
+    slots: HashSet<String>,
+    digests: Digests,
+    &row: JSONValue
+) -> Vector<LinkInput> throw FileError + BenchmarkError + JSONValueError {
+    var linked = JSONValue::object();
+    var objects: Vector<LinkInput> = [];
+    for role in roles {
+        let path = join(root, f"build/release/state/{role}/link.state");
+        let text = read_text(path)?;
+        let evidence = join(report, f"{phase}-{role}-link.state");
+        write_text(evidence, text)?;
+        let accepted = linked_objects(text, evidence, root)?;
+        var selected = String {};
+        for candidate in accepted.values() {
+            if !slots.contains(candidate) => continue;
+            need(selected.is_empty(), f"multiple authored objects in {path}")?;
+            selected = candidate;
+        }
+        need(!selected.is_empty(), f"no authored object in {path}")?;
+        let sha256 = digests.sha(selected)?;
+        var input = JSONValue::object();
+        input.set("path", JSONValue::string(selected))?;
+        input.set("sha256", JSONValue::string(sha256))?;
+        input.set("receipt", JSONValue::string(evidence))?;
+        input.set("cxx", JSONValue::string(recorded_tool(path)?))?;
+        objects.push({
+            path: &&selected,
+            sha256: &&sha256
+        });
+        linked.set(role, &&input)?;
+    }
+    row.set("links", &&linked)?;
+    return objects;
+}
+
+private fn verify_outputs(
+    study: ProducerStudy,
+    name: str,
+    values: [i32; 5],
+    target: str,
+    log: str
+) throw FileError + BenchmarkError {
+    let actual = read_text(log)?;
+    for index in 0..outputs.length() {
+        let label = outputs[index];
+        let required = f"{label} {values[index]}";
+        if index < 2 {
+            if !target.is_empty() => continue;
+            let binary = join(study.root, f"build/release/bin/{roles[index]}");
+            let result = join(study.report, f"{name}-{label}.stdout");
+            need(
+                launch_logged(binary, [], study.root, result)? == 0
+                && read_text(result)? == f"{required}\n",
+                f"{name}: unexpected {label} output in {result}"
+            )?;
+            continue;
+        }
+        let selected = target.is_empty() || label == f"inline-{target}";
+        var found = false;
+        var cursor = LineCursor::new(actual);
+        while {
+            match cursor.next() {
+                .Missing => break,
+                .Found(line) => {
+                    if !starts_with(line, f"{label} ") => continue;
+                    need(
+                        selected && !found && line == required,
+                        f"{name}: unexpected output '{line}' in {log}"
+                    )?;
+                    found = true;
+                },
+            }
+        }
+        need(found == selected, f"{name}: expected {required} in {log}")?;
+    }
+}
+
+private fn save(&study: ProducerStudy, &&row: JSONValue) throw FileError + JSONValueError {
+    study.rows.push(&&row)?;
+    write_text(join(study.report, "phases.json"), study.rows.to_json()?)?;
+}
+
+private fn run_phase(
+    &study: ProducerStudy,
+    name: str,
+    values: [i32; 5],
+    kind: PhaseKind
+) throw FileError + BenchmarkError + JSONValueError {
+    let target = match kind {
+        .Named(value) => value,
+        _ => ""
+    };
+    let trace = join(study.report, f"{name}-clang.csv");
+    write_text(trace, "")?;
+    let log = join(study.report, f"{name}.log");
+    let cache = join(study.report, "cache");
+    var command: Vector<String> = [
+        f"XDG_CACHE_HOME={cache}",
+        "CC_PRINT_PROC_STAT=1",
+        f"CC_PRINT_PROC_STAT_FILE={trace}",
+        study.compiler,
+        "test",
+        "--release",
+        "-j",
+        f"{study.jobs}"
+    ];
+    if !target.is_empty() => command.push(target);
+    let code = launch_logged("/usr/bin/env", command, study.root, log)?;
+    process_cost(study.report, name)?;
+
+    let cost = read_evidence(join(study.report, f"{name}-cpu.json"))?;
+    var native_actions = 0u64;
+    for label in ["objects", "pch", "linker", "other_native"] {
+        native_actions += cost.get(label)?.get_u64("actions")?;
+    }
+
+    var row = JSONValue::object();
+    row.set("phase", JSONValue::string(name))?;
+    row.set("exit_status", JSONValue::integer(code as i64))?;
+    row.set("stdout", JSONValue::string(log))?;
+    row.set("stderr", JSONValue::string(f"{log}.stderr"))?;
+    row.set("clang_csv", JSONValue::string(trace))?;
+    row.set("native_cost", &&cost)?;
+    if code != 0 || kind == .RejectShadow {
+        save(&study, &&row)?;
+        need(kind == .RejectShadow && code != 0, f"{name}: unexpected status in {log}.stderr")?;
+        let diagnostic = read_text(f"{log}.stderr")?;
+        need(
+            contains(diagnostic, rejection)
+            && contains(diagnostic, "birch.test/native-producer-shadow.hpp"),
+            f"{name}: role-specific diagnostic missing in {log}.stderr"
+        )?;
+        return;
+    }
+
+    let slots = object_slots(study.root)?;
+    let native_trace = read_text(trace)?;
+    let authored = authored_outputs(study.root, native_trace, slots);
+    let digests = Digests::new(study.report)?;
+    let linked = links(study.root, study.report, name, slots, digests, &row)?;
+    var physical = HashSet<String>::new();
+    var hashes = HashSet<String>::new();
+    for input in linked {
+        let path = input.path;
+        let sha256 = input.sha256;
+        physical.insert(&&path);
+        hashes.insert(&&sha256);
+    }
+    var outputs = JSONValue::array();
+    for path in authored {
+        var output = JSONValue::object();
+        output.set("path", JSONValue::string(path))?;
+        output.set("sha256", JSONValue::string(digests.sha(path)?))?;
+        outputs.push(&&output)?;
+    }
+    row.set("authored_compiles", JSONValue::unsigned_integer(authored.length() as u64))?;
+    row.set("authored_compile_outputs", &&outputs)?;
+    row.set("physical_link_inputs", JSONValue::unsigned_integer(physical.length() as u64))?;
+    row.set("distinct_object_bytes", JSONValue::unsigned_integer(hashes.length() as u64))?;
+    save(&study, &&row)?;
+    verify_outputs(study, name, values, target, log)?;
+    for index in 0..roles.length() {
+        need(
+            parent(linked[index].path) == join(study.root, f"build/release/objects/{roles[index]}"),
+            f"{name}: {roles[index]} did not link its role-local authored object"
+        )?;
+    }
+    for index in 1..values.length() {
+        if values[index] != values[0] => need(
+            linked[index].sha256 != linked[0].sha256,
+            f"{name}: divergent consumer linked the same bytes"
+        )?;
+    }
+    match kind {
+        .Relink(role) => {
+            let destination = join(study.root, f"build/release/bin/{role}");
+            need(
+                output_actions(study.root, native_trace, .Link, destination) == 1,
+                f"{name}: expected a real link for {role}"
+            )?;
+        },
+        _ => {},
+    }
+
+    if study.require_shared && kind == .Producer {
+        need(
+            authored.length() == 1 && hashes.length() == 1,
+            f"{name}: expected one native compile and identical bytes in five link slots"
+        )?;
+        need(
+            digests.sha(authored[0])? == linked[0].sha256,
+            f"{name}: linker slots did not receive the actual compile output"
+        )?;
+    }
+    if study.require_shared && kind == .Unchanged {
+        need(native_actions == 0, f"{name}: unexpected native action; see {trace}")?;
+    }
+    println(
+        f"{name}: {authored.length()} authored compiles, {physical.length()} link slots, {hashes.length()} distinct object digests"
+    );
+}
+
+private fn run_study(
+    &study: ProducerStudy,
+    warm_only: bool
+) throw FileError + BenchmarkError + JSONValueError {
+    let cold = [40; 5];
+    let edited = [52; 5];
+    run_phase(&study, "cold", cold, .Producer)?;
+    run_phase(&study, "warm", cold, .Unchanged)?;
+    if warm_only {
+        run_phase(&study, "named", cold, .Named("birch"))?;
+        return;
+    }
+
+    let common = join(study.root, "probe-value.hpp");
+    need(read_text(common)? == original_header, "unexpected original fixture header")?;
+    write_text(common, edited_header)?;
+    run_phase(&study, "header-edit", edited, .Producer)?;
+
+    let same_name = join(study.root, "build/release/generated/coral.test/probe-value.hpp");
+    need(status(same_name)? == .Missing, f"fixture generated an unexpected '{same_name}'")?;
+    write_text(same_name, "#pragma once\n#define NATIVE_PROBE_VALUE 81\n")?;
+    let same_name_values = [52, 52, 81, 52, 52];
+    run_phase(&study, "same-name-shadow", same_name_values, .Observe)?;
+    for role in ["birch", "birch.test"] {
+        remove(join(study.root, f"build/release/bin/{role}"))?;
+        run_phase(&study, f"relink-{role}", same_name_values, .Relink(role))?;
+    }
+    run_phase(&study, "same-name-warm", same_name_values, .Unchanged)?;
+    remove(same_name)?;
+    run_phase(&study, "remove-same-name", edited, .Observe)?;
+
+    let shadow = join(study.root, "build/release/generated/birch.test/native-producer-shadow.hpp");
+    need(status(shadow)? == .Missing, f"fixture generated an unexpected '{shadow}'")?;
+    write_text(shadow, "#pragma once\n#define NATIVE_PROBE_EFFECTIVE 73\n")?;
+    let excluded = [52, 52, 52, 73, 52];
+    run_phase(&study, "new-include", excluded, .Observe)?;
+    run_phase(&study, "named-shadow", excluded, .Named("birch"))?;
+    write_text(shadow, f"#error {rejection}\n")?;
+    run_phase(&study, "reject-shadow", edited, .RejectShadow)?;
+    remove(shadow)?;
+    run_phase(&study, "remove-shadow", edited, .Observe)?;
+
+    write_text(common, original_header)?;
+    run_phase(&study, "restore-header", cold, .Producer)?;
+    run_phase(&study, "restored-warm", cold, .Unchanged)?;
+}
+
+private fn record_identity(
+    study: ProducerStudy,
+    fixture: str
+) throw FileError + BenchmarkError + JSONValueError {
+    let sdk = try {
+        root(study.compiler)?
+    } catch {
+        ToolchainLayoutError(error) => throw BenchmarkError::SDK(error),
+    };
+    let digests = Digests::new(study.report)?;
+    var identity = JSONValue::object();
+    identity.set(
+        "compiler",
+        digests.identity(study.compiler, ["--version"], join(study.report, "compiler-version.log"))?
+    )?;
+    identity.set("sdk", JSONValue::string(sdk))?;
+    identity.set("sdk_sha256", JSONValue::string(digests.tree(join(sdk, "crafts/carven"))?))?;
+    identity.set("fixture", JSONValue::string(fixture))?;
+    identity.set("fixture_sha256", JSONValue::string(digests.tree(fixture)?))?;
+    identity.set("workspace", JSONValue::string(study.root))?;
+    identity.set("jobs", JSONValue::unsigned_integer(study.jobs))?;
+    write_text(join(study.report, "identity.json"), identity.to_json()?)?;
+}
+
+fn run_native_producer(project: str, args: [String]) throw FileError + BenchmarkError {
+    for argument in args {
+        if argument == "--help" || argument == "-h" {
+            println(
+                "carven interpret run.cv -- native-producer [KIT | COMPILER] [--jobs N] [--require-shared] [--warm-only]"
+            );
+            println(
+                "Run the five ThinLTO consumers on macOS and check their authored-object links."
+            );
+            return;
+        }
+    }
+    need(
+        operating_system() == .MacOS,
+        "native-producer requires Clang process statistics on macOS"
+    )?;
+    let options = request(args)?;
+    let source = join(project, "compiler/fixtures/native-producer");
+    let report = new_report(project, "native-producer")?;
+    let root = join(report, "project");
+    create_directories(root)?;
+    copy_tree(source, root)?;
+    var study = ProducerStudy {
+        compiler: options.compiler,
+        jobs: options.jobs,
+        root: root,
+        report: report,
+        rows: JSONValue::array(),
+        require_shared: options.require_shared,
+    };
+    println(f"Report: {report}");
+    try {
+        record_identity(study, source)?;
+        run_study(&study, options.warm_only)?;
+        for temporary in [join(root, "build"), join(report, "cache")] {
+            if status(temporary)? != .Missing => discard_output(temporary)?;
+        }
+    } catch {
+        JSONValueError(error) => throw BenchmarkError::Evidence(report, error),
+    }
+}

@@ -1,0 +1,139 @@
+import compilation.analysis using source_project;
+import compilation.report using CompilationFailure;
+import evaluation.execution.entry using execute;
+import evaluation.native.model using { ExecutionInput, limited_input }
+import project.model using Compilation;
+import semantic.product.archive.model using DefinitionArchive;
+import semantic.program.analyze using assemble_product;
+import semantic.program.model using {
+    AnalysisError,
+    AnalysisFailure,
+    ExecutionInterrupted,
+    ExecutionLimit
+}
+import semantic.program.product using ProductAnalysis;
+import std::collections using Lookup;
+
+private const fn build(
+    project: Compilation,
+    prior: DefinitionArchive,
+    input: ExecutionInput
+) -> ProductAnalysis throw AnalysisError + AnalysisFailure {
+    var work = assemble_product(
+        project.modules,
+        project.entry,
+        input,
+        .Production,
+        prior,
+        true,
+        {
+            enabled: true,
+            unchanged: [false],
+            closed_sources: [false],
+            ...
+        }
+    )?;
+    work.materialize(project.modules, .All)?;
+    return work.finish(project.modules)?;
+}
+
+private const fn interruption(
+    project: Compilation,
+    prior: DefinitionArchive,
+    input: ExecutionInput
+) -> Lookup<ExecutionInterrupted> throw AnalysisError + AnalysisFailure {
+    try {
+        build(project, prior, input)?;
+        return .Missing;
+    } catch {
+        AnalysisFailure(failure) => {
+            if failure.issues.length() == 1 {
+                match failure.issues[0] {
+                    .Interrupted(site) => return .Found(site),
+                    _ => {},
+                }
+            }
+            rethrow;
+        },
+    }
+}
+
+private const fn fixture(argument: str, update: str, prefix: str, report: bool) -> String {
+    let before = if report { "println(\"first\");" } else { "" };
+    let after = if report { "println(n);" } else { "" };
+    let leaf = f"private const fn sum(text: str) -> usize {{ var count = 0usize; for byte in text.bytes {{ {update} }} return count; }}";
+    let caller = f"private const fn observe() -> usize {{ {before} let n = sum(\"{argument}\"); {after} return n + sum(\"a\"); }}";
+    return f"{prefix}\n{leaf}\n{caller}\nconst answer = observe();\nfn main() {{ println(answer); }}";
+}
+
+test "Products: pure static calls follow their concrete code and arguments across builds" {
+    try {
+        let input = limited_input(10000, .Empty);
+        let add = "count += byte as usize;";
+        let changed = "count += (byte as usize) + 1;";
+        var prior: DefinitionArchive = {};
+        for (argument, body, prefix, report, log, expected) in [
+            ("ab", add, "", false, "", "292\n"),
+            ("ab", add, "// relocated", false, "", "292\n"),
+            ("bc", add, "", false, "", "294\n"),
+            ("bc", changed, "", false, "", "297\n"),
+            ("bc", changed, "", true, "first\n199\n", "297\n"),
+            ("ab", add, "", false, "", "292\n"),
+            (
+                "ab",
+                "println(byte); count += byte as usize;",
+                "",
+                true,
+                "first\n97\n98\n195\n97\n",
+                "292\n"
+            ),
+        ] {
+            let project = source_project(fixture(argument, body, prefix, report).bytes)?;
+            let product = build(project, prior, input)?;
+            check(product.analysis.output.text(.Standard) == log);
+            let result = execute(product.analysis.program, [], input)?;
+            check(result.output.text(.Standard) == expected);
+            prior = (&&product).definitions;
+        }
+    } catch {
+        CompilationFailure(_) | AnalysisError(_) | AnalysisFailure(_) =>
+            fail("static execution must preserve ordered effects and the current computed value"),
+    }
+}
+
+test "Products: warm scalar evaluation retains step and construction interruption sites" {
+    try {
+        let update = "count += byte as usize; for _ in 0usize..2 { count += 1; }";
+        let project = source_project(fixture("abc", update, "", false).bytes)?;
+        let ample = limited_input(10000, .Empty);
+        let original = build(project, {}, ample)?;
+        var step_budget = ample;
+        step_budget.static_limits.steps = .Limited(16);
+        var construction_budget = ample;
+        construction_budget.static_limits.construction = .Limited(4);
+        for (input, limit) in [
+            (step_budget, ExecutionLimit::Steps),
+            (construction_budget, ExecutionLimit::Construction),
+        ] {
+            match (
+                interruption(project, {}, input)?,
+                interruption(project, original.definitions, input)?
+            )
+            {
+                (.Found(cold), .Found(warm)) => {
+                    check(cold.limit == limit && warm.limit == limit && cold.source == warm.source);
+                    check(cold.span.start == warm.span.start && cold.span.end == warm.span.end);
+                },
+                _ => fail("an insufficient static budget must stop cold and warm evaluation"),
+            }
+        }
+        let warm = build(project, original.definitions, ample)?;
+        for product in [original, warm] {
+            let result = execute(product.analysis.program, [], ample)?;
+            check(result.output.text(.Standard) == "399\n");
+        }
+    } catch {
+        CompilationFailure(_) | AnalysisError(_) | AnalysisFailure(_) =>
+            fail("execution should either complete or report a resource interruption"),
+    }
+}

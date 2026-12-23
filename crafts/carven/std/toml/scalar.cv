@@ -1,23 +1,21 @@
 import .node using { Node, DateTimeKind }
 import .syntax using error;
+import std::ascii using hex_value;
 import std::core using NumberParseError;
-import std::toml using TOMLError;
+import std::toml using TOMLParseError;
 
-private const fn digit(byte: u8) -> u32 {
-    return match byte {
-        0x30..=0x39 => (byte - 0x30) as u32,
-        0x41..=0x46 => (byte - 0x41 + 10) as u32,
-        0x61..=0x66 => (byte - 0x61 + 10) as u32,
-        _ => 16,
+private const fn digit(byte: u8) -> u32 =>
+    match hex_value(byte) {
+        .Found(part) => part as u32,
+        .Missing => 16,
     };
-}
 
 private const fn digits(
     bytes: [u8],
     &offset: usize,
     base: u32,
     &clean: String
-) -> usize throw TOMLError {
+) -> usize throw TOMLParseError {
     let start = offset;
     var count: usize = 0;
     while offset < bytes.length() {
@@ -28,17 +26,22 @@ private const fn digits(
         offset += 1;
         if offset < bytes.length() && bytes[offset] == 0x5f {
             offset += 1;
-            if offset == bytes.length() || digit(bytes[offset]) >= base => throw error(
-                .InvalidNumber,
-                offset - 1
-            );
+            if offset == bytes.length() || digit(bytes[offset]) >= base =>
+                throw error(.InvalidNumber, offset - 1);
         }
     }
     if count == 0 => throw error(.InvalidNumber, start);
     return count;
 }
 
-private const fn number(text: str, start: usize) -> Node throw TOMLError {
+private const fn parse_float(text: str, start: usize) -> Node throw TOMLParseError =>
+    try {
+        .Float(f64::parse(text)?)
+    } catch {
+        NumberParseError(_) => throw error(.InvalidNumber, start),
+    };
+
+private const fn number(text: str, start: usize) -> Node throw TOMLParseError {
     let bytes = text.bytes;
     var offset: usize = 0;
     var clean = String {};
@@ -51,11 +54,10 @@ private const fn number(text: str, start: usize) -> Node throw TOMLError {
     if offset == bytes.length() => throw error(.InvalidNumber, start + offset);
 
     let unsigned_text = str::from_utf8_unchecked(bytes.slice(offset, bytes.length()));
-    if unsigned_text == "inf" {
-        let value = 1.0f64 / 0.0;
-        return .Float(if negative { -value } else { value });
+    if unsigned_text == "inf" || unsigned_text == "nan" {
+        clean.append(unsigned_text);
+        return parse_float(clean, start)?;
     }
-    if unsigned_text == "nan" => return .Float(0.0f64 / 0.0);
     var base: u32 = 10;
     if bytes.length() - offset >= 2 && bytes[offset] == 0x30 {
         base = match bytes[offset + 1] {
@@ -73,21 +75,19 @@ private const fn number(text: str, start: usize) -> Node throw TOMLError {
     let count = try {
         digits(bytes, &offset, base, &clean)?
     } catch {
-        TOMLError(failure) => throw error(failure.kind, start + failure.offset),
+        TOMLParseError(failure) => throw error(failure.kind, start + failure.offset),
     };
-    if base == 10 && count > 1 && bytes[first] == 0x30 => throw error(
-        .InvalidNumber,
-        start + first + 1
-    );
+    if base == 10 && count > 1 && bytes[first] == 0x30 =>
+        throw error(.InvalidNumber, start + first + 1);
     var real = false;
     if base == 10 && offset < bytes.length() && bytes[offset] == 0x2e {
         real = true;
         clean.push('.');
         offset += 1;
         try {
-            let _ = digits(bytes, &offset, 10, &clean)?;
+            digits(bytes, &offset, 10, &clean)?;
         } catch {
-            TOMLError(failure) => throw error(failure.kind, start + failure.offset),
+            TOMLParseError(failure) => throw error(failure.kind, start + failure.offset),
         }
     }
     if base == 10 && offset < bytes.length() && (bytes[offset] == 0x65 || bytes[offset] == 0x45) {
@@ -99,19 +99,13 @@ private const fn number(text: str, start: usize) -> Node throw TOMLError {
             offset += 1;
         }
         try {
-            let _ = digits(bytes, &offset, 10, &clean)?;
+            digits(bytes, &offset, 10, &clean)?;
         } catch {
-            TOMLError(failure) => throw error(failure.kind, start + failure.offset),
+            TOMLParseError(failure) => throw error(failure.kind, start + failure.offset),
         }
     }
     if offset != bytes.length() => throw error(.InvalidNumber, start + offset);
-    if real {
-        return try {
-            .Float(f64::parse(clean)?)
-        } catch {
-            NumberParseError(_) => throw error(.InvalidNumber, start),
-        };
-    }
+    if real => return parse_float(clean, start)?;
     let limit = if negative { 9223372036854775808u64 } else { 9223372036854775807u64 };
     var value: u64 = 0;
     for byte in clean.bytes {
@@ -129,11 +123,9 @@ private const fn decimal(
     offset: usize,
     count: usize,
     start: usize
-) -> u32 throw TOMLError {
-    if offset > bytes.length() || bytes.length() - offset < count => throw error(
-        .InvalidDateTime,
-        start + bytes.length()
-    );
+) -> u32 throw TOMLParseError {
+    if offset > bytes.length() || bytes.length() - offset < count =>
+        throw error(.InvalidDateTime, start + bytes.length());
     var value: u32 = 0;
     for index in offset..offset + count {
         let next = digit(bytes[index]);
@@ -143,7 +135,7 @@ private const fn decimal(
     return value;
 }
 
-private const fn date_time(text: str, start: usize, const date: bool) -> Node throw TOMLError {
+private const fn date_time(text: str, start: usize, const date: bool) -> Node throw TOMLParseError {
     let bytes = text.bytes;
     var offset: usize = 0;
     var kind: DateTimeKind = .LocalTime;
@@ -159,11 +151,9 @@ private const fn date_time(text: str, start: usize, const date: bool) -> Node th
         };
         if month == 2 && year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => days = 29;
         if day == 0 || day > days => throw error(.InvalidDateTime, start + 8);
-        if bytes.length() == 10 => return .DateTime(text as String, .LocalDate);
-        if bytes[10] != 0x54 && bytes[10] != 0x74 && bytes[10] != 0x20 => throw error(
-            .InvalidDateTime,
-            start + 10
-        );
+        if bytes.length() == 10 => return .DateTime(text, .LocalDate);
+        if bytes[10] != 0x54 && bytes[10] != 0x74 && bytes[10] != 0x20 =>
+            throw error(.InvalidDateTime, start + 10);
         offset = 11;
         kind = .LocalDateTime;
     }
@@ -174,7 +164,8 @@ private const fn date_time(text: str, start: usize, const date: bool) -> Node th
         || bytes[offset + 5] != 0x3a
         || hour > 23
         || minute > 59
-        || second > 60 {
+        || second > 60
+    {
         throw error(.InvalidDateTime, start + offset);
     }
     offset += 8;
@@ -191,37 +182,27 @@ private const fn date_time(text: str, start: usize, const date: bool) -> Node th
         if bytes[offset] == 0x5a || bytes[offset] == 0x7a {
             offset += 1;
         } else {
-            if bytes[offset] != 0x2b && bytes[offset] != 0x2d => throw error(
-                .InvalidDateTime,
-                start + offset
-            );
+            if bytes[offset] != 0x2b && bytes[offset] != 0x2d =>
+                throw error(.InvalidDateTime, start + offset);
             offset += 1;
             let zone_hour = decimal(bytes, offset, 2, start)?;
             let zone_minute = decimal(bytes, offset + 3, 2, start)?;
-            if bytes[offset + 2] != 0x3a || zone_hour > 23 || zone_minute > 59 => throw error(
-                .InvalidDateTime,
-                start + offset
-            );
+            if bytes[offset + 2] != 0x3a || zone_hour > 23 || zone_minute > 59 =>
+                throw error(.InvalidDateTime, start + offset);
             offset += 5;
         }
     }
     if offset != bytes.length() => throw error(.InvalidDateTime, start + offset);
-    return .DateTime(text as String, kind);
+    return .DateTime(text, kind);
 }
 
-const fn scalar(text: str, start: usize) -> Node throw TOMLError {
+const fn scalar(text: str, start: usize) -> Node throw TOMLParseError {
     if text == "true" => return .Boolean(true);
     if text == "false" => return .Boolean(false);
     let bytes = text.bytes;
-    if bytes.length() >= 10 && bytes[4] == 0x2d && bytes[7] == 0x2d => return date_time(
-        text,
-        start,
-        true
-    )?;
-    if bytes.length() >= 8 && bytes[2] == 0x3a && bytes[5] == 0x3a => return date_time(
-        text,
-        start,
-        false
-    )?;
+    if bytes.length() >= 10 && bytes[4] == 0x2d && bytes[7] == 0x2d =>
+        return date_time(text, start, true)?;
+    if bytes.length() >= 8 && bytes[2] == 0x3a && bytes[5] == 0x3a =>
+        return date_time(text, start, false)?;
     return number(text, start)?;
 }

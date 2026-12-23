@@ -1,0 +1,345 @@
+import evaluation.execution.model using {
+    Input,
+    State,
+    Transfer,
+    construction_allowance,
+    transfer_error,
+    unavailable_error
+}
+import evaluation.native.model using limit_value;
+import evaluation.operation.integer using convert;
+import evaluation.value.access using integer_type;
+import evaluation.value.storage using {
+    Memory,
+    ObjectID,
+    byte_backing,
+    byte_range,
+    element,
+    length,
+    sequence_alive,
+    text,
+    object_row,
+    object_type
+}
+import semantic.type.canonical using { IntegerInfo, aggregate_display, integer_info }
+import source.text using Span;
+
+private const structural_bytes = 16384usize;
+private const element_limit = 64usize;
+private const depth_limit = 8usize;
+
+private class Display {
+    source: usize,
+    span: Span,
+    allowance: usize,
+    structural: bool,
+    contents: String,
+    truncated: bool,
+
+    const fn new(source: usize, span: Span, allowance: usize, structural: bool) -> Display => {
+        source: source,
+        span: span,
+        allowance: allowance,
+        structural: structural,
+        ...
+    };
+
+    const fn check_backing(self, memory: Memory, value: ObjectID) throw Transfer {
+        if !sequence_alive(memory, value) => throw transfer_error(
+            self.source,
+            self.span,
+            "the displayed view no longer has live backing"
+        );
+    }
+
+    const fn is_truncated(self) -> bool => self.truncated;
+
+    const fn quotes_scalar(self, depth: usize) -> bool => depth != 0 || self.structural;
+
+    const fn unavailable_value(self) -> Transfer =>
+        unavailable_error(
+            self.source,
+            self.span,
+            "native display needs a registered source conversion"
+        );
+
+    const fn room(self, bytes: usize) throw Transfer {
+        if bytes > self.allowance - self.contents.byte_length() => throw .Interrupted({
+            source: self.source,
+            span: self.span,
+            limit: .Construction,
+        });
+    }
+
+    const fn append(&self, content: str) throw Transfer {
+        if self.truncated => return;
+        let size = self.contents.byte_length();
+        if !self.structural || content.byte_length() <= structural_bytes - size {
+            self.room(content.byte_length())?;
+            self.contents.append(content);
+            return;
+        }
+
+        let bytes = content.bytes;
+        var end = structural_bytes - size;
+        while end != 0 && (bytes[end] & 0xc0) == 0x80 {
+            end -= 1;
+        }
+        self.room(end + 3)?;
+        self.contents.append(str::from_utf8_unchecked(bytes.slice(0, end)));
+        self.contents.append("...");
+        self.truncated = true;
+    }
+
+    const fn line(&self, depth: usize) throw Transfer {
+        self.append("\n")?;
+        for _ in 0..depth {
+            self.append("    ")?;
+        }
+    }
+
+    const fn quoted(&self, content: str, character: bool) throw Transfer {
+        let quote: str = if character { "'" } else { "\"" };
+        self.append(quote)?;
+        if self.truncated => return;
+        let bytes = content.bytes;
+        let visible = if self.structural {
+            structural_bytes - self.contents.byte_length() + 1
+        } else {
+            bytes.length()
+        };
+        let scan_end = visible.min(bytes.length());
+        var plain = 0usize;
+        for index in 0..scan_end {
+            let escape: str = match bytes[index] {
+                0x00 => "\\0",
+                0x09 => "\\t",
+                0x0a => "\\n",
+                0x0d => "\\r",
+                0x22 if !character => "\\\"",
+                0x27 if character => "\\'",
+                0x5c => "\\\\",
+                _ => "",
+            };
+            if escape.is_empty() => continue;
+            self.append(str::from_utf8_unchecked(bytes.slice(plain, index)))?;
+            self.append(escape)?;
+            if self.truncated => return;
+            plain = index + 1;
+        }
+        self.append(str::from_utf8_unchecked(bytes.slice(plain, bytes.length())))?;
+        self.append(quote)?;
+    }
+
+    const fn finish(&&self) -> String => (&&self).contents;
+}
+
+private const fn write_text(
+    &output: Display,
+    memory: Memory,
+    value: ObjectID,
+    nested: bool
+) throw Transfer {
+    if byte_backing(memory, value) {
+        let contents = str::from_utf8_unchecked(byte_range(memory, value));
+        if nested => output.quoted(contents, false)?;
+        else => output.append(contents)?;
+        return;
+    }
+    output.room(length(memory, value))?;
+    let contents = text(memory, value);
+    if nested => output.quoted(contents, false)?;
+    else => output.append(contents)?;
+}
+
+private const fn write_integer(&output: Display, info: IntegerInfo, bits: u64) throw Transfer {
+    if info.signed {
+        let signed = convert(bits, info, integer_info(.I64)) as i64;
+        output.append(f"{signed}")?;
+    } else => output.append(f"{bits}")?;
+}
+
+private const fn write(
+    input: Input,
+    memory: Memory,
+    value: ObjectID,
+    depth: usize,
+    &output: Display
+) throw Transfer {
+    if output.is_truncated() => return;
+    if depth >= depth_limit {
+        output.append("...")?;
+        return;
+    }
+    let program = input.program;
+    let type = object_type(memory, value.index);
+    output.check_backing(memory, value)?;
+    match program.types[type.index].kind {
+        .Record(index) => {
+            let name = program.declarations[program.records[index].declaration.index].name;
+            output.append(name)?;
+            if program.records[index].kind == .Class => return;
+            write_elements(input, memory, value, depth, &output)?;
+            return;
+        },
+        .Enum(index) => {
+            let selected = match object_row(memory, value.index)[0].kind {
+                .Enum(which, _) => which,
+                _ => {
+                    assert(false, "a source enum retains its selected case");
+                },
+            };
+            output.append(program.declarations[program.enums[index].declaration.index].name)?;
+            output.append("::")?;
+            output.append(program.enums[index].cases[selected].name)?;
+            if length(memory, value) != 0 => write_elements(input, memory, value, depth, &output)?;
+            return;
+        },
+        .Tuple(_) | .Array(_, _) | .Slice(_) | .Vector(_) => {
+            write_elements(input, memory, value, depth, &output)?;
+            return;
+        },
+        _ => {},
+    }
+
+    match object_row(memory, value.index)[0].kind {
+        .Unit => output.append("()")?,
+        .Integer(value_bits) => write_integer(&output, integer_type(program, type), value_bits)?,
+        .Real(number) => output.append(f"{number}")?,
+        .Real32(number) => output.append(f"{number}")?,
+        .Boolean(value) => output.append(if value { "true" } else { "false" })?,
+        .Character(value) => {
+            var scalar = String {};
+            scalar.push(value);
+            if output.quotes_scalar(depth) => output.quoted(scalar, true)?;
+            else => output.append(scalar)?;
+        },
+        .Text(_) | .TextView(_) => {
+            let quoted = output.quotes_scalar(depth);
+            write_text(&output, memory, value, quoted)?;
+        },
+        .Range(first, last, inclusive) => {
+            write(input, memory, first, depth + 1, &output)?;
+            output.append(if inclusive { "..=" } else { ".." })?;
+            write(input, memory, last, depth + 1, &output)?;
+        },
+        .Pointer(.Null) => output.append("nullptr")?,
+        .Callable(_) => output.append("<opaque>")?,
+        _ => throw output.unavailable_value(),
+    }
+}
+
+private const fn write_elements(
+    input: Input,
+    memory: Memory,
+    value: ObjectID,
+    depth: usize,
+    &output: Display
+) throw Transfer {
+    let type = object_type(memory, value.index);
+    let (open, close, limit): (str, str, usize) = match input.program.types[type.index].kind {
+        .Record(_) => (" {", "}", ~0usize),
+        .Enum(_) => ("(", ")", ~0usize),
+        .Tuple(_) => ("(", ")", element_limit),
+        _ => ("[", "]", element_limit),
+    };
+    output.append(open)?;
+    let count = length(memory, value);
+    let displayed = count.min(limit);
+    let byte_view = byte_backing(memory, value);
+    for index in 0..displayed {
+        output.line(depth + 1)?;
+        match input.program.types[type.index].kind {
+            .Record(record) => {
+                output.append(input.program.records[record].fields[index].name)?;
+                output.append(": ")?;
+            },
+            _ => {},
+        }
+        if byte_view {
+            let byte = byte_range(memory, value)[index];
+            output.append(f"{byte}")?;
+        } else => write(input, memory, element(memory, value, index), depth + 1, &output)?;
+        output.append(",")?;
+        if output.is_truncated() => return;
+    }
+    if displayed < count {
+        output.line(depth + 1)?;
+        output.append("...,")?;
+    }
+    if displayed != 0 => output.line(depth)?;
+    output.append(close)?;
+}
+
+const fn display(input: Input, state: State, value: ObjectID, span: Span) -> String throw Transfer {
+    let type = object_type(state.result.memory, value.index);
+    var output = Display::new(
+        input.source,
+        span,
+        limit_value(construction_allowance(state)),
+        aggregate_display(input.program.types[type.index].kind)
+    );
+    write(input, state.result.memory, value, 0, &output)?;
+    return output.finish();
+}
+
+// Diagnostic observation must not replace the exit from the message or report.
+const fn report_value(input: Input, state: State, value: ObjectID, span: Span) -> String {
+    let allowance = limit_value(construction_allowance(state));
+    var output = Display::new(input.source, span, allowance, true);
+    return try {
+        write(input, state.result.memory, value, 0, &output)?;
+        output.finish()
+    } catch {
+        Transfer(_) => "<opaque>",
+    };
+}
+
+const fn report_operands(
+    input: Input,
+    at: Span,
+    (left_source, right_source): (str, str),
+    (left, right): (str, str)
+) -> String {
+    var output = Display::new(input.source, at, structural_bytes + 3, true);
+    return try {
+        if left_source != left {
+            output.append(left_source)?;
+            output.append(": ")?;
+            output.append(left)?;
+            output.append("\n")?;
+        }
+        if right_source != right {
+            output.append(right_source)?;
+            output.append(": ")?;
+            output.append(right)?;
+            output.append("\n")?;
+        }
+        output.finish()
+    } catch {
+        Transfer(_) => "",
+    };
+}
+
+const test "Display: nested text checks its escaped byte budget before growing" {
+    let span = Span {};
+    var exact = Display::new(0, span, 7, true);
+    var limited = Display::new(0, span, 6, true);
+    try {
+        exact.quoted("\n我", false)?;
+    } catch {
+        Transfer(_) => fail("the exact escaped size should fit"),
+    }
+    check(exact.finish() == "\"\\n我\"");
+
+    try {
+        limited.quoted("\n我", false)?;
+        fail("the closing quote must fit before it is appended");
+    } catch {
+        Transfer(result) => match result {
+            .Interrupted(details) => check(details.limit == .Construction),
+            _ => fail("the escaped size exceeded the construction budget"),
+        },
+    }
+    check(limited.finish() == "\"\\n我");
+}

@@ -1,0 +1,87 @@
+import .context using BodyView;
+import .output using BodyOutput;
+import .spelling using indent;
+import .value using { ValueEmitter }
+import backend.lowering.delivery using BindingUses;
+import backend.lowering.initialization using MaterializedValue;
+import backend.lowering.leaf using { LeafPath, SelectedLeaf, leaf_body }
+import semantic.program.model using {
+    CheckedParameter,
+    CheckedProgramView,
+    FunctionID,
+    StaticRootID,
+    ValueID
+}
+import std::collections using Lookup;
+
+struct LeafCapture {
+    leaf: SelectedLeaf,
+    first: usize,
+}
+
+const fn select_leaf(
+    program: CheckedProgramView,
+    &output: BodyOutput,
+    context: BodyView,
+    target: FunctionID,
+    arguments: [ValueID]
+) -> Lookup<SelectedLeaf> {
+    var reads: Vector<StaticRootID> = [];
+    let selected = LeafPath::select(
+        program,
+        context.source,
+        context.expressions,
+        target,
+        arguments,
+        &reads
+    );
+    for root in reads {
+        output.dependencies.boolean_literal(program.frozen_roots[root.index].key);
+    }
+    return selected;
+}
+
+// Leaf IDs belong to the callee. Its renderer only sees the original snapshots.
+const fn leaf_result(
+    program: CheckedProgramView,
+    renderer: ValueEmitter,
+    &output: BodyOutput,
+    capture: LeafCapture,
+    source: usize,
+    temporary: usize,
+    depth: usize
+) -> MaterializedValue {
+    let leaf = capture.leaf;
+    match leaf.result {
+        .Absent => return .Unit,
+        .Present(value) => {
+            let body = leaf_body(program, leaf);
+            var names = Vector<String>::with_capacity(body.bindings.length());
+            for _ in body.bindings {
+                names.push("");
+            }
+            let parameters: [CheckedParameter] = program.functions[leaf.target.index].parameters;
+            for index in 0..parameters.length() {
+                names[parameters[index].local_id] = f"t{capture.first + index}";
+            }
+            indent(&output.text, depth);
+            output.text.append("const ");
+            renderer.write_type(&output.text, leaf.result_type);
+            output.text.append_format(f" t{temporary} = ");
+            renderer.snapshot(
+                &output,
+                {
+                    source: source,
+                    binding_names: names,
+                    uses: BindingUses::opaque_scope(),
+                    bindings: body.bindings,
+                    expressions: body.expressions,
+                    ...
+                },
+                value
+            );
+            output.text.append(";\n");
+            return .Owned(temporary);
+        },
+    }
+}

@@ -1,0 +1,164 @@
+/* A declaration is a linkable reference, with room for its copy action. */
+.api-catalog nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  margin-bottom: 12px;
+  font-size: var(--text-sm);
+}
+
+.api-entry {
+  padding-block: 22px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.api-heading {
+  display: flex;
+  gap: 4px 12px;
+  align-items: baseline;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.api-heading span,
+.api-entry .code-head .api-failures {
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.api-catalog .api-heading h2 {
+  font: 500 var(--text-lg)/1.5 var(--mono);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow-wrap: anywhere;
+}
+
+.api-catalog .api-heading h2::before,
+.api-catalog .api-heading h2::after {
+  display: none;
+}
+
+.api-catalog .code-wrap {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent !important;
+  box-shadow: none;
+}
+
+.api-catalog .code-wrap pre {
+  padding: 7px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--ink-emphasis);
+  line-height: 1.65;
+}
+
+.api-catalog .code-head {
+  background: transparent;
+  border: none;
+  gap: 2px;
+  padding: 0;
+  min-height: 36px;
+}
+
+.api-catalog .copy-button {
+  padding-inline: 8px;
+}
+
+.api-member {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr);
+  border-top: 1px solid var(--line-soft);
+  padding-block: 4px;
+}
+
+.api-member > a {
+  padding-top: 6px;
+  color: var(--muted);
+  font: 400 var(--text-sm)/1.65 var(--mono);
+  text-decoration: none;
+}
+
+.api-member,
+.api-heading h2 {
+  scroll-margin-top: calc(var(--header-height) + 20px);
+}
+
+.api-heading h2 a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.api-catalog :target {
+  text-decoration: none;
+}
+
+/* Fragment changes via the router do not always update the browser's :target. */
+.api-member:has(> a[aria-current]),
+.api-heading:has(a[aria-current]) {
+  background: var(--accent-soft);
+  box-shadow: -3px 0 var(--accent);
+}
+
+@media (max-width: 800px) {
+  .api-catalog .code-head {
+    flex-direction: column-reverse;
+    align-items: flex-end;
+  }
+
+  .api-catalog .copy-button:not([data-copied]) {
+    font-size: 0;
+    gap: 0;
+  }
+
+  .api-member {
+    grid-template-columns: 20px minmax(0, 1fr);
+  }
+}
+
+.api-note {
+  color: var(--prose);
+  font-size: var(--text-sm);
+  margin: 0 0 10px;
+  white-space: pre-line;
+}
+
+.rule-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 4px 18px;
+  border-bottom: 1px solid var(--line);
+  padding: 12px 0;
+  font-size: var(--text-sm);
+  scroll-margin-top: calc(var(--header-height) + 20px);
+}
+
+.rule-row dt code {
+  white-space: normal;
+}
+
+.rule-row dd {
+  margin: 0;
+}
+
+.rule-row dd span {
+  color: var(--muted);
+  margin-right: 6px;
+}
+
+.rule-row:has(a[aria-current]) {
+  background: var(--accent-soft);
+  box-shadow: -3px 0 var(--accent);
+  text-decoration: none;
+}
+
+@media (max-width: 680px) {
+  .rule-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -1,0 +1,971 @@
+import .enumeration using { inline_payload, payload_type, tagged_storage }
+import .lifecycle using lifecycle_declarations;
+import .native using native_owner;
+import .prelude using { support, system_headers }
+import .render using quote_cpp_literal;
+import .spelling using { end_list, integer_literal, list_depth, list_element, parameter_separator }
+import .success using success_name;
+import backend.lowering.delivery using { BindingUse, snapshot_data }
+import backend.product.artifact using {
+    ModuleBody,
+    angle_includes,
+    explicit_native_headers,
+    runtime_compatibility_path
+}
+import backend.target.name using { TargetNamePlan, write_declarator }
+import backend.target.plan using {
+    TargetPlanView,
+    TargetTypeRef,
+    field_spelling,
+    function_declaration,
+    function_namespace,
+    function_signature,
+    name_spelling,
+    type_ref,
+    type_spelling,
+}
+import evaluation.value.freeze using FrozenView;
+import semantic.program.model using {
+    CheckedFunction,
+    CheckedProgramView,
+    CheckedRecord,
+    Declaration,
+}
+import semantic.type.canonical using { NumericEnum, Type, TypeID }
+import semantic.type.contents using { can_store_inline, has }
+import std::utf using starts_with;
+
+const fn owned_text(types: [Type], id: TypeID) -> bool {
+    var current = id;
+    while true {
+        match types[current.index].kind {
+            .Builtin(.String) => return true,
+            .Vector(element) => { current = element; },
+            _ => return false,
+        }
+    }
+    return false;
+}
+
+// Selection and emission agree on whether a module exports any declarations.
+const fn module_function(
+    program: CheckedProgramView,
+    source: usize,
+    selected: [bool],
+    index: usize
+) -> bool {
+    if !selected.is_empty() && !selected[index] => return false;
+    if native_owner(program, { index }) != source => return false;
+    return match program.functions[index].body {
+        .Source(_) | .Native(_) | .Reserved => true,
+        .Provided(_) => false,
+    };
+}
+
+// Consecutive declarations in planned order often belong to the same namespace.
+const fn select_namespace(&text: String, &current: str, next: str) {
+    if current == next => return;
+    if !current.is_empty() => text.append("\n}\n");
+    if !next.is_empty() => text.append_format(f"\nnamespace {next} {{\n\n");
+    current = next;
+}
+
+const fn select_section(&text: String, &scope: str, next: str) {
+    if scope == next => text.append("\n");
+    else => select_namespace(&text, &scope, next);
+}
+
+private class HeaderWriter {
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    record_selection: [bool],
+    provider_records: [bool],
+    enum_selection: [bool],
+    context_selection: [bool],
+    // Adjacent declaration passes share the same C++ namespace.
+    scope: str,
+    text: String,
+
+    const fn new(program: CheckedProgramView, plan: TargetPlanView) -> HeaderWriter => {
+        program: program,
+        plan: plan,
+        ...
+    };
+
+    private const fn emit(&self, text: str) {
+        self.text.append(text);
+    }
+
+    private const fn quoted(&self, text: str) {
+        quote_cpp_literal(&self.text, text);
+    }
+
+    const fn finish(&&self) -> String {
+        let close = !self.scope.is_empty();
+        var text = (&&self).text;
+        if close => text.append("\n}\n");
+        return text;
+    }
+
+    const fn select_provider_records(&self, records: [bool]) {
+        self.provider_records = records;
+    }
+
+    private const fn type_name(&self, id: TypeID) -> void {
+        self.emit(type_spelling(self.plan, type_ref(id)));
+    }
+
+    private const fn record_name(self, index: usize) -> str =>
+        name_spelling(self.plan, self.plan.names.records[index]);
+
+    private const fn enum_name(self, index: usize) -> str =>
+        name_spelling(self.plan, self.plan.names.enums[index]);
+
+    private const fn case_name(self, enumeration: usize, item: usize) -> str =>
+        name_spelling(self.plan, self.plan.names.cases[enumeration][item]);
+
+    private const fn declaration_namespace(self, owner: usize) -> str =>
+        name_spelling(self.plan, self.plan.names.declaration_namespaces[owner]);
+
+    const fn signature(
+        &self,
+        function: CheckedFunction,
+        id: usize,
+        names: [String],
+        uses: [BindingUse]
+    ) -> void {
+        let planned = function_signature(self.plan, { index: id });
+        // Standalone retains admitted implementations, including const-only
+        // instances and functions whose native references are opaque here.
+        self.emit(type_spelling(self.plan, planned.result));
+        self.text.push(' ');
+        let name = function_declaration(self.plan, { index: id });
+        write_declarator(&self.text, name_spelling(self.plan, name));
+        self.parameters(function, names, uses, planned.parameters);
+    }
+
+    const fn success_signature(
+        &self,
+        function: CheckedFunction,
+        id: usize,
+        names: [String],
+        uses: [BindingUse],
+        result: TypeID
+    ) {
+        let planned = function_signature(self.plan, { index: id });
+        self.emit("[[maybe_unused]] static ");
+        self.emit(type_spelling(self.plan, type_ref(result)));
+        self.text.push(' ');
+        write_declarator(&self.text, success_name(self.plan, { index: id }));
+        self.parameters(function, names, uses, planned.parameters);
+    }
+
+    private const fn parameters(
+        &self,
+        function: CheckedFunction,
+        names: [String],
+        uses: [BindingUse],
+        types: [TargetTypeRef]
+    ) {
+        self.text.push('(');
+        for index in 0..function.parameters.length() {
+            parameter_separator(&self.text, index, function.parameters.length());
+            let local = function.parameters[index].local_id;
+            if !names.is_empty() && uses.is_empty() => self.emit("[[maybe_unused]] ");
+            self.emit(type_spelling(self.plan, types[index]));
+            if !names.is_empty() && (uses.is_empty() || uses[local].references != 0) {
+                self.emit(" ");
+                self.emit(names[local]);
+            }
+        }
+        self.emit(") noexcept");
+    }
+
+    private const fn ready(
+        self,
+        id: TypeID,
+        records: [bool],
+        enumerations: [bool],
+        hosted: bool
+    ) -> bool =>
+        match self.program.types[id.index].kind {
+            .Record(index) => records[index],
+            .Enum(index) => enumerations[index],
+            .Array(element, extent) =>
+                extent == 0 || self.ready(element, records, enumerations, hosted),
+            // Inline hosted factories need complete types for their acyclic
+            // descriptor graph. Ordinary vectors allow recursive elements.
+            .Vector(element) if hosted => self.ready(element, records, enumerations, hosted),
+            .Tuple(elements) => {
+                var all = true;
+                for element in elements {
+                    if !self.ready(element, records, enumerations, hosted) => all = false;
+                }
+                all
+            },
+            _ => true,
+        };
+
+    private const fn hosted_name(&self, declaration: usize, name: str) {
+        let source = self.program.declarations[declaration];
+        self.emit(
+            f"    friend constexpr auto carven_type_name({name}*) noexcept -> ::std::string_view {{ return "
+        );
+        self.quoted(f"{source.module}.{source.name}");
+        self.emit("; }\n");
+    }
+
+    private const fn hosted_numeric(&self, index: usize, name: str) {
+        let enumeration = self.program.enums[index];
+        let source = self.program.declarations[enumeration.declaration.index];
+        self.emit(
+            f"constexpr auto carven_type_name({name}*) noexcept -> ::std::string_view {{ return "
+        );
+        self.quoted(f"{source.module}.{source.name}");
+        self.emit("; }\n");
+        self.hosted_cases(index, name);
+    }
+
+    private const fn hosted_cases(&self, index: usize, name: str) {
+        let enumeration = self.program.enums[index];
+        let payload = self.has_payload(index);
+        let depth = if payload { 3usize } else { 2usize };
+        if payload => self.emit("    friend ");
+        self.emit(f"constexpr auto carven_cases({name}*) noexcept {{\n");
+        if payload => self.emit("    ");
+        self.emit("    return ::std::make_tuple(");
+        for item in 0..enumeration.cases.length() {
+            list_element(&self.text, depth, item);
+            self.emit("::std::pair{::std::string_view(");
+            self.quoted(enumeration.cases[item].name);
+            if payload => self.emit(f"), &{name}::carven_make_case{item}}}");
+            else => self.emit(f"), {name}::{self.case_name(index, item)}}}");
+        }
+        self.emit(if payload { ");\n    }\n" } else { ");\n}\n" });
+    }
+
+    private const fn hosted_enum(&self, index: usize, name: str) {
+        let enumeration = self.program.enums[index];
+        self.hosted_name(enumeration.declaration.index, name);
+        for item in 0..enumeration.cases.length() {
+            let payload = enumeration.cases[item].payload;
+            self.emit(f"    static auto carven_make_case{item}(");
+            for field in 0..payload.length() {
+                if field != 0 => self.emit(", ");
+                self.type_name(payload[field]);
+                self.emit(f" arg{field}");
+            }
+            self.emit(
+                f") noexcept -> {name} {{ return {name}{{carven_storage{{::std::in_place_index<{item}>, "
+            );
+            payload_type(self.plan, self.program.enums[index].cases[item].payload, &self.text);
+            for field in 0..payload.length() {
+                if snapshot_data(self.program, payload[field]) => self.emit(f"{{arg{field}, ");
+                else => self.emit(f"{{::std::move(arg{field}), ");
+            }
+            self.emit("{}");
+            for _ in payload {
+                self.emit("}");
+            }
+            self.emit("}}; }\n");
+        }
+        self.hosted_cases(index, name);
+        self.emit(
+            f"    friend constexpr auto carven_enum_storage({name}*) noexcept {{ return &{name}::carven_data; }}\n"
+        );
+    }
+
+    private const fn hosted_record(&self, index: usize, name: str) {
+        let record = self.program.records[index];
+        self.hosted_name(record.declaration.index, name);
+        if record.fields.is_empty() {
+            self.emit(
+                f"    friend constexpr auto carven_fields({name}*) noexcept {{ return ::std::make_tuple(); }}\n"
+            );
+            return;
+        }
+
+        // Instantiating the private class declares the same non-template ADL
+        // friend. Its return type is deduced only when a C++ caller needs it.
+        // Record and field spellings already reserve the carven_ prefix.
+        self.emit(f"    friend constexpr auto carven_fields({name}*) noexcept;\nprivate:\n");
+        self.emit("    template<typename carven_fields_owner> struct carven_fields_inventory {\n");
+        self.emit("        friend constexpr auto carven_fields(carven_fields_owner*) noexcept {\n");
+        self.emit("            return ::std::make_tuple(");
+        for field in 0..record.fields.length() {
+            list_element(&self.text, 4, field);
+            self.emit("::std::pair{::std::string_view(");
+            self.quoted(record.fields[field].name);
+            self.emit(f"), &carven_fields_owner::{field_spelling(self.plan, index, field)}}}");
+        }
+        self.emit(
+            f");\n        }}\n    }};\n    static_assert(sizeof(carven_fields_inventory<{name}>));\npublic:\n"
+        );
+    }
+
+    private const fn enum_owns_storage(self, index: usize) -> bool {
+        for item in self.program.enums[index].cases {
+            for field in item.payload {
+                if has(self.program.type_contents, field, .Storage) => return true;
+            }
+        }
+        return false;
+    }
+
+    private const fn enum_declaration(&self, index: usize) -> void {
+        let owner = self.program.enums[index].declaration.index;
+        select_section(&self.text, &self.scope, self.declaration_namespace(owner));
+        let name = name_spelling(self.plan, self.plan.names.enum_declarations[index]);
+        if !self.has_payload(index) {
+            let numeric = match self.program.enums[index].profile {
+                .Numeric(profile) => profile,
+                .Payload => {
+                    assert(false, "numeric enum declarations retain their profile");
+                },
+            };
+            self.emit(f"enum class {name} : ");
+            self.type_name(numeric.underlying);
+            self.emit(" {");
+            let count = self.program.enums[index].cases.length();
+            let depth = list_depth(self.text, count);
+            for item in 0..count {
+                list_element(&self.text, depth, item);
+                self.emit(f"{self.case_name(index, item)} = ");
+                integer_literal(self.plan, &self.text, numeric.underlying, numeric.values[item]);
+            }
+            end_list(&self.text, depth);
+            self.emit(";\n");
+            if !self.plan.hosted_enums.is_empty() && self.plan.hosted_enums[index] {
+                self.hosted_numeric(index, name);
+            }
+            return;
+        }
+        self.emit(
+            f"struct {name} {{\n    static constexpr bool carven_inline_storage = {self.inline_enum(index)};\n"
+        );
+        if self.plan.types.tagged_enums[index] {
+            tagged_storage(
+                self.plan,
+                self.program.type_contents,
+                self.program.enums[index],
+                index,
+                name,
+                self.plan.equality_enums[index],
+                &self.text
+            );
+            self.emit("};\n");
+            return;
+        }
+        self.emit("    using carven_storage = ::std::variant<");
+        for item in 0..self.program.enums[index].cases.length() {
+            list_element(&self.text, 2, item);
+            payload_type(self.plan, self.program.enums[index].cases[item].payload, &self.text);
+        }
+        self.emit(">;\n    carven_storage carven_data;\n");
+        if self.plan.types.outlined_enums[index] => lifecycle_declarations(name, &self.text);
+        if self.plan.equality_enums[index] =>
+            self.emit(f"    bool operator==(const {name}&) const = default;\n");
+        if !self.plan.hosted_enums.is_empty() && self.plan.hosted_enums[index] {
+            if self.enum_owns_storage(index) {
+                // The checked hosted leaves are no-throw. std::variant does not
+                // carry that copy guarantee for nontrivial alternatives.
+                self.emit(f"    {name}() noexcept = default;\n");
+                self.emit(
+                    f"    {name}(carven_storage value) noexcept : carven_data(::std::move(value)) {{}}\n"
+                );
+                self.emit(f"    {name}(const {name}&) noexcept = default;\n");
+                self.emit(f"    {name}({name}&&) noexcept = default;\n");
+                self.emit(f"    {name}& operator=(const {name}&) noexcept = default;\n");
+                self.emit(f"    {name}& operator=({name}&&) noexcept = default;\n");
+            }
+            self.hosted_enum(index, name);
+        }
+        self.emit("};\n");
+    }
+
+    const fn nominal_order(self) -> Vector<usize> {
+        var order: Vector<usize> = [];
+        var remaining = 0usize;
+        for index in 0..self.program.records.length() {
+            if self.record_selection[index] => remaining += 1;
+        }
+        var enum_emitted: Vector<bool> = [];
+        for index in 0..self.program.enums.length() {
+            let selected = self.enum_selection[index];
+            let payload = self.has_payload(index);
+            enum_emitted.push(!selected || !payload);
+            if selected && payload => remaining += 1;
+        }
+        for index in self.plan.names.enum_order {
+            if self.enum_selection[index] && !self.has_payload(index) {
+                order.push(self.program.records.length() + index);
+            }
+        }
+        var record_emitted: Vector<bool> = [];
+        for index in 0..self.program.records.length() {
+            record_emitted.push(!self.record_selection[index]);
+        }
+        while remaining != 0 {
+            var progress = false;
+            for index in self.plan.names.record_order {
+                if record_emitted[index] => continue;
+                let hosted = !self.plan.hosted_records.is_empty()
+                    && self.plan.hosted_records[index];
+                var ready = true;
+                for field in self.program.records[index].fields {
+                    if !self.ready(field.value_type, record_emitted, enum_emitted, hosted) =>
+                        ready = false;
+                }
+                if !ready => continue;
+                order.push(index);
+                record_emitted[index] = true;
+                remaining -= 1;
+                progress = true;
+            }
+            for index in self.plan.names.enum_order {
+                if enum_emitted[index] => continue;
+                let hosted = !self.plan.hosted_enums.is_empty() && self.plan.hosted_enums[index];
+                var ready = true;
+                for item in self.program.enums[index].cases {
+                    for field in item.payload {
+                        if !self.ready(field, record_emitted, enum_emitted, hosted) =>
+                            ready = false;
+                    }
+                }
+                if !ready => continue;
+                order.push(self.program.records.length() + index);
+                enum_emitted[index] = true;
+                remaining -= 1;
+                progress = true;
+            }
+            assert(progress, "value layout cycles must be rejected before generation");
+        }
+
+        return order;
+    }
+
+    private const fn record_declaration(&self, index: usize) {
+        let owner = self.program.records[index].declaration.index;
+        select_section(&self.text, &self.scope, self.declaration_namespace(owner));
+        let name = name_spelling(self.plan, self.plan.names.record_declarations[index]);
+        self.emit(
+            f"struct {name} {{\n    static constexpr bool carven_inline_storage = {self.inline_record(index)};\n"
+        );
+        for field in 0..self.program.records[index].fields.length() {
+            self.emit("    ");
+            self.type_name(self.program.records[index].fields[field].value_type);
+            self.emit(f" {field_spelling(self.plan, index, field)};\n");
+        }
+        if (!self.plan.hosted_records.is_empty() && self.plan.hosted_records[index])
+            || (!self.provider_records.is_empty() && self.provider_records[index])
+        {
+            self.hosted_record(index, name);
+        }
+        self.emit("};\n");
+    }
+
+    private const fn class_displays(&self) {
+        for index in self.plan.names.record_order {
+            if self.record_selection[index] && self.program.records[index].kind == .Class {
+                select_namespace(&self.text, &self.scope, "carven::generated");
+                let name = self.program.declarations[self.program.records[index].declaration.index].name;
+                self.emit(
+                    f"inline void cv_show(::std::FILE* stream, const {self.record_name(
+                            index
+                        )}&) {{ (::carven::generated::cv_show)(stream, ::std::string_view("
+                );
+                self.quoted(name);
+                self.emit(f", {name.byte_length()})); }}\n");
+            }
+        }
+
+    }
+
+    private const fn inline_record(self, index: usize) -> bool {
+        for field in self.program.records[index].fields {
+            if !can_store_inline(self.program.type_contents, field.value_type) => return false;
+        }
+        return true;
+    }
+
+    private const fn inline_enum(self, index: usize) -> bool {
+        for item in self.program.enums[index].cases {
+            if !inline_payload(self.program.type_contents, item.payload) => return false;
+        }
+        return true;
+    }
+
+    // The forward identifies a source type. Only its definition publishes the storage decision.
+    private const fn struct_forward(&self, name: str) {
+        self.emit(f"struct {name};\n");
+        self.emit(f"auto carven_inline_value({name}*) noexcept -> ::std::type_identity<{name}>;\n");
+    }
+
+    private const fn record_forward(&self, index: usize) {
+        let owner = self.program.records[index].declaration.index;
+        select_namespace(&self.text, &self.scope, self.declaration_namespace(owner));
+        let name = name_spelling(self.plan, self.plan.names.record_declarations[index]);
+        self.struct_forward(name);
+    }
+
+    private const fn enum_forward(&self, index: usize) {
+        let owner = self.program.enums[index].declaration.index;
+        select_namespace(&self.text, &self.scope, self.declaration_namespace(owner));
+        let name = name_spelling(self.plan, self.plan.names.enum_declarations[index]);
+        match self.program.enums[index].profile {
+            .Payload => self.struct_forward(name),
+            .Numeric(profile) => {
+                self.emit(f"enum class {name} : ");
+                self.type_name(profile.underlying);
+                self.emit(";\n");
+            },
+        }
+    }
+
+    // A numeric enum needs its underlying type. Records and payload enums
+    // carry the same ADL witness here as at their owning definition.
+    const fn declare_names(&self, names: [usize]) {
+        if names.is_empty() => return;
+        for record in self.plan.names.record_order {
+            if names.contains(record) => self.record_forward(record);
+        }
+        for enumeration in self.plan.names.enum_order {
+            if names.contains(self.program.records.length() + enumeration) =>
+                self.enum_forward(enumeration);
+        }
+    }
+
+    private const fn native_namespaces(&self) {
+        for module in 0..self.program.cpp_namespaces.length() {
+            if self.program.cpp_namespaces[module].is_empty() || !self.context_selection[module] =>
+                continue;
+            self.emit("\nnamespace ");
+            self.emit(name_spelling(self.plan, self.plan.names.native_namespaces[module]));
+            self.emit(" {\n\n");
+            for path in self.program.cpp_namespaces[module] {
+                self.emit("using namespace ");
+                self.emit(path);
+                self.emit(";\n");
+            }
+            self.emit("\n}\n");
+        }
+    }
+
+    private const fn local_types(&self) {
+        for index in self.plan.names.record_order {
+            if self.record_selection[index] => self.record_forward(index);
+        }
+        for index in self.plan.names.enum_order {
+            if !self.enum_selection[index] => continue;
+            if self.has_payload(index) => self.enum_forward(index);
+            else => self.enum_declaration(index);
+        }
+        let order = self.nominal_order();
+        for nominal in order {
+            if nominal < self.program.records.length() => self.record_declaration(nominal);
+            else {
+                let enumeration = nominal - self.program.records.length();
+                // Numeric declarations were emitted with the original forward prefix.
+                if self.has_payload(enumeration) => self.enum_declaration(enumeration);
+            }
+        }
+        self.class_displays();
+    }
+
+    private const fn forward_function(&self, index: usize) {
+        let target = function_namespace(self.plan, { index });
+        select_section(&self.text, &self.scope, name_spelling(self.plan, target));
+        self.signature(self.program.functions[index], index, [], []);
+        self.emit(";\n");
+    }
+
+    private const fn has_payload(self, enumeration: usize) -> bool =>
+        match self.program.enums[enumeration].profile {
+            .Numeric(_) => false,
+            .Payload => true,
+        };
+
+    const fn layout_prefix(&self, inputs: [String]) {
+        self.emit("#pragma once\n");
+        angle_includes(&self.text, inputs);
+        angle_includes(&self.text, system_headers);
+    }
+
+    const fn native_imports(&self, inputs: [String]) {
+        self.layout_prefix(inputs.slice(0, 1));
+        angle_includes(&self.text, inputs.slice(1, inputs.length()));
+        self.native_namespaces();
+    }
+
+    const fn native_environment(&self) {
+        // Each authored environment retains its include order and repetitions.
+        for source in 0..self.program.native_headers.length() {
+            if !self.context_selection[source] => continue;
+            for header in self.program.native_headers[source] {
+                self.emit("\n#include ");
+                self.emit(header);
+                self.emit("\n");
+            }
+        }
+        self.native_namespaces();
+    }
+
+    const fn layout_header(&self, inputs: [String], scoped_native: bool) {
+        self.layout_prefix(inputs);
+        if scoped_native {
+            self.emit(
+                f"#ifndef {explicit_native_headers}\n#include <{runtime_compatibility_path}>\n#endif\n"
+            );
+        } else {
+            self.native_environment();
+        }
+        self.emit("\nnamespace carven::generated {\n\n");
+        self.emit(support);
+        self.emit("\n}\n");
+        // Raw C++ can spell names outside the checked dependency graph.
+        if self.program.cpp_source_fragments.is_empty() => return;
+        for record in self.plan.names.record_order {
+            self.record_forward(record);
+        }
+        for index in self.plan.names.enum_order {
+            self.enum_forward(index);
+        }
+    }
+
+    private const fn defines_member(self, const vector: bool) -> bool {
+        for index in 0..self.record_selection.length() {
+            if !self.record_selection[index] => continue;
+            for field in self.program.records[index].fields {
+                if self.uses_member(field.value_type, vector) => return true;
+            }
+        }
+        for index in 0..self.enum_selection.length() {
+            if !self.enum_selection[index] => continue;
+            for item in self.program.enums[index].cases {
+                for field in item.payload {
+                    if self.uses_member(field, vector) => return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private const fn uses_member(self, type: TypeID, const vector: bool) -> bool {
+        if vector {
+            return match self.program.types[type.index].kind {
+                .Vector(_) => true,
+                _ => false,
+            };
+        }
+        return owned_text(self.program.types, type);
+    }
+
+    const fn definition_header(
+        &self,
+        inputs: [String],
+        runtime_headers: [String],
+        order: [usize],
+        names: [usize],
+        api: bool
+    ) {
+        self.emit("#pragma once\n");
+        if api {
+            self.emit(
+                "#include <cstddef>\n#include <cstdint>\n#include <string_view>\n#include <tuple>\n#include <type_traits>\n#include <utility>\n"
+            );
+            if self.defines_member(false) =>
+                self.emit("#include <carven/runtime/text/string.hpp>\n");
+            if self.defines_member(true) =>
+                self.emit("#include <carven/runtime/collection/vector.hpp>\n");
+            for selected in self.enum_selection {
+                if !selected => continue;
+                self.emit("#include <variant>\n#include <carven/runtime/value/tuple.hpp>\n");
+                break;
+            }
+        }
+        for input in inputs {
+            self.emit("#include ");
+            let prefix = "carven/layouts/";
+            if api && starts_with(input, prefix) {
+                self.quoted(
+                    str::from_utf8_unchecked(
+                        input.bytes.slice(prefix.byte_length(), input.byte_length())
+                    )
+                );
+            } else => self.quoted(input);
+            self.emit("\n");
+        }
+        angle_includes(&self.text, runtime_headers);
+        self.declare_names(names);
+        // Definitions must stand alone, including a recursive group's own names.
+        for nominal in order {
+            if nominal < self.program.records.length() {
+                if self.record_selection[nominal] => self.record_forward(nominal);
+            } else {
+                let index = nominal - self.program.records.length();
+                if self.enum_selection[index] && self.has_payload(index) =>
+                    self.enum_forward(index);
+            }
+        }
+        for nominal in order {
+            if nominal < self.program.records.length() {
+                if self.record_selection[nominal] => self.record_declaration(nominal);
+            } else {
+                let enumeration = nominal - self.program.records.length();
+                if self.enum_selection[enumeration] => self.enum_declaration(enumeration);
+            }
+        }
+        if !api => self.class_displays();
+    }
+
+    const fn module_declarations(
+        &self,
+        source: usize,
+        shared: [bool],
+        names: [usize],
+        inputs: [String],
+        runtime_headers: [String]
+    ) {
+        self.emit("#pragma once\n");
+        for input in inputs {
+            self.emit("#include ");
+            self.quoted(input);
+            self.emit("\n");
+        }
+        angle_includes(&self.text, runtime_headers);
+        if !self.plan.archive_scopes.is_empty() && self.plan.archive_scopes[source] {
+            self.emit(self.plan.archive_alias_guard);
+            self.emit(self.plan.names.archive_guard);
+        }
+        self.declare_names(names);
+        self.function_declarations(source, shared);
+    }
+
+    private const fn function_declarations(&self, source: usize, selected: [bool]) {
+        for index in self.plan.names.function_order {
+            let visible = if selected.is_empty() { self.plan.units[index] == source } else {
+                module_function(self.program, source, selected, index)
+            };
+            if visible => self.forward_function(index);
+        }
+    }
+
+    const fn select_layout(&self, records: [bool], enumerations: [bool], contexts: [bool]) {
+        self.record_selection = records;
+        self.enum_selection = enumerations;
+        self.context_selection = contexts;
+    }
+
+    const fn local_declarations(&self, source: usize, body: ModuleBody) {
+        self.native_namespaces();
+        self.local_types();
+        if !body.local_signatures {
+            self.function_declarations(source, []);
+            return;
+        }
+        for target in body.references {
+            self.forward_function(target.index);
+        }
+        for index in body.forwards {
+            self.forward_function(index);
+        }
+    }
+}
+
+const fn render_signature(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    names: [String],
+    id: usize,
+    uses: [BindingUse]
+) -> String {
+    var writer = HeaderWriter::new(program, plan);
+    let function = program.functions[id];
+    writer.signature(function, id, names, uses);
+    return writer.finish();
+}
+
+const fn success_signature(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    names: [String],
+    id: usize,
+    uses: [BindingUse],
+    result: TypeID
+) -> String {
+    var writer = HeaderWriter::new(program, plan);
+    writer.success_signature(program.functions[id], id, names, uses, result);
+    return writer.finish();
+}
+
+const fn shared_header(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    contexts: [bool],
+    inputs: [String],
+    scoped_native: bool
+) -> String {
+    var writer = HeaderWriter::new(program, plan);
+    writer.select_layout([], [], contexts);
+    writer.layout_header(inputs, scoped_native);
+    return writer.finish();
+}
+
+const fn native_environment_text(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    contexts: [bool]
+) -> String {
+    var writer = HeaderWriter::new(program, plan);
+    writer.select_layout([], [], contexts);
+    writer.native_environment();
+    return writer.finish();
+}
+
+const fn native_context_header(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    contexts: [bool],
+    inputs: [String]
+) -> String {
+    var writer = HeaderWriter::new(program, plan);
+    writer.select_layout([], [], contexts);
+    writer.native_imports(inputs);
+    return writer.finish();
+}
+
+const fn name_declarations(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    names: [usize]
+) -> String {
+    var writer = HeaderWriter::new(program, plan);
+    writer.declare_names(names);
+    return writer.finish();
+}
+
+const fn module_header(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    source: usize,
+    shared: [bool],
+    names: [usize],
+    inputs: [String],
+    runtime_headers: [String]
+) -> String {
+    var writer = HeaderWriter::new(program, plan);
+    writer.module_declarations(source, shared, names, inputs, runtime_headers);
+    return writer.finish();
+}
+
+const fn local_header(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    source: usize,
+    records: [bool],
+    enums: [bool],
+    contexts: [bool],
+    body: ModuleBody
+) -> String {
+    var writer = HeaderWriter::new(program, plan);
+    writer.select_layout(records, enums, contexts);
+    writer.local_declarations(source, body);
+    return writer.finish();
+}
+
+const fn definition_header(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    records: [bool],
+    enums: [bool],
+    inputs: [String],
+    runtime_headers: [String],
+    order: [usize],
+    names: [usize],
+    api: bool,
+    provider_records: [bool]
+) -> String {
+    var contexts: Vector<bool> = [];
+    for _ in program.sources {
+        contexts.push(false);
+    }
+    var writer = HeaderWriter::new(program, plan);
+    writer.select_layout(records, enums, contexts);
+    writer.select_provider_records(provider_records);
+    writer.definition_header(inputs, runtime_headers, order, names, api);
+    return writer.finish();
+}
+
+const fn definition_order(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    records: [bool],
+    enums: [bool],
+    contexts: [bool]
+) -> Vector<usize> {
+    var writer = HeaderWriter::new(program, plan);
+    writer.select_layout(records, enums, contexts);
+    return writer.nominal_order();
+}
+
+test "Header: nominal declarations do not depend on arena order" {
+    let declarations: Vector<Declaration> = [
+        {
+            name: "Alpha",
+            module: "sample",
+            visibility: .Private,
+            scope: .Module,
+            origin: .Provided,
+            kind: .Nominal(0),
+        },
+        {
+            name: "Beta",
+            module: "sample",
+            visibility: .Private,
+            scope: .Module,
+            origin: .Provided,
+            kind: .Nominal(1),
+        },
+    ];
+    let types: Vector<Type> = [
+        {
+            kind: .Record(0),
+            ...
+        },
+        {
+            kind: .Record(1),
+            ...
+        },
+    ];
+    var previous = String {};
+    for order in 0..2usize {
+        let records: Vector<CheckedRecord> = [
+            {
+                declaration: { index: order },
+                kind: .Struct,
+                ...
+            },
+            {
+                declaration: { index: 1 - order },
+                kind: .Struct,
+                ...
+            },
+        ];
+        let program = CheckedProgramView {
+            declarations: declarations,
+            types: types,
+            records: records,
+            constants: FrozenView::empty(),
+            entry: .Absent,
+            ...
+        };
+        let names = TargetNamePlan::build(program);
+        let plan = TargetPlanView {
+            names: names.view(),
+            ...
+        };
+        let text = name_declarations(program, plan, [0, 1]);
+        if order == 0 => previous = text;
+        else => check(text == previous);
+    }
+}

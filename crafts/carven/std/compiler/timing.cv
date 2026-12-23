@@ -1,0 +1,11 @@
+import <carven/std/compiler/timing.hpp>;
+
+// Repeated labels under the same parent accumulate time. Has no effect outside a timing session.
+export import(cpp) const fn begin_phase(
+    label: str
+) -> void = ::carven::standard::toolchain::timing::begin_phase;
+
+// Ends the innermost phase only if its label matches.
+export import(cpp) const fn end_phase(
+    label: str
+) -> void = ::carven::standard::toolchain::timing::end_phase;

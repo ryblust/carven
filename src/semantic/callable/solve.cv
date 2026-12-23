@@ -1,0 +1,338 @@
+import .access using { prove_access_ordinals, solve_access }
+import .async using require_async_result;
+import .contracts using { callable_audience, callable_state, definition_source, module_entry }
+import .equations using equation;
+import .failure using solve_failures;
+import .product using {
+    SourceContracts,
+    change_selection,
+    declaration_product,
+    discharge_product,
+    missing_static_value,
+    source_flow_input,
+}
+import .selection using { AdmissionWitness, CallableSelection }
+import project.model using ParsedModule;
+import semantic.body.branches using validate_covered_failure;
+import semantic.body.context using { missing_return, body_state }
+import semantic.body.realization using { admit_body, require_outward_failures }
+import semantic.failure.graph using { failures_empty, read_terms }
+import semantic.flow.control.reflow using refresh_active;
+import semantic.program.catalog using {
+    Catalog,
+    catalog_view,
+    close_contract,
+    prepare_contract_head,
+    publish_failure_solution,
+    reset_equation
+}
+import semantic.program.inputs using Inputs;
+import semantic.program.model using {
+    AnalysisError,
+    CallableID,
+    ConstructionRequest,
+    ContractDemand,
+    contract_ready,
+    StaticValues,
+    failures_solved
+}
+import semantic.type.forms using FailureRef;
+import semantic.type.query using { body_type_model, is_builtin }
+import source.text using { CompileError, compile_error }
+import std::collections using Lookup;
+
+// One request owns the open graph, including discovery across suspension.
+// Publishing failures can change a recipe, so admission must recheck the graph.
+class ContractWork {
+    callable: CallableID,
+    selection: CallableSelection,
+    witness: Lookup<AdmissionWitness>,
+
+    const fn new(callable: CallableID) -> ContractWork => {
+        callable: callable,
+        selection: CallableSelection::start(callable),
+        witness: .Missing,
+    };
+
+    const fn solve(
+        &self,
+        modules: [ParsedModule],
+        &catalog: Catalog,
+        &contracts: SourceContracts,
+        demand: ContractDemand,
+        values: StaticValues
+    ) throw AnalysisError + ConstructionRequest {
+        let state = callable_state(catalog.callables, self.callable);
+        if contract_ready(state, demand) => return;
+        if demand == .Summary || !failures_solved(state) {
+            self.witness = .Missing;
+            self.selection.resume(modules, &catalog, &contracts, values)?;
+            solve_selection(modules, &catalog, &contracts, self.selection, demand, values)?;
+        }
+        if demand != .Admission => return;
+        if !self.selection.resume_admission(
+            modules,
+            catalog_view(catalog),
+            &contracts,
+            values,
+            &self.witness
+        ) {
+            self.witness = .Missing;
+            self.selection.resume(modules, &catalog, &contracts, values)?;
+        }
+        match self.witness {
+            .Found(&proof) =>
+                admit_selection(modules, &catalog, &contracts, self.selection, values, &proof)?,
+            .Missing => {
+                // Rediscovery has no reusable witness for this attempt.
+                var attempt = AdmissionWitness {};
+                admit_selection(modules, &catalog, &contracts, self.selection, values, &attempt)?;
+            },
+        }
+    }
+}
+
+private const fn cpp_surface(exports: [CallableID], callable: CallableID) -> bool {
+    for target in exports {
+        if target.index == callable.index => return true;
+    }
+    return false;
+}
+
+private const fn admit_product(
+    modules: [ParsedModule],
+    catalog: Catalog,
+    &contracts: SourceContracts,
+    callable: CallableID,
+    values: StaticValues,
+    const publish_actual: bool
+) -> void throw AnalysisError + ConstructionRequest {
+    contracts.products[callable.index].dependencies = .Missing;
+    assert(
+        match missing_static_value(contracts.products[callable.index], values) {
+            .Missing => true,
+            .Found(_) => false,
+        },
+        "admission follows completed module values"
+    );
+    let signature = equation(catalog.callables, callable);
+    let definition = catalog.callables[callable.index].definition;
+    let location = definition_source(catalog.output.declarations, definition);
+    var state = body_state(true);
+    contracts.products[callable.index].inputs.begin_proof();
+    let snapshot = catalog_view(catalog);
+    var observed = Inputs::new();
+    let reads = observed.port(modules, addressof(snapshot), addressof(values));
+    try {
+        let input = source_flow_input(modules, snapshot, callable, values, reads);
+        for obligation in contracts.products[callable.index].covered {
+            match obligation.check {
+                .Outward => {
+                    if signature.failure_explicit => require_outward_failures(
+                        input,
+                        obligation.references,
+                        signature.failures,
+                        location.span,
+                        .Closed
+                    )?;
+                },
+                .Empty | .Nonempty => validate_covered_failure(
+                    failures_empty(body_type_model(input), obligation.references),
+                    obligation.check == .Nonempty,
+                    obligation.span
+                )?,
+            }
+        }
+        let completion = contracts.products[callable.index].demands.completion;
+        match contracts.products[callable.index].implementation {
+            .Source(&body) => {
+                let (actual, active) = refresh_active(input, &body, false)?;
+                // Applications must publish before validation can request work.
+                const if publish_actual =>
+                    contracts.products[callable.index].summary.actual = &&actual;
+                admit_body(input, &body, active, completion, &state)?;
+                if !is_builtin(body_type_model(input), signature.result, .Void)
+                    && !contracts.products[callable.index].deferred_type_branch
+                    && body.regions[body.region.index].exits.normal =>
+                    throw missing_return(location.span);
+            },
+            _ => {},
+        }
+        let actual: [FailureRef] = contracts.products[callable.index].summary.actual;
+        if signature.failure_explicit {
+            require_outward_failures(input, actual, signature.failures, location.span, .Closed)?;
+        } else if failures_empty(body_type_model(input), actual) != .Yes
+            && (module_entry(catalog.output.declarations, definition, catalog.entries)
+                || callable_audience(catalog.output.declarations, definition) != .Private
+                || cpp_surface(catalog.cpp_exports, callable))
+        {
+            throw compile_error(
+                location.span,
+                "published functions and explicit entries require a throw contract for outward failures"
+            );
+        }
+        if signature.asynchronous {
+            for term in read_terms(snapshot.type_forms, catalog.callables, actual, .Closed, reads) {
+                match term.atom {
+                    .Type(type) => require_async_result(
+                        catalog_view(catalog),
+                        type,
+                        location.span
+                    )?,
+                    .Parameter(_) => {},
+                    .Callable(_) => assert(
+                        false,
+                        "source closure completes callable failure dependencies"
+                    ),
+                }
+            }
+        }
+    } catch {
+        CompileError(error) => {
+            contracts.products[callable.index].inputs.merge(observed);
+            throw AnalysisError {
+                module: location.source,
+                error: error
+            };
+        },
+        ConstructionRequest(_) => {
+            // Keep ordinary value obligations discovered before suspension.
+            contracts.products[callable.index].inputs.merge(observed);
+            rethrow;
+        },
+    }
+    contracts.products[callable.index].inputs.merge(observed);
+}
+
+// Conservative recursive equations must restart at the least element when
+// module values become known; otherwise an old F = F cycle retains phantom F.
+private const fn reset_contracts(&catalog: Catalog, selection: CallableSelection) {
+    for index in selection.members() {
+        match callable_state(catalog.callables, index) {
+            .FailuresOnly | .FailureSolved | .Closed => continue,
+            _ => {},
+        }
+        reset_equation(&catalog, index);
+    }
+}
+
+private const fn solve_selection(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    &contracts: SourceContracts,
+    selection: CallableSelection,
+    demand: ContractDemand,
+    values: StaticValues
+) throw AnalysisError + ConstructionRequest {
+    let provisional = demand == .Summary;
+    var prepared: Vector<bool> = [];
+    if !provisional {
+        for source in selection.members() {
+            // A previously recorded ordinary value obligation is not fulfilled by
+            // a quiet TypeDependency observation of the same immutable root.
+            match missing_static_value(contracts.products[source.index], values) {
+                .Missing => {},
+                .Found(root) => throw ConstructionRequest::Value({
+                    source: .Registered(catalog.roots.view().sources[root.index].key),
+                    purpose: .Value,
+                }),
+            }
+        }
+        // Completion of any bound can shrink a recursive equation. Restart the
+        // unfinished members at the least element, including after a suspended retry.
+        reset_contracts(&catalog, selection);
+        prepared = selection.prepared_dependencies(catalog);
+    }
+    solve_failures(modules, &catalog, &contracts, selection, values, demand, prepared)?;
+    if provisional {
+        solve_access(modules, &catalog, &contracts, selection, values, false, [])?;
+        for source in selection.members() {
+            prepare_contract_head(&catalog, source);
+        }
+        return;
+    }
+    // Prepared readers can consume these summaries before admission.
+    if !prepared.is_empty() =>
+        solve_access(modules, &catalog, &contracts, selection, values, false, prepared)?;
+    let members = selection.members();
+    for index in 0..members.length() {
+        let source = members[index];
+        if !prepared.is_empty() && prepared[index] => prepare_contract_head(&catalog, source);
+        publish_failure_solution(&catalog, source);
+    }
+}
+
+private const fn admit_selection(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    &contracts: SourceContracts,
+    selection: CallableSelection,
+    values: StaticValues,
+    &proof: AdmissionWitness
+) -> void throw AnalysisError + ConstructionRequest {
+    change_selection(&contracts);
+    proof.revision = contracts.selection_revision;
+    proof.touched.clear();
+    let members = selection.members();
+    // A successful definition proof reads completed signatures, stable failure
+    // solutions and completed value/layout inputs. Later requests only extend
+    // those tables; they cannot replace an input already used by this proof.
+    // Keep that completed product across suspension, but retain all inherited
+    // obligations until every definition in this closure has succeeded.
+    if proof.definitions < members.length() {
+        while proof.definitions < members.length() {
+            let source = members[proof.definitions];
+            if declaration_product(catalog_view(catalog), source) {
+                if !failures_solved(callable_state(catalog.callables, source)) =>
+                    throw ConstructionRequest::Contract(source, .Failures);
+                match contracts.products[source.index].state {
+                    .Constructed => {
+                        proof.touched.push(source);
+                        admit_product(modules, catalog, &contracts, source, values, false)?;
+                        contracts.products[source.index].state = .Validated;
+                    },
+                    .Validated | .Complete => {},
+                    .Unprepared => assert(false, "definition proof follows construction"),
+                }
+            }
+            proof.definitions += 1;
+        }
+        // Only a fully validated declaration set discharges inherited obligations.
+        for source in members {
+            if declaration_product(catalog_view(catalog), source)
+                && contracts.products[source.index].state == .Validated
+            {
+                proof.touched.push(source);
+                discharge_product(&contracts.products[source.index]);
+            }
+        }
+    }
+    // Stop on the requesting application. Its successful predecessors still
+    // belong to this witness, never to a different selection or session.
+    while proof.applications < members.length() {
+        let source = members[proof.applications];
+        if !declaration_product(catalog_view(catalog), source) {
+            proof.touched.push(source);
+            discharge_product(&contracts.products[source.index]);
+            admit_product(modules, catalog, &contracts, source, values, true)?;
+        }
+        proof.applications += 1;
+    }
+
+    solve_access(modules, &catalog, &contracts, selection, values, true, [])?;
+
+    // Closed means complete admission. No requests or validation follow this
+    // closure-wide commit, and only now may executable publication consume it.
+    for source in selection.members() {
+        prove_access_ordinals(
+            modules,
+            catalog,
+            source,
+            values,
+            &contracts.products[source.index].inputs
+        );
+        close_contract(&catalog, source);
+        contracts.products[source.index].inputs.finish_proof();
+        contracts.products[source.index].state = .Complete;
+    }
+}

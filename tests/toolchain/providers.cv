@@ -1,0 +1,311 @@
+import tests.support.native using {
+    ProcessFailure,
+    invoke,
+    native_compiler,
+    process_status,
+    selected_compiler,
+    test_workspace
+}
+import tests.support.product using { ProductError, append_product }
+import std::collections using Lookup;
+import std::compiler.installation using { ToolchainLayoutError, root }
+import std::fs using { FileError, create_directories, join, read_text, resolve, write_text }
+import std::utf using contains;
+
+private struct ProviderVerificationError {
+    message: String,
+    resource: Lookup<ToolchainLayoutError>,
+}
+
+private const fn contract_failure(message: str) -> ProviderVerificationError => {
+    message: message,
+    ...
+};
+
+private const fn equal(expected: str, actual: str, message: str) throw ProviderVerificationError {
+    if expected != actual => throw contract_failure(message);
+}
+
+private fn compile_native(cxx: str, directory: str, inputs: [String]) throw ProcessFailure {
+    var arguments: Vector<String> = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-Icrafts"];
+    arguments.append(inputs);
+    invoke({
+        program: cxx,
+        arguments: &&arguments,
+        directory: directory,
+        ...
+    })?;
+}
+
+private fn check_conflicts(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessFailure + ProviderVerificationError {
+    create_directories(join(directory, "platform"))?;
+    let diagnostic = join(directory, "conflict.txt");
+    for (root, parent, child, path) in [
+        (
+            "import platform using storage; import platform.storage using invoke; fn main() { println(storage() + invoke()); }",
+            "import(cpp) fn storage() -> i32;",
+            "import(cpp) fn invoke() -> i32;",
+            "carven::providers::platform::storage"
+        ),
+        (
+            "import platform using read; import platform.storage using invoke; fn main() { println(read().code + invoke()); }",
+            "struct storage { code: i32 } export(cpp) fn read() -> storage => { code: 1 };",
+            "export(cpp) fn invoke() -> i32 => 1;",
+            "carven::api::platform::storage"
+        )
+    ] {
+        write_text(join(directory, "main.cv"), root)?;
+        write_text(join(directory, "platform.cv"), parent)?;
+        write_text(join(directory, "platform/storage.cv"), child)?;
+        let code = process_status(
+            compiler,
+            ["check", "main.cv"],
+            {
+                directory: directory,
+                stderr: diagnostic,
+                ...
+            }
+        )?;
+        let report = read_text(diagnostic)?;
+        if code == 0
+            || !contains(report, path)
+            || !contains(report, "platform.cv:")
+            || !contains(report, "storage.cv:") =>
+            throw contract_failure(
+                f"missing public path or conflicting source locations for '{path}'"
+            );
+    }
+    write_text(
+        join(directory, "visitor.cv"),
+        "import(cpp) fn visit_native_bindings() -> i32 = ::fixture::read;"
+    )?;
+    let code = process_status(
+        compiler,
+        ["check", "visitor.cv"],
+        {
+            directory: directory,
+            stderr: diagnostic,
+            ...
+        }
+    )?;
+    let report = read_text(diagnostic)?;
+    if code == 0
+        || !contains(report, "carven::providers::visitor::visit_native_bindings")
+        || !contains(report, "generated binding visitor") =>
+        throw contract_failure(
+            "a generated visitor must be distinguished from its source declaration"
+        );
+}
+
+// The committed SDK header is produced by the ordinary compiler's provider emission.
+// This check proves it still comes from the .cv contract before consuming it as C++.
+private fn main(args) throw FileError + ProcessFailure + ProductError + ProviderVerificationError {
+    if args.length() > 1 => throw contract_failure(
+        "usage: carven interpret tests/toolchain/providers.cv -- [COMPILER]"
+    );
+    let compiler = selected_compiler(args)?;
+    let cxx = native_compiler(compiler)?;
+    let project_root = resolve(".")?;
+    let sdk = try {
+        root(compiler)?
+    } catch {
+        ToolchainLayoutError(error) => throw ProviderVerificationError {
+            message: f"could not resolve the SDK for '{compiler}'",
+            resource: .Found(error),
+        },
+    };
+    let contract = "crafts/carven/std/fs/path.cv";
+    equal(
+        read_text(join(project_root, contract))?,
+        read_text(join(sdk, contract))?,
+        "the selected compiler's SDK provider contract differs from the checkout"
+    )?;
+    let workspace = test_workspace(join(project_root, "build/tests"))?;
+    let output = resolve(join(workspace, "providers"))?;
+    create_directories(output)?;
+    invoke({
+        program: compiler,
+        arguments: ["compile", "--no-entry", "-o", output, contract],
+        directory: sdk,
+        ...
+    })?;
+    equal(
+        read_text("crafts/carven/std/fs/path.hpp")?,
+        read_text(join(output, "carven/providers/crafts/carven/std/fs/path.hpp"))?,
+        "the SDK provider header differs from its .cv contract"
+    )?;
+    check_conflicts(compiler, join(output, "conflicts"))?;
+    // The public std::fs module also imports native.hpp, masking a missing path.hpp owner.
+    write_text(
+        join(output, "path_only.cv"),
+        r"""
+        import <carven/std/fs/path.hpp>;
+        private import(cpp) const fn join(base: str, path: str) -> String = ::carven::standard::fs::join;
+        private fn main() => println(join("folder", "file.cv"));
+        """
+    )?;
+    let linked = join(output, "path_only.txt");
+    invoke({
+        program: compiler,
+        arguments: ["run", "path_only.cv"],
+        directory: output,
+        output: linked
+    })?;
+    equal("folder/file.cv\n", read_text(linked)?, "standalone path provider did not link")?;
+    let filesystem = join(output, "filesystem.o");
+    compile_native(cxx, project_root, ["-c", "crafts/carven/std/fs/native.cpp", "-o", filesystem])?;
+    let native = join(output, "paths");
+    compile_native(
+        cxx,
+        project_root,
+        ["tests/fixtures/providers/paths.cpp", filesystem, "-o", native]
+    )?;
+    invoke({
+        program: native,
+        ...
+    })?;
+    let interpreted = join(output, "interpreted.txt");
+    invoke({
+        program: compiler,
+        arguments: ["interpret", "tests/fixtures/providers/paths.cv"],
+        directory: project_root,
+        output: interpreted
+    })?;
+    equal(
+        "folder folder/file.cv file.cv\nfolder\n",
+        read_text(interpreted)?,
+        "generated native providers changed static or runtime path behavior"
+    )?;
+
+    let files = join(output, "files");
+    compile_native(
+        cxx,
+        project_root,
+        ["tests/fixtures/providers/files.cpp", filesystem, "-o", files]
+    )?;
+    invoke({
+        program: files,
+        arguments: [output],
+        ...
+    })?;
+    invoke({
+        program: compiler,
+        arguments: [
+            "interpret",
+            "tests/fixtures/providers/files.cv",
+            "--",
+            join(output, "interpreted-files")
+        ],
+        directory: project_root,
+        ...
+    })?;
+    let unsupported = join(output, "unsupported");
+    invoke({
+        program: compiler,
+        arguments: [
+            "compile",
+            "--no-entry",
+            "-o",
+            unsupported,
+            "tests/fixtures/providers/unsupported.cv"
+        ],
+        directory: project_root,
+        ...
+    })?;
+    let consumer = join(output, "unregistered.cpp");
+    write_text(
+        consumer,
+        r"""
+        #include <carven/providers/tests/fixtures/providers/unsupported.hpp>
+        namespace fixture = carven::providers::tests::fixtures::providers::unsupported;
+        static_assert(fixture::pair::service.parameter_accesses.empty());
+        constexpr auto has_registration() {
+            auto visited = false;
+            fixture::visit_native_bindings([&]<auto>(std::string_view) { visited = true; });
+            return visited;
+        }
+        static_assert(!has_registration());
+        """
+    )?;
+    compile_native(cxx, project_root, [f"-I{unsupported}", "-fsyntax-only", consumer])?;
+
+    let concrete = join(output, "concrete");
+    let fixture = "tests/fixtures/providers/concrete.cv";
+    invoke({
+        program: compiler,
+        arguments: ["compile", "-o", concrete, fixture],
+        directory: project_root,
+        ...
+    })?;
+    let executable = join(output, "concrete-provider");
+    var native_arguments: Vector<String> = [];
+    append_product(&native_arguments, concrete)?;
+    native_arguments.append(["-o", executable]);
+    compile_native(cxx, project_root, native_arguments)?;
+    let concrete_output = join(output, "concrete.txt");
+    invoke({
+        program: executable,
+        output: concrete_output,
+        ...
+    })?;
+    equal(
+        "concrete provider descriptions verified\n",
+        read_text(concrete_output)?,
+        "the generated descriptions did not preserve the concrete native calls"
+    )?;
+    let diagnostic = join(output, "unregistered.txt");
+    let code = process_status(
+        compiler,
+        ["interpret", fixture],
+        {
+            directory: project_root,
+            stderr: diagnostic,
+            ...
+        }
+    )?;
+    if code == 0 || !contains(read_text(diagnostic)?, "no registered implementation") =>
+        throw contract_failure("a generated description unexpectedly registered a native binding");
+
+    for (name, entry) in [("fields", false), ("nested_fields", true)] {
+        let directory = join(output, name);
+        let fixture = f"tests/fixtures/providers/{name}";
+        var arguments: Vector<String> = ["compile"];
+        if !entry => arguments.push("--no-entry");
+        arguments.append(["-o", directory, f"{fixture}.cv"]);
+        invoke({
+            program: compiler,
+            arguments: arguments,
+            directory: project_root,
+            ...
+        })?;
+        if !entry {
+            // fields.cpp normally includes the API before its Provider.
+            compile_native(
+                cxx,
+                project_root,
+                [
+                    f"-I{directory}",
+                    "-fsyntax-only",
+                    "-include",
+                    f"carven/providers/{fixture}.hpp",
+                    f"{fixture}.cpp",
+                ]
+            )?;
+        }
+        let native = join(output, f"provider-{name}");
+        var native_arguments: Vector<String> = [f"{fixture}.cpp"];
+        append_product(&native_arguments, directory)?;
+        native_arguments.append(["-o", native]);
+        compile_native(cxx, project_root, native_arguments)?;
+        invoke({
+            program: native,
+            ...
+        })?;
+    }
+    println(
+        "Provider verification passed: regenerated contract, native bindings, and source execution."
+    );
+}

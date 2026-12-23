@@ -1,5 +1,0 @@
-const {
-    println("prepared");
-}
-
-println("runtime");

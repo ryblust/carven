@@ -1,0 +1,3 @@
+import .shared using window;
+
+fn borrowed() -> [i32] => window;

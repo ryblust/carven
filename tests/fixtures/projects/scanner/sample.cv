@@ -1,0 +1,5 @@
+fn answer() -> i32 {
+    let amount = 42;
+    // 我们的 scanner reads UTF-8.
+    return amount + 7;
+}

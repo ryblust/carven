@@ -1,0 +1,107 @@
+import .model using DriverError;
+import cli.diagnostic using { error, help, note, source_error }
+import cli.failure using { InputKind, file, input, system }
+import compilation.report using CompilationReport;
+import output.diagnostic using Site;
+import std::fs using FileError;
+
+private const fn report_operands(&output: String, explanation: str) {
+    if explanation.is_empty() => return;
+    output.append("  operands:\n");
+    let bytes = explanation.bytes;
+    var start = 0usize;
+    for index in 0..bytes.length() {
+        if bytes[index] != 0x0a => continue;
+        output.append("    ");
+        output.append(str::from_utf8_unchecked(bytes.slice(start, index + 1)));
+        start = index + 1;
+    }
+    if start < bytes.length() {
+        output.append("    ");
+        output.append(str::from_utf8_unchecked(bytes.slice(start, bytes.length())));
+        output.push('\n');
+    }
+}
+
+private const fn report(&text: String, issue: CompilationReport) {
+    let kind = match issue.kind {
+        .Assert => "assertion failed",
+        .Check => "check failed",
+        .Require => "requirement failed",
+        .Fail => "test failed",
+    };
+    let site = issue.site;
+    let message: String = if issue.condition.is_empty() { kind } else { f"{kind}: {issue.condition}" };
+    text.append(error(.Source(site.path, site.position, site.excerpt), message));
+    report_operands(&text, issue.explanation);
+    match issue.message {
+        .Absent => {},
+        .Present(message) => text.append(note(message)),
+    }
+    if !issue.calls.is_empty() {
+        text.append("  called from:\n");
+        for call in issue.calls {
+            text.append_format(f"    {call.path}:{call.position.line}:{call.position.column}\n");
+        }
+    }
+    if !issue.block_note.is_empty() => text.append(note(issue.block_note));
+    if issue.kind == .Assert => text.append("  note: execution aborted\n");
+    match issue.context {
+        .None => {},
+        .Test(origin, name) => {
+            let label: String = match name {
+                .Anonymous => "anonymous test",
+                .Named(text) => f"test '{text}'",
+            };
+            text.append(
+                note(f"in {label} at {origin.path}:{origin.position.line}:{origin.position.column}")
+            );
+        },
+    }
+}
+
+private const fn io(failure: FileError, kind: InputKind) -> String =>
+    match failure.operation {
+        .Resolve | .Open | .Read => input(failure, kind),
+        _ => file(failure),
+    };
+
+const fn render(issue: DriverError) -> String =>
+    match issue {
+        .Usage(problem, command) => {
+            var text = error(.Command, problem.message);
+            if problem.suggestion.is_empty() => text.append(help(f"run '{command}' for usage"));
+            else => text.append(help(f"did you mean '{problem.suggestion}'?"));
+            text
+        },
+        .Source(issue) => source_error(issue),
+        .Compilation(issues) => {
+            var output = String {};
+            for issue in issues {
+                match issue {
+                    .Source(error) | .Interrupted(error, _) | .Unavailable(error, _) =>
+                        output.append(source_error(error)),
+                    .Report(issue) => report(&output, issue),
+                    .Diagnostic(.Message(text)) => output.append(error(.Command, text)),
+                    .Diagnostic(.Rendered(bytes)) => output.append(bytes),
+                }
+            }
+            output
+        },
+        .IO(failure) => io(failure, .File),
+        .ProjectScript(failure) => io(failure, .BuildScript),
+        .InputLimit(limit) => error(
+            .Path(limit.path),
+            f"source exceeds the {limit.limit}-byte input limit"
+        ),
+        .Toolchain(.System(code)) => system(.Command, "cannot start a toolchain process", code),
+        .Resources(message) => {
+            var text = error(.Command, message);
+            text.append(
+                help("install the complete Carven toolchain with its companion tools and SDK")
+            );
+            text
+        },
+        .Product(message) => error(.Command, message),
+        .Filesystem(failure) => file(failure),
+    };

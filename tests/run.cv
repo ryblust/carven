@@ -1,0 +1,56 @@
+import std::fs using { FileError, canonical, join, status }
+import std::process using { ProcessError, operating_system, run_with }
+
+private struct VerificationError {
+    message: String,
+}
+
+private const programs = ["carven", "carven-format", "carven-analyzer", "carven-lsp"];
+
+private fn verify_command(
+    compiler: str,
+    arguments: [String; 2],
+    directory: str
+) throw ProcessError + VerificationError {
+    let command = f"'{compiler}' {arguments[0]} {arguments[1]}";
+    println("Running", command);
+    let code = run_with(
+        compiler,
+        arguments,
+        {
+            directory: directory,
+            ...
+        }
+    )?;
+    if code != 0 => throw VerificationError { message: f"{command} exited with status {code}" };
+}
+
+private fn main() throw FileError + ProcessError + VerificationError {
+    try {
+        let root = canonical(".")?;
+        if status(join(root, "src/carven.cv"))? != .File => throw VerificationError {
+            message: "run carven interpret tests/run.cv from the repository root"
+        };
+        let directory = join(root, "build/release/bin");
+        let suffix = if operating_system() == .Windows { ".exe" } else { "" };
+        for program in programs {
+            let path = join(directory, f"{program}{suffix}");
+            if status(path)? != .File => throw VerificationError {
+                message: f"missing Stage 2 tool '{path}'. Run carven interpret bootstrap.cv first"
+            };
+        }
+        let compiler = join(directory, f"carven{suffix}");
+        if canonical(compiler)? != compiler => throw VerificationError {
+            message: f"Stage 2 compiler '{compiler}' is an alias. Run carven interpret bootstrap.cv"
+        };
+        verify_command(compiler, ["interpret", "tests/toolchain/installation.cv"], root)?;
+        verify_command(compiler, ["test", "--release"], root)?;
+        verify_command(compiler, ["interpret", "tests/integration/main.cv"], root)?;
+        verify_command(compiler, ["interpret", "tests/toolchain/main.cv"], root)?;
+    } catch {
+        VerificationError(error) => {
+            eprintln(f"tests/run.cv: {error.message}");
+            throw error;
+        },
+    }
+}

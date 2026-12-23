@@ -1,0 +1,23 @@
+import .kernel using score;
+import runner.arguments using { ArgumentError, report, sample_count, unknown_case }
+import std::time using { TimePoint, TimeRangeError }
+
+private fn main(args) throw ArgumentError + TimeRangeError {
+    let iterations = sample_count(args)?;
+    let name = args[0].as_str();
+    if name != "match_bytes_1024" => throw unknown_case(name);
+
+    var tags = Vector<u8>::with_capacity(1024);
+    var state = 1729u32;
+    for _ in 0..1024 {
+        state = state * 1664525u32 + 1013904223u32;
+        tags.push(((state >> 24) & 7) as u8);
+    }
+    assert(score(tags) == 12317, "control-flow score check failed");
+    var checksum = 0u64;
+    let started = TimePoint::now();
+    for _ in 0..iterations {
+        checksum += score(tags);
+    }
+    report(started, iterations, checksum)?;
+}

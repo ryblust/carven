@@ -1,0 +1,59 @@
+private struct Failure {
+    value: i32
+}
+
+// The whole local owner is still Taken before its final function return.
+private fn boxed(value: i32) -> Failure {
+    let result = Failure { value: value };
+    return result;
+}
+
+private fn source(flag: bool) -> i32 throw Failure {
+    if flag => throw Failure { value: 7 };
+    return 11;
+}
+
+fn returned(flag: bool) -> i32 {
+    try {
+        let pair = (boxed(source(flag)?).value, (2,));
+        return pair.0 + pair.1.0 - 2;
+    } catch {
+        Failure(error) => return error.value,
+    }
+}
+
+fn resumed(flag: bool) -> i32 {
+    var value = 1;
+    try {
+        value = source(flag)?;
+    } catch {
+        Failure(error) => { value = error.value; },
+    }
+    return value + 2;
+}
+
+// A value match selects the compatibility writer; the scalar functions above
+// select TargetFunction, so both paths preserve the same failure transfers.
+fn matched(flag: bool) -> i32 {
+    try {
+        let value = source(flag)?;
+        return match value {
+            11 => value,
+            _ => 0,
+        };
+    } catch {
+        Failure(error) => return error.value,
+    }
+}
+
+fn nested(flag: bool) -> i32 {
+    try {
+        try {
+            return source(flag)?;
+        } catch {
+            Failure(error) => throw Failure { value: error.value + 1 },
+        }
+    } catch {
+        Failure(error) => return error.value + 2,
+    }
+}

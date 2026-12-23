@@ -1,0 +1,553 @@
+import .actions using compare_actions;
+import .clang_trace using { compiled_objects, process_cost }
+import .nodes using node_report;
+import .shared_receipts using { artifact_entries, need, recorded_tool }
+import .test_runs using { existing_test_runs, record_test_runs }
+import runner.support using { BenchmarkError, identify, launch_logged, read_evidence, setting }
+import runner.workspace using new_report;
+import std::collections using HashSet;
+import std::fs using {
+    FileError,
+    FileReader,
+    canonical,
+    entries,
+    filename,
+    files,
+    join,
+    link_status,
+    parent,
+    read_text,
+    resolve,
+    status,
+    write_text,
+}
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::process using operating_system;
+import std::time using { TimePoint, TimeRangeError }
+import std::utf using { UTF8Error, ends_with, LineCursor, starts_with }
+
+private fn summaries(directory: str, phase: str) -> String throw FileError {
+    var result = String {};
+    for suffix in [".log", ".log.stderr"] {
+        let log_text = read_text(join(directory, f"{phase}{suffix}"))?;
+        var cursor = LineCursor::new(log_text);
+        while {
+            match cursor.next() {
+                .Missing => break,
+                .Found(line) => {
+                    if starts_with(line, "Test ") || starts_with(line, "carven: tests: ") =>
+                        result.append_format(f"{line}\n");
+                },
+            }
+        }
+    }
+    return result;
+}
+
+private fn recorded_bundle(driver: str) -> String {
+    const marker = "carven-xclang-v1\n";
+    let bin = parent(driver);
+    let bundle = parent(bin);
+    if filename(bin) != "bin" || filename(bundle) != "xclang" => return "";
+    return try {
+        let path = join(parent(bundle), ".carven-xclang");
+        if link_status(path)? != .File { String {} } else {
+            let reader = FileReader::open(path)?;
+            let data = reader.read(marker.byte_length() + 66)?;
+            reader.close()?;
+            let seal = match data {
+                .Data(bytes) => String::from_utf8(bytes)?,
+                .End => String {},
+            };
+            if starts_with(seal, marker)
+                && seal.byte_length() == marker.byte_length() + 65
+                && ends_with(seal, "\n")
+            {
+                seal
+            } else { String {} }
+        }
+    } catch {
+        FileError(_) | UTF8Error(_) => "",
+    };
+}
+
+private fn record_products(work: str, report: str, phase: str) throw FileError + BenchmarkError {
+    let profile = if status(
+        join(work, "build/release/state")
+    )? == .Directory { "release" } else { "debug" };
+    let product_root = join(work, f"build/{profile}");
+    let path = join(report, f"{phase}-products.json");
+    var names = HashSet<String>::new();
+    for kind in ["generated", "objects", "state/.carven-closed-objects"] {
+        for directory in artifact_entries(join(product_root, kind))? {
+            if link_status(directory)? != .Directory => continue;
+            if kind == "generated" && link_status(join(directory, "manifest.json"))? == .Missing =>
+                continue;
+            let name = filename(directory);
+            names.insert(&&name);
+        }
+    }
+
+    try {
+        var products = JSONValue::object();
+        var total = 0u64;
+        for name in names.values() {
+            var count = 0u64;
+            for path in artifact_entries(join(product_root, f"objects/{name}"))? {
+                if ends_with(path, ".o") && link_status(path)? == .File => count += 1;
+            }
+            let storage = join(product_root, f"state/.carven-closed-objects/{name}");
+            var shared = 0u64;
+            if link_status(storage)? == .Directory {
+                for path in files({
+                    root: storage,
+                    recursive: true,
+                    ...
+                })? {
+                    let delivered = parent(path) == join(storage, "objects")
+                        && ends_with(path, ".o");
+                    if (filename(path) == "unit.o" || delivered) && link_status(path)? == .File =>
+                        shared += 1;
+                }
+            }
+            count += shared;
+            total += count;
+            var product = JSONValue::object();
+            let version = join(product_root, f"state/{name}/native/cxx-version");
+            if link_status(version)? == .File =>
+                product.set("cxx_version", JSONValue::string(read_text(version)?))?;
+            let link = join(product_root, f"state/{name}/link.state");
+            if link_status(link)? == .File {
+                let driver = try {
+                    recorded_tool(link)?
+                } catch {
+                    FileError(_) | BenchmarkError(_) => String {},
+                };
+                if !driver.is_empty() {
+                    product.set("cxx", JSONValue::string(driver))?;
+                    let bundle = recorded_bundle(driver);
+                    if !bundle.is_empty() => product.set("cxx_bundle", JSONValue::string(bundle))?;
+                }
+            }
+            product.set("object_count", JSONValue::unsigned_integer(count))?;
+            product.set("production_object_count", JSONValue::unsigned_integer(shared))?;
+            let relative = f"build/{profile}/generated/{name}/manifest.json";
+            match link_status(join(work, relative))? {
+                .File => {
+                    product.set("manifest", JSONValue::string(relative))?;
+                    if ends_with(name, ".test") {
+                        let manifest = JSONValue::parse(read_text(join(work, relative))?)?;
+                        for field in ["runtime_test_count", "test_owners", "test_extension"] {
+                            if manifest.has(field)? => product.set(field, manifest.get(field)?)?;
+                        }
+                    }
+                },
+                .Missing => {},
+                _ => throw BenchmarkError::Failed(f"expected a product manifest file: {relative}"),
+            }
+            products.set(name, &&product)?;
+        }
+
+        var result = JSONValue::object();
+        result.set("workspace", JSONValue::string(work))?;
+        result.set("object_count", JSONValue::unsigned_integer(total))?;
+        result.set(
+            "object_count_basis",
+            JSONValue::string(
+                f"Role-local objects and shared production objects under build/{profile}, counted once on disk. Measure Clang launches separately."
+            )
+        )?;
+        result.set("products", &&products)?;
+        write_text(path, result.to_json()?)?;
+    } catch {
+        JSONParseError(error) => throw BenchmarkError::ParseEvidence(path, error),
+        JSONValueError(error) => throw BenchmarkError::Evidence(path, error),
+    }
+}
+
+private fn object_counts(
+    &row: JSONValue,
+    before: str,
+    after: str,
+    phase: str
+) throw FileError + JSONParseError + JSONValueError {
+    let baseline = join(before, f"{phase}-products.json");
+    let candidate = join(after, f"{phase}-products.json");
+    if status(baseline)? != .File || status(candidate)? != .File => return;
+    let first = JSONValue::parse(read_text(baseline)?)?.get_u64("object_count")?;
+    let last = JSONValue::parse(read_text(candidate)?)?.get_u64("object_count")?;
+    row.set("baseline_objects_on_disk", JSONValue::unsigned_integer(first))?;
+    row.set("candidate_objects_on_disk", JSONValue::unsigned_integer(last))?;
+    println(f"{phase}: {first} -> {last} objects on disk");
+}
+
+private fn compare_product_drivers(
+    before: str,
+    after: str,
+    phase: str,
+    first_probe: JSONValue,
+    last_probe: JSONValue
+) -> (u64, u64) throw FileError + JSONValueError + BenchmarkError {
+    let first = join(before, f"{phase}-products.json");
+    let last = join(after, f"{phase}-products.json");
+    if status(first)? != .File || status(last)? != .File => return (0, 0);
+    let old = read_evidence(first)?;
+    let new = read_evidence(last)?.get("products")?;
+    var compared = 0u64;
+    var identified = 0u64;
+    for (name, product) in old.members_at("products")? {
+        if !new.has(name)? => continue;
+        let current = new.get(name)?;
+        let paths = product.has("cxx")? && current.has("cxx")?;
+        if paths => need(
+            product.get_str("cxx")? == current.get_str("cxx")?,
+            f"{phase}: native driver path differs for '{name}'"
+        )?;
+        if !product.has("cxx_version")? || !current.has("cxx_version")? => continue;
+        let version = product.get_str("cxx_version")?;
+        need(
+            version == current.get_str("cxx_version")?,
+            f"{phase}: native driver version differs for '{name}'"
+        )?;
+        if product.has("cxx_bundle")? && current.has("cxx_bundle")? {
+            need(
+                product.get_str("cxx_bundle")? == current.get_str("cxx_bundle")?,
+                f"{phase}: native bundle seal differs for '{name}'"
+            )?;
+            if paths => identified += 1;
+        } else {
+            let first = first_probe.get_str("cxx")?;
+            let last = last_probe.get_str("cxx")?;
+            // Older receipts recorded only versions. Retain the probe digest
+            // check when both probes describe the same path and version.
+            let applicable = first == last
+                && (if paths { product.get_str("cxx")? == first }
+                    else { first_probe.get_str("cxx_version")? == version
+                        && last_probe.get_str("cxx_version")? == version });
+            if applicable {
+                need(
+                    first_probe.get_str("cxx_digest")? == last_probe.get_str("cxx_digest")?,
+                    f"{phase}: native driver digest differs for '{name}'"
+                )?;
+                if paths => identified += 1;
+            }
+        }
+        compared += 1;
+    }
+    return (compared, identified);
+}
+
+private fn compare(project: str, before: str, after: str) throw FileError + BenchmarkError {
+    let output = join(new_report(project, "test-suite-comparison")?, "comparison.json");
+    try {
+        let baseline = JSONValue::parse(read_text(join(before, "comparison.json"))?)?;
+        let candidate = JSONValue::parse(read_text(join(after, "comparison.json"))?)?;
+        let a = JSONValue::parse(read_text(join(before, "identity.json"))?)?;
+        let b = JSONValue::parse(read_text(join(after, "identity.json"))?)?;
+        for field in ["workspace", "compiler", "sdk", "command", "profile", "environment"] {
+            if a.get(field)?.to_json()? != b.get(field)?.to_json()? =>
+                throw BenchmarkError::Failed(f"test-suite identities differ in {field}");
+        }
+        for field in ["jobs", "cache_home"] {
+            if baseline.get_str(field)? != candidate.get_str(field)? =>
+                throw BenchmarkError::Failed(f"test-suite settings differ in {field}");
+        }
+
+        var result = JSONValue::object();
+        result.set("baseline_report", JSONValue::string(before))?;
+        result.set("candidate_report", JSONValue::string(after))?;
+        result.set("baseline_source_digest", a.get("source_digest")?)?;
+        result.set("candidate_source_digest", b.get("source_digest")?)?;
+        result.set("baseline_plan_digest", a.get("build_plan_digest")?)?;
+        result.set("candidate_plan_digest", b.get("build_plan_digest")?)?;
+        if a.get_str("build_plan_digest")? != b.get_str("build_plan_digest")? =>
+            println("The comparison records the change in build plan digest.");
+        if baseline.has("cold")? != candidate.has("cold")?
+            || baseline.has("first-test")? != candidate.has("first-test")? =>
+            throw BenchmarkError::Failed("test-suite measurements use different phase sequences");
+        let build_first = baseline.has("build")?;
+        let phases: Vector<String> = if build_first { [
+                "build",
+                "first-test"
+            ] } else if baseline.has("cold")? { ["cold", "warm"] } else { ["warm"] };
+        let expected = summaries(before, if build_first { "first-test" } else { phases[0] })?;
+        for phase in phases {
+            let old = baseline.get(phase)?;
+            let new = candidate.get(phase)?;
+            let summary = if phase == "build" { String {} } else { expected };
+            if old.get_i64("exit_status")? != 0
+                || new.get_i64("exit_status")? != 0
+                || (expected.is_empty() && a.get_str("suite")? != "test-suite-build")
+                || summaries(before, phase)? != summary
+                || summaries(after, phase)? != summary =>
+                throw BenchmarkError::Failed(f"{phase}: full test results differ or are missing");
+            let first = old.get_i64("wall_ns")?;
+            let last = new.get_i64("wall_ns")?;
+            var row = JSONValue::object();
+            row.set("baseline_ns", JSONValue::integer(first))?;
+            row.set("candidate_ns", JSONValue::integer(last))?;
+            row.set("saved_ns", JSONValue::integer(first - last))?;
+            let (drivers, driver_identities) = compare_product_drivers(before, after, phase, a, b)?;
+            row.set("matching_product_driver_versions", JSONValue::unsigned_integer(drivers))?;
+            row.set(
+                "matching_product_driver_identities",
+                JSONValue::unsigned_integer(driver_identities)
+            )?;
+            if drivers == 0 {
+                for field in ["cxx_version", "cxx_digest"] {
+                    if a.get(field)?.to_json()? != b.get(field)?.to_json()? =>
+                        throw BenchmarkError::Failed(
+                            f"{phase}: C++ environment probes differ in {field}; no comparable product driver receipt"
+                        );
+                }
+                println(f"{phase}: only C++ environment probes are available");
+            }
+            object_counts(&row, before, after, phase)?;
+            if old.has("clang_stats")? && new.has("clang_stats")? {
+                let base_actions = compiled_objects(join(before, old.get_str("clang_stats")?))?;
+                let new_actions = compiled_objects(join(after, new.get_str("clang_stats")?))?;
+                row.set("baseline_object_compilations", JSONValue::unsigned_integer(base_actions))?;
+                row.set("candidate_object_compilations", JSONValue::unsigned_integer(new_actions))?;
+                println(f"{phase}: {base_actions} -> {new_actions} Clang object compilations");
+            }
+            result.set(phase, &&row)?;
+            println(
+                f"{phase}: {first / 1000000} -> {last / 1000000} ms, saved {(first - last) / 1000000} ms"
+            );
+        }
+        result.set("test_summaries", JSONValue::string(expected))?;
+        write_text(output, result.to_json()?)?;
+    } catch {
+        JSONParseError(error) => throw BenchmarkError::ParseEvidence(output, error),
+        JSONValueError(error) => throw BenchmarkError::Evidence(output, error),
+    }
+    println(f"Results: {output}");
+}
+
+private fn run(args: [String]) throw FileError + BenchmarkError {
+    if args.length() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        println("carven interpret run.cv -- test-suite COMPILER PROJECT");
+        println("carven interpret run.cv -- test-suite build COMPILER PROJECT");
+        println(
+            "carven interpret run.cv -- test-suite build-test COMPILER PROJECT [--build-group NAME] [--test-group NAME]"
+        );
+        println("carven interpret run.cv -- test-suite warm COMPILER PROJECT");
+        println("carven interpret run.cv -- test-suite compare BASELINE_REPORT CANDIDATE_REPORT");
+        println("carven interpret run.cv -- test-suite cpu REPORT");
+        println("carven interpret run.cv -- test-suite nodes PROJECT TARGET PHASE-clang.csv [...]");
+        println(
+            "nodes reads Release executable link receipts and prints per-object Clang costs as JSON."
+        );
+        println(
+            "carven interpret run.cv -- test-suite native-actions BASE_MANIFEST BASE_STATS NEW_MANIFEST NEW_STATS"
+        );
+        println(
+            "build-test uses the project profile for both commands. Other modes select Release."
+        );
+        println("Each successful phase saves its object inventory in PHASE-products.json.");
+        println(
+            "On macOS, --clang-stats saves Clang CPU, process-tree time, and observed test-run log intervals."
+        );
+        println(
+            "On macOS, append --cache DIR to choose the measured SDK cache (default: PROJECT.sdk-cache)."
+        );
+        return;
+    }
+    let project = canonical(".")?;
+    if !args.is_empty() && args[0] == "nodes" {
+        if args.length() < 4 => throw BenchmarkError::Usage;
+        node_report(canonical(args[1])?, args[2], args.slice(3, args.length()))?;
+        return;
+    }
+    if args.length() == 5 && args[0] == "native-actions" {
+        compare_actions(project, args[1], args[2], args[3], args[4])?;
+        return;
+    }
+    if args.length() == 2 && args[0] == "cpu" {
+        let report = canonical(args[1])?;
+        let summary = join(report, "comparison.json");
+        if status(summary)? != .File =>
+            throw BenchmarkError::Failed(f"expected a completed --clang-stats report: {report}");
+        try {
+            let measurement = JSONValue::parse(read_text(summary)?)?;
+            let last = if measurement.has("first-test")? { "first-test" } else { "warm" };
+            if !measurement.has(last)? || measurement.get(last)?.get_i64("exit_status")? != 0 =>
+                throw BenchmarkError::Failed(f"expected a successful {last} measurement: {report}");
+            for phase in ["cold", "warm", "build", "first-test"] {
+                if measurement.has(phase)? {
+                    let run = measurement.get(phase)?;
+                    if run.get_i64("exit_status")? != 0 || !run.has("clang_stats")? =>
+                        throw BenchmarkError::Failed(
+                            f"missing successful {phase} Clang measurement: {report}"
+                        );
+                    process_cost(report, phase)?;
+                }
+            }
+        } catch {
+            JSONParseError(error) => throw BenchmarkError::ParseEvidence(summary, error),
+            JSONValueError(error) => throw BenchmarkError::Evidence(summary, error),
+        }
+        return;
+    }
+    if args.length() == 3 && args[0] == "compare" {
+        compare(project, canonical(args[1])?, canonical(args[2])?)?;
+        return;
+    }
+
+    var count = args.length();
+    var cache_path = String {};
+    var build_group = String {};
+    var test_group = String {};
+    var clang_stats = false;
+    while count > 0 {
+        if args[count - 1] == "--clang-stats" {
+            if clang_stats => throw BenchmarkError::Usage;
+            clang_stats = true;
+            count -= 1;
+        } else if count >= 2
+            && (args[count - 2] == "--build-group" || args[count - 2] == "--test-group")
+        {
+            let name = args[count - 1].as_str();
+            if name.is_empty() || starts_with(name, "-") => throw BenchmarkError::Usage;
+            if args[count - 2] == "--build-group" {
+                if !build_group.is_empty() => throw BenchmarkError::Usage;
+                build_group = name;
+            } else {
+                if !test_group.is_empty() => throw BenchmarkError::Usage;
+                test_group = name;
+            }
+            count -= 2;
+        } else if count >= 2 && args[count - 2] == "--cache" {
+            if !cache_path.is_empty() || args[count - 1].is_empty() => throw BenchmarkError::Usage;
+            cache_path = args[count - 1];
+            count -= 2;
+        } else {
+            break;
+        }
+    }
+    let warm = count == 3 && args[0] == "warm";
+    let build = count == 3 && args[0] == "build";
+    let build_first = count == 3 && args[0] == "build-test";
+    if !build_first && (!build_group.is_empty() || !test_group.is_empty()) =>
+        throw BenchmarkError::Usage;
+    if !warm && !build && !build_first && count != 2 => throw BenchmarkError::Usage;
+    let mac = operating_system() == .MacOS;
+    if clang_stats && !mac => throw BenchmarkError::Failed("--clang-stats requires macOS");
+
+    let compiler = canonical(args[count - 2])?;
+    let work = canonical(args[count - 1])?;
+    if status(join(work, "build.cv"))? != .File => throw BenchmarkError::Failed("missing build.cv");
+    if warm {
+        if status(join(work, "build/release/state"))? != .Directory =>
+            throw BenchmarkError::Failed("warm repeat requires a primed Release project");
+    } else {
+        for entry in artifact_entries(join(work, "build"))? {
+            // The checkout's bundled compiler is an input to native builds.
+            if filename(entry) == "native-toolchain" && link_status(entry)? == .Directory =>
+                continue;
+            throw BenchmarkError::Failed(f"cold test requires clean build outputs, found {entry}");
+        }
+    }
+    let cache = if cache_path.is_empty() { f"{work}.sdk-cache" } else { resolve(cache_path)? };
+    if mac && !warm {
+        let shared = join(cache, "carven/native-sdk-v1");
+        if status(shared)? == .Directory && !entries(shared)?.is_empty() =>
+            throw BenchmarkError::Failed(
+                f"cold measurement requires an empty native SDK cache: {shared}"
+            );
+    }
+    let action: String = if build { "build" } else { "test" };
+    let suite: String = if build_first { "test-suite-build-test" } else if build { "test-suite-build" } else { "test-suite" };
+    let launcher = if clang_stats { "/usr/bin/time" } else if mac { "/usr/bin/env" } else { compiler };
+    let report = new_report(project, suite)?;
+    let build_args: String = if build_group.is_empty() { "" } else { f" -g {build_group}" };
+    let test_args: String = if test_group.is_empty() { "" } else { f" -g {test_group}" };
+    let invocation: String = if build_first { f"build{build_args} --timings then test{test_args} --timings" } else { f"{action} --release --timings" };
+    identify(
+        suite,
+        compiler,
+        work,
+        work,
+        report,
+        invocation,
+        if build_first { "Project" } else { "Release" }
+    )?;
+
+    let path = join(report, "comparison.json");
+    try {
+        var result = JSONValue::object();
+        result.set("jobs", JSONValue::string(setting("CARVEN_BUILD_JOBS")?))?;
+        let measured_cache: String = if mac { cache } else { setting("XDG_CACHE_HOME")? };
+        result.set("cache_home", JSONValue::string(measured_cache))?;
+        let phases: Vector<String> = if build_first { ["build", "first-test"] } else if warm { [
+                "warm"
+            ] } else { ["cold", "warm"] };
+        for phase in phases {
+            let log = join(report, f"{phase}.log");
+            let stats_name = f"{phase}-clang.csv";
+            var command: Vector<String> = [];
+            let resource_log = f"{phase}-process-tree.txt";
+            if clang_stats =>
+                command.append(["-p", "-o", join(report, resource_log), "/usr/bin/env"]);
+            if mac {
+                command.push(f"XDG_CACHE_HOME={cache}");
+                if clang_stats {
+                    let stats = join(report, stats_name);
+                    // A phase with no Clang invocation still has its own empty receipt.
+                    write_text(stats, "")?;
+                    command.append(["CC_PRINT_PROC_STAT=1", f"CC_PRINT_PROC_STAT_FILE={stats}"]);
+                }
+                command.push(compiler);
+            }
+            let selected = if phase == "build" { "build" } else { action };
+            command.push(selected);
+            let group: str = if selected == "build" { build_group.as_str() } else { test_group.as_str() };
+            if !group.is_empty() => command.append(["-g", group]);
+            if !build_first => command.push("--release");
+            command.push("--timings");
+            let observe_tests = clang_stats && selected == "test";
+            let runs = if observe_tests { existing_test_runs(work) } else { .Missing };
+            println(f"{phase}: {log}");
+            let start = TimePoint::now();
+            let code = launch_logged(launcher, command, work, log)?;
+            let elapsed = start.elapsed()?.nanoseconds;
+            var row = JSONValue::object();
+            row.set("wall_ns", JSONValue::integer(elapsed))?;
+            row.set("exit_status", JSONValue::integer(code as i64))?;
+            if clang_stats {
+                row.set("clang_stats", JSONValue::string(stats_name))?;
+                row.set("process_tree_time", JSONValue::string(resource_log))?;
+            }
+            if observe_tests {
+                let name = f"{phase}-test-runs.json";
+                let recorded = record_test_runs(work, log, runs, join(report, name));
+                row.set(
+                    "test_runs",
+                    if recorded { JSONValue::string(name) } else { JSONValue::null() }
+                )?;
+            }
+            result.set(phase, &&row)?;
+            write_text(path, result.to_json()?)?;
+            if code != 0 =>
+                throw BenchmarkError::Failed(f"{phase} {selected} failed: {log}.stderr");
+            record_products(work, report, phase)?;
+            if clang_stats => process_cost(report, phase)?;
+            println(f"{phase}: {elapsed / 1000000} ms");
+        }
+    } catch {
+        TimeRangeError(error) => throw BenchmarkError::Time(path, error),
+        JSONValueError(error) => throw BenchmarkError::Evidence(path, error),
+    }
+    println(f"Results: {path}");
+}
+
+private fn main(args) throw FileError + BenchmarkError {
+    try {
+        run(args)?;
+    } catch {
+        BenchmarkError(.Failed(message)) => {
+            eprintln(message);
+            throw BenchmarkError::Failed(message);
+        },
+    }
+}

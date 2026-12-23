@@ -1,0 +1,181 @@
+import std::build using {
+    BuildError,
+    BuildProfile,
+    BuildProfiles,
+    BuildOptions,
+    BuildPlan,
+    BuildTarget,
+    ResolveOptions,
+    NativeOptions,
+    CppStandard,
+    LTO,
+    Optimization,
+    NativeSetting,
+    WarningLevel
+}
+import std::meta using { active_case, meta }
+
+enum EffectiveOptimization {
+    None,
+    Speed,
+    Size,
+    Maximum,
+}
+
+struct EffectiveSettings {
+    optimization: EffectiveOptimization,
+    strip_symbols: bool,
+    lto: LTO,
+    rtti: bool,
+    exceptions: bool,
+    warnings: WarningLevel,
+    warnings_as_errors: bool,
+    pch: bool,
+    cpp_standard: CppStandard,
+}
+
+private const fn optimization(value: Optimization) -> EffectiveOptimization =>
+    match value {
+        .None => .None,
+        .Speed => .Speed,
+        .Size => .Size,
+    };
+
+private const fn validate_settings(values: [NativeSetting]) throw BuildError {
+    var seen: [bool; meta<NativeSetting>().cases.length()] = {};
+    for setting in values {
+        let description = active_case(setting);
+        if seen[description.index] => throw BuildError {
+            message: f"duplicate native setting '{description.name}'",
+            ...
+        };
+        seen[description.index] = true;
+    }
+}
+
+private const fn apply(&settings: EffectiveSettings, values: [NativeSetting]) {
+    for setting in values {
+        match setting {
+            .StripSymbols(value) => { settings.strip_symbols = value; },
+            .Optimize(value) => { settings.optimization = optimization(value); },
+            .LTO(value) => { settings.lto = value; },
+            .RTTI(value) => { settings.rtti = value; },
+            .Exceptions(value) => { settings.exceptions = value; },
+            .Warnings(value) => { settings.warnings = value; },
+            .WarningsAsErrors(value) => { settings.warnings_as_errors = value; },
+            .PCH(value) => { settings.pch = value; },
+            .CppStandard(value) => { settings.cpp_standard = value; },
+        }
+    }
+}
+
+private const fn apply_layer(
+    &settings: EffectiveSettings,
+    &native: NativeOptions,
+    profile: BuildProfile,
+    profiles: BuildProfiles,
+    options: BuildOptions
+) throw BuildError {
+    validate_settings(profiles.debug)?;
+    validate_settings(profiles.release)?;
+    validate_settings(options.settings)?;
+    match profile {
+        .Debug => apply(&settings, profiles.debug),
+        .Release => apply(&settings, profiles.release),
+    }
+    apply(&settings, options.settings);
+    // Preserve order and repeated flags and libraries across layers.
+    native.include_dirs.append(options.native.include_dirs);
+    native.defines.append(options.native.defines);
+    native.compile_flags.append(options.native.compile_flags);
+    native.compile_inputs.append(options.native.compile_inputs);
+    native.library_dirs.append(options.native.library_dirs);
+    native.link_flags.append(options.native.link_flags);
+    native.libraries.append(options.native.libraries);
+    native.system_libraries.append(options.native.system_libraries);
+}
+
+const fn resolve_settings(
+    profile: BuildProfile,
+    plan: BuildPlan,
+    target: BuildTarget,
+    request: ResolveOptions
+) -> (EffectiveSettings, NativeOptions) throw BuildError {
+    var settings = EffectiveSettings {
+        optimization: if profile == .Release { .Maximum } else { .None },
+        strip_symbols: profile == .Release,
+        lto: .Off,
+        rtti: false,
+        exceptions: false,
+        warnings: .Extra,
+        warnings_as_errors: false,
+        pch: false,
+        cpp_standard: .Cpp20,
+    };
+    var native = NativeOptions {};
+    apply_layer(&settings, &native, profile, plan.profiles, plan.options)?;
+    apply_layer(&settings, &native, profile, target.profiles, target.options)?;
+    apply_layer(&settings, &native, profile, request.profiles, request.options)?;
+    return (&&settings, &&native);
+}
+
+private const fn optimization_flag(value: EffectiveOptimization) -> String =>
+    match value {
+        .None => "-O0",
+        .Speed => "-O2",
+        .Size => "-Os",
+        .Maximum => "-O3",
+    };
+
+private const fn lto_flags(lto: LTO) -> Vector<String> =>
+    match lto {
+        .Off => [],
+        .Thin => ["-flto=thin"],
+        .Full => ["-flto"],
+    };
+
+const fn compile_flags(settings: EffectiveSettings, profile: BuildProfile) -> Vector<String> {
+    var flags: Vector<String> = [
+        optimization_flag(settings.optimization),
+        if settings.rtti { "-frtti" } else { "-fno-rtti" },
+        if settings.exceptions { "-fexceptions" } else { "-fno-exceptions" },
+    ];
+    if profile == .Debug {
+        flags.push("-g");
+    } else {
+        flags.append(["-DNDEBUG", "-fvisibility=hidden", "-fvisibility-inlines-hidden"]);
+    }
+    flags.append(lto_flags(settings.lto));
+    match settings.warnings {
+        .Default => {},
+        .Extra => flags.append(["-Wall", "-Wextra"]),
+        .Off => flags.push("-w"),
+    }
+    if settings.warnings_as_errors => flags.push("-Werror");
+    return flags;
+}
+
+const fn link_flags(
+    settings: EffectiveSettings,
+    profile: BuildProfile,
+    lto: LTO,
+    platform: str
+) -> Vector<String> {
+    var flags: Vector<String> = [optimization_flag(settings.optimization)];
+    flags.append(lto_flags(lto));
+    if platform == "macos" {
+        if settings.strip_symbols => flags.push("-Wl,-x");
+        if profile == .Release => flags.push("-Wl,-dead_strip");
+    }
+    return flags;
+}
+
+// Every archive in an executable's closure participates in its LTO link policy.
+const fn merge_lto(current: LTO, required: LTO) -> LTO throw BuildError {
+    if current == .Off => return required;
+    if required == .Off || current == required => return current;
+    throw BuildError {
+        message: "an executable cannot mix Thin and Full LTO settings",
+        ...
+    };
+}

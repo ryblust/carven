@@ -1,0 +1,393 @@
+import semantic.callable.contracts using contract_parameters;
+import semantic.program.model using {
+    CheckedBinding,
+    BindingOrigin,
+    CheckedExpressionKind,
+    CheckedExpression,
+    CheckedFunction,
+    CheckedParameter,
+    CheckedInitializer,
+    CheckedOperand,
+    CheckedOptionalValue,
+    CallableHead,
+    OperandUse,
+    ParameterContract,
+    ValueDelivery,
+    ValueID,
+}
+import semantic.type.canonical using { CppOperand, Intrinsic, Type, TypeID, cpp_projection }
+import semantic.type.contents using { TypeContents, has }
+
+enum CppOperandSource<T> {
+    Absent,
+    Query(bool, [CppOperand<T>]),
+}
+
+const fn closed_cpp_operands(
+    kind: CheckedExpressionKind,
+    types: [Type],
+    value_type: TypeID
+) -> CppOperandSource<TypeID> {
+    match kind {
+        .Cpp(_) => {},
+        _ => return .Absent,
+    }
+    return match types[value_type.index].kind {
+        .CppQuery(query) => .Query(cpp_projection(query.operation), query.operands),
+        _ => {
+            assert(false, "a delegated operation has a canonical query type");
+        },
+    };
+}
+
+private enum OperandShape<T> {
+    None,
+    One(CheckedOperand),
+    Two(CheckedOperand, CheckedOperand),
+    Values([ValueID], OperandUse),
+    Format(CheckedOptionalValue, [ValueID]),
+    Call([ValueID], [ParameterContract<T>], [CheckedParameter]),
+    Invoke(ValueID, [CheckedOperand]),
+    Fields([CheckedInitializer]),
+    Intrinsic(Intrinsic, [ValueID]),
+    Cpp([ValueID], [CppOperand<T>]),
+    Projection([ValueID], OperandUse),
+}
+
+// This view projects the published operation without allocating or copying its operands.
+// Structured control and conditional evaluation retain their dedicated execution paths.
+class OperandView<T> {
+    shape: OperandShape<T>,
+
+    const fn of<F>(
+        kind: CheckedExpressionKind,
+        cpp: CppOperandSource<T>,
+        callables: [CallableHead<T, F>],
+        functions: [CheckedFunction],
+        use: OperandUse
+    ) -> OperandView<T> => {
+        shape: match kind {
+            .Default
+                | .Null
+                | .Integer(_)
+                | .Floating(_)
+                | .Text(_)
+                | .Character(_)
+                | .Boolean(_)
+                | .FunctionValue(_)
+                | .Local(_)
+                | .Constant(_)
+                | .Metadata(.Type(_))
+                | .Control(_)
+                | .Child(_) => .None,
+            .Metadata(.Value(value)) => .One({
+                value: value,
+                use: .Read
+            }),
+            .Call(target, values) => match target {
+                .Source(callable) => .Call(values, contract_parameters(callables, callable), []),
+                .Instance(id) => .Call(
+                    values,
+                    contract_parameters(callables, functions[id.index].callable),
+                    functions[id.index].parameters
+                ),
+            },
+            .Invoke(target, arguments) => .Invoke(target, arguments),
+            .ClosureView(_, value, stateless) => .One({
+                value: value,
+                use: if stateless { .Read } else { .Place }
+            }),
+            .CallableWiden(value) => .One({
+                value: value,
+                use: .Place
+            }),
+            .Compose(_, values) => .Values(values, .Take),
+            .Timeout(timeout) => .Two(
+                {
+                    value: timeout.operation,
+                    use: .Take
+                },
+                {
+                    value: timeout.duration,
+                    use: .Value
+                }
+            ),
+            .Report(report) => match report.condition {
+                .Absent => .None,
+                .Present(value) => .One({
+                    value: value,
+                    use: .Value
+                }),
+            },
+            .Format(form) => .Format(form.receiver, form.arguments),
+            .Print(values, _) => .Values(values, .Read),
+            .EnumCase(_, values)
+                | .Tuple(values)
+                | .Array(values)
+                | .VectorLiteral(values) => .Values(values, .Value),
+            .Take(value) => .One({
+                value: value,
+                use: .Take
+            }),
+            .Await(value) => .One({
+                value: value,
+                use: .Take
+            }),
+            .AddressOf(value) => .One({
+                value: value,
+                use: .Place
+            }),
+            .Dereference(value) => .One({
+                value: value,
+                use: .Value
+            }),
+            .Freeze(frozen) => .One({
+                value: frozen.value,
+                use: .Read
+            }),
+            .Unary(_, value) | .Cast(value, _) | .Propagate(value) => .One({
+                value: value,
+                use: .Value
+            }),
+            .Field(value, _) | .Index(value, .First) | .Index(value, .Last) => .One({
+                value: value,
+                use: if use == .Place { .Place } else { .Read }
+            }),
+            .Binary(operation, left, right) => {
+                if operation == .And || operation == .Or {
+                    OperandShape<T>::One({
+                        value: left,
+                        use: .Value
+                    })
+                } else {
+                    OperandShape<T>::Two(
+                        {
+                            value: left,
+                            use: .Observe
+                        },
+                        {
+                            value: right,
+                            use: .Observe
+                        }
+                    )
+                }
+            },
+            .Range(left, right, _) => .Two(
+                {
+                    value: left,
+                    use: .Value
+                },
+                {
+                    value: right,
+                    use: .Value
+                }
+            ),
+            .Index(base, .At(index)) => .Two(
+                {
+                    value: base,
+                    use: if use == .Place { .Place } else { .Read }
+                },
+                {
+                    value: index,
+                    use: .Value
+                }
+            ),
+            .Construct(fields) => .Fields(fields),
+            .Intrinsic(operation, values) => .Intrinsic(operation, values),
+            .Cpp(values) => match cpp {
+                .Query(member, operands) => if member {
+                    OperandShape<T>::Projection(
+                        values,
+                        if use == .Place || operands[0].access == .Write { .Place } else { .Read }
+                    )
+                } else {
+                    OperandShape<T>::Cpp(values, operands)
+                },
+                .Absent => {
+                    assert(false, "a delegated operation has its query operand projection");
+                },
+            },
+        }
+    };
+
+    const fn length(self) -> usize =>
+        match self.shape {
+            .None => 0,
+            .One(_) => 1,
+            .Two(_, _) => 2,
+            .Format(receiver, values) =>
+                values.length()
+                + match receiver {
+                    .Absent => 0usize,
+                    .Present(_) => 1usize,
+                },
+            .Values(values, _)
+                | .Intrinsic(_, values)
+                | .Call(values, _, _)
+                | .Cpp(values, _)
+                | .Projection(values, _) => values.length(),
+            .Invoke(_, arguments) => 1 + arguments.length(),
+            .Fields(fields) => fields.length(),
+        };
+
+    const fn at(self, index: usize) -> CheckedOperand {
+        assert(index < self.length(), "operand selection requires an existing child");
+        return match self.shape {
+            .None => {
+                assert(false, "an empty operand view has no children");
+            },
+            .One(value) => value,
+            .Two(first, second) => if index == 0 { first } else { second },
+            .Values(values, use) => {
+                value: values[index],
+                use: use
+            },
+            .Format(receiver, values) => match receiver {
+                .Absent => CheckedOperand {
+                    value: values[index],
+                    use: .Read,
+                },
+                .Present(value) => if index == 0 {
+                    CheckedOperand {
+                        value: value,
+                        use: .Place,
+                    }
+                } else {
+                    CheckedOperand {
+                        value: values[index - 1],
+                        use: .Read,
+                    }
+                },
+            },
+            .Invoke(target, arguments) => if index == 0 { CheckedOperand {
+                    value: target,
+                    use: .Value
+                } } else { arguments[index - 1] },
+            .Call(values, parameters, mapping) => {
+                let source = if mapping.is_empty() { index } else { mapping[index].source_index };
+                CheckedOperand {
+                    value: values[index],
+                    use: parameter_use(parameters[source])
+                }
+            },
+            .Fields(fields) => {
+                value: fields[index].value,
+                use: .Value
+            },
+            .Projection(values, receiver) => {
+                value: values[index],
+                use: if index == 0 { receiver } else { .Read },
+            },
+            .Cpp(values, parameters) => {
+                value: values[index],
+                use: match parameters[index].access {
+                    .Read => .Read,
+                    .Write => .Place,
+                    .Take => .Take,
+                }
+            },
+            .Intrinsic(operation, values) => {
+                let read = match operation {
+                    .IntegerParse
+                        | .FloatParse
+                        | .FloatAbs
+                        | .FloatMin
+                        | .FloatMax
+                        | .FloatClamp
+                        | .IntegerMin
+                        | .IntegerMax
+                        | .IntegerClamp
+                        | .SequenceContains
+                        | .SequenceIndexOf
+                        | .FloatSqrt
+                        | .VectorFromSlice
+                        | .StrFromUtf8Unchecked
+                        | .CharFromU32
+                        | .CharFromU32Unchecked
+                        | .StringChars
+                        | .Simd(_) => true,
+                    .VectorAppend => index != 0,
+                    _ => false,
+                };
+                let use = if operation == .Swap {
+                    OperandUse::Place
+                } else if read {
+                    OperandUse::Read
+                } else if index != 0 {
+                    OperandUse::Value
+                } else {
+                    match operation {
+                        .VectorPush
+                            | .VectorAppend
+                            | .VectorReserve
+                            | .VectorRemove
+                            | .VectorPop
+                            | .VectorTruncate
+                            | .VectorClear
+                            | .StringPush
+                            | .StringClear
+                            | .StringAppend => OperandUse::Place,
+                        .VectorWithCapacity => OperandUse::Value,
+                        _ => OperandUse::Read,
+                    }
+                };
+                CheckedOperand {
+                    value: values[index],
+                    use: use
+                }
+            },
+        };
+    }
+}
+
+const fn parameter_use<T>(parameter: ParameterContract<T>) -> OperandUse =>
+    match parameter.access {
+        .Read => .Read,
+        .Write => .Place,
+        .Take => .Take,
+    };
+
+const fn value_delivery(has_place: bool, snapshot: bool, use: OperandUse) -> ValueDelivery =>
+    match use {
+        .Place => .Write,
+        .Take => if has_place { .Move } else { .Owned },
+        .Value | .Observe => if has_place { .Copy } else { .Owned },
+        .Read => if !has_place { .Owned } else if snapshot { .Copy } else { .Read },
+    };
+
+const fn delivery(
+    facts: [TypeContents],
+    expression: CheckedExpression<TypeID, Vector<TypeID>>,
+    use: OperandUse
+) -> ValueDelivery =>
+    value_delivery(expression.has_place, !has(facts, expression.value_type, .Storage), use);
+
+const fn iteration_use(origin: BindingOrigin) -> OperandUse =>
+    match origin {
+        .Selection(.Write) => .Place,
+        _ => .Read,
+    };
+
+const fn match_subject_use<T, F>(expression: CheckedExpression<T, F>) -> OperandUse =>
+    if expression.has_place { .Place } else { .Read };
+
+const fn pattern_value_delivery(origin: BindingOrigin, snapshot: bool) -> ValueDelivery =>
+    match origin {
+        .Local(_) | .Constant => .Move,
+        .Selection(access) => match access {
+            .Read => if snapshot { .Copy } else { .Read },
+            .Write => .Write,
+            .Take => {
+                assert(false, "a pattern selection cannot transfer ownership");
+            },
+        },
+        _ => {
+            assert(false, "a product leaf owns or selects its subject");
+        },
+    };
+
+const fn pattern_delivery(
+    facts: [TypeContents],
+    binding: CheckedBinding<TypeID>
+) -> ValueDelivery =>
+    pattern_value_delivery(binding.origin, !has(facts, binding.value_type, .Storage));

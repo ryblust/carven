@@ -1,0 +1,187 @@
+private struct Rejected {
+    item: i32,
+}
+
+private const fn offered(input: [i32], &order: i32) -> [i32] {
+    order = 9;
+    return input;
+}
+
+private const fn label(item: i32, &order: i32, stop: i32) -> String throw Rejected {
+    order = order * 10 + item;
+    if item == stop => throw Rejected { item };
+    return f"independently owned label for item {item}";
+}
+
+private const fn labels(input: [i32], &order: i32, stop: i32) -> Vector<String> throw Rejected {
+    let source = input;
+    var result: Vector<String> = [];
+    for item in offered(source, &order) {
+        result.push(label(item, &order, stop)?);
+    }
+    return result;
+}
+
+private const fn copies(input: Vector<i32>) -> Vector<i32> {
+    var result: Vector<i32> = [];
+    for item in input {
+        result.push(item);
+    }
+    return result;
+}
+
+private const fn capacities(input: [i32]) -> Vector<usize> {
+    var result: Vector<usize> = [];
+    for _ in input {
+        result.push(result.capacity());
+    }
+    return result;
+}
+
+private const fn total(x: i32, y: i32) -> i32 {
+    let first = x + 1;
+    var values = Vector<i32>::with_capacity(2);
+    values.push(first);
+    values.push(y);
+    let window = values.slice(0, values.length());
+    let sum = window[0] + window[1];
+    return sum;
+}
+
+private const fn literal_sum(x: i32, y: i32) -> i32 {
+    let values: Vector<i32> = [x, y];
+    return values.first() + values.last();
+}
+
+private const fn observed_capacity(x: i32) -> usize {
+    var values = Vector<i32>::with_capacity(8);
+    values.push(x);
+    return values.capacity() + values.length();
+}
+
+private const fn bounded(x: i32, y: i32) -> i32 {
+    var values = Vector<i32>::with_capacity(2);
+    values.push(x);
+    if x > y {
+        values.push(y);
+    } else {
+        values.push(x);
+        values.push(x + y);
+    }
+    values.push(values.first() + values.last());
+    return values.last() + values[1];
+}
+
+private const fn delivered(x: i32, y: i32) -> Vector<i32> {
+    var values: Vector<i32> = [];
+    values.push(x);
+    values.push(y);
+    values.push(x);
+    return values;
+}
+
+// The loop completes before the next consumer. Both the first capacity and
+// growth from it must agree with the ordinary, observed reference below.
+private const fn repeated(n: usize) -> (usize, usize, usize) {
+    let marker = n + 1;
+    var indices: Vector<usize> = [];
+    for i in 0..n {
+        indices.push(i);
+    }
+    let first = indices.capacity();
+    indices.push(marker);
+    return (first, indices.capacity(), indices.last());
+}
+
+private const fn observed(input: [i32]) -> Vector<bool> {
+    var result: Vector<bool> = [];
+    for item in input {
+        result.push(item > 0 && result.capacity() == 0);
+    }
+    return result;
+}
+
+private const fn sampled(input: [i32]) -> usize {
+    var result: Vector<usize> = [];
+    for v in input {
+        if v == 3 => break;
+        result.push(result.length());
+    }
+    return result.capacity();
+}
+
+private const fn verify_growth() {
+    let input = [1i32, 2, 3, 4, 5];
+    let flags = observed(input);
+    assert(flags.first() && !flags[1] && !flags.last());
+    assert(sampled(input) == 2);
+    var reference: Vector<usize> = [];
+    for i in 0usize..18 {
+        let first = reference.capacity();
+        reference.push(i);
+        let (before, after, last) = repeated(i);
+        assert(before == first && after == reference.capacity() && last == i + 1);
+    }
+}
+
+const {
+    verify_growth();
+}
+
+private const fn describe(items: Vector<String>) -> String =>
+    f"prior length {items.length()} with capacity {items.capacity()}";
+
+private const fn check_tail() {
+    var items = Vector<String>::with_capacity(2);
+    items.push(describe(items));
+    items.push(describe(items));
+    items.push(describe(items));
+    assert(items[0] == "prior length 0 with capacity 2");
+    assert(items[1] == "prior length 1 with capacity 2");
+    assert(items[2] == "prior length 2 with capacity 2");
+    assert(items.length() == 3 && items.capacity() == 4);
+    var saved = items[1];
+    items.push(saved);
+    items.push(saved);
+    saved.clear();
+    assert(items[3] == items[1] && items[4] == items[1] && saved.is_empty());
+}
+
+const {
+    check_tail();
+}
+
+private fn main() throw Rejected {
+    check_tail();
+    verify_growth();
+    assert(bounded(3, 4) == 13 && bounded(3, 0) == 3);
+    let result = delivered(3, 4);
+    assert(result.length() == 3 && result.capacity() == 4 && result[1] == 4);
+    assert(total(3, 4) == 8 && literal_sum(3, 4) == 7);
+    assert(observed_capacity(3) == 9);
+    let input = [1i32, 2, 3, 4, 5];
+    var order = 0i32;
+    let empty = labels(input.slice(0, 0), &order, 0)?;
+    assert(order == 9 && empty.is_empty());
+    let mapped = labels(input, &order, 0)?;
+    assert(order == 912345 && mapped.length() == 5);
+    assert(mapped[0] == "independently owned label for item 1");
+    assert(mapped[4] == "independently owned label for item 5");
+    let owned: Vector<i32> = [1, 2, 3, 4, 5];
+    let copied = copies(owned);
+    assert(copied.length() == 5 && copied[4] == 5);
+    assert(copied.capacity() == mapped.capacity() && owned[4] == 5);
+    try {
+        labels(input, &order, 3)?;
+        assert(false, "mapping must stop on the first failure");
+    } catch {
+        Rejected(error) => assert(error.item == 3 && order == 9123),
+    }
+    let observed = capacities(input);
+    var reference: Vector<usize> = [];
+    for index in 0..input.length() {
+        assert(observed[index] == reference.capacity());
+        reference.push(index);
+    }
+    println("collection mapping verified");
+}

@@ -1,0 +1,89 @@
+import source.text using Span;
+import std::utf using { UTF8Error, decode_utf8_prefix }
+
+const fn bounds(span: Span) -> String => f"[{span.start}, {span.end})";
+
+private const fn hidden(value: u32) -> bool =>
+    (0x80 <= value && value <= 0x9f)
+    || value == 0x00ad
+    || value == 0x061c
+    || (0x200b <= value && value <= 0x200f && value != 0x200d)
+    || (0x2028 <= value && value <= 0x202e)
+    || (0x2060 <= value && value <= 0x206f)
+    || value == 0xfeff
+    || (0xfff9 <= value && value <= 0xfffb);
+
+const fn quote(bytes: [u8]) -> String {
+    var output: String = "\"";
+    var index = 0usize;
+    while index < bytes.length() {
+        let byte = bytes[index];
+        if byte < 0x80 {
+            match byte {
+                0x22 => output.append("\\\""),
+                0x5c => output.append("\\\\"),
+                0x0a => output.append("\\n"),
+                0x0d => output.append("\\r"),
+                0x09 => output.append("\\t"),
+                _ if byte < 0x20 || byte == 0x7f => output.append_format(f"\\x{byte:02x}"),
+                _ => output.append(str::from_utf8_unchecked(bytes.slice(index, index + 1))),
+            }
+            index += 1;
+            continue;
+        }
+        try {
+            match decode_utf8_prefix(bytes.slice(index, bytes.length()))? {
+                .Scalar(character, count) => {
+                    let value = character as u32;
+                    if hidden(value) {
+                        output.append("\\u{");
+                        output.append_format(f"{value:x}");
+                        output.push('}');
+                    } else {
+                        output.push(character);
+                    }
+                    index += count;
+                },
+                .End => { index = bytes.length(); },
+            }
+        } catch {
+            UTF8Error(_) => {
+                output.append_format(f"\\x{byte:02x}");
+                index += 1;
+            },
+        }
+    }
+    output.push('"');
+    return output;
+}
+
+const fn quote_span(bytes: [u8], span: Span) -> String {
+    let first = if (span.start as usize) < bytes.length() { span.start as usize } else { bytes.length() };
+    let last = if (span.end as usize) < bytes.length() { span.end as usize } else { bytes.length() };
+    let end = last.max(first);
+    return quote(bytes.slice(first, end));
+}
+
+const test "Dump: quoting preserves text and escapes terminal controls and invalid UTF-8" {
+    let raw: [u8; 7] = [0x22, 0x5c, 0x0a, 0x0d, 0x09, 0x1b, 0xff];
+    check(quote(raw) == r#""\"\\\n\r\t\x1b\xff""#);
+    check(quote("中文🙂\u{202e}".bytes) == r#""中文🙂\u{202e}""#);
+    check(
+        quote_span(
+            "abc".bytes,
+            {
+                start: 1,
+                end: 90
+            }
+        ) == r#""bc""#
+    );
+    check(
+        quote_span(
+            "abc".bytes,
+            {
+                start: 90,
+                end: 1
+            }
+        ) == "\"\""
+    );
+}

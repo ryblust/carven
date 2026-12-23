@@ -1,60 +1,54 @@
-import .string using { begin_string, next_string_part, read_string_contents }
-import std::json using JSONError;
+import std::ascii using is_digit;
+import std::json using JSONParseError;
 import std::simd.scan using { one_of, byte_range, prefix_end }
 
 enum Expectation: u8 {
+    RootValue,
+    RootComplete,
     ArrayFirst,
-    ArrayValue,
     ArraySeparator,
     ObjectFirst,
-    ObjectKey,
     ObjectColon,
-    ObjectValue,
     ObjectSeparator,
 }
 
-// String chunks carry raw byte ranges and decoded escape scalars from one scan.
-enum SyntaxEvent {
+// String and number events borrow the cursor until the consumer advances it.
+enum SyntaxEvent: u8 {
     ArrayBegin,
     ArrayEnd,
     ObjectBegin,
     ObjectEnd,
-    StringBegin(bool),
-    StringEscape(usize, usize, char),
-    StringEnd(usize, usize),
-    Number(usize, usize),
-    Boolean(bool),
+    KeyBegin,
+    StringBegin,
+    Number,
+    True,
+    False,
     Null,
     Complete,
 }
 
 struct SyntaxState {
-    frames: [Expectation; 64],
+    // Only entering or leaving a container accesses the parent expectations.
+    parents: [Expectation; 64],
     depth: usize,
     offset: usize,
-    root_done: bool,
-    in_string: bool,
+    number_start: usize,
+    expectation: Expectation,
 }
-
-const fn syntax_state() -> SyntaxState => {
-    frames: [.ArrayFirst; 64],
-    depth: 0,
-    offset: 0,
-    root_done: false,
-    in_string: false
-};
 
 private const whitespace = one_of(" \t\r\n".bytes);
 private const digits = byte_range(0x30, 0x39);
 
 private const fn skip_space(bytes: [u8], &offset: usize) {
-    offset = prefix_end(bytes, offset, whitespace);
+    if offset < bytes.length() && bytes[offset] <= 0x20 {
+        offset = prefix_end(bytes, offset, whitespace);
+    }
 }
 
-private const fn read_digits(bytes: [u8], &offset: usize) throw JSONError {
+private const fn read_digits(bytes: [u8], &offset: usize) throw JSONParseError {
     let end = prefix_end(bytes, offset, digits);
     if end == offset {
-        throw JSONError {
+        throw JSONParseError {
             kind: .InvalidNumber,
             offset: offset
         };
@@ -62,18 +56,18 @@ private const fn read_digits(bytes: [u8], &offset: usize) throw JSONError {
     offset = end;
 }
 
-private const fn read_number(bytes: [u8], &offset: usize) throw JSONError {
+private const fn read_number(bytes: [u8], &offset: usize) throw JSONParseError {
     if bytes[offset] == 0x2d => offset += 1;
     if offset == bytes.length() {
-        throw JSONError {
+        throw JSONParseError {
             kind: .InvalidNumber,
             offset: offset
         };
     }
     if bytes[offset] == 0x30 {
         offset += 1;
-        if offset < bytes.length() && bytes[offset] >= 0x30 && bytes[offset] <= 0x39 {
-            throw JSONError {
+        if offset < bytes.length() && is_digit(bytes[offset]) {
+            throw JSONParseError {
                 kind: .InvalidNumber,
                 offset: offset
             };
@@ -94,16 +88,20 @@ private const fn read_number(bytes: [u8], &offset: usize) throw JSONError {
     }
 }
 
-private const fn read_literal(bytes: [u8], &offset: usize, const literal: str) throw JSONError {
+private const fn read_literal(
+    bytes: [u8],
+    &offset: usize,
+    const literal: str
+) throw JSONParseError {
     for byte in literal.bytes {
         if offset == bytes.length() {
-            throw JSONError {
+            throw JSONParseError {
                 kind: .UnexpectedEnd,
                 offset: offset
             };
         }
         if bytes[offset] != byte {
-            throw JSONError {
+            throw JSONParseError {
                 kind: .UnexpectedByte,
                 offset: offset
             };
@@ -112,161 +110,126 @@ private const fn read_literal(bytes: [u8], &offset: usize, const literal: str) t
     }
 }
 
-// Container syntax and depth are checked here; consumers only handle events.
-const fn next_event(bytes: [u8], &state: SyntaxState) -> SyntaxEvent throw JSONError {
-    if state.in_string {
-        let start = state.offset;
-        match next_string_part(bytes, &state.offset)? {
-            .End(end) => {
-                state.in_string = false;
-                return .StringEnd(start, end);
-            },
-            .Escape(end, character) => return .StringEscape(start, end, character),
-        }
+private const fn resume_parent(&state: SyntaxState) {
+    state.depth -= 1;
+    state.expectation = state.parents[state.depth];
+    state.offset += 1;
+}
+
+private const fn after(
+    bytes: [u8],
+    &offset: usize,
+    const separator: u8
+) -> u8 throw JSONParseError {
+    if bytes[offset] != separator => throw JSONParseError {
+        kind: .UnexpectedByte,
+        offset: offset
+    };
+    offset += 1;
+    skip_space(bytes, &offset);
+    if offset == bytes.length() => throw JSONParseError {
+        kind: .UnexpectedEnd,
+        offset: offset
+    };
+    return bytes[offset];
+}
+
+// Persist only the continuation needed after an event. Commas and colons
+// introduce a required token in this call, so a trailing comma cannot close.
+const fn next_event(bytes: [u8], &state: SyntaxState) -> SyntaxEvent throw JSONParseError {
+    skip_space(bytes, &state.offset);
+    if state.expectation == .RootComplete {
+        if state.offset != bytes.length() => throw JSONParseError {
+            kind: .TrailingInput,
+            offset: state.offset
+        };
+        return .Complete;
     }
-    while {
-        skip_space(bytes, &state.offset);
-        if state.depth == 0 && state.root_done {
-            if state.offset != bytes.length() {
-                throw JSONError {
-                    kind: .TrailingInput,
+    if state.offset == bytes.length() => throw JSONParseError {
+        kind: .UnexpectedEnd,
+        offset: state.offset
+    };
+    var byte = bytes[state.offset];
+    match state.expectation {
+        .ObjectFirst | .ObjectSeparator => {
+            if byte == 0x7d {
+                resume_parent(&state);
+                return .ObjectEnd;
+            }
+            if state.expectation == .ObjectSeparator {
+                byte = after(bytes, &state.offset, 0x2c)?;
+            }
+            if byte != 0x22 => throw JSONParseError {
+                kind: .UnexpectedByte,
+                offset: state.offset
+            };
+            state.offset += 1;
+            state.expectation = .ObjectColon;
+            return .KeyBegin;
+        },
+        .ObjectColon => {
+            byte = after(bytes, &state.offset, 0x3a)?;
+            state.expectation = .ObjectSeparator;
+        },
+        .ArrayFirst | .ArraySeparator => {
+            if byte == 0x5d {
+                resume_parent(&state);
+                return .ArrayEnd;
+            }
+            if state.expectation == .ArraySeparator {
+                byte = after(bytes, &state.offset, 0x2c)?;
+            }
+            state.expectation = .ArraySeparator;
+        },
+        .RootValue => { state.expectation = .RootComplete; },
+        .RootComplete => assert(false),
+    }
+    match byte {
+        0x7b | 0x5b => {
+            if state.depth == state.parents.length() {
+                throw JSONParseError {
+                    kind: .DepthLimit,
                     offset: state.offset
                 };
             }
-            return .Complete;
-        }
-        if state.offset == bytes.length() {
-            throw JSONError {
-                kind: .UnexpectedEnd,
-                offset: state.offset
-            };
-        }
-        let byte = bytes[state.offset];
-        if state.depth != 0 {
-            match state.frames[state.depth - 1] {
-                .ObjectFirst | .ObjectKey => {
-                    if state.frames[state.depth - 1] == .ObjectFirst && byte == 0x7d {
-                        state.depth -= 1;
-                        state.offset += 1;
-                        return .ObjectEnd;
-                    }
-                    begin_string(bytes, &state.offset)?;
-                    state.in_string = true;
-                    state.frames[state.depth - 1] = .ObjectColon;
-                    return .StringBegin(true);
-                },
-                .ObjectColon => {
-                    if byte != 0x3a {
-                        throw JSONError {
-                            kind: .UnexpectedByte,
-                            offset: state.offset
-                        };
-                    }
-                    state.offset += 1;
-                    state.frames[state.depth - 1] = .ObjectValue;
-                    continue;
-                },
-                .ObjectSeparator => {
-                    if byte == 0x7d {
-                        state.depth -= 1;
-                        state.offset += 1;
-                        return .ObjectEnd;
-                    }
-                    if byte != 0x2c {
-                        throw JSONError {
-                            kind: .UnexpectedByte,
-                            offset: state.offset
-                        };
-                    }
-                    state.offset += 1;
-                    state.frames[state.depth - 1] = .ObjectKey;
-                    continue;
-                },
-                .ObjectValue => {
-                    state.frames[state.depth - 1] = .ObjectSeparator;
-                },
-                .ArrayFirst | .ArrayValue => {
-                    if state.frames[state.depth - 1] == .ArrayFirst && byte == 0x5d {
-                        state.depth -= 1;
-                        state.offset += 1;
-                        return .ArrayEnd;
-                    }
-                    state.frames[state.depth - 1] = .ArraySeparator;
-                },
-                .ArraySeparator => {
-                    if byte == 0x5d {
-                        state.depth -= 1;
-                        state.offset += 1;
-                        return .ArrayEnd;
-                    }
-                    if byte != 0x2c {
-                        throw JSONError {
-                            kind: .UnexpectedByte,
-                            offset: state.offset
-                        };
-                    }
-                    state.offset += 1;
-                    state.frames[state.depth - 1] = .ArrayValue;
-                    continue;
-                },
-            }
-        } else {
-            state.root_done = true;
-        }
-        match byte {
-            0x7b | 0x5b => {
-                if state.depth == state.frames.length() {
-                    throw JSONError {
-                        kind: .DepthLimit,
-                        offset: state.offset
-                    };
-                }
-                state.frames[state.depth] = if byte == 0x7b { .ObjectFirst } else { .ArrayFirst };
-                state.depth += 1;
-                state.offset += 1;
-                return if byte == 0x7b { .ObjectBegin } else { .ArrayBegin };
-            },
-            0x22 => {
-                begin_string(bytes, &state.offset)?;
-                state.in_string = true;
-                return .StringBegin(false);
-            },
-            0x74 => {
-                read_literal(bytes, &state.offset, "true")?;
-                return .Boolean(true);
-            },
-            0x66 => {
-                read_literal(bytes, &state.offset, "false")?;
-                return .Boolean(false);
-            },
-            0x6e => {
-                read_literal(bytes, &state.offset, "null")?;
-                return .Null;
-            },
-            0x2d | 0x30..=0x39 => {
-                let start = state.offset;
-                read_number(bytes, &state.offset)?;
-                return .Number(start, state.offset);
-            },
-            _ => throw JSONError {
-                kind: .UnexpectedByte,
-                offset: state.offset
-            },
-        }
+            state.parents[state.depth] = state.expectation;
+            state.expectation = if byte == 0x7b { .ObjectFirst } else { .ArrayFirst };
+            state.depth += 1;
+            state.offset += 1;
+            return if byte == 0x7b { .ObjectBegin } else { .ArrayBegin };
+        },
+        0x22 => {
+            state.offset += 1;
+            return .StringBegin;
+        },
+        0x74 => {
+            read_literal(bytes, &state.offset, "true")?;
+            return .True;
+        },
+        0x66 => {
+            read_literal(bytes, &state.offset, "false")?;
+            return .False;
+        },
+        0x6e => {
+            read_literal(bytes, &state.offset, "null")?;
+            return .Null;
+        },
+        0x2d | 0x30..=0x39 => {
+            state.number_start = state.offset;
+            read_number(bytes, &state.offset)?;
+            return .Number;
+        },
+        _ => throw JSONParseError {
+            kind: .UnexpectedByte,
+            offset: state.offset
+        },
     }
 }
 
-// StringBegin has consumed the opening quote and selected its parent continuation.
-const fn read_string(bytes: [u8], &state: SyntaxState) -> String throw JSONError {
-    let result = read_string_contents(bytes, &state.offset)?;
-    state.in_string = false;
-    return result;
-}
-
 // Runtime number construction shares the document's number grammar.
-const fn validate_number(bytes: [u8]) throw JSONError {
+const fn validate_number(bytes: [u8]) throw JSONParseError {
     if bytes.is_empty() {
-        throw JSONError {
+        throw JSONParseError {
             kind: .InvalidNumber,
             offset: 0
         };
@@ -274,7 +237,7 @@ const fn validate_number(bytes: [u8]) throw JSONError {
     var offset: usize = 0;
     read_number(bytes, &offset)?;
     if offset != bytes.length() {
-        throw JSONError {
+        throw JSONParseError {
             kind: .InvalidNumber,
             offset: offset
         };

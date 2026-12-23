@@ -1,0 +1,22 @@
+import std::utf using find;
+
+const search_pattern = "runtime::trace::<String>";
+
+fn search(text: str) -> u64 =>
+    match find(text, search_pattern) {
+        .Found(offset) => offset as u64 + 1,
+        .Missing => 0,
+    };
+
+fn short(text: str) -> String => f"<{text}>";
+
+fn short_pair(left: str, right: str) -> String => f"<{left}:{right}>";
+
+fn qualified(scope: str, name: String) -> String => f"::{scope}::{name}";
+
+fn descriptor(access: str, spelling: str) -> String {
+    var output = String {};
+    output.append_format(f"::carven::runtime::hosting::ParameterAccess::{access}");
+    output.append_format(f"), ::std::type_identity<{spelling}>{{}}}}");
+    return output;
+}

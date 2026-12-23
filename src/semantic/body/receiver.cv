@@ -1,0 +1,237 @@
+import semantic.program.standard using collections_module;
+import semantic.type.canonical using { BuiltinType, Intrinsic, integer_info }
+import semantic.type.query using TypeShape;
+import std::collections using Lookup;
+
+enum ReceiverFamily {
+    Vector,
+    Sequence,
+    Builtin(BuiltinType),
+}
+
+const fn receiver_family(type: TypeShape) -> Lookup<ReceiverFamily> =>
+    match type {
+        .Vector(_) => .Found(.Vector),
+        .Slice(_) | .Array(_, _) => .Found(.Sequence),
+        .Builtin(kind) => .Found(.Builtin(kind)),
+        _ => .Missing,
+    };
+
+enum ReceiverSlot {
+    Builtin(BuiltinType),
+    Owner,
+    Element,
+    Elements,
+    Integer,
+    Interpolation,
+    Query,
+    LookupIndex,
+}
+
+enum ReceiverAction {
+    Intrinsic(Intrinsic),
+    AppendFormat,
+}
+
+struct ReceiverParameter {
+    name: str,
+    slot: ReceiverSlot,
+    // Read is always valid. This flag also permits explicit ownership transfer.
+    allows_take: bool,
+}
+
+private const fn input(name: str, slot: ReceiverSlot) -> ReceiverParameter => {
+    name: name,
+    slot: slot,
+    ...
+};
+
+// A value may be an explicitly transferred temporary. A range borrows
+// the receiver as a slice before any argument is evaluated.
+enum ReceiverUse {
+    Value,
+    Read,
+    Range,
+    Write,
+}
+
+struct ReceiverMethod {
+    name: str,
+    action: ReceiverAction,
+    parameters: [ReceiverParameter],
+    result: ReceiverSlot,
+    use: ReceiverUse,
+}
+
+private const fn method(
+    use: ReceiverUse,
+    name: str,
+    operation: Intrinsic,
+    parameters: [ReceiverParameter],
+    result: ReceiverSlot
+) -> ReceiverMethod => {
+    name: name,
+    action: .Intrinsic(operation),
+    parameters: parameters,
+    result: result,
+    use: use,
+};
+
+private const sequence: [ReceiverMethod] = [
+    method(.Range, "contains", .SequenceContains, [input("value", .Query)], .Builtin(.Bool)),
+    method(.Range, "index_of", .SequenceIndexOf, [input("value", .Query)], .LookupIndex),
+    method(.Value, "first", .SequenceFirst, [], .Element),
+    method(.Value, "last", .SequenceLast, [], .Element),
+    method(.Value, "length", .SequenceLength, [], .Builtin(.Usize)),
+    method(.Value, "is_empty", .SequenceIsEmpty, [], .Builtin(.Bool)),
+    method(
+        .Value,
+        "slice",
+        .SequenceSlice,
+        [input("start", .Builtin(.Usize)), input("end", .Builtin(.Usize))],
+        .Elements
+    ),
+];
+
+private const vector: [ReceiverMethod] = [
+    method(
+        .Write,
+        "push",
+        .VectorPush,
+        [
+            {
+                name: "value",
+                slot: .Element,
+                allows_take: true
+            }
+        ],
+        .Builtin(.Void)
+    ),
+    method(.Write, "append", .VectorAppend, [input("values", .Elements)], .Builtin(.Void)),
+    method(.Write, "remove", .VectorRemove, [input("index", .Integer)], .Element),
+    method(.Write, "pop", .VectorPop, [], .Element),
+    method(
+        .Write,
+        "truncate",
+        .VectorTruncate,
+        [input("length", .Builtin(.Usize))],
+        .Builtin(.Void)
+    ),
+    method(.Write, "clear", .VectorClear, [], .Builtin(.Void)),
+    method(
+        .Write,
+        "reserve",
+        .VectorReserve,
+        [input("capacity", .Builtin(.Usize))],
+        .Builtin(.Void)
+    ),
+    method(.Value, "capacity", .VectorCapacity, [], .Builtin(.Usize)),
+];
+
+private const text: [ReceiverMethod] = [
+    method(.Value, "byte_length", .StringByteLength, [], .Builtin(.Usize)),
+    method(.Value, "is_empty", .SequenceIsEmpty, [], .Builtin(.Bool)),
+    method(.Value, "as_str", .StringAsStr, [], .Builtin(.Str)),
+];
+
+private const string_methods: [ReceiverMethod] = [
+    method(.Write, "push", .StringPush, [input("value", .Builtin(.Char))], .Builtin(.Void)),
+    method(.Write, "append", .StringAppend, [input("text", .Builtin(.Str))], .Builtin(.Void)),
+    method(.Write, "clear", .StringClear, [], .Builtin(.Void)),
+    {
+        name: "append_format",
+        action: .AppendFormat,
+        parameters: [input("text", .Interpolation)],
+        result: .Builtin(.Void),
+        use: .Write
+    },
+];
+
+private const integers: [ReceiverMethod] = [
+    method(.Read, "min", .IntegerMin, [input("other", .Owner)], .Owner),
+    method(.Read, "max", .IntegerMax, [input("other", .Owner)], .Owner),
+    method(.Read, "clamp", .IntegerClamp, [input("low", .Owner), input("high", .Owner)], .Owner),
+];
+
+// Only the nominal result needs an SDK declaration before the receiver is known.
+const fn receiver_dependency(name: str) -> str {
+    for entry in sequence {
+        if entry.result == .LookupIndex && entry.name == name => return collections_module;
+    }
+    return "";
+}
+
+private const floating: [ReceiverMethod] = [
+    method(.Value, "is_finite", .FloatIsFinite, [], .Builtin(.Bool)),
+    method(.Value, "abs", .FloatAbs, [], .Owner),
+    method(.Value, "sqrt", .FloatSqrt, [], .Owner),
+    method(.Value, "min", .FloatMin, [input("other", .Owner)], .Owner),
+    method(.Value, "max", .FloatMax, [input("other", .Owner)], .Owner),
+    method(.Value, "clamp", .FloatClamp, [input("low", .Owner), input("high", .Owner)], .Owner),
+];
+
+const fn receiver_methods(family: ReceiverFamily) -> ([ReceiverMethod], [ReceiverMethod]) =>
+    match family {
+        .Sequence => (sequence, []),
+        .Vector => (sequence, vector),
+        .Builtin(.Str) => (text, []),
+        .Builtin(.String) => (text, string_methods),
+        .Builtin(.F32 | .F64) => (floating, []),
+        .Builtin(kind) if integer_info(kind).width != 0 => (integers, []),
+        _ => ([], []),
+    };
+
+const fn receiver_method(family: ReceiverFamily, name: str) -> Lookup<ReceiverMethod> =>
+    find_method(family, name, by_name);
+
+const fn intrinsic_method(family: ReceiverFamily, operation: Intrinsic) -> Lookup<ReceiverMethod> =>
+    find_method(family, operation, by_operation);
+
+private const fn by_name(method: ReceiverMethod, name: str) -> bool => method.name == name;
+
+private const fn by_operation(method: ReceiverMethod, operation: Intrinsic) -> bool =>
+    match method.action {
+        .Intrinsic(id) => id == operation,
+        .AppendFormat => false,
+    };
+
+private const fn find_method<T>(
+    family: ReceiverFamily,
+    key: T,
+    const matches: fn(ReceiverMethod, T) -> bool
+) -> Lookup<ReceiverMethod> {
+    let (common, owned) = receiver_methods(family);
+    for methods in [common, owned] {
+        for item in methods {
+            if matches(item, key) => return .Found(item);
+        }
+    }
+    return .Missing;
+}
+
+const fn receiver_arity(method: ReceiverMethod, arguments: usize) -> bool =>
+    arguments == method.parameters.length()
+    || (method.action == .Intrinsic(.SequenceSlice) && arguments == 0);
+
+struct TextProjection {
+    name: str,
+    operation: Intrinsic,
+}
+
+const text_projections: [TextProjection] = [
+    {
+        name: "bytes",
+        operation: .StringBytes
+    },
+    {
+        name: "chars",
+        operation: .StringChars
+    },
+];
+
+const fn text_projection(name: str) -> Lookup<Intrinsic> {
+    for entry in text_projections {
+        if entry.name == name => return .Found(entry.operation);
+    }
+    return .Missing;
+}

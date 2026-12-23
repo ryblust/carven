@@ -1,0 +1,206 @@
+import std::core using swap;
+import std::meta using is_integer;
+import std::simd using u8x16;
+
+// Compare unsigned UTF-8 bytes, with the shorter equal prefix first.
+export const fn lexical_less(first: str, second: str) -> bool {
+    let left = first.bytes;
+    let right = second.bytes;
+    let end = left.length().min(right.length());
+    if end >= 16 {
+        // Overlap the last full block without reading outside either view.
+        let last = end - 16;
+        var offset = 0usize;
+        while true {
+            let different = u8x16::load(left, offset) != u8x16::load(right, offset);
+            if different.any() {
+                let index = offset + different.first_or(0);
+                return left[index] < right[index];
+            }
+            if offset == last => return left.length() < right.length();
+            offset = (offset + 16).min(last);
+        }
+    }
+    for index in 0..end {
+        if left[index] != right[index] => return left[index] < right[index];
+    }
+    return left.length() < right.length();
+}
+
+private const fn lanes(delta: usize) -> [u8; 16] =>
+    const for i in 0usize..16 => (i ^ delta) as u8;
+
+// Each exchange compares (key, original lane). Equal keys never lose their identity.
+private const fn network(data: u8x16) -> u8x16 {
+    const strides = [1usize, 2, 1, 4, 2, 1, 8, 4, 2, 1];
+    const sizes = [2usize, 4, 4, 8, 8, 8, 16, 16, 16, 16];
+    let positions = u8x16::from_array(lanes(0));
+    var keys = data;
+    var ids = positions;
+    const for stage in 0usize..10 {
+        const stride = strides[stage];
+        const size = sizes[stage];
+        let partner = keys.swizzle(lanes(stride));
+        let other = ids.swizzle(lanes(stride));
+        let smaller = (partner < keys) | ((partner == keys) & (other < ids));
+        let high = ((positions & (stride as u8)) != 0) ^ ((positions & (size as u8)) != 0);
+        let use_other = smaller ^ high;
+        keys = use_other.select(partner, keys);
+        ids = use_other.select(other, ids);
+    }
+    return ids;
+}
+
+private const fn counting(data: [u8], &ids: Vector<usize>) {
+    var next: [usize; 256] = {};
+    for x in data {
+        next[x as usize] += 1;
+        ids.push(0);
+    }
+    var pos = 0usize;
+    for k in 0usize..256 {
+        let count = next[k];
+        next[k] = pos;
+        pos += count;
+    }
+    for i in 0..data.length() {
+        let k = data[i] as usize;
+        ids[next[k]] = i;
+        next[k] += 1;
+    }
+}
+
+// Integers and text have a default order. For floats, use a custom comparison that handles NaN.
+export const fn ordered_key<T>() -> bool {
+    const if T is String => return true;
+    else if T is str => return true;
+    else => return is_integer<T>();
+}
+
+private const fn natural<T>(a:T, b:T) -> bool {
+    const if T is String => return lexical_less(a, b);
+    else if T is str => return lexical_less(a, b);
+    else => return a < b;
+}
+
+// Stable permutation from output position to input position. Keys stay in place.
+export const fn sorted_indices<T:ordered_key>(keys: [T]) -> Vector<usize> =>
+    ordered(keys, natural, true);
+
+// less must define a strict weak order. Equivalent keys retain their input order.
+export const fn sorted_indices_by<T>(keys: [T], const less: fn(T,T) -> bool) -> Vector<usize> =>
+    ordered(keys, less, false);
+
+private const fn ordered<T>(
+    keys: [T],
+    const less: fn(T,T) -> bool,
+    const builtin: bool
+) -> Vector<usize> {
+    let size = keys.length();
+    var order = Vector<usize>::with_capacity(size);
+    if size == 0 => return order;
+    var ends: Vector<usize> = [];
+    var begin = 0usize;
+    while begin < size {
+        var end = begin + 1;
+        // Only strictly descending runs can be reversed without disturbing ties.
+        let descending = end < size && less(keys[end], keys[begin]);
+        if end < size => end += 1;
+        while end < size && less(keys[end], keys[end - 1]) == descending {
+            end += 1;
+        }
+        const if builtin {
+            const if T is u8 {
+                // Preserve the single-run fast path. Unsorted larger byte inputs
+                // can use one stable scatter instead of multiple merge passes.
+                if begin == 0 && end < size && size > 32 {
+                    counting(keys, &order);
+                    return order;
+                }
+                if end - begin < 16 && end < size && size - begin >= 15 {
+                    let block = u8x16::load_partial(keys, begin, 255);
+                    let ids = network(block).to_array();
+                    let width = if size - begin < 16 { size - begin } else { 16usize };
+                    for i in 0..width {
+                        order.push(begin + (ids[i] as usize));
+                    }
+                    end = begin + width;
+                }
+            }
+        }
+        if order.length() == begin {
+            for index in begin..end {
+                order.push(if descending { end - 1 - (index - begin) } else { index });
+            }
+            // Extend short runs by insertion before merging.
+            while end < size && end - begin < 16 {
+                order.push(end);
+                var at = end;
+                while at > begin && less(keys[end], keys[order[at - 1]]) {
+                    order[at] = order[at - 1];
+                    at -= 1;
+                }
+                order[at] = end;
+                end += 1;
+            }
+        }
+        if begin == 0 && end == size => return order;
+        ends.push(end);
+        begin = end;
+    }
+    var scratch = Vector<usize>::from_slice(order);
+    var runs = ends.length();
+    while runs > 1 {
+        var start = 0usize;
+        var pair = 0usize;
+        while pair < runs {
+            let middle = ends[pair];
+            let end = if pair + 1 < runs { ends[pair + 1] } else { middle };
+            var left = start;
+            var right = middle;
+            for output in start..end {
+                if left < middle && (right == end || !less(keys[order[right]], keys[order[left]])) {
+                    scratch[output] = order[left];
+                    left += 1;
+                } else {
+                    scratch[output] = order[right];
+                    right += 1;
+                }
+            }
+            ends[pair / 2] = end;
+            start = end;
+            pair += 2;
+        }
+        swap(&order, &scratch);
+        runs = pair / 2;
+    }
+    return order;
+}
+
+// order[destination] names the source. Close each cycle in place, marking
+// finished positions in the permutation itself. No element needs a spare slot.
+private const fn permute<T>(&items: Vector<T>, &&order: Vector<usize>) {
+    var pending = &&order;
+    for start in 0..pending.length() {
+        var at = start;
+        while pending[at] != start {
+            let next = pending[at];
+            swap(&items[at], &items[next]);
+            pending[at] = at;
+            at = next;
+        }
+        pending[at] = at;
+    }
+}
+
+// Sorts stably using temporary indices and keeps the original vector allocation.
+export const fn sort<T:ordered_key>(&items: Vector<T>) {
+    let order = sorted_indices(items);
+    permute(&items, &&order);
+}
+
+// `less` must define a strict weak order. Sorting is stable and all comparisons precede moves.
+export const fn sort_by<T>(&items: Vector<T>, const less: fn(T,T) -> bool) {
+    let order = sorted_indices_by(items, less);
+    permute(&items, &&order);
+}

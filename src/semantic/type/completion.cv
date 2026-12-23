@@ -1,0 +1,678 @@
+import .canonical using { EnumProfile, NumericEnum, integer_info, TypeID, TypeKind, same_type }
+import .codes using numeric_case_maximum;
+import .contents using has;
+import .formation using { instantiate_ref, instantiate_type }
+import .forms using {
+    BoundTypeID,
+    CaseForm,
+    FieldForm,
+    TypeRef,
+    TypeUseID,
+    application_row,
+    constrain_type,
+    reserve_instance,
+    type_form_view,
+    generic_parameters
+}
+import .graph using {
+    application_definition,
+    closed_arguments,
+    dependent,
+    prepare_application,
+    prepare_applications,
+    type_ref
+}
+import .identity using { application, intern_bound }
+import project.model using ParsedModule;
+import semantic.body.context using body_state;
+import semantic.callable.contracts using definition_source;
+import semantic.constant.initialization using module_type_input;
+import semantic.failure.closed using require_failure_type;
+import semantic.failure.graph using intern_failures;
+import semantic.program.catalog using {
+    Catalog,
+    CatalogView,
+    catalog_view,
+    complete_type_contents,
+    intern
+}
+import semantic.program.model using {
+    AnalysisError,
+    ConstructionRequest,
+    CheckedField,
+    CheckedEnumCase,
+    DeclID,
+    NominalRequest,
+    StaticValues
+}
+import semantic.program.resolution using validate_operation;
+import source.text using { CompileError, Span, compile_error }
+
+const fn complete_type_query(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    use: TypeUseID,
+    values: StaticValues
+) -> void throw AnalysisError + ConstructionRequest {
+    let module = catalog.output.type_forms.uses[use.index].module;
+    while true {
+        try {
+            var state = body_state(true);
+            let value = instantiate_type(
+                module_type_input(modules, catalog_view(catalog), module, values),
+                use,
+                .Layout,
+                &state
+            )?;
+            let reference = type_ref(type_form_view(catalog.output.type_forms), use);
+            match reference {
+                .Bound(_) if !dependent(type_form_view(catalog.output.type_forms), reference) => {
+                    catalog.output.type_forms.uses[use.index].resolved = .Resolved(value);
+                },
+                _ => {},
+            }
+            return;
+        } catch {
+            CompileError(error) => throw AnalysisError {
+                module: module,
+                error: error
+            },
+            ConstructionRequest(request) => {
+                match request {
+                    .Bound(_) | .Failures(_) | .Type(_) | .Nominal(_) => {
+                        complete_types(modules, &catalog, request, values)?;
+                    },
+                    _ => rethrow,
+                }
+            },
+        }
+    }
+}
+
+private const fn definition_index(catalog: CatalogView, definition: DeclID) -> usize =>
+    match catalog.declarations[definition.index].kind {
+        .Nominal(index) => index,
+        _ => {
+            assert(false, "nominal formation selects a source definition");
+        },
+    };
+
+private const fn reserve_nominal(&catalog: Catalog, request: NominalRequest) -> usize {
+    let row = application_row(type_form_view(catalog.output.type_forms), request.application);
+    if row < catalog.output.type_forms.instances.length() => return row;
+    let owner = application_definition(
+        type_form_view(catalog.output.type_forms),
+        request.application
+    );
+    let definition = definition_index(catalog_view(catalog), owner);
+    let kind: TypeKind = match catalog.output.type_forms.definitions[definition].body {
+        .Record(record_kind, _) => {
+            let index = catalog.output.records.length();
+            catalog.output.records.push({
+                declaration: owner,
+                kind: record_kind,
+                origin: catalog.output.type_forms.definitions[definition].origin,
+                ...
+            });
+            .Record(index)
+        },
+        .Enum(_) => {
+            let index = catalog.output.enums.length();
+            catalog.output.enums.push({
+                declaration: owner,
+                profile: .Payload,
+                cases: []
+            });
+            .Enum(index)
+        },
+        .Unbound(_) => {
+            assert(false, "definition binding and validation precede instance formation");
+        },
+    };
+    let value_type = intern(&catalog, kind);
+    constrain_type(
+        &catalog.output.type_forms,
+        .Bound(request.application),
+        request.module,
+        request.span,
+        true
+    );
+    reserve_instance(
+        &catalog.output.type_forms,
+        {
+            application: request.application,
+            value_type: value_type,
+            state: .Reserved,
+            module: request.module,
+            span: request.span,
+        }
+    );
+    return row;
+}
+
+private const fn member_type(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    application: BoundTypeID,
+    reference: TypeRef,
+    use: TypeUseID,
+    values: StaticValues
+) -> TypeID throw AnalysisError + ConstructionRequest {
+    let module = catalog.output.type_forms.uses[use.index].module;
+    let span = catalog.output.type_forms.uses[use.index].span;
+    while true {
+        try {
+            var state = body_state(true);
+            var input = module_type_input(modules, catalog_view(catalog), module, values);
+            let owner = application_definition(
+                type_form_view(catalog.output.type_forms),
+                application
+            );
+            let definition = definition_index(catalog_view(catalog), owner);
+            match catalog.output.type_forms.definitions[definition].body {
+                .Record(.Class, _) => { input.lexical = .Class(owner); },
+                _ => {},
+            }
+            return instantiate_ref(input, reference, .Identity, module, span, .Closed, &state)?;
+        } catch {
+            CompileError(error) => throw AnalysisError {
+                module: module,
+                error: error
+            },
+            ConstructionRequest(request) => {
+                match request {
+                    .Failures(set) => {
+                        let pending = set;
+                        intern_failures(&catalog.output.type_forms, &&pending);
+                    },
+                    .Bound(kind) => {
+                        let pending = kind;
+                        intern_bound(&catalog.output.type_forms, &&pending);
+                        prepare_applications(&catalog.output.type_forms);
+                    },
+                    .Type(kind) => {
+                        intern(&catalog, kind);
+                    },
+                    .Nominal(request) => { reserve_nominal(&catalog, request); },
+                    _ => rethrow,
+                }
+            },
+        }
+    }
+    assert(false, "member formation either completes or reports a source error");
+}
+
+private const fn append_type_children(
+    catalog: CatalogView,
+    value: TypeID,
+    &pending: Vector<TypeID>
+) -> void {
+    match catalog.types[value.index].kind {
+        .Record(index) => {
+            for field in catalog.records[index].fields {
+                pending.push(field.value_type);
+            }
+        },
+        .Enum(index) => {
+            for item in catalog.enums[index].cases {
+                pending.append(item.payload);
+            }
+        },
+        .Array(element, _)
+            | .Vector(element)
+            | .Pointer(element, _)
+            | .Slice(element)
+            | .Range(element) => pending.push(element),
+        .Tuple(elements) => pending.append(elements),
+        .Operation(success, failures) => {
+            pending.push(success);
+            pending.append(failures);
+        },
+        .Callable(signature) => {
+            for parameter in signature.parameters {
+                pending.push(parameter.value_type);
+            }
+            pending.push(signature.result);
+            pending.append(signature.failures);
+        },
+        .CppNamed(name) => {
+            for part in name.parts {
+                pending.append(part.arguments);
+            }
+        },
+        .CppQuery(query) => {
+            for operand in query.operands {
+                pending.push(operand.value_type);
+            }
+            match query.operation {
+                .Name(name) | .Call(name) | .Construct(name) => {
+                    for part in name.parts {
+                        pending.append(part.arguments);
+                    }
+                },
+                .Invoke | .Index | .Member(_) | .Method(_) => {},
+            }
+        },
+        .Builtin(_) => {},
+    }
+}
+
+private const fn queue_type_instances(
+    catalog: CatalogView,
+    value: TypeID,
+    &queue: Vector<usize>
+) -> void {
+    var pending: Vector<TypeID> = [value];
+    var visited: Vector<TypeID> = [];
+    while !pending.is_empty() {
+        let selected = pending.pop();
+        var seen = false;
+        for prior in visited {
+            if same_type(prior, selected) => seen = true;
+        }
+        if seen => continue;
+        visited.push(selected);
+        match catalog.types[selected.index].kind {
+            .Record(_) | .Enum(_) => {
+                for index in 0..catalog.type_forms.instances.length() {
+                    if !same_type(catalog.type_forms.instances[index].value_type, selected)
+                        || catalog.type_forms.instances[index].state == .Ready =>
+                        continue;
+                    if !queue.contains(index) => queue.push(index);
+                    break;
+                }
+            },
+            _ => append_type_children(catalog, selected, &pending),
+        }
+    }
+}
+
+private const fn enum_profile(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    application: BoundTypeID,
+    definition: usize,
+    values: StaticValues
+) -> EnumProfile<NumericEnum> throw AnalysisError + ConstructionRequest =>
+    match catalog.output.type_forms.definitions[definition].body {
+        .Enum(form) => match form.profile {
+            .Payload => .Payload,
+            .Numeric(use) => {
+                let reference = match catalog.output.type_forms.nodes[application.index].kind {
+                    .Apply(value) => match value.members {
+                        .Enum(members) => match members.profile {
+                            .Numeric(type) => type,
+                            .Payload => {
+                                assert(false, "numeric members retain their underlying type");
+                            },
+                        },
+                        _ => {
+                            assert(false, "enum members are prepared before layout");
+                        },
+                    },
+                    _ => {
+                        assert(false, "an enum instance has an application key");
+                    },
+                };
+                let underlying = member_type(
+                    modules,
+                    &catalog,
+                    application,
+                    reference,
+                    use,
+                    values
+                )?;
+                let info = match catalog.output.types[underlying.index].kind {
+                    .Builtin(kind) => integer_info(kind),
+                    _ => integer_info(.Void),
+                };
+                if info.width == 0 => throw AnalysisError {
+                    module: catalog.output.type_forms.uses[use.index].module,
+                    error: {
+                        span: catalog.output.type_forms.uses[use.index].span,
+                        message: "numeric enum underlying type must be an integer",
+                        ...
+                    }
+                };
+                var normalized: Vector<u64> = [];
+                if !form.has_initializers {
+                    let count = form.cases.length();
+                    let maximum = numeric_case_maximum(info);
+                    if (count - 1) as u64 > maximum => throw AnalysisError {
+                        module: catalog.output.type_forms.uses[use.index].module,
+                        error: {
+                            span: form.cases[(maximum + 1) as usize].name_span,
+                            message: "enum case value is not representable by the underlying type",
+                            ...
+                        }
+                    };
+                    normalized = Vector<u64>::with_capacity(count);
+                    for index in 0..count {
+                        normalized.push(index as u64);
+                    }
+                }
+                .Numeric({
+                    underlying: underlying,
+                    values: &&normalized
+                })
+            },
+        },
+        _ => {
+            assert(false, "an enum instance retains its profile");
+        },
+    };
+
+// A suspended layout resumes at its declaration. Earlier nongeneric layouts are
+// complete in this catalog. Source obligations still observe current static values.
+const fn complete_nominal_layouts(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    values: StaticValues,
+    &next: usize
+) throw AnalysisError + ConstructionRequest {
+    while next < catalog.output.type_forms.definitions.length() {
+        let declaration = catalog.output.type_forms.definitions[next].declaration;
+        if generic_parameters(type_form_view(catalog.output.type_forms), declaration).is_empty() {
+            let location = definition_source(catalog.output.declarations, declaration);
+            match application(&catalog.output.type_forms, declaration, []) {
+                .Bound(key) => {
+                    prepare_application(&catalog.output.type_forms, key);
+                    complete_types(
+                        modules,
+                        &catalog,
+                        .Nominal({
+                            application: key,
+                            module: location.source,
+                            span: location.span,
+                        }),
+                        values
+                    )?;
+                },
+                .Concrete(_) => assert(false, "a nominal application has a bound key"),
+            }
+        }
+        next += 1;
+    }
+}
+
+// Identity reservation is separate from completing the requested layout closure.
+// An unrelated pending declaration cannot become a dependency of this request.
+const fn complete_types(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    request: ConstructionRequest,
+    values: StaticValues
+) -> bool throw AnalysisError + ConstructionRequest {
+    var queue: Vector<usize> = [];
+    match request {
+        .Failures(set) => {
+            let pending = set;
+            intern_failures(&catalog.output.type_forms, &&pending);
+            return true;
+        },
+        .Bound(kind) => {
+            let pending = kind;
+            intern_bound(&catalog.output.type_forms, &&pending);
+            prepare_applications(&catalog.output.type_forms);
+            return true;
+        },
+        .Type(kind) => {
+            intern(&catalog, kind);
+            complete_type_contents(&catalog, []);
+            return true;
+        },
+        .Nominal(application) => {
+            queue.push(reserve_nominal(&catalog, application));
+        },
+        _ => return false,
+    }
+
+    var changed: Vector<TypeID> = [];
+    var next = 0usize;
+    while next < queue.length() {
+        let cursor = queue[next];
+        if catalog.output.type_forms.instances[cursor].state == .Ready {
+            next += 1;
+            continue;
+        }
+        catalog.output.type_forms.instances[cursor].state = .Forming;
+        let application = catalog.output.type_forms.instances[cursor].application;
+        let definition = definition_index(
+            catalog_view(catalog),
+            application_definition(type_form_view(catalog.output.type_forms), application)
+        );
+        let value = catalog.output.type_forms.instances[cursor].value_type;
+        try {
+            match catalog.output.types[value.index].kind {
+                .Record(record) => {
+                    let count = match catalog.output.type_forms.definitions[definition].body {
+                        .Record(_, fields) => fields.length(),
+                        _ => 0usize,
+                    };
+                    var fields = Vector<CheckedField>::with_capacity(count);
+                    for index in 0..count {
+                        let field = match catalog.output.type_forms.definitions[definition].body {
+                            .Record(_, fields) => fields[index],
+                            _ => {
+                                assert(false, "a record instance retains its definition kind");
+                            },
+                        };
+                        let reference = match catalog.output.type_forms.nodes[
+                            application.index
+                        ].kind {
+                            .Apply(value) => match value.members {
+                                .Record(members) => members[index],
+                                _ => {
+                                    assert(false, "record members are prepared before layout");
+                                },
+                            },
+                            _ => {
+                                assert(false, "a nominal instance has an application key");
+                            },
+                        };
+                        let value_type = member_type(
+                            modules,
+                            &catalog,
+                            application,
+                            reference,
+                            field.type,
+                            values
+                        )?;
+                        fields.push({
+                            name: field.name,
+                            value_type: value_type
+                        });
+                    }
+                    catalog.output.records[record].fields = &&fields;
+                },
+                .Enum(enumeration) => {
+                    let count = match catalog.output.type_forms.definitions[definition].body {
+                        .Enum(enumeration) => enumeration.cases.length(),
+                        _ => 0usize,
+                    };
+                    var cases = Vector<CheckedEnumCase>::with_capacity(count);
+                    for index in 0..count {
+                        let item = match catalog.output.type_forms.definitions[definition].body {
+                            .Enum(enumeration) => enumeration.cases[index],
+                            _ => {
+                                assert(false, "an enum instance retains its definition kind");
+                            },
+                        };
+                        var payload: Vector<TypeID> = [];
+                        for slot in 0..item.payload.length() {
+                            let reference = match catalog.output.type_forms.nodes[
+                                application.index
+                            ].kind {
+                                .Apply(value) => match value.members {
+                                    .Enum(members) => members.cases[index][slot],
+                                    _ => {
+                                        assert(false, "enum members are prepared before layout");
+                                    },
+                                },
+                                _ => {
+                                    assert(false, "a nominal instance has an application key");
+                                },
+                            };
+                            payload.push(
+                                member_type(
+                                    modules,
+                                    &catalog,
+                                    application,
+                                    reference,
+                                    item.payload[slot],
+                                    values
+                                )?
+                            );
+                        }
+                        cases.push({
+                            name: item.name,
+                            payload: &&payload
+                        });
+                    }
+                    let profile = enum_profile(modules, &catalog, application, definition, values)?;
+                    match profile {
+                        .Numeric(value) if value.values.is_empty() => {
+                            while catalog.pending_enum_codes.length() <= enumeration {
+                                catalog.pending_enum_codes.push(false);
+                            }
+                            catalog.pending_enum_codes[enumeration] = true;
+                        },
+                        _ => {},
+                    }
+                    catalog.output.enums[enumeration].cases = &&cases;
+                    catalog.output.enums[enumeration].profile = &&profile;
+                },
+                _ => assert(false, "a source nominal instance has a record or enum layout"),
+            }
+        } catch {
+            ConstructionRequest(_) => {
+                catalog.output.type_forms.instances[cursor].state = .Reserved;
+                rethrow;
+            },
+        }
+        match catalog.output.types[value.index].kind {
+            .Record(record) => {
+                for field in catalog.output.records[record].fields {
+                    queue_type_instances(catalog_view(catalog), field.value_type, &queue);
+                }
+            },
+            .Enum(enumeration) => {
+                for item in catalog.output.enums[enumeration].cases {
+                    for element in item.payload {
+                        queue_type_instances(catalog_view(catalog), element, &queue);
+                    }
+                }
+            },
+            _ => assert(false, "a nominal layout has record or enum fields"),
+        }
+        let arguments = closed_arguments(type_form_view(catalog.output.type_forms), application);
+        for argument in arguments {
+            match argument {
+                .Type(value) => queue_type_instances(catalog_view(catalog), value, &queue),
+                .Failures(values) => {
+                    for value in values {
+                        queue_type_instances(catalog_view(catalog), value, &queue);
+                    }
+                },
+            }
+        }
+        changed.push(value);
+        next += 1;
+    }
+    for index in queue {
+        catalog.output.type_forms.instances[index].state = .Ready;
+    }
+    complete_type_contents(&catalog, changed);
+
+    var checked_types = Vector<TypeID>::from_slice(changed);
+    for index in queue {
+        let instance = catalog.output.type_forms.instances[index];
+        let arguments = closed_arguments(
+            type_form_view(catalog.output.type_forms),
+            instance.application
+        );
+        try {
+            if has(catalog.output.type_contents, instance.value_type, .CallableView) =>
+                throw compile_error(
+                    instance.span,
+                    "non-owning callable view cannot be stored in a structure or enum"
+                );
+            for parameter in 0..arguments.length() {
+                match arguments[parameter] {
+                    .Type(value) => {
+                        checked_types.push(value);
+                    },
+                    .Failures(values) => {
+                        checked_types.append(values);
+                        for value in values {
+                            require_failure_type(catalog_view(catalog), value, instance.span)?;
+                        }
+                    },
+                }
+            }
+        } catch {
+            CompileError(error) => throw AnalysisError {
+                module: instance.module,
+                error: error
+            },
+        }
+    }
+    match request {
+        .Nominal(application) => validate_completed_types(
+            catalog_view(catalog),
+            checked_types,
+            application.module,
+            application.span
+        )?,
+        _ => {},
+    }
+    return true;
+}
+
+private const fn validate_completed_types(
+    catalog: CatalogView,
+    roots: [TypeID],
+    module: usize,
+    span: Span
+) -> void throw AnalysisError {
+    var pending = Vector<TypeID>::from_slice(roots);
+    var visited: Vector<TypeID> = [];
+    while !pending.is_empty() {
+        let value = pending.pop();
+        var seen = false;
+        for prior in visited {
+            if same_type(prior, value) => seen = true;
+        }
+        if seen => continue;
+        visited.push(value);
+        // A sibling request may still have incomplete identities. Only this
+        // completed closure supplies operation admission and content facts.
+        match catalog.types[value.index].kind {
+            .Record(_) | .Enum(_) => {
+                for instance in catalog.type_forms.instances {
+                    if same_type(instance.value_type, value) => assert(
+                        instance.state == .Ready,
+                        "type admission consumes a completed nominal closure"
+                    );
+                }
+            },
+            _ => {},
+        }
+        append_type_children(catalog, value, &pending);
+    }
+    for value in visited {
+        match catalog.types[value.index].kind {
+            .Operation(success, failures) => {
+                try {
+                    validate_operation(catalog, success, failures, span)?;
+                } catch {
+                    CompileError(error) => throw AnalysisError {
+                        module: module,
+                        error: error
+                    },
+                }
+            },
+            _ => {},
+        }
+    }
+}

@@ -1,0 +1,980 @@
+import .artifact using {
+    Artifact,
+    EmissionKind,
+    ambient_lookup,
+    api_outcome_layout,
+    ModuleBody,
+    RuntimeContext,
+    constants_artifact,
+    entry_header,
+    execution_layout,
+    implementation_digest,
+    module_artifact,
+    native_headers,
+    needs_native_context,
+    require_runtime_header,
+    runtime_compatibility,
+    runtime_compatibility_path,
+    runtime_declarations,
+    runtime_header_path,
+    runtime_type_headers,
+    scoped_types_path,
+    shares_enum_metadata,
+    testing_async_header,
+    testing_header,
+    types_header_path,
+}
+import .includes using { native_prefixes, select_includes }
+import .nominal using { LayoutError, api_layouts, select_owners }
+import .partition using { DefinitionPlan, definition_inputs, group_inputs, plan_definitions }
+import backend.cpp.api using { api_path, api_types, has_api }
+import backend.cpp.emit using emit_module;
+import backend.cpp.entry using {
+    emit_program_entry,
+    entry_displays,
+    separable_program_entry,
+    test_names
+}
+import backend.cpp.header using definition_order;
+import backend.cpp.lifecycle using { has_lifecycle_definitions, lifecycle_owner, }
+import backend.cpp.metadata using enum_metadata_path;
+import backend.cpp.native using native_owner;
+import backend.cpp.pool using PoolWriter;
+import backend.cpp.provider using { provider_boundaries, provider_path }
+import backend.target.constant using { PoolPlan, pool_plan }
+import backend.target.layout using {
+    LayoutInputs,
+    LayoutPlan,
+    consumer_contexts,
+    no_api_consumer,
+    plan_layout
+}
+import backend.target.plan using { TargetPlan, TargetPlanView, function_signature }
+import semantic.callable.contracts using function_contract;
+import semantic.program.model using { CheckedProgramView, FunctionID }
+import semantic.program.product using CheckedProgram;
+import semantic.type.canonical using { TypeID, integer_info }
+import std::collections using HashSet;
+import std::compiler using NominalLayout;
+import std::utf using starts_with;
+
+enum Origin {
+    RuntimeHeader,
+    SharedHeader,
+    NativeContextHeader,
+    NativeImports(usize),
+    ScopedTypesEntry,
+    DefinitionHeader(usize),
+    ModuleHeader(usize),
+    Api(usize),
+    Provider(usize),
+    ConstantsHeader(usize),
+    Module(usize),
+    Constants,
+    EnumMetadata,
+    ProgramEntry,
+    TestEntry,
+}
+
+struct Preparation {
+    kind: EmissionKind,
+    scoped_native: bool,
+    plan: TargetPlan,
+    pools: PoolPlan,
+    layouts: LayoutPlan,
+    definitions: DefinitionPlan,
+    order: Vector<usize>,
+    bodies: Vector<ModuleBody>,
+    adapter: String,
+    artifacts: Vector<Artifact>,
+    origins: Vector<Origin>,
+    enum_metadata: HashSet<String>,
+}
+
+private const fn header(path: String, source: String, inputs: Vector<String>) -> Artifact => {
+    path: path,
+    role: .GeneratedHeader,
+    source: source,
+    inputs: inputs,
+    ...
+};
+
+// Keep each module's authored import sequence intact. Only an attributed
+// name can replace the ambient environment with a smaller dependency.
+private const fn native_inputs(
+    &artifact: Artifact,
+    demands: u8,
+    sources: [usize],
+    imports: [String]
+) {
+    if !needs_native_context(demands) => return;
+    if (demands & ambient_lookup) != 0 || sources.is_empty() {
+        artifact.inputs.push(runtime_compatibility_path);
+        return;
+    }
+    for source in sources {
+        if source >= imports.length() || imports[source].is_empty() {
+            artifact.inputs.push(runtime_compatibility_path);
+            return;
+        }
+    }
+    for source in 0..imports.length() {
+        for owner in sources {
+            if source != owner => continue;
+            artifact.inputs.push(imports[source]);
+            break;
+        }
+    }
+}
+
+private const fn module_metadata(
+    program: CheckedProgramView,
+    layouts: LayoutPlan,
+    definitions: DefinitionPlan,
+    plan: TargetPlanView,
+    source: usize,
+    body: ModuleBody,
+    context: RuntimeContext,
+    &&runtime_headers: Vector<String>
+) -> Artifact {
+    var dependencies: Vector<String> = [];
+    if !body.enum_metadata.is_empty() => dependencies.push(enum_metadata_path);
+    var inputs = definition_inputs(definitions, source);
+    let exported = has_api(program, source);
+    // The local declarations cover this source's own function signatures.
+    // Authored C++ still sees the public header before fragments or native code.
+    let signature_demands = layouts.type_headers[program.sources.length() + 1 + source];
+    if context != .Generated
+        || !program.native_headers[source].is_empty()
+        || needs_native_context(signature_demands)
+        || exported =>
+        inputs.push(module_artifact(program, source, true));
+    var provided_headers: Vector<String> = [];
+    if exported {
+        let path = api_path(program.sources[source].module);
+        inputs.push(path);
+        provided_headers.push(path);
+    }
+    var seen = empty_flags(program.sources.length());
+    for function in body.references {
+        let owner = plan.units[function.index];
+        if seen[owner] => continue;
+        seen[owner] = true;
+        dependencies.push(module_artifact(program, owner, false));
+        if !body.local_signatures => inputs.push(module_artifact(program, owner, true));
+    }
+    // Layout use can now call a type-owned constructor, assignment or cleanup
+    // without a source-level function call. Link that real implementation owner.
+    for enumeration in 0..program.enums.length() {
+        if !plan.types.outlined_enums[enumeration] || !layouts.needed_enums[source][enumeration] =>
+            continue;
+        let owner = lifecycle_owner(program, enumeration);
+        if owner == source => continue;
+        if !seen[owner] {
+            seen[owner] = true;
+            dependencies.push(module_artifact(program, owner, false));
+        }
+    }
+    var constant_headers = empty_flags(program.sources.length() + 1);
+    for value in body.constants {
+        let owner = plan.constants.owners[value.index];
+        if owner == source => continue;
+        if !constant_headers[owner] {
+            constant_headers[owner] = true;
+            inputs.push(constants_artifact(program, owner));
+        }
+        let dependency: String = if owner == program.sources.length() {
+            "carven/constants.cpp"
+        } else {
+            module_artifact(program, owner, false)
+        };
+        if !dependencies.contains(dependency) => dependencies.push(dependency);
+    }
+    return {
+        path: body.path,
+        role: .NativeSource,
+        source: program.sources[source].path,
+        dependencies: &&dependencies,
+        inputs: &&inputs,
+        value_inputs: body.value_inputs,
+        enum_metadata: body.enum_metadata,
+        headers: native_headers(program, layouts.shared_contexts, layouts.contexts[source]),
+        runtime_headers: &&runtime_headers,
+        provided_headers: &&provided_headers,
+        provided_types: if exported { api_types(program, layouts, source) } else { [] },
+        nominal_layouts: if exported { api_layouts(
+                program,
+                plan,
+                layouts,
+                definitions,
+                source
+            ) } else { [] },
+        ...
+    };
+}
+
+private const fn leaf_abi_type(program: CheckedProgramView, type: TypeID) -> bool =>
+    match program.types[type.index].kind {
+        .Builtin(.Bool | .Char | .Void | .Str | .String | .I8 | .I16 | .I32 | .I64
+            | .U8 | .U16 | .U32 | .U64 | .Usize | .Isize | .F32 | .F64) => true,
+        .Slice(element) | .Vector(element) => leaf_abi_type(program, element),
+        _ => false,
+    };
+
+private const fn leaf_contracts(program: CheckedProgramView) -> Vector<bool> {
+    var compatible: Vector<bool> = [];
+    for _ in program.sources {
+        compatible.push(true);
+    }
+    for index in 0..program.functions.length() {
+        let owner = native_owner(program, { index: index });
+        if owner == compatible.length() || !compatible[owner] => continue;
+        let function = program.functions[index];
+        match function.body {
+            .Provided(_) => continue,
+            .Source(_) => {},
+            _ => {
+                compatible[owner] = false;
+                continue;
+            },
+        }
+        if !program.instance_arguments[index].is_empty() {
+            compatible[owner] = false;
+            continue;
+        }
+        match function.application {
+            .Module(arguments) if arguments.is_empty() => {},
+            _ => {
+                compatible[owner] = false;
+                continue;
+            },
+        }
+        let contract = function_contract(program.callables, function);
+        if contract.asynchronous
+            || contract.stops_test
+            || !contract.failures.is_empty()
+            || !leaf_abi_type(program, contract.result)
+        {
+            compatible[owner] = false;
+            continue;
+        }
+        for parameter in contract.parameters {
+            if !leaf_abi_type(program, parameter.value_type) {
+                compatible[owner] = false;
+                break;
+            }
+        }
+    }
+    return compatible;
+}
+
+// A published archive may own a complete closed module. Its callable and
+// backing storage never depend on a consumer's native implementation context.
+private const fn private_scalar_pool(
+    program: CheckedProgramView,
+    owners: [usize],
+    external_roots: [bool],
+    source: usize
+) -> bool {
+    let values = program.constants.values();
+    for index in 0..owners.length() {
+        if owners[index] != source => continue;
+        let value = values[index];
+        match (value.kind, program.types[value.value_type.index].kind) {
+            (.Integer(_), .Builtin(kind)) if integer_info(kind).width != 0 => {},
+            (.Boolean(_), .Builtin(.Bool)) => {},
+            _ => return false,
+        }
+    }
+    let roots = program.constants.roots();
+    for index in 0..roots.length() {
+        if owners[roots[index].index] == source && external_roots[index] => return false;
+    }
+    return true;
+}
+
+private const fn archive_leaf(
+    program: CheckedProgramView,
+    artifact: Artifact,
+    body: ModuleBody,
+    layouts: LayoutPlan,
+    owners: [usize],
+    external_roots: [bool],
+    context: RuntimeContext,
+    source: usize,
+    entry: usize
+) -> bool {
+    if context != .Generated
+        || source == entry
+        || artifact.inputs.length() != 1
+        || !artifact.dependencies.is_empty()
+        || !artifact.provided_headers.is_empty()
+        || !body.references.is_empty()
+        || !body.constants.is_empty()
+        || !body.enum_metadata.is_empty()
+        || needs_native_context(layouts.type_headers[source]) =>
+        return false;
+    for selected in layouts.records[source] {
+        if selected => return false;
+    }
+    for selected in layouts.enums[source] {
+        if selected => return false;
+    }
+    for context_index in 0..layouts.contexts[source].length() {
+        if context_index != source && layouts.contexts[source][context_index] => return false;
+    }
+    for header in artifact.runtime_headers {
+        if !starts_with(header, "carven/runtime/") => return false;
+    }
+    return private_scalar_pool(program, owners, external_roots, source);
+}
+
+private const fn body_metadata(
+    program: CheckedProgramView,
+    layouts: LayoutPlan,
+    definitions: DefinitionPlan,
+    plan: TargetPlanView,
+    body: ModuleBody,
+    source: usize,
+    contexts: [RuntimeContext],
+    entry: usize,
+    explicit_native: bool,
+    imports: [String]
+) -> Artifact {
+    let demands = layouts.type_headers[source];
+    var runtime_headers = runtime_type_headers(demands);
+    for include in body.runtime_headers {
+        require_runtime_header(&runtime_headers, include);
+    }
+    if source == entry => require_runtime_header(&runtime_headers, entry_header);
+    var artifact = module_metadata(
+        program,
+        layouts,
+        definitions,
+        plan,
+        source,
+        body,
+        contexts[source],
+        &&runtime_headers
+    );
+    if contexts[source] != .Generated {
+        artifact.inputs.push(runtime_compatibility_path);
+    } else if explicit_native && (!imports.is_empty() || !needs_native_context(demands)) {
+        artifact.inputs[0] = scoped_types_path;
+        native_inputs(&artifact, demands, layouts.native_consumers[source], imports);
+    }
+    return artifact;
+}
+
+private const fn program_entry_metadata(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    layouts: LayoutPlan,
+    definitions: DefinitionPlan,
+    body: ModuleBody
+) -> Artifact {
+    let entry = match program.entry {
+        .Present(entry) => entry,
+        .Absent => {
+            assert(false, "a separate program adapter requires a checked entry");
+        },
+    };
+    let owner = native_owner(program, entry);
+    var demands = if function_signature(plan, entry).result.index == plan.void_type.index {
+        0u8
+    } else { api_outcome_layout };
+    if function_contract(program.callables, program.functions[entry.index]).asynchronous =>
+        demands |= execution_layout;
+    var inputs: Vector<String> = [];
+    let consumer = layouts.entry_consumer;
+    if consumer != no_api_consumer {
+        demands |= layouts.type_headers[consumer];
+        inputs = definition_inputs(definitions, consumer);
+    }
+    var headers = runtime_type_headers(demands);
+    if entry_header_owner(program) == owner => require_runtime_header(&headers, entry_header);
+    return {
+        path: body.path,
+        inputs: &&inputs,
+        value_inputs: body.value_inputs,
+        role: .NativeSource,
+        source: program.sources[owner].path,
+        dependencies: [module_artifact(program, owner, false)],
+        runtime_headers: &&headers,
+        root_entry: true,
+        ...
+    };
+}
+
+private const fn test_metadata(program: CheckedProgramView) -> Artifact {
+    var dependencies: Vector<String> = [];
+    var seen = empty_flags(program.sources.length());
+    var asynchronous = false;
+    for scenario in program.tests {
+        if scenario.stage != .Runtime => continue;
+        if scenario.asynchronous => asynchronous = true;
+        let source = scenario.origin.source;
+        if !seen[source] {
+            seen[source] = true;
+            dependencies.push(module_artifact(program, source, false));
+        }
+    }
+    return {
+        path: "carven/test-entry.cpp",
+        role: .NativeSource,
+        dependencies: &&dependencies,
+        runtime_headers: if asynchronous { [
+                "string_view",
+                testing_header,
+                testing_async_header
+            ] } else {
+            ["string_view", testing_header]
+        },
+        root_entry: true,
+        ...
+    };
+}
+
+private const fn implementation(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    source: usize,
+    functions: [usize],
+    kind: EmissionKind
+) -> bool {
+    if has_lifecycle_definitions(program, plan, source) => return true;
+    for index in functions {
+        match program.functions[index].body {
+            .Source(_) | .Native(_) => return true,
+            _ => {},
+        }
+    }
+    for fragment in program.cpp_source_fragments {
+        if fragment.source == source => return true;
+    }
+    return kind == .Tests && runtime_tests(program, source);
+}
+
+private const fn runtime_tests(program: CheckedProgramView, source: usize) -> bool {
+    for scenario in program.tests {
+        if scenario.stage == .Runtime && scenario.origin.source == source => return true;
+    }
+    return false;
+}
+
+// The generated process entry needs the header only for argument conversion,
+// escaped failure display, or async cancellation reporting.
+private const fn entry_header_owner(program: CheckedProgramView) -> usize {
+    match program.entry {
+        .Present(entry) => {
+            let function = program.functions[entry.index];
+            let signature = function_contract(program.callables, function);
+            if !function.parameters.is_empty()
+                || !signature.failures.is_empty()
+                || signature.asynchronous =>
+                return native_owner(program, entry);
+        },
+        .Absent => {},
+    }
+    return program.sources.length();
+}
+
+// Local native bridges can own their compatibility environment while their
+// callers see Carven signatures. A shared layout or a foreign context keeps
+// the original order of the full prefix and the authored headers.
+private const fn shares_runtime_context(contexts: [RuntimeContext], layouts: LayoutPlan) -> bool {
+    for owner in 0..contexts.length() {
+        match contexts[owner] {
+            .Generated => continue,
+            .Shared => return true,
+            .Local => {},
+        }
+        if layouts.shared_contexts[owner] => return true;
+        for source in 0..contexts.length() {
+            if source != owner && layouts.contexts[source][owner] => return true;
+        }
+    }
+    return false;
+}
+
+private const fn declared_runtime_contexts(contexts: [RuntimeContext]) -> bool {
+    for context in contexts {
+        if context == .Shared => return false;
+    }
+    return true;
+}
+
+private const fn without_native_headers(program: CheckedProgramView, selected: [bool]) -> bool {
+    // The emitter includes these directly, separately from the scoped
+    // common types entry and the generated header closure.
+    for index in 0..selected.length() {
+        if selected[index] && !program.native_headers[index].is_empty() => return false;
+    }
+    return true;
+}
+
+private const fn module_functions(
+    plan: TargetPlanView,
+    active_sources: [bool]
+) -> Vector<Vector<usize>> {
+    var functions: Vector<Vector<usize>> = [];
+    for _ in active_sources {
+        functions.push([]);
+    }
+    for index in plan.names.function_order {
+        let owner = plan.units[index];
+        if owner < active_sources.length() && active_sources[owner] => functions[owner].push(index);
+    }
+    return functions;
+}
+
+// This operation ends every borrowed view before Emission takes its program.
+const fn prepare_modules(
+    program: CheckedProgram,
+    inputs: LayoutInputs,
+    kind: EmissionKind,
+    native_roots: bool,
+    local_craft: bool,
+    contexts: [RuntimeContext],
+    owners: [NominalLayout],
+    selected: [usize],
+    retained: [Artifact],
+    native_owner_paths: [String]
+) -> Preparation throw LayoutError {
+    let view = program.view();
+    assert(contexts.length() == view.sources.length(), "every source has a Runtime context");
+    var active_sources = empty_flags(view.sources.length());
+    for source in selected {
+        active_sources[source] = true;
+    }
+    // Layout belongs to the checked signature, even when this request
+    // restores its implementation and adapter from a previous product.
+    let entry_source = match view.entry {
+        .Present(id) => native_owner(view, id),
+        .Absent => view.sources.length(),
+    };
+    let split = entry_source < active_sources.length() && separable_program_entry(view);
+    let separate_entry = split && active_sources[entry_source];
+    let entry = if kind == .Program && !separate_entry { entry_header_owner(view) }
+    else { view.sources.length() };
+    let contracts = view.cpp_providers;
+    let boundaries = provider_boundaries(view);
+    let owned_scopes: Vector<bool> = if native_owner_paths.is_empty() { [] } else {
+        var scopes = empty_flags(view.sources.length());
+        let compatible_leaves = leaf_contracts(view);
+        for source in 0..view.sources.length() {
+            if !compatible_leaves[source]
+                || source == entry
+                || contexts[source] != .Generated
+                || !view.native_headers[source].is_empty() =>
+                continue;
+            for path in native_owner_paths {
+                if path == view.sources[source].path {
+                    scopes[source] = true;
+                    break;
+                }
+            }
+        }
+        for exported in view.cpp_exports {
+            let owner = native_owner(view, exported);
+            if owner < scopes.length() => scopes[owner] = false;
+        }
+        &&scopes
+    };
+    // A non-persistent emission has no placement requirements. Appended
+    // descriptors likewise keep their declaration's implementation unit.
+    var units = Vector<usize>::from_slice(inputs.placements);
+    for index in units.length()..view.functions.length() {
+        units.push(native_owner(view, { index: index }));
+    }
+    let plan = TargetPlan::build(program, boundaries, owned_scopes, &&units);
+    let pools = pool_plan(view, plan.view().constants, plan.view().units);
+    let shared_metadata = shares_enum_metadata(kind, view.entry);
+    let tests = if kind == .Tests { test_names(view) } else { Vector<String> {} };
+    let functions = module_functions(plan.view(), active_sources);
+    // A declaration-only source can still own a frozen backing definition.
+    var backing = empty_flags(view.sources.length());
+    for owner in plan.view().constants.owners {
+        if owner < view.sources.length() => backing[owner] = true;
+    }
+    // Source indices address bodies directly, including during a filtered preview.
+    var bodies = Vector<ModuleBody>::with_capacity(view.sources.length());
+    for source in 0..view.sources.length() {
+        if active_sources[source]
+            && implementation(view, plan.view(), source, functions[source], kind)
+        {
+            bodies.push(
+                &&emit_module(
+                    program,
+                    plan.view(),
+                    tests,
+                    source,
+                    functions[source],
+                    kind,
+                    shared_metadata,
+                    separate_entry
+                )
+            );
+            // Local native imports need their own headers, but the checked
+            // calls still identify each Carven signature this body consumes.
+            bodies[source].local_signatures = contexts[source] != .Shared;
+        } else if active_sources[source] && backing[source] {
+            bodies.push({
+                path: module_artifact(view, source, false),
+                ...
+            });
+        } else {
+            bodies.push({ ... });
+        }
+    }
+
+    var displays: Vector<TypeID> = [];
+    if split => entry_displays(view, &displays);
+    var layouts = plan_layout(
+        view,
+        plan.view(),
+        pools.exposed,
+        inputs,
+        boundaries,
+        contexts,
+        bodies,
+        displays
+    );
+    let ambient_runtime = native_roots || !local_craft || shares_runtime_context(contexts, layouts);
+    select_owners(view, plan.view(), owners, &layouts)?;
+    let explicit_native_entries = native_roots && local_craft;
+    let scoped_native = explicit_native_entries && declared_runtime_contexts(contexts);
+    let definitions = plan_definitions(view, &layouts, plan.view(), bodies, retained);
+    let order = definition_order(
+        view,
+        plan.view(),
+        layouts.shared_records,
+        layouts.shared_enums,
+        layouts.shared_contexts
+    );
+    var local_compatibility = false;
+    for context in contexts {
+        if context != .Generated => local_compatibility = true;
+    }
+    var artifacts: Vector<Artifact> = [];
+    var origins: Vector<Origin> = [];
+    // Provided functions already contribute headers at each emitted reference.
+    var runtime_prefix = Vector<String>::from_slice(runtime_declarations);
+    if ambient_runtime => runtime_prefix.append(runtime_compatibility);
+    artifacts.push({
+        path: runtime_header_path,
+        role: .GeneratedHeader,
+        runtime_headers: &&runtime_prefix,
+        ...
+    });
+    origins.push(.RuntimeHeader);
+    var imports: Vector<String> = [];
+    if scoped_native {
+        var environment = header(runtime_compatibility_path, "", [runtime_header_path]);
+        for source in 0..view.sources.length() {
+            if !layouts.shared_contexts[source] || view.native_headers[source].is_empty() {
+                imports.push("");
+                continue;
+            }
+            let path = f"carven/private/native/{view.sources[source].module}.hpp";
+            imports.push(path);
+            environment.inputs.push(path);
+            artifacts.push(header(path, "", []));
+            origins.push(.NativeImports(source));
+        }
+        artifacts.push(&&environment);
+        origins.push(.NativeContextHeader);
+    } else if local_compatibility || explicit_native_entries {
+        var local = header(runtime_compatibility_path, "", []);
+        if !ambient_runtime => local.runtime_headers.append(runtime_compatibility);
+        artifacts.push(&&local);
+        origins.push(.RuntimeHeader);
+    }
+    var common = header(types_header_path, "", [runtime_header_path]);
+    if scoped_native => common.inputs.push(runtime_compatibility_path);
+    artifacts.push(&&common);
+    origins.push(.SharedHeader);
+    if explicit_native_entries {
+        artifacts.push(header(scoped_types_path, "", [runtime_header_path, types_header_path]));
+        origins.push(.ScopedTypesEntry);
+    }
+    for group in 0..definitions.groups.length() {
+        let owner = definitions.groups[group].owner;
+        if definitions.groups[group].external || !definitions.groups[group].header => continue;
+        var layout = header(
+            definitions.groups[group].path,
+            if owner < view.sources.length() { view.sources[owner].path } else { "" },
+            group_inputs(definitions, group)
+        );
+        layout.provided_types = definitions.groups[group].types;
+        let definition = addressof(definitions.groups[group]);
+        layout.runtime_headers = runtime_type_headers(definition->type_headers);
+        if explicit_native_entries && !definition->api =>
+            native_inputs(&layout, definition->type_headers, definition->native_sources, imports);
+        artifacts.push(&&layout);
+        origins.push(.DefinitionHeader(group));
+    }
+    for source in 0..view.sources.length() {
+        if !active_sources[source] => continue;
+        let consumer = view.sources.length() + 1 + source;
+        var declaration = header(
+            module_artifact(view, source, true),
+            view.sources[source].path,
+            definition_inputs(definitions, consumer)
+        );
+        declaration.runtime_headers = runtime_type_headers(layouts.type_headers[consumer]);
+        if explicit_native_entries => native_inputs(
+            &declaration,
+            layouts.type_headers[consumer],
+            layouts.native_consumers[consumer],
+            imports
+        );
+        artifacts.push(&&declaration);
+        origins.push(.ModuleHeader(source));
+        if has_api(view, source) {
+            var inputs: Vector<String> = [];
+            var runtime_headers: Vector<String> = [];
+            let consumer = if layouts.api_consumers.is_empty() {
+                no_api_consumer
+            } else { layouts.api_consumers[source] };
+            if consumer != no_api_consumer {
+                let layout_headers = definition_inputs(definitions, consumer);
+                // Public definitions are independent of the product's common types header.
+                inputs.append(layout_headers.slice(1, layout_headers.length()));
+                runtime_headers = runtime_type_headers(layouts.type_headers[consumer]);
+            }
+            var api = header(
+                api_path(view.sources[source].module),
+                view.sources[source].path,
+                inputs
+            );
+            api.runtime_headers = &&runtime_headers;
+            let contexts = consumer_contexts(layouts, consumer, view.sources.length());
+            api.headers = native_headers(view, contexts, []);
+            if consumer != no_api_consumer && needs_native_context(layouts.type_headers[consumer]) {
+                require_runtime_header(&api.runtime_headers, "carven/runtime/call/passing.hpp");
+            }
+            artifacts.push(&&api);
+            origins.push(.Api(source));
+        }
+    }
+    for index in 0..contracts.length() {
+        let source = contracts[index].source;
+        if !active_sources[source] => continue;
+        let consumer = layouts.provider_consumers[source];
+        var artifact = header(
+            provider_path(view.sources[source].module),
+            view.sources[source].path,
+            []
+        );
+        if consumer != no_api_consumer {
+            artifact.inputs = definition_inputs(definitions, consumer);
+            artifact.runtime_headers = runtime_type_headers(layouts.type_headers[consumer]);
+            let contexts = consumer_contexts(layouts, consumer, view.sources.length());
+            artifact.headers = native_headers(view, contexts, []);
+        }
+        artifacts.push(&&artifact);
+        origins.push(.Provider(index));
+    }
+    var shared = false;
+    var constant_headers = empty_flags(view.sources.length() + 1);
+    for root in 0..view.constants.roots().length() {
+        if pools.external_roots[root] {
+            constant_headers[plan.view().constants.owners[view.constants.roots()[root].index]] = true;
+        }
+    }
+    for source in 0..constant_headers.length() {
+        if !constant_headers[source] => continue;
+        if source == view.sources.length() {
+            shared = true;
+        }
+        else if !active_sources[source] => continue;
+        let consumer = layouts.constant_consumers[source];
+        var constants = header(
+            constants_artifact(view, source),
+            if source < view.sources.length() { view.sources[source].path } else { "" },
+            definition_inputs(definitions, consumer)
+        );
+        constants.runtime_headers = runtime_type_headers(layouts.type_headers[consumer]);
+        if explicit_native_entries => native_inputs(
+            &constants,
+            layouts.type_headers[consumer],
+            layouts.native_consumers[consumer],
+            imports
+        );
+        artifacts.push(&&constants);
+        origins.push(.ConstantsHeader(source));
+    }
+    var adapter = String {};
+    if kind == .Tests {
+        artifacts.push(test_metadata(view));
+        origins.push(.TestEntry);
+    } else if separate_entry {
+        var body = emit_program_entry(view, plan.view(), displays);
+        var artifact = program_entry_metadata(view, plan.view(), layouts, definitions, body);
+        let consumer = layouts.entry_consumer;
+        if explicit_native_entries && consumer != no_api_consumer => native_inputs(
+            &artifact,
+            layouts.type_headers[consumer],
+            layouts.native_consumers[consumer],
+            imports
+        );
+        adapter = (&&body).text;
+        artifacts.push(&&artifact);
+        origins.push(.ProgramEntry);
+    }
+    for source in 0..bodies.length() {
+        let body = bodies[source];
+        if body.path.is_empty() => continue;
+        var artifact = body_metadata(
+            view,
+            layouts,
+            definitions,
+            plan.view(),
+            body,
+            source,
+            contexts,
+            entry,
+            explicit_native_entries,
+            imports
+        );
+        if kind == .Program {
+            match view.entry {
+                .Absent => { artifact.implementation_digest = implementation_digest(body.text); },
+                .Present(_) => {},
+            }
+        }
+        if !owned_scopes.is_empty()
+            && owned_scopes[source]
+            && !has_lifecycle_definitions(view, plan.view(), source)
+            && archive_leaf(
+                view,
+                artifact,
+                body,
+                layouts,
+                plan.view().constants.owners,
+                pools.external_roots,
+                contexts[source],
+                source,
+                entry
+            )
+            && !runtime_tests(view, source)
+        {
+            let backing = PoolWriter::definitions(view, plan.view(), source);
+            artifact.archive_abi = if backing.is_empty() {
+                implementation_digest(body.text)
+            } else {
+                implementation_digest(f"{body.text.byte_length()}:{body.text}{backing}")
+            };
+        }
+        artifacts.push(&&artifact);
+        origins.push(.Module(source));
+    }
+    if shared {
+        artifacts.push({
+            path: "carven/constants.cpp",
+            role: .NativeSource,
+            source: String {},
+            inputs: constant_inputs(definitions, view.sources.length()),
+            headers: native_headers(view, layouts.shared_contexts, []),
+            runtime_headers: runtime_type_headers(layouts.type_headers[view.sources.length()]),
+            ...
+        });
+        origins.push(.Constants);
+    }
+    var metadata = HashSet<String>::new();
+    for artifact in artifacts {
+        for name in artifact.enum_metadata {
+            let key = name;
+            metadata.insert(&&key);
+        }
+    }
+    for artifact in retained {
+        for name in artifact.enum_metadata {
+            let key = name;
+            metadata.insert(&&key);
+        }
+    }
+    if !metadata.values().is_empty() {
+        artifacts.push({
+            path: enum_metadata_path,
+            role: .NativeSource,
+            inputs: [runtime_header_path],
+            ...
+        });
+        origins.push(.EnumMetadata);
+    }
+    for index in 0..artifacts.length() {
+        if scoped_native {
+            let artifact = addressof(artifacts[index]);
+            let closed = match origins[index] {
+                .RuntimeHeader => artifact->path == runtime_header_path,
+                .SharedHeader
+                    | .ScopedTypesEntry
+                    | .ModuleHeader(_)
+                    | .ConstantsHeader(_) => true,
+                .DefinitionHeader(group) => !definitions.groups[group].api,
+                .Module(source) =>
+                    contexts[source] == .Generated
+                    && !artifact->root_entry
+                    && artifact->provided_headers.is_empty()
+                    && !artifact->inputs.is_empty()
+                    && artifact->inputs[0] == scoped_types_path
+                    && without_native_headers(view, layouts.contexts[source]),
+                _ => false,
+            };
+            artifacts[index].closed_native = closed;
+        }
+        // Neither a guarded compatibility include nor body-dependent constant
+        // headers can prove coverage of an unconditional physical include.
+        artifacts[index].covers_inputs =
+        (!explicit_native_entries || artifacts[index].path != runtime_compatibility_path)
+        && match origins[index] {
+            .RuntimeHeader
+                | .SharedHeader
+                | .DefinitionHeader(_)
+                | .ModuleHeader(_)
+                | .Api(_)
+                | .Provider(_) => true,
+            .NativeContextHeader
+                | .NativeImports(_)
+                | .ScopedTypesEntry
+                | .ConstantsHeader(_)
+                | .Module(_)
+                | .Constants
+                | .EnumMetadata
+                | .ProgramEntry
+                | .TestEntry => false,
+        };
+    }
+    if scoped_native => native_prefixes(view.native_headers, &artifacts, retained, imports);
+    select_includes(&artifacts, retained);
+    return {
+        kind: kind,
+        scoped_native: scoped_native,
+        plan: &&plan,
+        pools: &&pools,
+        layouts: &&layouts,
+        definitions: &&definitions,
+        order: &&order,
+        bodies: &&bodies,
+        adapter: &&adapter,
+        artifacts: &&artifacts,
+        origins: &&origins,
+        enum_metadata: &&metadata,
+    };
+}
+
+const fn empty_flags(count: usize) -> Vector<bool> {
+    var result: Vector<bool> = [];
+    for _ in 0..count {
+        result.push(false);
+    }
+    return result;
+}
+
+private const fn constant_inputs(definitions: DefinitionPlan, source: usize) -> Vector<String> {
+    var inputs = definition_inputs(definitions, source);
+    inputs.push("carven/constants.hpp");
+    return inputs;
+}

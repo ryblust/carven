@@ -337,12 +337,16 @@
           "name": "constant.language.carven"
         },
         {
-          "match": "\\b(?:as|async|await|break|cancel|class|catch|const|continue|else|enum|export|fn|for|if|import|in|is|let|match|private|rethrow|return|struct|test|throw|try|using|var|while)\\b",
+          "match": "\\b(?:as|async|await|break|class|catch|const|continue|else|enum|export|fn|for|if|import|in|is|let|match|private|rethrow|return|struct|test|throw|try|using|var|while)\\b",
           "name": "keyword.control.carven"
         },
         {
           "match": "\\b(?:bool|str|String|[iu](?:8|16|32|64|size)|f32|f64)\\b",
           "name": "support.type.carven"
+        },
+        {
+          "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?=(?:<[A-Za-z_][A-Za-z0-9_ \\t,:.&\\[\\]]*>)?[ \\t]*\\()",
+          "name": "entity.name.function.carven"
         },
         {
           "match": "[A-Za-z_][A-Za-z0-9_]*",

@@ -1,0 +1,536 @@
+import .canonical using { CallableShape, CppName, CppQuery, EnumProfile, RecordOrigin, TypeID }
+import frontend.parsing.tree using {
+    ExprID,
+    GenericParameterKind,
+    OptionalExpr,
+    ParameterAccess,
+    RecordKind,
+}
+import semantic.program.model using { CallableID, DeclID }
+import source.text using Span;
+import std::collections using Lookup;
+
+struct TypeUseID {
+    index: usize,
+}
+
+struct BoundTypeID {
+    index: usize,
+}
+
+enum TypeRef {
+    Concrete(TypeID),
+    Bound(BoundTypeID),
+}
+
+enum Proof {
+    Yes,
+    No,
+    Pending,
+}
+
+const fn proof_and(left: Proof, right: Proof) -> Proof {
+    if left == .No || right == .No => return .No;
+    return if left == .Pending || right == .Pending { .Pending } else { .Yes };
+}
+
+struct TypeParameter {
+    owner: DeclID,
+    index: usize,
+}
+
+enum TypeDemand {
+    Identity,
+    Layout,
+}
+
+struct FailureSetID {
+    index: usize,
+}
+
+// A callable already owns the identity of its failure product. Only literal
+// contributions, unions and exclusions need a separately owned recipe.
+enum FailureRef {
+    Recipe(FailureSetID),
+    Callable(CallableID),
+}
+
+enum FailureDemand {
+    Current,
+    Closed,
+}
+
+enum FailureAtom {
+    Type(TypeRef),
+    Parameter(TypeParameter),
+    Callable(CallableID),
+}
+
+struct FailureTerm {
+    atom: FailureAtom,
+    excluded: Vector<TypeRef>,
+}
+
+struct FailureSet {
+    terms: Vector<FailureTerm>,
+}
+
+struct FailureTermView {
+    atom: FailureAtom,
+    excluded: [TypeRef],
+}
+
+enum FailureTermsView {
+    Recipe([FailureTerm]),
+    Callable(CallableID),
+}
+
+const fn failure_terms(forms: TypeFormView, reference: FailureRef) -> FailureTermsView =>
+    match reference {
+        .Recipe(id) => .Recipe(forms.failure_sets[id.index].terms),
+        .Callable(callable) => .Callable(callable),
+    };
+
+const fn failure_term_count(terms: FailureTermsView) -> usize =>
+    match terms {
+        .Recipe(values) => values.length(),
+        .Callable(_) => 1,
+    };
+
+const fn failure_term(terms: FailureTermsView, index: usize) -> FailureTermView =>
+    match terms {
+        .Recipe(values) => {
+            atom: values[index].atom,
+            excluded: values[index].excluded,
+        },
+        .Callable(callable) => {
+            assert(index == 0, "a direct callable contributes one failure term");
+            FailureTermView {
+                atom: .Callable(callable),
+                excluded: []
+            }
+        },
+    };
+
+const fn same_failure_ref(left: FailureRef, right: FailureRef) -> bool =>
+    match (left, right) {
+        (.Recipe(first), .Recipe(second)) => first.index == second.index,
+        (.Callable(first), .Callable(second)) => first.index == second.index,
+        _ => false,
+    };
+
+enum ArgumentRef {
+    Type(TypeRef),
+    Failures(FailureRef),
+}
+
+enum ExtentEnvironment {
+    Module,
+    Signature,
+    Body,
+}
+
+// Declaration positions are stable within one verified source document.
+struct ExtentBinding {
+    environment: ExtentEnvironment,
+    owner: u32,
+    span: Span,
+}
+
+struct ObservedExtent {
+    editable_body: Span,
+    binding: ExtentBinding,
+    count: usize,
+}
+
+const fn same_extent_binding(left: ExtentBinding, right: ExtentBinding) -> bool =>
+    left.environment == right.environment
+    && left.owner == right.owner
+    && left.span.start == right.span.start
+    && left.span.end == right.span.end;
+
+const fn observed_count(facts: [ObservedExtent], binding: ExtentBinding) -> Lookup<usize> {
+    for fact in facts {
+        if same_extent_binding(fact.binding, binding) => return .Found(fact.count);
+    }
+    return .Missing;
+}
+
+struct ExtentSource {
+    module: usize,
+    expression: ExprID,
+}
+
+enum ArrayExtent {
+    Known(usize),
+    Source(ExtentSource),
+}
+
+struct EnumMembers {
+    profile: EnumProfile<TypeRef>,
+    cases: Vector<Vector<TypeRef>>,
+}
+
+enum ApplicationMembers {
+    Unprepared,
+    Record(Vector<TypeRef>),
+    Enum(EnumMembers),
+}
+
+struct TypeApplication {
+    definition: DeclID,
+    arguments: Vector<ArgumentRef>,
+    members: ApplicationMembers,
+}
+
+enum BoundKind {
+    Parameter(TypeParameter),
+    Apply(TypeApplication),
+    Pointer(TypeRef, ParameterAccess),
+    Slice(TypeRef),
+    Array(TypeRef, ArrayExtent),
+    // Unit is concrete; bound tuple constructors retain at least one element.
+    Tuple(Vector<TypeRef>),
+    Cpp(CppName<TypeRef>),
+    CppQuery(CppQuery<TypeRef>),
+    Callable(CallableShape<TypeRef, FailureRef>),
+}
+
+struct BoundType {
+    kind: BoundKind,
+    // Local expansion alone does not complete recursive member prerequisites.
+    // The member owner publishes this only after the reachable graph is formed.
+    members_complete: bool,
+}
+
+enum TypeResolution {
+    Unresolved,
+    Resolved(TypeID),
+}
+
+// Source uses retain their recipe and origin independently of derived results.
+struct TypeUse {
+    type: TypeRef,
+    module: usize,
+    span: Span,
+    resolved: TypeResolution,
+    conditional: bool,
+}
+
+enum TypeBinding {
+    Unbound,
+    Bound(TypeUseID),
+    FailureParameter(TypeParameter),
+    RecordQualifier(DeclID),
+}
+
+struct TypeParameterContract {
+    name: String,
+    kind: GenericParameterKind,
+    predicates: Vector<DeclID>,
+    span: Span,
+}
+
+struct FieldForm {
+    name: String,
+    type: TypeUseID,
+    span: Span,
+}
+
+struct CaseForm {
+    name: String,
+    name_span: Span,
+    payload: Vector<TypeUseID>,
+    initializer: OptionalExpr,
+}
+
+struct EnumForm {
+    profile: EnumProfile<TypeUseID>,
+    cases: Vector<CaseForm>,
+    has_initializers: bool,
+}
+
+enum NominalInput {
+    Record(usize, usize),
+    Enum(usize, usize),
+}
+
+enum NominalBody {
+    Unbound(NominalInput),
+    Record(RecordKind, Vector<FieldForm>),
+    Enum(EnumForm),
+}
+
+struct NominalDefinition {
+    declaration: DeclID,
+    body: NominalBody,
+    origin: RecordOrigin,
+    extents: Vector<ExtentSource>,
+}
+
+enum NominalState {
+    Reserved,
+    Forming,
+    Ready,
+}
+
+struct NominalInstance {
+    application: BoundTypeID,
+    value_type: TypeID,
+    state: NominalState,
+    module: usize,
+    span: Span,
+}
+
+enum UseSite {
+    Layout,
+    Explicit,
+    Conditional(Span),
+}
+
+struct Validation {
+    site: UseSite,
+    definition: DeclID,
+    argument: TypeRef,
+    predicate: bool,
+    module: usize,
+    span: Span,
+}
+
+struct TypeForms {
+    predicates: bool,
+    blocks: Vector<Vector<DeclID>>,
+    checks: Vector<Validation>,
+    parameters: Vector<Vector<TypeParameterContract>>,
+    nodes: Vector<BoundType>,
+    pending_applications: Vector<BoundTypeID>,
+    bound_hashes: Vector<u64>,
+    bound_buckets: Vector<Vector<usize>>,
+    failure_sets: Vector<FailureSet>,
+    failure_hashes: Vector<u64>,
+    failure_buckets: Vector<Vector<usize>>,
+    uses: Vector<TypeUse>,
+    definitions: Vector<NominalDefinition>,
+    // Source occurrences reachable from published nominal declaration recipes.
+    declared_extents: Vector<ExtentSource>,
+    instances: Vector<NominalInstance>,
+    instance_rows: Vector<usize>,
+    application_rows: Vector<usize>,
+}
+
+struct TypeFormView {
+    parameters: [Vector<TypeParameterContract>],
+    nodes: [BoundType],
+    bound_hashes: [u64],
+    bound_buckets: [Vector<usize>],
+    failure_sets: [FailureSet],
+    failure_hashes: [u64],
+    failure_buckets: [Vector<usize>],
+    uses: [TypeUse],
+    definitions: [NominalDefinition],
+    declared_extents: [ExtentSource],
+    instances: [NominalInstance],
+    instance_rows: [usize],
+    application_rows: [usize],
+}
+
+const fn type_form_view(forms: TypeForms) -> TypeFormView => {
+    parameters: forms.parameters,
+    nodes: forms.nodes,
+    bound_hashes: forms.bound_hashes,
+    bound_buckets: forms.bound_buckets,
+    failure_sets: forms.failure_sets,
+    failure_hashes: forms.failure_hashes,
+    failure_buckets: forms.failure_buckets,
+    uses: forms.uses,
+    definitions: forms.definitions,
+    declared_extents: forms.declared_extents,
+    instances: forms.instances,
+    instance_rows: forms.instance_rows,
+    application_rows: forms.application_rows,
+};
+
+// Nominal definitions append in declaration order, including local closure types.
+const fn definition_row(definitions: [NominalDefinition], declaration: DeclID) -> usize {
+    var first = 0usize;
+    var end = definitions.length();
+    while first < end {
+        let middle = first + (end - first) / 2;
+        let id = definitions[middle].declaration.index;
+        if id == declaration.index => return middle;
+        if id < declaration.index => first = middle + 1;
+        else => end = middle;
+    }
+    return definitions.length();
+}
+
+const fn constrain(
+    &forms: TypeForms,
+    owner: DeclID,
+    arguments: [ArgumentRef],
+    module: usize,
+    span: Span
+) {
+    if !forms.predicates || owner.index >= forms.parameters.length() => return;
+    for i in 0..forms.parameters[owner.index].length() {
+        if i >= arguments.length() || forms.parameters[owner.index][i].predicates.is_empty() =>
+            continue;
+        match arguments[i] {
+            .Type(argument) => {
+                for test_id in forms.parameters[owner.index][i].predicates {
+                    forms.checks.push({
+                        site: .Explicit,
+                        definition: test_id,
+                        argument: argument,
+                        predicate: true,
+                        module: module,
+                        span: span
+                    });
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+const fn constrain_type(
+    &forms: TypeForms,
+    type: TypeRef,
+    module: usize,
+    span: Span,
+    instance: bool
+) {
+    if forms.blocks.is_empty() && (!instance || !forms.predicates) => return;
+    match type {
+        .Bound(id) => {
+            match forms.nodes[id.index].kind {
+                .Apply(item) => {
+                    let owner = item.definition;
+                    if instance && forms.predicates && owner.index < forms.parameters.length() {
+                        for parameter in forms.parameters[owner.index] {
+                            if parameter.predicates.is_empty() => continue;
+                            let arguments = item.arguments;
+                            constrain(&forms, owner, arguments, module, span);
+                            break;
+                        }
+                    }
+                    if owner.index < forms.blocks.length() {
+                        for block in forms.blocks[owner.index] {
+                            forms.checks.push({
+                                site: if instance { .Layout } else { .Explicit },
+                                definition: block,
+                                argument: type,
+                                predicate: false,
+                                module: module,
+                                span: span
+                            });
+                        }
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+}
+
+private const absent_instance = ~0usize;
+
+const fn reserve_instance(&forms: TypeForms, &&instance: NominalInstance) {
+    let type = instance.value_type.index;
+    while forms.instance_rows.length() <= type {
+        forms.instance_rows.push(absent_instance);
+    }
+    // An existing concrete identity keeps its first application.
+    if forms.instance_rows[type] == absent_instance {
+        forms.instance_rows[type] = forms.instances.length();
+    }
+    let application = instance.application.index;
+    while forms.application_rows.length() <= application {
+        forms.application_rows.push(absent_instance);
+    }
+    assert(
+        forms.application_rows[application] == absent_instance,
+        "an application is reserved once"
+    );
+    forms.application_rows[application] = forms.instances.length();
+    forms.instances.push(&&instance);
+}
+
+const fn application_row(forms: TypeFormView, application: BoundTypeID) -> usize {
+    if application.index < forms.application_rows.length() {
+        let row = forms.application_rows[application.index];
+        if row != absent_instance => return row;
+    }
+    return forms.instances.length();
+}
+
+// Reservation makes identity available before the layout reaches Ready.
+const fn nominal_instance(forms: TypeFormView, type: TypeID) -> ptr<NominalInstance> {
+    if type.index >= forms.instance_rows.length() => return nullptr;
+    let row = forms.instance_rows[type.index];
+    if row == absent_instance => return nullptr;
+    return addressof(forms.instances[row]);
+}
+
+const fn generic_parameters(forms: TypeFormView, owner: DeclID) -> [TypeParameterContract] {
+    assert(
+        owner.index < forms.parameters.length(),
+        "generic contracts share the declaration domain"
+    );
+    return forms.parameters[owner.index];
+}
+
+const fn type_forms() -> TypeForms => {
+    failure_sets: [{}],
+    failure_hashes: [0],
+    failure_buckets: [[0], [], [], [], [], [], [], []],
+    ...
+};
+
+test "Type forms: lookup preserves the first reserved instance" {
+    var forms = type_forms();
+    let type = TypeID { index: 6 };
+    check(nominal_instance(type_form_view(forms), type) == nullptr);
+    reserve_instance(
+        &forms,
+        {
+            value_type: type,
+            application: { index: 2 },
+            state: .Reserved,
+            ...
+        }
+    );
+    check(nominal_instance(type_form_view(forms), { index: 4 }) == nullptr);
+    let reserved = nominal_instance(type_form_view(forms), type);
+    require(reserved != nullptr);
+    check(reserved->state == .Reserved);
+
+    forms.instances[0].state = .Forming;
+    reserve_instance(
+        &forms,
+        {
+            value_type: type,
+            application: { index: 3 },
+            state: .Reserved,
+            ...
+        }
+    );
+    let forming = nominal_instance(type_form_view(forms), type);
+    require(forming != nullptr);
+    check(forming->application.index == 2);
+    check(forming->state == .Forming);
+
+    forms.instances[0].state = .Ready;
+    let applications = type_form_view(forms);
+    let requested: [BoundTypeID; 2] = [{ index: 2 }, { index: 3 }];
+    for application in requested {
+        let row = application_row(applications, application);
+        require(row < applications.instances.length());
+        check(applications.instances[row].application.index == application.index);
+    }
+    check(application_row(applications, { index: 4 }) == applications.instances.length());
+    let ready = nominal_instance(applications, type);
+    require(ready != nullptr);
+    check(ready->state == .Ready);
+}

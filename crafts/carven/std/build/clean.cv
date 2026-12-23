@@ -1,0 +1,124 @@
+import .artifacts using {
+    artifact_paths,
+    clean_prefix_cache,
+    clean_production_cache,
+    clean_product,
+    digest_name,
+    product_name
+}
+import .command using ProfileSelection;
+import .layout using product_layout;
+import .lock using { claim_build, clean_root, release_build }
+import .platform using { canonical, file_error }
+import std::build using { BuildError, BuildPlan, BuildProfile }
+import std::collections using { HashSet, Lookup }
+import std::fs using { FileError, FileLock, filename, join }
+
+const run_cache = "build/run";
+
+private const fn profiles(selection: ProfileSelection) -> Vector<BuildProfile> =>
+    match selection {
+        .Project => [.Debug, .Release],
+        .Override(profile) => [profile],
+    };
+
+private const fn clean_projects(
+    output: str,
+    project: str,
+    selection: ProfileSelection
+) throw FileError + BuildError {
+    for profile in profiles(selection) {
+        let scope = product_layout(output, profile, "").scope;
+        var names = HashSet<String>::new();
+        for directory in ["generated", "state"] {
+            for path in artifact_paths(join(scope, directory))? {
+                let name = filename(path);
+                if product_name(name) => names.insert(&&name);
+            }
+        }
+        for name in names.values() {
+            clean_product(product_layout(output, profile, name), project, "")?;
+        }
+        clean_prefix_cache(scope, project)?;
+        clean_production_cache(scope, project)?;
+    }
+}
+
+private const fn clean_runs(
+    output: str,
+    project: str,
+    selection: ProfileSelection
+) throw FileError + BuildError {
+    for directory in artifact_paths(output)? {
+        let key = filename(directory);
+        if !digest_name(key, "", "", 32) => continue;
+        for profile in profiles(selection) {
+            clean_product(product_layout(directory, profile, "program"), project, key)?;
+        }
+    }
+}
+
+// Clean standalone runs owned by the current directory. `Project` selects both profiles.
+export const fn clean_standalone(profile: ProfileSelection) throw BuildError {
+    let output = clean_root(run_cache)?;
+    let project = canonical(".")?;
+    let lock = claim_build(output, true)?;
+    try {
+        match lock {
+            .Found(_) => clean_runs(output, project, profile)?,
+            .Missing => {},
+        }
+    } catch {
+        FileError(error) => {
+            release_build(lock)?;
+            throw file_error(error);
+        },
+        BuildError(_) => {
+            release_build(lock)?;
+            rethrow;
+        },
+    }
+    release_build(lock)?;
+}
+
+const fn clean_project(plan: BuildPlan, profile: ProfileSelection) throw BuildError {
+    let output = clean_root(
+        if plan.build_directory.is_empty() { "build" } else {
+            plan.build_directory.as_str()
+        }
+    )?;
+    let project = canonical(".")?;
+    let runs = clean_root(run_cache)?;
+    let lock = claim_build(output, true)?;
+    let run_lock: Lookup<FileLock> = if runs == output {
+        .Missing
+    } else {
+        claim_build(runs, true)?
+    };
+    try {
+        match lock {
+            .Found(_) => {
+                clean_projects(output, project, profile)?;
+                if runs == output => clean_runs(runs, project, profile)?;
+            },
+            .Missing => {},
+        }
+        match run_lock {
+            .Found(_) => clean_runs(runs, project, profile)?,
+            .Missing => {},
+        }
+    } catch {
+        FileError(error) => {
+            release_build(run_lock)?;
+            release_build(lock)?;
+            throw file_error(error);
+        },
+        BuildError(_) => {
+            release_build(run_lock)?;
+            release_build(lock)?;
+            rethrow;
+        },
+    }
+    release_build(run_lock)?;
+    release_build(lock)?;
+}

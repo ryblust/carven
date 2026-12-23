@@ -1,0 +1,1151 @@
+import frontend.parsing.tree using ParameterAccess;
+import semantic.program.model using ParameterContract;
+import std::ascii using { is_alpha, is_digit }
+import std::collections using Lookup;
+import std::meta using { active_case, meta }
+import std::order using lexical_less;
+
+struct TypeID {
+    index: usize,
+}
+
+enum EnumProfile<T> {
+    Numeric(T),
+    Payload,
+}
+
+struct NumericEnum {
+    underlying: TypeID,
+    // Cases stay in declaration order. Each value uses the underlying integer's bit width.
+    values: Vector<u64>,
+}
+
+enum TypeArgument {
+    Type(TypeID),
+    Failures(Vector<TypeID>),
+}
+
+struct NamePart {
+    name: String,
+    arguments: Vector<TypeArgument>,
+}
+
+enum CppScope {
+    Global,
+    Module(usize),
+}
+
+struct CppPart<T> {
+    name: String,
+    arguments: Vector<T>,
+}
+
+struct CppName<T> {
+    scope: CppScope,
+    parts: Vector<CppPart<T>>,
+}
+
+// The compiler-known C string uses the C++ ABI of const char*.
+private const c_string_cpp_path: [str] = ["carven", "runtime", "detail", "CString"];
+
+const fn c_string_name() -> CppName<TypeID> {
+    var name = CppName<TypeID> {
+        scope: .Global,
+        ...
+    };
+    for component in c_string_cpp_path {
+        name.parts.push({
+            name: component,
+            ...
+        });
+    }
+    return name;
+}
+
+const fn is_c_string_name<T>(name: CppName<T>) -> bool {
+    match name.scope {
+        .Global => {},
+        .Module(_) => return false,
+    }
+    if name.parts.length() != c_string_cpp_path.length() => return false;
+    for index in 0..c_string_cpp_path.length() {
+        if name.parts[index].name != c_string_cpp_path[index]
+            || !name.parts[index].arguments.is_empty() =>
+            return false;
+    }
+    return true;
+}
+
+const fn c_string_type(kind: TypeKind) -> bool =>
+    match kind {
+        .CppNamed(name) => is_c_string_name(name),
+        _ => false,
+    };
+
+enum ProvidedFunction {
+    ReadInput,
+    CancelPoint,
+    MonotonicNow,
+    WaitUntil,
+    YieldOnce,
+    Checkpoint,
+    CancelRequested,
+}
+
+enum AsyncBuiltin {
+    WaitReady,
+    Close,
+    WhenAll,
+    WhenAny,
+    FirstSuccessful,
+    Timeout,
+    Cancel,
+}
+
+enum AsyncCompositionPolicy {
+    WhenAll,
+    WhenAny,
+    FirstSuccessful,
+}
+
+enum CppOperation<N> {
+    Name(N),
+    Call(N),
+    Invoke,
+    Member(String),
+    Method(String),
+    Construct(N),
+    Index,
+}
+
+struct CppOperand<T> {
+    value_type: T,
+    access: ParameterAccess,
+}
+
+struct CppQuery<T> {
+    operation: CppOperation<CppName<T>>,
+    operands: Vector<CppOperand<T>>,
+}
+
+const fn cpp_projection<N>(operation: CppOperation<N>) -> bool =>
+    match operation {
+        .Member(_) | .Index => true,
+        _ => false,
+    };
+
+const fn factory_operation<N>(operation: CppOperation<N>) -> bool =>
+    match operation {
+        .Call(_) | .Invoke | .Method(_) | .Construct(_) => true,
+        .Name(_) | .Member(_) | .Index => false,
+    };
+
+enum CastKind {
+    Explicit,
+    Contextual,
+    FloatToInteger,
+}
+
+// Sorted for keyword lookup while validating and spelling native names.
+private const cpp_keywords: [str] = [
+    "alignas",
+    "alignof",
+    "and",
+    "and_eq",
+    "asm",
+    "auto",
+    "bitand",
+    "bitor",
+    "bool",
+    "break",
+    "case",
+    "catch",
+    "char",
+    "char16_t",
+    "char32_t",
+    "char8_t",
+    "class",
+    "co_await",
+    "co_return",
+    "co_yield",
+    "compl",
+    "concept",
+    "const",
+    "const_cast",
+    "consteval",
+    "constexpr",
+    "constinit",
+    "continue",
+    "decltype",
+    "default",
+    "delete",
+    "do",
+    "double",
+    "dynamic_cast",
+    "else",
+    "enum",
+    "explicit",
+    "export",
+    "extern",
+    "false",
+    "float",
+    "for",
+    "friend",
+    "goto",
+    "if",
+    "import",
+    "inline",
+    "int",
+    "long",
+    "module",
+    "mutable",
+    "namespace",
+    "new",
+    "noexcept",
+    "not",
+    "not_eq",
+    "nullptr",
+    "operator",
+    "or",
+    "or_eq",
+    "private",
+    "protected",
+    "public",
+    "register",
+    "reinterpret_cast",
+    "requires",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "static_assert",
+    "static_cast",
+    "struct",
+    "switch",
+    "template",
+    "this",
+    "thread_local",
+    "throw",
+    "true",
+    "try",
+    "typedef",
+    "typeid",
+    "typename",
+    "union",
+    "unsigned",
+    "using",
+    "virtual",
+    "void",
+    "volatile",
+    "wchar_t",
+    "while",
+    "xor",
+    "xor_eq",
+];
+
+const fn valid_cpp_identifier(name: str) -> bool {
+    if name.is_empty() => return false;
+    var index = 0usize;
+    for byte in name.bytes {
+        let letter = is_alpha(byte);
+        if !letter && byte != 0x5f && !(index != 0 && is_digit(byte)) {
+            return false;
+        }
+        index += 1;
+    }
+    var first = 0usize;
+    var end = cpp_keywords.length();
+    while first < end {
+        let middle = first + (end - first) / 2;
+        let keyword = cpp_keywords[middle];
+        if name == keyword => return false;
+        if lexical_less(name, keyword) => end = middle;
+        else => first = middle + 1;
+    }
+    return true;
+}
+
+const fn same_cpp_name(left: CppName<TypeID>, right: CppName<TypeID>) -> bool {
+    let same_scope = match left.scope {
+        .Global => match right.scope {
+            .Global => true,
+            _ => false,
+        },
+        .Module(index) => match right.scope {
+            .Module(other) => index == other,
+            _ => false,
+        },
+    };
+    if !same_scope || left.parts.length() != right.parts.length() => return false;
+    for index in 0..left.parts.length() {
+        if left.parts[index].name != right.parts[index].name
+            || left.parts[index].arguments.length() != right.parts[index].arguments.length()
+        {
+            return false;
+        }
+        for argument in 0..left.parts[index].arguments.length() {
+            if !same_type(
+                left.parts[index].arguments[argument],
+                right.parts[index].arguments[argument]
+            ) =>
+                return false;
+        }
+    }
+    return true;
+}
+
+private const fn same_cpp_operation(
+    left: CppOperation<CppName<TypeID>>,
+    right: CppOperation<CppName<TypeID>>
+) -> bool =>
+    match left {
+        .Name(name) => match right {
+            .Name(other) => same_cpp_name(name, other),
+            _ => false,
+        },
+        .Call(name) => match right {
+            .Call(other) => same_cpp_name(name, other),
+            _ => false,
+        },
+        .Index => match right {
+            .Index => true,
+            _ => false,
+        },
+        .Invoke => match right {
+            .Invoke => true,
+            _ => false,
+        },
+        .Member(name) => match right {
+            .Member(other) => name == other,
+            _ => false,
+        },
+        .Method(name) => match right {
+            .Method(other) => name == other,
+            _ => false,
+        },
+        .Construct(name) => match right {
+            .Construct(other) => same_cpp_name(name, other),
+            _ => false,
+        },
+    };
+
+const fn same_cpp_query(left: CppQuery<TypeID>, right: CppQuery<TypeID>) -> bool {
+    if !same_cpp_operation(left.operation, right.operation)
+        || left.operands.length() != right.operands.length() =>
+        return false;
+    for index in 0..left.operands.length() {
+        if !same_type(left.operands[index].value_type, right.operands[index].value_type)
+            || left.operands[index].access != right.operands[index].access =>
+            return false;
+    }
+    return true;
+}
+
+enum BuiltinType {
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    Usize,
+    F64,
+    Bool,
+    Char,
+    Void,
+    Str,
+    StrCharsView,
+    String,
+    U8x16,
+    Mask16,
+    U8x32,
+    Mask32,
+    F32,
+    F32x4,
+    F32x8,
+    Mask4,
+    Mask8,
+    Isize,
+}
+
+struct IntegerInfo {
+    kind: BuiltinType,
+    name: str,
+    width: usize,
+    signed: bool,
+}
+
+private const fn native_width() -> usize {
+    var remaining = ~0usize;
+    var width = 0usize;
+    while remaining != 0 {
+        width += 1;
+        remaining = remaining >> 1;
+    }
+    return width;
+}
+
+struct BuiltinInfo {
+    kind: BuiltinType,
+    name: str,
+    tag: u8,
+    width: usize,
+    signed: bool,
+    category: str,
+}
+
+private const fn integer_builtin(
+    kind: BuiltinType,
+    name: str,
+    tag: u8,
+    width: usize,
+    signed: bool
+) -> BuiltinInfo => {
+    kind,
+    name,
+    tag,
+    width,
+    signed,
+    if signed { "SignedInteger" } else { "UnsignedInteger" }
+};
+
+// Row order is the catalog layout. Archive tags survive changes to that
+// layout and to enum declaration order. Only source-visible types have names.
+private const builtins: [BuiltinInfo] = [
+    integer_builtin(.I8, "i8", 0, 8, true),
+    integer_builtin(.I16, "i16", 1, 16, true),
+    integer_builtin(.I32, "i32", 2, 32, true),
+    integer_builtin(.I64, "i64", 3, 64, true),
+    integer_builtin(.U8, "u8", 4, 8, false),
+    integer_builtin(.U16, "u16", 5, 16, false),
+    integer_builtin(.U32, "u32", 6, 32, false),
+    integer_builtin(.U64, "u64", 7, 64, false),
+    integer_builtin(.Usize, "usize", 8, native_width(), false),
+    integer_builtin(.Isize, "isize", 25, native_width(), true),
+    { .Bool, "bool", 10, 0, false, "Bool" },
+    { .F64, "f64", 9, 0, false, "Float" },
+    { .Char, "char", 11, 0, false, "Char" },
+    { .Void, "void", 12, 0, false, "Void" },
+    { .Str, "str", 13, 0, false, "Str" },
+    { .StrCharsView, "", 14, 0, false, "Chars" },
+    { .String, "String", 15, 0, false, "String" },
+    { .U8x16, "u8x16", 16, 0, false, "Simd" },
+    { .Mask16, "mask16", 17, 0, false, "Mask" },
+    { .U8x32, "u8x32", 18, 0, false, "Simd" },
+    { .Mask32, "mask32", 19, 0, false, "Mask" },
+    { .F32, "f32", 20, 0, false, "Float" },
+    { .F32x4, "f32x4", 21, 0, false, "Simd" },
+    { .F32x8, "f32x8", 22, 0, false, "Simd" },
+    { .Mask4, "mask4", 23, 0, false, "Mask" },
+    { .Mask8, "mask8", 24, 0, false, "Mask" },
+];
+
+const fn builtin_types() -> [BuiltinInfo] => builtins;
+
+private const builtin_count = meta<BuiltinType>().cases.length();
+
+private const fn builtin_rows() -> [u8; builtin_count] {
+    assert(builtins.length() == builtin_count && builtin_count < 256);
+    var rows = [255u8; builtin_count];
+    for i in 0..builtins.length() {
+        let index = active_case(builtins[i].kind).index;
+        assert(rows[index] == 255, "duplicate builtin type");
+        rows[index] = i as u8;
+    }
+    return rows;
+}
+
+private const fn archive_rows() -> [u8; 256] {
+    var rows = [255u8; 256];
+    for i in 0..builtins.length() {
+        let tag = builtins[i].tag as usize;
+        assert(rows[tag] == 255, "duplicate builtin archive tag");
+        rows[tag] = i as u8;
+    }
+    return rows;
+}
+
+private const by_kind = builtin_rows();
+private const by_tag = archive_rows();
+
+private const fn builtin_row(kind: BuiltinType) -> usize =>
+    by_kind[active_case(kind).index] as usize;
+
+// Full catalogs start with the registry. Compact and projected views can
+// have different positions, so the entry at the proposed slot must agree.
+const fn builtin_id(types: [Type], kind: BuiltinType) -> TypeID {
+    let slot = builtin_row(kind);
+    if slot < types.length() {
+        match types[slot].kind {
+            .Builtin(value) if value == kind => return { index: slot },
+            _ => {},
+        }
+    }
+    for index in 0..types.length() {
+        match types[index].kind {
+            .Builtin(value) if value == kind => return { index: index },
+            _ => {},
+        }
+    }
+    assert(false, "a builtin type must be registered");
+}
+
+const fn builtin_name(kind: BuiltinType) -> str => builtins[builtin_row(kind)].name;
+
+const fn builtin_category(kind: BuiltinType) -> str => builtins[builtin_row(kind)].category;
+
+const fn builtin_tag(kind: BuiltinType) -> u8 => builtins[builtin_row(kind)].tag;
+
+const fn archived_builtin(tag: u8) -> Lookup<BuiltinType> {
+    let row = by_tag[tag as usize];
+    return if row == 255 { .Missing } else { .Found(builtins[row as usize].kind) };
+}
+
+const fn integer_info(kind: BuiltinType) -> IntegerInfo {
+    let info = builtins[builtin_row(kind)];
+    return { kind, if info.width == 0 { "" } else { info.name }, info.width, info.signed };
+}
+
+struct CallableShape<T, F> {
+    parameters: Vector<ParameterContract<T>>,
+    result: T,
+    failures: F,
+}
+
+enum RecordOrigin {
+    Declared,
+    Closure,
+    ClosureWithWriteCapture,
+}
+
+enum TypeKind {
+    Builtin(BuiltinType),
+    Operation(TypeID, Vector<TypeID>),
+    Pointer(TypeID, ParameterAccess),
+    Vector(TypeID),
+    Range(TypeID),
+    Slice(TypeID),
+    Array(TypeID, usize),
+    Tuple(Vector<TypeID>),
+    Record(usize),
+    Enum(usize),
+    CppNamed(CppName<TypeID>),
+    CppQuery(CppQuery<TypeID>),
+    Callable(CallableShape<TypeID, Vector<TypeID>>),
+}
+
+const fn aggregate_display(kind: TypeKind) -> bool =>
+    match kind {
+        .Array(_, _) | .Tuple(_) | .Record(_) | .Enum(_) | .Vector(_) | .Slice(_) | .Range(_) =>
+            true,
+        _ => false,
+    };
+
+const fn is_cpp(kind: TypeKind) -> bool =>
+    match kind {
+        .CppNamed(_) | .CppQuery(_) => true,
+        _ => false,
+    };
+
+struct Type {
+    kind: TypeKind,
+}
+
+enum UnaryOperation {
+    Negate,
+    Not,
+    BitNot,
+}
+
+enum BinaryOperation {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    And,
+    Or,
+    BitAnd,
+    BitOr,
+    BitXor,
+    ShiftLeft,
+    ShiftRight,
+}
+
+const fn is_comparison(operation: BinaryOperation) -> bool =>
+    match operation {
+        .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual => true,
+        _ => false,
+    };
+
+enum AssignmentOperation {
+    Set,
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+    BitAnd,
+    BitOr,
+    BitXor,
+    ShiftLeft,
+    ShiftRight,
+}
+
+const fn assignment_binary(operation: AssignmentOperation) -> BinaryOperation =>
+    match operation {
+        .Add => .Add,
+        .Subtract => .Subtract,
+        .Multiply => .Multiply,
+        .Divide => .Divide,
+        .Remainder => .Remainder,
+        .BitAnd => .BitAnd,
+        .BitOr => .BitOr,
+        .BitXor => .BitXor,
+        .ShiftLeft => .ShiftLeft,
+        .ShiftRight => .ShiftRight,
+        .Set => {
+            assert(false, "simple assignment is not a binary operation");
+        },
+    };
+
+struct SimdLayout {
+    vector: BuiltinType,
+    mask: BuiltinType,
+    element: BuiltinType,
+    bits: BuiltinType,
+    lanes: usize,
+}
+
+enum SimdLayoutResult {
+    Absent,
+    Present(SimdLayout),
+}
+
+const fn simd_layout(kind: BuiltinType) -> SimdLayoutResult =>
+    match kind {
+        .F32x4 | .Mask4 => .Present({
+            vector: .F32x4,
+            mask: .Mask4,
+            element: .F32,
+            bits: .U8,
+            lanes: 4
+        }),
+        .F32x8 | .Mask8 => .Present({
+            vector: .F32x8,
+            mask: .Mask8,
+            element: .F32,
+            bits: .U8,
+            lanes: 8
+        }),
+        .U8x16 | .Mask16 => .Present({
+            vector: .U8x16,
+            mask: .Mask16,
+            element: .U8,
+            bits: .U16,
+            lanes: 16
+        }),
+        .U8x32 | .Mask32 => .Present({
+            vector: .U8x32,
+            mask: .Mask32,
+            element: .U8,
+            bits: .U32,
+            lanes: 32
+        }),
+        _ => .Absent,
+    };
+
+enum SimdOperation {
+    Splat,
+    FromArray,
+    ToArray,
+    Load,
+    LoadPartial,
+    Lane,
+    WithLane,
+    Swizzle,
+    Lookup,
+    Extract,
+    ShiftLeft,
+    ShiftRight,
+    FromBits,
+    Prefix,
+    Bits,
+    Any,
+    All,
+    Count,
+    FirstOr,
+    Select,
+    Sum,
+    IsFinite,
+    Sqrt,
+    Abs,
+    Min,
+    Max,
+    Clamp,
+}
+
+enum SimdSlot {
+    Vector,
+    Mask,
+    Element,
+    Bits,
+    Index,
+    Array,
+    Slice,
+    Boolean,
+    ByteVector,
+    Indices,
+    Broadcast,
+}
+
+enum SimdControl {
+    Runtime,
+    Static(usize),
+}
+
+enum SimdControlBound {
+    None,
+    Lanes,
+    LanesInclusive,
+    ByteBits,
+}
+
+enum SimdDomain {
+    All,
+    Bytes,
+    Floats,
+}
+
+struct SimdContract {
+    domain: SimdDomain,
+    operation: SimdOperation,
+    name: str,
+    factory: bool,
+    inputs: [SimdSlot],
+    result: SimdSlot,
+    control: SimdControl,
+    control_bound: SimdControlBound,
+    reports: bool,
+}
+
+// One logical contract serves source construction, execution and native lowering.
+const simd_contracts: [SimdContract] = [
+    {
+        operation: .Splat,
+        name: "splat",
+        inputs: [.Element],
+        result: .Vector,
+        factory: true,
+        ...
+    },
+    {
+        operation: .FromArray,
+        name: "from_array",
+        inputs: [.Array],
+        result: .Vector,
+        factory: true,
+        ...
+    },
+    {
+        operation: .ToArray,
+        name: "to_array",
+        inputs: [.Vector],
+        result: .Array,
+        ...
+    },
+    {
+        operation: .Load,
+        name: "load",
+        inputs: [.Slice, .Index],
+        result: .Vector,
+        factory: true,
+        reports: true,
+        ...
+    },
+    {
+        operation: .LoadPartial,
+        name: "load_partial",
+        inputs: [.Slice, .Index, .Element],
+        result: .Vector,
+        factory: true,
+        reports: true,
+        ...
+    },
+    {
+        operation: .Lane,
+        name: "lane",
+        inputs: [.Vector, .Index],
+        result: .Element,
+        reports: true,
+        ...
+    },
+    {
+        operation: .WithLane,
+        name: "with_lane",
+        inputs: [.Vector, .Index, .Element],
+        result: .Vector,
+        reports: true,
+        ...
+    },
+    {
+        operation: .Swizzle,
+        name: "swizzle",
+        inputs: [.Vector, .Indices],
+        result: .Vector,
+        control: .Static(1),
+        control_bound: .Lanes,
+        ...
+    },
+    {
+        domain: .Bytes,
+        operation: .Lookup,
+        name: "lookup",
+        inputs: [.Vector, .ByteVector],
+        result: .ByteVector,
+        ...
+    },
+    {
+        operation: .Extract,
+        name: "extract",
+        inputs: [.Vector, .Vector, .Index],
+        result: .Vector,
+        control: .Static(2),
+        control_bound: .LanesInclusive,
+        ...
+    },
+    {
+        domain: .Bytes,
+        operation: .ShiftLeft,
+        name: "shift_left",
+        inputs: [.Vector, .Index],
+        result: .Vector,
+        control: .Static(1),
+        control_bound: .ByteBits,
+        ...
+    },
+    {
+        domain: .Bytes,
+        operation: .ShiftRight,
+        name: "shift_right",
+        inputs: [.Vector, .Index],
+        result: .Vector,
+        control: .Static(1),
+        control_bound: .ByteBits,
+        ...
+    },
+    {
+        operation: .FromBits,
+        name: "from_bits",
+        inputs: [.Bits],
+        result: .Mask,
+        factory: true,
+        ...
+    },
+    {
+        operation: .Prefix,
+        name: "prefix",
+        inputs: [.Index],
+        result: .Mask,
+        factory: true,
+        reports: true,
+        ...
+    },
+    {
+        operation: .Bits,
+        name: "bits",
+        inputs: [.Mask],
+        result: .Bits,
+        ...
+    },
+    {
+        operation: .Any,
+        name: "any",
+        inputs: [.Mask],
+        result: .Boolean,
+        ...
+    },
+    {
+        operation: .All,
+        name: "all",
+        inputs: [.Mask],
+        result: .Boolean,
+        ...
+    },
+    {
+        operation: .Count,
+        name: "count",
+        inputs: [.Mask],
+        result: .Index,
+        ...
+    },
+    {
+        operation: .FirstOr,
+        name: "first_or",
+        inputs: [.Mask, .Index],
+        result: .Index,
+        ...
+    },
+    {
+        operation: .Select,
+        name: "select",
+        inputs: [.Mask, .Vector, .Vector],
+        result: .Vector,
+        ...
+    },
+    {
+        domain: .Bytes,
+        operation: .Sum,
+        name: "sum",
+        inputs: [.Vector],
+        result: .Index,
+        ...
+    },
+    {
+        domain: .Floats,
+        operation: .IsFinite,
+        name: "is_finite",
+        inputs: [.Vector],
+        result: .Mask,
+        ...
+    },
+    {
+        domain: .Floats,
+        operation: .Sqrt,
+        name: "sqrt",
+        inputs: [.Vector],
+        result: .Vector,
+        ...
+    },
+    {
+        domain: .Floats,
+        operation: .Abs,
+        name: "abs",
+        inputs: [.Vector],
+        result: .Vector,
+        ...
+    },
+    {
+        domain: .Floats,
+        operation: .Min,
+        name: "min",
+        inputs: [.Vector, .Broadcast],
+        result: .Vector,
+        ...
+    },
+    {
+        domain: .Floats,
+        operation: .Max,
+        name: "max",
+        inputs: [.Vector, .Broadcast],
+        result: .Vector,
+        ...
+    },
+    {
+        domain: .Floats,
+        operation: .Clamp,
+        name: "clamp",
+        inputs: [.Vector, .Broadcast, .Broadcast],
+        result: .Vector,
+        reports: true,
+        ...
+    },
+];
+
+const "SIMD operation contracts" {
+    assert(simd_contracts.length() == meta<SimdOperation>().cases.length());
+    for index in 0..simd_contracts.length() {
+        assert(simd_contracts[index].operation as usize == index);
+    }
+}
+
+const fn simd_contract(operation: SimdOperation) -> SimdContract =>
+    simd_contracts[operation as usize];
+
+const fn simd_control_limit(contract: SimdContract, layout: SimdLayout) -> usize =>
+    match contract.control_bound {
+        .None => 0,
+        .Lanes => layout.lanes,
+        .LanesInclusive => layout.lanes + 1,
+        .ByteBits => 8,
+    };
+
+enum SimdMember {
+    Absent,
+    Present(SimdOperation),
+}
+
+const fn simd_matches(layout: SimdLayout, kind: BuiltinType, contract: SimdContract) -> bool {
+    if contract.domain == .Bytes && layout.element != .U8 => return false;
+    if contract.domain == .Floats && layout.element != .F32 => return false;
+    let owner = if contract.factory { contract.result } else { contract.inputs[0] };
+    return kind == (if owner == .Mask { layout.mask } else { layout.vector });
+}
+
+const fn simd_member(kind: BuiltinType, name: str, factory: bool) -> SimdMember {
+    match simd_layout(kind) {
+        .Present(layout) => {
+            for contract in simd_contracts {
+                if contract.factory == factory
+                    && contract.name == name
+                    && simd_matches(layout, kind, contract) =>
+                    return .Present(contract.operation);
+            }
+        },
+        .Absent => {},
+    }
+    return .Absent;
+}
+
+enum Intrinsic {
+    IntegerParse,
+    FloatParse,
+    FloatIsFinite,
+    VectorNew,
+    VectorWithCapacity,
+    VectorFromSlice,
+    VectorReserve,
+    VectorCapacity,
+    VectorRemove,
+    VectorClear,
+    VectorPush,
+    VectorAppend,
+    SequenceLength,
+    SequenceIsEmpty,
+    SequenceFirst,
+    SequenceLast,
+    SequenceSlice,
+    StringNew,
+    StringFromStr,
+    StrFromUtf8Unchecked,
+    CharFromU32,
+    CharFromU32Unchecked,
+    StringAppend,
+    StringClear,
+    StringPush,
+    StringByteLength,
+    StringBytes,
+    StringChars,
+    StringAsStr,
+    Simd(SimdOperation),
+    FloatAbs,
+    FloatMin,
+    FloatMax,
+    FloatClamp,
+    FloatSqrt,
+    Swap,
+    VectorPop,
+    VectorTruncate,
+    IntegerMin,
+    IntegerMax,
+    IntegerClamp,
+    SequenceContains,
+    SequenceIndexOf,
+}
+
+enum IntrinsicFailure {
+    None,
+    Operand(usize),
+}
+
+const fn intrinsic_failure(operation: Intrinsic) -> IntrinsicFailure =>
+    match operation {
+        .IntegerParse | .FloatParse => .Operand(1),
+        .CharFromU32 => .Operand(0),
+        _ => .None,
+    };
+
+const fn intrinsic_documentation(operation: Intrinsic) -> str =>
+    match operation {
+        .IntegerParse =>
+            "Reads the entire input in base ten. Only signed types accept `-`. Whitespace, a leading `+` and out-of-range values fail.",
+        .FloatParse =>
+            "Reads the entire input, including exponents, infinity and NaN. Use `is_finite()` if you need a finite result.",
+        .CharFromU32 =>
+            "Rejects surrogate code points and values above `0x10FFFF`.",
+        .CharFromU32Unchecked =>
+            "Use only for a known Unicode scalar. Surrogate code points and values above `0x10FFFF` are invalid.",
+        .VectorWithCapacity =>
+            "Starts empty with room for at least the requested number of elements.",
+        .VectorReserve =>
+            "Reserves space for the requested total number of elements. The length stays the same, but elements may move.",
+        .VectorFromSlice =>
+            "Copies the elements into an independent vector.",
+        .VectorPush =>
+            "`push(x)` copies a named value. Use `push(&&x)` to transfer ownership.",
+        .VectorAppend =>
+            "Copies the elements of the slice in order.",
+        .VectorRemove =>
+            "Requires a valid index. Returns the removed element and shifts later elements one place to the left.",
+        .VectorPop =>
+            "Removes and returns the last element. Requires a nonempty vector.",
+        .VectorTruncate =>
+            "Drops elements beyond the requested length and keeps the capacity. A larger length has no effect.",
+        .VectorClear =>
+            "Removes all elements and keeps the capacity.",
+        .SequenceIndexOf =>
+            "Returns the first matching zero-based index, or `.Missing` if no element matches.",
+        .SequenceFirst =>
+            "Requires a nonempty sequence. You can update the first element through this call on a writable array or vector.",
+        .SequenceLast =>
+            "Requires a nonempty sequence. You can update the last element of a writable array or vector without removing it.",
+        .SequenceSlice =>
+            "Borrows the whole sequence or the range `[start, end)`. Requires `start <= end <= length()`.",
+        .StringBytes =>
+            "Borrows the UTF-8 bytes without copying them.",
+        .StringChars =>
+            "Iterates over Unicode scalar values. A single displayed character may contain several scalars.",
+        .StringAsStr =>
+            "Borrows the text. Keep the original storage alive while using the view.",
+        .StringFromStr =>
+            "Copies the text into an owned string.",
+        .StrFromUtf8Unchecked =>
+            "The bytes must already be valid UTF-8. Use `from_utf8` for unvalidated input.",
+        .IntegerClamp =>
+            "Both bounds are inclusive and must satisfy `low <= high`.",
+        .FloatMin | .FloatMax =>
+            "Propagates NaN. Equal values keep the receiver, including the sign of zero.",
+        .FloatClamp =>
+            "Bounds must satisfy `low <= high`. A NaN bound is invalid. A NaN input stays NaN.",
+        .Simd(op) => match op {
+            .Load =>
+                "The offset counts elements. A full vector must fit from that position.",
+            .LoadPartial =>
+                "Reads from the element offset and fills missing lanes with the last argument. The offset may equal the slice length.",
+            .Swizzle =>
+                "Each index selects a lane of the input. Indices may repeat but must be in range.",
+            .Lookup =>
+                "Each index selects a byte from the receiver. An out-of-range index produces zero.",
+            .Extract =>
+                "Reads one vector from the receiver followed by the second vector. An offset of zero selects the receiver. The lane count selects the second vector.",
+            .ShiftLeft | .ShiftRight =>
+                "Shifts each byte independently by 0 to 7 bits.",
+            .FromBits | .Bits =>
+                "Bit zero corresponds to lane zero.",
+            .Prefix =>
+                "Sets the first `n` lanes. The count may range from zero to the number of lanes.",
+            .FirstOr =>
+                "Returns the lowest set lane index, or the supplied fallback if no lane is set.",
+            .Select =>
+                "For each lane, takes the first argument where the mask is true and the second where it is false.",
+            .Sum =>
+                "Adds the bytes as `usize` without wrapping at 255.",
+            .Min | .Max =>
+                "Each lane propagates NaN and keeps the receiver on ties, including signed zero.",
+            .Clamp =>
+                "In every lane the lower bound must be less than or equal to the upper bound. Neither bound may be NaN.",
+            _ => "",
+        },
+        _ => "",
+    };
+
+const fn same_type(left: TypeID, right: TypeID) -> bool => left.index == right.index;

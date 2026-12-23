@@ -1,8 +1,8 @@
 {
   "name": "carven-vscode",
   "displayName": "Carven Language",
-  "description": "Carven language support powered by the Carven LSP.",
-  "version": "0.1.0",
+  "description": "Language support for Carven.",
+  "version": "0.2.2",
   "publisher": "carven-lang",
   "icon": "resources/icon.png",
   "private": true,
@@ -27,13 +27,8 @@
   },
   "scripts": {
     "build": "node build.mjs",
-    "vscode:prepublish": "node build.mjs",
-    "test": "node --test tests/lsp/run.ts",
-    "test:vscode": "node build.mjs --tests && node tests/run-integration.ts",
-    "check:tests": "tsc --noEmit",
-    "format": "prettier --config .prettierrc.json --write \"**/*.{ts,js,cjs,mjs,json}\" \"../../tools/release/*.mjs\"",
-    "format-check": "prettier --config .prettierrc.json --check \"**/*.{ts,js,cjs,mjs,json}\" \"../../tools/release/*.mjs\"",
-    "package": "node package.mjs"
+    "package": "node package.mjs",
+    "test": "node tests/run.mjs"
   },
   "contributes": {
     "languages": [
@@ -67,19 +62,19 @@
           "type": "string",
           "default": "carven-lsp",
           "scope": "machine-overridable",
-          "description": "Language server executable. Use an absolute path to try a local build. Changes restart the language server."
+          "description": "Path to the Carven language server executable."
         },
         "carven.xmakePath": {
           "type": "string",
           "default": "xmake",
           "scope": "machine",
-          "description": "xmake executable used to configure and discover project targets. Changes restart the language server."
+          "description": "Xmake executable for toolchains that support Xmake projects. Changes restart the language server."
         },
         "carven.target": {
           "type": "string",
           "default": "",
           "scope": "window",
-          "description": "Optional project target to analyze. Empty selects default targets and the target owning each open document. Changes restart the language server."
+          "description": "Build target to analyze. Leave empty for the project’s default selection. Changes restart the language server."
         }
       }
     },
@@ -92,6 +87,41 @@
         "command": "carven.reloadProject",
         "title": "Carven: Reload Project"
       }
+    ],
+    "semanticTokenModifiers": [
+      {
+        "id": "runtimeReadonly",
+        "description": "A read-only runtime binding, including a let or loop variable."
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "carven",
+        "scopes": {
+          "variable.readonly.runtimeReadonly": [
+            "variable.other.readwrite",
+            "entity.name.variable"
+          ],
+          "function": [
+            "entity.name.function.carven"
+          ],
+          "function.defaultLibrary": [
+            "entity.name.function.carven"
+          ],
+          "method": [
+            "entity.name.function.carven"
+          ],
+          "method.defaultLibrary": [
+            "entity.name.function.carven"
+          ],
+          "property.defaultLibrary": [
+            "variable.other.property"
+          ],
+          "property.declaration.defaultLibrary": [
+            "support.variable.property"
+          ]
+        }
+      }
     ]
   },
   "dependencies": {
@@ -99,20 +129,9 @@
   },
   "license": "MIT",
   "type": "module",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/ryblust/carven.git",
-    "directory": "editors/vscode"
-  },
   "devDependencies": {
-    "@types/node": "24.19.2",
-    "@types/vscode": "1.140.0",
     "@vscode/vsce": "4.0.0",
-    "esbuild": "0.28.2",
-    "prettier": "3.9.10",
-    "typescript": "7.0.2",
-    "vscode-languageserver-protocol": "3.18.4",
-    "vscode-languageserver-textdocument": "1.0.15"
+    "esbuild": "0.28.2"
   },
   "files": [
     "README.md",

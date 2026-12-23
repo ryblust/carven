@@ -1,0 +1,66 @@
+import .location using { LocationLimit, Locations }
+import compilation.observation using { ProjectReferences, observe_references, reference_state }
+import project.model using Compilation;
+import semantic.observation.model using ObservationState;
+import tools.workspace.uri using uri_from_path;
+import std::collections using Lookup;
+import std::json using { JSONValue, JSONValueError }
+
+const fn reference_label(state: ObservationState) -> str =>
+    match state {
+        .Complete => "complete",
+        .Limited => "limited",
+        .Partial => "partial",
+    };
+
+const fn source_complete(result: ProjectReferences, inputs_complete: bool) -> bool =>
+    inputs_complete && result.source_state == .Complete;
+
+const fn reference_response(
+    request: JSONValue,
+    query: JSONValue,
+    project: Compilation,
+    inputs_complete: bool
+) -> Lookup<JSONValue> throw JSONValueError {
+    let work = request.get_u64("work")? as usize;
+    let path = request.get_str("path")?;
+    var observed = observe_references(
+        project,
+        path,
+        query.get_u64("offset")? as usize,
+        if query.get_bool("include_declaration")? { .All } else { .Uses },
+        work
+    );
+    var locations = Locations::new(work);
+    var rows = JSONValue::array();
+    try {
+        for site in observed.sites {
+            let source = project.modules[site.module].source.path.as_str();
+            let bounds = locations.range(project, source, site.span)?;
+            if bounds.kind() == .Null {
+                if observed.source_state == .Complete => observed.source_state = .Partial;
+                continue;
+            }
+            var row = JSONValue::object();
+            row.set("uri", JSONValue::string(uri_from_path(source)))?;
+            row.set("range", &&bounds)?;
+            rows.push(&&row)?;
+        }
+    } catch {
+        LocationLimit(_) => { observed.source_state = .Limited; },
+    }
+    // The location index may exhaust its own budget after earlier sites were encoded.
+    let covered = inputs_complete
+        && !query.elements_at("roots")?.is_empty()
+        && !(query.has("standalone")? && query.get_bool("standalone")?);
+    let state = reference_state(observed, covered);
+    if state == .Limited && rows.length()? == 0 => return .Missing;
+    var result = JSONValue::object();
+    result.set("snapshot", request.get("snapshot")?)?;
+    result.set("path", JSONValue::string(path))?;
+    result.set("state", JSONValue::string(reference_label(state)))?;
+    result.set("source_complete", JSONValue::boolean(source_complete(observed, covered)))?;
+    result.set("native_callers_excluded", JSONValue::boolean(observed.native_callers_excluded))?;
+    result.set("items", &&rows)?;
+    return .Found(&&result);
+}

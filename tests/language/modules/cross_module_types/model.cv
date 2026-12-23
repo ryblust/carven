@@ -1,5 +1,0 @@
-struct OrderedModel {
-    value: i32,
-}
-
-fn ordered_model(value: i32) -> OrderedModel => { value: value };

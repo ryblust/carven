@@ -1,0 +1,1 @@
+fn move_player(x: i32, input: i32) -> i32 => x + 3 * input;

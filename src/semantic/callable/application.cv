@@ -1,0 +1,261 @@
+import .contracts using { definition_source, failure_stable }
+import .substitution using append_callables;
+import semantic.program.catalog using {
+    Catalog,
+    CatalogView,
+    application_parameters,
+    catalog_view,
+    require_callable,
+    reserve_callable,
+}
+import semantic.program.inputs using ReadPort;
+import semantic.program.model using {
+    AnalysisError,
+    CallableApplication,
+    CallableID,
+    CallableOwner,
+    ConstructionRequest,
+    DeclID,
+}
+import semantic.type.deduction using validate_call_arguments;
+import semantic.type.forms using { ArgumentRef, TypeForms, generic_parameters }
+import semantic.type.graph using {
+    CallableReplacement,
+    ParameterArguments,
+    Substitution,
+    failure_callables,
+    prepare_applications,
+    substitute,
+    substitute_argument,
+    type_callables,
+}
+import semantic.type.query using type_model;
+import source.text using CompileError;
+import std::collections using { HashMap, HashSet }
+
+struct ApplicationSubstitution {
+    parameters: Vector<ParameterArguments>,
+    callables: Vector<CallableReplacement>,
+}
+
+const fn application_substitution_view(value: ApplicationSubstitution) -> Substitution => {
+    parameters: value.parameters,
+    callables: value.callables,
+};
+
+private const fn substituted_key(
+    &forms: TypeForms,
+    key: CallableApplication,
+    substitution: Substitution
+) -> CallableApplication {
+    let owner: CallableOwner = match key.owner {
+        .Module => .Module,
+        .Type(type) => .Type(substitute(&forms, type, substitution)),
+    };
+    var arguments: Vector<ArgumentRef> = [];
+    for argument in key.arguments {
+        arguments.push(substitute_argument(&forms, argument, substitution));
+    }
+    return {
+        definition: key.definition,
+        owner: owner,
+        arguments: &&arguments,
+    };
+}
+
+private const fn apply_callee(
+    &catalog: Catalog,
+    source: CallableID,
+    current: CallableID,
+    &substitution: ApplicationSubstitution,
+    &active: Vector<CallableID>
+) -> CallableID throw AnalysisError + ConstructionRequest {
+    let definition = catalog.callables[source.index].definition;
+    match catalog.output.declarations[definition.index].origin {
+        .Provided => return source,
+        .Source(_) => {},
+    }
+    for replacement in substitution.callables {
+        if replacement.source.index == source.index => return replacement.target;
+    }
+    for prior in active {
+        if prior.index == source.index {
+            let location = definition_source(
+                catalog.output.declarations,
+                catalog.callables[source.index].definition
+            );
+            throw AnalysisError {
+                module: location.source,
+                error: {
+                    span: location.span,
+                    message: "callable argument dependencies form a cycle",
+                    ...
+                },
+            };
+        }
+    }
+    active.push(source);
+    let key = catalog.output.callable_applications[source.index];
+    var dependencies: Vector<CallableID> = [];
+    match key.owner {
+        .Module => {},
+        .Type(type) => dependencies.append(type_callables(catalog_view(catalog).type_forms, type)),
+    }
+    for argument in key.arguments {
+        match argument {
+            .Type(type) => dependencies.append(
+                type_callables(catalog_view(catalog).type_forms, type)
+            ),
+            .Failures(reference) => dependencies.append(
+                failure_callables(catalog_view(catalog).type_forms, reference)
+            ),
+        }
+    }
+    for dependency in dependencies {
+        apply_callee(&catalog, dependency, current, &substitution, &active)?;
+    }
+
+    let target = substituted_key(
+        &catalog.output.type_forms,
+        key,
+        application_substitution_view(substitution)
+    );
+    prepare_applications(&catalog.output.type_forms);
+    let location = definition_source(catalog.output.declarations, key.definition);
+    try {
+        validate_call_arguments(
+            type_model(
+                catalog_view(catalog),
+                {
+                    inputs: ReadPort::none(),
+                    ...
+                }
+            ),
+            target,
+            location.span,
+            []
+        )?;
+    } catch {
+        CompileError(error) => throw AnalysisError {
+            module: location.source,
+            error: error,
+        },
+    }
+    // Closed substitutions without signature requirements need only an identity.
+    var required = !open_failure_arguments(catalog_view(catalog), target.arguments).is_empty();
+    for parameter in generic_parameters(catalog_view(catalog).type_forms, target.definition) {
+        if !parameter.predicates.is_empty() => required = true;
+    }
+    let result = if required {
+        require_callable(catalog_view(catalog), target, .Derived(current, source))?
+    } else { reserve_callable(&catalog, target) };
+    substitution.callables.push({
+        source: source,
+        target: result,
+    });
+    active.pop();
+    return result;
+}
+
+// The definition's recursive reference is reserved before any dependent key.
+// Argument recipes retain the same type/failure graph and callable identities.
+const fn application_substitution(
+    &catalog: Catalog,
+    source: CallableID,
+    target: CallableID,
+    dependencies: [CallableID]
+) -> ApplicationSubstitution throw AnalysisError + ConstructionRequest {
+    let key = catalog.output.callable_applications[target.index];
+    var result = ApplicationSubstitution {
+        parameters: application_parameters(catalog_view(catalog), key),
+        callables: [
+            {
+                source: source,
+                target: target
+            }
+        ],
+    };
+    var active: Vector<CallableID> = [];
+    for dependency in dependencies {
+        apply_callee(&catalog, dependency, target, &result, &active)?;
+    }
+    return result;
+}
+
+// A nested Operation type can carry the same unresolved failure arguments.
+const fn open_failure_arguments(
+    catalog: CatalogView,
+    arguments: [ArgumentRef]
+) -> Vector<CallableID> {
+    var pending: Vector<CallableID> = [];
+    for argument in arguments {
+        let callables = match argument {
+            .Failures(failures) => failure_callables(catalog.type_forms, failures),
+            .Type(type) => type_callables(catalog.type_forms, type),
+        };
+        for dependency in callables {
+            if !failure_stable(catalog.callables, dependency) =>
+                append_callables(&pending, [dependency]);
+        }
+    }
+    return pending;
+}
+
+// Follow actual substitutions, including mutual recursion. Each fresh child
+// is newer than its parent, so no visited set is needed for this chain.
+const fn grows_recursive_failures(
+    catalog: CatalogView,
+    parents: HashMap<usize, usize>,
+    parent: CallableID,
+    definition: DeclID,
+    unresolved: [CallableID]
+) -> bool {
+    var caller = parent;
+    while {
+        let previous = catalog.callable_applications[caller.index];
+        if previous.definition.index == definition.index
+            && grows_arguments(catalog, previous.arguments, unresolved) =>
+            return true;
+        let ancestor = parents.find(caller.index);
+        if ancestor == nullptr => return false;
+        caller = { index: *ancestor };
+    }
+}
+
+private const fn grows_arguments(
+    catalog: CatalogView,
+    arguments: [ArgumentRef],
+    unresolved: [CallableID]
+) -> bool {
+    let inherited = open_failure_arguments(catalog, arguments);
+    if inherited.is_empty() => return false;
+    var frontier: Vector<CallableID> = [];
+    for candidate in unresolved {
+        if !includes_callable(inherited, candidate) => frontier.append(
+            open_failure_arguments(
+                catalog,
+                catalog.callable_applications[candidate.index].arguments
+            )
+        );
+    }
+    var visited = HashSet<usize>::new();
+    while !frontier.is_empty() {
+        let candidate = frontier.pop();
+        if includes_callable(inherited, candidate) => return true;
+        let index = candidate.index;
+        if visited.insert(&&index) => frontier.append(
+            open_failure_arguments(
+                catalog,
+                catalog.callable_applications[candidate.index].arguments
+            )
+        );
+    }
+    return false;
+}
+
+private const fn includes_callable(values: [CallableID], candidate: CallableID) -> bool {
+    for value in values {
+        if value.index == candidate.index => return true;
+    }
+    return false;
+}

@@ -1,0 +1,308 @@
+import .call using { CallArgument, plan_arguments }
+import .delivery using { scalar_data, source_producer }
+import .operand using readable_place;
+import backend.target.type using TargetTypePlanView;
+import semantic.callable.contracts using function_contract;
+import semantic.program.model using {
+    CallTarget,
+    CheckedBody,
+    CheckedProgramView,
+    ExitSet,
+    FunctionID,
+    RegionID,
+    ValueID
+}
+import semantic.type.canonical using { Type, TypeID, integer_info, is_cpp }
+import semantic.type.contents using has;
+
+enum StatementRequirement {
+    Unprepared,
+    Direct,
+    Statements,
+}
+
+struct ExpressionPlan {
+    end: usize,
+    statements: StatementRequirement,
+    independent: bool,
+}
+
+// Reused between bodies. A call owns one contiguous range of checked
+// argument plans. The live statement decides which are already stored.
+struct Preparation {
+    requirements: Vector<ExpressionPlan>,
+    arguments: Vector<CallArgument>,
+}
+
+struct PreparationView {
+    requirements: [ExpressionPlan],
+    arguments: [CallArgument],
+}
+
+const fn arguments_at(view: PreparationView, id: ValueID) -> [CallArgument] {
+    let start = if id.index == 0 { 0usize } else { view.requirements[id.index - 1].end };
+    return view.arguments.slice(start, view.requirements[id.index].end);
+}
+
+private const fn normal_completion(exits: ExitSet) -> bool =>
+    exits.normal && !exits.returned && !exits.broken && !exits.continued && !exits.failed;
+
+const fn scalar_snapshot(types: [Type], value: TypeID) -> bool =>
+    match types[value.index].kind {
+        .Builtin(kind) => integer_info(kind).width != 0 || kind == .Bool || kind == .Char,
+        _ => false,
+    };
+
+private const fn region_requirement(
+    program: CheckedProgramView,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    region: RegionID,
+    &requirements: Vector<ExpressionPlan>
+) -> bool {
+    if !body.regions[region.index].statements.is_empty()
+        || !normal_completion(body.regions[region.index].exits) =>
+        return true;
+    return match body.regions[region.index].result {
+        .Present(value) => statement_requirement(program, body, value, &requirements),
+        .Absent => true,
+    };
+}
+
+private const fn statement_requirement(
+    program: CheckedProgramView,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    id: ValueID,
+    &requirements: Vector<ExpressionPlan>
+) -> bool {
+    match requirements[id.index].statements {
+        .Unprepared => {},
+        .Direct => return false,
+        .Statements => return true,
+    }
+    let needed = if !body.expressions[id.index].pending.is_empty()
+        || !body.expressions[id.index].temporary_backings.is_empty()
+    {
+        true
+    } else {
+        match body.expressions[id.index].kind {
+            .Control(control) => {
+                let result = body.expressions[id.index].value_type;
+                // The explicit result cast materializes a selected String once.
+                // Only the taken arm runs, with no deferred cleanup or backing.
+                let string = match program.types[result.index].kind {
+                    .Builtin(.String) => true,
+                    _ => false,
+                };
+                if body.controls[control.index].role != .Value
+                    || (!string && has(program.type_contents, result, .Storage))
+                    || body.expressions[id.index].has_place
+                    || !normal_completion(body.controls[control.index].exits)
+                {
+                    true
+                } else {
+                    match body.controls[control.index].kind {
+                        .Region(region) if scalar_snapshot(program.types, result) =>
+                            region_requirement(program, body, region, &requirements),
+                        // A single literal test evaluates its subject once. The
+                        // wildcard needs neither a second read nor a binding.
+                        .Match(subject, arms) if arms.length() == 2
+                            && scalar_snapshot(program.types, result)
+                            && scalar_snapshot(
+                                program.types,
+                                body.expressions[subject.index].value_type
+                            )
+                            && !body.controls[control.index].needs_preparation => {
+                            let direct = match (
+                                arms[0].guard,
+                                arms[1].guard,
+                                body.patterns[arms[1].pattern.index].kind
+                            ) {
+                                (.Absent, .Absent, .Wildcard) =>
+                                    match body.patterns[arms[0].pattern.index].kind {
+                                        .Integer(_) | .Boolean(_) | .Character(_) => true,
+                                        _ => false,
+                                    },
+                                _ => false,
+                            };
+                            !direct
+                            || statement_requirement(program, body, subject, &requirements)
+                            || region_requirement(program, body, arms[0].body, &requirements)
+                            || region_requirement(program, body, arms[1].body, &requirements)
+                        },
+                        .If(branches, otherwise) if string
+                            || match program.types[result.index].kind {
+                                .Enum(_) => scalar_data(program, result),
+                                _ => scalar_snapshot(program.types, result),
+                            } => {
+                            var needed = false;
+                            for branch in branches {
+                                if (statement_requirement(
+                                        program,
+                                        body,
+                                        branch.condition,
+                                        &requirements
+                                    )
+                                    && !readable_place(
+                                        program.types,
+                                        body.expressions,
+                                        branch.condition,
+                                        true
+                                    ))
+                                    || region_requirement(
+                                        program,
+                                        body,
+                                        branch.body,
+                                        &requirements
+                                    ) =>
+                                    needed = true;
+                            }
+                            match otherwise {
+                                .Present(region) =>
+                                    needed
+                                    || region_requirement(program, body, region, &requirements),
+                                .Absent => true,
+                            }
+                        },
+                        _ => true,
+                    }
+                }
+            },
+            .Await(_)
+                | .Invoke(_, _)
+                | .CallableWiden(_)
+                | .ClosureView(_, _, _)
+                | .Compose(_, _)
+                | .Timeout(_)
+                | .Child(_)
+                | .Propagate(_)
+                | .Report(_)
+                | .Cpp(_)
+                | .AddressOf(_)
+                | .Dereference(_) => true,
+            .Call(target, args) => {
+                let signature = function_contract(
+                    program.callables,
+                    program.functions[runtime_instance(target).index]
+                );
+                var needed = signature.asynchronous || signature.stops_test;
+                for arg in args {
+                    if (!body.expressions[arg.index].has_place
+                        && has(
+                            program.type_contents,
+                            body.expressions[arg.index].value_type,
+                            .Storage
+                        ))
+                        || statement_requirement(program, body, arg, &requirements) =>
+                        needed = true;
+                }
+                needed
+            },
+            .Format(form) => {
+                var needed = match form.receiver {
+                    .Absent => false,
+                    .Present(_) => true,
+                };
+                for arg in form.arguments {
+                    if (!body.expressions[arg.index].has_place
+                        && has(
+                            program.type_contents,
+                            body.expressions[arg.index].value_type,
+                            .Storage
+                        ))
+                        || statement_requirement(program, body, arg, &requirements) =>
+                        needed = true;
+                }
+                needed
+            },
+            .Print(args, _)
+                | .EnumCase(_, args)
+                | .Tuple(args)
+                | .VectorLiteral(args)
+                | .Array(args)
+                | .Intrinsic(_, args) => {
+                var needed = false;
+                for arg in args {
+                    if statement_requirement(program, body, arg, &requirements) => needed = true;
+                }
+                needed
+            },
+            .Index(value, .First) | .Index(value, .Last) | .Field(value, _) =>
+                (!body.expressions[value.index].has_place
+                    && has(
+                        program.type_contents,
+                        body.expressions[value.index].value_type,
+                        .Storage
+                    ))
+                || statement_requirement(program, body, value, &requirements),
+            .Take(value) | .Unary(_, value) | .Cast(value, _) => statement_requirement(
+                program,
+                body,
+                value,
+                &requirements
+            ),
+            // Planning observes both children without changing conditional execution.
+            .Binary(_, left, right)
+                | .Range(left, right, _)
+                | .Index(left, .At(right)) =>
+                statement_requirement(program, body, left, &requirements)
+                || statement_requirement(program, body, right, &requirements),
+            .Construct(fields) => {
+                var needed = false;
+                for field in fields {
+                    if statement_requirement(program, body, field.value, &requirements) =>
+                        needed = true;
+                }
+                needed
+            },
+            _ => false,
+        }
+    };
+    requirements[id.index].statements = if needed { .Statements } else { .Direct };
+    return needed;
+}
+
+// Derive requirements and note expressions that may observe a generated native site.
+const fn prepare_body(
+    program: CheckedProgramView,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    types: TargetTypePlanView,
+    fragment: bool,
+    &plan: Preparation
+) -> bool {
+    plan.requirements.clear();
+    plan.arguments.clear();
+    plan.requirements.reserve(body.expressions.length());
+    // A nested native field affects how its own value is read. Only an
+    // actual C++ expression can expose operand categories to overload resolution.
+    var native = false;
+    for expression in body.expressions {
+        let independent = match expression.kind {
+            .Call(target, args) => plan_arguments(
+                program,
+                types,
+                body.expressions,
+                target,
+                args,
+                source_producer(program, runtime_instance(target)),
+                fragment,
+                .Expression,
+                &plan.arguments
+            ),
+            _ => false,
+        };
+        plan.requirements.push({ plan.arguments.length(), .Unprepared, independent });
+        if !native && is_cpp(program.types[expression.value_type.index].kind) => native = true;
+    }
+    for index in 0..body.expressions.length() {
+        statement_requirement(program, body, { index: index }, &plan.requirements);
+    }
+    return native;
+}
+
+const fn runtime_instance(target: CallTarget) -> FunctionID =>
+    match target {
+        .Instance(function) => function,
+        .Source(_) => {
+            assert(false, "source calls must resolve to an instance before target emission");
+        },
+    };

@@ -1,0 +1,5 @@
+import library using answer;
+
+test "imported function" {
+    assert(answer() == 42);
+}

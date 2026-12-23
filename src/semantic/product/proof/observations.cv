@@ -1,0 +1,792 @@
+import .evidence using subject_key;
+import semantic.product.codec.atoms using {
+    read_callable_id,
+    read_decl_id,
+    read_static_root_id,
+    read_type_ref,
+    read_u64,
+    write_callable_id,
+    write_decl_id,
+    write_static_root_id,
+    write_type_ref,
+    write_u64
+}
+import semantic.product.codec.binary using { ArchiveRange, ProductError, Reader, Writer }
+import semantic.product.codec.fields using {
+    read_module,
+    read_name_query,
+    read_syntax_type_id,
+    write_module,
+    write_name_query,
+    write_syntax_type_id
+}
+import semantic.product.codec.frames using {
+    EncodedFrame,
+    Frame,
+    ReferenceReader,
+    finish_frame,
+    read_frame,
+    write_frame
+}
+import semantic.product.codec.roots using {
+    read_expansion_steps,
+    read_source_occurrence,
+    read_static_environment,
+    write_expansion_steps,
+    write_source_occurrence,
+    write_static_environment
+}
+import semantic.product.codec.tags using { read_tag, static_purpose_tags, write_tag }
+import semantic.product.reference.context using {
+    Decoder,
+    Encoder,
+    ReferenceTable,
+    finish_decoding
+}
+import semantic.program.inputs using {
+    CallableFacet,
+    DeclarationFacet,
+    ExpectedInput,
+    InputEvidence,
+    InputRead,
+    InputSubject,
+    ReadDemand,
+    TypeFacet,
+    TypeQueryContext,
+    TypeUseFacet,
+    same_input,
+    same_evidence
+}
+import semantic.program.model using { CallableID, StaticEnvironment }
+import semantic.type.contents using ContentProperty;
+import semantic.type.forms using TypeRef;
+import semantic.type.proof using TypeRequirement;
+import std::collections using { HashMap, Lookup }
+
+enum ObservationEncoding {
+    Inline,
+    SharedStructure,
+    SharedQuery,
+    OwnerQuery,
+}
+
+// An unexpanded query can borrow its environment from its owner when both
+// refer to the same callable. Expansion sites still use consumer relocation.
+const fn observation_encoding(
+    subject: InputSubject,
+    owner: Lookup<CallableID>
+) -> ObservationEncoding =>
+    match subject {
+        .Declaration(_, _) | .Callable(_, _) | .Type(_, _) | .Name(_) => .SharedStructure,
+        .Property(_, _, context) | .Proof(_, _, context) if context.expansion.is_empty() =>
+            match (context.environment, owner) {
+                (.Module, _) => .SharedQuery,
+                (.Callable(id), .Found(callable)) if id.index == callable.index => .OwnerQuery,
+                _ => .Inline,
+            },
+        _ => .Inline,
+    };
+
+const fn set_query_environment(&input: ExpectedInput, environment: StaticEnvironment) {
+    match input.read.subject {
+        .Property(_, _, &context) | .Proof(_, _, &context) => {
+            context.environment = environment;
+        },
+        _ => assert(false, "only an archived type query has a contextual operand"),
+    }
+}
+
+private enum ObservationSlot {
+    Local(usize),
+    Base(usize),
+}
+
+private struct WrittenObservation {
+    slot: usize,
+    input: ExpectedInput,
+    frame: EncodedFrame,
+    previous: usize,
+}
+
+class ObservationWriter {
+    heads: HashMap<u64, usize>,
+    records: Vector<WrittenObservation>,
+    slots: Vector<ObservationSlot>,
+
+    const fn new() -> ObservationWriter => {
+        heads: HashMap<u64, usize>::new(),
+        records: [],
+        slots: []
+    };
+
+    const fn length(self) -> usize => self.slots.length();
+
+    // A retained observation keeps its original recipe. It needs no new
+    // encoding, reference slots or lookup by the value of its answer.
+    const fn inherit(&self, identity: usize) -> usize {
+        let slot = self.length();
+        self.slots.push(.Base(identity));
+        return slot;
+    }
+
+    const fn intern(&self, &encoder: Encoder, input: ExpectedInput) -> usize {
+        let key = subject_key(input.read.subject);
+        let head = self.heads.find_mut(key);
+        let first = if head == nullptr { ~0usize } else { *head };
+        var current = first;
+        while current != ~0usize {
+            let record = addressof(self.records[current]);
+            if input.read.demand == record->input.read.demand
+                && same_evidence(input.expected, record->input.expected)
+                && same_input(input.read.subject, record->input.read.subject) =>
+                return record->slot;
+            current = record->previous;
+        }
+        let index = self.records.length();
+        write_expected_input(&encoder, input);
+        let slot = self.length();
+        self.slots.push(.Local(index));
+        self.records.push({
+            slot: slot,
+            input: input,
+            frame: finish_frame(&encoder),
+            previous: first
+        });
+        if head != nullptr {
+            *head = index;
+        } else {
+            let stored = index;
+            self.heads.insert(&&key, &&stored);
+        }
+        return slot;
+    }
+
+    // A rejected candidate also rolls back the structural slots it allocated.
+    const fn truncate(&self, length: usize) {
+        while self.length() > length {
+            match self.slots.pop() {
+                .Base(_) => continue,
+                .Local(_) => {},
+            }
+            let record = self.records.pop();
+            let key = subject_key(record.input.read.subject);
+            if record.previous == ~0usize {
+                self.heads.remove(key);
+            } else {
+                let head = self.heads.find_mut(key);
+                assert(head != nullptr, "a written observation retains its bucket");
+                *head = record.previous;
+            }
+        }
+    }
+
+    const fn write(self, &output: Writer) {
+        output.count(self.length());
+        for slot in self.slots {
+            match slot {
+                .Base(base) => {
+                    output.byte(1);
+                    output.count(base);
+                },
+                .Local(local) => {
+                    output.byte(0);
+                    write_frame(&output, self.records[local].frame);
+                },
+            }
+        }
+    }
+}
+
+struct ObservationLocation {
+    pack: usize,
+    frame: Frame,
+}
+
+// Resolve the pack directories once. Both consumers name the same dense
+// observation ID, whose frame belongs to exactly one relocation graph.
+class ObservationBank {
+    indices: [Vector<usize>; 2],
+    locations: Vector<ObservationLocation>,
+
+    const fn new() -> ObservationBank => {
+        indices: [[], []],
+        locations: []
+    };
+
+    const fn append(&self, pack: usize, bytes: [u8], span: ArchiveRange) throw ProductError {
+        if span.start > span.end || span.end > bytes.length() =>
+            throw ProductError { message: "checked input table is outside its archive", };
+        var table = Reader::archive(bytes.slice(span.start, span.end));
+        let count = table.sequence()?;
+        self.indices[pack] = Vector<usize>::with_capacity(count);
+        for _ in 0..count {
+            let identity = match table.byte()? {
+                0 => {
+                    let frame = read_frame(&table, span.start, .Shared)?;
+                    let identity = self.locations.length();
+                    self.locations.push({
+                        pack: pack,
+                        frame: frame
+                    });
+                    identity
+                },
+                1 => {
+                    let base = table.count()?;
+                    if pack != 0 || base >= self.indices[1].length() =>
+                        throw ProductError { message: "a shared observation has no base slot", };
+                    self.indices[1][base]
+                },
+                _ => throw ProductError { message: "invalid shared observation source" },
+            };
+            self.indices[pack].push(identity);
+        }
+        table.finish()?;
+    }
+
+    const fn length(self) -> usize => self.locations.length();
+
+    const fn slots(self, pack: usize) -> [usize] => self.indices[pack];
+
+    const fn location(self, identity: usize) -> ObservationLocation => self.locations[identity];
+}
+
+const fn write_expected_input(&encoder: Encoder, value: ExpectedInput) {
+    write_input_read(&encoder, value.read);
+    write_input_evidence(&encoder, value.read.subject, value.expected);
+}
+
+const fn read_expected_input(&decoder: Decoder) -> ExpectedInput throw ProductError {
+    let read = read_input_read(&decoder)?;
+    let expected = read_input_evidence(&decoder, read.subject)?;
+    return {
+        read: &&read,
+        expected: expected
+    };
+}
+
+private const fn write_input_read(&encoder: Encoder, value: InputRead) {
+    write_input_subject(&encoder, value.subject);
+    write_read_demand(&encoder, value.demand);
+}
+
+private const fn read_input_read(&decoder: Decoder) -> InputRead throw ProductError => {
+    subject: read_input_subject(&decoder)?,
+    demand: read_read_demand(&decoder)?,
+};
+
+private const fn write_input_subject(&encoder: Encoder, value: InputSubject) {
+    match value {
+        .Property(type, property, context) => {
+            encoder.output.byte(8);
+            write_type_ref(&encoder, type);
+            write_property(&encoder, property);
+            write_query_context(&encoder, context);
+        },
+        .Proof(type, requirement, context) => {
+            encoder.output.byte(9);
+            write_type_ref(&encoder, type);
+            write_requirement(&encoder, requirement);
+            write_query_context(&encoder, context);
+        },
+        .TypeSyntax(source, type, facet) => {
+            encoder.output.byte(7);
+            write_module(&encoder, source);
+            let previous = encoder.source;
+            encoder.source = source;
+            write_syntax_type_id(&encoder, type);
+            write_type_use_facet(&encoder, facet);
+            encoder.source = previous;
+        },
+        .RootType(root) => {
+            encoder.output.byte(6);
+            write_static_root_id(&encoder, root);
+        },
+        .Declaration(item0, item1) => {
+            encoder.output.byte(0);
+            write_decl_id(&encoder, item0);
+            write_declaration_facet(&encoder, item1);
+        },
+        .Callable(item0, item1) => {
+            encoder.output.byte(1);
+            write_callable_id(&encoder, item0);
+            write_callable_facet(&encoder, item1);
+        },
+        .Type(item0, item1) => {
+            encoder.output.byte(2);
+            write_type_ref(&encoder, item0);
+            write_type_facet(&encoder, item1);
+        },
+        .Static(item0, item1) => {
+            encoder.output.byte(3);
+            write_static_root_id(&encoder, item0);
+            write_tag(&encoder, item1);
+        },
+        .RootLookup(item0, item1) => {
+            encoder.output.byte(4);
+            write_source_occurrence(&encoder, item0);
+            write_tag(&encoder, item1);
+        },
+        .Name(item0) => {
+            encoder.output.byte(5);
+            write_name_query(&encoder, item0);
+        },
+    }
+}
+
+private const fn read_input_subject(&decoder: Decoder) -> InputSubject throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        8 => .Property(
+            read_type_ref(&decoder)?,
+            read_property(&decoder)?,
+            read_query_context(&decoder)?
+        ),
+        9 => .Proof(
+            read_type_ref(&decoder)?,
+            read_requirement(&decoder)?,
+            read_query_context(&decoder)?
+        ),
+        7 => {
+            let source = read_module(&decoder)?;
+            let previous = decoder.source;
+            decoder.source = source;
+            let type = read_syntax_type_id(&decoder)?;
+            let facet = read_type_use_facet(&decoder)?;
+            decoder.source = previous;
+            .TypeSyntax(source, type, facet)
+        },
+        6 => .RootType(read_static_root_id(&decoder)?),
+        0 => .Declaration(read_decl_id(&decoder)?, read_declaration_facet(&decoder)?),
+        1 => .Callable(read_callable_id(&decoder)?, read_callable_facet(&decoder)?),
+        2 => .Type(read_type_ref(&decoder)?, read_type_facet(&decoder)?),
+        3 => .Static(read_static_root_id(&decoder)?, read_tag(&decoder, static_purpose_tags)?),
+        4 => .RootLookup(
+            read_source_occurrence(&decoder)?,
+            read_tag(&decoder, static_purpose_tags)?
+        ),
+        5 => .Name(read_name_query(&decoder)?),
+        _ => { throw ProductError { message: "invalid InputSubject product tag" }; },
+    };
+}
+
+private const fn write_declaration_facet(&encoder: Encoder, value: DeclarationFacet) {
+    match value {
+        .Identity => {
+            encoder.output.byte(0);
+        },
+        .Definition => {
+            encoder.output.byte(1);
+        },
+        .Layout => {
+            encoder.output.byte(2);
+        },
+    }
+}
+
+private const fn read_declaration_facet(&decoder: Decoder) -> DeclarationFacet throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Identity,
+        1 => .Definition,
+        2 => .Layout,
+        _ => { throw ProductError { message: "invalid DeclarationFacet product tag" }; },
+    };
+}
+
+private const fn write_callable_facet(&encoder: Encoder, value: CallableFacet) {
+    match value {
+        .Signature => {
+            encoder.output.byte(0);
+        },
+        .Failures => {
+            encoder.output.byte(1);
+        },
+        .Access => {
+            encoder.output.byte(2);
+        },
+        .Definition => {
+            encoder.output.byte(3);
+        },
+    }
+}
+
+private const fn read_callable_facet(&decoder: Decoder) -> CallableFacet throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Signature,
+        1 => .Failures,
+        2 => .Access,
+        3 => .Definition,
+        _ => { throw ProductError { message: "invalid CallableFacet product tag" }; },
+    };
+}
+
+private const fn write_type_facet(&encoder: Encoder, value: TypeFacet) {
+    match value {
+        .Shape => {
+            encoder.output.byte(0);
+        },
+        .Members => encoder.output.byte(1),
+        .CaseCount => encoder.output.byte(2),
+        .MultipleCases => encoder.output.byte(3),
+        .NumericEnum => encoder.output.byte(4),
+        .CaseAt(item) => {
+            encoder.output.byte(5);
+            encoder.output.count(item);
+        },
+        .NamedCase(name) => {
+            encoder.output.byte(6);
+            encoder.output.text(name);
+        },
+        .MoreUnitCasesThan(count) => {
+            encoder.output.byte(7);
+            encoder.output.count(count);
+        },
+        .NamedField(name) => {
+            encoder.output.byte(8);
+            encoder.output.text(name);
+        },
+    }
+}
+
+private const fn read_type_facet(&decoder: Decoder) -> TypeFacet throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Shape,
+        1 => .Members,
+        2 => .CaseCount,
+        3 => .MultipleCases,
+        4 => .NumericEnum,
+        5 => .CaseAt(decoder.input.count()?),
+        6 => .NamedCase(decoder.input.text()?),
+        7 => .MoreUnitCasesThan(decoder.input.count()?),
+        8 => .NamedField(decoder.input.text()?),
+        _ => { throw ProductError { message: "invalid TypeFacet product tag" }; },
+    };
+}
+
+private const fn write_read_demand(&encoder: Encoder, value: ReadDemand) {
+    match value {
+        .Observe => {
+            encoder.output.byte(0);
+        },
+        .Require => {
+            encoder.output.byte(1);
+        },
+    }
+}
+
+private const fn read_read_demand(&decoder: Decoder) -> ReadDemand throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Observe,
+        1 => .Require,
+        _ => { throw ProductError { message: "invalid ReadDemand product tag" }; },
+    };
+}
+
+// A question determines its answer domain. Boolean and three-state results
+// are not 128-bit hashes; absence remains distinct from every known answer.
+private const fn write_input_evidence(
+    &encoder: Encoder,
+    subject: InputSubject,
+    value: InputEvidence
+) {
+    match subject {
+        .Property(_, _, _) => match value {
+            .Missing => encoder.output.byte(0),
+            .Known(domain, answer) => {
+                assert(domain == 0 && answer <= 1, "property evidence is a Boolean");
+                encoder.output.byte((answer + 1u64) as u8);
+            },
+        },
+        .Proof(_, _, _) => match value {
+            .Missing => encoder.output.byte(0),
+            .Known(domain, answer) => {
+                assert(domain == 1 && answer <= 2, "proof evidence has three outcomes");
+                encoder.output.byte((answer + 1u64) as u8);
+            },
+        },
+        _ => match value {
+            .Missing => encoder.output.byte(0),
+            .Known(first, second) => {
+                encoder.output.byte(1);
+                write_u64(&encoder, first);
+                write_u64(&encoder, second);
+            },
+        },
+    }
+}
+
+private const fn read_input_evidence(
+    &decoder: Decoder,
+    subject: InputSubject
+) -> InputEvidence throw ProductError {
+    let tag = decoder.input.byte()?;
+    if tag == 0 => return .Missing;
+    match subject {
+        .Property(_, _, _) => {
+            if tag > 2 => throw ProductError { message: "invalid property evidence" };
+            return .Known(0, (tag - 1u8) as u64);
+        },
+        .Proof(_, _, _) => {
+            if tag > 3 => throw ProductError { message: "invalid proof evidence" };
+            return .Known(1, (tag - 1u8) as u64);
+        },
+        _ => {},
+    }
+    if tag != 1 => throw ProductError { message: "invalid InputEvidence product tag" };
+    return .Known(read_u64(&decoder)?, read_u64(&decoder)?);
+}
+
+private const fn write_type_use_facet(&encoder: Encoder, value: TypeUseFacet) {
+    match value {
+        .Source => encoder.output.byte(0),
+        .Concrete => encoder.output.byte(1),
+    }
+}
+
+private const fn read_type_use_facet(&decoder: Decoder) -> TypeUseFacet throw ProductError =>
+    match decoder.input.byte()? {
+        0 => .Source,
+        1 => .Concrete,
+        _ => { throw ProductError { message: "invalid type use facet" }; },
+    };
+
+private const fn write_query_context(&encoder: Encoder, context: TypeQueryContext) {
+    write_static_environment(&encoder, context.environment);
+    write_expansion_steps(&encoder, context.expansion);
+}
+
+private const fn read_query_context(&decoder: Decoder) -> TypeQueryContext throw ProductError => {
+    environment: read_static_environment(&decoder)?,
+    expansion: read_expansion_steps(&decoder)?,
+};
+
+private const fn write_property(&encoder: Encoder, property: ContentProperty) {
+    encoder.output.byte(
+        match property {
+            .View => 0u8,
+            .Storage => 1u8,
+            .Operation => 2u8,
+            .MoveOnly => 3u8,
+            .Pointer => 4u8,
+            .WritePointer => 5u8,
+            .NativeRead => 6u8,
+            .CallableView => 7u8,
+        }
+    );
+}
+
+private const fn read_property(&decoder: Decoder) -> ContentProperty throw ProductError =>
+    match decoder.input.byte()? {
+        0 => .View,
+        1 => .Storage,
+        2 => .Operation,
+        3 => .MoveOnly,
+        4 => .Pointer,
+        5 => .WritePointer,
+        6 => .NativeRead,
+        7 => .CallableView,
+        _ => { throw ProductError { message: "invalid type property" }; },
+    };
+
+private const fn write_requirement(&encoder: Encoder, requirement: TypeRequirement) {
+    encoder.output.byte(
+        match requirement {
+            .Copy => 0u8,
+            .Default => 1u8,
+            .OperationSuccess => 4u8,
+            .VectorElement => 5u8,
+            .AsyncRead => 6u8,
+            .AsyncWrite => 7u8,
+            .AsyncTake => 8u8,
+            .AsyncCompletion => 9u8,
+            .Equality => 10u8,
+        }
+    );
+}
+
+private const fn read_requirement(&decoder: Decoder) -> TypeRequirement throw ProductError =>
+    match decoder.input.byte()? {
+        0 => .Copy,
+        1 => .Default,
+        4 => .OperationSuccess,
+        5 => .VectorElement,
+        6 => .AsyncRead,
+        7 => .AsyncWrite,
+        8 => .AsyncTake,
+        9 => .AsyncCompletion,
+        10 => .Equality,
+        _ => { throw ProductError { message: "invalid type requirement" }; },
+    };
+
+test "Products: shared observations preserve expectations and demands across rollback" {
+    var encoder = Encoder {
+        output: Writer::archive(),
+        references: ReferenceTable::new(),
+        modules: [],
+        declarations: [],
+        ...
+    };
+    var writer = ObservationWriter::new();
+    var input = ExpectedInput {
+        read: {
+            subject: .Type(.Concrete({ index: 21 }), .Shape),
+            demand: .Observe
+        },
+        expected: .Known(7, 19),
+    };
+    let known = writer.intern(&encoder, input);
+    check(writer.intern(&encoder, input) == known);
+    let inherited = writer.inherit(0);
+    let checkpoint = writer.length();
+    writer.inherit(1);
+    input.expected = .Missing;
+    let missing = writer.intern(&encoder, input);
+    input.read.demand = .Require;
+    let required = writer.intern(&encoder, input);
+    check(known != missing && missing != required && known != required);
+    check(inherited != known && inherited != missing);
+    writer.truncate(checkpoint);
+    check(writer.length() == checkpoint);
+    let new_required = writer.intern(&encoder, input);
+    check(new_required != known && writer.intern(&encoder, input) == new_required);
+    input.expected = .Known(7, 19);
+    input.read.demand = .Observe;
+    check(writer.intern(&encoder, input) == known);
+
+    // The rejected suffix mixed local and inherited slots. Decode both tables
+    // to check that the surviving references still name their original facts.
+    try {
+        var bank = ObservationBank::new();
+        var base = ObservationWriter::new();
+        base.intern(&encoder, input);
+        var bytes = Writer::archive();
+        base.write(&bytes);
+        let split = bytes.position();
+        writer.write(&bytes);
+        bank.append(
+            1,
+            bytes.view(),
+            {
+                start: 0,
+                end: split
+            }
+        )?;
+        bank.append(
+            0,
+            bytes.view(),
+            {
+                start: split,
+                end: bytes.position()
+            }
+        )?;
+        check(bank.slots(0)[inherited] == bank.slots(1)[0]);
+        check(bank.slots(0)[known] != bank.slots(0)[new_required]);
+    } catch {
+        ProductError(_) => check(false),
+    }
+}
+
+test "Products: typed evidence preserves absence, false, pending and full digests" {
+    try {
+        let type = TypeRef::Concrete({ index: 21 });
+        let context = TypeQueryContext {
+            environment: .Module,
+            expansion: []
+        };
+        let cases: Vector<ExpectedInput> = [
+            {
+                read: {
+                    subject: .Property(type, .View, context),
+                    demand: .Observe
+                },
+                expected: .Missing
+            },
+            {
+                read: {
+                    subject: .Property(type, .View, context),
+                    demand: .Require
+                },
+                expected: .Known(0, 0)
+            },
+            {
+                read: {
+                    subject: .Property(type, .View, context),
+                    demand: .Require
+                },
+                expected: .Known(0, 1)
+            },
+            {
+                read: {
+                    subject: .Proof(type, .Default, context),
+                    demand: .Observe
+                },
+                expected: .Missing
+            },
+            {
+                read: {
+                    subject: .Proof(type, .AsyncTake, context),
+                    demand: .Require
+                },
+                expected: .Known(1, 0)
+            },
+            {
+                read: {
+                    subject: .Proof(type, .Default, context),
+                    demand: .Observe
+                },
+                expected: .Known(1, 1)
+            },
+            {
+                read: {
+                    subject: .Proof(type, .Equality, context),
+                    demand: .Require
+                },
+                expected: .Known(1, 2)
+            },
+            {
+                read: {
+                    subject: .Type(type, .Shape),
+                    demand: .Require
+                },
+                expected: .Known(0xfedcba9876543210u64, 0x0123456789abcdefu64)
+            },
+        ];
+        var encoder = Encoder {
+            output: Writer::archive(),
+            references: ReferenceTable::new(),
+            modules: [],
+            declarations: [],
+            ...
+        };
+        for item in cases {
+            write_expected_input(&encoder, item);
+        }
+        var output = Writer::archive();
+        write_frame(&output, finish_frame(&encoder));
+        let bytes = output.finish();
+        var stream = Reader::archive(bytes);
+        let frame = read_frame(&stream, 0, .Local)?;
+        let types: Vector<usize> = [21];
+        var decoder = Decoder {
+            input: Reader::archive(bytes.slice(frame.payload.start, frame.payload.end)),
+            uses: ReferenceReader::new(bytes, frame)?,
+            references: { slots: [[], [], types, [], [], [], []] },
+            modules: [],
+            declarations: [],
+            identities: nullptr,
+            ...
+        };
+        for item in cases {
+            let decoded = read_expected_input(&decoder)?;
+            check(same_input(decoded.read.subject, item.read.subject));
+            check(decoded.read.demand == item.read.demand);
+            check(same_evidence(decoded.expected, item.expected));
+        }
+        finish_decoding(decoder)?;
+    } catch {
+        ProductError(_) => fail("typed evidence changed its meaning during transport"),
+    }
+}

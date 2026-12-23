@@ -1,0 +1,641 @@
+import .atoms using {
+    read_bool,
+    read_char,
+    read_failures,
+    read_indices,
+    read_print_mode,
+    read_string,
+    read_type_id,
+    read_type_ref,
+    read_u64,
+    read_usize,
+    write_bool,
+    write_char,
+    write_failures,
+    write_indices,
+    write_print_mode,
+    write_string,
+    write_type_id,
+    write_type_ref,
+    write_u64,
+    write_usize
+}
+import .binary using ProductError;
+import .body using {
+    read_call_target,
+    read_exit_set,
+    read_initializers,
+    read_optional_value,
+    read_static_reference,
+    read_value_id,
+    read_values,
+    write_call_target,
+    write_exit_set,
+    write_initializers,
+    write_optional_value,
+    write_static_reference,
+    write_value_id,
+    write_values
+}
+import .enumeration using { read_enum_case, write_enum_case }
+import .fields using { read_static_expression, write_static_expression }
+import .format using { read_format_parts, write_format_parts }
+import .operators using { read_intrinsic, write_intrinsic }
+import .regions using { read_control_id, write_control_id }
+import .roots using { read_expansion_steps, write_expansion_steps }
+import .tags using {
+    binary_operation_tags,
+    cast_kind_tags,
+    read_tag,
+    report_kind_tags,
+    unary_operation_tags,
+    write_tag
+}
+import semantic.body.scope using Local;
+import semantic.product.reference.context using { Decoder, Encoder, read_span, write_span }
+import semantic.program.model using {
+    CheckedExpression,
+    CheckedExpressionKind,
+    CheckedFormat,
+    CheckedOperand,
+    CheckedReport,
+    ReportOperands,
+    ChildOperation,
+    StaticFreeze
+}
+import semantic.type.canonical using { Intrinsic, is_comparison }
+import semantic.type.forms using { FailureRef, TypeRef }
+import semantic.type.query using TypeModel;
+import source.text using Span;
+
+const fn write_expressions(
+    &encoder: Encoder,
+    model: TypeModel,
+    value: Vector<CheckedExpression<TypeRef,Vector<FailureRef>>>
+) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_expression(&encoder, model, item);
+    }
+}
+
+const fn read_expressions(
+    &decoder: Decoder,
+    model: TypeModel
+) -> Vector<CheckedExpression<TypeRef,Vector<FailureRef>>> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<CheckedExpression<TypeRef,Vector<FailureRef>>> = [];
+    for _ in 0..count {
+        let expression = read_expression(&decoder, model)?;
+        match expression.kind {
+            .Report(report) => validate_report_operands(report, values)?,
+            _ => {},
+        }
+        values.push(&&expression);
+    }
+    return values;
+}
+
+// An older product may omit observations. Rebuild just that checked definition
+// when the persisted condition can now explain its operands.
+private const fn validate_report_operands(
+    report: CheckedReport,
+    expressions: [CheckedExpression<TypeRef, Vector<FailureRef>>]
+) throw ProductError {
+    var comparison = false;
+    match report.condition {
+        .Present(value) if value.index < expressions.length() =>
+            match expressions[value.index].kind {
+                .Binary(operation, _, _) => { comparison = is_comparison(operation)
+                        || operation == .And
+                        || operation == .Or; },
+                _ => {},
+            },
+        _ => {},
+    }
+    match report.operands {
+        .Absent if comparison && !report.condition_source.is_empty() => throw ProductError {
+            message: "cached comparison report predates operand observations"
+        },
+        .Sources(_, _) if !comparison => throw ProductError {
+            message: "report operand spellings require a comparison or short-circuit condition"
+        },
+        _ => {},
+    }
+}
+
+private const fn write_expression(
+    &encoder: Encoder,
+    model: TypeModel,
+    value: CheckedExpression<TypeRef,Vector<FailureRef>>
+) {
+    write_type_ref(&encoder, value.value_type);
+    write_expression_kind(&encoder, model, value.value_type, value.kind);
+    write_span(&encoder, value.span);
+    let place = if value.has_place { 1u8 } else { 0u8 };
+    encoder.output.byte(if value.dispatch { place | 2u8 } else { place });
+    write_exit_set(&encoder, value.exits);
+    write_failures(&encoder, value.pending);
+    write_values(&encoder, value.temporary_backings);
+}
+
+private const fn read_expression(
+    &decoder: Decoder,
+    model: TypeModel
+) -> CheckedExpression<TypeRef,Vector<FailureRef>> throw ProductError {
+    let owner = read_type_ref(&decoder)?;
+    let kind = read_expression_kind(&decoder, model, owner)?;
+    let span = read_span(&decoder)?;
+    let flags = decoder.input.byte()?;
+    if flags > 3 => throw ProductError { message: "invalid expression flags" };
+    return {
+        kind: &&kind,
+        value_type: owner,
+        span: span,
+        has_place: (flags & 1) != 0,
+        exits: read_exit_set(&decoder)?,
+        pending: read_failures(&decoder)?,
+        dispatch: (flags & 2) != 0,
+        static_operand: false,
+        temporary_backings: read_values(&decoder)?,
+    };
+}
+
+private const fn write_expression_kind(
+    &encoder: Encoder,
+    model: TypeModel,
+    owner: TypeRef,
+    value: CheckedExpressionKind
+) {
+    match value {
+        .Default => {
+            encoder.output.byte(0);
+        },
+        .Null => {
+            encoder.output.byte(1);
+        },
+        .Integer(item0) => {
+            encoder.output.byte(2);
+            write_u64(&encoder, item0);
+        },
+        .Text(item0) => {
+            encoder.output.byte(3);
+            write_string(&encoder, item0);
+        },
+        .Format(item0) => {
+            encoder.output.byte(4);
+            write_format(&encoder, item0);
+        },
+        .Character(item0) => {
+            encoder.output.byte(5);
+            write_char(&encoder, item0);
+        },
+        .Boolean(item0) => {
+            encoder.output.byte(6);
+            write_bool(&encoder, item0);
+        },
+        .Local(item0) => {
+            encoder.output.byte(7);
+            write_usize(&encoder, item0);
+        },
+        .Constant(item0) => {
+            encoder.output.byte(8);
+            write_static_reference(&encoder, item0);
+        },
+        .Freeze(item0) => {
+            encoder.output.byte(if item0.block_note.is_empty() { 9u8 } else { 36u8 });
+            write_static_freeze(&encoder, item0);
+            if !item0.block_note.is_empty() => write_string(&encoder, item0.block_note);
+        },
+        .Metadata(query) => {
+            encoder.output.byte(33);
+            match query {
+                .Type(query) => {
+                    encoder.output.byte(
+                        match query.use {
+                            .Descriptor => 0u8,
+                            .FieldCount => 2u8,
+                            .CaseCount => 3u8,
+                            .Supports(operation) => match operation {
+                                .Equality => 4u8,
+                                .Copy => 5u8,
+                                .Default => 6u8,
+                            },
+                        }
+                    );
+                    write_type_ref(&encoder, query.subject);
+                    write_static_expression(&encoder, query.source);
+                    write_expansion_steps(&encoder, query.expansion);
+                },
+                .Value(value) => {
+                    encoder.output.byte(1);
+                    write_value_id(&encoder, value);
+                },
+            }
+        },
+        .FunctionValue(target) => {
+            encoder.output.byte(38);
+            write_call_target(&encoder, target);
+        },
+        .CallableWiden(value) => {
+            encoder.output.byte(39);
+            write_value_id(&encoder, value);
+        },
+        .Invoke(target, arguments) => {
+            encoder.output.byte(40);
+            write_value_id(&encoder, target);
+            encoder.output.count(arguments.length());
+            for argument in arguments {
+                write_value_id(&encoder, argument.value);
+                encoder.output.byte(
+                    match argument.use {
+                        .Read => 0u8,
+                        .Place => 1u8,
+                        .Take => 2u8,
+                        _ => {
+                            assert(false, "a callable argument has a declared access mode");
+                        },
+                    }
+                );
+            }
+        },
+        .ClosureView(target, value, stateless) => {
+            encoder.output.byte(41);
+            write_call_target(&encoder, target);
+            write_value_id(&encoder, value);
+            write_bool(&encoder, stateless);
+        },
+        .Call(item0, item1) => {
+            encoder.output.byte(10);
+            write_call_target(&encoder, item0);
+            write_values(&encoder, item1);
+        },
+        .Await(item0) => {
+            encoder.output.byte(11);
+            write_value_id(&encoder, item0);
+        },
+        .Compose(policy, arguments) => {
+            encoder.output.byte(34);
+            encoder.output.byte(
+                match policy {
+                    .WhenAll => 0u8,
+                    .WhenAny => 1u8,
+                    .FirstSuccessful => 2u8,
+                }
+            );
+            write_values(&encoder, arguments);
+        },
+        .Timeout(timeout) => {
+            encoder.output.byte(35);
+            write_value_id(&encoder, timeout.operation);
+            write_value_id(&encoder, timeout.duration);
+            write_type_id(&encoder, timeout.timeout_failure);
+            write_type_id(&encoder, timeout.range_failure);
+        },
+        .Child(item0) => {
+            encoder.output.byte(12);
+            write_child_operation(&encoder, item0);
+        },
+        .Cpp(item0) => {
+            encoder.output.byte(13);
+            write_values(&encoder, item0);
+        },
+        .Print(item0, item1) => {
+            encoder.output.byte(14);
+            write_values(&encoder, item0);
+            write_print_mode(&encoder, item1);
+        },
+        .Report(report) => {
+            match report.operands {
+                .Absent => {
+                    encoder.output.byte(15);
+                    write_report(&encoder, report);
+                },
+                .Sources(left, right) => {
+                    encoder.output.byte(42);
+                    write_report(&encoder, report);
+                    write_operand_spelling(&encoder, left);
+                    write_operand_spelling(&encoder, right);
+                },
+            }
+        },
+        .Take(item0) => {
+            encoder.output.byte(16);
+            write_value_id(&encoder, item0);
+        },
+        .AddressOf(item0) => {
+            encoder.output.byte(17);
+            write_value_id(&encoder, item0);
+        },
+        .Dereference(item0) => {
+            encoder.output.byte(18);
+            write_value_id(&encoder, item0);
+        },
+        .Unary(item0, item1) => {
+            encoder.output.byte(19);
+            write_tag(&encoder, item0);
+            write_value_id(&encoder, item1);
+        },
+        .Binary(item0, item1, item2) => {
+            encoder.output.byte(20);
+            write_tag(&encoder, item0);
+            write_value_id(&encoder, item1);
+            write_value_id(&encoder, item2);
+        },
+        .Range(item0, item1, item2) => {
+            encoder.output.byte(21);
+            write_value_id(&encoder, item0);
+            write_value_id(&encoder, item1);
+            write_bool(&encoder, item2);
+        },
+        .Field(item0, item1) => {
+            encoder.output.byte(22);
+            write_value_id(&encoder, item0);
+            write_usize(&encoder, item1);
+        },
+        .Index(base, .First) => {
+            encoder.output.byte(43);
+            write_value_id(&encoder, base);
+        },
+        .Index(base, .Last) => {
+            encoder.output.byte(44);
+            write_value_id(&encoder, base);
+        },
+        .Index(item0, .At(item1)) => {
+            encoder.output.byte(23);
+            write_value_id(&encoder, item0);
+            write_value_id(&encoder, item1);
+        },
+        .Construct(item0) => {
+            encoder.output.byte(24);
+            write_initializers(&encoder, item0);
+        },
+        .EnumCase(item0, item1) => {
+            encoder.output.byte(25);
+            write_enum_case(&encoder.output, model, owner, item0);
+            write_values(&encoder, item1);
+        },
+        .Tuple(item0) => {
+            encoder.output.byte(26);
+            write_values(&encoder, item0);
+        },
+        .Control(item0) => {
+            encoder.output.byte(27);
+            write_control_id(&encoder, item0);
+        },
+        .VectorLiteral(item0) => {
+            encoder.output.byte(28);
+            write_values(&encoder, item0);
+        },
+        .Array(item0) => {
+            encoder.output.byte(29);
+            write_values(&encoder, item0);
+        },
+        .Cast(item0, item1) => {
+            encoder.output.byte(30);
+            write_value_id(&encoder, item0);
+            write_tag(&encoder, item1);
+        },
+        .Intrinsic(item0, item1) => {
+            encoder.output.byte(31);
+            write_intrinsic(&encoder, item0);
+            write_values(&encoder, item1);
+        },
+        .Floating(bits) => {
+            encoder.output.byte(37);
+            write_u64(&encoder, bits);
+        },
+        .Propagate(item0) => {
+            encoder.output.byte(32);
+            write_value_id(&encoder, item0);
+        },
+    }
+}
+
+private const fn read_expression_kind(
+    &decoder: Decoder,
+    model: TypeModel,
+    owner: TypeRef
+) -> CheckedExpressionKind throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Default,
+        1 => .Null,
+        2 => .Integer(read_u64(&decoder)?),
+        3 => .Text(read_string(&decoder)?),
+        4 => .Format(read_format(&decoder)?),
+        5 => .Character(read_char(&decoder)?),
+        6 => .Boolean(read_bool(&decoder)?),
+        7 => .Local(read_usize(&decoder)?),
+        8 => .Constant(read_static_reference(&decoder)?),
+        9 => .Freeze(read_static_freeze(&decoder)?),
+        10 => .Call(read_call_target(&decoder)?, read_values(&decoder)?),
+        11 => .Await(read_value_id(&decoder)?),
+        12 => .Child(read_child_operation(&decoder)?),
+        13 => .Cpp(read_values(&decoder)?),
+        14 => .Print(read_values(&decoder)?, read_print_mode(&decoder)?),
+        15 => .Report(read_report(&decoder)?),
+        16 => .Take(read_value_id(&decoder)?),
+        17 => .AddressOf(read_value_id(&decoder)?),
+        18 => .Dereference(read_value_id(&decoder)?),
+        19 => .Unary(read_tag(&decoder, unary_operation_tags)?, read_value_id(&decoder)?),
+        20 => .Binary(
+            read_tag(&decoder, binary_operation_tags)?,
+            read_value_id(&decoder)?,
+            read_value_id(&decoder)?
+        ),
+        21 => .Range(read_value_id(&decoder)?, read_value_id(&decoder)?, read_bool(&decoder)?),
+        22 => .Field(read_value_id(&decoder)?, read_usize(&decoder)?),
+        23 => .Index(read_value_id(&decoder)?, .At(read_value_id(&decoder)?)),
+        43 => .Index(read_value_id(&decoder)?, .First),
+        44 => .Index(read_value_id(&decoder)?, .Last),
+        24 => .Construct(read_initializers(&decoder)?),
+        25 => .EnumCase(read_enum_case(&decoder.input, model, owner)?, read_values(&decoder)?),
+        26 => .Tuple(read_values(&decoder)?),
+        27 => .Control(read_control_id(&decoder)?),
+        28 => .VectorLiteral(read_values(&decoder)?),
+        29 => .Array(read_values(&decoder)?),
+        30 => .Cast(read_value_id(&decoder)?, read_tag(&decoder, cast_kind_tags)?),
+        31 => .Intrinsic(read_intrinsic(&decoder)?, read_values(&decoder)?),
+        32 => .Propagate(read_value_id(&decoder)?),
+        33 => {
+            let tag = decoder.input.byte()?;
+            .Metadata(
+                match tag {
+                    0 | 2 | 3 | 4 => .Type({
+                        subject: read_type_ref(&decoder)?,
+                        source: read_static_expression(&decoder)?,
+                        expansion: read_expansion_steps(&decoder)?,
+                        use: match tag {
+                            2 => .FieldCount,
+                            3 => .CaseCount,
+                            4 => .Supports(.Equality),
+                            5 => .Supports(.Copy),
+                            6 => .Supports(.Default),
+                            _ => .Descriptor,
+                        },
+                    }),
+                    1 => .Value(read_value_id(&decoder)?),
+                    _ => { throw ProductError { message: "invalid MetadataQuery product tag" }; },
+                }
+            )
+        },
+        34 => .Compose(
+            match decoder.input.byte()? {
+                0 => .WhenAll,
+                1 => .WhenAny,
+                2 => .FirstSuccessful,
+                _ => throw ProductError { message: "invalid async composition policy" },
+            },
+            read_values(&decoder)?
+        ),
+        35 => .Timeout({
+            operation: read_value_id(&decoder)?,
+            duration: read_value_id(&decoder)?,
+            timeout_failure: read_type_id(&decoder)?,
+            range_failure: read_type_id(&decoder)?,
+        }),
+        36 => {
+            var freeze = read_static_freeze(&decoder)?;
+            freeze.block_note = read_string(&decoder)?;
+            if freeze.block_note.is_empty() =>
+                throw ProductError { message: "empty const block context in a staged expression" };
+            .Freeze(&&freeze)
+        },
+        37 => .Floating(read_u64(&decoder)?),
+        38 => .FunctionValue(read_call_target(&decoder)?),
+        39 => .CallableWiden(read_value_id(&decoder)?),
+        40 => {
+            let target = read_value_id(&decoder)?;
+            let count = decoder.input.sequence()?;
+            var arguments = Vector<CheckedOperand>::with_capacity(count);
+            for _ in 0..count {
+                let value = read_value_id(&decoder)?;
+                arguments.push({
+                    value: value,
+                    use: match decoder.input.byte()? {
+                        0 => .Read,
+                        1 => .Place,
+                        2 => .Take,
+                        _ => throw ProductError { message: "invalid callable argument access" },
+                    },
+                });
+            }
+            .Invoke(target, &&arguments)
+        },
+        41 => .ClosureView(
+            read_call_target(&decoder)?,
+            read_value_id(&decoder)?,
+            read_bool(&decoder)?
+        ),
+        42 => {
+            var report = read_report(&decoder)?;
+            let left = read_operand_spelling(&decoder, report.condition_source)?;
+            let right = read_operand_spelling(&decoder, report.condition_source)?;
+            if left.end >= right.start =>
+                throw ProductError { message: "overlapping report operand spellings" };
+            report.operands = .Sources(left, right);
+            .Report(&&report)
+        },
+        _ => { throw ProductError { message: "invalid CheckedExpressionKind product tag" }; },
+    };
+}
+
+private const fn write_format(&encoder: Encoder, value: CheckedFormat) {
+    write_optional_value(&encoder, value.receiver);
+    write_format_parts(&encoder, value.parts);
+    write_values(&encoder, value.arguments);
+}
+
+private const fn read_format(&decoder: Decoder) -> CheckedFormat throw ProductError => {
+    receiver: read_optional_value(&decoder)?,
+    parts: read_format_parts(&decoder)?,
+    arguments: read_values(&decoder)?,
+};
+
+private const fn write_static_freeze(&encoder: Encoder, value: StaticFreeze) {
+    write_value_id(&encoder, value.value);
+    write_static_expression(&encoder, value.source);
+    write_expansion_steps(&encoder, value.expansion);
+}
+
+private const fn read_static_freeze(&decoder: Decoder) -> StaticFreeze throw ProductError => {
+    value: read_value_id(&decoder)?,
+    source: read_static_expression(&decoder)?,
+    expansion: read_expansion_steps(&decoder)?,
+    ...
+};
+
+private const fn write_child_operation(&encoder: Encoder, value: ChildOperation) {
+    match value {
+        .Await(item0) => {
+            encoder.output.byte(0);
+            write_usize(&encoder, item0);
+        },
+        .Wait(item0) => {
+            encoder.output.byte(1);
+            write_indices(&encoder, item0);
+        },
+        .Close(item0) => {
+            encoder.output.byte(2);
+            write_usize(&encoder, item0);
+        },
+        .Cancel(item0) => {
+            encoder.output.byte(3);
+            write_usize(&encoder, item0);
+        },
+    }
+}
+
+private const fn read_child_operation(&decoder: Decoder) -> ChildOperation throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Await(read_usize(&decoder)?),
+        1 => .Wait(read_indices(&decoder)?),
+        2 => .Close(read_usize(&decoder)?),
+        3 => .Cancel(read_usize(&decoder)?),
+        _ => { throw ProductError { message: "invalid ChildOperation product tag" }; },
+    };
+}
+
+// The spellings index the persisted condition text; they are not source locations.
+private const fn write_operand_spelling(&encoder: Encoder, span: Span) {
+    write_usize(&encoder, span.start as usize);
+    write_usize(&encoder, span.end as usize);
+}
+
+private const fn read_operand_spelling(
+    &decoder: Decoder,
+    condition: str
+) -> Span throw ProductError {
+    let start = read_usize(&decoder)?;
+    let end = read_usize(&decoder)?;
+    let bytes = condition.bytes;
+    if start >= end
+        || end > bytes.length()
+        || end > 0xffffffffusize
+        || (bytes[start] & 0xc0) == 0x80
+        || (end < bytes.length() && (bytes[end] & 0xc0) == 0x80) =>
+        throw ProductError { message: "invalid report operand spelling" };
+    return {
+        start: start as u32,
+        end: end as u32
+    };
+}
+
+private const fn write_report(&encoder: Encoder, value: CheckedReport) {
+    write_tag(&encoder, value.kind);
+    write_optional_value(&encoder, value.condition);
+    write_optional_value(&encoder, value.message);
+    write_string(&encoder, value.condition_source);
+    write_span(&encoder, value.operation);
+}
+
+private const fn read_report(&decoder: Decoder) -> CheckedReport throw ProductError => {
+    kind: read_tag(&decoder, report_kind_tags)?,
+    condition: read_optional_value(&decoder)?,
+    message: read_optional_value(&decoder)?,
+    condition_source: read_string(&decoder)?,
+    operation: read_span(&decoder)?,
+    ...
+};

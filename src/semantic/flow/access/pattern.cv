@@ -1,0 +1,476 @@
+import .borrow using { element_fact, protect_origins }
+import .exit using { FlowExit, LocalPath, merge_exit, merge_flow }
+import .local using { add_local, own_place, pattern_plan, place_view }
+import .nulls using { NullProjection, join_nulls, null_prefix, project_nulls }
+import .place using {
+    ProtectionMode,
+    ContainedReference,
+    merge_origins,
+    merge_references,
+    project_origins,
+    project_references,
+}
+import .pointer using project_null_places;
+import .state using { AccessState, ValueFact, local_id_index, may_contain }
+import .value using evaluate_header;
+import semantic.flow.control.coverage using { pattern_outcomes, patterns_exhaustive }
+import semantic.flow.control.domain using CoverageInput;
+import semantic.flow.control.reflow using catch_case;
+import semantic.program.model using {
+    CheckedCatchAlternative,
+    CheckedOptionalValue,
+    CheckedTry,
+    CheckedPatternID,
+}
+import semantic.type.enumeration using multiple_cases;
+import semantic.type.forms using { FailureRef, FailureTerm, TypeRef }
+import semantic.type.identity using { same_ref }
+import semantic.type.query using { prove_same_type, shape }
+import source.text using { CompileError, Span, compile_error }
+
+struct PatternBinding {
+    local: usize,
+    fact: ValueFact,
+}
+
+// The accepted path stays in state.locals. Only rejection and abrupt transfers
+// need snapshots; candidate bindings do not become active locals until success.
+struct PatternResult {
+    accepted: bool,
+    rejected: LocalPath,
+    bindings: Vector<PatternBinding>,
+    exits: Vector<FlowExit>,
+}
+
+private const fn merge_pattern_bindings(
+    &bindings: Vector<PatternBinding>,
+    incoming: [PatternBinding]
+) {
+    for binding in incoming {
+        var index = 0usize;
+        while index < bindings.length() && bindings[index].local != binding.local {
+            index += 1;
+        }
+        if index == bindings.length() {
+            bindings.push(binding);
+        } else {
+            assert(
+                bindings[index].fact.has_place == binding.fact.has_place,
+                "pattern alternatives share the subject storage policy"
+            );
+            merge_origins(&bindings[index].fact.places, binding.fact.places);
+            merge_references(&bindings[index].fact.borrows, binding.fact.borrows);
+            merge_references(&bindings[index].fact.holds, binding.fact.holds);
+            join_nulls(&bindings[index].fact.nulls, binding.fact.nulls);
+            for place in binding.fact.null_places {
+                var found = false;
+                for previous in bindings[index].fact.null_places {
+                    if previous.local == place.local
+                        && previous.path.length() == place.path.length()
+                        && null_prefix(previous.path, place.path) =>
+                        found = true;
+                }
+                if !found => bindings[index].fact.null_places.push(place);
+            }
+        }
+    }
+}
+
+private const fn pattern_coverage(state: AccessState, span: Span) -> CoverageInput => {
+    model: state.model,
+    patterns: state.output.patterns,
+    expressions: state.output.expressions,
+    span: span,
+};
+
+private const fn continue_pattern(
+    &state: AccessState,
+    &result: PatternResult,
+    id: CheckedPatternID,
+    origin: ValueFact,
+    span: Span,
+    static_inputs: bool
+) -> void throw CompileError {
+    if !result.accepted => return;
+    let child = pattern(&state, id, origin, span, static_inputs)?;
+    merge_flow(&result.exits, child.exits);
+    result.accepted = child.accepted;
+    if child.accepted => merge_pattern_bindings(&result.bindings, child.bindings);
+    else => result.bindings.clear();
+    result.rejected.join((&&child).rejected);
+}
+
+private const fn pattern_alternatives(
+    &state: AccessState,
+    alternatives: [CheckedPatternID],
+    origin: ValueFact,
+    subject: TypeRef,
+    span: Span,
+    static_inputs: bool
+) -> PatternResult throw CompileError {
+    var result = PatternResult {
+        rejected: LocalPath::absent(),
+        ...
+    };
+    var accepted = LocalPath::absent();
+    if alternatives.is_empty() => result.rejected.merge(state.locals);
+    for index in 0..alternatives.length() {
+        let child = pattern(&state, alternatives[index], origin, span, static_inputs)?;
+        merge_flow(&result.exits, child.exits);
+        if child.accepted {
+            accepted.merge(state.locals);
+            merge_pattern_bindings(&result.bindings, child.bindings);
+        }
+        if !child.rejected.reachable() => break;
+        if index != 0
+            && patterns_exhaustive(
+                pattern_coverage(state, span),
+                subject,
+                alternatives.slice(0, index + 1)
+            )? =>
+            break;
+        let rejected = (&&child).rejected;
+        if index + 1 == alternatives.length() => result.rejected = &&rejected;
+        else => rejected.resume(&state.locals);
+    }
+    result.accepted = accepted.resume(&state.locals);
+    return result;
+}
+
+const fn pattern(
+    &state: AccessState,
+    id: CheckedPatternID,
+    origin: ValueFact,
+    span: Span,
+    static_inputs: bool
+) -> PatternResult throw CompileError {
+    var result = PatternResult {
+        accepted: true,
+        rejected: LocalPath::absent(),
+        ...
+    };
+    match state.output.patterns[id.index].kind {
+        .Binding(local) => {
+            var fact = origin;
+            match pattern_plan(&state, local) {
+                .Copy | .Move => {
+                    fact.has_place = false;
+                    fact.places.clear();
+                    fact.writable = false;
+                },
+                .Read => {
+                    fact.writable = false;
+                },
+                .Write => {
+                    if !fact.has_place || !fact.writable || fact.places.is_empty() =>
+                        throw compile_error(
+                            state.output.bindings[local].span,
+                            "Write pattern binding requires a writable subject"
+                        );
+                },
+                _ => assert(false, "a product binding owns or selects its subject"),
+            }
+            if !may_contain(&state, state.output.patterns[id.index].value_type, .View) =>
+                fact.borrows.clear();
+            if !may_contain(&state, state.output.patterns[id.index].value_type, .Operation) =>
+                fact.holds.clear();
+            result.bindings.push({
+                local: local,
+                fact: &&fact
+            });
+        },
+        .Or(alternatives) => return pattern_alternatives(
+            &state,
+            alternatives,
+            origin,
+            state.output.patterns[id.index].value_type,
+            span,
+            static_inputs
+        )?,
+        .Range(lower, upper, _) => {
+            let bounds: [CheckedOptionalValue; 2] = [lower, upper];
+            for bound in bounds {
+                match bound {
+                    .Absent => {},
+                    .Present(value) => {
+                        let normal = evaluate_header(
+                            &state,
+                            value,
+                            .Value,
+                            static_inputs,
+                            &result.exits
+                        )?;
+                        if !normal {
+                            result.accepted = false;
+                            return result;
+                        }
+                    },
+                }
+            }
+            let outcomes = pattern_outcomes(pattern_coverage(state, span), id)?;
+            result.accepted = outcomes.accepted;
+            if outcomes.rejected => result.rejected.merge(state.locals);
+        },
+        .Product(fields) => {
+            for field in fields {
+                var fact = match shape(state.model, state.output.patterns[id.index].value_type) {
+                    .Array(_, _) => element_fact(
+                        &state,
+                        origin,
+                        state.output.patterns[id.index].value_type,
+                        state.output.patterns[field.pattern.index].value_type,
+                        .Index(field.index)
+                    ),
+                    _ => {
+                        var selected = origin;
+                        selected.places = project_origins(origin.places, .Field(field.index));
+                        selected.borrows = project_references(origin.borrows, .Field(field.index));
+                        selected.holds = project_references(origin.holds, .Field(field.index));
+                        selected
+                    },
+                };
+                let projection = match shape(
+                    state.model,
+                    state.output.patterns[id.index].value_type
+                ) {
+                    .Array(_, _) => NullProjection::Element(field.index),
+                    _ => .Field(field.index),
+                };
+                fact.nulls = project_nulls(origin.nulls, projection);
+                fact.null_places = project_null_places(origin.null_places, projection);
+                continue_pattern(&state, &result, field.pattern, fact, span, static_inputs)?;
+                if !result.accepted => break;
+            }
+        },
+        .EnumCase(item, fields) => {
+            if multiple_cases(state.model, state.output.patterns[id.index].value_type) =>
+                result.rejected.merge(state.locals);
+            for index in 0..fields.length() {
+                var fact = origin;
+                fact.places = project_origins(origin.places, .Payload(item, index));
+                fact.borrows = project_references(origin.borrows, .Payload(item, index));
+                fact.holds = project_references(origin.holds, .Payload(item, index));
+                fact.nulls = project_nulls(origin.nulls, .Payload(item, index));
+                fact.null_places = project_null_places(origin.null_places, .Payload(item, index));
+                continue_pattern(&state, &result, fields[index], fact, span, static_inputs)?;
+                if !result.accepted => break;
+            }
+        },
+        .Wildcard => {},
+        .Integer(_) | .Floating(_) | .Boolean(_) | .Character(_) | .Text(_) => {
+            result.rejected.merge(state.locals);
+        },
+    }
+    return result;
+}
+
+// A discard retains contained loans without exposing a readable selection.
+const fn protect_binding(&state: AccessState, local: usize, read_protection: ProtectionMode) {
+    let index = local_id_index(state, local);
+    match pattern_plan(&state, local) {
+        .Read if !state.output.bindings[local].name.is_empty() => {
+            let own = own_place(local);
+            protect_origins(&state, place_view(state.locals[index].places, own), read_protection);
+        },
+        .Read | .Copy | .Move => {},
+        .Write => {
+            let own = own_place(local);
+            protect_origins(&state, place_view(state.locals[index].places, own), .Selected);
+        },
+        _ => assert(false, "a product binding owns or selects its subject"),
+    }
+}
+
+const fn install_pattern(
+    &state: AccessState,
+    bindings: [PatternBinding],
+    read_protection: ProtectionMode
+) {
+    for binding in bindings {
+        add_local(&state, binding.local, binding.fact);
+        protect_binding(&state, binding.local, read_protection);
+    }
+}
+
+struct CatchAttempt {
+    accepted: bool,
+    bindings: Vector<PatternBinding>,
+    selected: Vector<FlowExit>,
+    rejected: Vector<FlowExit>,
+    exits: Vector<FlowExit>,
+}
+
+const fn term_possible(state: AccessState, term: FailureTerm) -> bool {
+    match term.atom {
+        .Type(type) => {
+            for excluded in term.excluded {
+                if prove_same_type(state.model, type, excluded) == .Yes => return false;
+            }
+        },
+        _ => {},
+    }
+    return true;
+}
+
+private const fn exclude_type(&term: FailureTerm, type: TypeRef) {
+    for previous in term.excluded {
+        if same_ref(previous, type) => return;
+    }
+    term.excluded.push(type);
+}
+
+const fn catch_pattern(
+    &state: AccessState,
+    alternatives: [CheckedCatchAlternative<TypeRef>],
+    original: FailureTerm,
+    borrowed: [ContainedReference],
+    span: Span
+) -> CatchAttempt throw CompileError {
+    var result = CatchAttempt {};
+    var accepted = LocalPath::absent();
+    var remaining = true;
+    var term = original;
+    var previous: Vector<CheckedPatternID> = [];
+    for alternative in alternatives {
+        if !remaining => break;
+        match catch_case(state.model, alternative.kind, term) {
+            .Impossible => {},
+            .Wildcard => {
+                accepted.merge(state.locals);
+                merge_exit(
+                    &result.selected,
+                    .Failure(term, Vector<ContainedReference>::from_slice(borrowed), span),
+                    state.locals
+                );
+                remaining = false;
+            },
+            .Typed(subject, pattern_id, proof) => {
+                let before = if proof == .Pending { state.locals } else { [] };
+                let child = pattern(
+                    &state,
+                    pattern_id,
+                    {
+                        borrows: Vector<ContainedReference>::from_slice(borrowed),
+                        ...
+                    },
+                    span,
+                    false
+                )?;
+                merge_flow(&result.exits, child.exits);
+                if child.accepted {
+                    accepted.merge(state.locals);
+                    merge_pattern_bindings(&result.bindings, child.bindings);
+                    merge_exit(
+                        &result.selected,
+                        .Failure(term, Vector<ContainedReference>::from_slice(borrowed), span),
+                        state.locals
+                    );
+                }
+                var rejected = (&&child).rejected;
+                let completed = !rejected.reachable();
+                if proof == .Pending => rejected.merge(before);
+                if proof == .Yes {
+                    previous.push(pattern_id);
+                }
+                var covered = completed;
+                if !covered && previous.length() > 1 {
+                    covered = patterns_exhaustive(
+                        pattern_coverage(state, span),
+                        subject,
+                        previous
+                    )?;
+                }
+                if covered {
+                    exclude_type(&term, subject);
+                }
+                remaining = (!covered || term_possible(state, term))
+                    && rejected.resume(&state.locals);
+            },
+        }
+    }
+
+    if remaining => merge_exit(
+        &result.rejected,
+        .Failure(term, Vector<ContainedReference>::from_slice(borrowed), span),
+        state.locals
+    );
+    result.accepted = accepted.resume(&state.locals);
+    return result;
+}
+
+private const fn catch_covered(
+    state: AccessState,
+    attempt: CheckedTry<TypeRef, Vector<FailureRef>>,
+    last: usize,
+    subject: TypeRef,
+    span: Span
+) -> bool throw CompileError {
+    var patterns: Vector<CheckedPatternID> = [];
+    for index in 0..last + 1 {
+        match attempt.arms[index].guard {
+            .Present(_) => continue,
+            .Absent => {}
+        }
+        for alternative in attempt.arms[index].alternatives {
+            match alternative.kind {
+                .Wildcard => return true,
+                .Typed(type, pattern) => {
+                    if prove_same_type(state.model, subject, type) == .Yes =>
+                        patterns.push(pattern);
+                },
+            }
+        }
+    }
+    return !patterns.is_empty()
+        && patterns_exhaustive(pattern_coverage(state, span), subject, patterns)?;
+}
+
+const fn catch_rejections(
+    state: AccessState,
+    attempt: CheckedTry<TypeRef, Vector<FailureRef>>,
+    last: usize,
+    source: [FlowExit]
+) -> Vector<FlowExit> throw CompileError {
+    var result: Vector<FlowExit> = [];
+    for exit in source {
+        match exit.kind {
+            .Failure(term, borrowed, span) => {
+                var remaining = term;
+                match term.atom {
+                    .Type(type) => {
+                        if catch_covered(state, attempt, last, type, span)? => continue;
+                    },
+                    .Parameter(_) | .Callable(_) => {
+                        for index in 0..last + 1 {
+                            match attempt.arms[index].guard {
+                                .Present(_) => continue,
+                                .Absent => {}
+                            }
+                            for alternative in attempt.arms[index].alternatives {
+                                match alternative.kind {
+                                    .Typed(type, _) => {
+                                        if catch_covered(state, attempt, last, type, span)? {
+                                            exclude_type(&remaining, type);
+                                        }
+                                    },
+                                    .Wildcard => {},
+                                }
+                            }
+                        }
+                    },
+                }
+                merge_flow(
+                    &result,
+                    [
+                        {
+                            kind: .Failure(remaining, borrowed, span),
+                            locals: exit.locals
+                        }
+                    ]
+                );
+            },
+            _ => assert(false, "catch rejection retains a nominal failure"),
+        }
+    }
+    return result;
+}

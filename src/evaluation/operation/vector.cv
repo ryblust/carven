@@ -1,0 +1,209 @@
+import evaluation.execution.model using {
+    Input,
+    State,
+    Transfer,
+    admit_construction,
+    snapshot_element,
+    check_construction,
+    transfer_error,
+    step
+}
+import evaluation.value.access using sequence_element;
+import evaluation.value.storage using {
+    ObjectID,
+    account_construction,
+    attach_child,
+    attach_children,
+    capacity,
+    element,
+    length,
+    release_storage,
+    storage_address,
+    store,
+    object_slot,
+}
+import evaluation.value.transfer using { assign_prepared, move_value }
+import semantic.type.canonical using TypeID;
+import source.text using Span;
+
+// The runtime reserves its high length bit for retained immutable backing.
+private const maximum_capacity = ~0usize >> 1;
+
+private const fn check_capacity(input: Input, minimum: usize, span: Span) throw Transfer {
+    if minimum > maximum_capacity =>
+        throw transfer_error(input.source, span, "Vector capacity is out of bounds");
+}
+
+const fn new_vector(
+    input: Input,
+    result_type: TypeID,
+    minimum: usize,
+    span: Span,
+    &state: State
+) -> ObjectID throw Transfer {
+    check_capacity(input, minimum, span)?;
+    admit_construction(input.source, span, minimum, state)?;
+    return store(
+        &state.result.memory,
+        {
+            value_type: result_type,
+            kind: .Vector({
+                capacity: minimum,
+                ...
+            })
+        }
+    );
+}
+
+const fn vector_from_slice(
+    input: Input,
+    result_type: TypeID,
+    source: ObjectID,
+    span: Span,
+    &state: State
+) -> ObjectID throw Transfer {
+    let count = length(state.result.memory, source);
+    let owner = new_vector(input, result_type, count, span, &state)?;
+    vector_append(input, owner, source, span, &state)?;
+    return owner;
+}
+
+const fn vector_reserve(
+    input: Input,
+    owner: ObjectID,
+    minimum: usize,
+    span: Span,
+    &state: State
+) -> void throw Transfer {
+    let previous_capacity = capacity(state.result.memory, owner);
+    if minimum <= previous_capacity => return;
+    check_capacity(input, minimum, span)?;
+    let growth = minimum - previous_capacity;
+    admit_construction(input.source, span, growth, state)?;
+    account_construction(&state.result.memory, growth);
+    let count = length(state.result.memory, owner);
+    var children = Vector<ObjectID>::with_capacity(count);
+    for index in 0..count {
+        step(input, span, &state)?;
+        let previous = element(state.result.memory, owner, index);
+        let previous_address = storage_address(state.result.memory, previous);
+        children.push(move_value(&state.result.memory, previous));
+        check_construction(input.source, span, state)?;
+        release_storage(&state.result.memory, previous_address);
+    }
+    let slot = object_slot(state.result.memory, owner.index);
+    match state.result.memory.values.payloads[slot].kind {
+        .Vector(&vector) => {
+            vector.elements = &&children;
+            vector.capacity = minimum;
+        },
+        _ => assert(false, "checked reserve requires owning Vector storage"),
+    }
+    attach_children(&state.result.memory, owner);
+}
+
+private const fn grow_vector(
+    input: Input,
+    owner: ObjectID,
+    minimum: usize,
+    span: Span,
+    &state: State
+) -> void throw Transfer {
+    let previous = capacity(state.result.memory, owner);
+    if minimum > previous {
+        let grown = if previous <= maximum_capacity / 2 { previous * 2 } else { maximum_capacity };
+        vector_reserve(input, owner, grown.max(minimum), span, &state)?;
+    }
+}
+
+const fn vector_push(
+    input: Input,
+    owner: ObjectID,
+    value: ObjectID,
+    span: Span,
+    &state: State
+) -> void throw Transfer {
+    let count = length(state.result.memory, owner);
+    if count == maximum_capacity =>
+        throw transfer_error(input.source, span, "Vector capacity is out of bounds");
+    grow_vector(input, owner, count + 1, span, &state)?;
+    let slot = object_slot(state.result.memory, owner.index);
+    match state.result.memory.values.payloads[slot].kind {
+        .Vector(&vector) => vector.elements.push(value),
+        _ => assert(false, "checked push requires owning Vector storage"),
+    }
+    attach_child(&state.result.memory, owner, count, value);
+}
+
+const fn vector_append(
+    input: Input,
+    owner: ObjectID,
+    source: ObjectID,
+    span: Span,
+    &state: State
+) -> void throw Transfer {
+    let count = length(state.result.memory, source);
+    if count == 0 => return;
+    let previous = length(state.result.memory, owner);
+    if count > maximum_capacity - previous =>
+        throw transfer_error(input.source, span, "Vector capacity is out of bounds");
+    grow_vector(input, owner, previous + count, span, &state)?;
+    for index in 0..count {
+        step(input, span, &state)?;
+        let selected = sequence_element(input, source, index, span, &state)?;
+        let copied = snapshot_element(input.source, span, selected, &state)?;
+        check_construction(input.source, span, state)?;
+        vector_push(input, owner, copied, span, &state)?;
+    }
+}
+
+const fn vector_remove(
+    input: Input,
+    owner: ObjectID,
+    offset: usize,
+    span: Span,
+    &state: State
+) -> ObjectID throw Transfer {
+    let count = length(state.result.memory, owner);
+    let selected = element(state.result.memory, owner, offset);
+    let result = move_value(&state.result.memory, selected);
+    check_construction(input.source, span, state)?;
+    for position in offset + 1..count {
+        step(input, span, &state)?;
+        let destination = element(state.result.memory, owner, position - 1);
+        let source = element(state.result.memory, owner, position);
+        let incoming = move_value(&state.result.memory, source);
+        check_construction(input.source, span, state)?;
+        let incoming_address = storage_address(state.result.memory, incoming);
+        assign_prepared(&state.result.memory, destination, incoming);
+        release_storage(&state.result.memory, incoming_address);
+    }
+    drop_tail(owner, &state);
+    return result;
+}
+
+// Detach the last child before release so an interrupted truncation still owns
+// exactly the live prefix. Releasing storage can move the owner's payload.
+private const fn drop_tail(owner: ObjectID, &state: State) {
+    let slot = object_slot(state.result.memory, owner.index);
+    let tail = match state.result.memory.values.payloads[slot].kind {
+        .Vector(&vector) => vector.elements.pop(),
+        _ => { assert(false, "checked tail removal requires owning Vector storage"); },
+    };
+    let address = storage_address(state.result.memory, tail);
+    release_storage(&state.result.memory, address);
+}
+
+const fn vector_truncate(
+    input: Input,
+    owner: ObjectID,
+    limit: usize,
+    span: Span,
+    &state: State
+) throw Transfer {
+    let count = length(state.result.memory, owner);
+    for _ in limit..count {
+        step(input, span, &state)?;
+        drop_tail(owner, &state);
+    }
+}

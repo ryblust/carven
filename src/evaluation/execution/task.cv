@@ -1,0 +1,407 @@
+import .model using { Input, Transfer, admit_construction }
+import .stack using {
+    frame_bindings,
+    release_binding,
+    Machine,
+    Task,
+    TaskStatus,
+    ChildBinding,
+    Work,
+    execution_context,
+    execution_depth,
+    pop_value,
+    push,
+    push_unit,
+    push_value,
+    restore_context
+}
+import evaluation.native.pending using { AwaitNative, cancel_pending }
+import evaluation.value.storage using { ChildIDs, release_storage, storage_address, store }
+import semantic.program.model using ValueID;
+
+const fn enqueue(&machine: Machine, id: usize) {
+    machine.tasks[id].status = .Ready;
+    machine.ready.push(id);
+}
+
+const fn select_ready(&machine: Machine) -> bool {
+    if machine.ready.is_empty() => return false;
+    let next = machine.ready[machine.ready_head];
+    machine.ready_head += 1;
+    if machine.ready_head == machine.ready.length() {
+        machine.ready.clear();
+        machine.ready_head = 0;
+    } else if machine.ready_head >= 64
+        && machine.ready_head >= machine.ready.length() - machine.ready_head
+    {
+        machine.ready = Vector<usize>::from_slice(
+            machine.ready.slice(machine.ready_head, machine.ready.length())
+        );
+        machine.ready_head = 0;
+    }
+    machine.tasks[machine.current].context = execution_context(machine);
+    machine.current = next;
+    machine.tasks[next].status = .Running;
+    restore_context(&machine, machine.tasks[next].context);
+    return true;
+}
+
+private const fn child_id(machine: Machine, activation: usize, local: usize) -> usize {
+    var index = machine.tasks[machine.current].children.length();
+    while index != 0 {
+        index -= 1;
+        let child = machine.tasks[machine.current].children[index];
+        match machine.tasks[child].binding {
+            .Lexical(owner, slot) if owner == activation && slot == local => return child,
+            _ => {},
+        }
+    }
+    assert(false, "a lexical child belongs to an active source scope");
+}
+
+const fn start_child(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    local: usize,
+    value: ValueID
+) {
+    let parent = machine.current;
+    var scope = machine.tasks[parent].pending.length();
+    while scope != 0 {
+        scope -= 1;
+        match machine.tasks[parent].pending[scope].kind {
+            .Scope(count, base) => {
+                machine.tasks[parent].pending[scope].kind = .ChildScope(
+                    count,
+                    base,
+                    machine.tasks[parent].children.length()
+                );
+                break;
+            },
+            .ChildScope(_, _, _) => break,
+            _ => {},
+        }
+    }
+    let held = pop_value(&machine);
+    let result = match source.program.types[source.expressions[value.index].value_type.index].kind {
+        .Operation(result, _) => result,
+        _ => {
+            assert(false, "a lexical child starts a cold operation");
+        },
+    };
+    let waiting = AwaitNative {
+        held: held,
+        source: source.source,
+        span: source.expressions[value.index].span,
+        result: result
+    };
+    spawn(
+        &machine,
+        activation,
+        .Lexical(activation, local),
+        [
+            {
+                kind: .ActivateChild(waiting),
+                ...
+            }
+        ]
+    );
+}
+
+const fn spawn(
+    &machine: Machine,
+    activation: usize,
+    binding: ChildBinding,
+    &&startup: Vector<Work>
+) {
+    let parent = machine.current;
+    let child = Task {
+        parent: parent,
+        binding: binding,
+        context: execution_context(machine),
+        parent_depth: execution_depth(machine) - 1,
+        cancelled: machine.tasks[parent].cancelled,
+        activations: [
+            {
+                owner: machine.tasks[parent].activations[activation].owner,
+                mode: .Execute,
+                ...
+            }
+        ],
+        pending: &&startup,
+        ...
+    };
+    var id = machine.tasks.length();
+    if machine.free_tasks.is_empty() {
+        machine.tasks.push(&&child);
+    } else {
+        id = machine.free_tasks.pop();
+        machine.tasks[id] = &&child;
+    }
+    machine.tasks[parent].children.push(id);
+    enqueue(&machine, id);
+}
+
+const fn terminal(status: TaskStatus) -> bool =>
+    match status {
+        .Returned(_) | .Escaped(_) | .Consumed => true,
+        _ => false,
+    };
+
+const fn request_cancel(&machine: Machine, id: usize) {
+    var pending: Vector<usize> = [id];
+    while !pending.is_empty() {
+        let child = pending.pop();
+        if machine.tasks[child].cancelled || terminal(machine.tasks[child].status) => continue;
+        machine.tasks[child].cancelled = true;
+        match machine.tasks[child].status {
+            .Selecting => enqueue(&machine, child),
+            _ => {},
+        }
+        pending.append(machine.tasks[child].children);
+        if !machine.tasks[child].pending.is_empty() {
+            match machine.tasks[child].pending.last().kind {
+                .AwaitNative(waiting) => cancel_pending(waiting, machine.state),
+                _ => {},
+            }
+        }
+    }
+}
+
+const fn finish_child(&machine: Machine, status: TaskStatus) {
+    let child = machine.current;
+    let parent = machine.tasks[child].parent;
+    machine.tasks[child].status = status;
+    var wake = false;
+    match machine.tasks[parent].status {
+        .Selecting => {
+            match machine.tasks[child].binding {
+                .GroupInput(_) => { wake = true; },
+                _ => {},
+            }
+        },
+        .Children(waiting) => {
+            for id in waiting {
+                if id == child {
+                    wake = true;
+                    break;
+                }
+            }
+        },
+        _ => {},
+    }
+    if wake {
+        machine.tasks[parent].winner = child;
+        enqueue(&machine, parent);
+    }
+}
+
+private const fn discard_result(&machine: Machine, child: usize) {
+    match machine.tasks[child].status {
+        .Returned(address) => release_storage(&machine.state.result.memory, address),
+        .Escaped(.Failure(failure)) => release_storage(
+            &machine.state.result.memory,
+            storage_address(machine.state.result.memory, failure.value)
+        ),
+        _ => {},
+    }
+    machine.tasks[child].status = .Consumed;
+}
+
+const fn observe_child(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    value: ValueID,
+    resumed: bool
+) -> void throw Transfer {
+    let current = machine.current;
+    let expression = source.expressions[value.index];
+    match expression.kind {
+        .Child(.Cancel(local)) => {
+            let child = child_id(machine, activation, local);
+            request_cancel(&machine, child);
+            push_unit(source.program, &machine);
+        },
+        .Child(.Wait(locals)) => {
+            var children = Vector<usize>::with_capacity(locals.length());
+            var winner = locals.length();
+            for index in 0..locals.length() {
+                let child = child_id(machine, activation, locals[index]);
+                children.push(child);
+                if winner == locals.length()
+                    && (if resumed { machine.tasks[current].winner == child } else { terminal(
+                            machine.tasks[child].status
+                        ) })
+                {
+                    winner = index;
+                }
+            }
+            if winner == locals.length() {
+                push(&machine, activation, .ObserveChild(value));
+                machine.tasks[current].status = .Children(&&children);
+                return;
+            }
+            let cancelled = match machine.tasks[children[winner]].status {
+                .Escaped(.Cancelled(_, _)) => true,
+                _ => false,
+            };
+            match source.program.types[expression.value_type.index].kind {
+                .Tuple(types) => {
+                    admit_construction(source.source, expression.span, 2, machine.state)?;
+                    let index = store(
+                        &machine.state.result.memory,
+                        {
+                            value_type: types[0],
+                            kind: .Integer(winner as u64)
+                        }
+                    );
+                    let flag = store(
+                        &machine.state.result.memory,
+                        {
+                            value_type: types[1],
+                            kind: .Boolean(cancelled)
+                        }
+                    );
+                    let result = store(
+                        &machine.state.result.memory,
+                        {
+                            value_type: expression.value_type,
+                            kind: .Elements(ChildIDs::listed([index, flag]))
+                        }
+                    );
+                    push_value(&machine, result);
+                },
+                _ => assert(false, "wait_ready returns a selection and its cancellation state"),
+            }
+        },
+        .Child(.Close(local)) | .Child(.Await(local)) => {
+            let child = child_id(machine, activation, local);
+            let close = match expression.kind {
+                .Child(.Close(_)) => true,
+                _ => false
+            };
+            if close && !resumed => request_cancel(&machine, child);
+            if !terminal(machine.tasks[child].status) {
+                push(&machine, activation, .ObserveChild(value));
+                machine.tasks[current].status = .Children([child]);
+                return;
+            }
+            if close {
+                discard_result(&machine, child);
+                push_unit(source.program, &machine);
+                return;
+            }
+            let status = machine.tasks[child].status;
+            machine.tasks[child].status = .Consumed;
+            match status {
+                .Returned(value) => machine.tasks[current].values.push(value),
+                .Escaped(exit) => throw exit,
+                _ => assert(false, "a source await observes a child exactly once"),
+            }
+        },
+        _ => assert(false, "a child observation has a checked child operation"),
+    }
+}
+
+const fn begin_drain(&machine: Machine, activation: usize, first: usize, request: bool) {
+    let current = machine.current;
+    var open = false;
+    for index in first..machine.tasks[current].children.length() {
+        let child = machine.tasks[current].children[index];
+        // An observed input can still own a result while the remaining inputs close.
+        if machine.tasks[child].observed => continue;
+        match machine.tasks[child].status {
+            .Consumed => {},
+            _ => {
+                open = true;
+                if request => request_cancel(&machine, child);
+            },
+        }
+    }
+    if open {
+        // The native scope enqueues its drain after already runnable children.
+        push(&machine, activation, .DrainChildren(first));
+        enqueue(&machine, current);
+    } else {
+        recycle_children(&machine, first);
+    }
+}
+
+private const fn recycle_children(&machine: Machine, first: usize) {
+    let current = machine.current;
+    while machine.tasks[current].children.length() > first {
+        let child = machine.tasks[current].children.pop();
+        discard_result(&machine, child);
+        machine.tasks[child] = {};
+        machine.tasks[child].status = .Consumed;
+        machine.free_tasks.push(child);
+    }
+    if current == 0 && machine.tasks[current].children.is_empty() {
+        machine.tasks.truncate(1);
+        machine.free_tasks.clear();
+    }
+}
+
+const fn drain_children(&machine: Machine, activation: usize, first: usize) {
+    let current = machine.current;
+    var index = machine.tasks[current].children.length();
+    while index > first {
+        index -= 1;
+        let child = machine.tasks[current].children[index];
+        if !terminal(machine.tasks[child].status) {
+            push(&machine, activation, .DrainChildren(first));
+            machine.tasks[current].status = .Children([child]);
+            return;
+        }
+    }
+    recycle_children(&machine, first);
+    enqueue(&machine, current);
+}
+
+// Operational faults terminate the entire execution root. Native actions have
+// already drained, so no borrowed source local can outlive its owner here.
+const fn abandon_children(&machine: Machine) {
+    let context = if machine.current == 0 { execution_context(
+            machine
+        ) } else { machine.tasks[0].context };
+    machine.current = 0;
+    restore_context(&machine, context);
+    for id in 1..machine.tasks.length() {
+        for index in 0..machine.tasks[id].activations.length() {
+            for binding in frame_bindings(machine.tasks[id], index) {
+                release_binding(&machine.state.result.memory, binding);
+            }
+            for caught in machine.tasks[id].activations[index].caught {
+                match caught.ownership {
+                    .Owned(address) => release_storage(&machine.state.result.memory, address),
+                    .Borrowed => {},
+                }
+            }
+        }
+        for work in machine.tasks[id].pending {
+            match work.kind {
+                .Retained(address) => release_storage(&machine.state.result.memory, address),
+                .ActivateChild(wait) => release_storage(&machine.state.result.memory, wait.held),
+                _ => {},
+            }
+        }
+        discard_result(&machine, id);
+    }
+    machine.tasks.truncate(1);
+    machine.tasks[0].children.clear();
+    machine.tasks[0].status = .Running;
+    machine.free_tasks.clear();
+    machine.ready_head = 0;
+    machine.ready.clear();
+    for index in 0..machine.tasks[0].pending.length() {
+        match machine.tasks[0].pending[index].kind {
+            .ChildScope(count, base, _) => { machine.tasks[0].pending[index].kind = .Scope(
+                    count,
+                    base
+                ); },
+            _ => {},
+        }
+    }
+}

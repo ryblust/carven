@@ -1,0 +1,634 @@
+import .artifact using {
+    Artifact,
+    ModuleBody,
+    ambient_lookup,
+    needs_native_context,
+    type_header_demands,
+    types_header_path
+}
+import backend.cpp.api using type_identity;
+import backend.cpp.native using native_owner;
+import backend.target.layout using { LayoutPlan, binds_native_name, no_api_consumer }
+import backend.target.name using { TargetNamePlanView, stored_name_spelling }
+import backend.target.plan using TargetPlanView;
+import semantic.program.groups using dependency_groups;
+import semantic.program.model using CheckedProgramView;
+import semantic.type.canonical using { CppName, TypeID }
+import std::collections using { ByteDigest, HashSet }
+import std::order using lexical_less;
+
+private const absent = ~0usize;
+
+struct DefinitionGroup {
+    header: bool,
+    owner: usize,
+    path: String,
+    records: Vector<bool>,
+    enums: Vector<bool>,
+    types: Vector<String>,
+    inputs: Vector<usize>,
+    type_headers: u8,
+    native_sources: Vector<usize>,
+    forwards: Vector<usize>,
+    api: bool,
+    external: bool,
+}
+
+struct DefinitionPlan {
+    groups: Vector<DefinitionGroup>,
+    consumers: Vector<Vector<usize>>,
+}
+
+private const fn append_definition(&inputs: Vector<String>, definition: DefinitionGroup) {
+    if definition.external && inputs.contains(definition.path) => return;
+    inputs.push(definition.path);
+}
+
+const fn definition_inputs(plan: DefinitionPlan, consumer: usize) -> Vector<String> {
+    var result: Vector<String> = [types_header_path];
+    for group in plan.consumers[consumer] {
+        append_definition(&result, plan.groups[group]);
+    }
+    return result;
+}
+
+const fn group_inputs(plan: DefinitionPlan, group: usize) -> Vector<String> {
+    let api = plan.groups[group].api;
+    var result: Vector<String> = if api { [] } else { [types_header_path] };
+    for dependency in plan.groups[group].inputs {
+        assert(
+            !api || plan.groups[dependency].api || plan.groups[dependency].external,
+            "the public type closure owns all complete prerequisites"
+        );
+        append_definition(&result, plan.groups[dependency]);
+    }
+    return result;
+}
+
+private const fn flags(count: usize) -> Vector<bool> {
+    var result: Vector<bool> = [];
+    for _ in 0..count {
+        result.push(false);
+    }
+    return result;
+}
+
+private const fn selected(layout: LayoutPlan, nominal: usize) -> bool =>
+    if nominal < layout.shared_records.length() {
+        layout.shared_records[nominal]
+    } else {
+        layout.shared_enums[nominal - layout.shared_records.length()]
+    };
+
+private const fn needed(layout: LayoutPlan, consumer: usize, nominal: usize) -> bool =>
+    if nominal < layout.shared_records.length() {
+        layout.needed_records[consumer][nominal]
+    } else {
+        layout.needed_enums[consumer][nominal - layout.shared_records.length()]
+    };
+
+// Definition placement follows the type dependency graph. Consumer membership
+// only selects includes; adding a reader never moves a definition to another file.
+private const fn partition(
+    program: CheckedProgramView,
+    layout: LayoutPlan,
+    hosted_records: [bool],
+    hosted_enums: [bool]
+) -> (Vector<usize>, Vector<Vector<usize>>, Vector<u8>, Vector<Vector<usize>>) {
+    let count = layout.shared_records.length() + layout.shared_enums.length();
+    var identities: Vector<usize> = [];
+    for index in 0..count {
+        identities.push(if selected(layout, index) { index } else { absent });
+    }
+    var edges: Vector<Vector<usize>> = [];
+    var type_headers: Vector<u8> = [];
+    var forwards: Vector<Vector<usize>> = [];
+    for index in 0..count {
+        if identities[index] == absent
+            || (index < layout.external_records.length()
+                && !layout.external_records[index].is_empty())
+        {
+            edges.push([]);
+            type_headers.push(0);
+            forwards.push([]);
+        } else {
+            let hosted = if index < program.records.length() {
+                !hosted_records.is_empty() && hosted_records[index]
+            } else {
+                !hosted_enums.is_empty() && hosted_enums[index - program.records.length()]
+            };
+            let (inputs, types, names) = prerequisites(
+                program,
+                index,
+                identities,
+                hosted,
+                layout.native_bindings
+            );
+            edges.push(&&inputs);
+            type_headers.push(types);
+            forwards.push(&&names);
+        }
+    }
+    let components = dependency_groups(edges);
+    var remap: Vector<usize> = [];
+    for _ in components.members {
+        remap.push(absent);
+    }
+    var groups: Vector<usize> = [];
+    var next = 0usize;
+    for index in 0..count {
+        if identities[index] == absent {
+            groups.push(absent);
+            continue;
+        }
+        let component = components.positions[index];
+        if remap[component] == absent {
+            remap[component] = next;
+            next += 1;
+        }
+        groups.push(remap[component]);
+    }
+    return (&&groups, &&edges, &&type_headers, &&forwards);
+}
+
+// Recursive nominal layouts publish under the stable declaration anchor.
+// The same ownership is used while choosing module products, before bodies exist.
+const fn nominal_owners(program: CheckedProgramView, names: TargetNamePlanView) -> Vector<usize> {
+    let count = program.records.length() + program.enums.length();
+    var identities: Vector<usize> = [];
+    for index in 0..count {
+        identities.push(index);
+    }
+    var edges: Vector<Vector<usize>> = [];
+    for index in 0..count {
+        let (inputs, _, _) = prerequisites(program, index, identities, false, []);
+        edges.push(&&inputs);
+    }
+    let groups = dependency_groups(edges);
+    var owners: Vector<usize> = [];
+    for _ in 0..count {
+        owners.push(program.sources.length());
+    }
+    for members in groups.members {
+        var anchor = members[0];
+        for member in members {
+            if precedes(names, member, anchor) => anchor = member;
+        }
+        let declaration = if anchor < program.records.length() {
+            program.records[anchor].declaration
+        } else { program.enums[anchor - program.records.length()].declaration };
+        let owner = match program.declarations[declaration.index].origin {
+            .Source(origin) => origin.source,
+            .Provided => program.sources.length(),
+        };
+        for member in members {
+            owners[member] = owner;
+        }
+    }
+    return owners;
+}
+
+private struct LayoutInput {
+    type: TypeID,
+    complete: bool,
+    enum_cases: bool,
+}
+
+// Opaque native template aliases can inspect an argument while forming the
+// type name, even when Carven only stores a pointer or slice to the result.
+private const fn arguments(&pending: Vector<LayoutInput>, name: CppName<TypeID>) {
+    for part in name.parts {
+        for argument in part.arguments {
+            pending.push({
+                type: argument,
+                complete: true,
+                enum_cases: true
+            });
+        }
+    }
+}
+
+private const fn nominal_source(program: CheckedProgramView, nominal: usize) -> usize {
+    let id = if nominal < program.records.length() { program.records[nominal].declaration }
+    else { program.enums[nominal - program.records.length()].declaration };
+    return match program.declarations[id.index].origin {
+        .Source(origin) => origin.source,
+        .Provided => program.sources.length(),
+    };
+}
+
+// Pointer and slice elements can name native types without demanding their
+// layout. Only complete demands add edges to other definition groups.
+private const fn prerequisites(
+    program: CheckedProgramView,
+    nominal: usize,
+    groups: [usize],
+    hosted: bool,
+    bindings: [Vector<usize>]
+) -> (Vector<usize>, u8, Vector<usize>) {
+    var forwards: Vector<usize> = [];
+    var pending: Vector<LayoutInput> = [];
+    if nominal < program.records.length() {
+        for field in program.records[nominal].fields {
+            pending.push({
+                type: field.value_type,
+                complete: true,
+                enum_cases: hosted
+            });
+        }
+    } else {
+        for item in program.enums[nominal - program.records.length()].cases {
+            for type in item.payload {
+                pending.push({
+                    type: type,
+                    complete: true,
+                    enum_cases: hosted
+                });
+            }
+        }
+    }
+
+    var visited = HashSet<usize>::new();
+    var inputs = HashSet<usize>::new();
+    var result: Vector<usize> = [];
+    var type_headers = 0u8;
+    while !pending.is_empty() {
+        let current = pending.pop();
+        let type = current.type;
+        let complete = current.complete;
+        let enum_cases = current.enum_cases;
+        let key = type.index * 4 + (if complete { 1usize } else { 0usize })
+        + (if enum_cases { 2usize } else { 0usize });
+        if !visited.insert(&&key) => continue;
+        type_headers |= type_header_demands(program.types[type.index].kind, complete, false);
+        var dependency = absent;
+        match program.types[type.index].kind {
+            .Record(record) if !complete => forwards.push(record),
+            .Enum(index) if !complete => forwards.push(program.records.length() + index),
+            .Record(record) if complete => {
+                dependency = groups[record];
+                if enum_cases {
+                    // A native template can name a case through a type argument's field.
+                    for field in program.records[record].fields {
+                        pending.push({
+                            type: field.value_type,
+                            complete: true,
+                            enum_cases: true
+                        });
+                    }
+                }
+            },
+            .Enum(enumeration) if complete => {
+                match program.enums[enumeration].profile {
+                    .Numeric(_) => {
+                        if enum_cases =>
+                            dependency = groups[program.records.length() + enumeration];
+                        else => forwards.push(program.records.length() + enumeration);
+                    },
+                    .Payload => {
+                        dependency = groups[program.records.length() + enumeration];
+                        if enum_cases {
+                            for item in program.enums[enumeration].cases {
+                                for child in item.payload {
+                                    pending.push({
+                                        type: child,
+                                        complete: true,
+                                        enum_cases: true
+                                    });
+                                }
+                            }
+                        }
+                    },
+                }
+            },
+            .Pointer(child, _) | .Slice(child) => pending.push({
+                type: child,
+                complete: false,
+                enum_cases: enum_cases,
+            }),
+            .Vector(child) | .Range(child) | .Array(child, _) => pending.push({
+                type: child,
+                complete: complete,
+                enum_cases: enum_cases,
+            }),
+            .Tuple(children) => {
+                for child in children {
+                    pending.push({
+                        type: child,
+                        complete: complete,
+                        enum_cases: enum_cases
+                    });
+                }
+            },
+            .Operation(success, failures) => {
+                pending.push({
+                    type: success,
+                    complete: complete,
+                    enum_cases: enum_cases
+                });
+                for failure in failures {
+                    pending.push({
+                        type: failure,
+                        complete: complete,
+                        enum_cases: enum_cases
+                    });
+                }
+            },
+            .Callable(signature) => {
+                pending.push({
+                    type: signature.result,
+                    complete: complete,
+                    enum_cases: enum_cases
+                });
+                for failure in signature.failures {
+                    pending.push({
+                        type: failure,
+                        complete: complete,
+                        enum_cases: enum_cases
+                    });
+                }
+                for parameter in signature.parameters {
+                    pending.push({
+                        type: parameter.value_type,
+                        complete: complete,
+                        enum_cases: enum_cases
+                    });
+                }
+            },
+            .CppNamed(name) => {
+                if !binds_native_name(program, bindings, nominal_source(program, nominal), name) =>
+                    type_headers |= ambient_lookup;
+                arguments(&pending, name);
+            },
+            .CppQuery(query) => {
+                match query.operation {
+                    .Name(name) | .Call(name) | .Construct(name) => arguments(&pending, name),
+                    _ => {},
+                }
+                for operand in query.operands {
+                    pending.push({
+                        type: operand.value_type,
+                        complete: true,
+                        enum_cases: true
+                    });
+                }
+            },
+            _ => {},
+        }
+        if dependency == absent || dependency == groups[nominal] => continue;
+        let input = dependency;
+        if inputs.insert(&&input) => result.push(dependency);
+    }
+    return (&&result, type_headers, &&forwards);
+}
+
+private const fn nominal_name(names: TargetNamePlanView, nominal: usize) -> str =>
+    stored_name_spelling(
+        names,
+        if nominal < names.records.length() {
+            names.records[nominal]
+        } else {
+            names.enums[nominal - names.records.length()]
+        }
+    );
+
+private const fn precedes(names: TargetNamePlanView, nominal: usize, previous: usize) -> bool {
+    let current = nominal_name(names, nominal);
+    let selected = nominal_name(names, previous);
+    return lexical_less(current, selected)
+        || (current == selected
+            && nominal < names.records.length()
+            && previous >= names.records.length());
+}
+
+private const fn group_path(names: TargetNamePlanView, anchor: usize) -> String {
+    let kind = if anchor < names.records.length() { "record:" } else { "enum:" };
+    var digest = ByteDigest::new();
+    digest.update(kind.bytes);
+    digest.update(nominal_name(names, anchor).bytes);
+    let (first, second) = digest.value();
+    return f"carven/layouts/{first:016x}{second:016x}.hpp";
+}
+
+// A generated implementation can carry a concrete record directly. Keep
+// prerequisites of every included header in that header's own closure.
+private const fn physical_layouts(
+    program: CheckedProgramView,
+    &layout: LayoutPlan,
+    &plan: DefinitionPlan,
+    anchors: [usize],
+    target: TargetPlanView,
+    bodies: [ModuleBody],
+    retained: [Artifact]
+) {
+    let count = program.sources.length();
+    var local = flags(count);
+    var moved = false;
+    for index in 0..target.units.length() {
+        let unit = target.units[index];
+        if unit < count && unit != native_owner(program, { index }) {
+            local[unit] = true;
+            moved = true;
+        }
+    }
+    if !moved => return;
+    let records = target.names.specialized_records;
+    var candidates = flags(anchors.length());
+    for group in 0..anchors.length() {
+        plan.groups[group].header = false;
+        let anchor = anchors[group];
+        let item = addressof(plan.groups[group]);
+        candidates[group] = anchor < records.length()
+            && records[anchor]
+            && item->types.length() == 1
+            && !item->api
+            && !item->external
+            && !needs_native_context(item->type_headers)
+            && (layout.provider_records.is_empty() || !layout.provider_records[anchor]);
+    }
+    var required: Vector<usize> = [];
+    for source in 0..plan.consumers.length() {
+        // Retained bodies contribute their actual include paths below. An
+        // imported constant header can itself supply a complete definition.
+        if source < count && bodies[source].path.is_empty() => continue;
+        let fold = source < count
+            && local[source]
+            && bodies[source].constants.is_empty()
+            && program.native_headers[source].is_empty()
+            && !needs_native_context(layout.type_headers[count + 1 + source])
+            && (layout.api_consumers.is_empty() || layout.api_consumers[source] == no_api_consumer);
+        if !fold {
+            required.append(plan.consumers[source]);
+            continue;
+        }
+        var headers = HashSet<usize>::new();
+        var pending: Vector<usize> = [];
+        for group in plan.consumers[source] {
+            if !candidates[group] => pending.push(group);
+        }
+        while !pending.is_empty() {
+            let group = pending.pop();
+            let key = group;
+            if !headers.insert(&&key) => continue;
+            plan.groups[group].header = true;
+            pending.append(plan.groups[group].inputs);
+        }
+        var inputs: Vector<usize> = [];
+        for group in plan.consumers[source] {
+            if headers.contains(group) {
+                inputs.push(group);
+            } else {
+                layout.records[source][anchors[group]] = true;
+                layout.type_headers[source] |= plan.groups[group].type_headers;
+                layout.forwards[source].append(plan.groups[group].forwards);
+            }
+        }
+        plan.consumers[source] = &&inputs;
+    }
+    var prior = HashSet<String>::new();
+    for artifact in retained {
+        for path in artifact.inputs {
+            let key = path;
+            prior.insert(&&key);
+        }
+    }
+    for group in 0..anchors.length() {
+        if prior.contains(plan.groups[group].path) => required.push(group);
+    }
+    while !required.is_empty() {
+        let group = required.pop();
+        if plan.groups[group].header => continue;
+        plan.groups[group].header = true;
+        required.append(plan.groups[group].inputs);
+    }
+}
+
+const fn plan_definitions(
+    program: CheckedProgramView,
+    &layout: LayoutPlan,
+    target: TargetPlanView,
+    bodies: [ModuleBody],
+    retained: [Artifact]
+) -> DefinitionPlan {
+    let names = target.names;
+    let (groups, edges, type_headers, forwards) = partition(
+        program,
+        layout,
+        target.hosted_records,
+        target.hosted_enums
+    );
+    var count = 0usize;
+    for group in groups {
+        if group != absent && group + 1 > count => count = group + 1;
+    }
+    var result = DefinitionPlan {
+        groups: [],
+        consumers: []
+    };
+    var anchors: Vector<usize> = [];
+    for _ in 0..count {
+        anchors.push(absent);
+        result.groups.push({
+            owner: program.sources.length(),
+            header: true,
+            path: "",
+            records: flags(program.records.length()),
+            enums: flags(program.enums.length()),
+            types: [],
+            inputs: [],
+            type_headers: 0u8,
+            native_sources: [],
+            forwards: [],
+            api: false,
+            external: false,
+        });
+    }
+    for nominal in 0..groups.length() {
+        let group = groups[nominal];
+        if group == absent => continue;
+        let anchor = anchors[group];
+        if anchor == absent || precedes(names, nominal, anchor) => anchors[group] = nominal;
+        let declaration = if nominal < program.records.length() {
+            result.groups[group].records[nominal] = true;
+            program.records[nominal].declaration
+        } else {
+            let index = nominal - program.records.length();
+            result.groups[group].enums[index] = true;
+            program.enums[index].declaration
+        };
+        result.groups[group].types.push(type_identity(program, declaration));
+        result.groups[group].type_headers |= type_headers[nominal];
+        result.groups[group].forwards.append(forwards[nominal]);
+        // An SCC's stable anchor need not own all of its field declarations.
+        if needs_native_context(type_headers[nominal]) {
+            result.groups[group].native_sources.push(nominal_source(program, nominal));
+        }
+        for dependency in edges[nominal] {
+            let input = groups[dependency];
+            if input == group => continue;
+            var found = false;
+            for previous in result.groups[group].inputs {
+                if previous == input => found = true;
+            }
+            if !found => result.groups[group].inputs.push(input);
+        }
+    }
+    // The dense group number is private to this plan. The anchor gives the
+    // same group a stable path as unrelated nominal or consumer rows change.
+    for group in 0..count {
+        assert(anchors[group] != absent, "a definition group has a nominal anchor");
+        let anchor = anchors[group];
+        let declaration = if anchor < program.records.length() {
+            program.records[anchor].declaration
+        } else {
+            program.enums[anchor - program.records.length()].declaration
+        };
+        result.groups[group].owner = match program.declarations[declaration.index].origin {
+            .Source(origin) => origin.source,
+            .Provided => program.sources.length(),
+        };
+        if anchor < layout.external_records.length()
+            && !layout.external_records[anchor].is_empty()
+        {
+            result.groups[group].external = true;
+            result.groups[group].path = layout.external_records[anchor];
+        } else => result.groups[group].path = group_path(names, anchor);
+    }
+    for consumer in 0..layout.needed_records.length() {
+        var inputs: Vector<usize> = [];
+        var seen = HashSet<usize>::new();
+        for nominal in 0..groups.length() {
+            let group = groups[nominal];
+            if group == absent || !needed(layout, consumer, nominal) => continue;
+            let key = group;
+            if seen.insert(&&key) => inputs.push(group);
+        }
+        // A complete layout supplies both its own name and all name-only
+        // prerequisites. Keep declarations that survive removal of that closure.
+        if !layout.forwards[consumer].is_empty() {
+            var covered = HashSet<usize>::new();
+            for group in inputs {
+                for name in result.groups[group].forwards {
+                    let key = name;
+                    covered.insert(&&key);
+                }
+            }
+            var names: Vector<usize> = [];
+            for name in layout.forwards[consumer] {
+                if seen.contains(groups[name]) || covered.contains(name) => continue;
+                names.push(name);
+            }
+            layout.forwards[consumer] = &&names;
+        }
+        result.consumers.push(&&inputs);
+    }
+    // An API row separates its plain layouts from private nominal definitions.
+    for consumer in layout.api_consumers {
+        if consumer == no_api_consumer => continue;
+        for group in result.consumers[consumer] {
+            result.groups[group].api = true;
+        }
+    }
+    physical_layouts(program, &layout, &result, anchors, target, bodies, retained);
+    return result;
+}

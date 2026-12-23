@@ -1,0 +1,81 @@
+import .token using Token;
+import source.text using Span;
+
+enum TriviaKind {
+    Horizontal,
+    Break,
+    Comment
+}
+
+struct Trivia {
+    kind: TriviaKind,
+    span: Span
+}
+
+// Each token, including End, closes one preceding gap. A byte belongs to
+// either an original token or a trivia span, never both.
+struct TriviaIndex {
+    ends: Vector<u32>,
+    items: Vector<Trivia>,
+}
+
+struct ConcreteTokens {
+    tokens: Vector<Token>,
+    trivia: TriviaIndex,
+}
+
+struct ConcreteView {
+    bytes: [u8],
+    tokens: [Token],
+    ends: [u32],
+    items: [Trivia],
+}
+
+const fn concrete_view(bytes: [u8], source: ConcreteTokens) -> ConcreteView => {
+    bytes: bytes,
+    tokens: source.tokens,
+    ends: source.trivia.ends,
+    items: source.trivia.items,
+};
+
+const fn gap(source: ConcreteView, index: usize) -> [Trivia] =>
+    source.items.slice(
+        if index == 0 { 0usize } else { source.ends[index - 1] as usize },
+        source.ends[index] as usize
+    );
+
+const absent = ~0usize;
+
+// An interpolation hole lies inside one opaque token. Exact boundaries keep it
+// out of the outer document rather than rebuilding any part of its spelling.
+const fn starting(tokens: [Token], offset: usize) -> usize {
+    var first = 0usize;
+    var last = tokens.length();
+    while first < last {
+        let middle = first + (last - first) / 2;
+        if (tokens[middle].span.start as usize) < offset {
+            first = middle + 1;
+        }
+        else {
+            last = middle;
+        }
+    }
+    if first < tokens.length() && tokens[first].span.start as usize == offset => return first;
+    return absent;
+}
+
+const fn ending(tokens: [Token], offset: usize) -> usize {
+    var first = 0usize;
+    var last = tokens.length();
+    while first < last {
+        let middle = first + (last - first) / 2;
+        if (tokens[middle].span.end as usize) < offset {
+            first = middle + 1;
+        }
+        else {
+            last = middle;
+        }
+    }
+    if first < tokens.length() && tokens[first].span.end as usize == offset => return first;
+    return absent;
+}

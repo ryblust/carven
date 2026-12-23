@@ -1,0 +1,163 @@
+import .catalog using Catalog;
+import .model using {
+    ExpansionStep,
+    PreparationID,
+    SourceOccurrence,
+    StaticReference,
+    StaticRootID,
+    has_loaded
+}
+import .preparations using { PreparationJobs, job_environment }
+import evaluation.execution.machine using { PreparationCapture, PreparationYield }
+import evaluation.execution.model using {
+    Transfer,
+    admit_construction,
+    check_construction,
+    publish_constant,
+    selected
+}
+import evaluation.execution.stack using Machine;
+import evaluation.value.freeze using {
+    FreezeError,
+    Frozen,
+    FrozenView,
+    freeze_work,
+    frozen_work,
+    load
+}
+import evaluation.value.storage using { Address, object_type }
+import semantic.body.preparation using { BindingValue, PreparationResponse }
+import semantic.constant.roots using lookup_root;
+import source.text using Span;
+import std::collections using HashMap;
+
+// Selected static branches bind live VM values to source occurrences. Their
+// diagnostic origins outlive the preparation that introduced each binding.
+class CapturedBindings {
+    origins: HashMap<usize, (usize, Span)>,
+
+    const fn new() -> CapturedBindings => { origins: HashMap<usize, (usize, Span)>::new() };
+
+    const fn location(self, id: StaticRootID) -> (usize, Span) {
+        let origin = self.origins.find(id.index);
+        assert(origin != nullptr, "materialized bindings retain their typed diagnostic origin");
+        return *origin;
+    }
+
+    private const fn materialize(
+        &self,
+        &(catalog, machine): (Catalog, Machine),
+        key: SourceOccurrence,
+        value: Address,
+        source: usize,
+        span: Span
+    ) -> StaticReference throw Transfer {
+        let object = selected(source, span, machine.state.result.memory, value)?;
+        match lookup_root(catalog.roots.view(), key) {
+            .Found(id) if has_loaded(machine.state.loaded, id, .Value) => return {
+                root: id,
+                ...
+            },
+            _ => {},
+        }
+        let value_type = object_type(machine.state.result.memory, object.index);
+        admit_construction(
+            source,
+            span,
+            freeze_work(machine.state.result.memory, [object]),
+            machine.state
+        )?;
+        let frozen = try {
+            Frozen::freeze(machine.state.result.memory, [object])?
+        } catch {
+            FreezeError(error) => throw .Error({
+                module: source,
+                error: {
+                    span: span,
+                    message: error.message,
+                    ...
+                }
+            }),
+        };
+        let id = catalog.roots.register_root(key);
+        if id.index == catalog.root_types.length() {
+            catalog.root_types.push(.Resolved(value_type));
+            let index = id.index;
+            let origin = (source, span);
+            self.origins.insert(&&index, &&origin);
+        } else {
+            catalog.root_types[id.index] = .Resolved(value_type);
+        }
+        admit_construction(source, span, frozen_work(FrozenView::of(frozen)), machine.state)?;
+        let loaded = load(FrozenView::of(frozen), &machine.state.result.memory);
+        check_construction(source, span, machine.state)?;
+        publish_constant(&machine.state, id, loaded[0], .Value);
+        catalog.roots.admit_root(id);
+        return {
+            root: id,
+            ...
+        };
+    }
+
+    private const fn capture(
+        &self,
+        jobs: PreparationJobs,
+        &products: (Catalog, Machine),
+        header: usize,
+        expansion: [ExpansionStep],
+        captures: [PreparationCapture]
+    ) -> Vector<BindingValue> throw Transfer {
+        let owner = jobs.header_owner(header);
+        let environment = job_environment(jobs.owner(owner), products.0.roots.view());
+        let source = jobs.header_source(header);
+        var result = Vector<BindingValue>::with_capacity(captures.length());
+        for capture in captures {
+            let binding = jobs.original_binding(header, capture.binding);
+            let key = SourceOccurrence {
+                environment: environment,
+                site: .Binding(binding),
+                expansion: Vector<ExpansionStep>::from_slice(expansion)
+            };
+            let reference = self.materialize(
+                &products,
+                key,
+                capture.value,
+                source,
+                jobs.binding_span(owner, binding)
+            )?;
+            result.push({
+                binding: binding,
+                reference: reference
+            });
+        }
+        return result;
+    }
+
+    const fn receive(
+        &self,
+        &jobs: PreparationJobs,
+        &products: (Catalog, Machine),
+        id: PreparationID,
+        yielded: PreparationYield
+    ) -> void throw Transfer {
+        let index = id.index;
+        let response = match yielded {
+            .Selected(region, captures) => {
+                let selected = match region {
+                    .Absent => region,
+                    .Present(id) => .Present(jobs.original_region(index, id)),
+                };
+                let expansion = jobs.selection_expansion(index);
+                let bindings = self.capture(jobs, &products, index, expansion, captures)?;
+                PreparationResponse::Selected(selected, &&bindings)
+            },
+            .Item(ordinal, region, captures) => {
+                let expansion = jobs.item_expansion(index, ordinal);
+                let original = jobs.original_region(index, region);
+                let bindings = self.capture(jobs, &products, index, expansion, captures)?;
+                PreparationResponse::Item(ordinal, original, &&bindings)
+            },
+        };
+        jobs.respond_to_header(id, response);
+    }
+}

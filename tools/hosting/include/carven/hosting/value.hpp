@@ -8,6 +8,7 @@
 #include <carven/runtime/text/string.hpp>
 #include <carven/runtime/value/void.hpp>
 
+#include <algorithm>
 #include <array>
 #include <concepts>
 #include <cstddef>
@@ -23,10 +24,6 @@
 #include <utility>
 #include <variant>
 #include <vector>
-
-auto host_maximum_bytes() noexcept -> std::size_t;
-auto host_maximum_aggregate_depth() noexcept -> std::size_t;
-auto host_maximum_aggregate_elements() noexcept -> std::size_t;
 
 // These adapters consume generated declarations; no native nominal schema is authored here.
 using carven::runtime::hosting::detail::runtime_native_bytes;
@@ -188,12 +185,17 @@ auto hosting_valid_text(std::string_view text) noexcept -> bool;
 template<typename T>
 auto host_check_native_value(const T& value, HostLimits& budget, std::size_t depth) noexcept
     -> std::expected<void, HostError> {
+    const auto aggregate = carven::runtime::hosting::detail::AggregateBudget(
+        budget.aggregate_work,
+        budget.value_elements,
+        true
+    );
     const auto error = carven::runtime::hosting::detail::native_value_error(
         value,
         budget.byte_work,
         budget.aggregate_work,
-        host_maximum_bytes(),
-        host_maximum_aggregate_depth(),
+        budget.value_bytes,
+        budget.value_depth,
         hosting_valid_text,
         depth
     );
@@ -337,7 +339,12 @@ auto host_native_construct(
 template<typename T>
 auto host_decode_native(const HostValue& source, HostLimits& budget, std::size_t depth) noexcept
     -> std::expected<T, HostError> {
-    if (depth > host_maximum_aggregate_depth()) {
+    const auto aggregate = carven::runtime::hosting::detail::AggregateBudget(
+        budget.aggregate_work,
+        budget.value_elements,
+        depth == 0uz
+    );
+    if (depth > budget.value_depth) {
         return std::unexpected(
             hosting_error(HostErrorKind::Arguments, "native value exceeds its nesting limit")
         );

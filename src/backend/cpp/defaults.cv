@@ -1,0 +1,86 @@
+import .enumeration using { construction, finish_construction }
+import .output using BodyOutput;
+import .spelling using { begin_fields, end_fields, next_field, numeric_case, type_name }
+import backend.lowering.defaults using enum_defaults;
+import backend.target.plan using { TargetPlanView, type_ref, type_spelling }
+import semantic.program.model using CheckedProgramView;
+import semantic.type.canonical using TypeID;
+
+// A C++ aggregate default is sufficient unless an inhabited numeric leaf
+// selects a nonzero member. Observe even zero values so later edits can change it.
+const fn needs_selection(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    &output: BodyOutput,
+    type: TypeID
+) -> bool {
+    var explicit = false;
+    for (member, code) in enum_defaults(program, type) {
+        output.dependencies.enum_first(type_name_of(plan, member));
+        if code != 0 => explicit = true;
+    }
+    return explicit;
+}
+
+private const fn type_name_of(plan: TargetPlanView, type: TypeID) -> str =>
+    type_spelling(plan, type_ref(type));
+
+private const fn tuple_default(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    &output: BodyOutput,
+    fields: [TypeID]
+) {
+    begin_fields(&output.text, .Nested);
+    for index in 0..fields.length() {
+        next_field(&output.text, .Nested, index);
+        emit_default(program, plan, &output, fields[index]);
+    }
+    end_fields(&output.text, .Nested, fields.length());
+}
+
+const fn emit_default(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    &output: BodyOutput,
+    type: TypeID
+) {
+    if !needs_selection(program, plan, &output, type) {
+        type_name(plan, &output.text, type);
+        output.text.append("{}");
+        return;
+    }
+    let name = type_name_of(plan, type);
+    match program.types[type.index].kind {
+        .Enum(index) => match program.enums[index].profile {
+            .Numeric(profile) => numeric_case(&output.text, name, profile.values[0]),
+            .Payload => {
+                let fields: [TypeID] = program.enums[index].cases[0].payload;
+                construction(plan, name, index, 0, fields, &output.text);
+                tuple_default(program, plan, &output, fields);
+                finish_construction(plan, index, 0, &output.text);
+            },
+        },
+        .Record(index) => {
+            output.text.append_format(f"{name}{{");
+            let fields = program.records[index].fields;
+            for index in 0..fields.length() {
+                if index != 0 => output.text.append(", ");
+                emit_default(program, plan, &output, fields[index].value_type);
+            }
+            output.text.append("}");
+        },
+        .Tuple(fields) => {
+            output.text.append(name);
+            tuple_default(program, plan, &output, fields);
+        },
+        .Array(element, _) => {
+            output.text.append_format(
+                f"::carven::runtime::generate_array<{name}>([&]() {{ return "
+            );
+            emit_default(program, plan, &output, element);
+            output.text.append("; })");
+        },
+        _ => assert(false, "only aggregates and numeric enums select explicit defaults"),
+    }
+}

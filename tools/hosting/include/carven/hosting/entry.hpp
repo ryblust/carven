@@ -4,11 +4,10 @@
 #include <carven/hosting/arguments.hpp>
 #include <carven/hosting/call.hpp>
 #include <carven/runtime/execution/execution.hpp>
+#include <carven/runtime/hosting/service.hpp>
 
-#include <algorithm>
 #include <concepts>
 #include <functional>
-#include <mutex>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -18,10 +17,10 @@ class HostNativeCall final : public HostCall {
 public:
     HostNativeCall(
         std::tuple<std::remove_cvref_t<Arguments>...> arguments,
-        HostLimits limits
+        HostCallContext& context
     ) noexcept
         : arguments(std::move(arguments)),
-          limits(limits) {}
+          limits(context.limits()) {}
 
     auto advance() noexcept -> HostTaskStatus override {
         auto checked = HostArgumentDecoder<Arguments...>::check_objects(arguments);
@@ -82,10 +81,10 @@ class HostNativeCall<
 public:
     HostNativeCall(
         std::tuple<std::remove_cvref_t<Arguments>...> arguments,
-        HostLimits limits
+        HostCallContext& context
     ) noexcept
         : arguments(std::move(arguments)),
-          limits(limits) {}
+          context(context) {}
 
     auto advance() noexcept -> HostTaskStatus override {
         if (!root) {
@@ -95,6 +94,7 @@ public:
                 return HostTaskStatus::Finished;
             }
             root.emplace(
+                HostContextAccess::native_driver(context),
                 std::apply(
                     [](auto&... values) static noexcept {
                         return std::invoke(Function, static_cast<Arguments&&>(values)...);
@@ -119,11 +119,16 @@ public:
         }
     }
 
+    auto wait(std::optional<std::int64_t> deadline) noexcept -> bool override {
+        return root && root->wait(deadline);
+    }
+
     auto take_result() noexcept -> std::expected<HostOutcome, HostError> override {
         if (error) {
             return std::unexpected(std::move(*error));
         }
         auto completion = root->take_completion();
+        const auto limits = context.limits();
         if (completion.is_stopped()) {
             return std::unexpected(
                 hosting_error(HostErrorKind::Execution, "native execution stopped")
@@ -168,7 +173,7 @@ public:
 
 private:
     std::tuple<std::remove_cvref_t<Arguments>...> arguments;
-    HostLimits limits;
+    HostCallContext& context;
     std::optional<HostError> error;
     // Root dies before the arguments borrowed by a cold coroutine.
     std::optional<carven::runtime::execution::Root<Result, Failures...>> root;
@@ -190,7 +195,7 @@ struct HostEntrySignature final {
     static auto prepare(
         std::span<const HostValue> arguments,
         const HostCallContract& contract,
-        HostLimits limits
+        HostCallContext& context
     ) noexcept -> std::expected<std::unique_ptr<HostCall>, HostError> {
         if (!contract.source_signature
             && !HostResponseTraits<Response>::supported_by(contract.native_types)) {
@@ -199,13 +204,15 @@ struct HostEntrySignature final {
                 "native entry result type is not registered"
             ));
         }
-        auto decoded = HostArgumentDecoder<Arguments...>::decode(arguments, contract, limits);
+        auto decoded = HostArgumentDecoder<Arguments...>::decode(
+            arguments, contract, context.limits()
+        );
         if (!decoded) {
             return std::unexpected(std::move(decoded.error()));
         }
         return std::make_unique<HostNativeCall<Function, Result, Arguments...>>(
             std::move(*decoded),
-            limits
+            context
         );
     }
 
@@ -240,8 +247,12 @@ struct HostEntryTraits<Result (*)(Arguments...) noexcept> final {
     using Signature = HostEntrySignature<Result, Arguments...>;
 };
 
-// The callback type determines the complete contract, including async results.
 template<auto Function>
+concept HostExport = requires { carven::contract<Function>::service; };
+
+// Only handwritten callbacks supply a name and native types.
+template<auto Function>
+    requires (!HostExport<Function>)
 auto host_entry(std::string_view name, std::span<const HostNativeType> native_types = {}) noexcept
     -> HostEntry {
     using Traits = HostEntryTraits<decltype(Function)>;
@@ -256,9 +267,13 @@ auto host_entry(std::string_view name, std::span<const HostNativeType> native_ty
 }
 
 // Generated entry contracts retain source access even when C++ uses the same ABI.
-template<auto Function, typename Contract>
-    requires host_source_contract_supported<Contract>
-auto host_entry(Contract service) noexcept -> HostEntry {
+template<auto Function>
+    requires HostExport<Function>
+auto host_entry() noexcept -> HostEntry {
+    using Export = carven::contract<Function>;
+    constexpr auto& service = Export::service;
+    using Contract = std::remove_cvref_t<decltype(service)>;
+    static_assert(host_source_contract_supported<Contract>, "expected a native service contract");
     using Traits = HostEntryTraits<decltype(Function)>;
     static_assert(Function != nullptr, "native entry requires a function");
     if constexpr (requires { typename Traits::Signature; }) {
@@ -301,12 +316,11 @@ auto host_entry(Contract service) noexcept -> HostEntry {
         );
 
         auto contract = Source::contract(
+            Export::source_name,
             service.parameter_accesses,
             service.native_types,
             service.source_signature
         );
-        const auto separator = contract.name.rfind('.');
-        contract.name.erase(0, separator == std::string::npos ? 0 : separator + 1uz);
         return Signature::template binding<Function>(std::move(contract));
     } else {
         static_assert(false, "native entries require a noexcept free function");

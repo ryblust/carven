@@ -1,0 +1,395 @@
+import .body using { BodyOwner, root_region }
+import .diagnostic using trace_call;
+import .model using {
+    check_preparation,
+    ExecutionRequest,
+    ProgramView,
+    Transfer,
+    check_depth,
+    transfer_error,
+    unavailable_error,
+    step_at,
+    tracing
+}
+import .stack using {
+    enter_activation,
+    frame_bindings,
+    bind_local,
+    Invocation,
+    Machine,
+    execution_depth,
+    finish_activation,
+    push,
+    push_value,
+    require_environment,
+    truncate_values
+}
+import evaluation.native.invoke using invoke;
+import evaluation.native.pending using { construct_pending, construct_provider, monotonic }
+import evaluation.native.request using { NativeOperation, NativeRequest, native_name }
+import evaluation.value.storage using { Arguments, ColdCapture, ColdTarget, ObjectID, store }
+import semantic.callable.equations using { canonical_equation, EquationView }
+import semantic.callable.provider using project_provider;
+import semantic.program.model using { CallTarget, CallableID }
+import semantic.type.canonical using { CppOperand, TypeID }
+import semantic.type.contents using has;
+import source.text using Span;
+
+const fn check_callee(
+    program: ProgramView,
+    machine: Machine,
+    callable: CallableID,
+    source: usize,
+    span: Span
+) -> void throw Transfer {
+    if machine.state.stage == .Static && !canonical_equation(program.callables, callable).constant {
+        throw transfer_error(source, span, "static execution requires a const function");
+    }
+}
+
+const fn stable_read(program: ProgramView, target: CallTarget, index: usize) -> bool {
+    let (callable, source) = match target {
+        .Source(callable) => (callable, index),
+        .Instance(id) => (
+            program.functions[id.index].callable,
+            program.functions[id.index].parameters[index].source_index
+        ),
+    };
+    return stable_parameter(canonical_equation(program.callables, callable).stable_reads, source);
+}
+
+private const fn stable_parameter(reads: [bool], source: usize) -> bool =>
+    source < reads.length() && reads[source];
+
+private const fn owns_argument(
+    program: ProgramView,
+    signature: EquationView<TypeID, TypeID>,
+    source: usize
+) -> bool {
+    let parameter = signature.parameters[source];
+    return parameter.access == .Take
+        || (parameter.access == .Read
+            && !has(program.type_contents, parameter.value_type, .Storage)
+            && !stable_parameter(signature.stable_reads, source));
+}
+
+const fn construct_operation(
+    program: ProgramView,
+    &machine: Machine,
+    invocation: Invocation,
+    value_type: TypeID,
+    target: ColdTarget
+) {
+    let function = addressof(program.functions[invocation.target.index]);
+    let signature = canonical_equation(program.callables, function->callable);
+    var captures = Vector<ColdCapture>::with_capacity(
+        machine.tasks[machine.current].values.length() - invocation.base
+    );
+    for index in invocation.base..machine.tasks[machine.current].values.length() {
+        captures.push({
+            value: machine.tasks[machine.current].values[index],
+            owned: owns_argument(
+                program,
+                signature,
+                function->parameters[index - invocation.base].source_index
+            ),
+        });
+    }
+    truncate_values(&machine, invocation.base);
+    let value = store(
+        &machine.state.result.memory,
+        {
+            value_type: value_type,
+            kind: .Operation({
+                target: target,
+                captures: &&captures
+            }),
+        }
+    );
+    push_value(&machine, value);
+}
+
+const fn call(
+    program: ProgramView,
+    &machine: Machine,
+    caller: usize,
+    invocation: Invocation,
+    sliced: bool
+) -> void throw Transfer + ExecutionRequest {
+    check_callee(
+        program,
+        machine,
+        program.functions[invocation.target.index].callable,
+        invocation.source,
+        invocation.span
+    )?;
+    if !machine.state.required.is_empty() =>
+        check_preparation(&machine.state, invocation.target.index)?;
+    check_depth(invocation.source, invocation.span, execution_depth(machine))?;
+    let observed = tracing(machine.state);
+    let bounded = machine.state.stage == .Interpreted
+        && match machine.state.remaining {
+            .Limited(_) => true,
+            .Unlimited => false,
+        };
+    if !observed && !bounded =>
+        return invoke_function(program, &machine, caller, invocation, sliced)?;
+    let enters = match invocation.mode {
+        .Execute => match program.functions[invocation.target.index].body {
+            .Reserved => false,
+            _ => true,
+        },
+        .Construct(_) => false,
+    };
+    if !enters => return invoke_function(program, &machine, caller, invocation, sliced)?;
+    let depth = machine.tasks[machine.current].activations.length();
+    if observed => trace_call(program, &machine, invocation, "call");
+    if bounded => step_at(invocation.source, invocation.span, &machine.state)?;
+    invoke_function(program, &machine, caller, invocation, sliced)?;
+    if observed && machine.tasks[machine.current].activations.length() == depth =>
+        trace_call(program, &machine, invocation, "return");
+}
+
+private const fn invoke_function(
+    program: ProgramView,
+    &machine: Machine,
+    caller: usize,
+    invocation: Invocation,
+    sliced: bool
+) -> void throw Transfer + ExecutionRequest {
+    match program.functions[invocation.target.index].body {
+        .Reserved => {
+            push(
+                &machine,
+                caller,
+                .AwaitInstance({
+                    dispatch: false,
+                    target: .Instance(invocation.target),
+                    base: invocation.base,
+                    source: invocation.source,
+                    span: invocation.span,
+                    mode: invocation.mode,
+                })
+            );
+            throw ExecutionRequest::Instance(program.functions[invocation.target.index].callable);
+        },
+        .Native(native) => {
+            let signature = canonical_equation(
+                program.callables,
+                program.functions[invocation.target.index].callable
+            );
+            var parameters: Vector<CppOperand<TypeID>> = [];
+            for parameter in program.functions[invocation.target.index].parameters {
+                let contract = signature.parameters[parameter.source_index];
+                parameters.push({
+                    value_type: contract.value_type,
+                    access: contract.access
+                });
+            }
+            let hosted_provider = match native.link {
+                .Provider(_) => match machine.scheduling {
+                    .Hosted(_) => true,
+                    .Blocking => throw unavailable_error(
+                        invocation.source,
+                        invocation.span,
+                        "an implicit native provider requires a registered hosted service"
+                    ),
+                },
+                .Symbol => false,
+            };
+            let operation: NativeOperation = if hosted_provider && !signature.asynchronous {
+                match project_provider(
+                    program.callables,
+                    {
+                        sources: program.sources,
+                        declarations: program.declarations,
+                        types: program.types,
+                        records: program.records,
+                        enums: program.enums,
+                        parameters: program.type_parameters,
+                    },
+                    program.functions,
+                    invocation.target
+                ) {
+                    .Found(provider) => .Provider(provider.name, provider.signature),
+                    .Missing => throw unavailable_error(
+                        invocation.source,
+                        invocation.span,
+                        "native provider has an unsupported Source contract"
+                    ),
+                }
+            } else {
+                .Function(native_name(native.target))
+            };
+            let request = NativeRequest {
+                operation: operation,
+                parameters: parameters,
+                result: signature.result,
+                failures: signature.failures,
+                asynchronous: signature.asynchronous,
+                place: false,
+            };
+            let result = match invocation.mode {
+                .Construct(value_type) if signature.asynchronous => {
+                    if hosted_provider {
+                        construct_provider(
+                            program,
+                            invocation.target,
+                            request,
+                            value_type,
+                            Arguments::of(
+                                machine.tasks[machine.current].values.slice(
+                                    invocation.base,
+                                    machine.tasks[machine.current].values.length()
+                                )
+                            ),
+                            invocation.source,
+                            invocation.span,
+                            &machine.state
+                        )?
+                    } else {
+                        construct_pending(
+                            program,
+                            request,
+                            value_type,
+                            Arguments::of(
+                                machine.tasks[machine.current].values.slice(
+                                    invocation.base,
+                                    machine.tasks[machine.current].values.length()
+                                )
+                            ),
+                            invocation.source,
+                            invocation.span,
+                            &machine.state
+                        )?
+                    }
+                },
+                _ => invoke(
+                    program,
+                    request,
+                    Arguments::of(
+                        machine.tasks[machine.current].values.slice(
+                            invocation.base,
+                            machine.tasks[machine.current].values.length()
+                        )
+                    ),
+                    invocation.source,
+                    invocation.span,
+                    &machine.state
+                )?,
+            };
+            truncate_values(&machine, invocation.base);
+            push_value(&machine, result);
+            return;
+        },
+        .Provided(identity) => {
+            let signature = canonical_equation(
+                program.callables,
+                program.functions[invocation.target.index].callable
+            );
+            if identity == .CancelRequested {
+                // The scheduler carries inherited requests in each task's
+                // flag. Direct calls share the caller's logical task.
+                let requested = machine.tasks[machine.current].cancelled;
+                let result = store(
+                    &machine.state.result.memory,
+                    {
+                        value_type: signature.result,
+                        kind: .Boolean(requested)
+                    }
+                );
+                push_value(&machine, result);
+                return;
+            }
+            if identity == .MonotonicNow {
+                require_environment(&machine, invocation.source, invocation.span)?;
+                let result = monotonic(signature.result, &machine.state);
+                push_value(&machine, result);
+                return;
+            }
+            // Timer and cancellation calls construct cold owners. Their effects
+            // belong to await, rather than construction of the operation.
+            construct_operation(
+                program,
+                &machine,
+                invocation,
+                signature.result,
+                .Provided(identity)
+            );
+            return;
+        },
+        .Source(_) => {},
+    }
+
+    match invocation.mode {
+        .Construct(value_type) => {
+            push(&machine, caller, .Cold(invocation, value_type));
+            push(&machine, caller, .Ensure(.Function(invocation.target), 0));
+            return;
+        },
+        .Execute => {},
+    }
+    let function = addressof(program.functions[invocation.target.index]);
+    let signature = canonical_equation(program.callables, function->callable);
+    let activation = enter_activation(
+        &machine.tasks[machine.current],
+        .Function(invocation.target),
+        .Execute
+    );
+    let end = machine.tasks[machine.current].values.length();
+    for index in invocation.base..end {
+        // Operand preparation already delivered each argument once. Write keeps
+        // the original place; Take transfers the prepared owner without copying.
+        let value = machine.tasks[machine.current].values[index];
+        let parameter = function->parameters[index - invocation.base];
+        let owned = owns_argument(program, signature, parameter.source_index);
+        bind_local(&machine, parameter.local_id, value, owned);
+    }
+    truncate_values(&machine, invocation.base);
+    if machine.scalar_calls.active() {
+        match machine.scalar_calls.enter(
+            invocation.target,
+            activation,
+            frame_bindings(machine.tasks[machine.current], activation),
+            &machine.state
+        ) {
+            .Found(value) => {
+                finish_activation(&machine, activation, invocation.base, value);
+                return;
+            },
+            .Missing => {},
+        }
+    }
+    push(&machine, activation, .FunctionExit(invocation));
+    let owner = BodyOwner::Function(invocation.target);
+    let region = root_region(program, owner);
+    // FunctionExit owns all bindings of a synchronous root. Only a lexical
+    // child needs a separate drain scope. Keep observable work boundaries.
+    if !sliced
+        && machine.state.stage == .Interpreted
+        && !signature.asynchronous
+        && !tracing(machine.state)
+        && machine.state.branches.is_empty()
+        && !machine.scalar_calls.active()
+        && match program.constants {
+            .Completed(_) => true,
+            .Initializers(_) => false,
+        }
+    {
+        push(&machine, activation, .Statements(region, 0, .Value));
+    } else {
+        push(&machine, activation, .Region(region, .Value));
+        push(&machine, activation, .Ensure(owner, 0));
+    }
+}
+
+const fn return_from_call(
+    program: ProgramView,
+    &machine: Machine,
+    activation: usize,
+    invocation: Invocation,
+    value: ObjectID
+) {
+    finish_activation(&machine, activation, invocation.base, value);
+    if tracing(machine.state) => trace_call(program, &machine, invocation, "return");
+}

@@ -1,0 +1,71 @@
+import .changes using compare_reviews;
+import std::analysis using {
+    AnalysisError,
+    ImpactSide,
+    Project,
+    SemanticReview,
+    Snapshot,
+    source_impact
+}
+import std::collections using Lookup;
+import std::fs using { FileError, canonical, join }
+import std::io using { StdinError, StdoutError, stdin, write_stdout }
+
+private struct UsageError {
+    message: String
+}
+
+private const work = 16000000usize;
+
+private const fn report(label: str, snapshot: Snapshot, side: ImpactSide) {
+    println(f"{label}: {side.changed.length()} changed, {side.affected.length()} affected");
+    for id in side.changed {
+        println(f"  source {snapshot.modules[id].path}");
+    }
+    for edge in side.edges {
+        let caller = snapshot.modules[edge.consumer].path;
+        let imported = snapshot.modules[edge.dependency].path;
+        println(f"  {caller} [{edge.span.start}, {edge.span.end}) imports {imported}");
+    }
+    for id in side.affected {
+        let file = addressof(snapshot.modules[id]);
+        for target in file->entry_targets {
+            println(f"  {target} via {file->path}");
+        }
+    }
+}
+
+// Keep the first snapshot in the client. Neither scan runs a build or a test.
+private async fn main(
+    args
+) throw UsageError + AnalysisError + StdinError + StdoutError + FileError {
+    if args.is_empty() || args.length() > 2 =>
+        throw UsageError { "usage: carven interpret impact.cv -- PROJECT [ENTRY]" };
+    var project = Project::open(args[0])?;
+    let before = await project.scan(work)?;
+    if before.coverage != .Complete => throw AnalysisError::Incomplete(before.coverage);
+    let entry = if args.length() == 2 { canonical(join(args[0], args[1]))? } else { String {} };
+    var original: Lookup<SemanticReview> = .Missing;
+    if !entry.is_empty() =>
+        original = .Found(await project.trace_entries(before, [entry], [], work)?);
+    write_stdout("Save your changes and press Enter to compare.\n")?;
+    match await stdin().read(1)? {
+        .Data(_) => {},
+        .End => {
+            await project.close()?;
+            return;
+        },
+    }
+    let after = await project.scan(work)?;
+    let impact = source_impact(before, after)?;
+    report("Before", before, impact.before);
+    report("After", after, impact.after);
+    match original {
+        .Found(previous) => {
+            let current = await project.trace_entries(after, [entry], [], work)?;
+            compare_reviews(previous, current)?;
+        },
+        .Missing => {},
+    }
+    await project.close()?;
+}

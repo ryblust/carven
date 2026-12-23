@@ -1,0 +1,304 @@
+import .defaults using enum_defaults;
+import .prepare using { runtime_instance, scalar_snapshot }
+import semantic.body.operand using iteration_use;
+import semantic.callable.contracts using function_contract;
+import semantic.program.model using {
+    CheckedBinding,
+    CheckedBody,
+    CheckedControl,
+    CheckedExpression,
+    CheckedPattern,
+    CheckedPatternID,
+    CheckedProgramView,
+    CheckedRegion,
+    FunctionID,
+    RegionID,
+    ValueID
+}
+import semantic.type.canonical using {
+    aggregate_display,
+    BinaryOperation,
+    TypeID,
+    assignment_binary,
+    integer_info,
+    is_cpp
+}
+import semantic.type.contents using has;
+
+private const fn plain_type(program: CheckedProgramView, type: TypeID) -> bool =>
+    !is_cpp(program.types[type.index].kind) && !has(program.type_contents, type, .NativeRead);
+
+private const fn integer_type(program: CheckedProgramView, type: TypeID) -> bool =>
+    match program.types[type.index].kind {
+        .Builtin(kind) => integer_info(kind).width != 0,
+        _ => false,
+    };
+
+private const fn boolean_type(program: CheckedProgramView, type: TypeID) -> bool =>
+    match program.types[type.index].kind {
+        .Builtin(.Bool) => true,
+        _ => false,
+    };
+
+private const fn iterable_type(program: CheckedProgramView, type: TypeID) -> bool =>
+    match program.types[type.index].kind {
+        .Range(element) => integer_type(program, element),
+        .Array(_, _) | .Vector(_) | .Slice(_) | .Builtin(.StrCharsView) => true,
+        _ => false,
+    };
+
+private const fn supported_binary(
+    program: CheckedProgramView,
+    operation: BinaryOperation,
+    left: TypeID,
+    right: TypeID
+) -> bool {
+    if left.index != right.index => return false;
+    return match operation {
+        .And | .Or => boolean_type(program, left),
+        .Equal | .NotEqual => scalar_snapshot(program.types, left),
+        _ => integer_type(program, left),
+    };
+}
+
+struct SourceBodyView {
+    bindings: [CheckedBinding<TypeID>],
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    patterns: [CheckedPattern<TypeID>],
+    controls: [CheckedControl<TypeID, Vector<TypeID>>],
+    regions: [CheckedRegion],
+    region: RegionID,
+}
+
+const fn source_view(body: CheckedBody<TypeID, Vector<TypeID>>) -> SourceBodyView => {
+    bindings: body.bindings,
+    expressions: body.expressions,
+    patterns: body.patterns,
+    controls: body.controls,
+    regions: body.regions,
+    region: body.region,
+};
+
+// These projections have a stable address without a separate place evaluator.
+// Indexing, dereference and native places still select the complete old body.
+private const fn supported_place(body: SourceBodyView, id: ValueID) -> bool {
+    if !body.expressions[id.index].has_place => return false;
+    return match body.expressions[id.index].kind {
+        .Local(_) => true,
+        .Field(base, _) => supported_place(body, base),
+        _ => false,
+    };
+}
+
+private const fn supported_pattern(body: SourceBodyView, id: CheckedPatternID) -> bool {
+    match body.patterns[id.index].kind {
+        .Binding(_) | .Wildcard => return true,
+        .Product(fields) => {
+            for field in fields {
+                if !supported_pattern(body, field.pattern) => return false;
+            }
+            return true;
+        },
+        _ => return false,
+    }
+}
+
+private const fn supported_control(
+    body: SourceBodyView,
+    control: CheckedControl<TypeID, Vector<TypeID>>
+) -> bool {
+    if control.needs_preparation || control.role != .Statement => return false;
+    match control.kind {
+        .Region(_) | .If(_, _) => return true,
+        .Try(form) => {
+            for arm in form.arms {
+                for alternative in arm.alternatives {
+                    match alternative.kind {
+                        .Wildcard => {},
+                        .Typed(_, pattern) => {
+                            if !supported_pattern(body, pattern) => return false;
+                        },
+                    }
+                }
+            }
+            return true;
+        },
+        .Match(_, _) => return false,
+    }
+}
+
+// Dispatch chooses one complete body before either lowering starts.
+const fn supports_function(program: CheckedProgramView, id: FunctionID) -> bool {
+    let signature = function_contract(program.callables, program.functions[id.index]);
+    if signature.asynchronous || signature.stops_test => return false;
+    if !plain_type(program, signature.result) => return false;
+    for parameter in signature.parameters {
+        if !plain_type(program, parameter.value_type) => return false;
+    }
+    match program.functions[id.index].body {
+        .Reserved | .Native(_) | .Provided(_) => return false,
+        .Source(body) => {
+            let view = source_view(body);
+            for binding in view.bindings {
+                match binding.storage {
+                    .Constant(_) => return false,
+                    .Runtime => {},
+                }
+                if !plain_type(program, binding.value_type) => return false;
+            }
+            for expression in view.expressions {
+                if !plain_type(program, expression.value_type)
+                    || !expression.temporary_backings.is_empty() =>
+                    return false;
+                match expression.kind {
+                    // The body emitter records the first-case values used by defaults.
+                    .Default if !enum_defaults(program, expression.value_type).is_empty() =>
+                        return false,
+                    .Default
+                        | .Null
+                        | .Integer(_)
+                        | .Floating(_)
+                        | .Text(_)
+                        | .Character(_)
+                        | .Boolean(_)
+                        | .Local(_)
+                        | .Take(_)
+                        | .Propagate(_)
+                        | .Field(_, _)
+                        | .Array(_)
+                        | .Tuple(_) => {},
+                    .Print(arguments, _) => {
+                        // Structural output uses the compatibility emitter's per-body headers.
+                        for argument in arguments {
+                            let type = view.expressions[argument.index].value_type;
+                            match program.types[type.index].kind {
+                                .CppNamed(_) | .CppQuery(_) | .Pointer(_, _) | .Callable(_) =>
+                                    return false,
+                                kind if aggregate_display(kind) => return false,
+                                _ => {},
+                            }
+                        }
+                    },
+                    .Range(_, _, _) => {
+                        if !iterable_type(program, expression.value_type) => return false;
+                    },
+                    .Construct(_) => {
+                        match program.types[expression.value_type.index].kind {
+                            .Record(_) => {},
+                            _ => return false,
+                        }
+                    },
+                    .Unary(operation, operand) => {
+                        let type = view.expressions[operand.index].value_type;
+                        if operation == .Not {
+                            if !boolean_type(program, type) => return false;
+                        } else if !integer_type(program, type) => return false;
+                    },
+                    .Binary(operation, left, right) => {
+                        if !supported_binary(
+                            program,
+                            operation,
+                            view.expressions[left.index].value_type,
+                            view.expressions[right.index].value_type
+                        ) =>
+                            return false;
+                    },
+                    .Cast(operand, _) => {
+                        if !scalar_snapshot(program.types, expression.value_type)
+                            || !scalar_snapshot(
+                                program.types,
+                                view.expressions[operand.index].value_type
+                            ) =>
+                            return false;
+                    },
+                    .Call(target, _) => {
+                        let contract = function_contract(
+                            program.callables,
+                            program.functions[runtime_instance(target).index]
+                        );
+                        if contract.asynchronous || contract.stops_test => return false;
+                        if !plain_type(program, contract.result) => return false;
+                        for parameter in contract.parameters {
+                            if !plain_type(program, parameter.value_type) => return false;
+                        }
+                    },
+                    .Intrinsic(.VectorPush, args) => {
+                        // Projected receivers still require the full place preparation path.
+                        match view.expressions[args[0].index].kind {
+                            .Local(_) => {},
+                            _ => return false,
+                        }
+                    },
+                    .Intrinsic(operation, _) => {
+                        match operation {
+                            .StringNew
+                                | .StringFromStr
+                                | .StringAsStr
+                                | .StringAppend
+                                | .StringClear
+                                | .SequenceLength
+                                | .SequenceIsEmpty
+                                | .StringByteLength => {},
+                            _ => return false,
+                        }
+                    },
+                    _ => return false,
+                }
+            }
+            for control in view.controls {
+                if !supported_control(view, control) => return false;
+            }
+            for region in view.regions {
+                for statement in region.statements {
+                    match statement.kind {
+                        .Bind(target, _) => {
+                            match view.patterns[target.pattern.index].kind {
+                                .Binding(local) if local == target.holder => {},
+                                _ => return false,
+                            }
+                        },
+                        .Assign(place, operation, value) => {
+                            let type = view.expressions[place.index].value_type;
+                            if !supported_place(view, place)
+                                || !scalar_snapshot(program.types, type) =>
+                                return false;
+                            if operation != .Set
+                                && !supported_binary(
+                                    program,
+                                    assignment_binary(operation),
+                                    type,
+                                    view.expressions[value.index].value_type
+                                ) =>
+                                return false;
+                        },
+                        .RestoreOwner(local, _) => {
+                            if !scalar_snapshot(program.types, view.bindings[local].value_type) =>
+                                return false;
+                        },
+                        .For(form) => {
+                            if form.needs_preparation
+                                || iteration_use(view.bindings[form.target.holder].origin) == .Place
+                                || !supported_pattern(view, form.target.pattern)
+                                || !iterable_type(
+                                    program,
+                                    view.expressions[form.iterable.index].value_type
+                                ) =>
+                                return false;
+                        },
+                        .Return(_)
+                            | .ReturnVoid
+                            | .Expression(_)
+                            | .Control(_)
+                            | .While(_, _, _)
+                            | .Break
+                            | .Continue
+                            | .Throw(_)
+                            | .Rethrow(_) => {},
+                        _ => return false,
+                    }
+                }
+            }
+            return true;
+        },
+    }
+}

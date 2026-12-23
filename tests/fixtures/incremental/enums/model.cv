@@ -1,0 +1,7 @@
+enum Signal<T> {
+    Idle,
+    Value(T),
+}
+
+const fn number() -> Signal<i32> => .Value(7);
+const fn flag() -> Signal<bool> => .Value(false);

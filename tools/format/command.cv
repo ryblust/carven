@@ -1,0 +1,222 @@
+import cli.help using HelpPage;
+import source.spelling using closest_spelling;
+import std::collections using { Lookup, StaticIndex }
+import std::process.jobs using { is_jobs_option, read_job_count }
+import std::utf using starts_with;
+
+struct FormatError {
+    message: String,
+    path: String,
+    suggestion: String,
+}
+
+enum Mode {
+    Single,
+    Check,
+    Write,
+    Help(Topic),
+}
+
+enum Topic {
+    General,
+    Check,
+    Write,
+    Help,
+}
+
+struct Command {
+    mode: Mode,
+    inputs: Vector<String>,
+    jobs: usize,
+}
+
+private const topics: [(str, Topic)] = [("check", .Check), ("write", .Write), ("help", .Help),];
+
+private const topic_names: [str; topics.length()] = const for topic in topics => topic.0;
+private const topic_index = StaticIndex<str>::new(topic_names);
+private const topic_suggestions: Vector<String> = const for name in topic_names => name;
+
+private const fn find_topic(name: str) -> Lookup<Topic> =>
+    match topic_index.find(name) {
+        .Found(index) => .Found(topics[index].1),
+        .Missing => .Missing,
+    };
+
+private const fn help_flag(argument: str) => argument == "--help" || argument == "-h";
+
+private const fn assistance(topic: Topic) -> Command => {
+    mode: .Help(topic),
+    ...
+};
+
+const fn parse(arguments: [String]) -> Command throw FormatError {
+    if arguments.is_empty() => return {
+        mode: .Write,
+        ...
+    };
+    let first = arguments[0];
+    if first == "help" || help_flag(first) {
+        if arguments.length() > 2 => throw FormatError {
+            message: "help accepts at most one command",
+            ...
+        };
+        if arguments.length() == 1 => return assistance(.General);
+        let name = arguments[1].as_str();
+        if first == "help" && help_flag(name) => return assistance(.Help);
+        if name.is_empty() => return assistance(.General);
+        return match find_topic(name) {
+            .Found(topic) => assistance(topic),
+            .Missing => throw FormatError {
+                message: f"unknown help topic '{name}'",
+                suggestion: closest_spelling(name, topic_suggestions),
+                ...
+            },
+        };
+    }
+
+    var command = Command {
+        mode: .Single,
+        ...
+    };
+    var index = 0usize;
+    while index < arguments.length() {
+        let value = arguments[index].as_str();
+        if is_jobs_option(value) {
+            if command.jobs != 0 => throw FormatError {
+                message: "duplicate jobs option",
+                ...
+            };
+            command.jobs = read_job_count(arguments, &index);
+            if command.jobs == 0 => throw FormatError {
+                message: "--jobs requires a positive integer",
+                ...
+            };
+            index += 1;
+            continue;
+        }
+        if command.mode == .Single && command.inputs.is_empty() {
+            match find_topic(value) {
+                .Found(.Check) => { command.mode = .Check; },
+                .Found(.Write) => { command.mode = .Write; },
+                _ => {},
+            }
+            if command.mode != .Single {
+                index += 1;
+                continue;
+            }
+        }
+        if help_flag(value) && command.inputs.is_empty() && index + 1 == arguments.length() {
+            return assistance(
+                match command.mode {
+                    .Check => .Check,
+                    .Write => .Write,
+                    _ => .General,
+                }
+            );
+        } else {
+            if value != "-" && starts_with(value, "-") => throw FormatError {
+                message: f"unknown format option '{value}' (prefix a file name with ./)",
+                suggestion: closest_spelling(value, ["-h", "--help", "-j", "--jobs"]),
+                ...
+            };
+            if value.is_empty() => throw FormatError {
+                message: "input path is empty",
+                ...
+            };
+            if command.mode == .Single && !command.inputs.is_empty() => throw FormatError {
+                message: "format accepts one path or '-'; use write or check for multiple paths",
+                ...
+            };
+            if (value == "-" && (command.mode == .Write || !command.inputs.is_empty()))
+                || (!command.inputs.is_empty() && command.inputs[0] == "-") =>
+                throw FormatError {
+                    message: "stdin must be used alone and cannot be written",
+                    ...
+                };
+            command.inputs.push(value);
+        }
+        index += 1;
+    }
+
+    if command.mode == .Single && command.inputs.is_empty() => command.mode = .Write;
+    return command;
+}
+
+private const fn topic_title(topic: Topic) -> str =>
+    match topic {
+        .General => "Format Carven source.",
+        .Check => "List files that need formatting.",
+        .Write => "Format files in place.",
+        .Help => "Show help for a format command.",
+    };
+
+const fn command_help(topic: Topic, width: usize) -> String {
+    var page = HelpPage::new(topic_title(topic), width);
+    match topic {
+        .General => {
+            page.usage(
+                ["carven format [-j <n>] [path]", "carven format <command> [-j <n>] [paths...]"]
+            );
+            page.prose(
+                "With no paths, format the current directory in place. A directory is formatted recursively. A single file or - writes formatted source to stdout."
+            );
+            var commands: Vector<(String, String)> = [];
+            for (name, entry) in topics {
+                commands.push((name, topic_title(entry)));
+            }
+            page.table("Commands", commands);
+            page.table(
+                "Examples",
+                [
+                    ("carven format -", "Format stdin to stdout."),
+                    ("carven format check .", "Check formatting in the current directory."),
+                    ("carven format write src", "Format the source tree in place."),
+                ]
+            );
+            page.prose(
+                "A directory scan respects its own .gitignore files and skips hidden directories and symlinks. Explicit file paths bypass ignore rules."
+            );
+        },
+        .Check => {
+            page.usage(["carven format check [-j <n>] [paths...]", "carven format check -"]);
+            page.prose(
+                "With no paths, check the current directory recursively. Use - alone to check stdin."
+            );
+            page.table(
+                "Exit status",
+                [
+                    ("0", "All selected source is formatted."),
+                    ("1", "At least one source needs formatting."),
+                    ("2", "A source or command could not be processed."),
+                ]
+            );
+        },
+        .Write => {
+            page.usage(["carven format write [-j <n>] [paths...]"]);
+            page.prose(
+                "With no paths, format the current directory recursively. All selected files are validated before writing."
+            );
+            page.table(
+                "Examples",
+                [("carven format write src tests", "Format both source trees.")]
+            );
+        },
+        .Help => {
+            page.usage(["carven format help [command]"]);
+            page.table(
+                "Examples",
+                [("carven format help check", "Show check usage and exit status.")]
+            );
+        },
+    }
+    let help: (String, String) = ("-h, --help", "Show help for this command.");
+    if topic == .Help => page.table("Options", [help]);
+    else => page.table(
+        "Options",
+        [
+            help,
+            ("-j, --jobs <n>", "Limit parallel file processing. Defaults to at most two threads.")
+        ]
+    );
+    return page.finish();
+}

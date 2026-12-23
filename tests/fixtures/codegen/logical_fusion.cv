@@ -1,0 +1,88 @@
+private struct Switch {
+    accepts: bool,
+}
+
+private struct Rejected {}
+
+private const fn read_field(left: bool, right: Switch) -> bool => left && !right.accepts;
+
+private const fn disjoin(left: bool, right: bool) -> bool => left || right;
+
+private const fn write_gate(&gate: bool, value: bool) -> bool {
+    gate = value;
+    return value;
+}
+
+private const fn left_changes(&gate: bool, activate: bool) -> bool =>
+    write_gate(&gate, activate) && gate;
+
+private const fn first_of(first: bool, later: bool) -> bool => first && !later;
+
+private const fn snapshot(&gate: bool, enabled: bool) -> bool =>
+    first_of(enabled && gate, write_gate(&gate, false));
+
+private fn captured_order(&count: i32, take: bool) -> bool {
+    let advance = [&count]() {
+        count += 1;
+        return true;
+    };
+    return take && advance();
+}
+
+private const fn maybe_fail(stop: bool, &count: i32) -> bool throw Rejected {
+    count += 1;
+    if stop => throw Rejected {};
+    return true;
+}
+
+private const fn catch_left(&count: i32, stop: bool, right: bool) -> bool {
+    try {
+        return maybe_fail(stop, &count)? && right;
+    } catch {
+        Rejected(_) => { return false; },
+    }
+}
+
+private const fn guarded_failure(take: bool, &count: i32) -> bool throw Rejected =>
+    take && maybe_fail(true, &count)?;
+
+private const fn advance_count(&count: i32, stop: bool) -> i32 throw Rejected {
+    count += 1;
+    if stop => throw Rejected {};
+    return count;
+}
+
+private const fn ordered_comparison(&count: i32, stop: bool) -> bool throw Rejected {
+    if count < advance_count(&count, stop)? => return true;
+    return false;
+}
+
+private fn main() {
+    println(
+        read_field(true, { accepts: false }),
+        read_field(false, { accepts: false }),
+        disjoin(false, true),
+        disjoin(true, false)
+    );
+    var gate = false;
+    println(left_changes(&gate, true), gate);
+    println(snapshot(&gate, true), gate);
+
+    var count = 0;
+    println(captured_order(&count, false), count);
+    println(captured_order(&count, true), count);
+    println(catch_left(&count, false, true), count);
+    println(catch_left(&count, true, true), count);
+    try {
+        println(guarded_failure(false, &count)?, count);
+        println(guarded_failure(true, &count)?);
+    } catch {
+        Rejected(_) => println("rejected", count),
+    }
+    try {
+        println(ordered_comparison(&count, false)?, count);
+        println(ordered_comparison(&count, true)?);
+    } catch {
+        Rejected(_) => println("comparison rejected", count),
+    }
+}

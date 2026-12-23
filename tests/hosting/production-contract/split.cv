@@ -1,0 +1,29 @@
+import std::build using project;
+
+project({
+    profile: .Release,
+    targets: [
+        {
+            name: "component",
+            kind: .StaticLibrary,
+            sources: ["src/component.cv"],
+            ...
+        },
+        {
+            name: "contract",
+            kind: .StaticLibrary,
+            sources: ["src/consumer.cv"],
+            dependencies: ["component"],
+            ...
+        },
+    ],
+    tests: [
+        {
+            name: "abi",
+            sources: ["consumer.cpp"],
+            dependencies: ["contract"],
+            ...
+        },
+    ],
+    ...
+})?;

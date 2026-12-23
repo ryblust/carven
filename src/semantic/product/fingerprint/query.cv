@@ -1,0 +1,522 @@
+import evaluation.value.storage using { Memory, store, value_view }
+import semantic.product.proof.evidence using { StructuralEvidence, EvidenceSnapshot }
+import semantic.program.catalog using {
+    CatalogView,
+    append_type,
+    builtin,
+    catalog_view,
+    complete_type_contents,
+    tracked_catalog
+}
+import semantic.program.heads using observe_catalog_heads;
+import semantic.program.inputs using {
+    ExpectedInput,
+    InputEvidence,
+    InputSubject,
+    Inputs,
+    ReadPort,
+    TypeQueryContext,
+    property_evidence,
+    same_evidence,
+    proof_evidence,
+    tracked_values
+}
+import semantic.program.model using { AnalysisError, ExpansionStep, LoadedConstant, StaticValues }
+import semantic.type.contents using ContentProperty;
+import semantic.type.forms using { Proof, TypeRef, reserve_instance }
+import semantic.type.identity using intern_bound;
+import semantic.type.proof using {
+    ContentScope,
+    TypeRequirement,
+    PropertyAnswer,
+    properties_match,
+    property_content,
+    may,
+    prove,
+    requirement_result,
+    stable_content
+}
+import semantic.type.query using { TypeModel, TypeQueries, proof_model, query_ready, type_model }
+
+private const fn model(
+    catalog: CatalogView,
+    values: StaticValues,
+    context: TypeQueryContext
+) -> TypeModel {
+    var result = proof_model(type_model(catalog, values));
+    result.environment = context.environment;
+    result.expansion = context.expansion;
+    return result;
+}
+
+struct QueryEvidence {
+    evidence: InputEvidence,
+    scope: ContentScope,
+}
+
+private const fn structural_result(result: QueryEvidence, expected: InputEvidence) -> bool =>
+    stable_content(result.scope) && same_evidence(result.evidence, expected);
+
+const fn structural_query(
+    input: ExpectedInput,
+    catalog: CatalogView,
+    values: StaticValues
+) -> bool =>
+    match input.read.subject {
+        .Property(type, property, context) => structural_result(
+            property_result(catalog, values, type, property, context),
+            input.expected
+        ),
+        .Proof(type, requirement, context) => structural_result(
+            proof_result(catalog, values, type, requirement, context),
+            input.expected
+        ),
+        _ => false,
+    };
+
+const fn fingerprint_property(
+    catalog: CatalogView,
+    values: StaticValues,
+    type: TypeRef,
+    property: ContentProperty,
+    context: TypeQueryContext
+) -> InputEvidence => property_result(catalog, values, type, property, context).evidence;
+
+const fn property_result(
+    catalog: CatalogView,
+    values: StaticValues,
+    type: TypeRef,
+    property: ContentProperty,
+    context: TypeQueryContext
+) -> QueryEvidence {
+    let input = model(catalog, values, context);
+    if !query_ready(input, type) => return {
+        evidence: .Missing,
+        scope: .Context
+    };
+    let result = property_content(input, type, property);
+    return {
+        evidence: property_evidence(result.value),
+        scope: result.scope
+    };
+}
+
+const fn fingerprint_proof(
+    catalog: CatalogView,
+    values: StaticValues,
+    type: TypeRef,
+    requirement: TypeRequirement,
+    context: TypeQueryContext
+) -> InputEvidence => proof_result(catalog, values, type, requirement, context).evidence;
+
+const fn proof_result(
+    catalog: CatalogView,
+    values: StaticValues,
+    type: TypeRef,
+    requirement: TypeRequirement,
+    context: TypeQueryContext
+) -> QueryEvidence {
+    let input = model(catalog, values, context);
+    if !query_ready(input, type) => return {
+        evidence: .Missing,
+        scope: .Context
+    };
+    let result = requirement_result(input, type, requirement);
+    return {
+        evidence: proof_evidence(result.value),
+        scope: result.scope
+    };
+}
+
+test "Inputs: type query evidence retains failure capabilities and contextual pending extents" {
+    try {
+        let heads = observe_catalog_heads([], 1000000)?;
+        var catalog = (&&heads).catalog;
+        let real = builtin(catalog_view(catalog), .F64);
+        let count_type = builtin(catalog_view(catalog), .Usize);
+        let view = builtin(catalog_view(catalog), .StrCharsView);
+        let array = intern_bound(
+            &catalog.output.type_forms,
+            .Array(
+                .Concrete(view),
+                .Source({
+                    module: 0,
+                    expression: { index: 0 }
+                })
+            )
+        );
+        let expanded: Vector<ExpansionStep> = [
+            {
+                site: { index: 0 },
+                ordinal: 1
+            }
+        ];
+        let pending: Vector<ExpansionStep> = [
+            {
+                site: { index: 0 },
+                ordinal: 2
+            }
+        ];
+        catalog.roots.register_root({
+            environment: .Module,
+            site: .Expression({
+                source: 0,
+                initializer: { index: 0 },
+                annotation: .Inferred
+            }),
+            expansion: [],
+        });
+        catalog.roots.register_root({
+            environment: .Module,
+            site: .Expression({
+                source: 0,
+                initializer: { index: 0 },
+                annotation: .Inferred
+            }),
+            expansion: expanded,
+        });
+        catalog.roots.register_root({
+            environment: .Callable({ index: 0 }),
+            site: .Expression({
+                source: 0,
+                initializer: { index: 0 },
+                annotation: .Inferred
+            }),
+            expansion: [],
+        });
+        var memory = Memory {};
+        let zero = store(
+            &memory,
+            {
+                value_type: count_type,
+                kind: .Integer(0)
+            }
+        );
+        let one = store(
+            &memory,
+            {
+                value_type: count_type,
+                kind: .Integer(1)
+            }
+        );
+        let loaded: Vector<LoadedConstant> = [.Value(zero), .Value(one), .Value(one)];
+        // All expansion and value contexts below use the same bound graph.
+        var queries = TypeQueries {};
+        catalog.queries = addressof(&queries);
+        let snapshot = catalog_view(catalog);
+        let values = StaticValues {
+            inputs: ReadPort::none(),
+            objects: value_view(memory.values),
+            loaded: loaded,
+        };
+        var published = StructuralEvidence::new();
+        let evidence = EvidenceSnapshot::sharing([], snapshot, values, &published);
+        let stable = evidence.fingerprint(.Type(.Concrete(real), .Shape));
+        let cases: Vector<(Vector<ExpansionStep>, bool, Proof)> = [
+            (Vector<ExpansionStep> {}, false, .Yes),
+            (expanded, true, .No),
+            (pending, true, .Pending),
+        ];
+        let changed: Vector<LoadedConstant> = [.Value(one)];
+        let changed_values = StaticValues {
+            inputs: ReadPort::none(),
+            objects: value_view(memory.values),
+            loaded: changed,
+        };
+        for (expansion, contains_view, default_proof) in cases {
+            let context = TypeQueryContext {
+                environment: .Module,
+                expansion: expansion
+            };
+            // One immutable snapshot must distinguish expansion occurrences and
+            // requirements even when their hash buckets coincide.
+            for _ in 0..2 {
+                check(
+                    same_evidence(
+                        evidence.fingerprint(.Property(array, .View, context)),
+                        property_evidence(contains_view)
+                    )
+                );
+                check(
+                    same_evidence(
+                        evidence.fingerprint(.Property(array, .Storage, context)),
+                        property_evidence(true)
+                    )
+                );
+                check(
+                    same_evidence(
+                        evidence.fingerprint(.Proof(array, .Default, context)),
+                        proof_evidence(default_proof)
+                    )
+                );
+                check(
+                    same_evidence(
+                        evidence.fingerprint(.Proof(.Concrete(real), .Equality, context)),
+                        proof_evidence(.Yes)
+                    )
+                );
+            }
+            for local in [true, false] {
+                var reader = snapshot;
+                reader.local_evidence = local;
+                var inputs = Inputs::new();
+                let port = inputs.port([], addressof(reader), addressof(values));
+                var query = type_model(tracked_catalog(reader, port), tracked_values(values, port));
+                query.expansion = expansion;
+                check(may(query, array, .View) == contains_view);
+                check(prove(query, array, .Default) == default_proof);
+                check(prove(query, .Concrete(real), .Equality) == .Yes);
+                inputs.finish_observed(reader, values);
+                check(inputs.complete());
+                check(inputs.valid_construction([], reader, values));
+                if expansion.is_empty() =>
+                    check(!inputs.valid_construction([], reader, changed_values));
+                check(inputs.valid_all([], reader, values));
+            }
+        }
+        // Returning to an earlier context after other queries must retain its
+        // answer. A new value world gets a new snapshot, including Pending facts.
+        let context = TypeQueryContext {
+            environment: .Module,
+            expansion: []
+        };
+        let callable_context = TypeQueryContext {
+            environment: .Callable({ index: 0 }),
+            expansion: []
+        };
+        check(
+            same_evidence(
+                evidence.fingerprint(.Property(array, .View, callable_context)),
+                property_evidence(true)
+            )
+        );
+        check(
+            same_evidence(
+                evidence.fingerprint(.Property(array, .View, context)),
+                property_evidence(false)
+            )
+        );
+        // The same array type changes from zero elements to one. Its storage
+        // answer survives, but a previous absence of views must not be reused.
+        let answers: [PropertyAnswer; 2] = [
+            {
+                value_type: array,
+                property: .Storage,
+                expected: property_evidence(true)
+            },
+            {
+                value_type: array,
+                property: .View,
+                expected: property_evidence(false)
+            },
+        ];
+        check(properties_match(type_model(snapshot, values), answers));
+        check(!properties_match(type_model(snapshot, changed_values), answers));
+        let changed_evidence = EvidenceSnapshot::sharing([], snapshot, changed_values, &published);
+        check(
+            same_evidence(
+                changed_evidence.fingerprint(.Property(array, .View, context)),
+                property_evidence(true)
+            )
+        );
+        check(
+            same_evidence(
+                changed_evidence.fingerprint(.Proof(array, .Default, context)),
+                proof_evidence(.No)
+            )
+        );
+        let pending_evidence = EvidenceSnapshot::sharing(
+            [],
+            snapshot,
+            {
+                inputs: ReadPort::none(),
+                objects: value_view(memory.values),
+                loaded: []
+            },
+            &published
+        );
+        check(
+            same_evidence(
+                pending_evidence.fingerprint(.Proof(array, .Default, context)),
+                proof_evidence(.Pending)
+            )
+        );
+        check(same_evidence(changed_evidence.fingerprint(.Type(.Concrete(real), .Shape)), stable));
+        check(same_evidence(pending_evidence.fingerprint(.Type(.Concrete(real), .Shape)), stable));
+
+    } catch {
+        AnalysisError(_) => fail("type query fixture could not prepare its types"),
+    }
+}
+
+test "Inputs: an advancing child layout is not a structural content fact" {
+    try {
+        let heads = observe_catalog_heads([], 1000000)?;
+        var catalog = (&&heads).catalog;
+        let view = builtin(catalog_view(catalog), .StrCharsView);
+        let record_index = catalog.output.records.length();
+        catalog.output.records.push({
+            declaration: { index: 0 },
+            kind: .Struct,
+            ...
+        });
+        let record = append_type(&catalog, .Record(record_index));
+        let vector = append_type(&catalog, .Vector(record));
+        let nested = append_type(&catalog, .Pointer(view, .Read));
+        let writable = append_type(&catalog, .Pointer(record, .Write));
+        complete_type_contents(&catalog, []);
+        let values = StaticValues {
+            inputs: ReadPort::none(),
+            objects: {},
+            loaded: []
+        };
+        let question = InputSubject::Property(
+            .Concrete(vector),
+            .View,
+            {
+                environment: .Module,
+                expansion: []
+            }
+        );
+        let write_pointer = InputSubject::Property(
+            .Concrete(writable),
+            .WritePointer,
+            {
+                environment: .Module,
+                expansion: []
+            }
+        );
+        var published = StructuralEvidence::new();
+        check(
+            same_evidence(
+                snapshot_evidence(catalog_view(catalog), values, &published, question),
+                property_evidence(false)
+            )
+        );
+        check(
+            same_evidence(
+                snapshot_evidence(catalog_view(catalog), values, &published, write_pointer),
+                property_evidence(false)
+            )
+        );
+        // The parent has already published its layout, but its child can still grow.
+        let parent_index = catalog.output.records.length();
+        catalog.output.records.push({
+            kind: .Struct,
+            fields: [
+                {
+                    name: "child",
+                    value_type: record
+                }
+            ],
+            ...
+        });
+        let parent = append_type(&catalog, .Record(parent_index));
+        let application = catalog.output.type_forms.application_rows.length();
+        reserve_instance(
+            &catalog.output.type_forms,
+            {
+                value_type: parent,
+                application: { index: application },
+                state: .Ready,
+                ...
+            }
+        );
+        let element = InputSubject::Proof(
+            .Concrete(parent),
+            .VectorElement,
+            {
+                environment: .Module,
+                expansion: []
+            }
+        );
+        check(
+            same_evidence(
+                snapshot_evidence(catalog_view(catalog), values, &published, element),
+                proof_evidence(.Yes)
+            )
+        );
+        // Both wrappers keep their identity while their child gains members.
+        // A write pointer projects the child's Pointer bit to WritePointer.
+        catalog.output.records[record_index].fields.push({
+            name: "value",
+            value_type: view
+        });
+        catalog.output.records[record_index].fields.push({
+            name: "nested",
+            value_type: nested
+        });
+        complete_type_contents(&catalog, [record]);
+        check(
+            same_evidence(
+                snapshot_evidence(catalog_view(catalog), values, &published, element),
+                proof_evidence(.No)
+            )
+        );
+
+        check(
+            same_evidence(
+                snapshot_evidence(catalog_view(catalog), values, &published, question),
+                property_evidence(true)
+            )
+        );
+        check(
+            same_evidence(
+                snapshot_evidence(catalog_view(catalog), values, &published, write_pointer),
+                property_evidence(true)
+            )
+        );
+    } catch {
+        AnalysisError(_) => fail("content snapshot fixture could not prepare its types"),
+    }
+}
+
+// Return the answer after releasing every borrowed semantic slice. Advancing
+// the world belongs to the caller, after this synchronous query has finished.
+private const fn snapshot_evidence(
+    catalog: CatalogView,
+    values: StaticValues,
+    &published: StructuralEvidence,
+    subject: InputSubject
+) -> InputEvidence {
+    let snapshot = EvidenceSnapshot::sharing([], catalog, values, &published);
+    return snapshot.fingerprint(subject);
+}
+
+test "Inputs: root readiness ends with its evidence snapshot" {
+    try {
+        let heads = observe_catalog_heads([], 1000000)?;
+        var catalog = (&&heads).catalog;
+        let real = builtin(catalog_view(catalog), .F64);
+        catalog.root_types.push(.Unresolved);
+        let question = InputSubject::RootType({ index: 0 });
+        let values = StaticValues {
+            inputs: ReadPort::none(),
+            objects: {},
+            loaded: []
+        };
+        var published = StructuralEvidence::new();
+        check(
+            same_evidence(
+                snapshot_evidence(catalog_view(catalog), values, &published, question),
+                .Missing
+            )
+        );
+        catalog.root_types[0] = .Resolved(real);
+        check(
+            !same_evidence(
+                snapshot_evidence(catalog_view(catalog), values, &published, question),
+                .Missing
+            )
+        );
+        catalog.root_types[0] = .Unresolved;
+        check(
+            same_evidence(
+                snapshot_evidence(catalog_view(catalog), values, &published, question),
+                .Missing
+            )
+        );
+    } catch {
+        AnalysisError(_) => fail("root evidence fixture could not prepare its types"),
+    }
+}

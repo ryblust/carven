@@ -1,0 +1,196 @@
+import .contracts using workspace_contracts;
+import .index using { Catalog, Membership, refresh_catalog }
+import .symbols using { Declaration, category, symbol, visibility }
+import source.order using later_first;
+import tools.workspace.files using SourceScope;
+import tools.workspace.uri using { contains_path, uri_from_path }
+import std::ascii using to_lower;
+import std::json using { JSONValue, JSONValueError }
+import std::utf using { ends_with, starts_with }
+
+struct Filter {
+    name: String,
+    kind: String,
+    visibility: String,
+    module: String,
+    target: String,
+    exact: bool,
+    standard: bool,
+    refs: bool,
+    operations: bool,
+    at: String,
+    file: String,
+    inspect: bool,
+}
+
+const fn rank(name: str, word: str, exact: bool) -> usize {
+    if name == word => return 0;
+    if exact || word.byte_length() > name.byte_length() => return 6;
+    if word.is_empty() => return 1;
+    let bytes = name.bytes;
+    let pattern = word.bytes;
+    var best = 6usize;
+    var next = 0usize;
+    for i in 0..bytes.length() {
+        let byte = to_lower(bytes[i]);
+        if next < pattern.length() && byte == to_lower(pattern[next]) => next += 1;
+        if byte != to_lower(pattern[0]) || bytes.length() - i < pattern.length() => continue;
+        var j = 1usize;
+        while j < pattern.length() && to_lower(bytes[i+j]) == to_lower(pattern[j]) {
+            j += 1;
+        }
+        if j != pattern.length() => continue;
+        if i == 0 => return if pattern.length() == bytes.length() {1usize} else {2usize};
+        if bytes[i-1] == 95 || byte != bytes[i] => return 3;
+        best = 4;
+    }
+    return if best == 6 && next == pattern.length() {5usize} else {best};
+}
+
+const fn module_label(name: str) -> String =>
+    if starts_with(name, "crafts.carven.std.") {
+        let suffix = str::from_utf8_unchecked(
+            name.bytes.slice("crafts.carven.std.".byte_length(), name.byte_length())
+        );
+        f"std::{suffix}"
+    } else {name as String};
+
+struct Hit {
+    file: usize,
+    member: usize,
+}
+
+const fn qualified(module: str, item: Declaration) -> String =>
+    if item.container.is_empty() { f"{module}::{item.name}" }
+    else { f"{module}::{item.container}::{item.name}" };
+
+const fn matches(
+    catalog: Catalog,
+    owners: [Membership],
+    filter: Filter,
+    standard: str
+) -> Vector<Hit> {
+    var groups: [Vector<Hit>; 6] = {};
+    var keys: Vector<String> = [];
+    for file in catalog.files {
+        keys.push(f"{file.info.module}/{file.info.path}");
+    }
+    for i in later_first(keys) {
+        if !filter.target.is_empty()
+            && !owners[i].targets.contains(filter.target)
+            && (standard.is_empty() || !contains_path(standard, catalog.files[i].info.path)) =>
+            continue;
+        let file = addressof(catalog.files[i]);
+        if !filter.file.is_empty() && file->info.path != filter.file => continue;
+        let label = module_label(file->info.module);
+        if !filter.module.is_empty() && filter.module != label => continue;
+        if filter.inspect
+            && filter.module.is_empty()
+            && !filter.name.is_empty()
+            && filter.name == label
+        {
+            groups[0].push({ i, file->items.length() });
+        }
+        if filter.kind == "module" {
+            if file->info.module.is_empty() => continue;
+            let score = rank(module_label(file->info.module), filter.name, filter.exact);
+            if score < groups.length() => groups[score].push({
+                file: i,
+                member: file->items.length()
+            });
+            continue;
+        }
+        for j in 0..file->items.length() {
+            let item = addressof(file->items[j]);
+            let kind = category(item->kind);
+            if !filter.kind.is_empty()
+                && filter.kind != kind
+                && !(filter.kind == "fn" && kind == "method") =>
+                continue;
+            if !filter.visibility.is_empty() && filter.visibility != visibility(*item) => continue;
+            let score = if filter.inspect {
+                if filter.name.is_empty()
+                    || item->name == filter.name
+                    || qualified(label, *item) == filter.name
+                    || (!item->container.is_empty()
+                        && f"{item->container}::{item->name}" == filter.name)
+                { 0usize } else { 6usize }
+            } else { rank(item->name, filter.name, filter.exact) };
+            if score < groups.length() => groups[score].push({
+                file:i,
+                member:j
+            });
+        }
+    }
+    var hits: Vector<Hit> = [];
+    for group in groups {
+        hits.append(group);
+    }
+    return hits;
+}
+
+const fn workspace_symbols(
+    &catalog: Catalog,
+    request: JSONValue
+) -> JSONValue throw JSONValueError {
+    let query = request.get("query")?;
+    var scope = SourceScope {};
+    for folder in query.elements_at("folders")? {
+        scope.roots.push(folder.as_string()?);
+    }
+    for path in query.elements_at("exclude")? {
+        scope.excluded.push(path.as_string()?);
+    }
+    for path in query.elements_at("explicit")? {
+        scope.explicit.push(path.as_string()?);
+    }
+    // Editors can introduce a new file. Project script overlays, in contrast,
+    // only replace paths already selected by discovery or the build plan.
+    for document in request.elements_at("overlays")? {
+        let path = document.get_string("path")?;
+        if ends_with(path, ".cv") => scope.explicit.push(&&path);
+    }
+    refresh_catalog(
+        &catalog,
+        scope,
+        request.get("overlays")?,
+        request.get_u64("input_bytes")? as usize,
+        false
+    )?;
+    var result = JSONValue::object();
+    result.set("snapshot", request.get("snapshot")?)?;
+    result.set("path", request.get("path")?)?;
+    if query.has("contracts")? && query.get_bool("contracts")? {
+        workspace_contracts(
+            &result,
+            catalog,
+            [],
+            request.get_str("sdk")?,
+            request.get_u64("work")? as usize
+        )?;
+        return result;
+    }
+    let filter = Filter {
+        name: query.get_string("name")?,
+        ...
+    };
+    let hits = matches(catalog, [], filter, "");
+    if !catalog.incomplete.is_empty() => result.set("partial", JSONValue::boolean(true))?;
+    if hits.length() > request.get_u64("work")? as usize => return result;
+    var items = JSONValue::array();
+    for hit in hits {
+        let file = addressof(catalog.files[hit.file]);
+        let uri = uri_from_path(file->info.path);
+        items.push(symbol(file->items[hit.member], file->bytes, file->info, uri, false)?)?;
+    }
+    result.set("items", &&items)?;
+    return result;
+}
+
+test "Analyzer: exact names rank before prefixes and abbreviations" {
+    check(rank("Unit", "Unit", false) < rank("UNIT", "Unit", false));
+    check(rank("Unit", "unit", true) == 6);
+    check(rank("CompilationUnit", "CU", false) == 5);
+    check(rank("observe_references", "obsref", false) == 5);
+    check(rank("owner", "wrong", false) == 6);
+}

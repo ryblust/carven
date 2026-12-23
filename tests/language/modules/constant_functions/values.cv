@@ -1,5 +1,0 @@
-const seed: i32 = 40;
-private const step = 2;
-
-const fn advance(value: i32) -> i32 => value + step;
-const fn extent() -> usize => 3usize;

@@ -1,0 +1,261 @@
+import .model using DriverError;
+import compilation.analysis using inspect_project;
+import compilation.report using { CompilationFailure, CompilationReportCall }
+import evaluation.native.model using { ExecutionInput, standard_input }
+import frontend.lexing.concrete using ConcreteTokens;
+import lint.project using inspect_lint;
+import output.capture using CapturedOutput;
+import output.diagnostic using { plain_text, warning_rule }
+import project.load using { load_project, load_project_concrete_from, toolchain }
+import project.model using { LoadError, ModuleError }
+import source.text using { Span, error_rule }
+import std::collections using Lookup;
+import std::json using { JSONValue, JSONValueError, encode }
+import "report.hpp" using carven::driver::report;
+
+private const fn diagnostic(
+    code: str,
+    severity: str,
+    message: str,
+    path: str,
+    range: Lookup<Span>
+) -> JSONValue throw JSONValueError {
+    var row = JSONValue::object();
+    row.set("code", JSONValue::string(code))?;
+    row.set("severity", JSONValue::string(severity))?;
+    row.set("message", JSONValue::string(message))?;
+    if !path.is_empty() => row.set("path", JSONValue::string(path))?;
+    match range {
+        .Found(span) => row.set("range", encode(span)?)?,
+        .Missing => {},
+    }
+    return row;
+}
+
+private const fn related_calls(calls: [CompilationReportCall]) -> JSONValue throw JSONValueError {
+    var related = JSONValue::array();
+    for call in calls {
+        var site = JSONValue::object();
+        site.set("role", JSONValue::string("call"))?;
+        site.set("path", JSONValue::string(call.path))?;
+        site.set("range", encode(call.span)?)?;
+        related.push(&&site)?;
+    }
+    return related;
+}
+
+private const fn append_source(
+    &rows: JSONValue,
+    code: str,
+    issue: ModuleError,
+    calls: [CompilationReportCall]
+) throw JSONValueError {
+    let range: Lookup<Span> = match issue.location {
+        .Path => .Missing,
+        .Source(span, _) => .Found(span),
+    };
+    var row = diagnostic(code, "error", issue.message, issue.path, range)?;
+    if !calls.is_empty() || !issue.related.is_empty() {
+        var related = related_calls(calls)?;
+        for item in issue.related {
+            var site = JSONValue::object();
+            site.set("role", JSONValue::string(item.note.role))?;
+            site.set("path", JSONValue::string(issue.path))?;
+            site.set("range", encode(item.note.span)?)?;
+            site.set("message", JSONValue::string(item.note.message))?;
+            related.push(&&site)?;
+        }
+        row.set("related", &&related)?;
+    }
+    if !issue.help.is_empty() => row.set("help", JSONValue::string(issue.help))?;
+    rows.push(&&row)?;
+    for extra in issue.additional_syntax_errors {
+        var item = diagnostic(
+            if extra.code == .General { "source-load" } else { error_rule(extra.code).id },
+            "error",
+            extra.message,
+            issue.path,
+            .Found(extra.span)
+        )?;
+        if !extra.help.is_empty() => item.set("help", JSONValue::string(extra.help))?;
+        rows.push(&&item)?;
+    }
+}
+
+private const fn check_report(
+    path: str,
+    lint: bool,
+    input: ExecutionInput
+) -> (i32, String) throw JSONValueError {
+    var rows = JSONValue::array();
+    var status: str = "ok";
+    var output = CapturedOutput::new();
+    try {
+        let (project, analysis) = if lint {
+            var concrete = ConcreteTokens {};
+            let project = load_project_concrete_from(path, ".", toolchain()?, [], &concrete)?;
+            let analysis = inspect_lint(project, input, concrete)?;
+            (&&project, &&analysis)
+        } else {
+            let project = load_project(path, ".")?;
+            let analysis = inspect_project(project, input, .Production)?;
+            (&&project, &&analysis)
+        };
+
+        for finding in analysis.warnings {
+            let warning = finding.warning;
+            var row = diagnostic(
+                warning_rule(warning.code).id,
+                "warning",
+                warning.message,
+                project.modules[finding.source].source.path,
+                .Found(warning.span)
+            )?;
+            if finding.condition.start != finding.condition.end {
+                var related = JSONValue::array();
+                var site = JSONValue::object();
+                site.set("role", JSONValue::string("condition"))?;
+                site.set("path", JSONValue::string(project.modules[finding.source].source.path))?;
+                site.set("range", encode(finding.condition)?)?;
+                related.push(&&site)?;
+                row.set("related", &&related)?;
+            }
+            if !finding.edits.is_empty() => row.set("edits", encode(finding.edits)?)?;
+            rows.push(&&row)?;
+        }
+        output = (&&analysis).output;
+    } catch {
+        LoadError(failure) => {
+            status = "input_error";
+            match failure {
+                .Source(issue) => {
+                    match issue.location {
+                        .Source(_, _) => { status = "source_error"; },
+                        .Path => {},
+                    }
+                    let code = if issue.code == .General { "source-load" } else { error_rule(
+                            issue.code
+                        ).id };
+                    append_source(&rows, code, issue, [])?;
+                },
+                .IO(error) => rows.push(
+                    diagnostic("io", "error", error.message, error.path, .Missing)?
+                )?,
+                .Limit(limit) => {
+                    status = "limited";
+                    rows.push(
+                        diagnostic(
+                            "input-limit",
+                            "error",
+                            f"source exceeds the {limit.limit}-byte input limit",
+                            limit.path,
+                            .Missing
+                        )?
+                    )?;
+                },
+                .Toolchain(.System(code)) => rows.push(
+                    diagnostic("toolchain", "error", f"system error {code}", "", .Missing)?
+                )?,
+                .Resources(message) => rows.push(
+                    diagnostic("toolchain", "error", message, "", .Missing)?
+                )?,
+            }
+        },
+        CompilationFailure(failure) => {
+            status = "source_error";
+            for issue in failure.issues {
+                match issue {
+                    .Source(error) => append_source(&rows, error_rule(error.code).id, error, [])?,
+                    .Interrupted(error, _) => {
+                        status = "limited";
+                        append_source(&rows, "execution-limit", error, [])?;
+                    },
+                    .Unavailable(error, calls) => {
+                        if status != "limited" => status = "unavailable";
+                        append_source(&rows, "execution-unavailable", error, calls)?;
+                    },
+                    .Report(report) => {
+                        let kind = match report.kind {
+                            .Assert => "assertion failed",
+                            .Fail => "test failed",
+                            .Check => "check failed",
+                            .Require => "requirement failed",
+                        };
+                        var row = diagnostic(
+                            "execution-report",
+                            "error",
+                            kind,
+                            report.site.path,
+                            .Found(report.site.span)
+                        )?;
+                        row.set("condition", JSONValue::string(report.condition))?;
+                        row.set("explanation", JSONValue::string(report.explanation))?;
+                        var related = related_calls(report.calls)?;
+                        match report.context {
+                            .Test(origin, name) => {
+                                var site = JSONValue::object();
+                                site.set("role", JSONValue::string("test"))?;
+                                site.set("path", JSONValue::string(origin.path))?;
+                                site.set("range", encode(origin.span)?)?;
+                                match name {
+                                    .Named(text) => site.set("name", JSONValue::string(text))?,
+                                    .Anonymous => {},
+                                }
+                                related.push(&&site)?;
+                            },
+                            .None => {},
+                        }
+                        row.set("related", &&related)?;
+                        if !report.block_note.is_empty() =>
+                            row.set("block_note", JSONValue::string(report.block_note))?;
+                        match report.message {
+                            .Present(text) => row.set("note", JSONValue::string(text))?,
+                            .Absent => {},
+                        }
+                        rows.push(&&row)?;
+                    },
+                    .Diagnostic(text) => rows.push(
+                        diagnostic("diagnostic", "error", plain_text(text), "", .Missing)?
+                    )?,
+                }
+            }
+            output = failure.output;
+        },
+    }
+
+    var chunks = JSONValue::array();
+    for chunk in output.chunks() {
+        var item = JSONValue::object();
+        item.set(
+            "stream",
+            JSONValue::string(
+                match chunk.stream {
+                    .Standard => "stdout",
+                    .Error => "stderr"
+                }
+            )
+        )?;
+        item.set("text", JSONValue::string(chunk.bytes))?;
+        chunks.push(&&item)?;
+    }
+
+    var report = JSONValue::object();
+    report.set("schema_version", JSONValue::integer(1))?;
+    report.set("status", JSONValue::string(status))?;
+    report.set("diagnostics", &&rows)?;
+    report.set("static_output", &&chunks)?;
+    return (if status == "ok" { 0i32 } else { 1i32 }, report.to_json()?);
+}
+
+fn check_json(path: str, lint: bool) -> i32 throw DriverError {
+    let output = report::reserve_output() as i32;
+    if output < 0 => throw .Product("cannot reserve stdout for the check report");
+    try {
+        let (code, text) = check_report(path, lint, standard_input(1000000))?;
+        if !(report::publish(output, text.as_str()) as bool) =>
+            throw .Product("cannot write the check report");
+        return code;
+    } catch {
+        JSONValueError(_) => throw .Product("cannot encode the check report"),
+    }
+}

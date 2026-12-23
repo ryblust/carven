@@ -1,0 +1,545 @@
+import .atoms using {
+    read_bool,
+    read_callable_id,
+    read_decl_id,
+    read_function_id,
+    read_indices,
+    read_static_root_id,
+    read_static_roots,
+    read_string,
+    read_type_ref,
+    read_usize,
+    write_bool,
+    write_callable_id,
+    write_decl_id,
+    write_function_id,
+    write_indices,
+    write_static_root_id,
+    write_static_roots,
+    write_string,
+    write_type_ref,
+    write_usize
+}
+import .binary using ProductError;
+import .enumeration using enum_case_model;
+import .expressions using { read_expressions, write_expressions }
+import .fields using { read_expr_id, write_expr_id }
+import .patterns using {
+    read_coverage_query_type_refs,
+    read_failure_constraints,
+    read_pattern_id,
+    read_patterns,
+    read_type_constraint_type_refs,
+    write_coverage_query_type_refs,
+    write_failure_constraints,
+    write_pattern_id,
+    write_patterns,
+    write_type_constraint_type_refs
+}
+import .regions using {
+    read_catch_id,
+    read_control_id,
+    read_controls,
+    read_region_id,
+    read_region_ids,
+    read_regions,
+    write_catch_id,
+    write_control_id,
+    write_controls,
+    write_region_id,
+    write_region_ids,
+    write_regions
+}
+import .tags using { assignment_operation_tags, parameter_access_tags, read_tag, write_tag }
+import semantic.body.scope using Local;
+import semantic.product.reference.context using { Decoder, Encoder, read_span, write_span }
+import semantic.program.catalog using CatalogView;
+import semantic.program.model using {
+    BindingOrigin,
+    BindingStorage,
+    CallTarget,
+    CheckedBinding,
+    CheckedBindingTarget,
+    CheckedBody,
+    CheckedFor,
+    CheckedInitializer,
+    CheckedOptionalValue,
+    CheckedStatement,
+    CheckedStatementKind,
+    DeclarationScope,
+    ExitSet,
+    InstanceArguments,
+    LexicalOwner,
+    StaticReference,
+    TestID,
+    ValueID
+}
+import semantic.type.forms using { FailureRef, TypeRef }
+
+const fn write_body(
+    &encoder: Encoder,
+    catalog: CatalogView,
+    value: CheckedBody<TypeRef,Vector<FailureRef>>
+) {
+    let model = enum_case_model(catalog);
+    write_bindings(&encoder, value.bindings);
+    write_static_roots(&encoder, value.initializers);
+    write_expressions(&encoder, model, value.expressions);
+    write_patterns(&encoder, model, value.patterns);
+    write_coverage_query_type_refs(&encoder, value.coverage);
+    write_type_constraint_type_refs(&encoder, value.constraints);
+    write_failure_constraints(&encoder, value.failure_constraints);
+    write_controls(&encoder, value.controls);
+    write_regions(&encoder, value.regions);
+    write_region_id(&encoder, value.region);
+    write_usize(&encoder, value.return_identity);
+}
+
+const fn read_body(
+    &decoder: Decoder,
+    catalog: CatalogView
+) -> CheckedBody<TypeRef,Vector<FailureRef>> throw ProductError {
+    let model = enum_case_model(catalog);
+    return {
+        bindings: read_bindings(&decoder)?,
+        initializers: read_static_roots(&decoder)?,
+        expressions: read_expressions(&decoder, model)?,
+        patterns: read_patterns(&decoder, model)?,
+        coverage: read_coverage_query_type_refs(&decoder)?,
+        constraints: read_type_constraint_type_refs(&decoder)?,
+        failure_constraints: read_failure_constraints(&decoder)?,
+        controls: read_controls(&decoder)?,
+        regions: read_regions(&decoder)?,
+        region: read_region_id(&decoder)?,
+        return_identity: read_usize(&decoder)?,
+        ...
+    };
+}
+
+const fn write_bindings(&encoder: Encoder, value: Vector<CheckedBinding<TypeRef>>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_binding(&encoder, item);
+    }
+}
+
+const fn read_bindings(&decoder: Decoder) -> Vector<CheckedBinding<TypeRef>> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<CheckedBinding<TypeRef>> = [];
+    for _ in 0..count {
+        values.push(read_binding(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_binding(&encoder: Encoder, value: CheckedBinding<TypeRef>) {
+    write_string(&encoder, value.name);
+    write_span(&encoder, value.span);
+    write_binding_storage(&encoder, value.storage);
+    write_type_ref(&encoder, value.value_type);
+    write_binding_origin(&encoder, value.origin);
+}
+
+private const fn read_binding(&decoder: Decoder) -> CheckedBinding<TypeRef> throw ProductError => {
+    name: read_string(&decoder)?,
+    span: read_span(&decoder)?,
+    storage: read_binding_storage(&decoder)?,
+    value_type: read_type_ref(&decoder)?,
+    origin: read_binding_origin(&decoder)?,
+};
+
+private const fn write_binding_storage(&encoder: Encoder, value: BindingStorage) {
+    match value {
+        .Runtime => {
+            encoder.output.byte(0);
+        },
+        .Constant(item0) => {
+            encoder.output.byte(1);
+            write_static_reference(&encoder, item0);
+        },
+    }
+}
+
+private const fn read_binding_storage(&decoder: Decoder) -> BindingStorage throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Runtime,
+        1 => .Constant(read_static_reference(&decoder)?),
+        _ => { throw ProductError { message: "invalid BindingStorage product tag" }; },
+    };
+}
+
+const fn write_static_reference(&encoder: Encoder, value: StaticReference) {
+    write_static_root_id(&encoder, value.root);
+    write_indices(&encoder, value.projection);
+}
+
+const fn read_static_reference(&decoder: Decoder) -> StaticReference throw ProductError => {
+    root: read_static_root_id(&decoder)?,
+    projection: read_indices(&decoder)?,
+};
+
+private const fn write_binding_origin(&encoder: Encoder, value: BindingOrigin) {
+    match value {
+        .Local(item0) => {
+            encoder.output.byte(0);
+            write_bool(&encoder, item0);
+        },
+        .Child => {
+            encoder.output.byte(1);
+        },
+        .Constant => {
+            encoder.output.byte(2);
+        },
+        .Selection(item0) => {
+            encoder.output.byte(3);
+            write_tag(&encoder, item0);
+        },
+        .Parameter(item0) => {
+            encoder.output.byte(4);
+            write_usize(&encoder, item0);
+        },
+    }
+}
+
+private const fn read_binding_origin(&decoder: Decoder) -> BindingOrigin throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Local(read_bool(&decoder)?),
+        1 => .Child,
+        2 => .Constant,
+        3 => .Selection(read_tag(&decoder, parameter_access_tags)?),
+        4 => .Parameter(read_usize(&decoder)?),
+        _ => { throw ProductError { message: "invalid BindingOrigin product tag" }; },
+    };
+}
+
+const fn write_optional_value(&encoder: Encoder, value: CheckedOptionalValue) {
+    match value {
+        .Absent => {
+            encoder.output.byte(0);
+        },
+        .Present(item0) => {
+            encoder.output.byte(1);
+            write_value_id(&encoder, item0);
+        },
+    }
+}
+
+const fn read_optional_value(&decoder: Decoder) -> CheckedOptionalValue throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Absent,
+        1 => .Present(read_value_id(&decoder)?),
+        _ => { throw ProductError { message: "invalid CheckedOptionalValue product tag" }; },
+    };
+}
+
+const fn write_value_id(&encoder: Encoder, value: ValueID) => write_usize(&encoder, value.index);
+
+const fn read_value_id(&decoder: Decoder) -> ValueID throw ProductError => {
+    index: read_usize(&decoder)?,
+};
+
+const fn write_values(&encoder: Encoder, value: Vector<ValueID>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_value_id(&encoder, item);
+    }
+}
+
+const fn read_values(&decoder: Decoder) -> Vector<ValueID> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<ValueID> = [];
+    for _ in 0..count {
+        values.push(read_value_id(&decoder)?);
+    }
+    return values;
+}
+
+const fn write_call_target(&encoder: Encoder, value: CallTarget) {
+    match value {
+        .Source(item0) => {
+            encoder.output.byte(0);
+            write_callable_id(&encoder, item0);
+        },
+        .Instance(item0) => {
+            encoder.output.byte(1);
+            write_function_id(&encoder, item0);
+        },
+    }
+}
+
+const fn read_call_target(&decoder: Decoder) -> CallTarget throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Source(read_callable_id(&decoder)?),
+        1 => .Instance(read_function_id(&decoder)?),
+        _ => { throw ProductError { message: "invalid CallTarget product tag" }; },
+    };
+}
+
+const fn write_initializers(&encoder: Encoder, value: Vector<CheckedInitializer>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_initializer(&encoder, item);
+    }
+}
+
+const fn read_initializers(&decoder: Decoder) -> Vector<CheckedInitializer> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<CheckedInitializer> = [];
+    for _ in 0..count {
+        values.push(read_initializer(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_initializer(&encoder: Encoder, value: CheckedInitializer) {
+    write_usize(&encoder, value.field);
+    write_value_id(&encoder, value.value);
+}
+
+private const fn read_initializer(&decoder: Decoder) -> CheckedInitializer throw ProductError => {
+    field: read_usize(&decoder)?,
+    value: read_value_id(&decoder)?,
+};
+
+const fn write_exit_set(&encoder: Encoder, value: ExitSet) {
+    write_bool(&encoder, value.normal);
+    write_bool(&encoder, value.returned);
+    write_bool(&encoder, value.broken);
+    write_bool(&encoder, value.continued);
+    write_bool(&encoder, value.failed);
+}
+
+const fn read_exit_set(&decoder: Decoder) -> ExitSet throw ProductError => {
+    normal: read_bool(&decoder)?,
+    returned: read_bool(&decoder)?,
+    broken: read_bool(&decoder)?,
+    continued: read_bool(&decoder)?,
+    failed: read_bool(&decoder)?,
+};
+
+const fn write_statements(&encoder: Encoder, value: Vector<CheckedStatement>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_statement(&encoder, item);
+    }
+}
+
+const fn read_statements(&decoder: Decoder) -> Vector<CheckedStatement> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<CheckedStatement> = [];
+    for _ in 0..count {
+        values.push(read_statement(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_statement(&encoder: Encoder, value: CheckedStatement) {
+    write_statement_kind(&encoder, value.kind);
+    write_span(&encoder, value.span);
+    write_exit_set(&encoder, value.exits);
+}
+
+private const fn read_statement(&decoder: Decoder) -> CheckedStatement throw ProductError => {
+    kind: read_statement_kind(&decoder)?,
+    span: read_span(&decoder)?,
+    exits: read_exit_set(&decoder)?,
+};
+
+private const fn write_statement_kind(&encoder: Encoder, value: CheckedStatementKind) {
+    match value {
+        .Bind(item0, item1) => {
+            encoder.output.byte(0);
+            write_binding_target(&encoder, item0);
+            write_value_id(&encoder, item1);
+        },
+        .StartChild(local, operation) => {
+            encoder.output.byte(1);
+            write_usize(&encoder, local);
+            write_value_id(&encoder, operation);
+        },
+        .Assign(item0, item1, item2) => {
+            encoder.output.byte(2);
+            write_value_id(&encoder, item0);
+            write_tag(&encoder, item1);
+            write_value_id(&encoder, item2);
+        },
+        .RestoreOwner(item0, item1) => {
+            encoder.output.byte(3);
+            write_usize(&encoder, item0);
+            write_value_id(&encoder, item1);
+        },
+        .Return(item0) => {
+            encoder.output.byte(4);
+            write_value_id(&encoder, item0);
+        },
+        .ReturnVoid => {
+            encoder.output.byte(5);
+        },
+        .Expression(item0) => {
+            encoder.output.byte(6);
+            write_value_id(&encoder, item0);
+        },
+        .While(condition, body, steps) => {
+            match steps {
+                .Absent => {
+                    encoder.output.byte(7);
+                    write_optional_value(&encoder, condition);
+                    write_region_id(&encoder, body);
+                },
+                .Present(id) => {
+                    encoder.output.byte(15);
+                    write_optional_value(&encoder, condition);
+                    write_region_id(&encoder, body);
+                    write_region_id(&encoder, id);
+                },
+            }
+        },
+        .For(item0) => {
+            encoder.output.byte(8);
+            write_for(&encoder, item0);
+        },
+        .ExpandedLoop(item0) => {
+            encoder.output.byte(9);
+            write_region_ids(&encoder, item0);
+        },
+        .Control(item0) => {
+            encoder.output.byte(10);
+            write_control_id(&encoder, item0);
+        },
+        .Break => {
+            encoder.output.byte(11);
+        },
+        .Continue => {
+            encoder.output.byte(12);
+        },
+        .Throw(item0) => {
+            encoder.output.byte(13);
+            write_value_id(&encoder, item0);
+        },
+        .Rethrow(item0) => {
+            encoder.output.byte(14);
+            write_catch_id(&encoder, item0);
+        },
+    }
+}
+
+private const fn read_statement_kind(&decoder: Decoder) -> CheckedStatementKind throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Bind(read_binding_target(&decoder)?, read_value_id(&decoder)?),
+        1 => .StartChild(read_usize(&decoder)?, read_value_id(&decoder)?),
+        2 => .Assign(
+            read_value_id(&decoder)?,
+            read_tag(&decoder, assignment_operation_tags)?,
+            read_value_id(&decoder)?
+        ),
+        3 => .RestoreOwner(read_usize(&decoder)?, read_value_id(&decoder)?),
+        4 => .Return(read_value_id(&decoder)?),
+        5 => .ReturnVoid,
+        6 => .Expression(read_value_id(&decoder)?),
+        7 => .While(read_optional_value(&decoder)?, read_region_id(&decoder)?, .Absent),
+        8 => .For(read_for(&decoder)?),
+        9 => .ExpandedLoop(read_region_ids(&decoder)?),
+        10 => .Control(read_control_id(&decoder)?),
+        11 => .Break,
+        12 => .Continue,
+        13 => .Throw(read_value_id(&decoder)?),
+        14 => .Rethrow(read_catch_id(&decoder)?),
+        15 => .While(
+            read_optional_value(&decoder)?,
+            read_region_id(&decoder)?,
+            .Present(read_region_id(&decoder)?)
+        ),
+        _ => { throw ProductError { message: "invalid CheckedStatementKind product tag" }; },
+    };
+}
+
+private const fn write_binding_target(&encoder: Encoder, value: CheckedBindingTarget) {
+    write_usize(&encoder, value.holder);
+    write_pattern_id(&encoder, value.pattern);
+}
+
+private const fn read_binding_target(
+    &decoder: Decoder
+) -> CheckedBindingTarget throw ProductError => {
+    holder: read_usize(&decoder)?,
+    pattern: read_pattern_id(&decoder)?,
+};
+
+private const fn write_for(&encoder: Encoder, value: CheckedFor) {
+    write_binding_target(&encoder, value.target);
+    write_value_id(&encoder, value.iterable);
+    write_region_id(&encoder, value.body);
+    write_expr_id(&encoder, value.site);
+    write_bool(&encoder, value.needs_preparation);
+}
+
+private const fn read_for(&decoder: Decoder) -> CheckedFor throw ProductError => {
+    target: read_binding_target(&decoder)?,
+    iterable: read_value_id(&decoder)?,
+    body: read_region_id(&decoder)?,
+    site: read_expr_id(&decoder)?,
+    needs_preparation: read_bool(&decoder)?,
+};
+
+const fn write_test_id(&encoder: Encoder, value: TestID) => write_usize(&encoder, value.index);
+
+const fn read_test_id(&decoder: Decoder) -> TestID throw ProductError => {
+    index: read_usize(&decoder)?,
+};
+
+const fn write_lexical_owner(&encoder: Encoder, value: LexicalOwner) {
+    match value {
+        .Module => {
+            encoder.output.byte(0);
+        },
+        .Class(item0) => {
+            encoder.output.byte(1);
+            write_decl_id(&encoder, item0);
+        },
+    }
+}
+
+const fn read_lexical_owner(&decoder: Decoder) -> LexicalOwner throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Module,
+        1 => .Class(read_decl_id(&decoder)?),
+        _ => { throw ProductError { message: "invalid LexicalOwner product tag" }; },
+    };
+}
+
+const fn write_instance_arguments(&encoder: Encoder, value: InstanceArguments) {
+    write_callable_id(&encoder, value.callable);
+    write_static_roots(&encoder, value.arguments);
+}
+
+const fn write_declaration_scope(&encoder: Encoder, value: DeclarationScope) {
+    match value {
+        .Module => {
+            encoder.output.byte(0);
+        },
+        .Associated(item0) => {
+            encoder.output.byte(1);
+            write_decl_id(&encoder, item0);
+        },
+        .Receiver(item0) => {
+            encoder.output.byte(2);
+            write_decl_id(&encoder, item0);
+        },
+    }
+}
+
+const fn read_declaration_scope(&decoder: Decoder) -> DeclarationScope throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Module,
+        1 => .Associated(read_decl_id(&decoder)?),
+        2 => .Receiver(read_decl_id(&decoder)?),
+        _ => { throw ProductError { message: "invalid DeclarationScope product tag" }; },
+    };
+}

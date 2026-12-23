@@ -1,0 +1,295 @@
+import .index using { Catalog, Coverage, Summary }
+import .inspect using Result;
+import .operations using { ObservedOperation, OperationReport }
+import .search using Filter;
+import cli.terminal using stdout_width;
+import source.display using append_words;
+import tools.workspace.uri using contains_path;
+import std::fs using filename;
+import std::utf using { LineCursor, starts_with }
+
+private const fn display_path(directory: str, path: str) -> str =>
+    if contains_path(directory, path) && directory.byte_length() < path.byte_length() {
+        let prefix = if directory == "/" {1usize} else {directory.byte_length()+1};
+        str::from_utf8_unchecked(path.bytes.slice(prefix, path.byte_length()))
+    } else {path};
+
+private const fn paragraph(text: str, width: usize, prefix: str) {
+    var margin = String {};
+    for _ in 0..prefix.byte_length() {
+        margin.push(' ');
+    }
+    var first = true;
+    var cursor = LineCursor::new(text);
+    while {
+        match cursor.next() {
+            .Missing => break,
+            .Found(line) => {
+                var output: String = if first {prefix} else {margin.as_str()};
+                first = false;
+                append_words(&output, line.bytes, width, margin);
+                println(output);
+            },
+        }
+    }
+}
+
+private const fn overview(result: Result, catalog: Catalog, owners: Coverage, width: usize) {
+    var count = 0usize;
+    var linked = 0usize;
+    var nested = 0usize;
+    var scripts = 0usize;
+    var standard = 0usize;
+    var other: Vector<usize> = [];
+    for i in 0..catalog.files.length() {
+        let file = addressof(catalog.files[i]);
+        count += file->items.length();
+        let owner = addressof(owners.membership[i]);
+        if !owner->targets.is_empty() => linked += 1;
+        else if starts_with(file->info.module, "crafts.carven.") => standard += 1;
+        else if owner->script => scripts += 1;
+        else if owner->nested => nested += 1;
+        else => other.push(i);
+    }
+    let name = filename(result.root);
+    println(f"{name}  /  {result.profile}");
+    paragraph(
+        f"{owners.entries.length()} targets   {catalog.files.length()} source files   {count} declarations",
+        width,
+        "  "
+    );
+    println(f"  Root  {result.root}");
+    if result.sdk != result.root => println(f"  SDK   {result.sdk}");
+    let table = width >= 76;
+    for tests in [false, true] {
+        var heading = true;
+        for target in owners.entries {
+            if (target.role == "test") != tests => continue;
+            if heading {
+                if tests => println("\nTests");
+                else => println("\nProducts");
+                if table => println("  Target               Kind            Files  First source");
+                heading = false;
+            }
+            let entry = if target.path.is_empty() {"(no Carven entry)"} else {display_path(
+                    result.root,
+                    target.path
+                )};
+            let kind: str = if tests {"test"} else if target.kind == "executable" {"exe"} else {target.kind.as_str()};
+            let row = f"  {target.name:<20} {kind:<15} {target.files:>5}  {entry}";
+            if table && target.name.byte_length() <= 20 && kind.byte_length() <= 15 => println(row);
+            else {
+                println(f"  {target.name}  {kind}  files {target.files}");
+                println(f"    {entry}");
+            }
+        }
+    }
+    println("\nSource coverage");
+    paragraph(
+        f"in targets {linked}   scripts {scripts}   standard {standard}   nested {nested}   unassigned {other.length()}",
+        width,
+        "  "
+    );
+    if owners.native != 0 => println(f"  {owners.native} native inputs (paths only)");
+    if !other.is_empty() {
+        println("\nUnassigned files");
+        for i in 0..other.length() {
+            if i == 5 {
+                println(f"  ... and {other.length()-i} more");
+                break;
+            }
+            println(f"  {display_path(result.root,catalog.files[other[i]].info.path)}");
+        }
+    }
+}
+
+private const fn excerpt(file: Summary, line: usize, width: usize) {
+    var start = file.info.line_starts[line-1];
+    var end = if line < file.info.line_starts.length() {file.info.line_starts[line]} else {file.bytes.length()};
+    while start < end && file.bytes[start] <= 32 {
+        start += 1;
+    }
+    while end > start && file.bytes[end-1] <= 32 {
+        end -= 1;
+    }
+    if end > start =>
+        paragraph(str::from_utf8_unchecked(file.bytes.slice(start, end)), width, "    ");
+}
+
+private const fn declarations(result: Result, filter: Filter, width: usize) {
+    let ambiguous = result.error == "ambiguous";
+    let count = result.items.length();
+    let detail = filter.inspect && !ambiguous && (!filter.name.is_empty() || !filter.at.is_empty());
+    if count == 0 && result.error.is_empty() => println("No matching declarations.");
+    else if ambiguous => println(f"{count} candidates for '{filter.name}'  /  choose one");
+    else if detail && count != 0 => println(result.items[0].qualified);
+    else if result.error.is_empty() {
+        var title: String = if filter.inspect {"Declarations"} else {"Search"};
+        for part in [filter.kind, filter.name, filter.module, filter.target] {
+            if !part.is_empty() => title.append_format(f"  /  {part}");
+        }
+        if !filter.visibility.is_empty() => title.append_format(f"  /  --{filter.visibility}");
+        paragraph(f"{title}  ({count})", width, "");
+    }
+    for i in 0..count {
+        let item = addressof(result.items[i]);
+        let loc = addressof(item->location);
+        if loc->path.is_empty() {
+            if detail {
+                println("  Built-in");
+                paragraph(item->signature, width, "  ");
+            } else => paragraph(f"Built-in  {item->kind}  {item->qualified}", width, "  ");
+            continue;
+        }
+        let path = display_path(result.root, loc->path);
+        let position = f"{loc->line}:{loc->column}";
+        if i == 0 || result.items[i-1].location.path != loc->path {
+            if !detail => println("");
+            let single = detail || (i+1 == count || result.items[i+1].location.path != loc->path);
+            var heading: String = path;
+            if single && item->kind != "module" => heading.append_format(f":{position}");
+            for target in item->targets {
+                heading.append_format(f"  [{target}]");
+            }
+            paragraph(heading, width, "  ");
+        }
+        if detail && i == 0 {
+            if item->kind == "binding" => println("  Local binding");
+            if !item->signature.is_empty() {
+                println("");
+                paragraph(item->signature, width, "  ");
+            }
+            if count > 1 => println(f"\nMembers  /  {count-1}");
+            continue;
+        }
+        let grouped = detail
+            || (i != 0 && result.items[i-1].location.path == loc->path)
+            || (i+1 < count && result.items[i+1].location.path == loc->path);
+        let prefix = if grouped {f"    {position:<8} "} else {"    "};
+        if !filter.inspect || ambiguous {
+            let title = if item->kind == "test" {item->name} else {item->qualified};
+            let access: str = match item->visibility.as_str() {
+                "export" => "export ",
+                "private" => "private ",
+                _ => "",
+            };
+            paragraph(f"{access}{item->kind}  {title}", width, prefix);
+        } else {
+            let signature = if item->signature.is_empty() {item->name} else {item->signature};
+            paragraph(signature, width, prefix);
+        }
+        if ambiguous {
+            if item->kind == "module" => println(f"    carven inspect --module {item->name}");
+            else => println(f"    carven inspect \"{path}\" --at {position}");
+        }
+    }
+}
+
+private const fn show_operations(
+    label: str,
+    parameters: [String],
+    arguments: [String],
+    result: str,
+    observed: [ObservedOperation],
+    width: usize
+) {
+    var inputs = String {};
+    for parameter in parameters {
+        if !inputs.is_empty() => inputs.append(", ");
+        inputs.append(parameter);
+    }
+    paragraph(f"{label}({inputs}) -> {result}", width, "  ");
+    for value in arguments {
+        paragraph(f"Static argument: {value}", width, "    ");
+    }
+    for op in observed {
+        let expression = if op.right.is_empty() { op.kind } else { f"{op.left} {op.kind} {op.right}" };
+        paragraph(f"{expression} -> {op.result}", width, f"    line {op.line}  ");
+    }
+}
+
+const fn present(
+    result: Result,
+    catalog: Catalog,
+    owners: Coverage,
+    filter: Filter,
+    summary: bool,
+    operations: OperationReport
+) {
+    let width = stdout_width();
+    if summary => overview(result, catalog, owners, width);
+    else => declarations(result, filter, width);
+    if filter.operations && (result.error.is_empty() || !operations.instances.is_empty()) {
+        println("\nObserved operations  /  comparisons, defaults and binding copies");
+        if operations.state == "no_instance" => println("  No direct call instance observed.");
+        for instance in operations.instances {
+            show_operations(
+                "[0] ",
+                instance.parameters,
+                instance.static_arguments,
+                instance.result,
+                instance.observed,
+                width
+            );
+            if instance.observed.is_empty()
+                && instance.callees.is_empty()
+                && instance.missing.is_empty() =>
+                println("    No matching operations observed.");
+            var index = 0usize;
+            for child in instance.callees {
+                index += 1;
+                let path = display_path(result.root, child.path);
+                show_operations(
+                    f"[{index}] from [{child.parent}] {path}::{child.name}",
+                    child.parameters,
+                    child.static_arguments,
+                    child.result,
+                    child.observed,
+                    width
+                );
+            }
+            for gap in instance.missing {
+                paragraph(
+                    f"Not followed from [{gap.parent}]: {gap.kind} at byte {gap.call.start}",
+                    width,
+                    "    "
+                );
+            }
+        }
+    }
+    if filter.refs && result.error.is_empty() {
+        let count = result.references.length();
+        println(f"\nReferences  /  {count} confirmed");
+        if result.target_native_inputs >= 0 => paragraph(
+            f"Native inputs (paths only)  /  {result.target_native_inputs} distinct in target and dependencies, {owners.native} declared in project",
+            width,
+            "  "
+        );
+        for site in result.references {
+            println(f"  {display_path(result.root,site.path)}:{site.line}:{site.column}");
+            let index = owners.paths.find(site.path);
+            if index != nullptr => excerpt(catalog.files[*index], site.line, width);
+        }
+    }
+    for issue in result.issues {
+        eprintln(f"warning: {issue}");
+    }
+    if result.state != "complete" =>
+        eprintln(f"Coverage: {result.state}. Results may omit matches.");
+    if !result.error.is_empty() {
+        let message: String = match result.error.as_str() {
+            "ambiguous" => "ambiguous name",
+            "not_found" => "no matching declaration or file",
+            "unknown_module" => f"unknown module '{filter.module}'",
+            "invalid_position" => "invalid position, use a one-based line and column",
+            "unresolved" => "no source binding at this position",
+            "expected_declaration" =>
+                "--refs requires a declaration, choose a member of the module",
+            "outside_scope" => "the declaration is outside the selected sources",
+            "stale_source" => "source changed during inspection, retry the query",
+            "budget" => "query budget exhausted, narrow the scope with --target",
+            _ => result.error,
+        };
+        eprintln(f"error: {message}");
+    }
+}

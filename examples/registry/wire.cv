@@ -1,0 +1,122 @@
+import .catalog using { register, UnknownKey }
+import std::meta using { active_case, CaseInfo, construct }
+import std::utf using UTF8Error;
+
+private enum WireError {
+    Short,
+    Invalid,
+    Trailing
+}
+
+private enum Message {
+    Ping,
+    Set(String, bool),
+    Point((u8, u8))
+}
+
+private const fn tag(c: CaseInfo) -> u8 =>
+    match c.name {
+        "Ping" => 0x10,
+        "Set" => 0x29,
+        "Point" => 0xa3,
+        _ => { assert(false, "missing wire tag"); },
+    };
+
+private const table = register<Message, u8>(tag);
+
+private class Reader {
+    bytes: [u8],
+    pos: usize,
+
+    const fn new(bytes: [u8]) -> Reader => {
+        bytes: bytes,
+        pos: 0
+    };
+
+    const fn done(self) -> bool => self.pos == self.bytes.length();
+
+    const fn byte(&self) -> u8 throw WireError {
+        if self.done() => throw .Short;
+        let n = self.bytes[self.pos];
+        self.pos += 1;
+        return n;
+    }
+
+    const fn read<T>(&self) -> T throw WireError {
+        const if T is String {
+            let length = self.byte()? as usize;
+            let start = self.pos;
+            if length > self.bytes.length() - start => throw .Short;
+            self.pos += length;
+            try {
+                return String::from_utf8(self.bytes.slice(start, self.pos))?;
+            } catch {
+                UTF8Error(_) => throw .Invalid,
+            }
+        } else if T is bool {
+            return match self.byte()? {
+                0 => false,
+                1 => true,
+                _ => throw .Invalid,
+            };
+        } else if T is (u8, u8) {
+            let a = self.byte()?;
+            return (a, self.byte()?);
+        } else {
+            const {
+                assert(false, "missing wire decoder");
+            }
+        }
+    }
+}
+
+private const fn decode(key: u8, &reader: Reader) -> Message throw WireError + UnknownKey {
+    const for entry in table {
+        if entry.key == key {
+            const match entry.payload_count {
+                0 => return construct<Message>(entry.index, ()),
+                1 => return construct<Message>(entry.index, (reader.read()?,)),
+                2 => return construct<Message>(entry.index, (reader.read()?, reader.read()?)),
+                _ => {
+                    const {
+                        assert(false, "layout outside protocol");
+                    }
+                },
+            }
+        }
+    }
+    throw UnknownKey {};
+}
+
+private const fn load_wire(data: [u8]) -> Message throw WireError + UnknownKey {
+    var reader = Reader::new(data);
+    let code = reader.byte()?;
+    let result = decode(code, &reader)?;
+    if !reader.done() => throw WireError::Trailing;
+    return result;
+}
+
+const fn describe_wire(data: [u8]) -> String {
+    try {
+        match load_wire(data)? {
+            .Ping => return "ping",
+            .Set(name, enabled) => return f"set {name} {enabled}",
+            .Point(p) => return f"point {p.0} {p.1}",
+        }
+    } catch {
+        WireError(error) => return f"wire {active_case(error).name}",
+        UnknownKey(_) => return "wire unknown",
+    }
+}
+
+test "An unknown tag leaves the payload unread" {
+    let payload = [42u8];
+    var reader = Reader::new(payload);
+    try {
+        let message = decode(0, &reader)?;
+        fail("unknown tag was accepted");
+    } catch {
+        UnknownKey(_) => check(!reader.done()),
+        WireError(_) => fail("decoder read an unknown message"),
+    }
+}

@@ -1,0 +1,118 @@
+import .enumeration using tagged_operations;
+import backend.target.plan using { TargetPlanView, name_spelling }
+import semantic.program.model using CheckedProgramView;
+
+private const fn operation(
+    name: str,
+    signature: str,
+    result: str,
+    trait: str,
+    definition: bool,
+    &output: String
+) {
+    if !definition => output.append("    ");
+    if !result.is_empty() => output.append_format(f"{result} ");
+    if definition => output.append_format(f"{name}::");
+    output.append(signature);
+    output.append_format(f" noexcept(::std::{trait}<carven_storage>)");
+    output.append(if definition { " = default;\n" } else { ";\n" });
+}
+
+private const fn operations(name: str, definition: bool, &output: String) {
+    operation(name, f"{name}()", "", "is_nothrow_default_constructible_v", definition, &output);
+    operation(
+        name,
+        f"{name}(const {name}&)",
+        "",
+        "is_nothrow_copy_constructible_v",
+        definition,
+        &output
+    );
+    operation(
+        name,
+        f"{name}({name}&&)",
+        "",
+        "is_nothrow_move_constructible_v",
+        definition,
+        &output
+    );
+    operation(
+        name,
+        f"operator=(const {name}&)",
+        f"{name}&",
+        "is_nothrow_copy_assignable_v",
+        definition,
+        &output
+    );
+    operation(
+        name,
+        f"operator=({name}&&)",
+        f"{name}&",
+        "is_nothrow_move_assignable_v",
+        definition,
+        &output
+    );
+    if definition {
+        output.append_format(f"{name}::~{name}() noexcept = default;\n");
+    } else {
+        output.append_format(f"    ~{name}() noexcept;\n");
+    }
+}
+
+const fn lifecycle_declarations(name: str, &output: String) {
+    operations(name, false, &output);
+    // Construct the selected payload directly. A temporary variant would add
+    // another move of its live alternative before entering the enum storage.
+    output.append("    template<::std::size_t I, class... A>\n");
+    output.append_format(f"    explicit {name}(::std::in_place_index_t<I> tag, A&&... args)\n");
+    output.append(
+        "        noexcept(::std::is_nothrow_constructible_v<carven_storage, ::std::in_place_index_t<I>, A&&...>)\n"
+    );
+    output.append("        : carven_data(tag, ::std::forward<A>(args)...) {}\n");
+}
+
+const fn lifecycle_owner(program: CheckedProgramView, enumeration: usize) -> usize =>
+    match program.declarations[program.enums[enumeration].declaration.index].origin {
+        .Source(origin) => origin.source,
+        .Provided => program.sources.length(),
+    };
+
+const fn has_lifecycle_definitions(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    source: usize
+) -> bool {
+    for enumeration in 0..program.enums.length() {
+        if plan.types.outlined_enums[enumeration]
+            && lifecycle_owner(program, enumeration) == source =>
+            return true;
+    }
+    return false;
+}
+
+const fn lifecycle_definitions(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    source: usize,
+    &output: String
+) {
+    for enumeration in plan.names.enum_order {
+        if !plan.types.outlined_enums[enumeration]
+            || lifecycle_owner(program, enumeration) != source =>
+            continue;
+        let declaration = program.enums[enumeration].declaration.index;
+        output.append_format(
+            f"\nnamespace {name_spelling(plan, plan.names.declaration_namespaces[declaration])} {{\n\n"
+        );
+        let name = name_spelling(plan, plan.names.enum_declarations[enumeration]);
+        if plan.types.tagged_enums[enumeration] => tagged_operations(
+            program.type_contents,
+            program.enums[enumeration],
+            name,
+            plan.equality_enums[enumeration],
+            &output
+        );
+        else => operations(name, true, &output);
+        output.append("\n}\n");
+    }
+}

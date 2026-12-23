@@ -1,0 +1,532 @@
+import .interpolation using { InterpolationData, InterpolationScan }
+import .text using token_at;
+import .token using { Token, TokenKind }
+import .concrete using TriviaIndex;
+import .unit using scan_gap;
+import source.text using { CompileError, Span, byte_span, check_source_size, span_text }
+import std::utf using { UTF8Error, decode_utf8_prefix, validate_utf8 }
+
+struct LexedSource {
+    tokens: Vector<Token>,
+    interpolation: InterpolationData,
+}
+
+private const fn check_utf8(bytes: [u8]) throw CompileError {
+    try {
+        validate_utf8(bytes)?;
+    } catch {
+        UTF8Error(error) => {
+            let reason = match error.kind {
+                .InvalidLead => "invalid leading byte",
+                .InvalidContinuation => "expected a continuation byte, found",
+                .Overlong => "overlong byte sequence at",
+                .Surrogate => "surrogate byte sequence at",
+                .TooLarge => "out-of-range byte sequence at",
+                .Truncated => "incomplete byte sequence at",
+            };
+            var end = error.offset;
+            if end < bytes.length() {
+                end += 1;
+            }
+            throw CompileError {
+                span: byte_span(error.offset, end),
+                message: if error.offset < bytes.length() {
+                    f"source is not valid UTF-8: {reason} 0x{bytes[error.offset]:02x} at byte offset {error.offset}"
+                } else {
+                    f"source is not valid UTF-8: incomplete byte sequence starting at byte offset {error.sequence_start}"
+                },
+                help: "save the file as UTF-8",
+                ...
+            };
+        },
+    }
+}
+
+struct TokenInspection {
+    source: LexedSource,
+    errors: Vector<CompileError>,
+}
+
+private const fn invalid_end(bytes: [u8], start: usize, span: Span) -> usize {
+    if bytes[start] >= 0x80 {
+        try {
+            match decode_utf8_prefix(bytes.slice(start, bytes.length()))? {
+                .Scalar(_, width) => return start + width,
+                .End => {},
+            }
+        } catch {
+            UTF8Error(_) => return start + 1,
+        }
+    }
+    return if span.end as usize > start { span.end as usize } else { start + 1 };
+}
+
+// Keyword-shaped member names are legal. Only an import at an item
+// boundary can introduce a header token.
+private const fn header_after(previous: TokenKind, token: TokenKind) -> bool =>
+    token == .Import && (previous == .End || previous == .Semicolon || previous == .RightBrace);
+
+// Inspection retains token spellings around lexical errors. The language
+// entry points continue to propagate the first error immediately.
+const fn inspect_gaps(
+    bytes: [u8],
+    const collect: bool,
+    index: ptr<&TriviaIndex>
+) -> TokenInspection {
+    if index != nullptr => *index = TriviaIndex {};
+    var scan = TokenInspection {};
+    var interpolation = InterpolationScan {};
+    try {
+        check_source_size(bytes.length())?;
+    } catch {
+        CompileError(error) => {
+            scan.errors.push(error);
+            return scan;
+        },
+    }
+    try {
+        check_utf8(bytes)?;
+    } catch {
+        CompileError(error) => scan.errors.push(error),
+    }
+    let valid_encoding = scan.errors.is_empty();
+    var offset = 0usize;
+    var previous = TokenKind::End;
+    var header = false;
+    while {
+        let start = scan_gap(bytes, offset, true, index);
+        let token = try {
+            token_at(bytes, start, previous, true, collect, header, &interpolation)?
+        } catch {
+            CompileError(error) => {
+                let end = invalid_end(bytes, start, error.span);
+                if valid_encoding => scan.errors.push(error);
+                Token {
+                    kind: .Invalid,
+                    span: byte_span(start, end)
+                }
+            },
+        };
+        scan.source.tokens.push(token);
+        if token.kind == .End => break;
+        header = header_after(previous, token.kind);
+        previous = token.kind;
+        offset = token.span.end as usize;
+    }
+    scan.source.interpolation = (&&interpolation).data;
+    return scan;
+}
+
+const fn inspect_tokens(bytes: [u8], const collect: bool) -> TokenInspection =>
+    inspect_gaps(bytes, collect, nullptr);
+
+// Both entry points establish the source-size limit and UTF-8 before scanning.
+private const fn scan_tokens(
+    bytes: [u8],
+    const simd: bool,
+    index: ptr<&TriviaIndex>
+) -> LexedSource throw CompileError {
+    var tokens: Vector<Token> = [];
+    var interpolation = InterpolationScan {};
+    var offset = 0usize;
+    var previous = TokenKind::End;
+    var header = false;
+    while {
+        let start = scan_gap(bytes, offset, simd, index);
+        let token = token_at(bytes, start, previous, simd, true, header, &interpolation)?;
+        tokens.push(token);
+        if token.kind == .End => break;
+        header = header_after(previous, token.kind);
+        previous = token.kind;
+        offset = token.span.end as usize;
+    }
+    return {
+        tokens: &&tokens,
+        interpolation: (&&interpolation).data,
+    };
+}
+
+private const fn lex_with(bytes: [u8], const simd: bool) -> LexedSource throw CompileError {
+    check_source_size(bytes.length())?;
+    check_utf8(bytes)?;
+    return scan_tokens(bytes, simd, nullptr)?;
+}
+
+const fn lex(bytes: [u8]) -> LexedSource throw CompileError => lex_with(bytes, true)?;
+
+const fn lex_text(text: str) -> LexedSource throw CompileError {
+    check_source_size(text.byte_length())?;
+    return scan_tokens(text.bytes, true, nullptr)?;
+}
+
+const fn lex_concrete(
+    bytes: [u8],
+    const validated: bool,
+    &index: TriviaIndex
+) -> LexedSource throw CompileError {
+    check_source_size(bytes.length())?;
+    const if !validated => check_utf8(bytes)?;
+    index = TriviaIndex {};
+    return scan_tokens(bytes, true, addressof(&index))?;
+}
+
+const test "Lexer: validated text preserves byte spans and interpolation holes" {
+    let text = "let x = f\"中文{1}\";";
+    try {
+        let raw = lex(text.bytes)?;
+        let known = lex_text(text)?;
+        require(raw.tokens.length() == known.tokens.length());
+        for index in 0..raw.tokens.length() {
+            check(raw.tokens[index].kind == known.tokens[index].kind);
+            check(raw.tokens[index].span.start == known.tokens[index].span.start);
+            check(raw.tokens[index].span.end == known.tokens[index].span.end);
+        }
+        require(known.interpolation.holes.length() == 1);
+        check(known.interpolation.holes[0].span.start == raw.interpolation.holes[0].span.start);
+        check(known.interpolation.holes[0].span.end == raw.interpolation.holes[0].span.end);
+    } catch {
+        CompileError(_) => fail("valid interpolated text must tokenize"),
+    }
+}
+
+const test "Lexer: lexer recognizes keywords and exact source spans" {
+    try {
+        let tokens = lex("fn answer() -> i32 { return 42; }".bytes)?.tokens;
+        check(tokens.length() == 12);
+        check(tokens[0].kind == .Fn);
+        check(tokens[1].kind == .Identifier);
+        check(tokens[1].span.start as usize == 3 && tokens[1].span.end as usize == 9);
+        check(tokens[4].kind == .Arrow);
+        check(tokens[8].kind == .Integer);
+        check(tokens[8].span.start as usize == 28 && tokens[8].span.end as usize == 30);
+        check(tokens[11].kind == .End);
+        check(tokens[11].span.start as usize == 33 && tokens[11].span.end as usize == 33);
+
+        let punctuation = lex("0..1 0..=1 ... .".bytes)?.tokens;
+        check(
+            punctuation[1].kind == .DotDot
+            && punctuation[1].span.start as usize == 1
+            && punctuation[1].span.end as usize == 3
+        );
+        check(
+            punctuation[4].kind == .DotDotEqual
+            && punctuation[4].span.start as usize == 6
+            && punctuation[4].span.end as usize == 9
+        );
+        check(punctuation[6].kind == .Ellipsis && punctuation[7].kind == .Dot);
+        let character = lex("'😀'".bytes)?.tokens;
+        check(character[0].kind == .Character && character[0].span.end as usize == 6);
+        let updates = lex("++x; --y; x + +y;".bytes)?.tokens;
+        check(
+            updates[0].kind == .PlusPlus
+            && updates[0].span.start as usize == 0
+            && updates[0].span.end as usize == 2
+        );
+        check(
+            updates[3].kind == .MinusMinus
+            && updates[3].span.start as usize == 5
+            && updates[3].span.end as usize == 7
+        );
+        check(updates[7].kind == .Plus && updates[8].kind == .Plus);
+    } catch {
+        CompileError(_) => fail("valid function must tokenize"),
+    }
+}
+
+test "Lexer: SIMD scanning agrees with scalar reference across block boundaries and tails" {
+    let check_scanners = [](bytes: [u8]) {
+        try {
+            let actual = lex(bytes)?.tokens;
+            let expected = lex_with(bytes, false)?.tokens;
+            require(actual.length() == expected.length());
+
+            for index in 0..actual.length() {
+                check(actual[index].kind == expected[index].kind);
+                check(actual[index].span.start == expected[index].span.start);
+                check(actual[index].span.end == expected[index].span.end);
+            }
+        } catch {
+            CompileError(_) => fail("scanner comparison requires valid source"),
+        }
+    };
+
+    for size in 0usize..66 {
+        var text = String {};
+        for _ in 0..size {
+            text.append(" ");
+        }
+
+        text.append("let ");
+        for _ in 0..size + 1 {
+            text.append("a");
+        }
+
+        text.append(" = ");
+        for _ in 0..size + 1 {
+            text.append("7");
+        }
+
+        text.append("; // ");
+        for _ in 0..size {
+            text.append("x");
+        }
+
+        text.append("我😀\r\nif true && false || !false { return; }");
+        check_scanners(text.bytes);
+
+        var literals = String {};
+        literals.append("r#\"");
+        for _ in 0..size {
+            literals.append("x");
+        }
+        literals.append("\" inside \\n\"#; \"\"\"\r\n    body\\u{1f600}\r\n\"\"\";");
+        check_scanners(literals.bytes);
+    }
+
+    check_scanners("".bytes);
+    check_scanners("// no final newline 我".bytes);
+    check_scanners(r###"f"{{}}{1:0{4}x} {r#"}"#} {f"{7}"} {'}'}""###.bytes);
+    check_scanners(
+        "f\"\"\"\n  value {\n1 // } belongs to the comment\n:04}\n    tail\n\"\"\"".bytes
+    );
+    check_scanners(
+        "() {} [] : ; , -> + - ++ -- * / = == ! != < <= > >= & | ^ += -= *= /= &= |= ^= ? ~ .. ..= ...".bytes
+    );
+    check_scanners("\"hello 我\\n\\t\\\"\\\\\" 42usize 7u8 Vector<Vector<u8>>".bytes);
+    check_scanners(
+        "import .syntax.const.match using { answer as value } export fn main() {}".bytes
+    );
+}
+
+const test "Lexer: C++ header-name bytes are opaque only after import" {
+    let angle = r#"</private/tmp/header-7ujvvzv1/中文//#8.hpp>"#;
+    let quote = r##""dir\not-an-escape.hpp""##;
+    let source = f"import // header below\n{angle} using Vendor; import {quote}; let smaller = 2 < 5; let field = object.import < 3;";
+    try {
+        let tokens = lex(source.bytes)?.tokens;
+        check(tokens[1].kind == .CppAngleHeaderName);
+        check(span_text(source.bytes, tokens[1].span) == angle);
+        check(tokens[2].kind == .Using);
+        check(tokens[6].kind == .CppQuoteHeaderName);
+        check(span_text(source.bytes, tokens[6].span) == quote);
+        check(tokens[12].kind == .Less);
+        check(tokens[20].kind == .Import && tokens[21].kind == .Less);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+
+    for (input, expected) in [
+        ("import <>;", "a C++ header name must not be empty"),
+        ("import \"\";", "a C++ header name must not be empty"),
+        ("import <before\0after>;", "a C++ header name must not contain a null byte"),
+        ("import \"before\0after\";", "a C++ header name must not contain a null byte"),
+        ("import <before\nafter>;", "unterminated C++ header name"),
+        ("import \"before\rafter\";", "unterminated C++ header name"),
+        ("let value = 7ujvvzv1;", "malformed decimal literal"),
+    ] {
+        try {
+            lex(input.bytes)?;
+            fail("the spelling must be rejected");
+        } catch {
+            CompileError(error) => check(error.message == expected),
+        }
+    }
+}
+
+const test "Lexer: text prefixes remain identifiers away from adjacent delimiters" {
+    try {
+        let tokens = lex(
+            "r f c r\"raw\" r##\"a \"# body\"## \"\"\"\n  body\n\"\"\" ? ~".bytes
+        )?.tokens;
+        check(tokens[0].kind == .Identifier);
+        check(tokens[1].kind == .Identifier);
+        check(tokens[2].kind == .Identifier);
+        check(
+            tokens[3].kind == .Text
+            && tokens[3].span.start as usize == 6
+            && tokens[3].span.end as usize == 12
+        );
+        check(tokens[4].kind == .Text);
+        check(tokens[5].kind == .Text);
+        check(tokens[6].kind == .Question && tokens[7].kind == .Tilde);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Lexer: floating spellings keep exact spans without absorbing ranges and tuple dots" {
+    let source = "1.25 2e-3 3E+4f64 1f32 1i32 0x1e 0b10u8 1..2 3..=4 tuple.0.1 ptr->0.1";
+    let expected = [
+        ("1.25", TokenKind::Floating),
+        ("2e-3", TokenKind::Floating),
+        ("3E+4f64", TokenKind::Floating),
+        ("1f32", TokenKind::Floating),
+        ("1i32", TokenKind::Integer),
+        ("0x1e", TokenKind::Integer),
+        ("0b10u8", TokenKind::Integer),
+        ("1", TokenKind::Integer),
+        ("..", TokenKind::DotDot),
+        ("2", TokenKind::Integer),
+        ("3", TokenKind::Integer),
+        ("..=", TokenKind::DotDotEqual),
+        ("4", TokenKind::Integer),
+        ("tuple", TokenKind::Identifier),
+        (".", TokenKind::Dot),
+        ("0", TokenKind::Integer),
+        (".", TokenKind::Dot),
+        ("1", TokenKind::Integer),
+        ("ptr", TokenKind::Identifier),
+        ("->", TokenKind::Arrow),
+        ("0", TokenKind::Integer),
+        (".", TokenKind::Dot),
+        ("1", TokenKind::Integer),
+    ];
+    try {
+        let tokens = lex(source.bytes)?.tokens;
+        require(tokens.length() == expected.length() + 1);
+        for index in 0..expected.length() {
+            let token = tokens[index];
+            check(token.kind == expected[index].1);
+            check(
+                span_text(source.bytes, token.span)
+                == expected[index].0
+            );
+        }
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Lexer: malformed numbers retain the offending spelling during inspection" {
+    for text in [
+        "1e",
+        "1E+",
+        "1.0f",
+        "1f32x",
+        "1.0i32",
+        "1e3ms",
+        "0b1f32",
+        "0x",
+        "0o8",
+        "1u128",
+        "0b2",
+        "1_0"
+    ] {
+        let source = f"{text} 2f64";
+        let inspection = inspect_tokens(source.bytes, false);
+        require(inspection.errors.length() == 1);
+        require(inspection.source.tokens.length() == 3);
+        let invalid = inspection.source.tokens[0];
+        check(invalid.kind == .Invalid && invalid.span.start as usize == 0);
+        check(invalid.span.end as usize == text.byte_length());
+        let next = inspection.source.tokens[1];
+        check(next.kind == .Floating);
+        check(span_text(source.bytes, next.span) == "2f64");
+    }
+}
+
+test "Lexer: lexer rejects invalid UTF-8 and unsupported input with byte spans" {
+    let invalid: [u8; 4] = [0x2f, 0x2f, 0xc3, 0x28];
+    let invalid_utf8 = try {
+        lex(invalid)?;
+        false
+    } catch {
+        CompileError(error) => error.span.start as usize == 3 && error.span.end as usize == 4,
+    };
+    check(invalid_utf8);
+
+    let truncated: [u8; 3] = [0x2f, 0x2f, 0xe2];
+    let truncated_utf8 = try {
+        lex(truncated)?;
+        false
+    } catch {
+        CompileError(error) => error.span.start as usize == 3 && error.span.end as usize == 3,
+    };
+    check(truncated_utf8);
+
+    for source in [
+        "é",
+        "'xy'",
+        "\"unterminated",
+        "\"bad\\q\"",
+        "\"raw\nline\"",
+        "f\"}\"",
+        "f\"{(1]}\"",
+        "f\"{1\""
+    ] {
+        let rejected = try {
+            lex(source.bytes)?;
+            false
+        } catch {
+            CompileError(error) =>
+                (error.span.start as usize) < source.byte_length() && !error.message.is_empty(),
+        };
+        check(rejected);
+    }
+}
+
+const test "Lexer: C++ fragments use exact line fences and keep payload opaque" {
+    for source in [
+        "#[cpp] ---\n---",
+        "#[cpp]\t--- \r\n// 我\r\n\t---\t",
+        "#[cpp] ---\r/* { } */\r---",
+        "#[cpp] -----\n---\n------\n-----",
+        "#[cpp] ---\n#define VALUE {\nconst auto text = R\"(})\";\n---",
+    ] {
+        try {
+            let tokens = lex(source.bytes)?.tokens;
+            require(tokens.length() == 2);
+            check(tokens[0].kind == .CppSourceFragment);
+            check(
+                tokens[0].span.start as usize == 0
+                && tokens[0].span.end as usize == source.byte_length()
+            );
+        } catch {
+            CompileError(error) => fail(error.message),
+        }
+    }
+    // C++ lexical state cannot hide a closing fence, and its following newline stays outside.
+    let source = "#[cpp] ---\nauto text = R\"(\n---\nfn main() {}";
+    try {
+        let tokens = lex(source.bytes)?.tokens;
+        check(tokens[0].kind == .CppSourceFragment);
+        check(source.bytes[tokens[0].span.end as usize] == 0x0a);
+        check(tokens[1].kind == .Fn);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Lexer: malformed C++ fences and invalid UTF-8 payloads are source errors" {
+    for source in [
+        "#[ cpp] ---\n---",
+        "#[cpp ] ---\n---",
+        "#[cpp]---\n---",
+        "#[cpp] --\n--",
+        "#[cpp] --- trailing\n---",
+        "#[cpp] ---",
+        "#[cpp] ----\nvalue();\n---",
+    ] {
+        let rejected = try {
+            lex(source.bytes)?;
+            false
+        } catch {
+            CompileError(error) => error.span.start as usize == 0 && !error.message.is_empty(),
+        };
+        check(rejected);
+    }
+    var invalid = Vector<u8>::from_slice("#[cpp] ---\n".bytes);
+    let offset = invalid.length();
+    invalid.push(0xff);
+    invalid.append("\n---".bytes);
+    let rejected = try {
+        lex(invalid)?;
+        false
+    } catch {
+        CompileError(error) =>
+            error.span.start as usize == offset
+            && error.message == f"source is not valid UTF-8: invalid leading byte 0xff at byte offset {offset}"
+            && error.help == "save the file as UTF-8",
+    };
+    check(rejected);
+}

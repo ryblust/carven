@@ -1,0 +1,9 @@
+private fn main(args) {
+    println("alternate app");
+    for argument in args {
+        println(f"[{argument}]");
+    }
+}
+test "Build: the alternate program runs its inline test" {
+    println("alternate test");
+}

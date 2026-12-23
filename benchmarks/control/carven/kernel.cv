@@ -1,0 +1,17 @@
+fn score(tags: [u8]) -> u64 {
+    var total = 0u64;
+    for tag in tags {
+        let points: u64 = match tag {
+            0 => 3,
+            1 => 17,
+            2 => 5,
+            3 => 29,
+            4 => 11,
+            5 => 7,
+            6 => 23,
+            _ => 2,
+        };
+        total += points;
+    }
+    return total;
+}

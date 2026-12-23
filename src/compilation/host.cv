@@ -1,0 +1,110 @@
+import evaluation.native.request using native_name;
+import project.path using domain;
+import semantic.callable.contracts using function_source;
+import semantic.program.model using {
+    bound_instance,
+    AnalysisError,
+    CheckedProgramView,
+    CheckedBody,
+    FunctionID,
+    analysis_error
+}
+import semantic.type.canonical using TypeID;
+import source.text using Span;
+import std::collections using Lookup;
+
+private const fn witness(
+    program: CheckedProgramView,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    reached: [bool]
+) -> Lookup<Span> {
+    for e in body.expressions {
+        match e.kind {
+            .Call(target, _) | .FunctionValue(target) | .ClosureView(target, _, _) => {
+                let id = bound_instance(program, target);
+                if reached[id.index] => return .Found(e.span);
+            },
+            .Constant(reference) => {
+                let object = program.constants.roots()[reference.root.index];
+                match program.constants.values()[object.index].kind {
+                    .Callable(.Function(target)) if reached[bound_instance(
+                            program,
+                            target
+                        ).index] =>
+                        return .Found(e.span),
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    return .Missing;
+}
+
+// On failure only, follow callers in the binding's own Craft up to its users.
+private const fn missing_host(program: CheckedProgramView, binding: FunctionID) -> AnalysisError {
+    let origin = function_source(
+        program.declarations,
+        program.callables,
+        program.functions[binding.index]
+    );
+    let owner = domain(program.sources[origin.source].module);
+    let reason = "this operation requires a build host. Use carven interpret or a project command";
+    var reached: Vector<bool> = [];
+    for _ in program.functions {
+        reached.push(false);
+    }
+    reached[binding.index] = true;
+    var changed = true;
+    while changed {
+        changed = false;
+        for i in 0..program.functions.length() {
+            if reached[i] || program.functions[i].evaluation_only => continue;
+            for target in program.functions[i].calls {
+                if !reached[target.index] => continue;
+                let source = function_source(
+                    program.declarations,
+                    program.callables,
+                    program.functions[i]
+                ).source;
+                if domain(program.sources[source].module) == owner {
+                    reached[i] = true;
+                    changed = true;
+                } else {
+                    match program.functions[i].body {
+                        .Source(body) => { match witness(program, body, reached) {
+                                .Found(span) => return analysis_error(source, span, reason),
+                                _ => {},
+                            } },
+                        _ => {},
+                    }
+                }
+                break;
+            }
+        }
+    }
+    for item in program.tests {
+        if item.stage != .Runtime => continue;
+        match witness(program, item.body, reached) {
+            .Found(span) => return analysis_error(item.origin.source, span, reason),
+            _ => {},
+        }
+    }
+    return analysis_error(origin.source, origin.name_span, reason);
+}
+
+const fn validate_host(
+    program: CheckedProgramView,
+    const hosted: fn(str) -> bool
+) throw AnalysisError {
+    for i in 0..program.functions.length() {
+        if program.functions[i].evaluation_only => continue;
+        match program.functions[i].body {
+            .Native(binding) => {
+                let key = native_name(binding.target);
+                if hosted(key) => throw missing_host(program, { index:i });
+            },
+            _ => {},
+        }
+    }
+}

@@ -1,0 +1,170 @@
+import backend.product.nominal using LayoutError;
+import compilation.analysis using analyze_project;
+import compilation.execution using { interpret_project, run_tests }
+import compilation.generation using preview_project_files;
+import compilation.report using { CompilationFailure, CompilationReport }
+import evaluation.execution.entry using TestProgress;
+import evaluation.native.model using limited_input;
+import frontend.dump.ast using render_ast;
+import frontend.dump.tokens using render_tokens;
+import frontend.lexing.scan using inspect_tokens;
+import frontend.parsing.parse using parse;
+import output.diagnostic using plain_text;
+import project.discovery using { Discovery, provided_source }
+import project.model using { Compilation, ModuleError, project_error }
+import project.prepare using parse_module;
+import source.text using { CompileError, SourceSnapshot, error_rule, position }
+import tools.format.format using format_text;
+import std::utf using starts_with;
+import "browser.hpp" using browser;
+
+private import(cpp) fn origin(name: str) -> String = ::browser::origin;
+private import(cpp) fn read(name: str) -> String = ::browser::read;
+private import(cpp) fn exists(name: str) -> bool = ::browser::exists;
+private import(cpp) fn write(name: str, text: str) -> bool = ::browser::write;
+
+private fn load(entry: String, roots: [String]) -> Compilation throw ModuleError {
+    var discovery = Discovery::new(entry);
+    for root in roots {
+        discovery.include_root(root);
+    }
+    while {
+        match discovery.next()? {
+            .Complete => return discovery.finish(),
+            .Load(request) => {
+                var source = provided_source(request.name);
+                if request.source_required {
+                    if !exists(request.name) =>
+                        throw project_error(request.name, f"missing {request.name}");
+                    let text = read(request.name);
+                    source = SourceSnapshot {
+                        path: origin(request.name),
+                        bytes: Vector<u8>::from_slice(text.bytes)
+                    };
+                }
+                let parsed = parse_module(request.name, &&source)?;
+                discovery.supply(&&parsed);
+            },
+        }
+    }
+}
+
+private fn report(error: ModuleError) {
+    let code = error_rule(error.code).id;
+    match error.location {
+        .Source(_, pos) => eprintln(
+            f"error[{code}]: {error.message}\n --> {error.path}:{pos.line}:{pos.column}"
+        ),
+        .Path => eprintln(error.message),
+    }
+}
+
+private fn publish_failure(issue: CompilationReport) {
+    let reason = match issue.kind {
+        .Assert => "assertion failed",
+        .Check => "check failed",
+        .Require => "requirement failed",
+        .Fail => "test failed",
+    };
+    let site = issue.site;
+    let condition = if issue.condition.is_empty() { String {} } else { f": {issue.condition}" };
+    eprintln(
+        f"error: {reason}{condition}\n --> {site.path}:{site.position.line}:{site.position.column}"
+    );
+    match issue.message {
+        .Present(message) => eprintln(message),
+        .Absent => {},
+    }
+    if !issue.explanation.is_empty() => eprintln(issue.explanation);
+}
+
+private fn publish_counts(progress: TestProgress) {
+    eprintln(f"{progress.passed} passed; {progress.failed} failed");
+    if progress.checked > 0 => eprintln(f"{progress.checked} static");
+}
+
+private export(cpp) fn dispatch(action: String, entry: String, args: Vector<String>) -> i32 {
+    var progress = TestProgress {};
+    try {
+        if action == "format" {
+            print(format_text(read(entry))?);
+            return 0;
+        }
+        if action == "tokens" || action == "ast" {
+            let text = read(entry);
+            let scan = if action == "ast" { inspect_tokens(
+                    text.bytes,
+                    true
+                ) } else { inspect_tokens(text.bytes, false) };
+            if action == "tokens" {
+                print(render_tokens(entry, text.bytes, scan.source.tokens));
+            }
+            if !scan.errors.is_empty() => throw scan.errors[0];
+            if action == "ast" {
+                let syntax = parse(text.bytes, scan.source)?;
+                print(render_ast(entry, text.bytes, syntax));
+            }
+            return 0;
+        }
+        let project = if action == "test" { load(entry, args)? } else { load(entry, [])? };
+        let input = limited_input(100000, .Linked(browser::catalog()));
+        if action == "compile" || action == "check" {
+            var checked = analyze_project(project, input, .Production)?;
+            checked.output.publish();
+            if action == "compile" {
+                var requested: Vector<String> = [];
+                for module in project.modules {
+                    if !starts_with(module.name, "crafts.") => requested.push(module.source.path);
+                }
+                let files = preview_project_files(project, &&checked, requested)?;
+                for file in files {
+                    if !write(file.path, file.text) => return 2;
+                }
+            }
+        } else if action == "test" {
+            var output = run_tests(project, input, &progress)?;
+            output.publish();
+            publish_counts(progress);
+        } else if action == "run" {
+            var output = interpret_project(project, args, input)?;
+            output.publish();
+        } else {
+            return 2;
+        }
+        return 0;
+    } catch {
+        CompileError(error) => {
+            let text = read(entry);
+            let pos = position(text.bytes, error.span.start as usize);
+            eprintln(
+                f"error[CV-SYNTAX]: {error.message}\n --> {origin(entry)}:{pos.line}:{pos.column}"
+            );
+            return 2;
+        },
+        ModuleError(error) => report(error),
+        LayoutError(error) => eprintln(error.message),
+        CompilationFailure(failure) => {
+            for chunk in failure.output.chunks() {
+                if chunk.stream == .Error => eprint(chunk.bytes);
+                else => print(chunk.bytes);
+            }
+            if progress.failed > 0 => publish_counts(progress);
+            for issue in failure.issues {
+                match issue {
+                    .Source(error) => report(error),
+                    .Unavailable(error, _) => {
+                        eprintln("CV-INTERPRET-ADMISSION");
+                        report(error);
+                    },
+                    .Interrupted(error, _) => {
+                        eprintln("CV-INTERPRET-LIMIT");
+                        report(error);
+                    },
+                    .Report(info) => publish_failure(info),
+                    .Diagnostic(message) => eprint(plain_text(message)),
+                }
+            }
+        },
+    }
+    return 1;
+}

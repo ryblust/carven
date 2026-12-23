@@ -1,0 +1,242 @@
+import .changes using compare_reviews;
+import std::analysis using {
+    AnalysisError,
+    Diagnostic,
+    Diagnostics,
+    Document,
+    EditConflict,
+    FileEdit,
+    Project,
+    Snapshot,
+    SourceEdit,
+    preview_edits,
+    review_plan
+}
+import std::build using BuildProfile;
+import std::collections using { HashMap, HashSet }
+import std::fs using { FileError, canonical, join, read_text }
+import std::json using { JSONValue, JSONValueError }
+
+private struct ReviewError {
+    message: String,
+}
+
+private const work = 16000000usize;
+
+private const fn explain(label: str, issue: Diagnostic) {
+    let path = issue.path;
+    println(f"  entry {issue.entry}");
+    match issue.span {
+        .Found(site) => println(f"  {label} at {path} [{site.start}, {site.end})"),
+        .Missing => println(f"  {label} at {path}"),
+    }
+    println(f"    {issue.message}");
+    for call in issue.calls {
+        println(f"    called from {call.path} [{call.span.start}, {call.span.end})");
+    }
+}
+
+private const fn accepted(profile: BuildProfile, result: Diagnostics) -> bool {
+    println(profile, result.coverage);
+    for issue in result.issues {
+        explain("source", issue);
+    }
+    for operation in result.unavailable {
+        explain("unavailable", operation);
+    }
+    return result.coverage == .Complete
+        && result.issues.is_empty()
+        && result.unavailable.is_empty();
+}
+
+// Both validations used this snapshot and the same ordered entry list.
+private const fn report_changes(
+    scan: Snapshot,
+    entries: [String],
+    original: Diagnostics,
+    result: Diagnostics
+) throw AnalysisError {
+    for i in 0..entries.length() {
+        let entry = entries[i];
+        var before = HashSet<usize>::new();
+        for id in original.reached[i] {
+            if id >= scan.modules.length() => throw .Protocol;
+            let item = id;
+            before.insert(&&item);
+        }
+        for id in result.reached[i] {
+            if id >= scan.modules.length() => throw .Protocol;
+            match before.remove(id) {
+                .Found(_) => {},
+                .Missing => println(f"  added to {entry}: {scan.modules[id].path}"),
+            }
+        }
+        for id in original.reached[i] {
+            if before.contains(id) => println(f"  removed from {entry}: {scan.modules[id].path}");
+        }
+    }
+}
+
+// Trim only complete lines. Both spans then end on UTF-8 boundaries,
+// including when the replacement removes the final newline.
+private const fn replacement(source: str, proposed: str) -> Vector<SourceEdit> {
+    let a = source.bytes;
+    let b = proposed.bytes;
+    var first = 0usize;
+    while first < a.length() && first < b.length() && a[first] == b[first] {
+        first += 1;
+    }
+    if first == a.length() && first == b.length() => return [];
+    while first != 0 && a[first - 1] != 10 {
+        first -= 1;
+    }
+    var suffix = 0usize;
+    while suffix < a.length() - first
+        && suffix < b.length() - first
+        && a[a.length() - 1 - suffix] == b[b.length() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    while suffix > 0
+        && ((suffix < a.length() && a[a.length() - suffix - 1] != 10)
+            || (suffix < b.length() && b[b.length() - suffix - 1] != 10))
+    {
+        suffix -= 1;
+    }
+    let end = a.length() - suffix;
+    let old = String::from_str(str::from_utf8_unchecked(a.slice(first, end)));
+    let new = String::from_str(str::from_utf8_unchecked(b.slice(first, b.length() - suffix)));
+    return [{ { first, end }, &&old, &&new }];
+}
+
+private const fn show(files: [FileEdit]) throw ReviewError {
+    println("Read-only preview (UTF-8 bytes)");
+    for file in files {
+        try {
+            let path = JSONValue::string(file.original.path).to_json()?;
+            if file.edits.is_empty() => println(f"  unchanged {path}");
+            for edit in file.edits {
+                println(f"  {path} [{edit.span.start}, {edit.span.end})");
+                println("- ", JSONValue::string(edit.expected).to_json()?);
+                println("+ ", JSONValue::string(edit.replacement).to_json()?);
+            }
+        } catch {
+            JSONValueError(_) => throw ReviewError { "could not render the edit" },
+        }
+    }
+}
+
+// Check the same proposed sources in both configurations. Paths on the left
+// are relative to the project. Replacement files stay outside its source tree.
+private async fn main(args) throw ReviewError + AnalysisError + FileError {
+    let preview = args.length() > 2 && args[2] == "--preview";
+    let include_affected = preview || args.length() > 2 && args[2] == "--affected";
+    if args.length() < 2 => throw ReviewError {
+        "expected PROJECT ENTRY [--affected | --preview] [--entry ENTRY]... [--open PROJECT_PATH BUFFER_FILE]... [PROJECT_PATH REPLACEMENT_FILE]..."
+    };
+    var entries: Vector<String> = [canonical(join(args[0], args[1]))?];
+    var paths: Vector<String> = [];
+    var documents: Vector<Document> = [];
+    var files: Vector<FileEdit> = [];
+    var opened: Vector<Document> = [];
+    var buffers = HashMap<String, String>::new();
+    var at = if include_affected { 3usize } else { 2usize };
+    while at + 1 < args.length() && args[at] == "--entry" {
+        entries.push(canonical(join(args[0], args[at + 1]))?);
+        at += 2;
+    }
+    while at < args.length() && args[at] == "--open" {
+        if at + 2 >= args.length() =>
+            throw ReviewError { "expected a project path and a buffer file after --open" };
+        let path = canonical(join(args[0], args[at+1]))?;
+        let buffer = canonical(args[at+2])?;
+        opened.push({ path, read_text(buffer)? });
+        if !buffers.insert(&&path, &&buffer) => throw ReviewError { "duplicate buffer" };
+        at += 3;
+    }
+    if (args.length() - at) % 2 != 0 =>
+        throw ReviewError { "expected a project path and replacement file" };
+    while at < args.length() {
+        let path = canonical(join(args[0], args[at]))?;
+        let text = read_text(args[at + 1])?;
+        if preview {
+            let buffer = buffers.find(path);
+            let source = read_text(if buffer == nullptr { path } else { *buffer })?;
+            let edits = replacement(source, text);
+            files.push({ { path, &&source }, &&edits });
+        }
+        else => documents.push({ path, &&text });
+        paths.push(&&path);
+        at += 2;
+    }
+    var project = Project::open(args[0])?;
+    var passed = true;
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        let inputs = opened;
+        let scan = await project.scan_documents(profile, &&inputs, work)?;
+        if scan.coverage != .Complete => throw AnalysisError::Incomplete(scan.coverage);
+        match scan.profile {
+            .Found(selected) if selected == profile => {},
+            _ => throw ReviewError { "the project did not resolve the requested profile" },
+        }
+        if preview {
+            try {
+                documents = preview_edits(scan, files)?;
+            } catch {
+                EditConflict(conflict) => throw ReviewError {
+                    f"conflicting edits in {conflict.path}"
+                },
+                _ => rethrow,
+            }
+        }
+        let plan = review_plan(scan, entries, paths)?;
+        let count = plan.affected.length();
+        if !include_affected {
+            for id in plan.affected {
+                let file = addressof(scan.modules[id]);
+                if entries.contains(file->path) => continue;
+                for name in file->entry_targets {
+                    println(f"  unselected source root {name}: {file->path}");
+                }
+            }
+        }
+        let selected = if include_affected { (&&plan).entries } else { entries };
+        println(f"Affected source modules {count}, selected entries {selected.length()}");
+        let roots = selected;
+        if documents.is_empty() {
+            let result = await project.validate_entries(scan.revision, &&roots, [], work)?;
+            if !accepted(profile, result) => passed = false;
+            continue;
+        }
+        let original = await project.trace_entries(scan, &&roots, [], work)?;
+        let changes = documents;
+        let proposed = await project.trace_entries(scan, &&selected, &&changes, work)?;
+        if !accepted(profile, proposed.diagnostics) {
+            passed = false;
+            continue;
+        }
+        if original.diagnostics.coverage == .Complete
+            && original.diagnostics.issues.is_empty()
+            && original.diagnostics.unavailable.is_empty()
+        {
+            report_changes(scan, proposed.entries, original.diagnostics, proposed.diagnostics)?;
+            compare_reviews(original, proposed)?;
+        } else {
+            if preview => passed = false;
+            println("Original sources failed validation. No binding comparison available.");
+        }
+    }
+    await project.close()?;
+    for document in opened {
+        let buffer = buffers.find(document.path);
+        if buffer == nullptr || read_text(*buffer)? != document.text => throw AnalysisError::Stale;
+    }
+    for file in files {
+        if !buffers.contains(file.original.path)
+            && read_text(file.original.path)? != file.original.text =>
+            throw AnalysisError::Stale;
+    }
+    if !passed =>
+        throw ReviewError { "could not validate all selected entries in both configurations" };
+    if preview => show(files)?;
+}

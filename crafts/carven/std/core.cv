@@ -1,3 +1,4 @@
+// Parsing fails if the input is malformed or outside the range of the requested type.
 export enum NumberParseError {
     Invalid
 }

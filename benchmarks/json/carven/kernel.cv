@@ -1,0 +1,45 @@
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::utf using UTF8Error;
+
+fn validate_document(bytes: [u8]) -> u64 {
+    try {
+        JSONValue::validate_bytes(bytes)?;
+        return 1;
+    } catch {
+        JSONParseError(_) => return 0,
+        UTF8Error(_) => return 0,
+    }
+}
+
+fn record_fields(bytes: [u8]) -> u64 {
+    try {
+        let document = JSONValue::parse_bytes(bytes)?;
+        var count = 0u64;
+        for record in document.elements_at("records")? {
+            count += record.members()?.length() as u64;
+        }
+        return count;
+    } catch {
+        JSONParseError(_) | JSONValueError(_) | UTF8Error(_) => return 0,
+    }
+}
+
+fn record_text_bytes(bytes: [u8]) -> u64 {
+    try {
+        let document = JSONValue::parse_bytes(bytes)?;
+        var count = 0u64;
+        for record in document.elements_at("records")? {
+            for (name, value) in record.members()? {
+                count += name.as_str().byte_length() as u64;
+                match value.kind() {
+                    .String => { count += value.as_str()?.byte_length() as u64; },
+                    .Number => { count += 1; },
+                    _ => return 0,
+                }
+            }
+        }
+        return count;
+    } catch {
+        JSONParseError(_) | JSONValueError(_) | UTF8Error(_) => return 0,
+    }
+}

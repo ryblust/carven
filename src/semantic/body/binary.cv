@@ -1,0 +1,157 @@
+import .context using { BodyInput, BodyState, ValueFact, append_value }
+import frontend.lexing.token using TokenKind;
+import semantic.program.model using { ConstructionRequest, ValueID }
+import semantic.type.canonical using { BinaryOperation, is_comparison }
+import semantic.type.forms using TypeRef;
+import semantic.type.proof using prove;
+import semantic.type.query using {
+    ExpectedType,
+    TypeModel,
+    body_type_model,
+    builtin_type,
+    integer,
+    is_builtin,
+    is_c_string,
+    is_cpp,
+    numeric,
+    prove_same_type,
+    shape,
+    simd_type_layout
+}
+import source.text using { CompileError, Span, compile_error }
+
+const fn binary_operation(token: TokenKind) -> BinaryOperation =>
+    match token {
+        .Plus => .Add,
+        .Minus => .Subtract,
+        .Star => .Multiply,
+        .Slash => .Divide,
+        .Percent => .Remainder,
+        .ShiftLeft => .ShiftLeft,
+        .ShiftRight => .ShiftRight,
+        .EqualEqual => .Equal,
+        .BangEqual => .NotEqual,
+        .Less => .Less,
+        .LessEqual => .LessEqual,
+        .Greater => .Greater,
+        .GreaterEqual => .GreaterEqual,
+        .AndAnd => .And,
+        .OrOr => .Or,
+        .Ampersand => .BitAnd,
+        .Pipe => .BitOr,
+        .Caret => .BitXor,
+        _ => {
+            assert(false, "unexpected parsed binary operation");
+        },
+    };
+
+const fn binary_type(
+    model: TypeModel,
+    operation: BinaryOperation,
+    left: TypeRef,
+    right: TypeRef,
+    span: Span
+) -> TypeRef throw CompileError + ConstructionRequest {
+    let equal = prove_same_type(model, left, right) == .Yes;
+    let comparison = is_comparison(operation);
+    if comparison
+        && (native_comparison_operand(model, left) || native_comparison_operand(model, right)) =>
+        return builtin_type(model, .Bool);
+    match simd_type_layout(model, left) {
+        .Present(layout) if is_builtin(model, left, layout.vector) => {
+            if !equal =>
+                throw compile_error(span, "SIMD binary operands require matching vector types");
+            let allowed = match operation {
+                .Add | .Subtract => true,
+                .Multiply | .Divide => layout.element == .F32,
+                .BitAnd | .BitOr | .BitXor => layout.element == .U8,
+                _ => comparison,
+            };
+            if !allowed =>
+                throw compile_error(span, "operator is not supported for these SIMD lanes");
+            return if comparison { builtin_type(model, layout.mask) } else { left };
+        },
+        _ => {},
+    }
+    if operation == .And || operation == .Or {
+        if !equal || !is_builtin(model, left, .Bool) =>
+            throw compile_error(span, "logical operators require bool operands");
+        return left;
+    }
+    let bitwise = operation == .BitAnd || operation == .BitOr || operation == .BitXor;
+    let mask = match simd_type_layout(model, left) {
+        .Present(layout) => is_builtin(model, left, layout.mask),
+        .Absent => false,
+    };
+    if bitwise || operation == .ShiftLeft || operation == .ShiftRight || operation == .Remainder {
+        if !equal || !(integer(model, left) || (bitwise && mask)) => throw compile_error(
+            span,
+            "integer operators require matching integer operands or bitwise masks"
+        );
+        return left;
+    }
+    if comparison {
+        if equal && is_c_string(model, left) => return builtin_type(model, .Bool);
+        let text = (is_builtin(model, left, .String) || is_builtin(model, left, .Str))
+            && (is_builtin(model, right, .String) || is_builtin(model, right, .Str));
+        let pointers = match shape(model, left) {
+            .Pointer(target, _) => match shape(model, right) {
+                .Pointer(other, _) => prove_same_type(model, target, other) == .Yes,
+                _ => false,
+            },
+            _ => false,
+        };
+        let equality = operation == .Equal || operation == .NotEqual;
+        let compatible = if equality {
+            text || pointers || (equal && prove(model, left, .Equality) == .Yes)
+        } else {
+            equal && (numeric(model, left) || is_builtin(model, left, .Char))
+        };
+        if !compatible => throw compile_error(span, "comparison operands are incompatible");
+        return builtin_type(model, .Bool);
+    }
+    if !equal || !numeric(model, left) =>
+        throw compile_error(span, "arithmetic operands require matching numeric types");
+    return left;
+}
+
+const fn native_comparison_operand(model: TypeModel, type: TypeRef) -> bool =>
+    is_cpp(model, type) && !is_c_string(model, type);
+
+const fn normalize_simd_operand(
+    input: BodyInput,
+    value: ValueID,
+    other: TypeRef,
+    &state: BodyState,
+    span: Span
+) -> ValueID throw CompileError {
+    let model = body_type_model(input);
+    match simd_type_layout(model, other) {
+        .Present(layout) if is_builtin(model, other, layout.vector) => {
+            if is_builtin(
+                model,
+                state.output.expressions[value.index].value_type,
+                layout.element
+            ) =>
+                return append_value(
+                    &state,
+                    .Intrinsic(.Simd(.Splat), [value]),
+                    other,
+                    span,
+                    ValueFact {}
+                );
+        },
+        _ => {},
+    }
+    return value;
+}
+
+const fn binary_operand_context(model: TypeModel, other: TypeRef) -> ExpectedType {
+    match simd_type_layout(model, other) {
+        .Present(layout) if is_builtin(model, other, layout.vector) => return .Type(
+            builtin_type(model, layout.element)
+        ),
+        _ => {},
+    }
+    return .Type(other);
+}

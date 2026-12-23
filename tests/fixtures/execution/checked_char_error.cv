@@ -1,0 +1,48 @@
+import std::utf using {
+    UnicodeScalarError as ScalarError,
+    char_from_u32 as from_scalar,
+    to_string as owned_text,
+}
+
+private const fn associated(value: u32) -> char throw ScalarError => char::from_u32(value)?;
+private const fn direct(value: u32) -> char throw ScalarError => from_scalar(value)?;
+
+private const fn text(bytes: [u8]) -> str =>
+    try {
+        str::from_utf8(bytes)?
+    } catch {
+        _ => "invalid",
+    };
+
+private const fn copied(bytes: [u8]) -> String =>
+    try {
+        owned_text(bytes)?
+    } catch {
+        _ => "invalid",
+    };
+
+const saved = associated(0x1f642)? as u32;
+
+private fn main() throw ScalarError {
+    println(saved, direct(0x1f642)? as u32);
+    for invalid in [0xd800u32, 0x110000u32] {
+        let first = try {
+            associated(invalid)?;
+            0u32
+        } catch {
+            ScalarError(error) => error.value,
+        };
+        let second = try {
+            direct(invalid)?;
+            0u32
+        } catch {
+            ScalarError(error) => error.value,
+        };
+        println(first, second);
+    }
+    var bytes: [u8; 2] = [65, 66];
+    println(text(bytes), text([0xffu8]));
+    let result = copied(bytes);
+    bytes[0] = 67;
+    println(result, result.byte_length(), text(bytes), copied([0xffu8]));
+}

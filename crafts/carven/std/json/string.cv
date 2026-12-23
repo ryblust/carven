@@ -1,81 +1,92 @@
-import std::json using JSONError;
-import std::simd.scan using { one_of, byte_range, set_union, find_from }
+import std::ascii using hex_value;
+import std::json using JSONParseError;
+import std::simd using u8x16;
 
-// The payload ends the ordinary byte run; offset advances past the terminator.
-enum StringPart {
-    End(usize),
-    Escape(usize, char),
+private const control_limit = 0x20u8;
+private const quote = 0x22u8;
+private const backslash = 0x5cu8;
+
+// Consume full blocks only. Each block either supplies the first
+// delimiter or advances by its full width, including after an escape.
+private const fn find_stop(bytes: [u8], start: usize) -> usize {
+    if start == bytes.length() || bytes[start] == backslash => return start;
+    var offset = start;
+    while bytes.length() - offset >= 16 {
+        let block = u8x16::load(bytes, offset);
+        let hits = (block < control_limit) | (block == quote) | (block == backslash);
+        let lane = hits.first_or(16);
+        if lane != 16 => return offset + lane;
+        offset += 16;
+    }
+    while offset < bytes.length() {
+        let byte = bytes[offset];
+        if byte < control_limit || byte == quote || byte == backslash => break;
+        offset += 1;
+    }
+    return offset;
 }
 
-private const stops = set_union(byte_range(0, 0x1f), one_of([0x22, 0x5c]));
+private const fn hexadecimal_digits() -> [u8; 256] {
+    var digits: [u8; 256] = {};
+    for i in 0..digits.length() {
+        digits[i] = match hex_value(i as u8) {
+            .Found(value) => value,
+            .Missing => 255,
+        };
+    }
+    return digits;
+}
 
-private const fn read_hex(bytes: [u8], &offset: usize) -> u32 throw JSONError {
+private const digits = hexadecimal_digits();
+
+private const fn read_hex(bytes: [u8], &offset: usize) -> u32 throw JSONParseError {
     var value: u32 = 0;
     for _ in 0..4 {
         if offset == bytes.length() {
-            throw JSONError {
+            throw JSONParseError {
                 kind: .UnexpectedEnd,
                 offset: offset
             };
         }
-        let byte = bytes[offset];
-        let digit: u32 = match byte {
-            0x30..=0x39 => (byte - 0x30) as u32,
-            0x41..=0x46 => (byte - 0x41 + 10) as u32,
-            0x61..=0x66 => (byte - 0x61 + 10) as u32,
-            _ => throw JSONError {
-                kind: .InvalidHex,
-                offset: offset
-            },
+        let digit = digits[bytes[offset] as usize];
+        if digit == 255 => throw JSONParseError {
+            kind: .InvalidHex,
+            offset: offset
         };
-        value = (value << 4) | digit;
+        value = (value << 4) | (digit as u32);
         offset += 1;
     }
     return value;
 }
 
-// offset starts immediately after the backslash and advances past the escape.
-private const fn read_escape(bytes: [u8], &offset: usize) -> char throw JSONError {
-    let start = offset - 1;
-    if offset == bytes.length() {
-        throw JSONError {
-            kind: .UnexpectedEnd,
-            offset: offset
-        };
-    }
-    let byte = bytes[offset];
-    offset += 1;
+private const fn simple_escape(byte: u8) -> str =>
     match byte {
-        0x22 => return '"',
-        0x5c => return '\\',
-        0x2f => return '/',
-        0x62 => return '\u{8}',
-        0x66 => return '\u{c}',
-        0x6e => return '\n',
-        0x72 => return '\r',
-        0x74 => return '\t',
-        0x75 => {},
-        _ => throw JSONError {
-            kind: .InvalidEscape,
-            offset: offset - 1
-        },
-    }
+        0x62 => "\u{8}",
+        0x66 => "\u{c}",
+        0x6e => "\n",
+        0x72 => "\r",
+        0x74 => "\t",
+        _ => "",
+    };
+
+private const fn read_unicode_escape(bytes: [u8], &offset: usize) -> char throw JSONParseError {
+    let start = offset - 2;
     let first = read_hex(bytes, &offset)?;
     if first >= 0xdc00 && first <= 0xdfff {
-        throw JSONError {
+        throw JSONParseError {
             kind: .UnpairedSurrogate,
             offset: start
         };
     }
     if first < 0xd800 || first > 0xdbff => return char::from_u32_unchecked(first);
     if bytes.length() - offset < 2 {
-        throw JSONError {
+        throw JSONParseError {
             kind: .UnpairedSurrogate,
             offset: start
         };
     }
     if bytes[offset] != 0x5c || bytes[offset + 1] != 0x75 {
-        throw JSONError {
+        throw JSONParseError {
             kind: .UnpairedSurrogate,
             offset: start
         };
@@ -84,7 +95,7 @@ private const fn read_escape(bytes: [u8], &offset: usize) -> char throw JSONErro
     offset += 2;
     let second = read_hex(bytes, &offset)?;
     if second < 0xdc00 || second > 0xdfff {
-        throw JSONError {
+        throw JSONParseError {
             kind: .UnpairedSurrogate,
             offset: second_start
         };
@@ -92,15 +103,15 @@ private const fn read_escape(bytes: [u8], &offset: usize) -> char throw JSONErro
     return char::from_u32_unchecked(0x10000 + ((first - 0xd800) << 10) + second - 0xdc00);
 }
 
-const fn begin_string(bytes: [u8], &offset: usize) throw JSONError {
+const fn begin_string(bytes: [u8], &offset: usize) throw JSONParseError {
     if offset == bytes.length() {
-        throw JSONError {
+        throw JSONParseError {
             kind: .UnexpectedEnd,
             offset: offset
         };
     }
-    if bytes[offset] != 0x22 {
-        throw JSONError {
+    if bytes[offset] != quote {
+        throw JSONParseError {
             kind: .UnexpectedByte,
             offset: offset
         };
@@ -108,41 +119,88 @@ const fn begin_string(bytes: [u8], &offset: usize) throw JSONError {
     offset += 1;
 }
 
-// Raw bytes are not checked for UTF-8 here; each public ingress establishes it.
-const fn next_string_part(bytes: [u8], &offset: usize) -> StringPart throw JSONError {
-    let end = find_from(bytes, offset, stops);
-    if end == bytes.length() {
-        throw JSONError {
-            kind: .UnexpectedEnd,
-            offset: bytes.length()
-        };
-    }
-    let byte = bytes[end];
-    if byte < 0x20 {
-        throw JSONError {
-            kind: .ControlCharacter,
-            offset: end
-        };
-    }
-    offset = end + 1;
-    if byte == 0x22 => return .End(end);
-    return .Escape(end, read_escape(bytes, &offset)?);
-}
-
-// Offset starts after the opening quote and ends after the closing quote.
-const fn read_string_contents(bytes: [u8], &offset: usize) -> String throw JSONError {
-    var result = String {};
+// The public ingress has established UTF-8. Escapes leave the cursor at a scalar boundary.
+private const fn scan_string_contents<T>(
+    bytes: [u8],
+    &cursor: usize,
+    &result: T
+) throw JSONParseError {
+    var offset = cursor;
+    var start = offset;
     while {
-        let start = offset;
-        match next_string_part(bytes, &offset)? {
-            .End(end) => {
-                result.append(str::from_utf8_unchecked(bytes.slice(start, end)));
-                return result;
-            },
-            .Escape(end, character) => {
-                result.append(str::from_utf8_unchecked(bytes.slice(start, end)));
-                result.push(character);
-            },
+        let end = find_stop(bytes, offset);
+        if end == bytes.length() {
+            throw JSONParseError {
+                kind: .UnexpectedEnd,
+                offset: end
+            };
+        }
+        let byte = bytes[end];
+        if byte < control_limit {
+            throw JSONParseError {
+                kind: .ControlCharacter,
+                offset: end
+            };
+        }
+        offset = end + 1;
+        const if T is String {
+            if start != end => result.append(str::from_utf8_unchecked(bytes.slice(start, end)));
+        }
+        if byte == quote {
+            cursor = offset;
+            return;
+        }
+
+        // Adjacent escapes have no literal span to scan or deliver.
+        while {
+            if offset == bytes.length() => throw JSONParseError {
+                kind: .UnexpectedEnd,
+                offset: offset
+            };
+            let code = bytes[offset];
+            offset += 1;
+            if code == 0x75 {
+                let scalar = read_unicode_escape(bytes, &offset)?;
+                const if T is String => result.push(scalar);
+            } else {
+                // These escapes keep their second byte. Join it to the next
+                // literal span unless the next escape is already here.
+                if code == quote || code == backslash || code == 0x2f {
+                    if offset < bytes.length() && bytes[offset] == backslash {
+                        const if T is String => result.append(
+                            str::from_utf8_unchecked(bytes.slice(offset - 1, offset))
+                        );
+                        offset += 1;
+                        continue;
+                    }
+                    start = offset - 1;
+                    break;
+                }
+                let simple = simple_escape(code);
+                if simple.is_empty() => throw JSONParseError {
+                    kind: .InvalidEscape,
+                    offset: offset - 1
+                };
+                const if T is String => result.append(simple);
+            }
+            if offset == bytes.length() || bytes[offset] != backslash {
+                start = offset;
+                break;
+            }
+            offset += 1;
         }
     }
+}
+
+// The caller owns a fresh string in a private result. On failure the whole
+// result is discarded, including any prefix already decoded into this slot.
+const fn read_string_contents(
+    bytes: [u8],
+    &offset: usize,
+    &destination: String
+) throw JSONParseError => scan_string_contents(bytes, &offset, &destination)?;
+
+const fn skip_string_contents(bytes: [u8], &offset: usize) throw JSONParseError {
+    var sink = ();
+    scan_string_contents(bytes, &offset, &sink)?;
 }

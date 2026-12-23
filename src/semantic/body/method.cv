@@ -1,0 +1,560 @@
+import .binary using { binary_type, normalize_simd_operand }
+import .builtin using { IntrinsicSite, observe_intrinsic }
+import .call using { CallReceiver, bind_function, call_target, source_argument }
+import .context using {
+    BodyInput,
+    BodyState,
+    ValueFact,
+    append_value,
+    check_write_access,
+    observe_member_fact,
+    observe_receiver_completion,
+    observe_source_member,
+    require_resolved
+}
+import .conversion using { coerce, explicit_type }
+import .cpp using { CppArguments, cpp_argument, cpp_operation, observe_cpp_member }
+import .expr using {
+    sequence_projection,
+    check_expression,
+    component,
+    check_static_expression,
+    construct_expression,
+    interpolation,
+    source_builtin,
+    ungrouped
+}
+import .lookup using check_lookup;
+import .receiver using { ReceiverSlot, receiver_arity, receiver_family, receiver_method }
+import frontend.parsing.tree using { ExprID, Expression }
+import semantic.program.catalog using declared_callable;
+import semantic.program.model using {
+    CheckedOptionalValue,
+    ConstructionRequest,
+    TypeMetadataQuery,
+    ValueID
+}
+import semantic.program.resolution using {
+    lookup_operation,
+    require_cpp_identifier,
+    standard_nominal
+}
+import semantic.program.standard using collections_module;
+import semantic.reflection.metadata using metadata_count_use;
+import semantic.type.canonical using {
+    Intrinsic,
+    SimdLayout,
+    SimdOperation,
+    SimdSlot,
+    simd_contract,
+    simd_member
+}
+import semantic.type.forms using TypeRef;
+import semantic.type.identity using { require_bound }
+import semantic.type.query using {
+    ExpectedType,
+    TypeModel,
+    body_type_model,
+    numeric,
+    integer,
+    is_builtin,
+    is_cpp,
+    shape,
+    simd_type_layout
+}
+import source.text using { CompileError, Span, compile_error }
+import std::collections using Lookup;
+
+private const fn receiver_slot_type(
+    input: BodyInput,
+    slot: ReceiverSlot,
+    owner: TypeRef,
+    element: TypeRef,
+    span: Span
+) -> ExpectedType throw CompileError + ConstructionRequest =>
+    match slot {
+        .Builtin(kind) => .Type(source_builtin(input.catalog, kind)),
+        .Owner => .Type(owner),
+        .Element => .Type(element),
+        .Elements => .Type(require_bound(input.catalog.type_forms, .Slice(element))?),
+        .LookupIndex => {
+            let type = standard_nominal(
+                input,
+                [.Type(source_builtin(input.catalog, .Usize))],
+                collections_module,
+                "Lookup",
+                span
+            )?;
+            check_lookup(body_type_model(input), type, span)?;
+            .Type(type)
+        },
+        .Query if numeric(body_type_model(input), element) => .Type(element),
+        .Query | .Integer | .Interpolation => .Infer,
+    };
+
+private const fn simd_slot_type(
+    input: BodyInput,
+    layout: SimdLayout,
+    slot: SimdSlot
+) -> ExpectedType throw ConstructionRequest =>
+    match slot {
+        .Vector => .Type(source_builtin(input.catalog, layout.vector)),
+        .Mask => .Type(source_builtin(input.catalog, layout.mask)),
+        .Element | .Broadcast => .Type(source_builtin(input.catalog, layout.element)),
+        .Bits => .Type(source_builtin(input.catalog, layout.bits)),
+        .Index => .Type(source_builtin(input.catalog, .Usize)),
+        .Boolean => .Type(source_builtin(input.catalog, .Bool)),
+        .Array | .Indices => .Type(
+            require_bound(
+                input.catalog.type_forms,
+                .Array(
+                    source_builtin(
+                        input.catalog,
+                        if slot == .Indices { .U8 } else { layout.element }
+                    ),
+                    .Known(layout.lanes)
+                )
+            )?
+        ),
+        .Slice => .Type(
+            require_bound(
+                input.catalog.type_forms,
+                .Slice(source_builtin(input.catalog, layout.element))
+            )?
+        ),
+        .ByteVector => .Infer,
+    };
+
+const fn simd_call(
+    input: BodyInput,
+    operation: SimdOperation,
+    layout: SimdLayout,
+    receiver: CheckedOptionalValue,
+    arguments: [ExprID],
+    span: Span,
+    site: IntrinsicSite,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    let contract = simd_contract(operation);
+    var values: Vector<ValueID> = [];
+    match receiver {
+        .Present(value) => values.push(value),
+        .Absent => {},
+    }
+    if values.length() + arguments.length() != contract.inputs.length() =>
+        throw compile_error(span, "SIMD operation argument count does not match its contract");
+
+    let first = values.length();
+    for index in 0..arguments.length() {
+        let source = source_argument(input, arguments[index])?;
+        let argument_span = input.syntax.expressions[arguments[index].index].span;
+        if source.access != .Read =>
+            throw compile_error(argument_span, "SIMD operations require Read arguments");
+        let position = first + index;
+        let expected = simd_slot_type(input, layout, contract.inputs[position])?;
+        let static_input = match contract.control {
+            .Runtime => false,
+            .Static(selected) => selected == position,
+        };
+        let value = if static_input {
+            check_static_expression(input, source.expression, &state, expected)?
+        } else if contract.inputs[position] == .Broadcast {
+            let value = construct_expression(input, source.expression, &state, expected, false)?;
+            let vector = source_builtin(input.catalog, layout.vector);
+            let result = normalize_simd_operand(input, value, vector, &state, argument_span)?;
+            if !is_builtin(
+                model,
+                state.output.expressions[result.index].value_type,
+                layout.vector
+            ) =>
+                throw compile_error(
+                    argument_span,
+                    "SIMD operand requires a matching vector or its element"
+                );
+            result
+        } else {
+            check_expression(input, source.expression, &state, expected)?
+        };
+        require_resolved(&state, value, argument_span);
+        if contract.inputs[position] == .ByteVector {
+            let value_type = state.output.expressions[value.index].value_type;
+            let compatible = match simd_type_layout(model, value_type) {
+                .Present(selected) =>
+                    selected.element == .U8 && is_builtin(model, value_type, selected.vector),
+                .Absent => false,
+            };
+            if !compatible =>
+                throw compile_error(argument_span, "SIMD lookup indices require a byte vector");
+        }
+        values.push(value);
+    }
+
+    let result = if contract.result == .ByteVector {
+        state.output.expressions[values[1].index].value_type
+    } else {
+        explicit_type(simd_slot_type(input, layout, contract.result)?, span)?
+    };
+    observe_intrinsic(input, state, site, .Simd(operation), [], arguments, values, result)?;
+    return append_value(&state, .Intrinsic(.Simd(operation), &&values), result, span, ValueFact {});
+}
+
+private const fn metadata_length(
+    model: TypeModel,
+    &state: BodyState,
+    receiver: ValueID,
+    first: usize,
+    result: TypeRef
+) -> Lookup<ValueID> {
+    // Only the receiver construction owns these two new rows. A previously
+    // stored descriptor or view can still have live fields and backing.
+    if receiver.index != first + 1 || state.output.expressions.length() != first + 2 =>
+        return .Missing;
+    let field = match state.output.expressions[receiver.index].kind {
+        .Field(descriptor, field) if descriptor.index == first => field,
+        _ => ~0usize,
+    };
+    if field == ~0usize => return .Missing;
+    var query = TypeMetadataQuery {};
+    match state.output.expressions[first].kind {
+        .Metadata(.Type(source)) if source.use == .Descriptor => { query = source; },
+        _ => return .Missing,
+    }
+    let selected = state.output.expressions[first].value_type;
+    match metadata_count_use(model, selected, field) {
+        .Found(use) => { query.use = use; },
+        .Missing => return .Missing,
+    }
+    let span = state.output.expressions[first].span;
+    state.output.expressions.truncate(first);
+    state.facts.truncate(first);
+    return .Found(append_value(&state, .Metadata(.Type(&&query)), result, span, {}));
+}
+
+const fn method_call(
+    input: BodyInput,
+    source: Expression,
+    &state: BodyState,
+    result_context: ExpectedType
+) -> ValueID throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    let span = source.span;
+    match source.kind {
+        .Call(callee, arguments) => {
+            match input.syntax.expressions[ungrouped(input, callee).index].kind {
+                .Field(base, part) => {
+                    let name = part.name;
+                    let source_receiver = source_argument(input, base)?;
+                    let receiver_begin = state.output.expressions.length();
+                    let receiver = call_target(input, source_receiver, arguments, &state)?;
+                    let receiver_type = state.output.expressions[receiver.index].value_type;
+                    if name.is_empty() && source_receiver.access != .Write =>
+                        observe_receiver_completion(input, &state, part.span, receiver)?;
+                    if is_cpp(model, receiver_type) {
+                        if !part.arguments.is_empty() => throw compile_error(
+                            span,
+                            "native method type arguments are not supported"
+                        );
+                        require_cpp_identifier(name, span)?;
+                        require_resolved(&state, receiver, span);
+                        if source_receiver.access == .Write =>
+                            check_write_access(state, receiver, span)?;
+                        var operands = CppArguments {
+                            values: [receiver],
+                            operands: [
+                                {
+                                    value_type: receiver_type,
+                                    access: source_receiver.access
+                                }
+                            ],
+                        };
+                        for argument in arguments {
+                            cpp_argument(
+                                input,
+                                source_argument(input, argument)?,
+                                &operands,
+                                &state
+                            )?;
+                        }
+                        observe_cpp_member(state, part.span, receiver_type, true)?;
+                        return cpp_operation(
+                            input,
+                            {
+                                operation: .Method(name),
+                                span: span
+                            },
+                            operands,
+                            &state
+                        )?;
+                    }
+                    if source_receiver.access == .Write => throw compile_error(
+                        span,
+                        "Write access markers are only supported on call arguments"
+                    );
+                    let form = shape(model, receiver_type);
+                    match form {
+                        .Builtin(kind) => {
+                            match simd_member(kind, name, false) {
+                                .Present(operation) => {
+                                    if !part.arguments.is_empty() => throw compile_error(
+                                        span,
+                                        "SIMD methods do not accept type arguments"
+                                    );
+                                    if source_receiver.access != .Read => throw compile_error(
+                                        span,
+                                        "SIMD receivers require Read access"
+                                    );
+                                    let layout = match simd_type_layout(model, receiver_type) {
+                                        .Present(selected) => selected,
+                                        .Absent => {
+                                            assert(false, "SIMD members have a logical layout");
+                                        },
+                                    };
+                                    return simd_call(
+                                        input,
+                                        operation,
+                                        layout,
+                                        .Present(receiver),
+                                        arguments,
+                                        span,
+                                        {
+                                            name: part.span,
+                                            owner: .Receiver(receiver_type, .Read),
+                                            ...
+                                        },
+                                        &state
+                                    )?;
+                                },
+                                .Absent => {},
+                            }
+                        },
+                        .Record(definition, _, _) => {
+                            let id = lookup_operation(
+                                input.catalog,
+                                input.module,
+                                input.lexical,
+                                .Receiver(definition),
+                                name,
+                                part.span
+                            )?;
+                            if id.index == input.catalog.declarations.length() =>
+                                throw compile_error(
+                                    part.span,
+                                    "this type has no receiver operation with that name"
+                                );
+                            observe_source_member(&state, part.span, .Method(id))?;
+                            return bind_function(
+                                input,
+                                {
+                                    callable: declared_callable(input.catalog, id),
+                                    owner: .Type(receiver_type),
+                                    type_arguments: part.arguments,
+                                    expected: result_context,
+                                    span: span,
+                                    arguments: arguments,
+                                    receiver: CallReceiver::Value(receiver),
+                                },
+                                &state
+                            )?;
+                        },
+                        _ => {},
+                    }
+                    let selected = match receiver_family(form) {
+                        .Found(family) => receiver_method(family, name),
+                        .Missing => .Missing,
+                    };
+                    let method = match selected {
+                        .Found(item) => item,
+                        .Missing => throw compile_error(
+                            part.span,
+                            "this type has no supported method with that name"
+                        ),
+                    };
+                    let element = match form {
+                        .Vector(type) | .Slice(type) | .Array(type, _) => type,
+                        _ => receiver_type,
+                    };
+                    if !part.arguments.is_empty() => throw compile_error(
+                        span,
+                        "this builtin method does not accept type arguments"
+                    );
+                    if source_receiver.access == .Take && method.use != .Value =>
+                        throw compile_error(
+                            part.span,
+                            "this builtin method does not consume its receiver"
+                        );
+                    match method.action {
+                        .AppendFormat => {
+                            if !receiver_arity(method, arguments.length()) => throw compile_error(
+                                span,
+                                "String.append_format requires one interpolation argument"
+                            );
+                            let argument = ungrouped(input, arguments[0]);
+                            check_write_access(state, receiver, span)?;
+                            return match input.syntax.expressions[argument.index].kind {
+                                .Interpolation(parts) => {
+                                    let value = interpolation(
+                                        input,
+                                        parts,
+                                        .Present(receiver),
+                                        span,
+                                        &state
+                                    )?;
+                                    observe_member_fact(
+                                        &state,
+                                        part.span,
+                                        .BuiltinMethod(.Receiver(receiver_type, .Write))
+                                    )?;
+                                    value
+                                },
+                                _ => throw compile_error(
+                                    input.syntax.expressions[argument.index].span,
+                                    "String.append_format requires a direct interpolation"
+                                ),
+                            };
+                        },
+                        .Intrinsic(operation) => {
+                            let result = explicit_type(
+                                receiver_slot_type(
+                                    input,
+                                    method.result,
+                                    receiver_type,
+                                    element,
+                                    span
+                                )?,
+                                span
+                            )?;
+                            if !receiver_arity(method, arguments.length()) => throw compile_error(
+                                span,
+                                "method argument count does not match its contract"
+                            );
+                            // Bind the borrowed view before checking the key. The key
+                            // cannot invalidate an already selected range.
+                            let first = if method.use == .Range {
+                                let range = require_bound(
+                                    input.catalog.type_forms,
+                                    .Slice(element)
+                                )?;
+                                coerce(
+                                    input,
+                                    &state,
+                                    receiver,
+                                    .Type(range),
+                                    input.syntax.expressions[base.index].span
+                                )?
+                            } else { receiver };
+                            var operands: Vector<ValueID> = [first];
+
+                            for index in 0..arguments.length() {
+                                let argument = source_argument(input, arguments[index])?;
+                                if argument.access == .Write
+                                    || (argument.access == .Take
+                                        && !method.parameters[index].allows_take) =>
+                                    throw compile_error(
+                                        input.syntax.expressions[arguments[index].index].span,
+                                        if method.parameters[index].allows_take {
+                                            "this builtin method accepts Read or Take arguments"
+                                        } else { "this builtin method requires Read arguments" }
+                                    );
+                                let expected = receiver_slot_type(
+                                    input,
+                                    method.parameters[index].slot,
+                                    receiver_type,
+                                    element,
+                                    span
+                                )?;
+                                var value = ValueID {};
+                                match component(input, arguments[index], &state, expected)? {
+                                    .Missing(_) => continue,
+                                    .Found(slot) => { value = slot; },
+                                }
+                                if operation == .VectorRemove
+                                    && !integer(
+                                        model,
+                                        state.output.expressions[value.index].value_type
+                                    ) =>
+                                    throw compile_error(
+                                        input.syntax.expressions[arguments[index].index].span,
+                                        "Vector removal requires an integer index"
+                                    );
+                                require_resolved(
+                                    &state,
+                                    value,
+                                    input.syntax.expressions[arguments[index].index].span
+                                );
+
+                                if method.parameters[index].slot == .Query {
+                                    let argument_span = input.syntax.expressions[arguments[index].index].span;
+                                    let actual = state.output.expressions[value.index].value_type;
+                                    let comparison = binary_type(
+                                        model,
+                                        .Equal,
+                                        element,
+                                        actual,
+                                        argument_span
+                                    )?;
+                                    if !is_builtin(model, comparison, .Bool) => throw compile_error(
+                                        argument_span,
+                                        "sequence lookup requires equality with a bool result"
+                                    );
+                                }
+                                operands.push(value);
+                            }
+
+                            if operands.length() != arguments.length() + 1 =>
+                                throw ConstructionRequest::StaticBinding(input.module, span, []);
+                            if method.use == .Write => check_write_access(state, receiver, span)?;
+                            observe_intrinsic(
+                                input,
+                                state,
+                                {
+                                    name: part.span,
+                                    owner: .Receiver(
+                                        receiver_type,
+                                        if method.use == .Write { .Write } else { .Read }
+                                    ),
+                                    ...
+                                },
+                                operation,
+                                method.parameters,
+                                arguments,
+                                operands,
+                                result
+                            )?;
+                            if operation == .SequenceFirst || operation == .SequenceLast =>
+                                return sequence_projection(
+                                    input,
+                                    &state,
+                                    receiver,
+                                    if operation == .SequenceFirst { .First } else { .Last },
+                                    span
+                                )?;
+                            if operation == .SequenceLength && source_receiver.access == .Read {
+                                match metadata_length(
+                                    model,
+                                    &state,
+                                    receiver,
+                                    receiver_begin,
+                                    result
+                                ) {
+                                    .Found(count) => return count,
+                                    .Missing => {},
+                                }
+                            }
+                            return append_value(
+                                &state,
+                                .Intrinsic(operation, &&operands),
+                                result,
+                                span,
+                                {}
+                            );
+                        },
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    assert(false, "method checking requires a parsed method call");
+}

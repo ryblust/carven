@@ -1,0 +1,314 @@
+import .canonical using { IntegerInfo, Type, integer_info }
+import .forms using {
+    type_form_view,
+    failure_terms,
+    failure_term_count,
+    failure_term,
+    ArrayExtent,
+    ExtentSource,
+    ExtentEnvironment,
+    TypeForms,
+    TypeFormView,
+    TypeRef,
+}
+import evaluation.value.storage using { ObjectID, ValueView, value_row }
+import frontend.parsing.tree using { ExprID, Expression }
+import semantic.body.integer using parse_integer;
+import semantic.constant.roots using StaticRootView;
+import semantic.program.catalog using CatalogView;
+import semantic.program.inputs using { read_root, read_value }
+import semantic.program.model using { CallableID, StaticEnvironment, StaticValues }
+import source.text using CompileError;
+import std::collections using { HashSet, Lookup }
+
+// A literal is part of the type or projection itself. Leave expressions and
+// invalid literals to the evaluator for dependency tracking and diagnostics.
+const fn bound_extent(expressions: [Expression], module: usize, expression: ExprID) -> ArrayExtent {
+    let source = ArrayExtent::Source({
+        module: module,
+        expression: expression
+    });
+    var id = expression;
+    while {
+        let node = expressions[id.index];
+        match node.kind {
+            .Group(inner) => { id = inner; },
+            .Integer(text) => {
+                return try {
+                    let literal = parse_integer(text, .I32, node.span)?;
+                    match integer_extent(integer_info(literal.kind), literal.bits) {
+                        .Value(count) => ArrayExtent::Known(count),
+                        _ => source,
+                    }
+                } catch {
+                    CompileError(_) => source,
+                };
+            },
+            _ => return source,
+        }
+    }
+}
+
+enum ExtentValue {
+    Value(usize),
+    Noninteger,
+    Negative,
+    Overflow,
+}
+
+const fn read_extent(types: [Type], objects: ValueView, value: ObjectID) -> ExtentValue {
+    let info = match types[value_row(objects, value.index)[0].value_type.index].kind {
+        .Builtin(kind) => integer_info(kind),
+        _ => integer_info(.Void),
+    };
+    if info.width == 0 => return .Noninteger;
+    let bits = match value_row(objects, value.index)[0].kind {
+        .Integer(bits) => bits,
+        _ => {
+            assert(false, "an integer value has integer storage");
+        },
+    };
+    return integer_extent(info, bits);
+}
+
+const fn integer_extent(info: IntegerInfo, bits: u64) -> ExtentValue {
+    if info.signed && (bits & (1u64 << ((info.width - 1) as u64))) != 0 => return .Negative;
+    let count = bits as usize;
+    return if count as u64 == bits { .Value(count) } else { .Overflow };
+}
+
+// Only original source callables have a declaration position shared between
+// fresh catalogs. The collector separately excludes generic and static recipes.
+const fn extent_owner(
+    catalog: CatalogView,
+    source: usize,
+    environment: StaticEnvironment
+) -> Lookup<(ExtentEnvironment, u32, usize)> {
+    var kind: ExtentEnvironment = .Signature;
+    var callable = CallableID {};
+    match environment {
+        .Module => return .Found((.Module, 0u32, 0usize)),
+        .Test(_) => return .Missing,
+        .Callable(id) => { callable = id; },
+        .Instance(id) => {
+            kind = .Body;
+            callable = catalog.functions[id.index].callable;
+        },
+    }
+    if catalog.function_sources.is_empty() => return .Missing;
+    let first = catalog.function_sources.first().callable.index;
+    if callable.index < first || callable.index - first >= catalog.function_sources.length() =>
+        return .Missing;
+    let recipe = catalog.function_sources[callable.index - first];
+    let declaration = catalog.callables[callable.index].definition;
+    return match catalog.declarations[declaration.index].origin {
+        .Source(site) if site.source == source && recipe.callable.index == callable.index =>
+            .Found((kind, site.name_span.start, recipe.declaration)),
+        _ => .Missing,
+    };
+}
+
+enum CompletedExtent {
+    Unknown,
+    Known(usize),
+}
+
+private const fn completed_source_extent(
+    roots: StaticRootView,
+    values: StaticValues,
+    extent: ExtentSource
+) -> CompletedExtent {
+    let found = read_root(
+        roots,
+        values,
+        {
+            environment: .Module,
+            site: .Expression({
+                source: extent.module,
+                initializer: extent.expression,
+                annotation: .Inferred
+            }),
+            expansion: [],
+        },
+        .TypeDependency,
+        .Observe
+    );
+    match found {
+        .Missing => return .Unknown,
+        .Found(root) => {
+            match read_value(values, root, .TypeDependency, .Observe) {
+                .Found(object) => { match value_row(values.objects, object.index)[0].kind {
+                        .Integer(bits) => return .Known(bits as usize),
+                        _ => {},
+                    } },
+                .Missing => {},
+            }
+        },
+    }
+    return .Unknown;
+}
+
+const fn completed_extent(
+    roots: StaticRootView,
+    values: StaticValues,
+    extent: ArrayExtent
+) -> CompletedExtent =>
+    match extent {
+        .Known(value) => .Known(value),
+        .Source(source) => completed_source_extent(roots, values, source),
+    };
+
+private const fn source_position(sources: [ExtentSource], source: ExtentSource) -> usize {
+    var first = 0usize;
+    var last = sources.length();
+    while first < last {
+        let middle = first + (last - first) / 2;
+        let prior = sources[middle];
+        if prior.module < source.module
+            || (prior.module == source.module && prior.expression.index < source.expression.index)
+        {
+            first = middle + 1;
+        } else {
+            last = middle;
+        }
+    }
+    return first;
+}
+
+const fn declared_extent(forms: TypeFormView, source: ExtentSource) -> bool {
+    let position = source_position(forms.declared_extents, source);
+    return position < forms.declared_extents.length()
+        && forms.declared_extents[position].module == source.module
+        && forms.declared_extents[position].expression.index == source.expression.index;
+}
+
+private const fn declare_source(&forms: TypeForms, source: ExtentSource) {
+    let position = source_position(forms.declared_extents, source);
+    if position < forms.declared_extents.length()
+        && forms.declared_extents[position].module == source.module
+        && forms.declared_extents[position].expression.index == source.expression.index =>
+        return;
+    forms.declared_extents.push(source);
+    var index = forms.declared_extents.length() - 1;
+    while index > position {
+        forms.declared_extents[index] = forms.declared_extents[index - 1];
+        index -= 1;
+    }
+    forms.declared_extents[position] = source;
+}
+
+private enum ExtentWork {
+    Type(TypeRef),
+    Extent(ExtentSource),
+}
+
+// The same declaration walk supplies provenance and the order of evaluation.
+// Visit children in source order, and an array's element before its own extent.
+const fn declare_extents(&forms: TypeForms, definition: usize) {
+    var children: Vector<TypeRef> = [];
+    match forms.definitions[definition].body {
+        .Record(_, fields) => {
+            for field in fields {
+                children.push(forms.uses[field.type.index].type);
+            }
+        },
+        .Enum(enumeration) => {
+            match enumeration.profile {
+                .Numeric(use) => children.push(forms.uses[use.index].type),
+                .Payload => {},
+            }
+            for item in enumeration.cases {
+                for use in item.payload {
+                    children.push(forms.uses[use.index].type);
+                }
+            }
+        },
+        .Unbound(_) => {},
+    }
+    var visited = HashSet<usize>::new();
+    var pending: Vector<ExtentWork> = [];
+    var extents: Vector<ExtentSource> = [];
+    while !children.is_empty() || !pending.is_empty() {
+        while !children.is_empty() {
+            pending.push(.Type(children.pop()));
+        }
+        match pending.pop() {
+            .Extent(source) => {
+                declare_source(&forms, source);
+                extents.push(source);
+            },
+            .Type(.Concrete(_)) => {},
+            .Type(.Bound(id)) => {
+                let key = id.index;
+                if !visited.insert(&&key) => continue;
+                match forms.nodes[id.index].kind {
+                    .Array(child, extent) => {
+                        match extent {
+                            .Source(source) => pending.push(.Extent(source)),
+                            .Known(_) => {},
+                        }
+                        children.push(child);
+                    },
+                    .Pointer(child, _) | .Slice(child) => children.push(child),
+                    .Tuple(elements) => children.append(elements),
+                    .Callable(signature) => {
+                        for parameter in signature.parameters {
+                            children.push(parameter.value_type);
+                        }
+                        children.push(signature.result);
+                        let terms = failure_terms(type_form_view(forms), signature.failures);
+                        for index in 0..failure_term_count(terms) {
+                            let term = failure_term(terms, index);
+                            match term.atom {
+                                .Type(child) => children.push(child),
+                                _ => {},
+                            }
+                            children.append(term.excluded);
+                        }
+                    },
+                    .Cpp(name) => {
+                        for part in name.parts {
+                            children.append(part.arguments);
+                        }
+                    },
+                    .CppQuery(query) => {
+                        match query.operation {
+                            .Name(name) | .Call(name) | .Construct(name) => {
+                                for part in name.parts {
+                                    children.append(part.arguments);
+                                }
+                            },
+                            .Invoke | .Index | .Member(_) | .Method(_) => {},
+                        }
+                        for operand in query.operands {
+                            children.push(operand.value_type);
+                        }
+                    },
+                    .Apply(application) => {
+                        for argument in application.arguments {
+                            match argument {
+                                .Type(child) => children.push(child),
+                                .Failures(reference) => {
+                                    let failure_view = failure_terms(
+                                        type_form_view(forms),
+                                        reference
+                                    );
+                                    for term_index in 0..failure_term_count(failure_view) {
+                                        let term = failure_term(failure_view, term_index);
+                                        match term.atom {
+                                            .Type(child) => children.push(child),
+                                            _ => {},
+                                        }
+                                        children.append(term.excluded);
+                                    }
+                                },
+                            }
+                        }
+                    },
+                    .Parameter(_) => {},
+                }
+            },
+        }
+    }
+    forms.definitions[definition].extents = &&extents;
+}

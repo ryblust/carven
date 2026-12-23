@@ -1,0 +1,73 @@
+import .analysis using analyze_project;
+import .report using { CompilationFailure, compilation_failure, require_entry }
+import evaluation.execution.entry using { TestProgress, execute, execute_tests }
+import evaluation.native.model using ExecutionInput;
+import output.capture using CapturedOutput;
+import project.model using Compilation;
+import semantic.program.model using AnalysisFailure;
+import semantic.program.product using Analysis;
+import std::compiler.timing using { begin_phase, end_phase }
+
+const fn test_project(
+    project: Compilation,
+    input: ExecutionInput
+) -> (CapturedOutput, usize, usize) throw CompilationFailure {
+    var progress = TestProgress {};
+    let output = run_tests(project, input, &progress)?;
+    return (&&output, progress.checked, progress.passed);
+}
+
+const fn run_tests(
+    project: Compilation,
+    input: ExecutionInput,
+    &progress: TestProgress
+) -> CapturedOutput throw CompilationFailure {
+    var analysis = analyze_project(project, input, .Tests)?;
+    if input.live_output => analysis.output.publish();
+    try {
+        begin_phase("Execution");
+        let runtime = execute_tests(analysis.program, input, &progress)?;
+        end_phase("Execution");
+        var output = (&&analysis).output;
+        output.append(runtime);
+        return output;
+    } catch {
+        AnalysisFailure(failure) => {
+            end_phase("Execution");
+            throw compilation_failure(project, failure, analysis.output);
+        },
+    }
+}
+
+const fn interpret_project(
+    project: Compilation,
+    arguments: [String],
+    input: ExecutionInput
+) -> CapturedOutput throw CompilationFailure {
+    let analysis = analyze_project(project, input, .Production)?;
+    require_entry(project, analysis)?;
+    return execute_project(project, arguments, input, &&analysis)?;
+}
+
+const fn execute_project(
+    project: Compilation,
+    arguments: [String],
+    input: ExecutionInput,
+    &&analysis: Analysis
+) -> CapturedOutput throw CompilationFailure {
+    var analysis = &&analysis;
+    if input.live_output => analysis.output.publish();
+    try {
+        begin_phase("Execution");
+        let result = execute(analysis.program, arguments, input)?;
+        end_phase("Execution");
+        var output = (&&analysis).output;
+        output.append(result.output);
+        return output;
+    } catch {
+        AnalysisFailure(failure) => {
+            end_phase("Execution");
+            throw compilation_failure(project, failure, analysis.output);
+        },
+    }
+}

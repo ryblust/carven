@@ -1,0 +1,132 @@
+import .model using ObservationState;
+import frontend.parsing.tree using SyntaxTypeID;
+import project.model using ParsedModule;
+import semantic.callable.contracts using definition_source;
+import semantic.program.catalog using { Catalog, CatalogView, FunctionSource, catalog_view }
+import semantic.program.inputs using ReadPort;
+import semantic.program.model using AnalysisError;
+import semantic.type.binding using bind_observed_signatures;
+import semantic.type.forms using { Proof, TypeRef }
+import semantic.type.graph using type_ref;
+import semantic.type.query using { prove_same_type, type_model }
+import source.text using Span;
+import std::collections using { HashMap, HashSet, Lookup }
+
+struct FailureSite {
+    path: String,
+    span: Span,
+}
+
+private const fn key(site: FailureSite) -> (String, u32, u32) =>
+    (site.path, site.span.start, site.span.end);
+
+struct FailureComparisons {
+    pairs: Vector<(FailureSite, FailureSite)>,
+    answers: Vector<bool>,
+}
+
+private const fn bound_failure(
+    catalog: CatalogView,
+    site: ptr<Lookup<(usize, SyntaxTypeID)>>
+) -> Lookup<TypeRef> {
+    if site == nullptr => return .Missing;
+    return match *site {
+        .Found((module, member)) => match catalog.scopes[module].type_expressions[member.index] {
+            .Bound(id) => .Found(type_ref(catalog.type_forms, id)),
+            _ => .Missing,
+        },
+        .Missing => .Missing,
+    };
+}
+
+// Compare complete explicit failure sites in one binding graph. A failure-set
+// parameter has no single payload. Never resolve it from its spelling.
+const fn compare_failure_sites(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    remaining: usize,
+    &query: FailureComparisons
+) -> ObservationState throw AnalysisError {
+    if query.pairs.length() > remaining => return .Limited;
+    var work = remaining - query.pairs.length();
+    var paths = HashSet<String>::new();
+    var requested = HashMap<(String, u32, u32), Lookup<(usize, SyntaxTypeID)>>::new();
+    for (left, right) in query.pairs {
+        requested.insert(key(left), .Missing);
+        requested.insert(key(right), .Missing);
+        let a = left.path;
+        let b = right.path;
+        paths.insert(&&a);
+        paths.insert(&&b);
+    }
+
+    // Complete heads register source callables in module and syntax order.
+    // Verify that mapping for each selected signature before using its slot.
+    var selected: Vector<FunctionSource> = [];
+    var next = 0usize;
+    var missing = requested.length();
+    for module in 0..modules.length() {
+        let first = next;
+        let syntax = addressof(modules[module].syntax);
+        next += syntax->functions.length();
+        if !paths.contains(modules[module].source.path) => continue;
+        if syntax->functions.length() > work => return .Limited;
+        work -= syntax->functions.length();
+        for index in 0..syntax->functions.length() {
+            match syntax->functions[index].failures {
+                .Inferred => {},
+                .Explicit(members) => {
+                    if members.length() > work => return .Limited;
+                    work -= members.length();
+                    var needed = false;
+                    for member in members {
+                        let span = syntax->types[member.index].span;
+                        let slot = requested.find_mut(
+                            (modules[module].source.path, span.start, span.end)
+                        );
+                        if slot == nullptr => continue;
+                        match *slot {
+                            .Found(_) => return .Partial,
+                            .Missing => { *slot = .Found((module, member)); },
+                        }
+                        --missing;
+                        needed = true;
+                    }
+                    if !needed => continue;
+                    if work == 0 => return .Limited;
+                    --work;
+                    if first + index >= catalog.function_sources.length() => return .Partial;
+                    let source = catalog.function_sources[first + index];
+                    let owner = catalog.callables[source.callable.index].definition;
+                    if source.declaration != index
+                        || definition_source(catalog.output.declarations, owner).source != module =>
+                        return .Partial;
+                    selected.push(&&source);
+                },
+            }
+        }
+    }
+    if missing != 0 => return .Partial;
+    bind_observed_signatures(modules, &catalog, selected)?;
+    let view = catalog_view(catalog);
+    let model = type_model(
+        view,
+        {
+            inputs: ReadPort::none(),
+            ...
+        }
+    );
+    var answers = Vector<bool>::with_capacity(query.pairs.length());
+    for (left, right) in query.pairs {
+        let first = bound_failure(view, requested.find(key(left)));
+        let second = bound_failure(view, requested.find(key(right)));
+        let proof = match (first, second) {
+            (.Found(a), .Found(b)) => prove_same_type(model, a, b),
+            _ => Proof::Pending,
+        };
+        if proof == .Pending => return .Partial;
+        answers.push(proof == .Yes);
+    }
+    query.answers = &&answers;
+    return .Complete;
+}

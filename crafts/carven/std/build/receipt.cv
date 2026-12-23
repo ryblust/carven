@@ -1,0 +1,292 @@
+import .fingerprint using {
+    MetadataFrameError,
+    Signatures,
+    Stamp,
+    append_part,
+    metadata_key,
+    read_part,
+    signature_key,
+}
+import std::ascii using is_digit;
+import std::collections using { HashMap, HashSet, Lookup }
+import std::compiler using PrecompiledHeader;
+import std::fs using { FileError, canonical, files, join, signature, write_text_atomic }
+import std::process using { ProcessError, executable, image_identity }
+import std::compiler.installation using {
+    ToolchainLayoutError,
+    compiler,
+    installation_identity,
+    root
+}
+import std::utf using starts_with;
+
+private const prefix = "carven-native-link-v4\n";
+private const old_prefix = "carven-native-link-v3\n";
+
+// Only fields used before the ordinary manifest decoder may live here. A
+// successful link record binds the recipe to the exact accepted manifest.
+struct Recipe {
+    manifest: String,
+    includes: Vector<String>,
+    pch: Lookup<PrecompiledHeader>,
+}
+
+private const fn list(values: [String]) -> String {
+    var result = String {};
+    for value in values {
+        append_part(&result, value);
+    }
+    return result;
+}
+
+private const fn parse_list(text: str) -> Vector<String> throw MetadataFrameError {
+    var values: Vector<String> = [];
+    var offset = 0usize;
+    while offset < text.byte_length() {
+        let value = read_part(text, &offset)?;
+        if value.is_empty() => throw MetadataFrameError {};
+        values.push(value);
+    }
+    return values;
+}
+
+private const fn recipe_text(recipe: Recipe) -> String {
+    var data = String {};
+    append_part(&data, recipe.manifest);
+    append_part(&data, list(recipe.includes));
+    var pch = String {};
+    match recipe.pch {
+        .Missing => {},
+        .Found(hint) => {
+            append_part(&pch, hint.header);
+            append_part(&pch, list(hint.units.values()));
+            append_part(&pch, list(hint.sdk_includes));
+            if hint.explicit_includes => append_part(&pch, "explicit");
+        },
+    }
+    append_part(&data, pch);
+    return data;
+}
+
+// Reuse the native preparation on a decoded fallback only when the old
+// recipe still describes the exact freshly decoded native inputs.
+const fn same_recipe(left: Recipe, right: Recipe) -> bool =>
+    recipe_text(left) == recipe_text(right);
+
+private const fn parse_pch(text: str) -> Lookup<PrecompiledHeader> throw MetadataFrameError {
+    if text.is_empty() => return .Missing;
+    var offset = 0usize;
+    let header = read_part(text, &offset)?;
+    let paths = parse_list(read_part(text, &offset)?)?;
+    let sdk = parse_list(read_part(text, &offset)?)?;
+    let explicit_includes = offset < text.byte_length();
+    if explicit_includes && read_part(text, &offset)? != "explicit" => throw MetadataFrameError {};
+    if header.is_empty() || paths.is_empty() || offset != text.byte_length() =>
+        throw MetadataFrameError {};
+    var units = HashSet<String>::with_capacity(paths.length());
+    for path in paths {
+        let owned = path;
+        if !units.insert(&&owned) => throw MetadataFrameError {};
+    }
+    return .Found({
+        header: header,
+        units: units,
+        sdk_includes: sdk,
+        explicit_includes: explicit_includes,
+    });
+}
+
+const fn read_recipe(data: str, manifest: str) -> Lookup<Recipe> {
+    if manifest.is_empty() || !starts_with(data, prefix) => return .Missing;
+    try {
+        var offset = prefix.byte_length();
+        if read_part(data, &offset)?.is_empty() || read_part(data, &offset)?.is_empty() =>
+            return .Missing;
+        let recipe = read_part(data, &offset)?;
+        if recipe.is_empty() => return .Missing;
+        offset = 0;
+        if read_part(recipe, &offset)? != manifest => return .Missing;
+        let includes = parse_list(read_part(recipe, &offset)?)?;
+        let pch = parse_pch(read_part(recipe, &offset)?)?;
+        if includes.is_empty() || offset != recipe.byte_length() => return .Missing;
+        return .Found({
+            manifest: manifest,
+            includes: includes,
+            pch: pch
+        });
+    } catch {
+        MetadataFrameError(_) => return .Missing,
+    }
+}
+
+class Receipt {
+    enabled: bool,
+    entries: HashMap<String, Stamp>,
+
+    const fn new(enabled: bool) -> Receipt => {
+        enabled: enabled,
+        entries: HashMap<String, Stamp>::new()
+    };
+
+    const fn active(self) -> bool => self.enabled;
+
+    private const fn record(&self, path: String, stamp: Stamp) {
+        if stamp.framed.is_empty() || stamp.canonical_path.is_empty() {
+            self.enabled = false;
+            return;
+        }
+        let old = self.entries.find(path);
+        if old == nullptr {
+            let key = path;
+            let value = stamp;
+            self.entries.insert(&&key, &&value);
+        } else if old->framed != stamp.framed || old->canonical_path != stamp.canonical_path {
+            self.enabled = false;
+        }
+    }
+
+    // A hit must have signed every action path. For rebuilt inputs, only
+    // compare a prior stamp when the old validation actually observed it.
+    const fn select(&self, observed: Signatures, paths: [String], complete: bool) {
+        if !self.enabled => return;
+        for path in paths {
+            let stamp = observed.find(path);
+            if stamp == nullptr {
+                if complete {
+                    self.enabled = false;
+                    return;
+                }
+                continue;
+            }
+            self.record(path, *stamp);
+            if !self.enabled => return;
+        }
+    }
+
+    const fn absorb(&self, observed: Signatures) {
+        if !self.enabled => return;
+        for entry in observed.entries() {
+            self.record(entry.key, entry.value);
+            if !self.enabled => return;
+        }
+    }
+
+    const fn publish(
+        self,
+        state: str,
+        key: str,
+        link: str,
+        objects: [String],
+        recipe: Lookup<Recipe>
+    ) {
+        if !self.enabled || self.entries.is_empty() || objects.is_empty() || link.is_empty() =>
+            return;
+        var names = String {};
+        for object in objects {
+            if !self.entries.contains(object) => return;
+            append_part(&names, object);
+        }
+        var data: String = prefix;
+        append_part(&data, link);
+        append_part(&data, key);
+        let serialized = match recipe {
+            .Missing => String {},
+            .Found(value) => recipe_text(value),
+        };
+        append_part(&data, serialized);
+        append_part(&data, names);
+        append_part(&data, f"{self.entries.length()}");
+        for entry in self.entries.entries() {
+            data.append(entry.value.framed);
+            append_part(&data, entry.value.canonical_path);
+        }
+        try {
+            write_text_atomic(state, data)?;
+        } catch {
+            FileError(_) => {},
+        }
+    }
+}
+
+// The ordinary linker can still validate the exact old key after a receipt miss.
+const fn link_record(text: str) -> String {
+    if !starts_with(text, prefix) && !starts_with(text, old_prefix) => return text;
+    let header = if starts_with(text, prefix) { prefix } else { old_prefix };
+    return try {
+        var offset = header.byte_length();
+        read_part(text, &offset)?
+    } catch {
+        MetadataFrameError(_) => String {}
+    };
+}
+
+struct Validated {
+    link: String,
+    objects: Vector<String>,
+}
+
+const fn validate(data: str, key: str) -> Validated {
+    if key.is_empty() => return { ... };
+    if !starts_with(data, prefix) => return { ... };
+    try {
+        var offset = prefix.byte_length();
+        let link = read_part(data, &offset)?;
+        if link.is_empty() || read_part(data, &offset)? != key => return { ... };
+        read_part(data, &offset)?;
+        let names = read_part(data, &offset)?;
+        var name_offset = 0usize;
+        var objects: Vector<String> = [];
+        while name_offset < names.byte_length() {
+            objects.push(read_part(names, &name_offset)?);
+        }
+        let count = read_part(data, &offset)?;
+        if objects.is_empty() || count.is_empty() || count.byte_length() > 10 => return { ... };
+        var remaining = 0u64;
+        for byte in count.bytes {
+            if !is_digit(byte) => return { ... };
+            remaining = remaining * 10 + (byte - 0x30) as u64;
+        }
+        if remaining == 0 => return { ... };
+        while remaining > 0 {
+            let path = read_part(data, &offset)?;
+            let stamp = read_part(data, &offset)?;
+            let identity = read_part(data, &offset)?;
+            if stamp.is_empty() || signature(path)? != stamp => return { ... };
+            if canonical(path)? != identity => return { ... };
+            remaining -= 1;
+        }
+        if offset != data.byte_length() => return { ... };
+        return {
+            link: link,
+            objects: &&objects
+        };
+    } catch {
+        MetadataFrameError(_) | FileError(_) => { return { ... }; },
+    }
+}
+
+// Bind the loaded image and SDK to the record. A sealed installation has one
+// bundle identity; editable development resources retain per-file validation.
+// Both resource trees must stay stable for the duration of the build.
+const fn builder_key() -> String {
+    try {
+        var image = image_identity();
+        if image.is_empty() => return String {};
+        let producer = compiler()?;
+        if producer != canonical(executable()?)? {
+            image = signature_key([producer], [image]);
+            if image.is_empty() => return String {};
+        }
+        let sdk = root(producer)?;
+        let installed = installation_identity(sdk)?;
+        if !installed.is_empty() => return metadata_key([sdk, image, installed]);
+        let sources = files({
+            root: join(sdk, "crafts/carven/std"),
+            recursive: true,
+            excluded_root: "",
+        })?;
+        return signature_key(sources, [sdk, image]);
+    } catch {
+        FileError(_) | ProcessError(_) | ToolchainLayoutError(_) => { return String {}; },
+    }
+}

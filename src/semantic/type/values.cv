@@ -1,0 +1,48 @@
+import .obligations using { ApplicationObligations, validate_source_failures }
+import project.model using ParsedModule;
+import semantic.body.context using body_state;
+import semantic.constant.initialization using module_type_input;
+import semantic.constant.request using check_extent;
+import semantic.program.catalog using { Catalog, catalog_view }
+import semantic.program.model using {
+    AnalysisError,
+    ConstructionRequest,
+    LexicalOwner,
+    StaticValues,
+}
+import source.text using CompileError;
+
+// Nominal source uses have declaration scope. Body-local annotations retain
+// their own scope through check_annotation instead.
+const fn complete_nominal_values(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    values: StaticValues,
+    &obligations: ApplicationObligations
+) -> void throw AnalysisError + ConstructionRequest {
+    for definition in catalog.output.type_forms.definitions {
+        let lexical: LexicalOwner = match definition.body {
+            .Record(.Class, _) => .Class(definition.declaration),
+            .Unbound(_) => {
+                assert(false, "nominal value completion follows source type binding");
+            },
+            _ => .Module,
+        };
+        for source in definition.extents {
+            var input = module_type_input(modules, catalog_view(catalog), source.module, values);
+            input.lexical = lexical;
+            var state = body_state(true);
+            try {
+                check_extent(input, source.expression, &state)?;
+            } catch {
+                CompileError(error) => throw AnalysisError {
+                    module: source.module,
+                    error: error
+                },
+            }
+        }
+    }
+    obligations.prepare(&catalog);
+    validate_source_failures(catalog_view(catalog), values)?;
+    obligations.check(catalog_view(catalog), values)?;
+}

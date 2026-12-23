@@ -8,12 +8,10 @@
 #include <climits>
 #include <memory>
 #include <utility>
-#include <vector>
 
 #if !defined(_WIN32)
 #include <cerrno>
 #include <fcntl.h>
-#include <poll.h>
 #include <unistd.h>
 #if !defined(MSG_NOSIGNAL) && !defined(SO_NOSIGPIPE)
 #error "The TCP adapter requires per-send or per-socket SIGPIPE suppression"
@@ -251,6 +249,8 @@ auto Network::Awaiter::suspend() noexcept -> bool {
         finish(std::move(*ready));
         return false;
     }
+    // A new head invalidates any outstanding wait snapshot.
+    connection.network.descriptors.clear();
     next = connection.network.first;
     connection.network.first = this;
     return true;
@@ -268,31 +268,36 @@ auto Network::Awaiter::await_resume() noexcept -> Completion {
 }
 
 auto Network::poll(async::Driver& driver) noexcept -> void {
+    // Consume one wait snapshot. A host may also drive poll directly, in
+    // which case each pending operation must still be able to make progress.
+    auto descriptor = descriptors.begin();
     auto** link = &first;
     while (*link != nullptr) {
         auto* request = *link;
-        auto ready = request->continuation.cancel_requested()
-            ? std::optional(Completion::cancelled())
-            : request->completion ? std::optional(std::move(*request->completion))
-                                  : request->attempt();
-        if (!ready) {
+        const auto signalled = descriptors.empty() || (descriptor++)->revents != 0;
+        if (request->continuation.cancel_requested()) {
+            request->finish(Completion::cancelled());
+        } else if (signalled && !request->completion) {
+            if (auto ready = request->attempt()) {
+                request->finish(std::move(*ready));
+            }
+        }
+        if (!request->completion) {
             link = &request->next;
             continue;
         }
         *link = request->next;
         request->next = nullptr;
-        request->finish(std::move(*ready));
         request->continuation.enqueue(driver);
     }
+    descriptors.clear();
 }
 
-auto Network::wait_ready(std::optional<std::int64_t> deadline) noexcept -> void {
-    // Poll readiness only; completion is delivered by poll on the driver thread.
-#if defined(_WIN32)
-    auto descriptors = std::vector<WSAPOLLFD>();
-#else
-    auto descriptors = std::vector<pollfd>();
-#endif
+auto Network::wait(std::optional<std::int64_t> deadline) noexcept -> bool {
+    if (first == nullptr) {
+        return false;
+    }
+    descriptors.clear();
     for (const auto* request = first; request != nullptr; request = request->next) {
         descriptors.push_back(
             {.fd = request->connection.socket,
@@ -309,26 +314,18 @@ auto Network::wait_ready(std::optional<std::int64_t> deadline) noexcept -> void 
         const auto result = ::poll(descriptors.data(), descriptors.size(), timeout);
 #endif
         if (result >= 0) {
-            return;
+            return true;
         }
-        if (!interrupted(socket_error())) {
-            const auto code = socket_error();
+        const auto code = socket_error();
+        if (!interrupted(code)) {
             for (auto* request = first; request != nullptr; request = request->next) {
-                request->completion.emplace(
+                request->finish(
                     Completion::failure(Error {.kind = ErrorKind::System, .code = code})
                 );
             }
-            return;
+            return true;
         }
     }
-}
-
-auto Network::wait(std::optional<std::int64_t> deadline) noexcept -> bool {
-    if (first == nullptr) {
-        return false;
-    }
-    wait_ready(deadline);
-    return true;
 }
 
 auto WriteResult::take_bytes() noexcept -> runtime::Vector<std::uint8_t> {
@@ -339,7 +336,7 @@ auto ReadResult::take_bytes() noexcept -> runtime::Vector<std::uint8_t> {
     return std::move(bytes);
 }
 
-auto read(const View& view, std::size_t limit) noexcept -> async::AsyncOperation<ReadResult> {
+auto read(View view, std::size_t limit) noexcept -> async::AsyncOperation<ReadResult> {
     assert(limit > 0);
     using Completion = async::Completion<ReadResult>;
     if (view.connection == nullptr) {
@@ -367,7 +364,7 @@ auto read(const View& view, std::size_t limit) noexcept -> async::AsyncOperation
     }
     const auto count = result.success_if()->value;
     auto bytes = runtime::Vector<std::uint8_t>::from_slice(
-        runtime::Slice<std::uint8_t>(std::span<const std::uint8_t>(buffer.get(), count))
+        runtime::Slice<std::uint8_t>(buffer.get(), count)
     );
     co_return Completion::success_from([&]() noexcept {
         return ReadResult {.bytes = std::move(bytes), .error = 0, .code = 0, .end = count == 0};
@@ -377,7 +374,7 @@ auto read(const View& view, std::size_t limit) noexcept -> async::AsyncOperation
 namespace {
 
 auto write_buffer(
-    const View& view,
+    View view,
     runtime::Vector<std::uint8_t> bytes,
     std::size_t offset,
     bool all
@@ -416,12 +413,12 @@ auto write_buffer(
 
 } // namespace
 
-auto write(const View& view, runtime::Vector<std::uint8_t> bytes, std::size_t offset) noexcept
+auto write(View view, runtime::Vector<std::uint8_t> bytes, std::size_t offset) noexcept
     -> async::AsyncOperation<WriteResult> {
     return write_buffer(view, std::move(bytes), offset, false);
 }
 
-auto write_all(const View& view, runtime::Vector<std::uint8_t> bytes) noexcept
+auto write_all(View view, runtime::Vector<std::uint8_t> bytes) noexcept
     -> async::AsyncOperation<WriteResult> {
     return write_buffer(view, std::move(bytes), 0, true);
 }

@@ -1,0 +1,104 @@
+import .support using { BenchmarkError, executable, launch }
+import std::ascii using { is_digit, is_whitespace }
+import std::fs using { FileError, files, join, read_text, write_text }
+import std::json using { JSONValue, JSONValueError }
+import std::process using { ProcessError, find_executable }
+import std::utf using { contains, starts_with, trim_ascii }
+
+private const fn fragment(text: str, start: usize, end: usize) -> str =>
+    str::from_utf8_unchecked(text.bytes.slice(start, end));
+
+fn optional_tool(name: str) -> String =>
+    try {
+        find_executable(name)?
+    } catch {
+        ProcessError(_) => "",
+    };
+
+fn command(program: str, args: [String], directory: str, log: str) throw BenchmarkError {
+    let code = launch(
+        program,
+        args,
+        {
+            directory: directory,
+            stdout: log,
+            stderr: log
+        }
+    )?;
+    if code != 0 => throw .Failed(f"'{program}' exited with status {code}. See {log}");
+}
+
+fn capture(
+    program: str,
+    args: [String],
+    directory: str,
+    log: str
+) -> String throw BenchmarkError + FileError {
+    command(program, args, directory, log)?;
+    return trim_ascii(read_text(log)?);
+}
+
+class Digests {
+    program: String,
+    arguments: Vector<String>,
+    output: String,
+
+    fn new(directory: str) -> Digests throw BenchmarkError + FileError {
+        let native = optional_tool("sha256sum");
+        if !native.is_empty() => return {
+            program: native,
+            arguments: ["--"],
+            output: join(directory, "sha256.log"),
+        };
+        return {
+            program: executable("shasum")?,
+            arguments: ["-a", "256", "--"],
+            output: join(directory, "sha256.log"),
+        };
+    }
+
+    fn sha(self, path: str) -> String throw BenchmarkError + FileError {
+        var arguments = self.arguments;
+        arguments.push(path);
+        let output = capture(self.program, arguments, "", self.output)?;
+        let start = if starts_with(output, "\\") { 1usize } else { 0usize };
+        if output.byte_length() <= start + 64 || !is_whitespace(output.bytes[start + 64]) =>
+            throw BenchmarkError::Failed(f"invalid SHA-256 result for '{path}'");
+        let digest = output.bytes.slice(start, start + 64);
+        for byte in digest {
+            if !is_digit(byte) && !(byte >= 0x61 && byte <= 0x66) =>
+                throw BenchmarkError::Failed(f"invalid SHA-256 result for '{path}'");
+        }
+        return str::from_utf8_unchecked(digest);
+    }
+
+    fn tree(self, directory: str) -> String throw BenchmarkError + FileError {
+        var inventory = String {};
+        for path in files({
+            root: directory,
+            recursive: true,
+            ...
+        })? {
+            let relative = fragment(path, directory.byte_length() + 1, path.byte_length());
+            if starts_with(relative, ".git/") || contains(relative, "/.git/") => continue;
+            let checksum = self.sha(path)?;
+            inventory.append_format(f"{relative}:{checksum}\n");
+        }
+        let manifest = f"{self.output}.inventory";
+        write_text(manifest, inventory)?;
+        return self.sha(manifest)?;
+    }
+
+    fn identity(
+        self,
+        path: str,
+        args: [String],
+        log: str
+    ) -> JSONValue throw BenchmarkError + FileError + JSONValueError {
+        var result = JSONValue::object();
+        result.set("path", JSONValue::string(path))?;
+        result.set("version", JSONValue::string(capture(path, args, "", log)?))?;
+        result.set("sha256", JSONValue::string(self.sha(path)?))?;
+        return result;
+    }
+}

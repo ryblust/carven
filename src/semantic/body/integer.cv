@@ -1,0 +1,151 @@
+import evaluation.value.real using { real32_bits, real_bits }
+import semantic.type.canonical using {
+    BuiltinType,
+    IntegerInfo,
+    builtin_name,
+    builtin_types,
+    integer_info
+}
+import source.text using { CompileError, Span, compile_error }
+import std::ascii using hex_value;
+import std::utf using ends_with;
+
+struct IntegerLiteral {
+    bits: u64,
+    kind: BuiltinType,
+}
+
+struct DurationUnit {
+    suffix_bytes: usize,
+    scale: u64,
+}
+
+const fn duration_unit(text: str) -> DurationUnit {
+    let end = text.byte_length();
+    if end < 2 || text.bytes[end - 1] != 0x73 => return {};
+    return match text.bytes[end - 2] {
+        0x6e => DurationUnit { 2, 1 },
+        0x75 => DurationUnit { 2, 1000 },
+        0x6d => DurationUnit { 2, 1000000 },
+        _ => DurationUnit { 1, 1000000000 },
+    };
+}
+
+const fn literal_integer_info(text: str, default_kind: BuiltinType) -> IntegerInfo {
+    for info in builtin_types() {
+        if info.width == 0 => continue;
+        if ends_with(text, info.name) => return integer_info(info.kind);
+    }
+    return integer_info(default_kind);
+}
+
+private const invalid_integer = "integer literal is invalid or outside its type's range";
+
+private const fn magnitude(
+    bytes: [u8],
+    limit: u64,
+    span: Span,
+    range_error: str
+) -> u64 throw CompileError {
+    var index = 0usize;
+    var base = 10u64;
+    if bytes.length() >= 2 && bytes[0] == 0x30 {
+        let prefix = bytes[1];
+        if prefix == 0x78 || prefix == 0x58 {
+            base = 16;
+        } else if prefix == 0x62 || prefix == 0x42 {
+            base = 2;
+        } else if prefix == 0x6f || prefix == 0x4f {
+            base = 8;
+        }
+        if base != 10 => index += 2;
+    }
+    if index == bytes.length() => throw compile_error(span, "integer literal requires digits");
+    var number = 0u64;
+    while index < bytes.length() {
+        let byte = bytes[index];
+        index += 1;
+        let digit = match hex_value(byte) {
+            .Found(value) => value as u64,
+            .Missing => throw compile_error(span, invalid_integer),
+        };
+        if digit >= base => throw compile_error(span, invalid_integer);
+        if digit > limit || number > (limit - digit) / base =>
+            throw compile_error(span, range_error);
+        number = number * base + digit;
+    }
+    return number;
+}
+
+// An integer spelling must reach its target precision without rounding.
+const fn exact_float(text: str, kind: BuiltinType, span: Span) -> u64 throw CompileError {
+    let negative = text.bytes[0] == 0x2d;
+    let start = if negative { 1usize } else { 0usize };
+    let value = magnitude(
+        text.bytes.slice(start, text.byte_length()),
+        ~0u64,
+        span,
+        invalid_integer
+    )?;
+    let precision = if kind == .F32 { 24u64 } else { 53u64 };
+    var significant = value;
+    while significant >= (1u64 << precision) {
+        if (significant & 1) != 0 {
+            throw CompileError {
+                code: .TypeMismatch,
+                span: span,
+                message: f"integer literal {text} cannot be represented exactly as {builtin_name(kind)}",
+                help: "use a wider type or an explicit conversion if rounding is intended",
+                ...
+            };
+        }
+        significant = significant >> 1;
+    }
+    if kind == .F32 {
+        let number = value as f32;
+        return real32_bits(if negative { -number } else { number }) as u64;
+    }
+    let number = value as f64;
+    return real_bits(if negative { -number } else { number });
+}
+
+const fn parse_integer(
+    text: str,
+    default_kind: BuiltinType,
+    span: Span
+) -> IntegerLiteral throw CompileError {
+    let info = literal_integer_info(text, default_kind);
+    assert(info.width != 0, "integer literal context must be an integer type");
+    var end = text.byte_length();
+    if ends_with(text, info.name) => end -= info.name.byte_length();
+    let negative = end != 0 && text.bytes[0] == 0x2d;
+    let start = if negative { 1usize } else { 0usize };
+    let mask = if info.width == 64 { ~0u64 } else { (1u64 << (info.width as u64)) - 1 };
+    let limit = if info.signed {
+        (1u64 << ((info.width - 1) as u64)) - (if negative { 0u64 } else { 1u64 })
+    } else {
+        mask
+    };
+    let number = magnitude(text.bytes.slice(start, end), limit, span, invalid_integer)?;
+    if negative && !info.signed && number != 0 =>
+        throw compile_error(span, "a negative literal is outside its unsigned type's range");
+    return {
+        bits: if negative { (0u64 - number) & mask } else { number },
+        kind: info.kind
+    };
+}
+
+const fn parse_duration(text: str, unit: DurationUnit, span: Span) -> u64 throw CompileError {
+    let negative = text.bytes[0] == 0x2d;
+    let start = if negative { 1usize } else { 0usize };
+    let end = text.byte_length() - unit.suffix_bytes;
+    let limit = (1u64 << 63u64) - (if negative { 0u64 } else { 1u64 });
+    let number = magnitude(
+        text.bytes.slice(start, end),
+        limit / unit.scale,
+        span,
+        "duration literal exceeds the signed 64-bit nanosecond range"
+    )?;
+    let ticks = number * unit.scale;
+    return if negative { 0u64 - ticks } else { ticks };
+}

@@ -1,0 +1,841 @@
+import .context using {
+    BodyInput,
+    BodyState,
+    append_value,
+    local_id_index,
+    local_stage,
+    observe_binding,
+    query_within,
+    register_binding,
+    require_resolved,
+    take_value,
+}
+import .control using local_control;
+import .expr using { independent, check_expression, check_static_expression, known_row, ungrouped }
+import .sequence using local_sequence;
+import .scope using { LocalParameter, local_spelling }
+import frontend.parsing.tree using {
+    BindingKind,
+    BindingTargetID,
+    ExprID,
+    ParameterAccess,
+    SourceStage,
+    Statement
+}
+import semantic.callable.async using require_async_result;
+import semantic.constant.initialization using check_annotation;
+import semantic.constant.request using require_root;
+import semantic.program.inputs using read_root_type;
+import semantic.program.model using {
+    BindingStorage,
+    ValueID,
+    CheckedBindingTarget,
+    CheckedOptionalValue,
+    CheckedPatternField,
+    CheckedPatternID,
+    CheckedPatternKind,
+    CheckedStatement,
+    ConstructionRequest,
+    ParameterContract,
+}
+import semantic.program.model using ExpansionStep;
+import semantic.type.display using type_mismatch;
+import semantic.type.forms using TypeRef;
+import semantic.type.proof using may;
+import semantic.type.query using {
+    ExpectedType,
+    body_type_model,
+    shape,
+    field_type,
+    prove_same_type
+}
+import source.text using { CompileError, Span, compile_error }
+import std::collections using HashSet;
+
+struct BindingResult {
+    target: CheckedBindingTarget,
+    value: CheckedOptionalValue,
+}
+
+private enum BindingMode {
+    Local(BindingKind),
+    Iteration(SourceStage, ParameterAccess),
+}
+
+private struct BindingContext {
+    input: BodyInput,
+    mode: BindingMode,
+    initializer: ExprID,
+    whole_type: TypeRef,
+    storage: BindingStorage,
+}
+
+private const fn check_names(
+    input: BodyInput,
+    target: BindingTargetID,
+    scope_start: usize,
+    state: BodyState,
+    &names: Vector<BindingTargetID>
+) -> void throw CompileError {
+    match input.syntax.binding_targets[target.index].kind {
+        .Name(name) => {
+            if name == "_" => return;
+            for pending in state.unresolved {
+                if pending.depth == state.depth && pending.name == name => throw compile_error(
+                    input.syntax.binding_targets[target.index].span,
+                    "duplicate local name in this scope"
+                );
+            }
+            for index in scope_start..state.locals.length() {
+                if local_spelling(
+                    {
+                        bindings: state.output.bindings,
+                        pending: state.unresolved,
+                        locals: state.locals
+                    },
+                    index
+                )
+                == name =>
+                    throw compile_error(
+                        input.syntax.binding_targets[target.index].span,
+                        "duplicate local name in this scope"
+                    );
+            }
+            for previous in names {
+                match input.syntax.binding_targets[previous.index].kind {
+                    .Name(selected) if selected == name => throw compile_error(
+                        input.syntax.binding_targets[target.index].span,
+                        "a binding target cannot bind the same name twice"
+                    ),
+                    _ => {},
+                }
+            }
+            names.push(target);
+        },
+        .Tuple(children) => {
+            for child in children {
+                check_names(input, child, scope_start, state, &names)?;
+            }
+        },
+    }
+}
+
+private const fn tuple_count(
+    input: BodyInput,
+    value: TypeRef,
+    span: Span
+) -> usize throw CompileError =>
+    match shape(body_type_model(input), value) {
+        .Tuple(count) => count,
+        .Builtin(.Void) => 0,
+        _ => throw compile_error(span, "a tuple binding target requires a tuple source"),
+    };
+
+private const fn check_shape(
+    input: BodyInput,
+    target: BindingTargetID,
+    value_type: TypeRef
+) -> void throw CompileError {
+    match input.syntax.binding_targets[target.index].kind {
+        .Name(_) => {},
+        .Tuple(children) => {
+            let count = tuple_count(
+                input,
+                value_type,
+                input.syntax.binding_targets[target.index].span
+            )?;
+            if children.length() != count => throw compile_error(
+                input.syntax.binding_targets[target.index].span,
+                "tuple binding target arity differs from its source"
+            );
+            for index in 0..children.length() {
+                check_shape(
+                    input,
+                    children[index],
+                    field_type(body_type_model(input), value_type, index)
+                )?;
+            }
+        },
+    }
+}
+
+private const fn publish_local(
+    context: BindingContext,
+    name: str,
+    span: Span,
+    value_type: TypeRef,
+    projection: [usize],
+    &state: BodyState
+) -> usize throw ConstructionRequest {
+    observe_binding(&state, name, span, value_type)?;
+    let id = register_binding(
+        &state,
+        name,
+        span,
+        value_type,
+        match context.mode {
+            .Local(.Const) => .Constant,
+            .Local(.Async) => .Child,
+            .Local(kind) => .Local(kind == .Var),
+            .Iteration(_, access) => .Selection(access),
+        }
+    );
+    match context.storage {
+        .Runtime => {},
+        .Constant(reference) => {
+            var path = Vector<usize>::from_slice(reference.projection);
+            path.append(projection);
+            state.output.bindings[id].storage = .Constant({
+                root: reference.root,
+                projection: &&path,
+            });
+        },
+    }
+    state.locals.push({
+        value_type: value_type,
+        stage: match context.mode {
+            .Local(.Const) => .Static,
+            .Local(_) => local_stage(context.input),
+            .Iteration(.Static, _) => .Static,
+            .Iteration(.Runtime, _) => local_stage(context.input),
+        },
+        mutable: match context.mode {
+            .Local(.Var) | .Iteration(_, .Write) => true,
+            _ => false,
+        },
+        id: id,
+        parameter: .None,
+        source: if context.mode == .Local(.Const) {
+            .Constant({
+                checked: .Absent,
+                expression: context.initializer,
+                whole_type: context.whole_type,
+                projection: Vector<usize>::from_slice(projection),
+            })
+        } else { match context.mode {
+                .Iteration(.Static, _) => .StaticSelection,
+                _ => .None,
+            } },
+    });
+    return id;
+}
+
+private const fn publish_pattern(
+    context: BindingContext,
+    target: BindingTargetID,
+    value_type: TypeRef,
+    &projection: Vector<usize>,
+    &state: BodyState
+) -> CheckedPatternID throw ConstructionRequest {
+    let kind: CheckedPatternKind = match context.input.syntax.binding_targets[target.index].kind {
+        .Name(name) => {
+            let local = publish_local(
+                context,
+                name,
+                context.input.syntax.binding_targets[target.index].span,
+                value_type,
+                projection,
+                &state
+            )?;
+            .Binding(local)
+        },
+        .Tuple(children) => {
+            var fields: Vector<CheckedPatternField> = [];
+            for index in 0..children.length() {
+                projection.push(index);
+                let child = publish_pattern(
+                    context,
+                    children[index],
+                    field_type(body_type_model(context.input), value_type, index),
+                    &projection,
+                    &state
+                )?;
+                projection.pop();
+                fields.push({
+                    index: index,
+                    pattern: child
+                });
+            }
+            .Product(&&fields)
+        },
+    };
+    let id = CheckedPatternID { index: state.output.patterns.length() };
+    state.output.patterns.push({
+        kind: &&kind,
+        value_type: value_type
+    });
+    return id;
+}
+
+// Shape and all names are checked before any local becomes visible. Every leaf,
+// including a discard, retains its selected delivery in the enclosing scope.
+private const fn publish_target(
+    context: BindingContext,
+    target: BindingTargetID,
+    &state: BodyState
+) -> CheckedBindingTarget throw CompileError + ConstructionRequest {
+    check_shape(context.input, target, context.whole_type)?;
+    let holder = state.output.bindings.length();
+    match context.input.syntax.binding_targets[target.index].kind {
+        .Name(_) => {},
+        .Tuple(_) => {
+            publish_local(
+                context,
+                "_",
+                context.input.syntax.binding_targets[target.index].span,
+                context.whole_type,
+                [],
+                &state
+            )?;
+        },
+    }
+    var projection: Vector<usize> = [];
+    let pattern = publish_pattern(context, target, context.whole_type, &projection, &state)?;
+    return {
+        holder: holder,
+        pattern: pattern
+    };
+}
+
+private const fn retain_types(
+    context: BindingContext,
+    target: BindingTargetID,
+    source: ExprID,
+    facts: [(ExprID, TypeRef)],
+    &state: BodyState
+) throw CompileError + ConstructionRequest {
+    let input = context.input;
+    for (expression, type) in facts {
+        if expression.index != source.index => continue;
+        var resolved = context;
+        resolved.whole_type = type;
+        publish_target(resolved, target, &state)?;
+        return;
+    }
+    match (
+        input.syntax.binding_targets[target.index].kind,
+        input.syntax.expressions[ungrouped(input, source).index].kind
+    ) {
+        (.Tuple(parts), .Tuple(items)) if parts.length() == items.length() => {
+            for i in 0..parts.length() {
+                retain_types(context, parts[i], items[i], facts, &state)?;
+            }
+        },
+        _ => {
+            pending_target(input, target, &state);
+        },
+    }
+}
+
+const fn pending_name(name: String, &state: BodyState) {
+    if name != "_" => state.unresolved.push({ name, state.locals.length(), state.depth });
+}
+
+const fn pending_target(input: BodyInput, target: BindingTargetID, &state: BodyState) {
+    match input.syntax.binding_targets[target.index].kind {
+        .Name(name) => pending_name(name, &state),
+        .Tuple(parts) => {
+            for part in parts {
+                pending_target(input, part, &state);
+            }
+        },
+    }
+}
+
+// The initializer is unavailable. A declared type can still check later
+// statements. With no declaration only the lexical binding is known.
+const fn postpone(
+    input: BodyInput,
+    statement: Statement,
+    facts: [(ExprID, TypeRef)],
+    &state: BodyState
+) throw CompileError + ConstructionRequest {
+    match statement.kind {
+        .Bind(target, kind, _, source) => retain_types(
+            {
+                input: input,
+                mode: .Local(kind),
+                initializer: source,
+                storage: .Runtime,
+                ...
+            },
+            target,
+            source,
+            facts,
+            &state
+        )?,
+        _ => {},
+    }
+}
+
+const fn check_binding(
+    input: BodyInput,
+    statement: Statement,
+    scope_start: usize,
+    &state: BodyState
+) -> BindingResult throw CompileError + ConstructionRequest {
+    let (target, kind, annotation, source) = match statement.kind {
+        .Bind(target, kind, annotation, source) => (target, kind, annotation, source),
+        .ConstBlock(target, source) => (target, .Const, .Inferred, source),
+        _ => {
+            assert(false, "a local declaration has a binding target and initializer");
+        },
+    };
+    var names: Vector<BindingTargetID> = [];
+    check_names(input, target, scope_start, state, &names)?;
+    let expected = try {
+        check_annotation(input, annotation, &state)?
+    } catch {
+        ConstructionRequest(request) => match request {
+            .StaticBinding(_, _, _) if state.demand != .None => {
+                state.construction = .CheckOnly;
+                independent(input, source, &state)?;
+                rethrow;
+            },
+            _ => rethrow,
+        },
+    };
+    // If the initializer suspends, its destination is already known. Deliver
+    // that fact through the same path as a known component of a partial tuple.
+    return try {
+        initialize(input, statement, target, kind, source, expected, &state)?
+    } catch {
+        ConstructionRequest(request) => match (request, expected) {
+            (.StaticBinding(module, span, _), .Type(type)) =>
+                throw ConstructionRequest::StaticBinding(module, span, [(source, type)]),
+            _ => rethrow,
+        },
+    };
+}
+
+const fn selected_initializer(input: BodyInput, source: ExprID) -> bool =>
+    match input.syntax.expressions[source.index].kind {
+        .If(form) => form.stage == .Static,
+        .Match(form) => form.stage == .Static,
+        .ForValue(_,_) => true,
+        _ => false,
+    };
+
+const fn local_value(
+    input: BodyInput,
+    source: ExprID,
+    expected: ExpectedType,
+    &state: BodyState
+) -> CheckedOptionalValue throw CompileError + ConstructionRequest {
+    let initializer = ungrouped(input, source);
+    let node = addressof(input.syntax.expressions[initializer.index]);
+    match (expected, node->kind) {
+        (.Infer, .ForValue(form, item)) => return local_sequence(
+            input,
+            form,
+            item,
+            node->span,
+            &state
+        )?,
+        _ => {},
+    }
+    let eligible = match expected {
+        .Infer => selected_initializer(input, initializer),
+        _ => false,
+    };
+    if eligible {
+        match state.initializer {
+            .Ordinary => {
+                let result = local_control(input, initializer, &state)?;
+                state.initializer = &&result;
+            },
+            _ => {},
+        }
+        var selected = ValueID {};
+        match state.initializer {
+            .Selected(value, frames) => {
+                assert(frames.is_empty(), "the selected element consumes all enclosing sequences");
+                selected = value;
+            },
+            .Waiting(_, _, _) => return .Absent,
+            .Ordinary => assert(false, "a checked initializer is selected or suspended"),
+        }
+        state.initializer = .Ordinary;
+        return .Present(selected);
+    }
+    return .Present(check_expression(input, source, &state, expected)?);
+}
+
+private const fn initialize(
+    input: BodyInput,
+    statement: Statement,
+    target: BindingTargetID,
+    kind: BindingKind,
+    source: ExprID,
+    expected: ExpectedType,
+    &state: BodyState
+) -> BindingResult throw CompileError + ConstructionRequest {
+    if query_within(state, input.syntax.binding_targets[target.index].span) {
+        match expected {
+            .Type(value_type) => {
+                publish_target(
+                    {
+                        input: input,
+                        mode: .Local(kind),
+                        initializer: source,
+                        whole_type: value_type,
+                        storage: .Runtime
+                    },
+                    target,
+                    &state
+                )?;
+            },
+            .Infer => {},
+        }
+    }
+    // The open iteration has an ordinal and a type but no stored row. A
+    // direct constant alias can retain both without emitting a read from a
+    // binding that only the concrete loop will introduce.
+    if kind == .Const {
+        let span = input.syntax.expressions[source.index].span;
+        match known_row(input, &state, source, span)? {
+            .Found(row) => {
+                let model = body_type_model(input);
+                match expected {
+                    .Type(type) => match prove_same_type(model, type, row.type) {
+                        .No => throw type_mismatch(span, model, type, row.type),
+                        .Pending => throw ConstructionRequest::StaticBinding(
+                            input.module,
+                            span,
+                            []
+                        ),
+                        .Yes => {},
+                    },
+                    .Infer => {},
+                }
+                let first = state.locals.length();
+                let binding = publish_target(
+                    {
+                        input: input,
+                        mode: .Local(kind),
+                        initializer: source,
+                        whole_type: row.type,
+                        storage: .Runtime,
+                    },
+                    target,
+                    &state
+                )?;
+                state.locals[first].source = .ExpandedElement(.Position(row.slot), row.value);
+                return {
+                    target: binding,
+                    value: .Absent
+                };
+            },
+            .Missing => {},
+        }
+    }
+    let definition_stage = match input.return_target {
+        .Function(_) => true,
+        .Test(stage) => stage == .Runtime,
+        .Static => false,
+    };
+    let instance = match input.environment {
+        .Module | .Callable(_) => false,
+        .Instance(_) | .Test(_) => true,
+    };
+    if kind == .Const && definition_stage && instance && state.construction == .Ordinary {
+        let root = require_root(
+            input,
+            {
+                expression: source,
+                expected: expected
+            },
+            &state
+        )?;
+        let value_type = match read_root_type(input.catalog, root) {
+            .Resolved(value_type) => TypeRef::Concrete(value_type),
+            _ => {
+                assert(false, "completed static roots have a resolved type");
+            },
+        };
+        state.output.initializers.push(root);
+        return {
+            target: publish_target(
+                {
+                    input: input,
+                    mode: .Local(kind),
+                    initializer: source,
+                    whole_type: value_type,
+                    storage: .Constant({
+                        root: root,
+                        projection: []
+                    }),
+                },
+                target,
+                &state
+            )?,
+            value: .Absent,
+        };
+    }
+
+    if kind == .Let || kind == .Var {
+        match local_value(input, source, expected, &state)? {
+            .Present(selected) => return finish_binding(
+                input,
+                statement,
+                target,
+                kind,
+                source,
+                selected,
+                &state
+            )?,
+            .Absent => return {
+                value: .Absent,
+                ...
+            },
+        }
+    }
+    let value = if kind == .Const {
+        check_static_expression(input, source, &state, expected)?
+    } else {
+        check_expression(input, source, &state, expected)?
+    };
+    return finish_binding(input, statement, target, kind, source, value, &state)?;
+}
+
+private const fn finish_binding(
+    input: BodyInput,
+    statement: Statement,
+    target: BindingTargetID,
+    kind: BindingKind,
+    source: ExprID,
+    expression: ValueID,
+    &state: BodyState
+) -> BindingResult throw CompileError + ConstructionRequest {
+    var value = expression;
+    require_resolved(&state, value, statement.span);
+    let value_type = state.output.expressions[value.index].value_type;
+
+    if kind == .Async {
+        if !input.await_allowed => throw compile_error(
+            statement.span,
+            "an async child requires an async body or static execution"
+        );
+        match shape(body_type_model(input), value_type) {
+            .Operation(result) => require_async_result(input.catalog, result, statement.span)?,
+            _ => throw compile_error(statement.span, "an async child requires an Operation value"),
+        }
+        value = match state.output.expressions[value.index].kind {
+            .Take(_) => value,
+            _ => take_value(&state, value, statement.span)?,
+        };
+    }
+    if kind == .Const && may(body_type_model(input), value_type, .Operation) =>
+        throw compile_error(statement.span, "cold owners cannot be frozen as constants");
+
+    let first = state.locals.length();
+    let binding = publish_target(
+        {
+            input: input,
+            mode: .Local(kind),
+            initializer: source,
+            whole_type: value_type,
+            storage: .Runtime,
+        },
+        target,
+        &state
+    )?;
+    match (kind, state.output.patterns[binding.pattern.index].kind) {
+        (.Const, .Binding(_)) => {
+            match state.locals[first].source {
+                .Constant(&item) => { item.checked = .Present(value); },
+                _ => {},
+            }
+        },
+        (.Let, .Binding(_)) => { state.locals[first].source = .Initializer(value); },
+        _ => {},
+    }
+    return {
+        target: binding,
+        value: .Present(value)
+    };
+}
+
+// A Take tuple parameter already owns its whole value. Its pattern transfers
+// the component owners into the function's ordinary local bindings.
+private const fn check_taken_parameter(
+    input: BodyInput,
+    target: BindingTargetID,
+    value_type: TypeRef,
+    &state: BodyState
+) -> CheckedBindingTarget throw CompileError + ConstructionRequest =>
+    publish_target(
+        {
+            input: input,
+            mode: .Local(.Let),
+            initializer: {},
+            whole_type: value_type,
+            storage: .Runtime,
+        },
+        target,
+        &state
+    )?;
+
+const fn parameter_names(
+    input: BodyInput,
+    target: BindingTargetID,
+    duplicate: str,
+    &names: HashSet<String>
+) throw CompileError {
+    let binding = input.syntax.binding_targets[target.index];
+    match binding.kind {
+        .Name(name) => {
+            let key = name;
+            if name != "_" && !names.insert(&&key) => throw compile_error(binding.span, duplicate);
+        },
+        .Tuple(children) => {
+            for child in children {
+                parameter_names(input, child, duplicate, &names)?;
+            }
+        },
+    }
+}
+
+const fn register_parameter(
+    input: BodyInput,
+    target: BindingTargetID,
+    index: usize,
+    contract: ParameterContract<TypeRef>,
+    &state: BodyState
+) -> usize throw ConstructionRequest {
+    let binding = input.syntax.binding_targets[target.index];
+    let name: str = match binding.kind {
+        .Name(name) => name,
+        .Tuple(_) => "_",
+    };
+    let local = register_binding(
+        &state,
+        name,
+        binding.span,
+        contract.value_type,
+        .Parameter(index)
+    );
+    assert(local == index, "parameter bindings precede body-local bindings");
+    state.locals.push({
+        value_type: contract.value_type,
+        stage: contract.stage,
+        mutable: contract.access == .Write,
+        id: local,
+        parameter: match contract.access {
+            .Read => LocalParameter::Read(index),
+            .Write => .Write(index),
+            .Take => .Take(index),
+        },
+        source: .None,
+    });
+    observe_binding(&state, name, binding.span, contract.value_type)?;
+    return local;
+}
+
+// Read and Write tuple parameters keep every selected place rooted in the
+// original parameter. Only the lexical name and projection path are new.
+private const fn introduce_projection(
+    input: BodyInput,
+    target: BindingTargetID,
+    value_type: TypeRef,
+    parameter: usize,
+    &fields: Vector<usize>,
+    &state: BodyState
+) throw ConstructionRequest {
+    let binding = input.syntax.binding_targets[target.index];
+    match binding.kind {
+        .Name(name) => {
+            if name == "_" => return;
+            observe_binding(&state, name, binding.span, value_type)?;
+            let root = state.locals[local_id_index(state, parameter)];
+            state.locals.push({
+                value_type: value_type,
+                id: parameter,
+                stage: root.stage,
+                mutable: root.mutable,
+                parameter: root.parameter,
+                source: .Projection({
+                    name: name,
+                    fields: Vector<usize>::from_slice(fields)
+                }),
+            });
+        },
+        .Tuple(children) => {
+            for index in 0..children.length() {
+                fields.push(index);
+                introduce_projection(
+                    input,
+                    children[index],
+                    field_type(body_type_model(input), value_type, index),
+                    parameter,
+                    &fields,
+                    &state
+                )?;
+                fields.pop();
+            }
+        },
+    }
+}
+
+const fn prepare_parameter(
+    input: BodyInput,
+    target: BindingTargetID,
+    index: usize,
+    contract: ParameterContract<TypeRef>,
+    &prefix: Vector<CheckedStatement>,
+    &state: BodyState
+) throw CompileError + ConstructionRequest {
+    let binding = input.syntax.binding_targets[target.index];
+    match binding.kind {
+        .Name(_) => return,
+        .Tuple(_) => {},
+    }
+    if contract.access != .Take {
+        check_shape(input, target, contract.value_type)?;
+        var fields: Vector<usize> = [];
+        introduce_projection(input, target, contract.value_type, index, &fields, &state)?;
+        return;
+    }
+    let local = append_value(
+        &state,
+        .Local(index),
+        contract.value_type,
+        binding.span,
+        {
+            has_place: true,
+            ...
+        }
+    );
+    let value = take_value(&state, local, binding.span)?;
+    let decomposition = check_taken_parameter(input, target, contract.value_type, &state)?;
+    prefix.push({
+        kind: .Bind(decomposition, value),
+        span: binding.span,
+        exits: state.output.expressions[value.index].exits,
+    });
+}
+
+// Each iteration selects one whole value before its projections enter scope.
+const fn check_iteration_binding(
+    input: BodyInput,
+    target: BindingTargetID,
+    value_type: TypeRef,
+    stage: SourceStage,
+    access: ParameterAccess,
+    storage: BindingStorage,
+    &state: BodyState
+) -> CheckedBindingTarget throw CompileError + ConstructionRequest {
+    var names: Vector<BindingTargetID> = [];
+    check_names(input, target, state.locals.length(), state, &names)?;
+    return publish_target(
+        {
+            input: input,
+            mode: .Iteration(stage, access),
+            initializer: {},
+            whole_type: value_type,
+            storage: storage,
+        },
+        target,
+        &state
+    )?;
+}

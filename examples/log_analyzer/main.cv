@@ -1,46 +1,69 @@
-import .analysis using { analyze, to_json }
-import std::io using IOError;
-import std::json using JSONValueError;
+import .analysis using analyze;
+import .sources using { InputError, read_sources, Source }
+import std::json using { encode, JSONValueError }
 
-enum AnalyzerError {
-    Input(IOError),
-    Report(JSONValueError),
-    UnknownArgument(String)
-}
+private struct UsageError {}
 
-const input_limit: usize = 16 * 1024 * 1024;
-const usage = "Usage: log-analyzer [--stdin] [--help]";
+private const usage = "Usage: log-analyzer [--stdin | --files APPLICATION GATEWAY | --help]";
 
-const demo = """
+private const application_demo = """
     INFO 12 collector connected
     WARN 37 mixer token=demo clipped=2
-    ERROR 42 upstream timed out
     INFO nope malformed
 """;
 
-async fn main(args) throw AnalyzerError {
-    var from_stdin = false;
-    for argument in args {
-        if argument == "--help" {
-            println(usage);
-            return;
-        }
-        if argument == "--stdin" {
-            from_stdin = true;
-            continue;
-        }
-        eprintln(usage);
-        throw AnalyzerError::UnknownArgument(argument as String);
+private const gateway_demo = """
+    ERROR 42 upstream timed out api_key=demo route=/status
+""";
+
+private const fn inputs(args: [String]) -> (Source, Source) throw UsageError {
+    if args.is_empty() => return (.Sample(application_demo), .Sample(gateway_demo));
+    if args.length() == 1 && args[0] == "--stdin" => return (.Stdin, .Sample(""));
+    if args.length() == 3 && args[0] == "--files" => return (.File(args[1]), .File(args[2]));
+    eprintln(usage);
+    throw UsageError {};
+}
+
+private async fn main(args) throw InputError + JSONValueError + UsageError {
+    if args.length() == 1 && args[0] == "--help" {
+        println(usage);
+        return;
     }
+    let (application, gateway) = inputs(args)?;
+    let pending = read_sources(&&application, &&gateway);
+    let (application_bytes, gateway_bytes) = await pending?;
+    let report = analyze(application_bytes, gateway_bytes);
+    println(encode(report)?.to_json()?);
+}
+
+const async test "Log analyzer: the default invocation combines both sample sources" {
     try {
-        if from_stdin {
-            let bytes = await stdin().read_all(input_limit)?;
-            println(to_json(analyze(bytes))?);
-        } else {
-            println(to_json(analyze(demo.bytes))?);
-        }
+        let (application, gateway) = inputs([])?;
+        let (first, second) = await read_sources(&&application, &&gateway)?;
+        let report = analyze(first, second);
+        check(report.accepted == 3 && report.rejected == 1);
+        check(report.warnings == 1 && report.errors == 1);
+        require(report.slow.length() == 2);
+        check(report.slow[0] == "mixer token=[redacted] clipped=2");
+        check(report.slow[1] == "upstream timed out api_key=[redacted] route=/status");
     } catch {
-        IOError(error) => throw AnalyzerError::Input(error),
-        JSONValueError(error) => throw AnalyzerError::Report(error),
+        _ => fail("expected the built-in sample report"),
+    }
+}
+
+async test "Log analyzer: two file arguments apply the matching source policies" {
+    try {
+        let (application, gateway) = inputs(
+            ["--files", "log_analyzer/samples/application.log", "log_analyzer/samples/gateway.log",]
+        )?;
+        let (first, second) = await read_sources(&&application, &&gateway)?;
+        let report = analyze(first, second);
+        check(report.accepted == 4 && report.rejected == 1);
+        check(report.warnings == 1 && report.errors == 1);
+        require(report.slow.length() == 2);
+        check(report.slow[0] == "retry token=[redacted] route=/jobs");
+        check(report.slow[1] == "upstream api_key=[redacted] route=/jobs");
+    } catch {
+        _ => fail("expected the report for the two bundled log files"),
     }
 }

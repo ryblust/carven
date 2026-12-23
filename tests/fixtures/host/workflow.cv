@@ -1,0 +1,91 @@
+import std::fs using { FileError, join, parent, read_text }
+import std::process using { ProcessError, run_with }
+import std::time using TimePoint;
+
+const fixture_parent = parent("fixture/value.cpp");
+const started = TimePoint::now();
+
+enum WorkflowError {
+    Usage,
+    File(FileError),
+    Process(ProcessError),
+    Status(i32),
+}
+
+struct NativeBuild {
+    compiler: String,
+    inputs: Vector<String>,
+    output: String,
+    report: String,
+}
+
+struct Artifact {
+    path: String,
+    native_inputs: Vector<String>,
+    report: String,
+}
+
+fn build(request: NativeBuild) -> Artifact throw WorkflowError {
+    var arguments: Vector<String> = ["-std=c++20"];
+    arguments.append(request.inputs);
+    arguments.push("-o");
+    arguments.push(request.output);
+    let status = try {
+        run_with(
+            request.compiler,
+            arguments,
+            {
+                stdout: request.report,
+                ...
+            }
+        )?
+    } catch {
+        ProcessError(error) => throw .Process(error),
+    };
+    if status != 0 => throw .Status(status);
+    return {
+        path: request.output,
+        native_inputs: request.inputs,
+        report: request.report
+    };
+}
+
+// Inputs: this script, C++ compiler, native fixture directory, binary, report.
+private fn main(args) throw WorkflowError {
+    if args.length() != 5 => throw .Usage;
+    let source = try {
+        read_text(args[0])?
+    } catch {
+        FileError(error) => throw .File(error),
+    };
+    assert(!source.is_empty());
+    assert(fixture_parent == "fixture");
+    assert(started.has_passed());
+    let product = build({
+        compiler: args[1],
+        inputs: [join(args[2], "main.cpp"), join(args[2], "value.cpp")],
+        output: args[3],
+        report: args[4],
+    })?;
+    let status = try {
+        run_with(
+            product.path,
+            [],
+            {
+                stdout: product.report,
+                ...
+            }
+        )?
+    } catch {
+        ProcessError(error) => throw .Process(error),
+    };
+    if status != 0 => throw .Status(status);
+    let output = try {
+        read_text(product.report)?
+    } catch {
+        FileError(error) => throw .File(error),
+    };
+    assert(output == "42\n");
+    assert(product.native_inputs.length() == 2);
+    println("built");
+}

@@ -1,0 +1,633 @@
+import std::ascii using {
+    hex_value,
+    is_alpha,
+    is_alphanumeric,
+    is_ascii,
+    is_digit,
+    is_hex_digit,
+    is_whitespace,
+    to_lower,
+    to_upper
+}
+import std::compiler using layout_owners;
+import std::json using {
+    JSONParseError,
+    JSONParseErrorKind,
+    JSONValue,
+    JSONValueError,
+    decode_string
+}
+import std::simd.scan using { byte_range, count_where, find_from, set_union }
+import std::toml using { TOMLParseError, TOMLValue, TOMLValueError }
+import std::utf using {
+    EmptySeparator,
+    LineCursor,
+    TextSliceError,
+    TextSplitCursor,
+    UTF8Error,
+    UTF8ErrorKind,
+    UTF8Validator,
+    contains,
+    find,
+    split_char,
+    split_once_char,
+    substring,
+    trim_ascii,
+}
+
+const test "Standard: character order and ASCII classification are scalar based" {
+    check('a' < 'é' && '中' > 'é' && '中' <= '中' && '🙂' >= '中');
+    check(is_ascii('\u{7f}') && !is_ascii(128u8));
+    check(is_digit('7') && !is_digit('７') && !is_digit(255u8));
+    check(is_alpha('A') && is_alphanumeric(48u8) && !is_alphanumeric('_'));
+    check(is_whitespace('\u{b}') && !is_whitespace('\u{a0}'));
+    check(to_lower('É') == 'É' && to_upper('z') == 'Z' && to_lower(65u8) == 97);
+    check(is_hex_digit('F') && !is_hex_digit('g'));
+    match (hex_value('b'), hex_value(48u8), hex_value('１')) {
+        (.Found(11), .Found(0), .Missing) => {},
+        _ => fail("hex values are ASCII only"),
+    }
+}
+
+const test "Standard: trimming ASCII preserves internal bytes and non-ASCII whitespace" {
+    check(trim_ascii(" \t\n\u{b}\u{c}\r").is_empty());
+    check(trim_ascii("").is_empty());
+    check(trim_ascii("\r\n文\0 字 \t") == "文\0 字");
+    check(trim_ascii(" \u{a0} ") == "\u{a0}");
+}
+
+private const fn verify_stream_boundary() {
+    var block: [u8; 32] = {};
+    block[30] = 0xf0;
+    block[31] = 0x90;
+    var stream = UTF8Validator::new();
+    try {
+        stream.feed(block)?;
+        check(!stream.is_complete() && stream.processed_bytes() == 32);
+        let truncated = try {
+            stream.check_complete()?;
+            false
+        } catch {
+            UTF8Error(e) => e.kind == .Truncated && e.offset == 32 && e.sequence_start == 30,
+        };
+        check(truncated);
+        let refused = try {
+            stream.push(0x20)?;
+            false
+        } catch {
+            UTF8Error(e) =>
+                e.kind == .InvalidContinuation && e.offset == 32 && e.sequence_start == 30,
+        };
+        check(refused && stream.processed_bytes() == 32);
+        stream.feed([])?;
+        stream.feed([0x80u8, 0x80])?;
+        stream.check_complete()?;
+        check(stream.processed_bytes() == 34);
+
+        block[28] = 0xf4;
+        block[29] = 0x8f;
+        block[30] = 0xbf;
+        block[31] = 0xbf;
+        stream.feed(block)?;
+        check(stream.is_complete() && stream.processed_bytes() == 66);
+    } catch {
+        UTF8Error(_) => fail("valid continuation bytes must complete the split scalar"),
+    }
+}
+
+const test "UTF: an unfinished SIMD block retains byte state at compilation" {
+    verify_stream_boundary();
+}
+
+test "UTF: an unfinished SIMD block retains byte state after rejection" {
+    verify_stream_boundary();
+}
+
+test "UTF: reject a forbidden final lead immediately and resume at its offset" {
+    var bytes: [u8; 192] = {};
+    for lead in [0xc0u8, 0xc1, 0xf5, 0xff] {
+        bytes[191] = lead;
+        var stream = UTF8Validator::new();
+        try {
+            stream.feed(bytes)?;
+            fail("a forbidden lead cannot wait for another feed");
+        } catch {
+            UTF8Error(error) => check(
+                error.kind == .InvalidLead && error.offset == 191 && error.sequence_start == 191
+            ),
+        }
+        check(stream.is_complete() && stream.processed_bytes() == 191);
+        try {
+            stream.push(0x20)?;
+        } catch {
+            UTF8Error(_) => fail("a replacement byte must be accepted at the rejected offset"),
+        }
+        check(stream.processed_bytes() == 192);
+    }
+}
+
+test "UTF: restricted second bytes keep their diagnostic across feeds and retries" {
+    let cases: [(u8, u8, UTF8ErrorKind); 4] = [
+        (0xe0, 0x9f, .Overlong),
+        (0xed, 0xa0, .Surrogate),
+        (0xf0, 0x8f, .Overlong),
+        (0xf4, 0x90, .TooLarge),
+    ];
+    for (lead, byte, kind) in cases {
+        var block: [u8; 32] = {};
+        block[31] = lead;
+        var stream = UTF8Validator::new();
+        try {
+            stream.feed(block)?;
+        } catch {
+            UTF8Error(_) => fail("a legal lead can end a block"),
+        }
+        for _ in 0..2 {
+            let refused = try {
+                stream.push(byte)?;
+                false
+            } catch {
+                UTF8Error(e) => e.kind == kind && e.offset == 32 && e.sequence_start == 31,
+            };
+            check(refused && !stream.is_complete() && stream.processed_bytes() == 32);
+        }
+    }
+}
+
+private const fn verify_strings() {
+    check(find("é芋芋", "芋") == .Found(2));
+    check(find("aaab", "aab") == .Found(1));
+    check(find("", "") == .Found(0) && find("", "x") == .Missing);
+    check(contains("a\0é", "\0é") && contains("text", ""));
+    check(!contains("猫", "猫猫"));
+    const block = "0123456789abcdef0123456789abcdef";
+    const near = "runtime::trace::<Stryng> ";
+    const token = "runtime::trace::<String>";
+    check(find(f"{near}{near}{token}{token}", token) == .Found(50));
+    check(find(f"{near}{near}{near}", token) == .Missing);
+    check(find(f"{block}{block}éé", "é") == .Found(64));
+    check(find(f"{block}{block}z", "z") == .Found(64));
+    check(find(f"雪{block}中", f"{block}中") == .Found(3));
+    check(find(f"雪{block}中", f"{block}文") == .Missing);
+    check(find(f"雪{block}{block}x", f"{block}{block}x") == .Found(3));
+    check(find(f"雪{block}{block}x", f"{block}{block}y") == .Missing);
+    let part = split_once_char("a猫b猫", '猫');
+    check(part.found && part.before == "a" && part.after == "b猫");
+    let pieces = split_char("猫猫a猫", '猫');
+    check(
+        pieces.length() == 4
+        && pieces[0] == ""
+        && pieces[1] == ""
+        && pieces[2] == "a"
+        && pieces[3] == ""
+    );
+    var lines = LineCursor::new("雪\r\n\nlast\r");
+    check(lines.next() == .Found("雪") && lines.next() == .Found(""));
+    check(lines.next() == .Found("last\r") && lines.next() == .Missing);
+    var terminated = LineCursor::new("end\n");
+    check(terminated.next() == .Found("end") && terminated.next() == .Missing);
+    for end in [1usize, 4] {
+        let invalid = try {
+            substring("雪", 0, end)?;
+            false
+        } catch {
+            TextSliceError(error) =>
+                if end == 1 { error == .NotCharBoundary } else { error == .OutOfBounds },
+        };
+        check(invalid);
+    }
+    try {
+        var fields = TextSplitCursor::new("雪::猫::::", "::")?;
+        let first = fields.next();
+        check(fields.next() == .Found("猫") && first == .Found("雪"));
+        check(fields.next() == .Found("") && fields.next() == .Found(""));
+        check(fields.next() == .Missing && fields.next() == .Missing);
+        var empty = TextSplitCursor::by_char("", '/');
+        check(empty.next() == .Found("") && empty.next() == .Missing);
+    } catch {
+        EmptySeparator(_) => fail("a nonempty separator must produce fields"),
+    }
+    try {
+        TextSplitCursor::new("", "")?;
+        fail("an empty separator must be rejected when creating the cursor");
+    } catch {
+        EmptySeparator(_) => {},
+    }
+    var bytes: [u8; 4] = [65, 0, 195, 169];
+    try {
+        let checked = String::from_utf8(bytes)?;
+        let unchecked = String::from_utf8_unchecked(bytes);
+        bytes[0] = 66;
+        check(checked == "A\0é" && unchecked == checked);
+        check(String::from_utf8([])?.is_empty());
+    } catch {
+        UTF8Error(_) => fail("valid UTF-8 must form an owning string"),
+    }
+    let invalid = try {
+        String::from_utf8([65u8, 255])?;
+        false
+    } catch {
+        UTF8Error(error) => error.offset == 1 && error.kind == .InvalidLead,
+    };
+    check(invalid);
+}
+
+const test "Text: owning byte constructors work at compilation" {
+    verify_strings();
+}
+
+test "Text: owning byte constructors detach from their input" {
+    verify_strings();
+}
+
+test "SIMD scan: byte intervals cross word boundaries" {
+    const selected = set_union(byte_range(61, 68), byte_range(125, 132));
+    const inverted = set_union(byte_range(0, 63), byte_range(65, 255));
+    let bytes: [u8; 12] = [60, 61, 63, 64, 68, 69, 124, 125, 127, 128, 132, 133];
+    check(count_where(bytes, selected) == 8);
+    check(find_from(bytes, 5, selected) == 7);
+    check(count_where(bytes, inverted) == 11);
+    check(find_from(bytes, 3, inverted) == 4);
+
+    var text: [u8; 70] = {};
+    text[32] = 63;
+    text[33] = 64;
+    text[69] = 65;
+    check(find_from(text, 1, selected) == 32);
+    check(find_from(text, 32, selected) == 32);
+    check(find_from(text, 34, selected) == 69);
+    check(find_from(text, 1, byte_range(66, 68)) == text.length());
+}
+
+test "TOML: tables own inserted keys and round trip special floats" {
+    try {
+        var key: String = "温度";
+        var table = TOMLValue::parse("positive=+inf\nnegative=-inf\nmissing=nan\n")?;
+        table.set(key.as_str(), TOMLValue::integer(12))?;
+        key.append("计");
+        let saved = TOMLValue::parse(table.to_toml()?)?;
+        let positive = saved.get("positive")?.as_f64()?;
+        let negative = saved.get("negative")?.as_f64()?;
+        let nan = saved.get("missing")?.as_f64()?;
+        check(saved.get("温度")?.as_i64()? == 12);
+        check(!positive.is_finite() && positive > 0);
+        check(!negative.is_finite() && negative < 0);
+        check(nan != nan);
+    } catch {
+        TOMLParseError(_) => fail("expected valid TOML"),
+        TOMLValueError(_) => fail("expected the saved keys and value types"),
+    }
+}
+
+test "TOML: wide array-table members keep separate key indexes" {
+    var document = String {};
+    for row in 0..2 {
+        document.append("[[rows]]\n");
+        for index in 0..40 {
+            document.append_format(f"k{index} = {row * 100 + index}\n");
+        }
+    }
+    try {
+        let rows = TOMLValue::parse(document)?.get("rows")?;
+        check(rows.at(0)?.get("k38")?.as_i64()? == 38);
+        check(rows.at(1)?.get("k38")?.as_i64()? == 138);
+    } catch {
+        TOMLParseError(_) | TOMLValueError(_) => fail("expected both indexed tables to survive"),
+    }
+    let duplicate = document.byte_length();
+    document.append("k38 = 0\n");
+    try {
+        TOMLValue::validate(document)?;
+        fail("expected a duplicate key");
+    } catch {
+        TOMLParseError(error) => check(error.kind == .DuplicateKey && error.offset == duplicate),
+    }
+}
+
+test "TOML: a nested header selects the latest array-table element" {
+    let document = """
+        [[rows]]
+        [rows.info]
+        owner.name = "first"
+        [[rows]]
+        [rows.info]
+        owner.name = "second"
+        [summary]
+        count = 2
+    """;
+    try {
+        let parsed = TOMLValue::parse(document)?;
+        let rows = parsed.get("rows")?;
+        check(rows.at(0)?.get("info")?.get("owner")?.get("name")?.as_str()? == "first");
+        check(rows.at(1)?.get("info")?.get("owner")?.get("name")?.as_str()? == "second");
+        check(parsed.get("summary")?.get("count")?.as_i64()? == 2);
+    } catch {
+        TOMLParseError(_) | TOMLValueError(_) => fail(
+            "expected each header to select its own table"
+        ),
+    }
+}
+
+test "JSON: borrow array elements by key" {
+    try {
+        let owner = JSONValue::parse(r#"{"items":[0],"items":[7,8],"empty":[],"other":4}"#)?;
+        let first = owner.elements_at("items")?;
+        check(first.length() == 2 && first[0].as_i64()? == 7 && first[1].as_i64()? == 8);
+        check(owner.elements_at("empty")?.is_empty());
+        for key in ["missing", "other"] {
+            let expected: JSONValueError = if key == "missing" { .MissingKey } else { .WrongKind };
+            let rejected = try {
+                owner.elements_at(key)?;
+                false
+            } catch {
+                JSONValueError(error) => error == expected,
+            };
+            check(rejected);
+        }
+        let rejected = try {
+            first[0].elements_at("items")?;
+            false
+        } catch {
+            JSONValueError(error) => error == .WrongKind,
+        };
+        check(rejected);
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => fail(
+            "the JSON fixture must contain two array values"
+        ),
+    }
+}
+
+private const fn verify_member_lookup() {
+    try {
+        let object = JSONValue::parse(r#"{"k":1,"k":[7],"null":null}"#)?;
+        var child = object.get("k")?;
+        check(child.at(0)?.as_i64()? == 7);
+        child.set_at(0, JSONValue::integer(8))?;
+        check(child.at(0)?.as_i64()? == 8);
+        check(object.elements_at("k")?[0].as_i64()? == 7);
+        check(object.has("null")? && object.get("null")?.kind() == .Null);
+        check(!object.has("absent")?);
+        let missing = try {
+            object.get("absent")?;
+            false
+        } catch {
+            JSONValueError(error) => error == .MissingKey,
+        };
+        check(missing);
+        let rejected = try {
+            JSONValue::null().get("k")?;
+            false
+        } catch {
+            JSONValueError(error) => error == .WrongKind,
+        };
+        check(rejected);
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => fail("object lookup failed"),
+    }
+}
+
+private const fn verify_member_order() {
+    let row = r#"{"a":1,"b":2,"c":3,"d":4,"e":5}"#;
+    for tail in [
+        "{}",
+        r#"{"k":"longer than the inline string limit"}"#,
+        r#"{"k":[1],"k":[2]}"#,
+        r#"{"k":[1],"k":[2],"last":{"n":-1.0e3}}"#,
+    ] {
+        // The remaining bytes may belong to a sibling of the nested array.
+        let group = f"[{row},{row},{row},{row},{tail}]";
+        for text in [f"[{row},{row},{tail}]", f"[{group},{group},{group},{group}]"] {
+            try {
+                let document = JSONValue::parse(text)?;
+                check(document.to_json()? == text);
+            } catch {
+                JSONParseError(_) | JSONValueError(_) => fail("object members must round-trip"),
+            }
+        }
+    }
+}
+
+const test "JSON: object lookup copies the last matching child at compilation" {
+    verify_member_lookup();
+    verify_member_order();
+}
+
+test "JSON: object lookup copies the last matching child" {
+    verify_member_lookup();
+    verify_member_order();
+}
+
+private const fn verify_typed_member_lookup() {
+    try {
+        var object = JSONValue::parse(
+            r#"{"ready":true,"name":"first","name":"last","delta":-7,"size":12,"bad":1e400,"options":null,"options":{"limit":14}}"#
+        )?;
+        check(object.get_bool("ready")?);
+        check(object.get_str("name")? == "last");
+        check(object.get_i64("delta")? == -7);
+        check(object.get_u64("size")? == 12);
+        let saved = object.get_string("name")?;
+        object.set("name", JSONValue::string("new"))?;
+        check(saved == "last" && object.get_str("name")? == "new");
+        let options = object.members_at("options")?;
+        require(options.length() == 1);
+        check(options[0].0 == "limit" && options[0].1.as_u64()? == 14);
+
+        let missing = try {
+            object.members_at("absent")?;
+            false
+        } catch {
+            JSONValueError(error) => error == .MissingKey,
+        };
+        let wrong_kind = try {
+            object.members_at("ready")?;
+            false
+        } catch {
+            JSONValueError(error) => error == .WrongKind,
+        };
+        let invalid_number = try {
+            object.get_u64("bad")?;
+            false
+        } catch {
+            JSONValueError(error) => error == .NumberConversion,
+        };
+        check(missing && wrong_kind && invalid_number);
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => fail("typed object lookup failed"),
+    }
+}
+
+const test "JSON: read typed object members at compilation" {
+    verify_typed_member_lookup();
+}
+
+test "JSON: read typed object members and retain copies independently" {
+    verify_typed_member_lookup();
+}
+
+private const fn verify_layout_digest() {
+    try {
+        let rows = JSONValue::parse(
+            r"""
+            [
+                {"identity":"A","source":"a.cv","shape":"a","header":"a.hpp"},
+                {"identity":"B","source":"b.cv","shape":"b","header":"b.hpp",
+                    "header_digest":"earlier","header_digest":"digest"}
+            ]
+            """
+        )?;
+        let layouts = layout_owners(rows)?;
+        check(
+            layouts.length() == 2
+            && layouts[0].header_digest.is_empty()
+            && layouts[1].header_digest == "digest"
+        );
+        var row = rows.at(1)?;
+        row.set("header_digest", JSONValue::null())?;
+        var malformed = JSONValue::array();
+        malformed.push(&&row)?;
+        let rejected = try {
+            layout_owners(malformed)?;
+            false
+        } catch {
+            JSONValueError(error) => error == .WrongKind,
+        };
+        check(rejected);
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => fail("layout owner fixture must decode"),
+    }
+}
+
+const test "Compiler: layout digests distinguish missing and malformed entries at compilation" {
+    verify_layout_digest();
+}
+
+test "Compiler: layout digests distinguish missing and malformed entries" {
+    verify_layout_digest();
+}
+
+private const fn verify_syntax_failures() {
+    let cases: [(str, JSONParseErrorKind, usize); 13] = [
+        ("", .UnexpectedEnd, 0),
+        ("[1,]", .UnexpectedByte, 3),
+        (r#"{"first":"ok","longer than the inline key limit\q":0}"#, .InvalidEscape, 48),
+        (r#"{"first":"ok","next":"longer than the inline value limit\q"}"#, .InvalidEscape, 57),
+        (r#"{"é" 0}"#, .UnexpectedByte, 6),
+        (r#""\q""#, .InvalidEscape, 2),
+        (r#""\u0X00""#, .InvalidHex, 4),
+        (r#""é\uDC00""#, .UnpairedSurrogate, 3),
+        (r#""\uD800\u0001""#, .UnpairedSurrogate, 7),
+        ("\"a\nb\"", .ControlCharacter, 2),
+        ("[3e+]", .InvalidNumber, 4),
+        ("true x", .TrailingInput, 5),
+        (r#"["abcdefghijklmnopqrstu","ab","\q"]"#, .InvalidEscape, 32),
+    ];
+    for (text, kind, offset) in cases {
+        let validation_rejected = try {
+            JSONValue::validate(text)?;
+            false
+        } catch {
+            JSONParseError(error) => error.kind == kind && error.offset == offset,
+        };
+        let parse_rejected = try {
+            JSONValue::parse(text)?;
+            false
+        } catch {
+            JSONParseError(error) => error.kind == kind && error.offset == offset,
+        };
+        check(validation_rejected && parse_rejected);
+    }
+}
+
+private const fn verify_byte_ingress() {
+    let invalid: [u8; 4] = [0x5b, 0x7d, 0xc3, 0x22];
+    let syntax_rejected = try {
+        JSONValue::validate_bytes(invalid.slice(0, 2))?;
+        false
+    } catch {
+        JSONParseError(error) => error.kind == .UnexpectedByte && error.offset == 1,
+        UTF8Error(_) => false,
+    };
+    check(syntax_rejected);
+    let invalid_validation = try {
+        JSONValue::validate_bytes(invalid)?;
+        false
+    } catch {
+        UTF8Error(error) =>
+            error.kind == .InvalidContinuation && error.offset == 3 && error.sequence_start == 2,
+        JSONParseError(_) => false,
+    };
+    let invalid_parse = try {
+        JSONValue::parse_bytes(invalid)?;
+        false
+    } catch {
+        UTF8Error(error) =>
+            error.kind == .InvalidContinuation && error.offset == 3 && error.sequence_start == 2,
+        JSONParseError(_) => false,
+    };
+    check(invalid_validation && invalid_parse);
+
+    let text = r#""é0123456789abcdef0123456789abcdef\uD83D\uDE00\u0000終""#;
+    let expected = "é0123456789abcdef0123456789abcdef😀\0終";
+    try {
+        JSONValue::validate_bytes(text.bytes)?;
+        check(JSONValue::parse_bytes(text.bytes)?.as_str()? == expected);
+        check(decode_string(text)? == expected);
+        let runs = r#""\t\u4e2d\uD83D\uDE00\n\/a\\b\u0000\"tail""#;
+        JSONValue::validate(runs)?;
+        check(JSONValue::parse(runs)?.as_str()? == "\t中😀\n/a\\b\0\"tail");
+        let adjacent = r#""\"\\\/\u0000\r\n""#;
+        check(decode_string(adjacent)? == "\"\\/\0\r\n");
+        let object = JSONValue::parse(
+            r#"{"a\u0000b":"first","plain":"value","a\u0000b":"last\uD83D\uDE00"}"#
+        )?;
+        check(object.length()? == 3);
+        check(object.get_str("a\0b")? == "last😀");
+        check(object.get_str("plain")? == "value");
+    } catch {
+        JSONParseError(_) | UTF8Error(_) | JSONValueError(_) => fail("valid Unicode must decode"),
+    }
+}
+
+private const fn verify_depth_limit() {
+    var nested: [u8; 130] = {};
+    for index in 0usize..65 {
+        nested[index] = 0x5b;
+        nested[129 - index] = 0x5d;
+    }
+    try {
+        let limit = nested.slice(1, 129);
+        JSONValue::validate_bytes(limit)?;
+        check(JSONValue::parse_bytes(limit)?.kind() == .Array);
+    } catch {
+        JSONParseError(_) | UTF8Error(_) => fail("64 nested containers must be accepted"),
+    }
+    let invalid_validation = try {
+        JSONValue::validate_bytes(nested)?;
+        false
+    } catch {
+        JSONParseError(error) => error.kind == .DepthLimit && error.offset == 64,
+        UTF8Error(_) => false,
+    };
+    let invalid_parse = try {
+        JSONValue::parse_bytes(nested)?;
+        false
+    } catch {
+        JSONParseError(error) => error.kind == .DepthLimit && error.offset == 64,
+        UTF8Error(_) => false,
+    };
+    check(invalid_validation && invalid_parse);
+}
+
+const test "JSON: static parsing and validation preserve ingress contracts" {
+    verify_syntax_failures();
+    verify_byte_ingress();
+    verify_depth_limit();
+}
+
+test "JSON: parsing and validation preserve ingress contracts" {
+    verify_syntax_failures();
+    verify_byte_ingress();
+    verify_depth_limit();
+}

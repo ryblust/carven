@@ -1,0 +1,39 @@
+import std::analysis using { AnalysisError, FunctionImpact, SemanticReview, semantic_impact }
+
+private const fn report(label: str, review: SemanticReview, side: FunctionImpact) {
+    println(
+        f"{label}: {side.affected.length()} affected, {side.unique.length()} only here, {side.unresolved.length()} with opaque uses"
+    );
+    for change in side.changes {
+        let item = addressof(review.functions[change.index]);
+        let at = item->selection.start;
+        let location = f"  {item->name}  {item->path}@{at}  via {item->entry}";
+        if change.edited => println(f"  source{location}");
+        if change.signature => println(f"  signature{location}");
+        if change.bindings => println(f"  binding{location}");
+        if change.constants => println(f"  constant{location}");
+        if change.layouts => println(f"  layout{location}");
+    }
+    for index in side.unresolved {
+        let user = addressof(review.functions[index]);
+        for site in user->unresolved_sites {
+            println(
+                f"  unresolved {site.kind}  {user->name}  {user->path}@{site.span.start}  via {user->entry}"
+            );
+        }
+    }
+    for edge in side.uses {
+        let user = addressof(review.functions[edge.user]);
+        let target = addressof(review.functions[edge.target]);
+        let use = addressof(user->uses[edge.site]);
+        println(
+            f"  {use->kind}  {user->name}  {user->path}@{use->span.start} -> {target->name}  {target->path}@{target->selection.start}  via {user->entry}"
+        );
+    }
+}
+
+const fn compare_reviews(before: SemanticReview, after: SemanticReview) throw AnalysisError {
+    let impact = semantic_impact(before, after)?;
+    report("Before", before, impact.before);
+    report("After", after, impact.after);
+}

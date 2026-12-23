@@ -1,0 +1,70 @@
+import std::utf using lines;
+
+private const fn object_arm(text: str) -> String {
+    var result = String {};
+    let rows = lines(text);
+    for index in 0..rows.length() {
+        if index != 0 => result.append("\n                            ");
+        result.append(rows[index]);
+    }
+    return result;
+}
+
+const before_deferred_width = object_arm(
+    r"""
+                            // Reserve only after two equal adjacent widths and a third valid member.
+                            if index == 2 && stable_object_width >= 5 && stable_object_width <= 8 {
+                                result.reserve(stable_object_width);
+                            }
+"""
+);
+
+const after_deferred_width = object_arm(
+    r"""
+                            // Hold the second member locally until the original reserve gate is known.
+                            if index == 1 && stable_object_width >= 5 && stable_object_width <= 8 {
+                                var pending = JSONValue::null();
+                                JSONValue::read_value(bytes, &state, element, &pending, 0)?;
+                                let third = next_event(bytes, &state)?;
+                                if third == .ObjectEnd {
+                                    result.push(&&(&&key, &&pending));
+                                    destination = { node: .Object(&&result) };
+                                    return;
+                                }
+                                assert(third == .KeyBegin);
+                                var third_key = String {};
+                                read_string_contents(bytes, &state.offset, &state.strings, &third_key)?;
+                                let value = next_event(bytes, &state)?;
+                                result.reserve(stable_object_width);
+                                result.push(&&(&&key, &&pending));
+                                result.push(&&(&&third_key, JSONValue::null()));
+                                JSONValue::read_value(bytes, &state, value, &result[2].1, 0)?;
+                                continue;
+                            }
+"""
+);
+
+const fn deferred_width_witnesses() -> Vector<(String, String)> {
+    let six = "{\"a\":0,\"b\":1,\"c\":2,\"d\":3,\"e\":4,\"f\":5}";
+    let start = f"{{\"records\":[{six},{six},";
+    return [
+        (
+            "exactly_two_container_members",
+            f"{start}{{\"a\":[1,{{\"owned\":\"some independently owned text\"}}],\"b\":{{\"deep\":[true,false]}} \r\n\t}}]}}"
+        ),
+        (
+            "third_container_after_pending_value",
+            f"{start}{{\"a\":[1],\"b\":{{\"deep\":[true,false]}},\"c\":[null,\"independently owned text\"],\"d\":3,\"e\":4,\"f\":5}}]}}"
+        ),
+        ("bad_third_key_escape", f"{start}{{\"a\":0,\"b\":1,\"\\uD800\":0}}]}}"),
+        ("missing_third_value", f"{start}{{\"a\":0,\"b\":[1,null],\"c\":}}]}}"),
+        (
+            "invalid_third_string_contents",
+            f"{start}{{\"a\":0,\"b\":{{\"deep\":true}},\"c\":\"\\us123\"}}]}}"
+        ),
+        (
+            "shorter_valid_third_and_fourth",
+            f"{start}{{\"a\":0,\"b\":1,\"c\":2}},{six},{six},{{\"a\":0,\"b\":1,\"c\":2,\"d\":3}}]}}"
+        )
+    ];
+}

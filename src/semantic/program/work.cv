@@ -1,0 +1,134 @@
+import .model using {
+    ConstructionRequest,
+    ConstructionWork,
+    ExpansionStep,
+    SourceOccurrence,
+    StaticEnvironment,
+}
+import frontend.parsing.tree using ExprID;
+import semantic.body.context using { BodyInput, BodyQuery, query_remaining }
+import semantic.constant.roots using same_occurrence;
+import source.text using Span;
+
+struct ObservationWork {
+    source: usize,
+    span: Span,
+    remaining: usize,
+}
+
+enum ObservationBudget {
+    Unbounded,
+    Bounded(ObservationWork),
+}
+
+const fn consume_observation(&budget: ObservationBudget, units: usize) -> bool {
+    match budget {
+        .Unbounded => return true,
+        .Bounded(&work) => {
+            if units > work.remaining => return false;
+            work.remaining -= units;
+            return true;
+        },
+    }
+}
+
+const fn retain_observation(&budget: ObservationBudget, query: BodyQuery) {
+    match &budget {
+        .Bounded(&work) => {
+            let remaining = query_remaining(query);
+            if remaining < work.remaining => work.remaining = remaining;
+        },
+        .Unbounded => {},
+    }
+}
+
+struct ConstructionGrant {
+    key: SourceOccurrence,
+    units: usize,
+}
+
+struct ConstructionView {
+    grants: [ConstructionGrant],
+}
+
+private const fn granted(view: ConstructionView, key: SourceOccurrence) -> usize {
+    for grant in view.grants {
+        if same_occurrence(grant.key, key) => return grant.units;
+    }
+    return 0;
+}
+
+// Only the request owner approves work. Retrying a suspended constructor reuses
+// the same occurrence rather than charging for its already admitted expansion.
+class ConstructionLedger {
+    remaining: usize,
+    grants: Vector<ConstructionGrant>,
+
+    const fn new(limit: usize) -> ConstructionLedger => {
+        remaining: limit,
+        grants: [],
+    };
+
+    const fn view(self) -> ConstructionView => { grants: self.grants };
+
+    const fn charge(&self, units: usize) -> bool {
+        if units > self.remaining => return false;
+        self.remaining -= units;
+        return true;
+    }
+
+    const fn approve(&self, work: ConstructionWork) -> bool {
+        let previous = granted(self.view(), work.key);
+        if previous >= work.units => return true;
+        let added = work.units - previous;
+        if !self.charge(added) => return false;
+
+        for index in 0..self.grants.length() {
+            if same_occurrence(self.grants[index].key, work.key) {
+                self.grants[index].units = work.units;
+                return true;
+            }
+        }
+        self.grants.push({
+            key: work.key,
+            units: work.units
+        });
+        return true;
+    }
+}
+
+const fn require_work(view: ConstructionView, request: ConstructionWork) throw ConstructionRequest {
+    let units = if request.units == 0 { 1usize } else { request.units };
+    if granted(view, request.key) < units => throw .Work({
+        key: request.key,
+        units: units,
+    });
+}
+
+const fn require_construction(
+    input: BodyInput,
+    site: ExprID,
+    count: usize
+) throw ConstructionRequest {
+    let key = SourceOccurrence {
+        environment: match input.environment {
+            .Module => StaticEnvironment::Module,
+            .Callable(id) => .Callable(id),
+            .Instance(id) => .Instance(id),
+            .Test(id) => .Test(id),
+        },
+        site: .Expression({
+            source: input.module,
+            initializer: site,
+            annotation: .Inferred,
+        }),
+        expansion: Vector<ExpansionStep>::from_slice(input.expansion),
+    };
+    require_work(
+        input.catalog.work,
+        {
+            key: key,
+            units: count,
+        }
+    )?;
+}

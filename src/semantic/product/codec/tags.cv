@@ -1,0 +1,143 @@
+import .binary using ProductError;
+import frontend.parsing.tree using { ParameterAccess, SourceStage }
+import output.capture using OutputStream;
+import semantic.product.reference.context using { Decoder, Encoder }
+import semantic.program.access using {
+    AliasRelation,
+    BorrowRetention,
+    BorrowSourceKind,
+    MutationKind
+}
+import semantic.program.model using { ControlRole, ReportKind, StaticPurpose }
+import semantic.type.canonical using {
+    AssignmentOperation,
+    BinaryOperation,
+    CastKind,
+    ProvidedFunction,
+    SimdOperation,
+    UnaryOperation
+}
+import std::meta using { active_case, construct, meta }
+
+// Archive tags predate reflection. Reordering a declaration requires a protocol decision.
+private const fn members<T>(const names: [str]) -> [T; names.length()] {
+    const match meta<T>().kind {
+        .Enum => {
+            assert(names.length() <= 256 && names.length() == meta<T>().cases.length());
+            for c in meta<T>().cases {
+                assert(c.name == names[c.index], "archive member order changed");
+            }
+            return const for c in meta<T>().cases => construct<T>(c.index, ());
+        },
+        _ => assert(false, "requires enum"),
+    }
+}
+
+const alias_relation_tags = members<AliasRelation>(["Overlap", "Ancestor", "StrictAncestor"]);
+const assignment_operation_tags = members<AssignmentOperation>(
+    [
+        "Set",
+        "Add",
+        "Subtract",
+        "Multiply",
+        "Divide",
+        "Remainder",
+        "BitAnd",
+        "BitOr",
+        "BitXor",
+        "ShiftLeft",
+        "ShiftRight"
+    ]
+);
+const binary_operation_tags = members<BinaryOperation>(
+    [
+        "Add",
+        "Subtract",
+        "Multiply",
+        "Divide",
+        "Remainder",
+        "Equal",
+        "NotEqual",
+        "Less",
+        "LessEqual",
+        "Greater",
+        "GreaterEqual",
+        "And",
+        "Or",
+        "BitAnd",
+        "BitOr",
+        "BitXor",
+        "ShiftLeft",
+        "ShiftRight"
+    ]
+);
+const borrow_retention_tags = members<BorrowRetention>(["Contents", "Storage"]);
+const borrow_source_kind_tags = members<BorrowSourceKind>(["Storage", "Contents", "Holds"]);
+const cast_kind_tags = members<CastKind>(["Explicit", "Contextual", "FloatToInteger"]);
+const control_role_tags = members<ControlRole>(["Statement", "Value"]);
+const mutation_kind_tags = members<MutationKind>(["Content", "Structural"]);
+const output_stream_tags = members<OutputStream>(["Standard", "Error"]);
+const parameter_access_tags = members<ParameterAccess>(["Read", "Write", "Take"]);
+const provided_function_tags = members<ProvidedFunction>(
+    [
+        "ReadInput",
+        "CancelPoint",
+        "MonotonicNow",
+        "WaitUntil",
+        "YieldOnce",
+        "Checkpoint",
+        "CancelRequested"
+    ]
+);
+const report_kind_tags = members<ReportKind>(["Assert", "Check", "Require", "Fail"]);
+const simd_operation_tags = members<SimdOperation>(
+    [
+        "Splat",
+        "FromArray",
+        "ToArray",
+        "Load",
+        "LoadPartial",
+        "Lane",
+        "WithLane",
+        "Swizzle",
+        "Lookup",
+        "Extract",
+        "ShiftLeft",
+        "ShiftRight",
+        "FromBits",
+        "Prefix",
+        "Bits",
+        "Any",
+        "All",
+        "Count",
+        "FirstOr",
+        "Select",
+        "Sum",
+        "IsFinite",
+        "Sqrt",
+        "Abs",
+        "Min",
+        "Max",
+        "Clamp"
+    ]
+);
+const source_stage_tags = members<SourceStage>(["Runtime", "Static"]);
+const static_purpose_tags = members<StaticPurpose>(["Value", "TypeDependency"]);
+const unary_operation_tags = members<UnaryOperation>(["Negate", "Not", "BitNot"]);
+
+const fn write_tag<T>(&encoder: Encoder, value: T) =>
+    encoder.output.byte(active_case(value).index as u8);
+
+const fn read_tag<T>(&decoder: Decoder, tags: [T]) -> T throw ProductError {
+    const match meta<T>().kind {
+        .Enum => {
+            let slot = decoder.input.byte()? as usize;
+            if slot >= tags.length() {
+                const message = f"invalid {meta<T>().name} product tag";
+                throw ProductError { message: message };
+            }
+            return tags[slot];
+        },
+        _ => assert(false),
+    }
+}

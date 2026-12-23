@@ -1,0 +1,389 @@
+import .concrete using TriviaIndex;
+import .keyword using classify;
+import .token using { Token, TokenKind }
+import source.text using { CompileError, byte_span }
+import std::collections using StaticIndex;
+import std::simd.scan using { ByteSet, byte_range, find_from, one_of, prefix_end, set_union }
+import std::utf using ends_with;
+
+private const whitespace = one_of(" \t\r\n".bytes);
+
+private const digits = byte_range(0x30, 0x39);
+
+private const hexadecimal_digits = set_union(
+    digits,
+    set_union(byte_range(0x41, 0x46), byte_range(0x61, 0x66))
+);
+
+private const binary_digits = byte_range(0x30, 0x31);
+
+private const octal_digits = byte_range(0x30, 0x37);
+
+private const identifier_start = set_union(
+    set_union(byte_range(0x41, 0x5a), byte_range(0x61, 0x7a)),
+    one_of("_".bytes)
+);
+
+private const identifier_continue = set_union(identifier_start, digits);
+
+private const line_end = one_of("\r\n".bytes);
+
+private const horizontal_space = one_of(" \t".bytes);
+
+private const fn contains(byte: u8, const set: ByteSet) -> bool =>
+    (set.words[(byte >> 6) as usize] & (1u64 << ((byte & 63) as u64))) != 0;
+
+// The scalar branch is a reference for scanner boundary and tail tests.
+private const fn scan_prefix(
+    bytes: [u8],
+    start: usize,
+    const set: ByteSet,
+    const simd: bool
+) -> usize {
+    const if simd {
+        // Most trivia and identifier tails end before a vector load is worthwhile.
+        var offset = start;
+        while offset < bytes.length() && offset - start < 2 {
+            if !contains(bytes[offset], set) => return offset;
+            offset += 1;
+        }
+        return prefix_end(bytes, offset, set);
+    } else {
+        var offset = start;
+        while offset < bytes.length() && contains(bytes[offset], set) {
+            offset += 1;
+        }
+        return offset;
+    }
+}
+
+private const fn scan_comment(bytes: [u8], start: usize, const simd: bool) -> usize {
+    const if simd {
+        return find_from(bytes, start, line_end);
+    } else {
+        var offset = start;
+        while offset < bytes.length() && bytes[offset] != 0x0a && bytes[offset] != 0x0d {
+            offset += 1;
+        }
+        return offset;
+    }
+}
+
+private const fn keyword(bytes: [u8], start: usize, end: usize) -> TokenKind =>
+    classify(str::from_utf8_unchecked(bytes.slice(start, end)));
+
+private const fn take_next(bytes: [u8], &offset: usize, expected: u8) -> bool {
+    if offset == bytes.length() || bytes[offset] != expected {
+        return false;
+    }
+    offset += 1;
+    return true;
+}
+
+private const fn error(start: usize, end: usize, message: str) -> CompileError => {
+    span: byte_span(start, end),
+    message: message,
+    ...
+};
+
+private const suffixes: [str] = [
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "isize",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "usize",
+    "ns",
+    "us",
+    "ms",
+    "s",
+];
+private const integer_suffixes = StaticIndex<str>::new(suffixes);
+
+const fn explicit_integer(text: str) -> bool {
+    for suffix in suffixes {
+        if ends_with(text, suffix) => return true;
+    }
+    return false;
+}
+
+private const fn scan_number(
+    bytes: [u8],
+    &offset: usize,
+    previous: TokenKind,
+    const simd: bool
+) -> TokenKind throw CompileError {
+    let start = offset;
+    let prefix = if bytes[start] == 0x30 && start + 1 < bytes.length() {
+        bytes[start + 1]
+    } else {
+        0u8
+    };
+    let based = match prefix {
+        0x78 | 0x58 | 0x62 | 0x42 | 0x6f | 0x4f => true,
+        _ => false,
+    };
+    let first = start + if based { 2usize } else { 1usize };
+    offset = match prefix {
+        0x78 | 0x58 => scan_prefix(bytes, first, hexadecimal_digits, simd),
+        0x62 | 0x42 => scan_prefix(bytes, first, binary_digits, simd),
+        0x6f | 0x4f => scan_prefix(bytes, first, octal_digits, simd),
+        _ => scan_prefix(bytes, first, digits, simd),
+    };
+
+    var valid = !based || offset != first;
+    var floating = false;
+    if !based {
+        // Member positions end before the next dot, including chained positions.
+        if previous != .Dot
+            && previous != .Arrow
+            && offset + 1 < bytes.length()
+            && bytes[offset] == 0x2e
+            && contains(bytes[offset + 1], digits)
+        {
+            floating = true;
+            offset = scan_prefix(bytes, offset + 2, digits, simd);
+        }
+        if offset < bytes.length() && (bytes[offset] == 0x65 || bytes[offset] == 0x45) {
+            floating = true;
+            offset += 1;
+            if offset < bytes.length() && (bytes[offset] == 0x2b || bytes[offset] == 0x2d) {
+                offset += 1;
+            }
+            let exponent = offset;
+            offset = scan_prefix(bytes, offset, digits, simd);
+            valid = offset != exponent;
+        }
+    }
+    let core_end = offset;
+
+    if offset < bytes.length() && contains(bytes[offset], identifier_continue) {
+        offset = scan_prefix(bytes, offset + 1, identifier_continue, simd);
+    }
+    if valid {
+        if core_end == offset => return if floating { .Floating } else { .Integer };
+        let suffix = str::from_utf8_unchecked(bytes.slice(core_end, offset));
+        if !based && (suffix == "f32" || suffix == "f64") => return .Floating;
+        if !floating && integer_suffixes.contains(suffix) => return .Integer;
+    }
+    throw error(
+        start,
+        offset,
+        if based { "malformed base-prefixed integer literal" } else { "malformed decimal literal" }
+    );
+}
+
+private const fn take_line_end(bytes: [u8], &offset: usize) -> bool {
+    if take_next(bytes, &offset, 0x0d) {
+        take_next(bytes, &offset, 0x0a);
+        return true;
+    }
+    return take_next(bytes, &offset, 0x0a);
+}
+
+private const fn scan_cpp_source_fragment(
+    bytes: [u8],
+    start: usize,
+    const simd: bool
+) -> usize throw CompileError {
+    let introducer = "#[cpp]".bytes;
+    var offset = start;
+    for byte in introducer {
+        if !take_next(bytes, &offset, byte) =>
+            throw error(start, offset, "expected '#[cpp]' C++ source fragment introducer");
+    }
+    let spaces = scan_prefix(bytes, offset, horizontal_space, simd);
+    if spaces == offset => throw error(
+        start,
+        offset,
+        "expected horizontal whitespace before the C++ source fragment fence"
+    );
+    offset = spaces;
+    let fence_start = offset;
+    while take_next(bytes, &offset, 0x2d) {
+    }
+    let fence_size = offset - fence_start;
+    if fence_size < 3 => throw error(
+        start,
+        offset,
+        "a C++ source fragment fence requires at least three '-' characters"
+    );
+    offset = scan_prefix(bytes, offset, horizontal_space, simd);
+    if !take_line_end(bytes, &offset) =>
+        throw error(start, offset, "expected a line ending after the C++ source fragment fence");
+    // lex validates UTF-8 once. Payload lines are otherwise opaque, including C++ quotes.
+    while offset < bytes.length() {
+        let start_of_line = offset;
+        offset = scan_prefix(bytes, offset, horizontal_space, simd);
+        let closing_start = offset;
+        while take_next(bytes, &offset, 0x2d) {
+        }
+        let closing_size = offset - closing_start;
+        offset = scan_prefix(bytes, offset, horizontal_space, simd);
+        if closing_size == fence_size
+            && (offset == bytes.length() || contains(bytes[offset], line_end)) =>
+            return offset;
+        offset = scan_comment(bytes, start_of_line, simd);
+        take_line_end(bytes, &offset);
+    }
+    throw error(start, offset, "unterminated C++ source fragment; expected a matching fence");
+}
+
+private const fn symbol(bytes: [u8], &offset: usize) -> TokenKind throw CompileError {
+    let start = offset;
+    let byte = bytes[offset];
+
+    offset += 1;
+
+    return match byte {
+        0x28 => .LeftParen,
+        0x29 => .RightParen,
+        0x7b => .LeftBrace,
+        0x7d => .RightBrace,
+        0x5b => .LeftBracket,
+        0x5d => .RightBracket,
+        0x3a => if take_next(bytes, &offset, 0x3a) { .ColonColon } else { .Colon },
+        0x2e => if take_next(bytes, &offset, 0x2e) {
+            if take_next(bytes, &offset, 0x2e) {
+                .Ellipsis
+            } else if take_next(bytes, &offset, 0x3d) {
+                .DotDotEqual
+            } else {
+                .DotDot
+            }
+        } else {
+            .Dot
+        },
+        0x3b => .Semicolon,
+        0x3f => .Question,
+        0x7e => .Tilde,
+        0x2c => .Comma,
+        0x2b => if take_next(bytes, &offset, 0x2b) {
+            .PlusPlus
+        } else if take_next(bytes, &offset, 0x3d) {
+            .PlusEqual
+        } else {
+            .Plus
+        },
+        0x2a => if take_next(bytes, &offset, 0x3d) { .StarEqual } else { .Star },
+        0x2f => if take_next(bytes, &offset, 0x3d) { .SlashEqual } else { .Slash },
+        0x25 => if take_next(bytes, &offset, 0x3d) { .PercentEqual } else { .Percent },
+        0x2d => if take_next(bytes, &offset, 0x2d) {
+            .MinusMinus
+        } else if take_next(bytes, &offset, 0x3e) {
+            .Arrow
+        } else if take_next(bytes, &offset, 0x3d) {
+            .MinusEqual
+        } else {
+            .Minus
+        },
+        0x3d => if take_next(bytes, &offset, 0x3d) {
+            .EqualEqual
+        } else if take_next(bytes, &offset, 0x3e) {
+            .FatArrow
+        } else {
+            .Equal
+        },
+        0x21 => if take_next(bytes, &offset, 0x3d) { .BangEqual } else { .Bang },
+        0x3c => if take_next(bytes, &offset, 0x3d) { .LessEqual } else { .Less },
+        0x3e => if take_next(bytes, &offset, 0x3d) { .GreaterEqual } else { .Greater },
+        0x26 => if take_next(bytes, &offset, 0x26) {
+            .AndAnd
+        } else if take_next(bytes, &offset, 0x3d) {
+            .AmpersandEqual
+        } else {
+            .Ampersand
+        },
+        0x7c => if take_next(bytes, &offset, 0x7c) {
+            .OrOr
+        } else if take_next(bytes, &offset, 0x3d) {
+            .PipeEqual
+        } else if take_next(bytes, &offset, 0x3e) {
+            .PipeGreater
+        } else {
+            .Pipe
+        },
+        0x5e => if take_next(bytes, &offset, 0x3d) { .CaretEqual } else { .Caret },
+        0x80..=0xff => throw CompileError {
+            span: byte_span(start, offset),
+            message: "identifiers must use ASCII characters",
+            ...
+        },
+        _ => throw CompileError {
+            span: byte_span(start, offset),
+            message: f"unsupported source byte {byte}",
+            ...
+        },
+    };
+}
+
+const fn scan_gap(bytes: [u8], start: usize, const simd: bool, index: ptr<&TriviaIndex>) -> usize {
+    var offset = start;
+    while {
+        if index != nullptr {
+            while offset < bytes.length() {
+                let first = offset;
+                let byte = bytes[offset];
+                if byte == 0x0a || byte == 0x0d {
+                    ++offset;
+                    if byte == 0x0d && offset < bytes.length() && bytes[offset] == 0x0a => ++offset;
+                    index->items.push({
+                        kind: .Break,
+                        span: byte_span(first, offset)
+                    });
+                } else {
+                    offset = scan_prefix(bytes, first, horizontal_space, simd);
+                    if offset == first => break;
+                    index->items.push({
+                        kind: .Horizontal,
+                        span: byte_span(first, offset)
+                    });
+                }
+            }
+        } else {
+            offset = scan_prefix(bytes, offset, whitespace, simd);
+        }
+        if offset + 1 >= bytes.length() || bytes[offset] != 0x2f || bytes[offset + 1] != 0x2f {
+            if index != nullptr => index->ends.push(index->items.length() as u32);
+            return offset;
+        }
+        let first = offset;
+        offset = scan_comment(bytes, offset + 2, simd);
+        if index != nullptr => index->items.push({
+            kind: .Comment,
+            span: byte_span(first, offset)
+        });
+    }
+}
+
+const fn after_trivia(bytes: [u8], start: usize, const simd: bool) -> usize =>
+    scan_gap(bytes, start, simd, nullptr);
+
+const fn ordinary_token(
+    bytes: [u8],
+    start: usize,
+    previous: TokenKind,
+    const simd: bool
+) -> Token throw CompileError {
+    var offset = start;
+    var kind = TokenKind::End;
+    if bytes[offset] == 0x23 {
+        offset = scan_cpp_source_fragment(bytes, offset, simd)?;
+        kind = .CppSourceFragment;
+    } else if contains(bytes[offset], identifier_start) {
+        offset = scan_prefix(bytes, offset + 1, identifier_continue, simd);
+        kind = keyword(bytes, start, offset);
+    } else if contains(bytes[offset], digits) {
+        kind = scan_number(bytes, &offset, previous, simd)?;
+    } else {
+        kind = symbol(bytes, &offset)?;
+    }
+    return {
+        kind: kind,
+        span: byte_span(start, offset)
+    };
+}

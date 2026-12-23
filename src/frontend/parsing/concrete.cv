@@ -1,0 +1,105 @@
+import .parse using { RecoveredSyntax, recover_parse }
+import .tree using {
+    Enum,
+    Expression,
+    Function,
+    HeaderImport,
+    Import,
+    Pattern,
+    Record,
+    SyntaxFile,
+    Test
+}
+import frontend.lexing.concrete using {
+    ConcreteTokens,
+    ConcreteView,
+    absent,
+    concrete_view,
+    starting
+}
+import frontend.lexing.scan using inspect_gaps;
+import source.text using CompileError;
+
+// All three owners outlive this borrowed view.
+struct ConcreteSyntax {
+    concrete: ConcreteView,
+    expressions: [Expression],
+    patterns: [Pattern],
+    imports: [Import],
+    headers: [HeaderImport],
+    functions: [Function],
+    records: [Record],
+    enums: [Enum],
+    tests: [Test],
+}
+
+const fn syntax_view(bytes: [u8], tokens: ConcreteTokens, syntax: SyntaxFile) -> ConcreteSyntax => {
+    concrete: concrete_view(bytes, tokens),
+    expressions: syntax.expressions,
+    patterns: syntax.patterns,
+    imports: syntax.imports,
+    headers: syntax.headers,
+    functions: syntax.functions,
+    records: syntax.records,
+    enums: syntax.enums,
+    tests: syntax.tests,
+};
+
+struct ConcreteInspection {
+    concrete: ConcreteTokens,
+    lexical_issues: Vector<CompileError>,
+    recovered: RecoveredSyntax,
+}
+
+// The byte buffer is borrowed from the caller. Even rejected lexemes are retained
+// as written. Missing punctuation belongs exclusively to the parser's side table.
+const fn inspect_concrete(bytes: [u8]) -> ConcreteInspection {
+    var result = ConcreteInspection {};
+    var scan = inspect_gaps(bytes, true, addressof(&result.concrete.trivia));
+    if !scan.source.tokens.is_empty() {
+        result.recovered = recover_parse(bytes, scan.source, ~0usize, false, true);
+    }
+    result.lexical_issues = scan.errors;
+    result.concrete.tokens = (&&scan).source.tokens;
+    return result;
+}
+
+const test "Concrete syntax: nested unfinished blocks have distinct missing braces at the same EOF" {
+    let input = "fn f(x: bool) { if x { return 1; // keep\r\n";
+    let inspected = inspect_concrete(input.bytes);
+    require(inspected.recovered.missing.length() == 2);
+    for token in inspected.recovered.missing {
+        check(token.kind == .RightBrace && token.span.start == token.span.end);
+        check(token.span.end as usize == input.byte_length());
+    }
+    let last = inspected.concrete.tokens.length() - 1;
+    check(inspected.concrete.tokens[last].kind == .End);
+    check(
+        inspected.concrete.trivia.items[inspected.concrete.trivia.ends[last] as usize - 1].kind == .Break
+    );
+}
+
+const test "Concrete syntax: an unexpected token has spelling beside a missing semicolon" {
+    let text = "fn f() { return 1 } )\r\nfn kept() => 2;";
+    let inspected = inspect_concrete(text.bytes);
+    require(inspected.recovered.missing.length() == 1);
+    let missing = inspected.recovered.missing[0];
+    check(missing.kind == .Semicolon && missing.span.start == missing.span.end);
+    check(missing.span.start as usize == "fn f() { return 1 ".byte_length());
+    let offset = "fn f() { return 1 } ".byte_length();
+    let extra = starting(inspected.concrete.tokens, offset);
+    require(extra != absent);
+    let written = inspected.concrete.tokens[extra];
+    check(written.kind == .RightParen && written.span.end as usize == offset + 1);
+}
+
+const test "Concrete syntax: a comparison discards its tentative generic closer" {
+    let text = "fn f() { return left < right }";
+    let inspected = inspect_concrete(text.bytes);
+    require(inspected.recovered.issues.length() == 1);
+    require(inspected.recovered.missing.length() == 1);
+    let written = "fn f() { return left < right ".byte_length();
+    let token = inspected.recovered.missing[0];
+    check(token.kind == .Semicolon);
+    check(token.span.start as usize == written && token.span.end == token.span.start);
+}

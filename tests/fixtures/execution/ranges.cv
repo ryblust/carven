@@ -1,0 +1,126 @@
+enum Payload {
+    Pair(i32, i32),
+    Empty
+}
+
+struct Fault {
+    code: i32
+}
+
+const fn bound(&trace: i32, digit: i32, value: i32) -> i32 {
+    trace = trace * 10 + digit;
+    return value;
+}
+
+const fn reject(&trace: i32) -> bool {
+    trace = trace * 10 + 3;
+    return false;
+}
+
+const fn failed_bound(&trace: i32, digit: i32, code: i32) -> i32 throw Fault {
+    trace = trace * 10 + digit;
+    throw Fault { code: code };
+}
+
+const fn contains(value: i32, low: i32, high: i32) -> bool =>
+    match value {
+        low..=high => true,
+        _ => false,
+    };
+
+const fn half_open(value: i32, low: i32, high: i32) -> bool =>
+    match value {
+        low..high => true,
+        _ => false,
+    };
+
+const fn signed_partition(value: i8) -> i32 =>
+    match value {
+        ..0 => -1,
+        0..=127 => 1,
+    };
+
+const fn byte_partition(value: u8) -> i32 =>
+    match value {
+        0..128 => 0,
+        128..=255 => 1,
+    };
+
+const fn correlated(value: (bool, u8)) -> i32 =>
+    match value {
+        (false, ..128) | (true, 128..) => 1,
+        (false, 128..) | (true, ..128) => 2,
+    };
+
+private const fn main() {
+    var trace = 0;
+    let selected = match 5 {
+        (bound(&trace, 1, 10))..=(bound(&trace, 2, 20)) => 0,
+        (bound(&trace, 3, 0))..=(bound(&trace, 4, 10)) | (bound(&trace, 5, 0))..10 => 1,
+        _ => 2,
+    };
+    println(selected, trace);
+
+    trace = 0;
+    let pair = Payload::Pair(1, 5);
+    let first = match pair {
+        .Pair(0, (bound(&trace, 1, 0))..10) => 0,
+        _ => 7,
+    };
+    let empty = Payload::Empty;
+    let second = match empty {
+        .Pair(_, (bound(&trace, 2, 0))..10) => 0,
+        .Empty => 8,
+        _ => 9,
+    };
+    println(first, second, trace);
+
+    let limit = 3;
+    println(
+        match (1, 2) {
+            (limit, ..=limit) => limit,
+            _ => -1,
+        }
+    );
+
+    trace = 0;
+    let guarded = match 5 {
+        0..=(bound(&trace, 1, 10)) | (bound(&trace, 2, 0))..10 if reject(&trace) => 1,
+        _ => 2,
+    };
+    println(guarded, trace);
+    println(contains(5, 8, 3), contains(5, 5, 5), half_open(5, 5, 5));
+    println(signed_partition(-128), signed_partition(0), signed_partition(127));
+    println(byte_partition(0), byte_partition(255));
+
+    let maximum = 18446744073709551615u64;
+    println(
+        match maximum {
+            0..18446744073709551615 => false,
+            18446744073709551615.. => true,
+        }
+    );
+    println(correlated((false, 2)), correlated((true, 2)));
+
+    trace = 0;
+    let upper_failure = try {
+        match 5 {
+            (bound(&trace, 1, 0))..=(failed_bound(&trace, 2, 7)?) => 0,
+            _ => 1,
+        }
+    } catch {
+        Fault(error) => error.code,
+    };
+    println(upper_failure, trace);
+
+    trace = 0;
+    let lower_failure = try {
+        match 5 {
+            (failed_bound(&trace, 3, 8)?)..=(bound(&trace, 4, 10)) => 0,
+            _ => 1,
+        }
+    } catch {
+        Fault(error) => error.code,
+    };
+    println(lower_failure, trace);
+}

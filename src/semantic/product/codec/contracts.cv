@@ -1,0 +1,299 @@
+import .atoms using {
+    read_bool,
+    read_failures,
+    read_flags,
+    read_type_ref,
+    read_usize,
+    write_bool,
+    write_failures,
+    write_flags,
+    write_type_ref,
+    write_usize
+}
+import .binary using { ProductError, Writer }
+import .fields using { read_conflict_set, write_conflict_set }
+import .tags using {
+    alias_relation_tags,
+    borrow_retention_tags,
+    borrow_source_kind_tags,
+    mutation_kind_tags,
+    parameter_access_tags,
+    read_tag,
+    source_stage_tags,
+    write_tag
+}
+import semantic.product.reference.context using { Decoder, Encoder }
+import semantic.program.access using {
+    ConflictCheck,
+    InputID,
+    InputRef,
+    MutationEffect,
+    PlaceProjection,
+    ReturnedBorrow,
+    WriteBorrowEffect
+}
+import semantic.program.model using { CallableContract, ParameterContract }
+import semantic.type.forms using { FailureRef, TypeRef }
+
+const fn write_callable_contract(&encoder: Encoder, value: CallableContract<TypeRef,FailureRef>) {
+    assert(value.state == .Closed, "only completed interfaces are published");
+    write_parameter_contracts(&encoder, value.parameters);
+    write_type_ref(&encoder, value.result);
+    write_failures(&encoder, value.failures);
+    write_bool(&encoder, value.failure_explicit);
+    write_mutation_effects(&encoder, value.mutations);
+    write_write_borrow_effects(&encoder, value.writes);
+    write_returned_borrows(&encoder, value.returned_borrows);
+    write_conflict_set(&encoder, value.conflicts);
+    write_flags(&encoder, value.stable_reads);
+    write_bool(&encoder, value.constant);
+    write_bool(&encoder, value.asynchronous);
+    write_access_flags(&encoder.output, value.stops_test, value.precise_returned_storage);
+}
+
+const fn read_callable_contract(
+    &decoder: Decoder
+) -> CallableContract<TypeRef,FailureRef> throw ProductError {
+    var value: CallableContract<TypeRef, FailureRef> = {
+        state: .Closed,
+        parameters: read_parameter_contracts(&decoder)?,
+        result: read_type_ref(&decoder)?,
+        failures: read_failures(&decoder)?,
+        failure_explicit: read_bool(&decoder)?,
+        mutations: read_mutation_effects(&decoder)?,
+        writes: read_write_borrow_effects(&decoder)?,
+        returned_borrows: read_returned_borrows(&decoder)?,
+        conflicts: read_conflict_set(&decoder)?,
+        stable_reads: read_flags(&decoder)?,
+        constant: read_bool(&decoder)?,
+        asynchronous: read_bool(&decoder)?,
+        ...
+    };
+    let flags = decoder.input.byte()?;
+    if flags > 3 => throw ProductError { message: "invalid callable access flags" };
+    value.stops_test = (flags & 1) != 0;
+    value.precise_returned_storage = (flags & 2) != 0;
+    return value;
+}
+
+// Legacy products used the low bit alone. Their returned storage stays opaque.
+const fn write_access_flags(&output: Writer, stops_test: bool, precise_returned_storage: bool) {
+    let stop: u8 = if stops_test { 1 } else { 0 };
+    let precise: u8 = if precise_returned_storage { 2 } else { 0 };
+    output.byte(stop | precise);
+}
+
+private const fn write_parameter_contracts(
+    &encoder: Encoder,
+    value: Vector<ParameterContract<TypeRef>>
+) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_parameter_contract(&encoder, item);
+    }
+}
+
+private const fn read_parameter_contracts(
+    &decoder: Decoder
+) -> Vector<ParameterContract<TypeRef>> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<ParameterContract<TypeRef>> = [];
+    for _ in 0..count {
+        values.push(read_parameter_contract(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_parameter_contract(&encoder: Encoder, value: ParameterContract<TypeRef>) {
+    write_type_ref(&encoder, value.value_type);
+    write_tag(&encoder, value.access);
+    write_tag(&encoder, value.stage);
+}
+
+private const fn read_parameter_contract(
+    &decoder: Decoder
+) -> ParameterContract<TypeRef> throw ProductError => {
+    value_type: read_type_ref(&decoder)?,
+    access: read_tag(&decoder, parameter_access_tags)?,
+    stage: read_tag(&decoder, source_stage_tags)?,
+};
+
+const fn write_mutation_effects(&encoder: Encoder, value: Vector<MutationEffect>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_mutation_effect(&encoder, item);
+    }
+}
+
+private const fn read_mutation_effects(
+    &decoder: Decoder
+) -> Vector<MutationEffect> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<MutationEffect> = [];
+    for _ in 0..count {
+        values.push(read_mutation_effect(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_mutation_effect(&encoder: Encoder, value: MutationEffect) {
+    write_input_ref(&encoder, value.target);
+    write_tag(&encoder, value.kind);
+}
+
+private const fn read_mutation_effect(&decoder: Decoder) -> MutationEffect throw ProductError => {
+    target: read_input_ref(&decoder)?,
+    kind: read_tag(&decoder, mutation_kind_tags)?,
+};
+
+const fn write_input_ref(&encoder: Encoder, value: InputRef) {
+    write_usize(&encoder, value.parameter);
+    write_tag(&encoder, value.kind);
+    write_place_projections(&encoder, value.path);
+}
+
+const fn read_input_ref(&decoder: Decoder) -> InputRef throw ProductError => {
+    parameter: read_usize(&decoder)?,
+    kind: read_tag(&decoder, borrow_source_kind_tags)?,
+    path: read_place_projections(&decoder)?,
+};
+
+private const fn write_place_projections(&encoder: Encoder, value: Vector<PlaceProjection>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_place_projection(&encoder, item);
+    }
+}
+
+private const fn read_place_projections(
+    &decoder: Decoder
+) -> Vector<PlaceProjection> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<PlaceProjection> = [];
+    for _ in 0..count {
+        values.push(read_place_projection(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_place_projection(&encoder: Encoder, value: PlaceProjection) {
+    match value {
+        .Field(item0) => {
+            encoder.output.byte(0);
+            write_usize(&encoder, item0);
+        },
+        .Element => {
+            encoder.output.byte(1);
+        },
+        .Payload(item0, item1) => {
+            encoder.output.byte(2);
+            write_usize(&encoder, item0);
+            write_usize(&encoder, item1);
+        },
+        .Index(index) => {
+            encoder.output.byte(3);
+            write_usize(&encoder, index);
+        },
+    }
+}
+
+private const fn read_place_projection(&decoder: Decoder) -> PlaceProjection throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Field(read_usize(&decoder)?),
+        1 => .Element,
+        2 => .Payload(read_usize(&decoder)?, read_usize(&decoder)?),
+        3 => .Index(read_usize(&decoder)?),
+        _ => { throw ProductError { message: "invalid PlaceProjection product tag" }; },
+    };
+}
+
+const fn write_write_borrow_effects(&encoder: Encoder, value: Vector<WriteBorrowEffect>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_write_borrow_effect(&encoder, item);
+    }
+}
+
+private const fn read_write_borrow_effects(
+    &decoder: Decoder
+) -> Vector<WriteBorrowEffect> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<WriteBorrowEffect> = [];
+    for _ in 0..count {
+        values.push(read_write_borrow_effect(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_write_borrow_effect(&encoder: Encoder, value: WriteBorrowEffect) {
+    write_input_ref(&encoder, value.target);
+    write_input_ref(&encoder, value.source);
+    write_tag(&encoder, value.retention);
+}
+
+private const fn read_write_borrow_effect(
+    &decoder: Decoder
+) -> WriteBorrowEffect throw ProductError => {
+    target: read_input_ref(&decoder)?,
+    source: read_input_ref(&decoder)?,
+    retention: read_tag(&decoder, borrow_retention_tags)?,
+};
+
+const fn write_returned_borrows(&encoder: Encoder, value: Vector<ReturnedBorrow>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_returned_borrow(&encoder, item);
+    }
+}
+
+private const fn read_returned_borrows(
+    &decoder: Decoder
+) -> Vector<ReturnedBorrow> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<ReturnedBorrow> = [];
+    for _ in 0..count {
+        values.push(read_returned_borrow(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_returned_borrow(&encoder: Encoder, value: ReturnedBorrow) {
+    write_place_projections(&encoder, value.destination);
+    write_input_ref(&encoder, value.source);
+    let mapping: u8 = if value.mapping == .Subtree { 1 } else { 0 };
+    let retention: u8 = if value.retention == .Storage { 2 } else { 0 };
+    encoder.output.byte(mapping | retention);
+}
+
+private const fn read_returned_borrow(&decoder: Decoder) -> ReturnedBorrow throw ProductError {
+    let destination = read_place_projections(&decoder)?;
+    let source = read_input_ref(&decoder)?;
+    let flags = decoder.input.byte()?;
+    if flags > 3 => throw ProductError { message: "invalid returned borrow flags" };
+    return {
+        destination: &&destination,
+        source: source,
+        mapping: if (flags & 1) != 0 { .Subtree } else { .Whole },
+        retention: if (flags & 2) != 0 { .Storage } else { .Contents },
+    };
+}
+
+const fn write_conflict_check(&encoder: Encoder, value: ConflictCheck) {
+    write_input_id(&encoder, value.target);
+    write_input_id(&encoder, value.borrow);
+    write_tag(&encoder, value.relation);
+}
+
+const fn read_conflict_check(&decoder: Decoder) -> ConflictCheck throw ProductError => {
+    target: read_input_id(&decoder)?,
+    borrow: read_input_id(&decoder)?,
+    relation: read_tag(&decoder, alias_relation_tags)?,
+};
+
+private const fn write_input_id(&encoder: Encoder, value: InputID) =>
+    write_usize(&encoder, value.index);
+
+private const fn read_input_id(&decoder: Decoder) -> InputID throw ProductError => {
+    index: read_usize(&decoder)?,
+};

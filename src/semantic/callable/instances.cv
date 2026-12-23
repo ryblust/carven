@@ -1,0 +1,423 @@
+import evaluation.operation.integer using convert;
+import evaluation.value.freeze using FrozenView;
+import evaluation.value.real using { real32_bits, real_bits }
+import evaluation.value.storage using {
+    ObjectID,
+    value_bits,
+    value_byte_at,
+    value_element,
+    value_length,
+    value_real,
+    value_real32,
+    value_text_equal,
+    value_truth,
+    ValueView,
+    dense_values,
+    value_row,
+}
+import semantic.program.inputs using read_value;
+import semantic.program.model using {
+    CheckedEnum,
+    CheckedFunction,
+    CheckedParameter,
+    CheckedRecord,
+    ParameterContract,
+    CallableID,
+    FunctionID,
+    ConstructionRequest,
+    StaticRootID,
+    StaticValues,
+}
+import semantic.type.canonical using { Type, TypeID, integer_info }
+import std::collections using HashSet;
+
+struct InstanceInputs {
+    types: [Type],
+    values: StaticValues,
+}
+
+enum ArgumentValues {
+    Roots([StaticRootID]),
+    Frozen(FrozenView),
+}
+
+struct InstanceQuery {
+    callable: CallableID,
+    arguments: ArgumentValues,
+}
+
+enum InstanceLookup {
+    Missing,
+    Found(FunctionID),
+}
+
+const fn loaded_object(values: StaticValues, id: StaticRootID) -> ObjectID {
+    match read_value(values, id, .TypeDependency, .Require) {
+        .Found(object) => return object,
+        .Missing => {},
+    }
+    assert(false, "instance values complete before key comparison");
+}
+
+// The closure admits immutable source values whose identity is not observable.
+const fn keyable_static_type(
+    types: [Type],
+    records: [CheckedRecord],
+    enums: [CheckedEnum],
+    id: TypeID
+) -> bool {
+    match types[id.index].kind {
+        .Callable(_) => return true,
+        _ => {},
+    }
+    var pending: Vector<TypeID> = [id];
+    var visited = HashSet<usize>::new();
+    while !pending.is_empty() {
+        let selected = pending.pop();
+        let key = selected.index;
+        if !visited.insert(&&key) => continue;
+        match types[selected.index].kind {
+            .Builtin(kind) => {
+                if integer_info(kind).width == 0
+                    && kind != .Bool
+                    && kind != .F32
+                    && kind != .F64
+                    && kind != .Char
+                    && kind != .Str
+                    && kind != .StrCharsView
+                    && kind != .Void =>
+                    return false;
+            },
+            .Pointer(_, _) => {},
+            .Slice(element) => pending.push(element),
+            .Array(element, count) => {
+                if count != 0 => pending.push(element);
+            },
+            .Tuple(elements) => pending.append(elements),
+            .Record(record) => {
+                // An instantiated key can only retain declared records. Closure
+                // owners in an absent aggregate payload have no key fields.
+                if records[record].origin != .Declared => continue;
+                for field in records[record].fields {
+                    pending.push(field.value_type);
+                }
+            },
+            .Enum(enumeration) => {
+                for item in enums[enumeration].cases {
+                    pending.append(item.payload);
+                }
+            },
+            .Vector(_)
+                | .Range(_)
+                | .Operation(_, _)
+                | .CppNamed(_)
+                | .CppQuery(_)
+                | .Callable(_) =>
+                return false,
+        }
+    }
+    return true;
+}
+
+private struct ValueRef {
+    values: ValueView,
+    id: ObjectID,
+}
+
+private const fn enum_case(value: ValueRef) -> usize =>
+    match value_row(value.values, value.id.index)[0].kind {
+        .Enum(selected, _) => selected,
+        _ => {
+            assert(false, "checked enum values retain their selected case");
+        },
+    };
+
+private const fn same_static(types: [Type], left: ValueRef, right: ValueRef) -> bool {
+    var pending: Vector<(ObjectID, ObjectID)> = [(left.id, right.id)];
+    // Object pairs only bound traversal work; they never decide value equality.
+    var visited = HashSet<(usize, usize)>::new();
+    while !pending.is_empty() {
+        let (first, second) = pending.pop();
+        let left_type = value_row(left.values, first.index)[0].value_type;
+        if left_type.index != value_row(right.values, second.index)[0].value_type.index =>
+            return false;
+        match types[left_type.index].kind {
+            .Callable(_) => {
+                match (
+                    value_row(left.values, first.index)[0].kind,
+                    value_row(right.values, second.index)[0].kind
+                ) {
+                    (.Callable(.Function(.Source(a))),.Callable(.Function(.Source(b)))) if a.index == b.index => {},
+                    (.Callable(.Function(.Instance(a))),.Callable(.Function(.Instance(b)))) if a.index == b.index => {},
+                    _ => return false,
+                }
+            },
+            .Builtin(kind) => {
+                let info = integer_info(kind);
+                if info.width != 0 {
+                    if convert(value_bits(left.values, first), info, info)
+                    != convert(value_bits(right.values, second), info, info) =>
+                        return false;
+                } else {
+                    match kind {
+                        .F32 => {
+                            if real32_bits(value_real32(left.values, first))
+                            != real32_bits(value_real32(right.values, second)) =>
+                                return false;
+                        },
+                        .F64 => {
+                            if real_bits(value_real(left.values, first))
+                            != real_bits(value_real(right.values, second)) =>
+                                return false;
+                        },
+                        .Bool => {
+                            if value_truth(left.values, first)
+                            != value_truth(right.values, second) =>
+                                return false;
+                        },
+                        .Char => {
+                            let character = match value_row(left.values, first.index)[0].kind {
+                                .Character(value) => value,
+                                _ => {
+                                    assert(false, "checked character value");
+                                },
+                            };
+                            match value_row(right.values, second.index)[0].kind {
+                                .Character(value) => {
+                                    if character != value => return false;
+                                },
+                                _ => assert(false, "checked character value"),
+                            }
+                        },
+                        .Str | .StrCharsView => {
+                            if !value_text_equal(left.values, first, right.values, second) =>
+                                return false;
+                        },
+                        .Void => {},
+                        _ => assert(false, "only admitted static values reach key comparison"),
+                    }
+                }
+            },
+            .Pointer(_, _) => {
+                // Only null pointers have a frozen instance-key representation.
+                match value_row(left.values, first.index)[0].kind {
+                    .Pointer(.Null) => {},
+                    _ => return false,
+                }
+                match value_row(right.values, second.index)[0].kind {
+                    .Pointer(.Null) => {},
+                    _ => return false,
+                }
+            },
+            .Slice(element) | .Array(element, _) => {
+                let count = value_length(left.values, first);
+                if count != value_length(right.values, second) => return false;
+                let pair = (first.index, second.index);
+                if !visited.insert(&&pair) => continue;
+                let byte_elements = match types[element.index].kind {
+                    .Builtin(.U8) => true,
+                    _ => false,
+                };
+                for index in 0..count {
+                    if byte_elements {
+                        if value_byte_at(left.values, first, index)
+                        != value_byte_at(right.values, second, index) =>
+                            return false;
+                    } else {
+                        pending.push(
+                            (
+                                value_element(left.values, first, index),
+                                value_element(right.values, second, index),
+                            )
+                        );
+                    }
+                }
+            },
+            .Tuple(_) | .Record(_) | .Enum(_) => {
+                match types[left_type.index].kind {
+                    .Enum(_) => {
+                        if enum_case({
+                            values: left.values,
+                            id: first
+                        })
+                        != enum_case({
+                            values: right.values,
+                            id: second
+                        }) =>
+                            return false;
+                    },
+                    _ => {},
+                }
+                let count = value_length(left.values, first);
+                if count != value_length(right.values, second) => return false;
+                let pair = (first.index, second.index);
+                if !visited.insert(&&pair) => continue;
+                for index in 0..count {
+                    pending.push(
+                        (
+                            value_element(left.values, first, index),
+                            value_element(right.values, second, index),
+                        )
+                    );
+                }
+            },
+            .Vector(_)
+                | .Range(_)
+                | .Operation(_, _)
+                | .CppNamed(_)
+                | .CppQuery(_) =>
+                assert(false, "only admitted static values reach key comparison"),
+        }
+    }
+    return true;
+}
+
+private const fn argument_count(arguments: ArgumentValues) -> usize =>
+    match arguments {
+        .Roots(values) => values.length(),
+        .Frozen(values) => values.roots().length(),
+    };
+
+private const fn argument(
+    input: InstanceInputs,
+    arguments: ArgumentValues,
+    index: usize
+) -> ValueRef =>
+    match arguments {
+        .Roots(values) => {
+            values: input.values.objects,
+            id: loaded_object(input.values, values[index]),
+        },
+        .Frozen(values) => {
+            values: dense_values(values.values()),
+            id: values.roots()[index]
+        },
+    };
+
+// Keys are grouped by callable in registration order. Static argument
+// equality still compares the completed semantic type and value.
+struct InstanceLookupView {
+    arguments: [Vector<StaticRootID>],
+    families: [Vector<FunctionID>],
+}
+
+const fn find_instance(
+    keys: InstanceLookupView,
+    input: InstanceInputs,
+    query: InstanceQuery
+) -> InstanceLookup {
+    if query.callable.index >= keys.families.length() => return .Missing;
+    let count = argument_count(query.arguments);
+    let family: [FunctionID] = keys.families[query.callable.index];
+    for candidate in family {
+        let arguments: [StaticRootID] = keys.arguments[candidate.index];
+        if arguments.length() != count => continue;
+        var equal = true;
+        for position in 0..count {
+            if !same_static(
+                input.types,
+                {
+                    values: input.values.objects,
+                    id: loaded_object(input.values, arguments[position]),
+                },
+                argument(input, query.arguments, position)
+            ) {
+                equal = false;
+                break;
+            }
+        }
+        if equal {
+            return .Found(candidate);
+        }
+    }
+    return .Missing;
+}
+
+const fn require_instance(
+    keys: InstanceLookupView,
+    input: InstanceInputs,
+    callable: CallableID,
+    arguments: [StaticRootID]
+) -> FunctionID throw ConstructionRequest {
+    match find_instance(
+        keys,
+        input,
+        {
+            callable: callable,
+            arguments: .Roots(arguments)
+        }
+    ) {
+        .Found(id) => return id,
+        .Missing => {
+            let roots = Vector<StaticRootID>::from_slice(arguments);
+            throw .Instance({
+                callable: callable,
+                arguments: &&roots
+            });
+        },
+    }
+}
+
+private const fn runtime_parameters(
+    parameters: [ParameterContract<TypeID>]
+) -> Vector<CheckedParameter> {
+    var result: Vector<CheckedParameter> = [];
+    for index in 0..parameters.length() {
+        if parameters[index].stage == .Runtime {
+            result.push({
+                local_id: index,
+                source_index: index
+            });
+        }
+    }
+    return result;
+}
+
+class InstanceRegistry {
+    // These are keys only. The matching function slot is the single body owner.
+    arguments: Vector<Vector<StaticRootID>>,
+    families: Vector<Vector<FunctionID>>,
+
+    const fn new() -> InstanceRegistry => { ... };
+
+    const fn view(self) -> [Vector<StaticRootID>] => self.arguments;
+
+    const fn lookup(self) -> InstanceLookupView => {
+        arguments: self.arguments,
+        families: self.families,
+    };
+
+    const fn reserve(
+        &self,
+        &functions: Vector<CheckedFunction>,
+        callable: CallableID,
+        parameters: [ParameterContract<TypeID>],
+        arguments: [StaticRootID]
+    ) -> FunctionID {
+        assert(
+            self.arguments.length() == functions.length(),
+            "instance keys and function identities agree"
+        );
+        let id = FunctionID { index: functions.length() };
+        let key = Vector<StaticRootID>::from_slice(arguments);
+        self.arguments.push(&&key);
+        while self.families.length() <= callable.index {
+            self.families.push([]);
+        }
+        self.families[callable.index].push(id);
+        functions.push({
+            callable: callable,
+            instance_result: .Missing,
+            application: .Unformed,
+            parameters: runtime_parameters(parameters),
+            readers: .None,
+            calls: [],
+            evaluation_only: false,
+            instance_stop: false,
+            selections: [],
+            constant_reads: [],
+            body: .Reserved
+        });
+        return id;
+    }
+}

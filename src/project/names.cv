@@ -1,0 +1,217 @@
+import .model using ParsedModule;
+import .publication using { ModuleNames, PublishedProject }
+import std::collections using { HashMap, HashSet, Lookup }
+import std::order using lexical_less;
+
+private const fn module_indices(names: ModuleNames) -> HashMap<String, usize> {
+    let modules = names.modules();
+    var indices = if names.is_ordered() {
+        HashMap<String, usize>::with_capacity(modules.length())
+    } else {
+        HashMap<String, usize>::new()
+    };
+    for index in 0..modules.length() {
+        let name = modules[index].name;
+        let position = index;
+        indices.insert(&&name, &&position);
+    }
+    return indices;
+}
+
+class ModuleIndex {
+    rows: [ParsedModule],
+    fallback: Lookup<HashMap<String, usize>>,
+    previous_importer: Lookup<usize>,
+
+    const fn new(names: ModuleNames) -> ModuleIndex {
+        if names.is_ordered() => return {
+            rows: names.modules(),
+            fallback: .Missing,
+            previous_importer: .Missing,
+        };
+        return ModuleIndex::hashed(names);
+    }
+
+    private const fn hashed(names: ModuleNames) -> ModuleIndex => {
+        rows: names.modules(),
+        fallback: .Found(module_indices(names)),
+        previous_importer: .Missing,
+    };
+
+    const fn for_imports(names: ModuleNames, dependencies: usize) -> ModuleIndex {
+        // Even with importer reuse, each source edge looks up the imported
+        // name. Use the existing edge count to select the large-plan path.
+        if dependencies / 2 >= names.modules().length() => return ModuleIndex::hashed(names);
+        return ModuleIndex::new(names);
+    }
+
+    const fn find_importer(&self, name: String) -> Lookup<usize> {
+        match self.previous_importer {
+            .Found(position) if self.rows[position].name.as_str() == name.as_str() =>
+                return .Found(position),
+            _ => {},
+        }
+        let found = self.find(name);
+        self.previous_importer = found;
+        return found;
+    }
+
+    const fn find(self, name: String) -> Lookup<usize> {
+        match self.fallback {
+            .Found(indices) => {
+                let found = indices.find(name);
+                return if found != nullptr { .Found(*found) } else { .Missing };
+            },
+            .Missing => {},
+        }
+        let query = name.as_str();
+        var first = 0usize;
+        var end = self.rows.length();
+        while first < end {
+            let middle = first + (end - first) / 2;
+            let key = self.rows[middle].name.as_str();
+            if key == query => return .Found(middle);
+            if lexical_less(key, query) {
+                first = middle + 1;
+            } else {
+                end = middle;
+            }
+        }
+        return .Missing;
+    }
+}
+
+private const fn selected_module_names(input: ModuleNames, selected: [bool]) -> HashSet<String> {
+    let modules = input.modules();
+    var names = if input.is_ordered() && selected.length() <= modules.length() {
+        var count = 0usize;
+        for owned in selected {
+            if owned => count += 1;
+        }
+        HashSet<String>::with_capacity(count)
+    } else {
+        HashSet<String>::new()
+    };
+    for index in 0..selected.length() {
+        if !selected[index] => continue;
+        let name = modules[index].name;
+        names.insert(&&name);
+    }
+    return names;
+}
+
+class RetainedModules {
+    catalog: ptr<HashMap<String, usize>>,
+    selected: [bool],
+    fallback: HashSet<String>,
+
+    // The caller supplies a catalog only when it was bound to these same rows.
+    const fn new(
+        names: ModuleNames,
+        selected: [bool],
+        catalog: ptr<HashMap<String, usize>>
+    ) -> RetainedModules {
+        if catalog != nullptr
+            && names.is_ordered()
+            && selected.length() <= names.modules().length() =>
+            return {
+                catalog: catalog,
+                selected: selected,
+                fallback: HashSet<String>::new()
+            };
+        return {
+            catalog: nullptr,
+            selected: [],
+            fallback: selected_module_names(names, selected)
+        };
+    }
+
+    const fn contains(self, name: String) -> bool {
+        let catalog = self.catalog;
+        if catalog == nullptr => return self.fallback.contains(name);
+        let found = catalog->find(name);
+        return found != nullptr && *found < self.selected.length() && self.selected[*found];
+    }
+}
+
+const test "Project: module name indices preserve the first occurrence and source order" {
+    var published = PublishedProject::publish({
+        modules: [
+            {
+                name: "gamma",
+                ...
+            },
+            {
+                name: "beta",
+                ...
+            },
+            {
+                name: "alpha",
+                ...
+            },
+        ],
+        ...
+    });
+    published.select_test(0, true);
+    published.select_entry(2);
+    let verified = ModuleNames::published(published);
+    check(verified.is_ordered());
+    let project = published.view();
+    assert(project != nullptr);
+    check(verified.modules()[0].test_owned && project->entry == "gamma");
+    var indices = ModuleIndex::new(verified);
+    check(indices.find("alpha") == .Found(0));
+    check(indices.find("beta") == .Found(1));
+    check(indices.find("gamma") == .Found(2));
+    check(indices.find("") == .Missing);
+    check(indices.find("bet") == .Missing);
+    check(indices.find("z") == .Missing);
+    check(indices.find_importer("beta") == .Found(1));
+    check(indices.find_importer("missing") == .Missing);
+    check(indices.find_importer("alpha") == .Found(0));
+    let catalog = module_indices(verified);
+    let mask = [true, false];
+    let selected = RetainedModules::new(verified, mask, addressof(catalog));
+    check(selected.contains("alpha"));
+    check(!selected.contains("beta") && !selected.contains("gamma"));
+    check(!selected.contains("missing"));
+
+    let unverified: [ParsedModule; 3] = [
+        {
+            name: "beta",
+            ...
+        },
+        {
+            name: "alpha",
+            ...
+        },
+        {
+            name: "beta",
+            ...
+        },
+    ];
+    let raw = ModuleNames::unverified(unverified);
+    let fallback = ModuleIndex::new(raw);
+    check(fallback.find("beta") == .Found(0));
+    check(fallback.find("alpha") == .Found(1));
+    let fallback_mask = [false, false, true];
+    let names = RetainedModules::new(raw, fallback_mask, nullptr);
+    check(names.contains("beta") && !names.contains("alpha"));
+
+    let duplicates = PublishedProject::publish({
+        modules: [
+            {
+                name: "beta",
+                ...
+            },
+            {
+                name: "beta",
+                ...
+            }
+        ],
+        ...
+    });
+    let rejected = ModuleNames::published(duplicates);
+    check(!rejected.is_ordered());
+    check(ModuleIndex::new(rejected).find("beta") == .Found(0));
+}

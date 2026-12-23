@@ -1,19 +1,12 @@
 # Failure contracts
 
-This page defines typed failures, propagation, recovery, and payload lifetime.
+[Documentation](../README.md) · [Contents](README.md) · [中文](../zh/language/failures.md)
 
-- [Sets and callable contracts](#sets-and-callable-contracts)
-- [Failure-set parameters](#failure-set-parameters)
-- [Propagation and evaluation](#propagation-and-evaluation)
-- [Catch selection and remaining failures](#catch-selection-and-remaining-failures)
-- [Rethrow and payload lifetime](#rethrow-and-payload-lifetime)
+## Failure types and interfaces
 
-## Sets and callable contracts
+A function can either return its normal result or report a recoverable failure, such as invalid input. The `throw` clause lists the failure types callers must handle. A caller can use `?` to pass a failure outward or `try`/`catch` to recover.
 
-Carven models recoverable failure as a typed control effect represented to
-source users by callable failure contracts. Failure values are copyable nominal
-structures or enums. A concrete failure contract denotes a closed set of types;
-member spelling order and declaration order do not affect it. An explicit clause
+Each failure carries a value of a declared struct or enum type. That value must support copying; integers and strings alone are not failure types. A concrete failure contract lists a fixed set of types. Their order in the clause or source does not change the set. An explicit clause
 may name each nominal failure type only once; `throw Error + Error` is invalid.
 `throw ()` declares the empty set. It is an explicit contract, rather than an
 omitted contract requesting inference. In a value or type position, `()` denotes
@@ -25,17 +18,16 @@ return the unit value while declaring no failures:
 fn finish() -> void throw () => ();
 ```
 
-An explicit `throw` clause is an upper bound on a callable body. Module-private
-non-entry functions, implicit entries, and lambdas that omit it infer the least
-fixed-point failure
-set across forward calls, direct recursion, and mutual recursion. A published
-function—bare or exported—with a nonempty actual set must state an explicit
-`throw` contract;
-omitting it produces `CV-EFFECT-THROW-PUBLISHED`. Explicit entry functions also
-require an explicit `throw` contract for outward failures, regardless of
-declaration visibility. Tests must handle every failure and cannot expose a
-failure contract. Failure types in a published contract must be visible to that
-contract's audience.
+An explicit `throw` clause is an upper bound. A body may produce fewer
+failure types than it declares. If a failure can leave the body, the
+declaration determines whether a clause is required.
+
+| Declaration | Rule |
+| --- | --- |
+| Private helper, lambda or implicit entry | The compiler infers omitted failures, including through forward and recursive calls |
+| Function shared within a Craft or exported to another Craft | Declare escaping failures using types visible to callers |
+| Explicit `main` or C++ entry, including a private one | Declare escaping failures |
+| Test | Handle every failure locally. A test cannot declare a `throw` clause |
 
 The same Copy requirement applies to function and callable failure clauses,
 `Operation<T, throw E>` members, thrown payloads, and typed catch alternatives.
@@ -49,11 +41,7 @@ Calls use the callee's failure contract. An explicit contract determines the
 call's failure set even when the callee's body produces fewer failures:
 `fn source() throw Error {}` still makes `source()` fallible with type `Error`.
 
-An immutable local initialized from a known function preserves that target
-through copies and view adaptation. Calling it uses the function's contract,
-including any explicit `throw` clause on the function. A wider view type does
-not add failures to this known call. Calls through parameters, mutable views,
-or unresolved target selections use the view's contract.
+Known functions adapted to callable views follow the [known-target rules](closures.md).
 
 ## Failure-set parameters
 
@@ -98,7 +86,25 @@ can be nonempty. If a concrete application makes it empty, the operand still
 evaluates once and propagation has no failure to transfer. This does not admit
 `?` on an operand already proved infallible when the definition is checked.
 
-## Propagation and evaluation
+## `?` and `throw`
+
+Report a failure with `throw`, then propagate it with `?` or handle it with `try`/`catch`:
+
+```carven run
+struct Missing { key: String }
+
+fn lookup(key: str) -> i32 throw Missing {
+    if key == "answer" => return 42;
+    throw Missing { key: key as String };
+}
+
+let answer = try {
+    lookup("other")?
+} catch {
+    Missing(_) => 0,
+};
+println(answer); // 0
+```
 
 A value with pending failures cannot be consumed where an ordinary completed
 value is required. Postfix `?` consumes the pending failures of its operand at
@@ -113,8 +119,7 @@ For an ordinary concrete operand, the nonempty requirement for `?` is checked
 against the solved failure set. For `private fn source() {}`, `source()?` is invalid
 because the inferred set is empty; write the call as `source()`.
 
-Pending failures describe static expression composition. Evaluation stops at
-the first failure: in `(first() + second())?`, a failure from `first()` skips
+The compiler tracks failures through the whole expression. Execution stops at the first failure: in `(first() + second())?`, a failure from `first()` skips
 `second()` and the addition. Operands evaluate left to right, exactly once,
 along the selected path.
 
@@ -124,28 +129,29 @@ Carven failures are independent of C++ exceptions. Native exceptions must be
 handled in C++ before they escape a generated `noexcept` boundary to continue
 execution.
 
-## Catch selection and remaining failures
+## Partial catches and residual sets
 
-`try` handles failures produced by its protected body. Catch arms may select a
-failure type, wildcard, alternatives, payload patterns, and guards. Remaining
-failures transfer to the enclosing failure target. An enclosing protected body,
-a lambda, a private non-entry function or implicit entry with inferred
-failures, or a function with an explicit `throw` contract accepts this
-transfer. At a test boundary or a published or explicit entry function
-without an explicit contract, catch arms must
-cover every protected failure. Outward failures remain subject to the enclosing
-callable's contract.
+A `catch` arm can use a failure type, wildcard, alternative patterns,
+payload patterns or a guard. Any remaining failures propagate to the
+next enclosing handler or out of the function. The enclosing function
+must either infer these failures or include them in its declared set.
+At a test boundary all failures must have been handled.
 
 For example, this handler consumes `A` and forwards `B`:
 
 ```carven
 struct A {}
 struct B {}
-fn source() throw A + B {}
+fn source(select_a: bool) throw A + B {
+    if select_a {
+        throw A {};
+    }
+    throw B {};
+}
 
-fn wrapper() throw B {
+fn wrapper(select_a: bool) throw B {
     try {
-        source()?;
+        source(select_a)?;
     } catch {
         A(_) => {},
     }
@@ -169,14 +175,13 @@ callable body that exceeds its `throw` contract name the failure types and the
 nearest `?` operands that propagate them. A `try` around an infallible body is valid
 and produces no diagnostic.
 
-## Rethrow and payload lifetime
+## rethrow and lifetimes
 
 `rethrow` is valid only within a catch handler and transfers the caught failure
 identity selected for that handler. Closure bodies are separate callable
 boundaries: their failures and control transfers do not belong to evaluation of
 the expression that creates the closure.
 
-Failure payloads and copied catch bindings follow the ordinary ownership rules.
-The original payload retains its backing relationships through selection,
-guards, and rethrow, independently of copied catch bindings. Borrowed storage
-must remain alive while the failure payload refers to it.
+The original payload retains its backing relationships through selection, guards, and rethrow. Borrowed storage must remain alive while the failure payload refers to it.
+
+Catch pattern bindings are not owners and cannot be taken directly. To transfer a selected payload, copy it into a local owner with `let owned = error;`, then use `&&owned`. Taking that copy does not consume the original failure retained for `rethrow`.

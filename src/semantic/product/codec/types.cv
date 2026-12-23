@@ -1,0 +1,708 @@
+import .atoms using {
+    read_builtin_type,
+    read_decl_id,
+    read_failure_atom,
+    read_failure_ref,
+    read_string,
+    read_type_id,
+    read_type_ref,
+    read_type_refs,
+    read_type_rows,
+    read_types,
+    read_usize,
+    write_builtin_type,
+    write_decl_id,
+    write_failure_atom,
+    write_failure_ref,
+    write_string,
+    write_type_id,
+    write_type_ref,
+    write_type_refs,
+    write_type_rows,
+    write_types,
+    write_usize
+}
+import .binary using ProductError;
+import .fields using { read_cpp_scope, read_extent_source, write_cpp_scope, write_extent_source }
+import .tags using { parameter_access_tags, read_tag, source_stage_tags, write_tag }
+import semantic.product.reference.context using { Decoder, Encoder }
+import semantic.program.model using { CallableApplication, CallableOwner, ParameterContract }
+import semantic.type.canonical using {
+    CallableShape,
+    CppName,
+    CppOperand,
+    CppOperation,
+    CppPart,
+    CppQuery,
+    EnumProfile,
+    TypeID,
+    TypeKind
+}
+import semantic.type.forms using {
+    ApplicationMembers,
+    ArgumentRef,
+    ArrayExtent,
+    BoundKind,
+    EnumMembers,
+    FailureSet,
+    FailureRef,
+    FailureTerm,
+    TypeApplication,
+    TypeParameter,
+    TypeRef
+}
+
+const fn write_cpp_name(&encoder: Encoder, value: CppName<TypeRef>) {
+    write_cpp_scope(&encoder, value.scope);
+    write_cpp_parts(&encoder, value.parts);
+}
+
+const fn read_cpp_name(&decoder: Decoder) -> CppName<TypeRef> throw ProductError => {
+    scope: read_cpp_scope(&decoder)?,
+    parts: read_cpp_parts(&decoder)?,
+};
+
+private const fn write_cpp_parts(&encoder: Encoder, value: Vector<CppPart<TypeRef>>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_cpp_part(&encoder, item);
+    }
+}
+
+private const fn read_cpp_parts(&decoder: Decoder) -> Vector<CppPart<TypeRef>> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<CppPart<TypeRef>> = [];
+    for _ in 0..count {
+        values.push(read_cpp_part(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_cpp_part(&encoder: Encoder, value: CppPart<TypeRef>) {
+    write_string(&encoder, value.name);
+    write_type_refs(&encoder, value.arguments);
+}
+
+private const fn read_cpp_part(&decoder: Decoder) -> CppPart<TypeRef> throw ProductError => {
+    name: read_string(&decoder)?,
+    arguments: read_type_refs(&decoder)?,
+};
+
+const fn write_callable_application(&encoder: Encoder, value: CallableApplication) {
+    write_decl_id(&encoder, value.definition);
+    write_callable_owner(&encoder, value.owner);
+    write_argument_refs(&encoder, value.arguments);
+}
+
+const fn read_callable_application(&decoder: Decoder) -> CallableApplication throw ProductError => {
+    definition: read_decl_id(&decoder)?,
+    owner: read_callable_owner(&decoder)?,
+    arguments: read_argument_refs(&decoder)?,
+};
+
+private const fn write_callable_owner(&encoder: Encoder, value: CallableOwner) {
+    match value {
+        .Module => {
+            encoder.output.byte(0);
+        },
+        .Type(item0) => {
+            encoder.output.byte(1);
+            write_type_ref(&encoder, item0);
+        },
+    }
+}
+
+private const fn read_callable_owner(&decoder: Decoder) -> CallableOwner throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Module,
+        1 => .Type(read_type_ref(&decoder)?),
+        _ => { throw ProductError { message: "invalid CallableOwner product tag" }; },
+    };
+}
+
+private const fn write_argument_refs(&encoder: Encoder, value: Vector<ArgumentRef>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_argument_ref(&encoder, item);
+    }
+}
+
+private const fn read_argument_refs(&decoder: Decoder) -> Vector<ArgumentRef> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<ArgumentRef> = [];
+    for _ in 0..count {
+        values.push(read_argument_ref(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_argument_ref(&encoder: Encoder, value: ArgumentRef) {
+    match value {
+        .Type(item0) => {
+            encoder.output.byte(0);
+            write_type_ref(&encoder, item0);
+        },
+        .Failures(item0) => {
+            encoder.output.byte(1);
+            write_failure_ref(&encoder, item0);
+        },
+    }
+}
+
+private const fn read_argument_ref(&decoder: Decoder) -> ArgumentRef throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Type(read_type_ref(&decoder)?),
+        1 => .Failures(read_failure_ref(&decoder)?),
+        _ => { throw ProductError { message: "invalid ArgumentRef product tag" }; },
+    };
+}
+
+const fn write_bound_kind(&encoder: Encoder, value: BoundKind) {
+    match value {
+        .Parameter(item0) => {
+            encoder.output.byte(0);
+            write_type_parameter(&encoder, item0);
+        },
+        .Apply(item0) => {
+            encoder.output.byte(1);
+            write_type_application(&encoder, item0);
+        },
+        .Pointer(item0, item1) => {
+            encoder.output.byte(2);
+            write_type_ref(&encoder, item0);
+            write_tag(&encoder, item1);
+        },
+        .Slice(item0) => {
+            encoder.output.byte(3);
+            write_type_ref(&encoder, item0);
+        },
+        .Array(item0, item1) => {
+            encoder.output.byte(4);
+            write_type_ref(&encoder, item0);
+            write_array_extent(&encoder, item1);
+        },
+        .Tuple(item0) => {
+            encoder.output.byte(5);
+            write_type_refs(&encoder, item0);
+        },
+        .Cpp(item0) => {
+            encoder.output.byte(6);
+            write_cpp_name(&encoder, item0);
+        },
+        .CppQuery(item0) => {
+            encoder.output.byte(7);
+            write_cpp_query(&encoder, item0);
+        },
+        .Callable(signature) => {
+            encoder.output.byte(8);
+            write_bound_callable(&encoder, signature);
+        },
+    }
+}
+
+const fn read_bound_kind(&decoder: Decoder) -> BoundKind throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Parameter(read_type_parameter(&decoder)?),
+        1 => .Apply(read_type_application(&decoder)?),
+        2 => .Pointer(read_type_ref(&decoder)?, read_tag(&decoder, parameter_access_tags)?),
+        3 => .Slice(read_type_ref(&decoder)?),
+        4 => .Array(read_type_ref(&decoder)?, read_array_extent(&decoder)?),
+        5 => .Tuple(read_type_refs(&decoder)?),
+        6 => .Cpp(read_cpp_name(&decoder)?),
+        7 => .CppQuery(read_cpp_query(&decoder)?),
+        8 => .Callable(read_bound_callable(&decoder)?),
+        _ => { throw ProductError { message: "invalid BoundKind product tag" }; },
+    };
+}
+
+private const fn write_bound_callable(
+    &encoder: Encoder,
+    signature: CallableShape<TypeRef, FailureRef>
+) {
+    encoder.output.count(signature.parameters.length());
+    for parameter in signature.parameters {
+        write_type_ref(&encoder, parameter.value_type);
+        write_tag(&encoder, parameter.access);
+        write_tag(&encoder, parameter.stage);
+    }
+    write_type_ref(&encoder, signature.result);
+    write_failure_ref(&encoder, signature.failures);
+}
+
+private const fn read_bound_callable(
+    &decoder: Decoder
+) -> CallableShape<TypeRef, FailureRef> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var parameters: Vector<ParameterContract<TypeRef>> = [];
+    for _ in 0..count {
+        parameters.push({
+            value_type: read_type_ref(&decoder)?,
+            access: read_tag(&decoder, parameter_access_tags)?,
+            stage: read_tag(&decoder, source_stage_tags)?,
+        });
+    }
+    return {
+        parameters: &&parameters,
+        result: read_type_ref(&decoder)?,
+        failures: read_failure_ref(&decoder)?,
+    };
+}
+
+const fn write_type_parameter(&encoder: Encoder, value: TypeParameter) {
+    write_decl_id(&encoder, value.owner);
+    write_usize(&encoder, value.index);
+}
+
+const fn read_type_parameter(&decoder: Decoder) -> TypeParameter throw ProductError => {
+    owner: read_decl_id(&decoder)?,
+    index: read_usize(&decoder)?,
+};
+
+private const fn write_type_application(&encoder: Encoder, value: TypeApplication) {
+    write_decl_id(&encoder, value.definition);
+    write_argument_refs(&encoder, value.arguments);
+    write_application_members(&encoder, value.members);
+}
+
+private const fn read_type_application(&decoder: Decoder) -> TypeApplication throw ProductError => {
+    definition: read_decl_id(&decoder)?,
+    arguments: read_argument_refs(&decoder)?,
+    members: read_application_members(&decoder)?,
+};
+
+private const fn write_application_members(&encoder: Encoder, value: ApplicationMembers) {
+    match value {
+        .Unprepared => {
+            encoder.output.byte(0);
+        },
+        .Record(item0) => {
+            encoder.output.byte(1);
+            write_type_refs(&encoder, item0);
+        },
+        .Enum(item0) => {
+            encoder.output.byte(2);
+            write_enum_members(&encoder, item0);
+        },
+    }
+}
+
+private const fn read_application_members(
+    &decoder: Decoder
+) -> ApplicationMembers throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Unprepared,
+        1 => .Record(read_type_refs(&decoder)?),
+        2 => .Enum(read_enum_members(&decoder)?),
+        _ => { throw ProductError { message: "invalid ApplicationMembers product tag" }; },
+    };
+}
+
+private const fn write_enum_members(&encoder: Encoder, value: EnumMembers) {
+    write_enum_profile(&encoder, value.profile);
+    write_type_rows(&encoder, value.cases);
+}
+
+private const fn read_enum_members(&decoder: Decoder) -> EnumMembers throw ProductError => {
+    profile: read_enum_profile(&decoder)?,
+    cases: read_type_rows(&decoder)?,
+};
+
+private const fn write_enum_profile(&encoder: Encoder, value: EnumProfile<TypeRef>) {
+    match value {
+        .Numeric(item0) => {
+            encoder.output.byte(0);
+            write_type_ref(&encoder, item0);
+        },
+        .Payload => {
+            encoder.output.byte(1);
+        },
+    }
+}
+
+private const fn read_enum_profile(&decoder: Decoder) -> EnumProfile<TypeRef> throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Numeric(read_type_ref(&decoder)?),
+        1 => .Payload,
+        _ => { throw ProductError { message: "invalid EnumProfile product tag" }; },
+    };
+}
+
+private const fn write_array_extent(&encoder: Encoder, value: ArrayExtent) {
+    match value {
+        .Known(item0) => {
+            encoder.output.byte(0);
+            write_usize(&encoder, item0);
+        },
+        .Source(item0) => {
+            encoder.output.byte(1);
+            write_extent_source(&encoder, item0);
+        },
+    }
+}
+
+private const fn read_array_extent(&decoder: Decoder) -> ArrayExtent throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Known(read_usize(&decoder)?),
+        1 => .Source(read_extent_source(&decoder)?),
+        _ => { throw ProductError { message: "invalid ArrayExtent product tag" }; },
+    };
+}
+
+private const fn write_cpp_query(&encoder: Encoder, value: CppQuery<TypeRef>) {
+    write_cpp_operation(&encoder, value.operation);
+    write_cpp_operands(&encoder, value.operands);
+}
+
+private const fn read_cpp_query(&decoder: Decoder) -> CppQuery<TypeRef> throw ProductError => {
+    operation: read_cpp_operation(&decoder)?,
+    operands: read_cpp_operands(&decoder)?,
+};
+
+private const fn write_cpp_operation(&encoder: Encoder, value: CppOperation<CppName<TypeRef>>) {
+    match value {
+        .Name(item0) => {
+            encoder.output.byte(0);
+            write_cpp_name(&encoder, item0);
+        },
+        .Call(item0) => {
+            encoder.output.byte(1);
+            write_cpp_name(&encoder, item0);
+        },
+        .Invoke => encoder.output.byte(2),
+        .Index => encoder.output.byte(6),
+        .Member(item0) => {
+            encoder.output.byte(3);
+            write_string(&encoder, item0);
+        },
+        .Method(item0) => {
+            encoder.output.byte(4);
+            write_string(&encoder, item0);
+        },
+        .Construct(item0) => {
+            encoder.output.byte(5);
+            write_cpp_name(&encoder, item0);
+        },
+    }
+}
+
+private const fn read_cpp_operation(
+    &decoder: Decoder
+) -> CppOperation<CppName<TypeRef>> throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Name(read_cpp_name(&decoder)?),
+        1 => .Call(read_cpp_name(&decoder)?),
+        2 => .Invoke,
+        6 => .Index,
+        3 => .Member(read_string(&decoder)?),
+        4 => .Method(read_string(&decoder)?),
+        5 => .Construct(read_cpp_name(&decoder)?),
+        _ => { throw ProductError { message: "invalid CppOperation product tag" }; },
+    };
+}
+
+private const fn write_cpp_operands(&encoder: Encoder, value: Vector<CppOperand<TypeRef>>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_cpp_operand(&encoder, item);
+    }
+}
+
+private const fn read_cpp_operands(
+    &decoder: Decoder
+) -> Vector<CppOperand<TypeRef>> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<CppOperand<TypeRef>> = [];
+    for _ in 0..count {
+        values.push(read_cpp_operand(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_cpp_operand(&encoder: Encoder, value: CppOperand<TypeRef>) {
+    write_type_ref(&encoder, value.value_type);
+    write_tag(&encoder, value.access);
+}
+
+private const fn read_cpp_operand(&decoder: Decoder) -> CppOperand<TypeRef> throw ProductError => {
+    value_type: read_type_ref(&decoder)?,
+    access: read_tag(&decoder, parameter_access_tags)?,
+};
+
+const fn write_type_kind(&encoder: Encoder, value: TypeKind) {
+    match value {
+        .Builtin(item0) => {
+            encoder.output.byte(0);
+            write_builtin_type(&encoder, item0);
+        },
+        .Operation(item0, item1) => {
+            encoder.output.byte(1);
+            write_type_id(&encoder, item0);
+            write_types(&encoder, item1);
+        },
+        .Pointer(item0, item1) => {
+            encoder.output.byte(2);
+            write_type_id(&encoder, item0);
+            write_tag(&encoder, item1);
+        },
+        .Vector(item0) => {
+            encoder.output.byte(3);
+            write_type_id(&encoder, item0);
+        },
+        .Range(item0) => {
+            encoder.output.byte(4);
+            write_type_id(&encoder, item0);
+        },
+        .Slice(item0) => {
+            encoder.output.byte(5);
+            write_type_id(&encoder, item0);
+        },
+        .Array(item0, item1) => {
+            encoder.output.byte(6);
+            write_type_id(&encoder, item0);
+            write_usize(&encoder, item1);
+        },
+        .Tuple(item0) => {
+            encoder.output.byte(7);
+            write_types(&encoder, item0);
+        },
+        .Record(item0) => {
+            encoder.output.byte(8);
+            write_usize(&encoder, item0);
+        },
+        .Enum(item0) => {
+            encoder.output.byte(9);
+            write_usize(&encoder, item0);
+        },
+        .CppNamed(item0) => {
+            encoder.output.byte(10);
+            write_closed_cpp_name(&encoder, item0);
+        },
+        .CppQuery(item0) => {
+            encoder.output.byte(11);
+            write_closed_cpp_query(&encoder, item0);
+        },
+        .Callable(signature) => {
+            encoder.output.byte(12);
+            write_closed_callable(&encoder, signature);
+        },
+    }
+}
+
+const fn read_type_kind(&decoder: Decoder) -> TypeKind throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Builtin(read_builtin_type(&decoder)?),
+        1 => .Operation(read_type_id(&decoder)?, read_types(&decoder)?),
+        2 => .Pointer(read_type_id(&decoder)?, read_tag(&decoder, parameter_access_tags)?),
+        3 => .Vector(read_type_id(&decoder)?),
+        4 => .Range(read_type_id(&decoder)?),
+        5 => .Slice(read_type_id(&decoder)?),
+        6 => .Array(read_type_id(&decoder)?, read_usize(&decoder)?),
+        7 => .Tuple(read_types(&decoder)?),
+        8 => .Record(read_usize(&decoder)?),
+        9 => .Enum(read_usize(&decoder)?),
+        10 => .CppNamed(read_closed_cpp_name(&decoder)?),
+        11 => .CppQuery(read_closed_cpp_query(&decoder)?),
+        12 => .Callable(read_closed_callable(&decoder)?),
+        _ => { throw ProductError { message: "invalid TypeKind product tag" }; },
+    };
+}
+
+private const fn write_closed_callable(
+    &encoder: Encoder,
+    signature: CallableShape<TypeID, Vector<TypeID>>
+) {
+    encoder.output.count(signature.parameters.length());
+    for parameter in signature.parameters {
+        write_type_id(&encoder, parameter.value_type);
+        write_tag(&encoder, parameter.access);
+        write_tag(&encoder, parameter.stage);
+    }
+    write_type_id(&encoder, signature.result);
+    write_types(&encoder, signature.failures);
+}
+
+private const fn read_closed_callable(
+    &decoder: Decoder
+) -> CallableShape<TypeID, Vector<TypeID>> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var parameters: Vector<ParameterContract<TypeID>> = [];
+    for _ in 0..count {
+        parameters.push({
+            value_type: read_type_id(&decoder)?,
+            access: read_tag(&decoder, parameter_access_tags)?,
+            stage: read_tag(&decoder, source_stage_tags)?,
+        });
+    }
+    return {
+        parameters: &&parameters,
+        result: read_type_id(&decoder)?,
+        failures: read_types(&decoder)?,
+    };
+}
+
+private const fn write_closed_cpp_name(&encoder: Encoder, value: CppName<TypeID>) {
+    write_cpp_scope(&encoder, value.scope);
+    write_closed_cpp_parts(&encoder, value.parts);
+}
+
+private const fn read_closed_cpp_name(&decoder: Decoder) -> CppName<TypeID> throw ProductError => {
+    scope: read_cpp_scope(&decoder)?,
+    parts: read_closed_cpp_parts(&decoder)?,
+};
+
+private const fn write_closed_cpp_parts(&encoder: Encoder, value: Vector<CppPart<TypeID>>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_closed_cpp_part(&encoder, item);
+    }
+}
+
+private const fn read_closed_cpp_parts(
+    &decoder: Decoder
+) -> Vector<CppPart<TypeID>> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<CppPart<TypeID>> = [];
+    for _ in 0..count {
+        values.push(read_closed_cpp_part(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_closed_cpp_part(&encoder: Encoder, value: CppPart<TypeID>) {
+    write_string(&encoder, value.name);
+    write_types(&encoder, value.arguments);
+}
+
+private const fn read_closed_cpp_part(&decoder: Decoder) -> CppPart<TypeID> throw ProductError => {
+    name: read_string(&decoder)?,
+    arguments: read_types(&decoder)?,
+};
+
+private const fn write_closed_cpp_query(&encoder: Encoder, value: CppQuery<TypeID>) {
+    write_closed_cpp_operation(&encoder, value.operation);
+    write_closed_cpp_operands(&encoder, value.operands);
+}
+
+private const fn read_closed_cpp_query(
+    &decoder: Decoder
+) -> CppQuery<TypeID> throw ProductError => {
+    operation: read_closed_cpp_operation(&decoder)?,
+    operands: read_closed_cpp_operands(&decoder)?,
+};
+
+private const fn write_closed_cpp_operation(
+    &encoder: Encoder,
+    value: CppOperation<CppName<TypeID>>
+) {
+    match value {
+        .Name(item0) => {
+            encoder.output.byte(0);
+            write_closed_cpp_name(&encoder, item0);
+        },
+        .Call(item0) => {
+            encoder.output.byte(1);
+            write_closed_cpp_name(&encoder, item0);
+        },
+        .Invoke => encoder.output.byte(2),
+        .Index => encoder.output.byte(6),
+        .Member(item0) => {
+            encoder.output.byte(3);
+            write_string(&encoder, item0);
+        },
+        .Method(item0) => {
+            encoder.output.byte(4);
+            write_string(&encoder, item0);
+        },
+        .Construct(item0) => {
+            encoder.output.byte(5);
+            write_closed_cpp_name(&encoder, item0);
+        },
+    }
+}
+
+private const fn read_closed_cpp_operation(
+    &decoder: Decoder
+) -> CppOperation<CppName<TypeID>> throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Name(read_closed_cpp_name(&decoder)?),
+        1 => .Call(read_closed_cpp_name(&decoder)?),
+        2 => .Invoke,
+        6 => .Index,
+        3 => .Member(read_string(&decoder)?),
+        4 => .Method(read_string(&decoder)?),
+        5 => .Construct(read_closed_cpp_name(&decoder)?),
+        _ => { throw ProductError { message: "invalid CppOperation product tag" }; },
+    };
+}
+
+private const fn write_closed_cpp_operands(&encoder: Encoder, value: Vector<CppOperand<TypeID>>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_closed_cpp_operand(&encoder, item);
+    }
+}
+
+private const fn read_closed_cpp_operands(
+    &decoder: Decoder
+) -> Vector<CppOperand<TypeID>> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<CppOperand<TypeID>> = [];
+    for _ in 0..count {
+        values.push(read_closed_cpp_operand(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_closed_cpp_operand(&encoder: Encoder, value: CppOperand<TypeID>) {
+    write_type_id(&encoder, value.value_type);
+    write_tag(&encoder, value.access);
+}
+
+private const fn read_closed_cpp_operand(
+    &decoder: Decoder
+) -> CppOperand<TypeID> throw ProductError => {
+    value_type: read_type_id(&decoder)?,
+    access: read_tag(&decoder, parameter_access_tags)?,
+};
+
+const fn write_failure_set(&encoder: Encoder, value: FailureSet) =>
+    write_failure_terms(&encoder, value.terms);
+
+const fn read_failure_set(&decoder: Decoder) -> FailureSet throw ProductError => {
+    terms: read_failure_terms(&decoder)?,
+};
+
+private const fn write_failure_terms(&encoder: Encoder, value: Vector<FailureTerm>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_failure_term(&encoder, item);
+    }
+}
+
+private const fn read_failure_terms(&decoder: Decoder) -> Vector<FailureTerm> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<FailureTerm> = [];
+    for _ in 0..count {
+        values.push(read_failure_term(&decoder)?);
+    }
+    return values;
+}
+
+const fn write_failure_term(&encoder: Encoder, value: FailureTerm) {
+    write_failure_atom(&encoder, value.atom);
+    write_type_refs(&encoder, value.excluded);
+}
+
+private const fn read_failure_term(&decoder: Decoder) -> FailureTerm throw ProductError => {
+    atom: read_failure_atom(&decoder)?,
+    excluded: read_type_refs(&decoder)?,
+};

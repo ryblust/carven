@@ -1,0 +1,128 @@
+import evaluation.execution.model using { ProgramView, Transfer, execution_state }
+import evaluation.native.model using limited_input;
+import evaluation.value.equal using equal_values;
+import evaluation.value.freeze using FrozenView;
+import evaluation.value.storage using {
+    ChildIDs,
+    Memory,
+    ObjectID,
+    PointerValue,
+    release_storage,
+    storage_address,
+    store,
+}
+import semantic.type.canonical using { Type, TypeID }
+import source.text using Span;
+
+private const integer = TypeID { index: 0 };
+private const pointer = TypeID { index: 1 };
+private const inner = TypeID { index: 2 };
+private const outer = TypeID { index: 3 };
+
+private const fn number(&memory: Memory, value: u64) -> ObjectID =>
+    store(
+        &memory,
+        {
+            value_type: integer,
+            kind: .Integer(value)
+        }
+    );
+
+private const fn compared(&memory: Memory, leading: u64, address: PointerValue) -> ObjectID {
+    let first = number(&memory, leading);
+    let second = number(&memory, 2);
+    let pair = store(
+        &memory,
+        {
+            value_type: inner,
+            kind: .Elements(ChildIDs::listed([first, second]))
+        }
+    );
+    let selected = store(
+        &memory,
+        {
+            value_type: pointer,
+            kind: .Pointer(address)
+        }
+    );
+    return store(
+        &memory,
+        {
+            value_type: outer,
+            kind: .Elements(ChildIDs::listed([pair, selected]))
+        }
+    );
+}
+
+test "Equality: steps and failures follow depth-first element order" {
+    let types: Vector<Type> = [
+        { kind: .Builtin(.I32) },
+        { kind: .Pointer(integer, .Read) },
+        { kind: .Tuple([integer, integer]) },
+        { kind: .Tuple([inner, pointer]) },
+    ];
+    let program = ProgramView {
+        types: types,
+        constants: .Completed(FrozenView::empty()),
+        ...
+    };
+    let site = Span {
+        start: 7,
+        end: 12
+    };
+    var state = execution_state(limited_input(100, .Empty), .Interpreted);
+    let one = number(&state.result.memory, 1);
+    let live = storage_address(state.result.memory, one);
+    let selected = number(&state.result.memory, 3);
+    let expired = storage_address(state.result.memory, selected);
+    release_storage(&state.result.memory, expired);
+    let left = compared(&state.result.memory, 1, .Address(expired, .Missing));
+    let mismatch = compared(&state.result.memory, 2, .Address(live, .Missing));
+    let invalid = compared(&state.result.memory, 1, .Address(live, .Missing));
+    let matching = compared(&state.result.memory, 1, .Address(live, .Missing));
+
+    try {
+        state.remaining = .Limited(1);
+        check(equal_values(program, 2, one, one, site, &state)?);
+        check(state.remaining == .Limited(0));
+        state.remaining = .Limited(3);
+        check(!equal_values(program, 2, left, mismatch, site, &state)?);
+        check(state.remaining == .Limited(0));
+        state.remaining = .Limited(5);
+        check(equal_values(program, 2, invalid, matching, site, &state)?);
+        check(state.remaining == .Limited(0));
+    } catch {
+        Transfer(_) => fail("a comparison should complete within its exact step budget"),
+    }
+
+    for (right, budget) in [(mismatch, 2usize), (invalid, 4usize)] {
+        state.remaining = .Limited(budget);
+        try {
+            equal_values(program, 2, left, right, site, &state)?;
+            fail("comparison must stop at the step limit");
+        } catch {
+            Transfer(.Interrupted(issue)) => check(
+                issue.source == 2
+                && issue.span.start == 7
+                && issue.span.end == 12
+                && issue.limit == .Steps
+            ),
+            Transfer(_) => fail("the step limit must precede inspection of the next pair"),
+        }
+    }
+
+    state.remaining = .Limited(5);
+    try {
+        equal_values(program, 2, left, invalid, site, &state)?;
+        fail("comparison must diagnose an expired address relation");
+    } catch {
+        Transfer(.Error(issue)) => check(
+            issue.module == 2
+            && issue.error.span.start == 7
+            && issue.error.span.end == 12
+            && issue.error.message == "pointer address relation is unavailable after storage lifetime ended"
+            && state.remaining == .Limited(0)
+        ),
+        Transfer(_) => fail("comparison must report the original address diagnostic"),
+    }
+}

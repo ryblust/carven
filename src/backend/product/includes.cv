@@ -1,0 +1,395 @@
+import .artifact using {
+    Artifact,
+    runtime_compatibility_path,
+    scoped_types_path,
+    types_header_path
+}
+import semantic.program.groups using dependency_groups;
+import std::collections using { HashMap, HashSet }
+import std::order using sorted_indices;
+
+private const fn ordered_inputs(inputs: [String], names: HashMap<String, usize>) -> Vector<String> {
+    var result: Vector<String> = [];
+    var begin = 0usize;
+    while begin < inputs.length() {
+        if !names.contains(inputs[begin]) {
+            result.push(inputs[begin]);
+            begin += 1;
+            continue;
+        }
+        var end = begin + 1;
+        while end < inputs.length() && names.contains(inputs[end]) {
+            end += 1;
+        }
+        for index in sorted_indices(inputs.slice(begin, end)) {
+            result.push(inputs[begin + index]);
+        }
+        begin = end;
+    }
+    return result;
+}
+
+// A reader can reach native imports through several layout and declaration
+// headers. Establish the complete prefix in authored order before entering
+// any of them. The wrappers are also usable through standalone headers.
+const fn native_prefixes(
+    native_headers: [Vector<String>],
+    &artifacts: Vector<Artifact>,
+    retained: [Artifact],
+    imports: [String]
+) {
+    var names = HashMap<String, usize>::new();
+    var edges: Vector<Vector<usize>> = [];
+    for batch in [artifacts.slice(0, artifacts.length()), retained] {
+        for artifact in batch {
+            let path = artifact.path;
+            let index = edges.length();
+            names.insert(&&path, &&index);
+            edges.push([]);
+        }
+    }
+    let ambient = edges.length();
+    var index = 0usize;
+    for batch in [artifacts.slice(0, artifacts.length()), retained] {
+        for artifact in batch {
+            for path in artifact.inputs {
+                // The scoped entry suppresses precisely this guarded edge.
+                if artifact.path == types_header_path && path == runtime_compatibility_path =>
+                    continue;
+                let found = names.find(path);
+                edges[index].push(
+                    if found == nullptr
+                        || path == runtime_compatibility_path
+                    { ambient } else { *found }
+                );
+            }
+            index += 1;
+        }
+    }
+    var sources: Vector<usize> = [];
+    for source in 0..imports.length() {
+        if !imports[source].is_empty() => sources.push(source);
+    }
+    var visited: Vector<usize> = [];
+    for _ in 0..(ambient + 1) {
+        visited.push(ambient);
+    }
+    for reader in 0..artifacts.length() {
+        if artifacts[reader].role != .NativeSource
+            || artifacts[reader].inputs.is_empty()
+            || artifacts[reader].inputs[0] != scoped_types_path =>
+            continue;
+        var pending: Vector<usize> = [reader];
+        while !pending.is_empty() {
+            let node = pending.pop();
+            if visited[node] == reader => continue;
+            visited[node] = reader;
+            if node == ambient => break;
+            pending.append(edges[node]);
+        }
+        if visited[ambient] == reader {
+            artifacts[reader].inputs[0] = types_header_path;
+            artifacts[reader].closed_native = false;
+            continue;
+        }
+        var prefix: Vector<String> = [scoped_types_path];
+        var headers: Vector<String> = [];
+        for source in sources {
+            let found = names.find(imports[source]);
+            if found == nullptr || visited[*found] != reader => continue;
+            prefix.push(imports[source]);
+            headers.append(native_headers[source]);
+        }
+        if artifacts[reader].closed_native => artifacts[reader].headers = &&headers;
+        if prefix.length() == 1 => continue;
+        let count = prefix.length();
+        for path in artifacts[reader].inputs {
+            if !prefix.slice(0, count).contains(path) => prefix.push(path);
+        }
+        artifacts[reader].inputs = &&prefix;
+    }
+}
+
+// Choose physical includes from the complete set of header inputs. Reads of
+// embedded values during generation stay in Artifact.value_inputs.
+// Unknown paths, including authored native headers, retain their order. A
+// translation unit's first input establishes its compilation prefix; indirect
+// reachability does not replace that ordered input (including for PCH use).
+// Fix the graph before reducing it. Each removed edge has a path through
+// unconditional headers. The resulting edges serve both emission and replay.
+const fn select_includes(&artifacts: Vector<Artifact>, retained: [Artifact]) {
+    var names = HashMap<String, usize>::new();
+    var offset = 0usize;
+    for batch in [artifacts.slice(0, artifacts.length()), retained] {
+        for index in 0..batch.length() {
+            if !batch[index].covers_inputs => continue;
+            let path = batch[index].path;
+            let value = offset + index;
+            assert(names.insert(&&path, &&value), "generated header paths are unique");
+        }
+        offset += batch.length();
+    }
+    var edges: Vector<Vector<usize>> = [];
+    for batch in [artifacts.slice(0, artifacts.length()), retained] {
+        for artifact in batch {
+            var inputs: Vector<usize> = [];
+            if artifact.covers_inputs {
+                for path in artifact.inputs {
+                    let found = names.find(path);
+                    if found != nullptr => inputs.push(*found);
+                }
+            }
+            edges.push(&&inputs);
+        }
+    }
+
+    let groups = dependency_groups(edges);
+    var reached: Vector<Vector<usize>> = [];
+    for _ in groups.members {
+        reached.push([]);
+    }
+    for offset in 0..groups.members.length() {
+        let group = groups.members.length() - offset - 1;
+        var seen = HashSet<usize>::new();
+        for member in groups.members[group] {
+            for dependency in edges[member] {
+                let target = groups.positions[dependency];
+                if target == group => continue;
+                assert(target > group, "header dependencies precede their readers");
+                let key = target;
+                seen.insert(&&key);
+                for indirect in reached[target] {
+                    let key = indirect;
+                    seen.insert(&&key);
+                }
+            }
+        }
+        reached[group] = Vector<usize>::from_slice(seen.values());
+    }
+    for artifact_index in 0..artifacts.length() {
+        // The first include precedes a preprocessor guard in this entry.
+        if artifacts[artifact_index].path == scoped_types_path => continue;
+        let artifact = addressof(artifacts[artifact_index]);
+        let own_group = groups.positions[artifact_index];
+        var covered = HashSet<usize>::new();
+        for path in artifact->inputs {
+            let found = names.find(path);
+            if found == nullptr => continue;
+            let group = groups.positions[*found];
+            // A member cannot use a cycle back through itself to justify
+            // removing the group's only real edge to an external header.
+            if group == own_group => continue;
+            for dependency in reached[group] {
+                let key = dependency;
+                covered.insert(&&key);
+            }
+        }
+        var emitted = HashSet<usize>::new();
+        var inputs: Vector<String> = [];
+        let prefix = if artifact->role == .NativeSource && !artifact->inputs.is_empty() {
+            inputs.push(artifact->inputs[0]);
+            let found = names.find(artifact->inputs[0]);
+            if found != nullptr {
+                let key = groups.positions[*found];
+                emitted.insert(&&key);
+            }
+            1usize
+        } else { 0usize };
+        for path in ordered_inputs(
+            artifact->inputs.slice(prefix, artifact->inputs.length()),
+            names
+        ) {
+            let found = names.find(path);
+            if found != nullptr {
+                let group = groups.positions[*found];
+                if group == own_group {
+                    inputs.push(path);
+                    continue;
+                }
+                if covered.contains(group) => continue;
+                // A cycle still needs one actual entry; its members cannot
+                // erase each other merely because they are mutually reachable.
+                let key = group;
+                if !emitted.insert(&&key) => continue;
+            }
+            inputs.push(path);
+        }
+        artifacts[artifact_index].inputs = &&inputs;
+    }
+}
+
+test "Includes: generated entries have stable order around opaque headers" {
+    var artifacts: Vector<Artifact> = [
+        {
+            path: "a.hpp",
+            role: .GeneratedHeader,
+            covers_inputs: true,
+            ...
+        },
+        {
+            path: "b.hpp",
+            role: .GeneratedHeader,
+            covers_inputs: true,
+            ...
+        },
+        {
+            path: "one.hpp",
+            role: .GeneratedHeader,
+            inputs: ["b.hpp", "a.hpp", "native.hpp", "b.hpp", "native.hpp"],
+            ...
+        },
+        {
+            path: "two.hpp",
+            role: .GeneratedHeader,
+            inputs: ["a.hpp", "b.hpp", "native.hpp", "b.hpp", "native.hpp"],
+            ...
+        },
+    ];
+    select_includes(&artifacts, []);
+    require(artifacts[2].inputs.length() == 4 && artifacts[3].inputs.length() == 4);
+    for index in 0..artifacts[2].inputs.length() {
+        check(artifacts[2].inputs[index] == artifacts[3].inputs[index]);
+    }
+    check(artifacts[2].inputs[0] == "a.hpp" && artifacts[2].inputs[1] == "b.hpp");
+    check(artifacts[2].inputs[2] == "native.hpp" && artifacts[2].inputs[3] == "native.hpp");
+}
+
+test "Includes: translation units retain their prefix and native reads" {
+    var artifacts: Vector<Artifact> = [
+        {
+            path: "base.hpp",
+            role: .GeneratedHeader,
+            covers_inputs: true,
+            ...
+        },
+        {
+            path: "middle.hpp",
+            role: .GeneratedHeader,
+            covers_inputs: true,
+            inputs: ["base.hpp"],
+            ...
+        },
+        {
+            path: "top.hpp",
+            role: .GeneratedHeader,
+            covers_inputs: true,
+            inputs: ["middle.hpp", "base.hpp"],
+            ...
+        },
+        {
+            path: "unit.cpp",
+            role: .NativeSource,
+            inputs: ["base.hpp", "native.hpp", "top.hpp", "native.hpp"],
+            ...
+        },
+    ];
+    select_includes(&artifacts, []);
+    require(artifacts[2].inputs.length() == 1 && artifacts[3].inputs.length() == 4);
+    check(artifacts[2].inputs[0] == "middle.hpp");
+    check(
+        artifacts[3].inputs[0] == "base.hpp"
+        && artifacts[3].inputs[1] == "native.hpp"
+        && artifacts[3].inputs[2] == "top.hpp"
+        && artifacts[3].inputs[3] == "native.hpp"
+    );
+    var replay: Vector<Artifact> = [artifacts[3]];
+    replay[0].inputs.push("middle.hpp");
+    select_includes(&replay, artifacts.slice(0, 3));
+    require(replay.length() == 1 && replay[0].inputs.length() == artifacts[3].inputs.length());
+    for index in 0..replay[0].inputs.length() {
+        check(replay[0].inputs[index] == artifacts[3].inputs[index]);
+    }
+}
+
+test "Includes: cycles retain their internal edges and one external entry" {
+    var artifacts: Vector<Artifact> = [
+        {
+            path: "a.hpp",
+            role: .GeneratedHeader,
+            covers_inputs: true,
+            inputs: ["b.hpp", "c.hpp", "leaf.hpp"],
+            ...
+        },
+        {
+            path: "b.hpp",
+            role: .GeneratedHeader,
+            covers_inputs: true,
+            inputs: ["a.hpp"],
+            ...
+        },
+        {
+            path: "c.hpp",
+            role: .GeneratedHeader,
+            covers_inputs: true,
+            inputs: ["a.hpp"],
+            ...
+        },
+        {
+            path: "leaf.hpp",
+            role: .GeneratedHeader,
+            covers_inputs: true,
+            ...
+        },
+        {
+            path: "unit.cpp",
+            role: .NativeSource,
+            inputs: ["a.hpp", "c.hpp", "leaf.hpp"],
+            ...
+        },
+    ];
+    var unknown = artifacts;
+    select_includes(&artifacts, []);
+    require(artifacts[0].inputs.length() == 3 && artifacts[4].inputs.length() == 1);
+    check(artifacts[4].inputs[0] == "a.hpp");
+    for index in 0..unknown.length() {
+        unknown[index].covers_inputs = false;
+    }
+    select_includes(&unknown, []);
+    check(unknown[4].inputs.length() == 3);
+}
+
+test "A reader orders retained imports by source and preserves repeated includes" {
+    let headers: Vector<Vector<String>> = [["first", "first"], ["unused"], ["last"]];
+    let imports: Vector<String> = ["a.hpp", "b.hpp", "c.hpp"];
+    var retained: Vector<Artifact> = [
+        {
+            path: scoped_types_path,
+            role: .GeneratedHeader,
+            inputs: [types_header_path],
+            ...
+        },
+        {
+            path: types_header_path,
+            role: .GeneratedHeader,
+            inputs: [runtime_compatibility_path],
+            ...
+        },
+        {
+            path: "layout.hpp",
+            role: .GeneratedHeader,
+            inputs: ["c.hpp", "a.hpp"],
+            ...
+        },
+    ];
+    for path in imports {
+        retained.push({
+            path: path,
+            role: .GeneratedHeader,
+            ...
+        });
+    }
+    var readers: Vector<Artifact> = [
+        {
+            path: "reader.cpp",
+            role: .NativeSource,
+            inputs: [scoped_types_path, "layout.hpp"],
+            closed_native: true,
+            ...
+        }
+    ];
+    native_prefixes(headers, &readers, retained, imports);
+    let unit = readers[0];
+    require(unit.inputs.length() == 4 && unit.headers.length() == 3);
+    check(unit.inputs[1] == "a.hpp" && unit.inputs[2] == "c.hpp");
+    check(unit.headers[0] == "first" && unit.headers[1] == "first" && unit.headers[2] == "last");
+}

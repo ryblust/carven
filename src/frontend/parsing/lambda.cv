@@ -1,0 +1,122 @@
+import .expression using expression;
+import .state using { ParserState, accept, append_expression, current, expect, spelling }
+import .statement using { binding_target, block }
+import .tree using {
+    ExprID,
+    LambdaCapture,
+    LambdaParameter,
+    ParameterAccess,
+    Statement,
+    TypeAnnotation
+}
+import .type using { failure_clause, read_type }
+import frontend.lexing.token using Token;
+import source.text using { CompileError, Span, byte_span, compile_error }
+
+// A capture-shaped bracket list followed by '(' is reserved for lambdas.
+const fn starts_lambda(tokens: [Token], first: usize) -> bool {
+    var index = first;
+    while tokens[index].kind != .RightBracket {
+        if tokens[index].kind == .Ampersand || tokens[index].kind == .AndAnd => index += 1;
+        if tokens[index].kind != .Identifier => return false;
+        index += 1;
+        if tokens[index].kind == .RightBracket => break;
+        if tokens[index].kind != .Comma => return false;
+        index += 1;
+    }
+    return tokens[index + 1].kind == .LeftParen;
+}
+
+const fn lambda_expression(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    start: usize
+) -> ExprID throw CompileError {
+    var captures: Vector<LambdaCapture> = [];
+    while current(tokens, state).kind != .RightBracket {
+        let first = current(tokens, state);
+        if first.kind == .AndAnd =>
+            throw compile_error(first.span, "a lambda cannot take a capture");
+        let access = if accept(tokens, &state, .Ampersand) {
+            ParameterAccess::Write
+        } else {
+            ParameterAccess::Read
+        };
+        let name = expect(tokens, &state, .Identifier, "expected a lambda capture name")?;
+        captures.push({
+            name: spelling(bytes, name.span),
+            span: {
+                start: first.span.start,
+                end: name.span.end
+            },
+            access: access,
+        });
+        if !accept(tokens, &state, .Comma) => break;
+    }
+    expect(tokens, &state, .RightBracket, "expected ']' after lambda captures")?;
+    expect(tokens, &state, .LeftParen, "expected '(' after lambda captures")?;
+    var parameters: Vector<LambdaParameter> = [];
+    while current(tokens, state).kind != .RightParen {
+        let first = current(tokens, state).span.start as usize;
+        let access = if accept(tokens, &state, .AndAnd) {
+            ParameterAccess::Take
+        } else if accept(tokens, &state, .Ampersand) {
+            ParameterAccess::Write
+        } else {
+            ParameterAccess::Read
+        };
+        let target = binding_target(bytes, tokens, &state)?;
+        let annotation = if accept(tokens, &state, .Colon) {
+            TypeAnnotation::Explicit(read_type(bytes, tokens, &state)?)
+        } else {
+            TypeAnnotation::Inferred
+        };
+        parameters.push({
+            target: target,
+            span: byte_span(first, tokens[state.position - 1].span.end as usize),
+            access: access,
+            value_type: annotation,
+        });
+        if !accept(tokens, &state, .Comma) => break;
+    }
+    expect(tokens, &state, .RightParen, "expected ')' after lambda parameters")?;
+    let result = if accept(tokens, &state, .Arrow) {
+        TypeAnnotation::Explicit(read_type(bytes, tokens, &state)?)
+    } else {
+        TypeAnnotation::Inferred
+    };
+    let failures = failure_clause(bytes, tokens, &state)?;
+
+    let body_start = current(tokens, state).span.start as usize;
+    let expression_body = accept(tokens, &state, .FatArrow);
+    let body: Vector<Statement> = if expression_body {
+        let value = expression(bytes, tokens, &state, true)?;
+        [
+            {
+                kind: .Return(value),
+                span: byte_span(
+                    body_start,
+                    state.output.expressions[value.index].span.end as usize
+                ),
+            },
+        ]
+    } else {
+        block(bytes, tokens, &state)?
+    };
+
+    let end = tokens[state.position - 1].span.end as usize;
+    return append_expression(
+        &state,
+        .Lambda({
+            captures: &&captures,
+            parameters: &&parameters,
+            result: result,
+            failures: &&failures,
+            body: &&body,
+            body_span: byte_span(body_start, end),
+            expression_body: expression_body,
+        }),
+        byte_span(start, end)
+    );
+}

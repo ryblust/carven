@@ -1,0 +1,7 @@
+import "parallel.hpp";
+
+// Both callbacks must finish before their captures expire. The caller owns
+// the proof that the lanes share only reads and write to distinct storage.
+// Only the two synchronous callbacks cross the native boundary. Keeping
+// the graph inside their captures preserves the language-owned enum layout.
+import(cpp) const fn join(first: fn() -> void, second: fn() -> void) = ::carven::compiler::join;

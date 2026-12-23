@@ -1,0 +1,42 @@
+const fn expect_answer(value: i32) {
+    require(value == 42);
+}
+
+fn unused_message() -> str {
+    fail("a successful condition must not evaluate its message");
+}
+
+const test "static tests use the checked execution pipeline" {
+    var answer = 40;
+    answer += 2;
+    expect_answer(answer);
+    check(true, unused_message());
+    println("static test");
+}
+
+test "messages stay lazy and helpers share the active test" {
+    var text = String::from_str("retained");
+    check(true, if true { &&text } else { &&text });
+    require(true, unused_message());
+    assert(text == "retained");
+    expect_answer(42);
+    println("runtime test");
+}
+
+test {
+    return;
+}
+
+private const async fn async_answer(value: i32) -> i32 {
+    require(value == 42);
+    return value;
+}
+
+const async test "static await shares the active report context" {
+    check(await async_answer(42) == 42);
+}
+
+async test "stored cold calls run in the active test" {
+    let pending = async_answer(42);
+    check(await pending == 42);
+}

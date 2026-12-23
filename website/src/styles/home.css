@@ -1,0 +1,318 @@
+.home-page {
+  --body-leading: 1.8;
+  --heading-tracking: 0;
+  padding-bottom: var(--space-9);
+  overflow: clip;
+  background: var(--bg);
+  background-image: var(--paper-texture);
+}
+
+/* A sketchbook cover: solid paper, ink, and a small illustrated program. */
+.home-intro {
+  min-height: 600px;
+  padding-block: 72px 80px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: center;
+  gap: 32px;
+  border-bottom: 1px solid var(--line);
+}
+
+.home-hero-copy {
+  min-width: 0;
+}
+
+.home-intro h1 {
+  width: min(440px, 100%);
+  position: relative;
+  font-size: clamp(3.5rem, 7.6vw, 6.75rem);
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.055em;
+  color: var(--text);
+}
+
+.home-intro h1::after {
+  content: '';
+  position: absolute;
+  width: 70%;
+  height: 12px;
+  right: 0;
+  bottom: -8px;
+  border-top: 3px solid var(--accent);
+  border-radius: 50%;
+  transform: rotate(-4deg);
+}
+
+.home-tagline {
+  font-family: var(--script);
+  font-weight: 400;
+  font-size: clamp(2rem, 3vw, 2.7rem);
+  color: var(--ink-emphasis);
+  line-height: 1.2;
+  margin-top: 32px;
+}
+
+.home-lead {
+  color: var(--ink-emphasis);
+  font-weight: var(--weight-medium);
+  max-width: 480px;
+  margin-top: 24px;
+  font-size: var(--text-md);
+  line-height: var(--body-leading);
+  text-wrap: pretty;
+}
+
+.home-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4);
+  margin-top: var(--space-6);
+}
+
+.home-section-head {
+  max-width: 760px;
+}
+.home-section-head h2 {
+  font: 600 var(--text-2xl)/1.3 var(--heading);
+  letter-spacing: var(--heading-tracking);
+  white-space: pre-line;
+  text-wrap: balance;
+}
+.home-section-head > p:not(.eyebrow) {
+  color: var(--muted);
+  margin-top: 24px;
+  font-size: var(--text-md);
+  line-height: var(--body-leading);
+  max-width: 650px;
+}
+.home-story {
+  padding-block: 88px;
+  border-bottom: 1px solid var(--line);
+  scroll-margin-top: var(--header-height);
+}
+.home-start {
+  display: flex;
+  justify-content: space-between;
+  align-items: end;
+  gap: 40px;
+  padding-block: 64px 16px;
+}
+.home-start h2 {
+  font: 600 var(--text-2xl)/1.3 var(--heading);
+}
+.home-start p:not(.eyebrow) {
+  color: var(--muted);
+  font-size: var(--text-sm);
+  margin-top: 16px;
+}
+
+@media (max-width: 1000px) {
+  .home-start {
+    align-items: start;
+    flex-direction: column;
+    gap: 0;
+  }
+}
+@media (max-width: 800px) {
+  .home-intro {
+    min-height: 0;
+    padding-block: 48px;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 32px;
+  }
+  .home-intro h1 {
+    width: min(360px, 100%);
+  }
+  .home-tagline {
+    font-size: 2.5rem;
+  }
+  .hero-language {
+    max-width: 540px;
+    justify-self: center;
+  }
+  .home-story {
+    padding-block: 56px;
+  }
+}
+
+.home-intro h1 .brand-image {
+  width: 100%;
+}
+
+.home-page p > .locale-text,
+.home-page h2 > .locale-text,
+.home-page h3 > .locale-text {
+  display: grid;
+}
+.home-page .eyebrow,
+.home-page .home-actions {
+  line-height: 1.5;
+}
+.home-start .home-actions {
+  flex-shrink: 1;
+}
+
+.home-principles {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 48px 72px;
+  margin-top: 56px;
+}
+
+.home-principle {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  align-content: start;
+  column-gap: 16px;
+}
+
+.home-principle-icon {
+  width: 28px;
+  height: 28px;
+  color: var(--ink-emphasis);
+  transform: rotate(-5deg);
+}
+
+.home-principle h3 {
+  font: 600 var(--text-lg)/1.5 var(--heading);
+}
+
+.home-principle p {
+  grid-column: 2;
+  color: var(--muted);
+  margin-top: 12px;
+  font-size: var(--text-sm);
+  line-height: var(--body-leading);
+}
+
+.home-principle .text-link {
+  grid-column: 2;
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 16px;
+  font-size: var(--text-xs);
+}
+
+@media (max-width: 800px) {
+  .home-principles {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 36px;
+    margin-top: 40px;
+  }
+}
+
+.home-orbit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 24px clamp(36px, 7vw, 128px);
+  align-items: center;
+  padding-block: 76px;
+  border-bottom: 1px solid var(--line);
+}
+
+.home-orbit .home-section-head > p:not(.eyebrow) {
+  margin-top: 16px;
+}
+
+.home-orbit .text-link {
+  justify-self: start;
+}
+
+.orbit-editor {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: 3px 3px 0 var(--shadow);
+}
+
+.orbit-editor-head {
+  padding: 4px 10px 4px 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--line-soft);
+  color: var(--muted);
+  font: 13px/1.5 var(--mono);
+}
+
+.orbit-editor textarea {
+  display: block;
+  width: 100%;
+  padding: 16px 18px;
+  border: none;
+  resize: vertical;
+  background: transparent;
+  color: var(--ink-emphasis);
+  font: 14px/1.65 var(--mono);
+  min-height: 140px;
+}
+
+.home-orbit-error {
+  color: var(--accent);
+  font-size: var(--text-sm);
+}
+
+.home-orbit-error pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 160px;
+  padding: 8px 0;
+}
+
+.orbit-stage {
+  grid-area: 1 / 2 / span 3;
+}
+
+.orbit-stage .orbit {
+  box-shadow: 3px 3px 0 var(--shadow);
+}
+
+.orbit-stage .orbit > svg,
+.orbit-stage .orbit-wait {
+  aspect-ratio: 1.26;
+  max-height: 450px;
+}
+
+.orbit-stage .orbit-wait {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  box-sizing: content-box;
+  padding-bottom: 49px;
+  background-image:
+    repeating-radial-gradient(circle, transparent 0 56px, #9fd8df2b 56px 57px),
+    radial-gradient(ellipse at 50% 42%, #193749, #0b1926 80%);
+}
+
+.orbit-wait .button {
+  color: #0b1926;
+  background: #7ff4db;
+  cursor: pointer;
+}
+
+.orbit-stage .scene-input {
+  margin: 24px 0 0;
+}
+
+@media (max-width: 900px) {
+  .home-orbit {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+    padding-block: 48px;
+  }
+
+  .orbit-stage {
+    grid-area: 2 / 1;
+    width: min(100%, 540px);
+    justify-self: center;
+  }
+
+  .orbit-editor textarea {
+    min-height: 270px;
+    font-size: 13px;
+    padding: 12px;
+  }
+}

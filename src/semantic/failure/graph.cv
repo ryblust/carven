@@ -1,0 +1,547 @@
+import semantic.callable.contracts using failure_stable;
+import semantic.program.inputs using ReadPort;
+import semantic.program.model using { CallableHead, CallableID, ConstructionRequest }
+import semantic.type.forms using {
+    same_failure_ref,
+    failure_terms,
+    failure_term_count,
+    failure_term,
+    FailureAtom,
+    FailureDemand,
+    FailureRef,
+    FailureSet,
+    FailureSetID,
+    FailureTermView,
+    FailureTerm,
+    Proof,
+    TypeForms,
+    TypeFormView,
+    TypeRef,
+    type_form_view,
+}
+import semantic.type.identity using { same_parameter, same_ref }
+import semantic.type.query using { ExpectedType, TypeModel, prove_same_type }
+import std::collections using digest;
+
+const fn empty_failures() -> FailureRef => .Recipe({ index: 0 });
+
+const fn own_term(term: FailureTermView) -> FailureTerm => {
+    atom: term.atom,
+    excluded: Vector<TypeRef>::from_slice(term.excluded)
+};
+
+const fn same_atom(left: FailureAtom, right: FailureAtom) -> bool =>
+    match left {
+        .Type(value) => match right {
+            .Type(other) => same_ref(value, other),
+            _ => false,
+        },
+        .Parameter(value) => match right {
+            .Parameter(other) => same_parameter(value, other),
+            _ => false,
+        },
+        .Callable(value) => match right {
+            .Callable(other) => value.index == other.index,
+            _ => false,
+        },
+    };
+
+private const fn append_type(&types: Vector<TypeRef>, type: TypeRef) {
+    for previous in types {
+        if same_ref(previous, type) => return;
+    }
+    types.push(type);
+}
+
+private const fn excluded(model: TypeModel, type: TypeRef, exclusions: [TypeRef]) -> Proof {
+    var pending = false;
+    for other in exclusions {
+        match prove_same_type(model, type, other) {
+            .Yes => return .Yes,
+            .Pending => { pending = true; },
+            .No => {},
+        }
+    }
+    return if pending { .Pending } else { .No };
+}
+
+// Observation cancels exact recipes only. Semantic type equality and all
+// remaining exclusions are interpreted by the shared TypeModel proof reader.
+private const fn append_known(&terms: Vector<FailureTerm>, term: FailureTerm) {
+    match term.atom {
+        .Type(type) => {
+            for exclusion in term.excluded {
+                if same_ref(type, exclusion) => return;
+            }
+        },
+        .Parameter(_) | .Callable(_) => {},
+    }
+    append_term(&terms, term);
+}
+
+private struct Observation {
+    term: FailureTerm,
+    active: Vector<CallableID>,
+}
+
+// Expand observations of the same source solver, retaining rigid parameter
+// terms and unresolved stable dependencies. A cycle contributes its least set.
+private const fn observe_term(
+    forms: TypeFormView,
+    callables: [CallableHead<TypeRef, FailureRef>],
+    item: Observation,
+    demand: FailureDemand,
+    inputs: ReadPort,
+    &pending: Vector<Observation>,
+    &terms: Vector<FailureTerm>
+) {
+    match item.term.atom {
+        .Callable(callable) if demand == .Current || failure_stable(callables, callable) => {
+            var active = false;
+            for previous in item.active {
+                if previous.index == callable.index => active = true;
+            }
+            if active => return;
+            // Current flow replays unfinished equations. It does not consume
+            // a completed failure product until the solution is stable; final
+            // admission records that product in the proof's read collection.
+            if failure_stable(callables, callable) {
+                inputs.read(.Callable(callable, .Failures), .Observe);
+            }
+            match callables[callable.index].product {
+                .Unavailable | .Resolving => append_known(&terms, item.term),
+                .Ready(value) => {
+                    var path = item.active;
+                    path.push(callable);
+                    for reference in value.failures {
+                        let failure_view = failure_terms(forms, reference);
+                        for term_index in 0..failure_term_count(failure_view) {
+                            let term = failure_term(failure_view, term_index);
+                            var combined = own_term(term);
+                            for exclusion in item.term.excluded {
+                                append_type(&combined.excluded, exclusion);
+                            }
+                            pending.push({
+                                term: &&combined,
+                                active: path
+                            });
+                        }
+                    }
+                },
+            }
+        },
+        _ => append_known(&terms, item.term),
+    }
+}
+
+const fn read_terms(
+    forms: TypeFormView,
+    callables: [CallableHead<TypeRef, FailureRef>],
+    references: [FailureRef],
+    demand: FailureDemand,
+    inputs: ReadPort
+) -> Vector<FailureTerm> {
+    var terms: Vector<FailureTerm> = [];
+    var pending: Vector<Observation> = [];
+    var next = references.length();
+    while next > 0 {
+        next -= 1;
+        let view = failure_terms(forms, references[next]);
+        var index = failure_term_count(view);
+        while index > 0 {
+            index -= 1;
+            let root = Observation {
+                term: own_term(failure_term(view, index)),
+                ...
+            };
+            observe_term(forms, callables, root, demand, inputs, &pending, &terms);
+            while !pending.is_empty() {
+                let item = pending.pop();
+                observe_term(forms, callables, item, demand, inputs, &pending, &terms);
+            }
+        }
+    }
+    return terms;
+}
+
+const fn current_callable_terms(
+    forms: TypeFormView,
+    callables: [CallableHead<TypeRef, FailureRef>],
+    callable: CallableID
+) -> Vector<FailureTerm> =>
+    read_terms(forms, callables, [.Callable(callable)], .Current, ReadPort::none());
+
+// Interned recipes never change. Only a callable atom reads another contract.
+const fn independent_failures(forms: TypeFormView, references: [FailureRef]) -> bool {
+    for reference in references {
+        match reference {
+            .Callable(_) => return false,
+            .Recipe(id) => {
+                for term in forms.failure_sets[id.index].terms {
+                    match term.atom {
+                        .Callable(_) => return false,
+                        _ => {},
+                    }
+                }
+            },
+        }
+    }
+    return true;
+}
+
+const fn stable_terms(
+    forms: TypeFormView,
+    callables: [CallableHead<TypeRef, FailureRef>],
+    references: [FailureRef]
+) -> Vector<FailureTerm> => read_terms(forms, callables, references, .Closed, ReadPort::none());
+
+const fn single_failure(
+    forms: TypeFormView,
+    callables: [CallableHead<TypeRef, FailureRef>],
+    references: [FailureRef],
+    inputs: ReadPort
+) -> ExpectedType {
+    let terms = read_terms(forms, callables, references, .Closed, inputs);
+    if terms.length() != 1 || !terms[0].excluded.is_empty() => return .Infer;
+    return match terms[0].atom {
+        .Type(type) => .Type(type),
+        .Parameter(_) | .Callable(_) => .Infer,
+    };
+}
+
+const fn current_terms(
+    forms: TypeFormView,
+    callables: [CallableHead<TypeRef, FailureRef>],
+    references: [FailureRef]
+) -> Vector<FailureTerm> => read_terms(forms, callables, references, .Current, ReadPort::none());
+
+const fn has_failure_parameter(forms: TypeFormView, references: [FailureRef]) -> bool {
+    for reference in references {
+        let failure_view = failure_terms(forms, reference);
+        for term_index in 0..failure_term_count(failure_view) {
+            let term = failure_term(failure_view, term_index);
+            match term.atom {
+                .Parameter(_) => return true,
+                _ => {},
+            }
+        }
+    }
+    return false;
+}
+
+private const fn term_empty(model: TypeModel, term: FailureTerm) -> Proof =>
+    match term.atom {
+        .Type(type) => excluded(model, type, term.excluded),
+        .Parameter(_) | .Callable(_) => .Pending,
+    };
+
+const fn failures_empty(model: TypeModel, references: [FailureRef]) -> Proof {
+    var pending = false;
+    for term in read_terms(model.forms, model.callables, references, .Closed, model.inputs) {
+        match term_empty(model, term) {
+            .No => return .No,
+            .Pending => { pending = true; },
+            .Yes => {},
+        }
+    }
+    return if pending { .Pending } else { .Yes };
+}
+
+const fn failures_nonempty(model: TypeModel, references: [FailureRef]) -> Proof =>
+    match failures_empty(model, references) {
+        .Yes => .No,
+        .No => .Yes,
+        .Pending => .Pending,
+    };
+
+private const fn exclusions_cover(model: TypeModel, source: [TypeRef], target: [TypeRef]) -> Proof {
+    var pending = false;
+    for type in target {
+        match excluded(model, type, source) {
+            .No => return .No,
+            .Pending => { pending = true; },
+            .Yes => {},
+        }
+    }
+    return if pending { .Pending } else { .Yes };
+}
+
+private const fn term_covered(model: TypeModel, source: FailureTerm, target: FailureTerm) -> Proof {
+    match (source.atom, target.atom) {
+        (.Type(type), .Type(other)) => {
+            match prove_same_type(model, type, other) {
+                .No => return .No,
+                .Pending => return .Pending,
+                .Yes => {},
+            }
+            match excluded(model, other, target.excluded) {
+                .No => return .Yes,
+                .Yes => return .No,
+                .Pending => {},
+            }
+        },
+        _ => {
+            if !same_atom(source.atom, target.atom) => return .Pending;
+        },
+    }
+    // Removing every target exclusion from the source proves containment even
+    // when the underlying parameter/callable set is not yet known.
+    return if exclusions_cover(model, source.excluded, target.excluded) == .Yes {
+        .Yes
+    } else {
+        .Pending
+    };
+}
+
+private const fn terms_subset(
+    model: TypeModel,
+    left: [FailureTerm],
+    right: [FailureTerm]
+) -> Proof {
+    var pending = false;
+    for term in left {
+        let empty = term_empty(model, term);
+        if empty == .Yes => continue;
+        var covered = false;
+        var possible = false;
+        for other in right {
+            if term_empty(model, other) == .Yes => continue;
+            match term_covered(model, term, other) {
+                .Yes => { covered = true; },
+                .Pending => { possible = true; },
+                .No => {},
+            }
+        }
+        if !covered {
+            if empty == .No && !possible => return .No;
+            pending = true;
+        }
+    }
+    return if pending { .Pending } else { .Yes };
+}
+
+const fn subset_failures(model: TypeModel, left: [FailureRef], right: [FailureRef]) -> Proof =>
+    observed_subset(model, left, right, .Closed);
+
+// Preparation can observe a nested call before its failure equation closes.
+// Compare both sides at the same stage. Final admission always requires Closed.
+const fn observed_subset(
+    model: TypeModel,
+    left: [FailureRef],
+    right: [FailureRef],
+    demand: FailureDemand
+) -> Proof {
+    let source = read_terms(model.forms, model.callables, left, demand, model.inputs);
+    let target = read_terms(model.forms, model.callables, right, demand, model.inputs);
+    return terms_subset(model, source, target);
+}
+
+const fn compare_failures(model: TypeModel, left: FailureRef, right: FailureRef) -> Proof {
+    if same_failure_ref(left, right) => return .Yes;
+    let source = read_terms(model.forms, model.callables, [left], .Closed, model.inputs);
+    let target = read_terms(model.forms, model.callables, [right], .Closed, model.inputs);
+    return compare_failure_terms(model, source, target);
+}
+
+const fn compare_failure_terms(
+    model: TypeModel,
+    left: [FailureTerm],
+    right: [FailureTerm]
+) -> Proof {
+    let first = terms_subset(model, left, right);
+    let second = terms_subset(model, right, left);
+    if first == .No || second == .No => return .No;
+    return if first == .Yes && second == .Yes { .Yes } else { .Pending };
+}
+
+private const fn same_exclusions(left: [TypeRef], right: [TypeRef]) -> bool {
+    if left.length() != right.length() => return false;
+    for value in left {
+        var found = false;
+        for other in right {
+            if same_ref(value, other) => found = true;
+        }
+        if !found => return false;
+    }
+    return true;
+}
+
+const fn same_term(left: FailureTerm, right: FailureTerm) -> bool =>
+    same_atom(left.atom, right.atom) && same_exclusions(left.excluded, right.excluded);
+
+private const fn same_set(left: FailureSet, right: FailureSet) -> bool {
+    if left.terms.length() != right.terms.length() => return false;
+    for term in left.terms {
+        var expected = 0usize;
+        var actual = 0usize;
+        for candidate in left.terms {
+            if same_term(term, candidate) => expected += 1;
+        }
+        for candidate in right.terms {
+            if same_term(term, candidate) => actual += 1;
+        }
+        if expected != actual => return false;
+    }
+    return true;
+}
+
+// The singleton key uses only necessary conditions of same_set. Longer recipes
+// use their term count: duplicate exclusions retain the existing comparison law.
+private const fn recipe_hash(set: FailureSet) -> u64 {
+    let count = set.terms.length();
+    if count == 0 => return 0;
+    if count != 1 => return digest((5usize, count, 0usize, 0usize));
+    let excluded = set.terms[0].excluded.length();
+    return match set.terms[0].atom {
+        .Type(type) => match type {
+            .Concrete(id) => digest((1usize, id.index, 0usize, excluded)),
+            .Bound(id) => digest((2usize, id.index, 0usize, excluded)),
+        },
+        .Parameter(parameter) => digest((3usize, parameter.owner.index, parameter.index, excluded)),
+        .Callable(callable) => digest((4usize, callable.index, 0usize, excluded)),
+    };
+}
+
+private const fn find_set(forms: TypeFormView, set: FailureSet, hash: u64) -> usize {
+    if forms.failure_sets.is_empty() => return 0;
+    let bucket = (hash as usize) & (forms.failure_buckets.length() - 1);
+    for index in forms.failure_buckets[bucket] {
+        if forms.failure_hashes[index] == hash && same_set(forms.failure_sets[index], set) {
+            return index;
+        }
+    }
+    return forms.failure_sets.length();
+}
+
+private const fn grow_failure_index(&forms: TypeForms, capacity: usize) {
+    var buckets: Vector<Vector<usize>> = [];
+    for _ in 0..capacity {
+        buckets.push([]);
+    }
+    // Rebuild in canonical ID order, preserving first-match recipe identity.
+    for index in 0..forms.failure_hashes.length() {
+        let bucket = (forms.failure_hashes[index] as usize) & (capacity - 1);
+        buckets[bucket].push(index);
+    }
+    forms.failure_buckets = &&buckets;
+}
+
+// Literal recipes retain duplicate contributions until source validation.
+// Derived unions use append_term after their original operands were checked.
+const fn intern_failures(&forms: TypeForms, &&set: FailureSet) -> FailureRef {
+    if set.terms.length() == 1 && set.terms[0].excluded.is_empty() {
+        match set.terms[0].atom {
+            .Callable(callable) => return .Callable(callable),
+            _ => {},
+        }
+    }
+    assert(!forms.failure_sets.is_empty(), "type forms own the canonical empty failure recipe");
+    let hash = recipe_hash(set);
+    let found = find_set(type_form_view(forms), set, hash);
+    if found != forms.failure_sets.length() => return .Recipe({ index: found });
+    let capacity = forms.failure_buckets.length();
+    if forms.failure_sets.length() + 1 > capacity - capacity / 4 {
+        let grown = capacity * 2;
+        assert(grown > capacity, "failure recipe index capacity grows");
+        grow_failure_index(&forms, grown);
+    }
+    let id = FailureSetID { index: forms.failure_sets.length() };
+    forms.failure_sets.push(&&set);
+    forms.failure_hashes.push(hash);
+    let bucket = (hash as usize) & (forms.failure_buckets.length() - 1);
+    forms.failure_buckets[bucket].push(id.index);
+    return .Recipe(id);
+}
+
+const fn require_failures(
+    forms: TypeFormView,
+    &&set: FailureSet
+) -> FailureRef throw ConstructionRequest {
+    if set.terms.length() == 1 && set.terms[0].excluded.is_empty() {
+        match set.terms[0].atom {
+            .Callable(callable) => return .Callable(callable),
+            _ => {},
+        }
+    }
+    let found = find_set(forms, set, recipe_hash(set));
+    if found != forms.failure_sets.length() => return .Recipe({ index: found });
+    throw .Failures(&&set);
+}
+
+const fn append_term(&terms: Vector<FailureTerm>, term: FailureTerm) {
+    for previous in terms {
+        if same_term(previous, term) => return;
+    }
+    terms.push(term);
+}
+
+private const fn append_view(&terms: Vector<FailureTerm>, term: FailureTermView) {
+    for previous in terms {
+        if same_atom(previous.atom, term.atom)
+            && same_exclusions(previous.excluded, term.excluded) =>
+            return;
+    }
+    terms.push(own_term(term));
+}
+
+const fn append_reference(&references: Vector<FailureRef>, reference: FailureRef) {
+    for previous in references {
+        if same_failure_ref(previous, reference) => return;
+    }
+    references.push(reference);
+}
+
+const fn callable_failures(callable: CallableID) -> FailureRef => .Callable(callable);
+
+const fn type_failures(
+    forms: TypeFormView,
+    value: TypeRef
+) -> FailureRef throw ConstructionRequest =>
+    require_failures(
+        forms,
+        {
+            terms: [
+                {
+                    atom: .Type(value),
+                    ...
+                }
+            ]
+        }
+    )?;
+
+const fn union_failures(
+    forms: TypeFormView,
+    references: [FailureRef]
+) -> FailureRef throw ConstructionRequest {
+    var terms: Vector<FailureTerm> = [];
+    for reference in references {
+        let failure_view = failure_terms(forms, reference);
+        for term_index in 0..failure_term_count(failure_view) {
+            let term = failure_term(failure_view, term_index);
+            append_view(&terms, term);
+        }
+    }
+    return require_failures(forms, { terms: &&terms })?;
+}
+
+const fn subtract_failures(
+    forms: TypeFormView,
+    source: FailureRef,
+    handled: [TypeRef]
+) -> FailureRef throw ConstructionRequest {
+    var terms: Vector<FailureTerm> = [];
+    let failure_view = failure_terms(forms, source);
+    for term_index in 0..failure_term_count(failure_view) {
+        let source_term = failure_term(failure_view, term_index);
+        var term = own_term(source_term);
+        for value in handled {
+            var found = false;
+            for previous in term.excluded {
+                if same_ref(previous, value) => found = true;
+            }
+            if !found => term.excluded.push(value);
+        }
+        append_term(&terms, term);
+    }
+    return require_failures(forms, { terms: &&terms })?;
+}

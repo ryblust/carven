@@ -1,22 +1,74 @@
-import std::collections using { HashMap, Lookup }
-import std::fs using { FileError, canonical, join, read_text, resolve }
-import std::json using { JSONValue, JSONError, JSONValueError }
-import std::process using { ProcessError, run_with }
+import std::collections using { ByteDigest, HashMap, HashSet, Lookup }
+import std::compiler.installation using compiler;
+import std::compiler.link using SystemLibraries;
+import std::fs using {
+    FileError,
+    canonical,
+    create_directories,
+    join,
+    parent,
+    read_bytes,
+    read_text,
+    remove,
+    resolve,
+    status,
+}
+import std::io.terminal using { columns, stderr_is_terminal, stderr_supports_ansi }
+import std::json using { JSONValue, JSONParseError, JSONValueError, find_member }
+import std::process using { CommandGroup, ProcessError, RunOptions, process_id, run_with }
 import std::utf using ends_with;
 
 export struct CompilerError {
-    message: String
+    message: String,
+    // When the compiler exits with a nonzero status, this holds its captured standard error.
+    diagnostics: String,
 }
 
-export struct SystemLibraries {
-    platform: String,
-    libraries: Vector<String>
-}
+private const fn file_error(error: FileError) -> CompilerError => {
+    message: error.message,
+    ...
+};
 
-export struct CompilationSource {
+export struct NominalLayout {
+    identity: String,
     source: String,
-    implementation: Lookup<String>,
-    dependencies: Vector<String>
+    shape: String,
+    header: String,
+    header_digest: String,
+}
+
+export struct CompilationUnit {
+    path: String,
+    source: Lookup<String>,
+    roots: Vector<String>,
+    // These units must be linked together but can compile independently.
+    dependencies: Vector<String>,
+    // User-provided headers required by this unit. See `provided_headers` for generated headers.
+    headers: Vector<String>,
+    // Including one of these generated headers selects this implementation.
+    provided_headers: Vector<String>,
+    // Nominal identities reachable through the unit's public ABI.
+    provided_types: Vector<String>,
+    nominal_layouts: Vector<NominalLayout>,
+}
+
+export enum CompilationArtifactKind {
+    GeneratedHeader,
+    NativeSource,
+    Manifest,
+}
+
+export struct CompilationArtifact {
+    path: String,
+    kind: CompilationArtifactKind,
+}
+
+export struct PrecompiledHeader {
+    header: String,
+    units: HashSet<String>,
+    sdk_includes: Vector<String>,
+    // Producer-owned units explicitly include their C++ dependencies.
+    explicit_includes: bool,
 }
 
 export struct CompilationTarget {
@@ -24,285 +76,605 @@ export struct CompilationTarget {
     kind: String,
     sources: Vector<String>,
     headers: Vector<String>,
-    syslinks: Vector<SystemLibraries>,
-    dependencies: Vector<String>
+    system_libraries: Vector<SystemLibraries>,
+    dependencies: Vector<String>,
 }
 
 export struct CompilationCraft {
     root: String,
-    targets: Vector<CompilationTarget>
+    targets: Vector<CompilationTarget>,
 }
 
 export struct Compilation {
+    // Allows reuse of the compiler result. Native builds check commands and inputs separately.
     cacheable: bool,
-    sources: Vector<CompilationSource>,
-    crafts: Vector<CompilationCraft>,
-    include_dirs: Vector<String>
-}
-
-struct CompilationRecord {
-    cacheable: bool,
+    roots: Vector<String>,
     inputs: Vector<String>,
-    artifacts: Vector<String>,
-    library_roots: Vector<String>
+    // Use this list to select outputs. The destination may still contain files from earlier runs.
+    artifacts: Vector<CompilationArtifact>,
+    native_units: Vector<CompilationUnit>,
+    // Compiler-owned generated inputs for units with a closed native lookup scope.
+    closed_native_inputs: HashMap<String, HashSet<String>>,
+    closed_runtime_headers: HashMap<String, Vector<String>>,
+    crafts: Vector<CompilationCraft>,
+    include_dirs: Vector<String>,
+    runtime_test_count: usize,
+    test_runner: bool,
+    pch: Lookup<PrecompiledHeader>,
 }
 
-private const fn strings(value: JSONValue) -> Vector<String> throw JSONValueError {
+// An empty or singleton slice borrows the original object, including the key.
+private const fn optional_field(members: [(String, JSONValue)], key: str) -> [(String, JSONValue)] {
+    let index = find_member(members, key);
+    if index == members.length() => return members.slice(index, index);
+    return members.slice(index, index + 1);
+}
+
+private const fn field(value: JSONValue, key: str) -> [(String, JSONValue)] throw JSONValueError {
+    let found = optional_field(value.members()?, key);
+    if found.is_empty() => throw .MissingKey;
+    return found;
+}
+
+private const fn strings(items: [JSONValue]) -> Vector<String> throw JSONValueError {
     var result: Vector<String> = [];
-    for item in value.elements()? {
-        result.push(item.as_str()? as String);
+    for item in items {
+        result.push(item.as_string()?);
     }
     return result;
 }
 
+const fn declared_crafts(manifest: JSONValue) -> Vector<String> throw JSONValueError =>
+    strings(manifest.elements_at("craft_roots")?)?;
+
+private const fn artifact_kind(role: str) -> CompilationArtifactKind throw CompilerError =>
+    match role {
+        "generated-header" => .GeneratedHeader,
+        "native-source" => .NativeSource,
+        "manifest" => .Manifest,
+        _ => throw CompilerError {
+            message: f"unknown generated artifact role '{role}'",
+            ...
+        },
+    };
+
 private const fn system_libraries(
-    value: JSONValue
+    groups: [JSONValue]
 ) -> Vector<SystemLibraries> throw JSONValueError + CompilerError {
     var result: Vector<SystemLibraries> = [];
-    for group in value.elements()? {
-        let platform = group.get("platform")?.as_str()? as String;
+    for group in groups {
+        let platform = group.get_string("platform")?;
         if platform != "all"
             && platform != "windows"
             && platform != "linux"
-            && platform != "macos" => throw CompilerError {
-            message: f"unknown native target platform '{platform}'"
-        };
+            && platform != "macos" =>
+            throw CompilerError {
+                message: f"unknown native target platform '{platform}'",
+                ...
+            };
         result.push({
             platform: platform,
-            libraries: strings(group.get("libraries")?)?
+            libraries: strings(group.elements_at("libraries")?)?,
         });
     }
     return result;
+}
+
+const fn compilation_craft(
+    query: JSONValue
+) -> CompilationCraft throw JSONValueError + CompilerError {
+    let craft = field(query, "project")?;
+    var targets: Vector<CompilationTarget> = [];
+    for target in craft[0].1.elements_at("targets")? {
+        let role = target.get_str("role")?;
+        if role == "test" => continue;
+        if role != "product" => throw CompilerError {
+            message: f"unknown Craft target role '{role}'",
+            ...
+        };
+        targets.push({
+            name: target.get_string("name")?,
+            kind: target.get_string("kind")?,
+            sources: strings(target.elements_at("sources")?)?,
+            headers: strings(target.elements_at("headers")?)?,
+            system_libraries: system_libraries(target.elements_at("system_libraries")?)?,
+            dependencies: strings(target.elements_at("dependencies")?)?,
+        });
+    }
+    return {
+        root: craft[0].1.get_string("root")?,
+        targets: &&targets,
+    };
+}
+
+private const fn parse_crafts(
+    queries: [JSONValue]
+) -> Vector<CompilationCraft> throw JSONValueError + CompilerError {
+    var crafts: Vector<CompilationCraft> = [];
+    for query in queries {
+        crafts.push(compilation_craft(query)?);
+    }
+    return crafts;
+}
+
+private const fn parse_pch(
+    value: JSONValue,
+    destination: str,
+    artifacts: [CompilationArtifact],
+    units: [CompilationUnit]
+) -> PrecompiledHeader throw FileError + JSONValueError + CompilerError {
+    let root = canonical(destination)?;
+    let prefix = if ends_with(root, "/") { root } else { f"{root}/" };
+    // Artifacts and units already contain canonical paths. Concatenating the
+    // producer spelling literally rejects absolute paths, aliases and escapes.
+    let header = f"{prefix}{value.get_str("header")?}";
+    var header_found = false;
+    var generated = HashSet<String>::with_capacity(units.length());
+    for artifact in artifacts {
+        if artifact.kind == .GeneratedHeader && artifact.path == header => header_found = true;
+        if artifact.kind == .NativeSource {
+            let path = artifact.path;
+            generated.insert(&&path);
+        }
+    }
+    if !header_found => throw CompilerError {
+        message: "PCH header is not a generated header artifact",
+        ...
+    };
+
+    var native = HashSet<String>::with_capacity(units.length());
+    for unit in units {
+        let path = unit.path;
+        native.insert(&&path);
+    }
+    var selected = HashSet<String>::new();
+    for item in value.elements_at("units")? {
+        let path = f"{prefix}{item.as_str()?}";
+        if !generated.contains(path) || !native.contains(path) => throw CompilerError {
+            message: "PCH unit is not a generated native unit",
+            ...
+        };
+        if !selected.insert(&&path) => throw CompilerError {
+            message: "duplicate PCH unit",
+            ...
+        };
+    }
+    let members = value.members()?;
+    let includes = optional_field(members, "sdk_includes");
+    let explicit = optional_field(members, "explicit_includes");
+    return {
+        header: header,
+        units: &&selected,
+        sdk_includes: if includes.is_empty() { [] } else { strings(includes[0].1.elements()?)? },
+        explicit_includes: !explicit.is_empty() && explicit[0].1.as_bool()?,
+    };
+}
+
+private const fn provided_headers(
+    items: [JSONValue],
+    destination: str,
+    artifacts: [CompilationArtifact]
+) -> Vector<String> throw FileError + JSONValueError + CompilerError {
+    let root = canonical(destination)?;
+    let prefix = if ends_with(root, "/") { root } else { f"{root}/" };
+    var headers: Vector<String> = [];
+    for item in items {
+        // Resolve ownership only for paths exactly published by this producer.
+        let path = f"{prefix}{item.as_str()?}";
+        var found = false;
+        for artifact in artifacts {
+            if artifact.kind == .GeneratedHeader && artifact.path == path {
+                found = true;
+                break;
+            }
+        }
+        if !found => throw CompilerError {
+            message: f"provided header '{path}' is not a generated header artifact",
+            ...
+        };
+        headers.push(path);
+    }
+    return headers;
+}
+
+export const fn layout_owners(value: JSONValue) -> Vector<NominalLayout> throw JSONValueError {
+    var layouts: Vector<NominalLayout> = [];
+    for row in value.elements()? {
+        let digest = optional_field(row.members()?, "header_digest");
+        layouts.push({
+            identity: row.get_string("identity")?,
+            source: row.get_string("source")?,
+            shape: row.get_string("shape")?,
+            header: row.get_string("header")?,
+            header_digest: if digest.is_empty() { String {} } else { digest[0].1.as_string()? },
+        });
+    }
+    return layouts;
+}
+
+export const fn encode_layout_owners(layouts: [NominalLayout]) -> JSONValue throw JSONValueError {
+    var result = JSONValue::array();
+    for layout in layouts {
+        var row = JSONValue::object();
+        row.set("identity", JSONValue::string(layout.identity))?;
+        row.set("source", JSONValue::string(layout.source))?;
+        row.set("shape", JSONValue::string(layout.shape))?;
+        row.set("header", JSONValue::string(layout.header))?;
+        if !layout.header_digest.is_empty() =>
+            row.set("header_digest", JSONValue::string(layout.header_digest))?;
+        result.push(&&row)?;
+    }
+    return result;
+}
+
+private const fn layout_header_digest(header: str) -> String throw FileError {
+    if status(header)? != .File || canonical(header)? != header => return String {};
+    var digest = ByteDigest::new();
+    digest.update(read_bytes(header)?);
+    let (first, second) = digest.value();
+    return f"{first:016x}{second:016x}";
+}
+
+// Each recorded header must still exist at its canonical path and match its recorded digest.
+export const fn validate_layout_owners(layouts: [NominalLayout]) throw CompilerError {
+    var observed = HashMap<String, String>::new();
+    for layout in layouts {
+        if layout.header.is_empty() => continue;
+        let header = layout.header;
+        let prior = observed.find(header);
+        let actual = if prior != nullptr { *prior } else {
+            try {
+                layout_header_digest(header)?
+            } catch {
+                FileError(_) => String {},
+            }
+        };
+        if actual.is_empty() || actual != layout.header_digest => throw CompilerError {
+            message: f"archive layout header changed or is unavailable '{header}'",
+            ...
+        };
+        if prior == nullptr {
+            let path = header;
+            let digest = actual;
+            observed.insert(&&path, &&digest);
+        }
+    }
+}
+
+private const fn provided_layouts(
+    unit: JSONValue,
+    destination: str,
+    artifacts: [CompilationArtifact]
+) -> Vector<NominalLayout> throw FileError + JSONValueError + CompilerError {
+    if !unit.has("nominal_layouts")? => return [];
+    var layouts = layout_owners(field(unit, "nominal_layouts")?[0].1)?;
+    for index in 0..layouts.length() {
+        let header = join(destination, layouts[index].header);
+        var found = false;
+        for artifact in artifacts {
+            if artifact.kind == .GeneratedHeader && artifact.path == header => found = true;
+        }
+        if !found => throw CompilerError {
+            message: f"nominal layout '{header}' is not a generated header artifact",
+            ...
+        };
+        let digest = layout_header_digest(header)?;
+        if digest.is_empty() => throw CompilerError {
+            message: f"nominal layout '{header}' is not a canonical file",
+            ...
+        };
+        layouts[index].header = header;
+        layouts[index].header_digest = digest;
+    }
+    return layouts;
+}
+
+// Reuse only an exact spelling from this manifest and base directory.
+// Authored C++ files and unlisted aliases still need ordinary resolution.
+private const fn source_path(
+    item: JSONValue,
+    base: str,
+    sources: HashMap<String, String>
+) -> String throw FileError + JSONValueError {
+    let spelling = item.as_string()?;
+    let known = sources.find(spelling);
+    return if known != nullptr { *known } else { canonical(join(base, spelling))? };
+}
+
+private const fn source_paths(
+    items: [JSONValue],
+    base: str,
+    sources: HashMap<String, String>
+) -> Vector<String> throw FileError + JSONValueError {
+    var paths: Vector<String> = [];
+    for item in items {
+        paths.push(source_path(item, base, sources)?);
+    }
+    return paths;
 }
 
 private const fn parse_compilation(
     manifest: JSONValue,
     destination: str
 ) -> Compilation throw FileError + JSONValueError + CompilerError {
-    let workspace = manifest.get("workspace")?;
-    let root = workspace.get("root")?;
-    let artifacts = manifest.get("artifacts")?;
-    var sources: Vector<CompilationSource> = [];
-    var positions = HashMap<String, usize>::new();
-    let declared_inputs = manifest.get("inputs")?;
-    for input in declared_inputs.elements()? {
-        let path = canonical(join(root.as_str()?, input.get("path")?.as_str()?))?;
-        let row = sources.length();
-        let key = path;
-        positions.insert(&&key, &&row);
-        sources.push({
-            source: path,
-            implementation: if ends_with(path, ".cv") { .Missing } else { .Found(path) },
-            dependencies: []
-        });
-    }
-
-    var implementations = HashMap<String, String>::new();
-    for artifact in artifacts.elements()? {
-        if artifact.get("role")?.as_str()? != "module-implementation" => continue;
-        let source = canonical(join(root.as_str()?, artifact.get("source")?.as_str()?))?;
-        let found = positions.find(source);
-        if found == nullptr => throw CompilerError {
-            message: f"generated implementation has no source '{source}'"
+    let workspace = field(manifest, "workspace")?;
+    let root = workspace[0].1.get_string("root")?;
+    let listed = manifest.elements_at("inputs")?;
+    var sources = HashMap<String, String>::with_capacity(listed.length());
+    var inputs: Vector<String> = [];
+    for input in listed {
+        if input.get_str("kind")? != "carven" => throw CompilerError {
+            message: "unknown compilation input kind",
+            ...
         };
-        let file = join(destination, artifact.get("path")?.as_str()?);
-        sources[*found].implementation = .Found(file);
-        implementations.insert(&&file, &&source);
+        let spelling = input.get_string("path")?;
+        let path = canonical(join(root, spelling))?;
+        inputs.push(path);
+        sources.insert(&&spelling, &&path);
     }
-    for artifact in artifacts.elements()? {
-        if artifact.get("role")?.as_str()? != "module-implementation" => continue;
-        let file = join(destination, artifact.get("path")?.as_str()?);
-        let found_source = implementations.find(file);
-        assert(found_source != nullptr);
-        let source = *found_source;
-        let found_position = positions.find(source);
-        assert(found_position != nullptr);
-        let row = *found_position;
-        let links = artifact.get("link_dependencies")?;
-        for link in links.elements()? {
-            let dependency = join(destination, link.as_str()?);
-            let found = implementations.find(dependency);
-            if found == nullptr => throw CompilerError {
-                message: f"missing generated implementation '{dependency}'"
+    var artifacts: Vector<CompilationArtifact> = [];
+    // Generated units and their edges refer to the exact artifact spelling in this manifest.
+    var native_sources = HashMap<String, String>::new();
+    for artifact in manifest.elements_at("artifacts")? {
+        let spelling = artifact.get_string("path")?;
+        let path = canonical(join(destination, spelling))?;
+        let kind = artifact_kind(artifact.get_str("role")?)?;
+        if kind == .NativeSource {
+            let resolved = path;
+            native_sources.insert(&&spelling, &&resolved);
+        }
+        artifacts.push({
+            path: path,
+            kind: kind
+        });
+    }
+    var units: Vector<CompilationUnit> = [];
+    for unit in manifest.elements_at("native_units")? {
+        let source = field(unit, "source")?;
+        let provides = unit.has("provided_headers")?;
+        units.push({
+            path: source_path(field(unit, "path")?[0].1, destination, native_sources)?,
+            source: if source[0].1.kind() == .Null {
+                .Missing
+            } else {
+                .Found(source_path(source[0].1, root, sources)?)
+            },
+            roots: source_paths(unit.elements_at("roots")?, root, sources)?,
+            dependencies: source_paths(
+                unit.elements_at("dependencies")?,
+                destination,
+                native_sources
+            )?,
+            headers: strings(unit.elements_at("headers")?)?,
+            provided_headers: if provides {
+                provided_headers(unit.elements_at("provided_headers")?, destination, artifacts)?
+            } else { [] },
+            nominal_layouts: if provides { provided_layouts(
+                    unit,
+                    destination,
+                    artifacts
+                )? } else { [] },
+            provided_types: if provides && unit.has("provided_types")? {
+                strings(unit.elements_at("provided_types")?)?
+            } else { [] },
+        });
+    }
+    var closed = HashMap<String, HashSet<String>>::new();
+    var runtime = HashMap<String, Vector<String>>::new();
+    if manifest.has("closed_native_units")? {
+        let generated = canonical(destination)?;
+        var headers = HashSet<String>::new();
+        for item in artifacts {
+            if item.kind == .GeneratedHeader {
+                let name = item.path;
+                headers.insert(&&name);
+            }
+        }
+        for row in manifest.elements_at("closed_native_units")? {
+            let name = row.get_string("unit")?;
+            let source = native_sources.find(name);
+            if source == nullptr => throw CompilerError {
+                message: f"unknown closed native unit '{name}'",
+                ...
             };
-            sources[row].dependencies.push(*found);
+            var inputs = HashSet<String>::new();
+            for entry in row.elements_at("inputs")? {
+                let path = join(generated, entry.as_str()?);
+                if !headers.contains(path) => throw CompilerError {
+                    message: f"unpublished closed native input '{path}'",
+                    ...
+                };
+                inputs.insert(&&path);
+            }
+            let key = *source;
+            closed.insert(&&key, &&inputs);
+            if row.has("runtime_headers")? {
+                let key = *source;
+                let headers = strings(row.elements_at("runtime_headers")?)?;
+                runtime.insert(&&key, &&headers);
+            }
         }
     }
 
-    var crafts: Vector<CompilationCraft> = [];
-    let declared_crafts = manifest.get("crafts")?;
-    for query in declared_crafts.elements()? {
-        let craft = query.get("project")?;
-        var targets: Vector<CompilationTarget> = [];
-        let declared_targets = craft.get("targets")?;
-        for target in declared_targets.elements()? {
-            targets.push({
-                name: target.get("name")?.as_str()? as String,
-                kind: target.get("kind")?.as_str()? as String,
-                sources: strings(target.get("sources")?)?,
-                headers: strings(target.get("headers")?)?,
-                syslinks: system_libraries(target.get("syslinks")?)?,
-                dependencies: strings(target.get("dependencies")?)?
-            });
-        }
-        crafts.push({
-            root: craft.get("root")?.as_str()? as String,
-            targets: &&targets
-        });
-    }
+    let members = manifest.members()?;
+    let craft_list = optional_field(members, "crafts");
+    let crafts = if craft_list.is_empty() { Vector<CompilationCraft> {} } else {
+        parse_crafts(craft_list[0].1.elements()?)?
+    };
+    let header = optional_field(members, "pch");
+    let runner = optional_field(members, "test_runner");
+    let pch: Lookup<PrecompiledHeader> = if header.is_empty() { .Missing } else {
+        .Found(parse_pch(header[0].1, destination, artifacts, units)?)
+    };
     return {
-        cacheable: manifest.get("cacheable")?.as_bool()?,
-        sources: &&sources,
+        cacheable: manifest.get_bool("cacheable")?,
+        roots: source_paths(manifest.elements_at("roots")?, root, sources)?,
+        inputs: &&inputs,
+        artifacts: &&artifacts,
+        native_units: &&units,
+        closed_native_inputs: &&closed,
+        closed_runtime_headers: &&runtime,
         crafts: &&crafts,
-        include_dirs: strings(manifest.get("include_dirs")?)?
+        include_dirs: strings(manifest.elements_at("include_dirs")?)?,
+        runtime_test_count: manifest.get_u64("runtime_test_count")? as usize,
+        test_runner: !runner.is_empty() && runner[0].1.as_bool()?,
+        pch: &&pch,
     };
 }
 
-const fn run_compiler(
-    command: str,
-    sources: [String],
-    destination: str,
-    options: [String],
-    directory: str
-) throw CompilerError {
-    if destination.is_empty() => throw CompilerError { message: "output path is empty" };
+// Compiler callers use the companion from their own toolchain, never PATH.
+const fn compiler_path() -> String throw CompilerError =>
     try {
-        var arguments: Vector<String> = [command as String, "-o", resolve(destination)?];
-        arguments.append(options);
-        for source in sources {
-            arguments.push(resolve(join(directory, source))?);
-        }
-        let status = run_with(
-            "carven",
-            arguments,
-            {
-                directory: directory,
-                ...
-            }
-        )?;
-        if status != 0 => throw CompilerError {
-            message: f"carven {command} failed with exit code {status}"
-        };
+        compiler()?
     } catch {
-        ProcessError(error) => match error {
-            .System(code) => throw CompilerError {
-                message: f"cannot run carven: system error {code}"
-            },
+        ProcessError(.System(code)) => throw CompilerError {
+            message: f"cannot locate the running toolchain: system error {code}",
+            ...
         },
-        FileError(error) => match error {
-            .System(code) => throw CompilerError {
-                message: f"cannot resolve compilation paths: system error {code}"
-            },
-            .InvalidUTF8(error) => throw CompilerError {
-                message: f"invalid UTF-8 in compilation paths at byte {error.offset}"
-            },
+        FileError(error) => throw CompilerError {
+            message: f"incomplete Carven layout: {error.message}",
+            ...
+        },
+    };
+
+private const fn discard_diagnostics(path: str) {
+    try {
+        remove(path)?;
+    } catch {
+        FileError(_) => {}
+    }
+}
+
+// A build replays the captured bytes on its own stderr. Pass the original
+// sink to the child without changing the public compile() capture contract.
+private const fn diagnostic_environment() -> Vector<String> {
+    var result: Vector<String> = [];
+    if stderr_is_terminal() {
+        result.push(f"CARVEN_DIAGNOSTIC_PARENT={process_id()}");
+        result.push(f"CARVEN_DIAGNOSTIC_COLUMNS={columns(.Stderr)}");
+        result.push(
+            if stderr_supports_ansi() {
+                "CARVEN_DIAGNOSTIC_ANSI=1"
+            } else { "CARVEN_DIAGNOSTIC_ANSI=0" }
+        );
+    }
+    return result;
+}
+
+// The action owns this scratch output; successful warnings are replayed once,
+// and failed diagnostics stay in the typed error until its caller handles it.
+private const fn invoke(
+    arguments: [String],
+    options: RunOptions,
+    context: str,
+    variables: [String]
+) throw CompilerError + FileError + ProcessError {
+    let errors = options.stderr;
+    create_directories(parent(errors))?;
+    try {
+        let program = compiler_path()?;
+        let status = if variables.is_empty() {
+            run_with(program, arguments, options)?
+        } else {
+            let child = CommandGroup::new();
+            child.spawn_with(program, arguments, options, variables)?;
+            child.wait()?.status
+        };
+        let diagnostics = read_text(errors)?;
+        remove(errors)?;
+        if status != 0 => throw CompilerError {
+            message: f"{context} failed with exit code {status}",
+            diagnostics: diagnostics,
+        };
+        eprint(diagnostics);
+    } catch {
+        CompilerError(_) | FileError(_) | ProcessError(_) => {
+            discard_diagnostics(errors);
+            rethrow;
         },
     }
 }
 
-private const fn read_json(path: str) -> JSONValue throw CompilerError {
-    return try {
+private const fn read_json(path: str) -> JSONValue throw CompilerError =>
+    try {
         JSONValue::parse(read_text(path)?)?
     } catch {
-        FileError(error) => match error {
-            .System(code) => throw CompilerError {
-                message: f"cannot read compiler output '{path}': system error {code}"
-            },
-            .InvalidUTF8(error) => throw CompilerError {
-                message: f"invalid UTF-8 in compiler output '{path}' at byte {error.offset}"
-            },
-        },
-        JSONError(error) => throw CompilerError {
-            message: f"invalid JSON in compiler output '{path}' at byte {error.offset}"
+        FileError(error) => throw file_error(error),
+        JSONParseError(error) => throw CompilerError {
+            message: f"invalid JSON in compiler output '{path}' at byte {error.offset}",
+            ...
         },
     };
-}
 
 const fn read_manifest(destination: str) -> JSONValue throw CompilerError =>
-    read_json(join(destination, "carven/manifest.json"))?;
+    read_json(join(destination, "manifest.json"))?;
 
 const fn query_compilation(
-    checked: str,
+    source: str,
     directory: str,
     output: str
 ) -> JSONValue throw CompilerError {
     try {
-        let status = run_with(
-            "carven",
-            ["query", resolve(checked)?],
+        let path = resolve(output)?;
+        invoke(
+            ["query", resolve(source)?],
             {
                 directory: directory,
-                output: resolve(output)?
-            }
+                stdout: path,
+                stderr: f"{path}.stderr",
+            },
+            "carven query",
+            diagnostic_environment()
         )?;
-        if status != 0 => throw CompilerError {
-            message: f"carven query failed with exit code {status}"
-        };
         return read_json(output)?;
     } catch {
-        ProcessError(error) => match error {
-            .System(code) => throw CompilerError {
-                message: f"cannot run carven query: system error {code}"
-            },
+        ProcessError(.System(code)) => throw CompilerError {
+            message: f"cannot run carven query: system error {code}",
+            ...
         },
-        FileError(error) => match error {
-            .System(code) => throw CompilerError {
-                message: f"cannot resolve query paths: system error {code}"
-            },
-            .InvalidUTF8(error) => throw CompilerError {
-                message: f"invalid UTF-8 in query paths at byte {error.offset}"
-            },
-        },
+        FileError(error) => throw file_error(error),
     }
 }
 
-const fn compilation_record(destination: str) -> CompilationRecord throw CompilerError {
-    let manifest = read_manifest(destination)?;
-    return try {
-        let workspace = manifest.get("workspace")?;
-        let root = workspace.get("root")?;
-        let declared = manifest.get("inputs")?;
-        var inputs: Vector<String> = [];
-        for input in declared.elements()? {
-            inputs.push(join(root.as_str()?, input.get("path")?.as_str()?));
-        }
-        let artifacts = manifest.get("artifacts")?;
-        var outputs: Vector<String> = [];
-        for artifact in artifacts.elements()? {
-            outputs.push(join(destination, artifact.get("path")?.as_str()?));
-        }
-        {
-            cacheable: manifest.get("cacheable")?.as_bool()?,
-            inputs: &&inputs,
-            artifacts: &&outputs,
-            library_roots: strings(manifest.get("library_roots")?)?
-        }
-    } catch {
-        JSONValueError(_) => throw CompilerError {
-            message: f"invalid compilation manifest in '{destination}'"
-        },
-    };
-}
-
-const fn compilation(manifest: JSONValue, destination: str) -> Compilation throw CompilerError {
-    return try {
+const fn compilation(manifest: JSONValue, destination: str) -> Compilation throw CompilerError =>
+    try {
         parse_compilation(manifest, destination)?
     } catch {
-        FileError(error) => match error {
-            .System(code) => throw CompilerError {
-                message: f"cannot resolve compilation inputs: system error {code}"
-            },
-            .InvalidUTF8(error) => throw CompilerError {
-                message: f"invalid UTF-8 in compilation inputs at byte {error.offset}"
-            },
-        },
+        FileError(error) => throw file_error(error),
         JSONValueError(_) => throw CompilerError {
-            message: f"invalid compilation manifest in '{destination}'"
+            message: f"invalid compilation manifest in '{destination}'",
+            ...
         },
     };
-}
 
+// Run the companion compiler to generate C++ and read its manifest. Native compilation
+// and linking are separate steps.
 export const fn compile(sources: [String], destination: str) -> Compilation throw CompilerError {
-    run_compiler("compile", sources, destination, [], "")?;
+    if destination.is_empty() => throw CompilerError {
+        message: "output path is empty",
+        ...
+    };
+    try {
+        let output = resolve(destination)?;
+        var arguments: Vector<String> = ["compile", "-o", output];
+        for source in sources {
+            arguments.push(resolve(source)?);
+        }
+        invoke(
+            arguments,
+            {
+                stderr: f"{output}.stderr",
+                ...
+            },
+            "carven compile",
+            []
+        )?;
+    } catch {
+        ProcessError(.System(code)) => throw CompilerError {
+            message: f"cannot run carven: system error {code}",
+            ...
+        },
+        FileError(error) => throw file_error(error),
+    }
     return compilation(read_manifest(destination)?, destination)?;
 }

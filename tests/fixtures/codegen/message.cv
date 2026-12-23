@@ -1,0 +1,17 @@
+struct Message {
+    text: String,
+}
+
+enum Reply {
+    Text(Message),
+    Empty,
+}
+
+// Joining the owner and member with a bare underscore would merge these two functions.
+class ReplyTag {
+    fn text_code() -> i32 => 1;
+}
+
+class ReplyTag_text {
+    fn code() -> i32 => 2;
+}

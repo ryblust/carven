@@ -1,0 +1,12 @@
+/* Load defaults before shared controls, the site shell, and documentation styles.
+ * Keep responsive and preference rules with the component they affect. */
+@import './chinese-rounded.css';
+@import './base.css';
+@import './scrollbars.css';
+@import './controls.css';
+@import './site-shell.css';
+@import './search.css';
+@import './reading.css';
+@import './article.css';
+@import './code.css';
+@import './catalog.css';

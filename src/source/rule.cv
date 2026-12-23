@@ -1,0 +1,10 @@
+enum RuleCategory {
+    Error,
+    Warning,
+    Lint
+}
+struct Rule {
+    id: str,
+    title: str,
+    category: RuleCategory,
+}

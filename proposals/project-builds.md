@@ -1,106 +1,82 @@
 # Project declaration freshness and generated inputs
 
-- **Status:** Draft
-- **Scope:** Declaration file/environment dependencies, refresh, and generated application inputs
+**Status** · Draft
 
 ## Summary
 
-Define declaration freshness when build scripts read additional files or
-environment values beyond their loaded source inputs and watched project roots.
-Tracked generated-input publication remains deferred.
+A build script can select different targets depending on a file, an
+environment variable or the active toolchain. Define when a long-lived
+client must refresh that selection and when it can only offer an explicit
+reload. Publication of generated application inputs is a separate decision.
 
 ## Context
 
-`project(plan)` resolves one `BuildPlan` for query, build, run, or test. Querying
-reports target declarations without compiling application sources. Its JSON
-contains `project` with root, targets, and source roots, plus `scripts` listing
-loaded source files, including indirect build-script imports. Retained script
-analysis validates its source inputs; each query executes the script again to
-observe external files and environment values.
-
-The language server discovers `build.cv` or `xmake.lua`, watches project roots and
-reported scripts/source roots, and refreshes membership after relevant edits or
-`carven.reload`. Failed discovery retains watch dependencies and an explicit error
-state while discarding that project's target inputs.
-
-Queries do not trace arbitrary file or environment observations. A fresh query
-observes those values, but a change outside watched inputs need not trigger one.
-Scripts can execute arbitrary actions around `project`; only its query branch
-avoids application compilation and linking. Queryable scripts publish one project
-JSON result on stdout.
+[Project queries](../src/driver/query.cv) can report observed files, directory
+listings, missing paths, other path checks and a completeness flag, including
+on failure. The [workspace](../tools/workspace/project.cv) uses these inputs
+and loaded scripts to track changes. A filesystem watch alone cannot tell a
+running editor that its next query should inherit a different environment.
 
 ## Design
 
-### Ownership and query scope
+Use a script that reads a setting to choose one of two configuration files.
+The first file may be absent. Creating it can change the target list. Changing
+the setting can make the second file relevant and the first irrelevant.
 
-Standard Craft owns target declarations, defaults, source selection, and build
-policy. Builtin host operations supply bounded file, process, or compilation
-contracts where selected. Compiler knowledge checks those calls and interprets
-the declaration code; it also supplies source/module identities and compilation
-results. Runtime Craft supplies shared value and operation support, while native
-file/process adapters remain with their Crafts and interpreted host providers.
-
-The CLI exposes declaration-query results to Workspace and editor consumers.
-Extend the existing refresh inputs only when their observations can be owned and
-invalidated consistently. Arbitrary-script purity analysis, tracked generation,
-and a general task graph have separate consumers.
-
-### Declaration freshness
-
-Preserve the shared resolved plan and root-relative source identities. Identify
-which additional declaration inputs change target membership, including file
-contents, directory inventories, toolchain inputs, and environment values.
-Separate those dependencies from ordinary application source-content updates.
-Build cache and generated-object details remain outside the editor contract.
-
-An invalid build declaration remains a query failure rather than an empty
-successful project. If a consumer retains an earlier selection, retain its
-original revision and expose the failed refresh state.
-
-### Evaluation boundary
-
-`build.cv` is trusted Carven code. Declaration selection may read files or
-environment values. A query is therefore not a promise of arbitrary script
-purity or sandboxing. Define how additional observations participate in freshness
-without silently suppressing ordinary script operations.
+- Resolve the same plan for the same root, profile, toolchain and inputs as a
+  fresh project command. Distinguish changes to target membership from edits
+  to a file already in a target.
+- Associate a selection and its dependencies with one query revision. If the
+  query fails, report the failure and retain enough information to notice a
+  repair. Show any older selection only with its original revision.
+- Account for changes between observing a path and registering its watch.
+  Compare rechecking observations at registration with conservatively
+  refreshing after a gap. Preserve coverage while replacing watches.
+- Treat `build.cv` as trusted code. Querying a plan does not require compiling
+  the application. Script operations outside the plan submission still run.
+  An incomplete observation record cannot establish that a script is safe
+  to skip or repeat.
 
 ## Open decisions
 
-### OPEN-02 — Discovery and refresh inputs
+### OPEN-02 — Which changes trigger a new query?
 
-The current ancestor discovery and root/script watchers establish ordinary
-project refresh. Select a contract for conditional file/environment reads and
-declaration dependencies outside those roots. Determine how toolchain changes
-invalidate selections. Close this decision by comparing refreshed selections
-with a fresh query for each supported dependency, including failed reads.
+| Input | Choice to test |
+| --- | --- |
+| File or directory outside the workspace | Compare client watches, explicit rechecks and reload when the editor cannot observe the path |
+| Environment | Decide whose environment applies. Compare an explicit reload with supplying a new environment to a new query process |
+| Toolchain | Determine which compiler, SDK and provider changes invalidate the plan even if the project files are untouched |
+| Incomplete observations | Define the fallback when registration fails, a path cannot be resolved or the script reads an untracked input |
+
+For each choice, state what the client can detect, when it reports a stale
+selection and how the user can obtain a fresh result. For environment inputs,
+compare the distinctions observable by the script, including absent and empty
+values where supported. Avoid publishing unrelated environment contents.
 
 ## Deferred work
 
-### DEFER-03 — Tracked generated-input publication
+### DEFER-03 — Tracked generated inputs
 
-- **Reason deferred:** Scripts can already generate files and run tools, but no
-  selected workflow requires reusable, transactionally published generated inputs.
-- **Reactivation condition:** A project generates application source or resources
-  and needs tracked reruns or protection from partial generation.
+Revisit when a project needs selective reruns or protection against partial
+generation. Scripts can already invoke tools and write files. A reusable
+generator would need to identify its inputs, tool, host, target, outputs
+and the effects that must run each time.
 
-Analyze the build entry before it produces application inputs; reject a cycle
-requiring its own outputs to analyze that entry. Define output ownership,
-obsolete-output removal, and successful publication so failure or interruption
-does not expose partial output as a completed input. Distinguish the executing
-host from the generated program's target.
-
-Select a declaration or observation model for file, environment, and tool
-dependencies. Define reruns for untracked observations and effects whose
-execution count matters. Validate unchanged runs and changed inputs against a
-fresh build before enabling reuse. A task graph requires a workflow that needs
-it; source generation alone does not select that model.
+The build entry must be analyzable without first creating its own inputs.
+Reject cycles through generated files. Stage outputs privately, define which
+generator owns each path and retire obsolete outputs on successful publication.
+Specify what readers see after failure or interruption. Consider a task graph
+only if a concrete workflow needs coordination between generators.
 
 ## Validation
 
-Compare refreshed selections with fresh queries after loaded-script edits,
-declaration inputs outside the project, environment changes, failed reads, and
-toolchain replacement. Verify source membership and failure states for each
-supported dependency. Query before any build and while application sources have
-errors; declaration refresh must not compile or link application outputs.
-Generated-input experiments additionally cover unchanged runs, input changes,
-failed generation, obsolete outputs, and interruption before publication.
+Compare the refreshed target list, source membership and failure state with
+a fresh query against the same inputs. Cover an indirect script edit, both
+branches of the configuration example, missing and unreadable files, parent
+directory renames, watch refusal, environment changes and SDK replacement.
+Run before the first build and with invalid application code. Check that
+the query itself produces no application objects or executables.
+
+For a generator experiment, compare unchanged and edited runs with a clean
+build. Interrupt publication, remove an output from the declaration and
+test a generator that depends on its own output.

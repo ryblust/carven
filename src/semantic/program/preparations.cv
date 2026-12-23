@@ -1,0 +1,766 @@
+import .catalog using { CatalogView, builtin }
+import .closures using { closure_input, closure_source }
+import .initializers using Initializers;
+import .inputs using { ExpectedInput, Inputs }
+import .instance using references;
+import .model using {
+    CallTarget,
+    CheckedBody,
+    CheckedStaticRoot,
+    ConstructionRequest,
+    ExpansionStep,
+    FunctionID,
+    PreparationID,
+    PreparationTarget,
+    RegionID,
+    StaticEnvironment,
+    StaticExpression,
+    StaticRootContext,
+    StaticRootID,
+    SourceOccurrence,
+    StaticPurpose,
+    StaticValues,
+    TestID
+}
+import evaluation.execution.machine using PreparationCheckpoint;
+import evaluation.execution.model using PreparationBody;
+import project.model using ParsedModule;
+import semantic.body.context using { BodyInput, body_state, syntax_view }
+import semantic.body.preparation using {
+    BodyPreparation,
+    PreparationResponse,
+    PreparationStep,
+    begin_header,
+    iteration_expansion,
+    next,
+    refresh_covered_arms,
+    respond
+}
+import semantic.body.projection using HeaderProjection;
+import semantic.body.realization using { BodyValidation, realize_body, realize_root }
+import semantic.body.scope using scope_view;
+import semantic.callable.async using require_async_result;
+import semantic.callable.contracts using { definition_source, lexical_owner }
+import semantic.callable.equations using equation;
+import semantic.constant.initialization using module_type_input;
+import semantic.constant.roots using StaticRootView;
+import semantic.flow.access.state using AccessProof;
+import semantic.flow.control.reflow using refresh_actual;
+import semantic.type.canonical using TypeID;
+import semantic.type.formation using { form_type, normalize_failures }
+import semantic.type.forms using { FailureDemand, FailureRef, TypeRef }
+import semantic.type.proof using contains_callable_view;
+import semantic.type.query using body_type_model;
+import source.text using { CompileError, Span, compile_error }
+import std::collections using Lookup;
+
+enum JobOwner {
+    Function(FunctionID),
+    Root(StaticRootID),
+    Test(TestID, usize, usize),
+}
+
+enum JobPhase {
+    Pending,
+    Active,
+    Ready,
+    Committed,
+}
+
+private enum JobProduct {
+    Working(BodyPreparation, JobPhase),
+    Committed,
+}
+
+private struct BodyJob {
+    owner: JobOwner,
+    source: usize,
+    span: Span,
+    product: JobProduct,
+    construction: Lookup<Inputs>,
+    headers: Vector<usize>,
+    retained: bool,
+}
+
+enum HeaderPhase {
+    Normalizing,
+    Running(PreparationCheckpoint),
+    Prepared,
+}
+
+private enum HeaderProduct {
+    Job(BodyPreparation),
+    Committed,
+}
+
+private struct HeaderJob {
+    owner: usize,
+    product: HeaderProduct,
+    target: PreparationTarget,
+    regions: Vector<RegionID>,
+    bindings: Vector<usize>,
+    expansion: Vector<ExpansionStep>,
+    source: usize,
+    span: Span,
+    phase: HeaderPhase,
+    selection: usize,
+    admitted: bool,
+}
+
+private const missing_job = ~0usize;
+
+private const fn job_key(owner: JobOwner) -> (usize, usize) =>
+    match owner {
+        .Function(id) => (0usize, id.index),
+        .Root(id) => (1usize, id.index),
+        .Test(id, _, _) => (2usize, id.index),
+    };
+
+private const fn header_span(header: HeaderProjection) -> Span =>
+    match header.target {
+        .Control(id) => header.body.controls[id.index].span,
+        .For(region, statement) => header.body.regions[region.index].statements[statement].span,
+    };
+
+private const fn static_header_input(input: BodyInput, expansion: [ExpansionStep]) -> BodyInput => {
+    syntax: input.syntax,
+    catalog: input.catalog,
+    module: input.module,
+    lexical: input.lexical,
+    environment: input.environment,
+    expansion: expansion,
+    purpose: .Value,
+    values: input.values,
+    return_target: .Static,
+    await_allowed: true,
+    failures: [],
+    enclosing: input.enclosing,
+};
+
+private const fn same_environment(left: StaticEnvironment, right: StaticEnvironment) -> bool =>
+    match (left, right) {
+        (.Module, .Module) => true,
+        (.Callable(a), .Callable(b)) => a.index == b.index,
+        (.Instance(a), .Instance(b)) => a.index == b.index,
+        (.Test(a), .Test(b)) => a.index == b.index,
+        _ => false,
+    };
+
+const fn job_environment(owner: JobOwner, roots: StaticRootView) -> StaticEnvironment =>
+    match owner {
+        .Function(id) => .Instance(id),
+        .Root(id) => roots.sources[id.index].key.environment,
+        .Test(id, _, _) => .Test(id),
+    };
+
+// The source jobs and their header continuations own typed work until final
+// admission. Execution takes only the published preparation bodies.
+class PreparationJobs {
+    bodies: Vector<BodyJob>,
+    slots: [Vector<usize>; 3],
+    headers: Vector<HeaderJob>,
+    preparations: Vector<PreparationBody>,
+
+    const fn new() -> PreparationJobs => { ... };
+
+    const fn values(self) -> [PreparationBody] => self.preparations;
+    const fn body_count(self) -> usize => self.bodies.length();
+    const fn header_count(self, owner: usize) -> usize => self.bodies[owner].headers.length();
+
+    const fn header(self, owner: usize, ordinal: usize) -> usize =>
+        self.bodies[owner].headers[ordinal];
+
+    const fn index(self, owner: JobOwner) -> usize {
+        let (group, key) = job_key(owner);
+        let slots: [usize] = self.slots[group];
+        if key < slots.length() {
+            let index = slots[key];
+            if index != missing_job => return index;
+        }
+        return self.bodies.length();
+    }
+
+    const fn retain_body(
+        &self,
+        owner: JobOwner,
+        source: usize,
+        span: Span,
+        &&preparation: BodyPreparation,
+        &&construction: Lookup<Inputs>
+    ) -> usize {
+        let index = self.bodies.length();
+        let existing = self.index(owner);
+        if existing < index => return existing;
+        self.bodies.push({
+            owner: owner,
+            source: source,
+            span: span,
+            product: .Working(&&preparation, .Pending),
+            construction: &&construction,
+            headers: [],
+            retained: false,
+        });
+        let (group, key) = job_key(owner);
+        while self.slots[group].length() <= key {
+            self.slots[group].push(missing_job);
+        }
+        self.slots[group][key] = index;
+        return index;
+    }
+
+    const fn has_provisional_coverage(self, index: usize) -> bool =>
+        match self.bodies[index].product {
+            .Working(preparation, .Ready) => preparation.refreshable_coverage,
+            _ => false,
+        };
+
+    const fn refresh_coverage(
+        &self,
+        index: usize,
+        input: BodyInput,
+        source: CheckedBody<TypeRef, Vector<FailureRef>>
+    ) throw CompileError + ConstructionRequest {
+        assert(self.has_provisional_coverage(index), "a ready draft carries provisional coverage");
+        match self.bodies[index].product {
+            .Working(&preparation, .Ready) => {
+                refresh_covered_arms(input, &preparation, source)?;
+                preparation.refreshable_coverage = false;
+            },
+            _ => assert(false, "a finished draft owns its body projection"),
+        }
+    }
+
+    const fn current_construction(
+        self,
+        index: usize,
+        modules: [ParsedModule],
+        catalog: CatalogView,
+        values: StaticValues
+    ) -> Lookup<[ExpectedInput]> {
+        if self.phase(index) != .Ready || self.has_provisional_coverage(index) => return .Missing;
+        return match self.bodies[index].construction {
+            .Found(inputs) if inputs.complete()
+                && inputs.valid_construction(modules, catalog, values) =>
+                .Found(inputs.view()),
+            _ => .Missing,
+        };
+    }
+
+    const fn owner(self, index: usize) -> JobOwner => self.bodies[index].owner;
+
+    // A selector or initializer can fail before its enclosing blocks execute.
+    // ValueDone retains those blocks until their children have been prepared.
+    const fn block_note(self, index: usize) -> String {
+        match self.bodies[index].product {
+            .Working(job, _) => {
+                var i = job.cursor.length();
+                while i != 0 {
+                    i -= 1;
+                    match job.cursor[i] {
+                        .ValueDone(id) => {
+                            match job.state.output.expressions[id.index].kind {
+                                .Freeze(block) if !block.block_note.is_empty() =>
+                                    return block.block_note,
+                                _ => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            .Committed => {},
+        }
+        return {};
+    }
+
+    const fn location(self, index: usize) -> (usize, Span) =>
+        (self.bodies[index].source, self.bodies[index].span);
+
+    const fn phase(self, index: usize) -> JobPhase =>
+        match self.bodies[index].product {
+            .Working(_, phase) => phase,
+            .Committed => .Committed,
+        };
+
+    const fn set_phase(&self, index: usize, phase: JobPhase) {
+        assert(phase != .Committed, "committing a job releases its preparation");
+        match self.bodies[index].product {
+            .Working(_, &current) => { current = phase; },
+            .Committed => assert(false, "a committed job no longer has preparation work"),
+        }
+    }
+
+    const fn commit(&self, owner: JobOwner) {
+        let index = self.index(owner);
+        if index == self.bodies.length() => return;
+        assert(self.phase(index) == .Ready, "final publication consumes a completed preparation");
+        self.bodies[index].product = .Committed;
+        self.bodies[index].construction = .Missing;
+    }
+
+    const fn binding_span(self, index: usize, binding: usize) -> Span =>
+        match self.bodies[index].product {
+            .Working(preparation, _) => {
+                assert(
+                    binding < preparation.state.output.bindings.length(),
+                    "construction work names a typed binding"
+                );
+                preparation.state.output.bindings[binding].span
+            },
+            .Committed => {
+                assert(false, "binding work is complete before its preparation is committed");
+            },
+        };
+
+    const fn binding_location(
+        self,
+        environment: StaticEnvironment,
+        binding: usize,
+        roots: StaticRootView
+    ) -> (usize, Span) {
+        var index = self.bodies.length();
+        while index != 0 {
+            index -= 1;
+            if self.phase(index) != .Active => continue;
+            if !same_environment(job_environment(self.bodies[index].owner, roots), environment) =>
+                continue;
+            return (self.bodies[index].source, self.binding_span(index, binding));
+        }
+        assert(false, "binding construction work belongs to an active typed body job");
+    }
+
+    const fn next_body(
+        &self,
+        index: usize,
+        input: BodyInput,
+        admission: bool
+    ) -> PreparationStep throw CompileError + ConstructionRequest {
+        var state = body_state(admission);
+        return match self.bodies[index].product {
+            .Working(&preparation, _) => next(input, &preparation, &state)?,
+            .Committed => {
+                assert(false, "committed products are not resumed as preparation work");
+            },
+        };
+    }
+
+    const fn inferred_result(
+        self,
+        index: usize,
+        input: BodyInput,
+        span: Span
+    ) -> TypeID throw CompileError + ConstructionRequest {
+        var state = body_state(false);
+        match self.bodies[index].product {
+            .Working(preparation, .Ready) => { match preparation.result {
+                    .Inferred(.Type(type)) => {
+                        if contains_callable_view(body_type_model(input), type) =>
+                            throw compile_error(
+                                span,
+                                "non-owning callable view cannot be returned from a function"
+                            );
+                        if input.await_allowed => require_async_result(input.catalog, type, span)?;
+                        return form_type(input, type, .Layout, .Closed, span, &state)?;
+                    },
+                    _ => {},
+                } },
+            _ => assert(false),
+        }
+        return builtin(input.catalog, .Void);
+    }
+
+    const fn selected(
+        self,
+        index: usize
+    ) -> ( Vector<CallTarget>, Vector<StaticRootID>, Vector<FunctionID> ) =>
+        match self.bodies[index].product {
+            .Working(preparation, .Ready) => references(preparation.state.output),
+            _ => {
+                assert(false, "selected calls require a prepared body");
+            },
+        };
+
+    const fn form_body(
+        &self,
+        index: usize,
+        input: BodyInput,
+        admitted: Lookup<AccessProof>,
+        demand: FailureDemand,
+        &cursor: BodyValidation
+    ) -> CheckedBody<TypeID, Vector<TypeID>> throw CompileError + ConstructionRequest {
+        var state = body_state(demand == .Closed);
+        return match self.bodies[index].product {
+            .Working(&preparation, _) => realize_body(
+                input,
+                &preparation.state.output,
+                if preparation.preserves_access { admitted } else { .Missing },
+                demand,
+                &state,
+                &cursor
+            )?,
+            .Committed => {
+                assert(false, "a committed job already has its executable product");
+            },
+        };
+    }
+
+    const fn form_root(
+        &self,
+        index: usize,
+        input: BodyInput,
+        root: CheckedStaticRoot<TypeRef, Vector<FailureRef>>,
+        demand: FailureDemand
+    ) -> CheckedStaticRoot<TypeID, Vector<TypeID>> throw CompileError + ConstructionRequest {
+        var state = body_state(demand == .Closed);
+        return match self.bodies[index].product {
+            .Working(&preparation, _) => realize_root(
+                input,
+                root,
+                &preparation.state.output,
+                demand,
+                &state
+            )?,
+            .Committed => {
+                assert(false, "a committed root already has its published product");
+            },
+        };
+    }
+
+    const fn validate_test(
+        &self,
+        index: usize,
+        input: BodyInput,
+        span: Span
+    ) throw CompileError + ConstructionRequest {
+        match self.bodies[index].product {
+            .Working(&preparation, _) => {
+                let actual = refresh_actual(input, &preparation.state.output)?;
+                var state = body_state(true);
+                let failures = normalize_failures(input, actual, .Closed, &state)?;
+                if !failures.is_empty() => throw CompileError {
+                    span: span,
+                    message: "tests must handle every outward failure",
+                    ...
+                };
+            },
+            .Committed => assert(false, "test validation precedes final publication"),
+        }
+    }
+
+    const fn retain_header(
+        &self,
+        owner: usize,
+        input: BodyInput,
+        header: HeaderProjection,
+        expansion: [ExpansionStep]
+    ) -> usize {
+        // Reserve the execution slot before normalization can request nested
+        // headers. The evaluator receives its ID only after publication.
+        let index = self.headers.length();
+        let job = begin_header(static_header_input(input, expansion), header.body);
+        self.preparations.push({});
+        self.bodies[owner].headers.push(index);
+        self.headers.push({
+            owner: owner,
+            product: .Job(&&job),
+            target: header.target,
+            regions: header.regions,
+            bindings: header.bindings,
+            expansion: Vector<ExpansionStep>::from_slice(expansion),
+            source: self.bodies[owner].source,
+            span: header_span(header),
+            phase: .Normalizing,
+            ...
+        });
+        return index;
+    }
+
+    const fn header_owner(self, index: usize) -> usize => self.headers[index].owner;
+    const fn header_source(self, index: usize) -> usize => self.headers[index].source;
+    const fn header_target(self, index: usize) -> PreparationTarget => self.headers[index].target;
+    const fn header_phase(self, index: usize) -> HeaderPhase => self.headers[index].phase;
+
+    const fn selection_expansion(self, index: usize) -> Vector<ExpansionStep> =>
+        self.headers[index].expansion;
+
+    const fn original_region(self, index: usize, id: RegionID) -> RegionID =>
+        self.headers[index].regions[id.index];
+
+    const fn original_binding(self, index: usize, binding: usize) -> usize =>
+        self.headers[index].bindings[binding];
+
+    const fn item_expansion(self, index: usize, ordinal: usize) -> Vector<ExpansionStep> =>
+        match self.bodies[self.headers[index].owner].product {
+            .Working(preparation, _) => iteration_expansion(preparation, ordinal),
+            .Committed => {
+                assert(false, "a header yields only while its owner is being prepared");
+            },
+        };
+
+    private const fn next_header(
+        &self,
+        index: usize,
+        input: BodyInput,
+        admission: bool
+    ) -> PreparationStep throw CompileError + ConstructionRequest {
+        let expansion = self.headers[index].expansion;
+        let context = static_header_input(input, expansion);
+        var state = body_state(admission);
+        return match self.headers[index].product {
+            .Job(&job) => next(context, &job, &state)?,
+            .Committed => {
+                assert(false, "header normalization follows retained initialization");
+            },
+        };
+    }
+
+    const fn prepare_header(
+        &self,
+        index: usize,
+        input: BodyInput,
+        demand: FailureDemand
+    ) -> PreparationBody throw CompileError + ConstructionRequest {
+        match self.next_header(index, input, demand == .Closed)? {
+            .Complete => {},
+            .Header(_, _) | .Resume(_, _) => assert(
+                false,
+                "closed headers use whole-static normalization"
+            ),
+        }
+        return self.form_header(index, input, demand)?;
+    }
+
+    const fn form_header(
+        &self,
+        index: usize,
+        input: BodyInput,
+        demand: FailureDemand
+    ) -> PreparationBody throw CompileError + ConstructionRequest {
+        var state = body_state(demand == .Closed);
+        let context = static_header_input(input, self.headers[index].expansion);
+        var cursor = BodyValidation {};
+        let body = match self.headers[index].product {
+            .Job(&job) => realize_body(
+                context,
+                &job.state.output,
+                .Missing,
+                demand,
+                &state,
+                &cursor
+            )?,
+            .Committed => {
+                assert(false, "closed header formation follows its normalization");
+            },
+        };
+        return {
+            source: self.headers[index].source,
+            span: self.headers[index].span,
+            body: &&body
+        };
+    }
+
+    const fn publish_header(
+        &self,
+        index: usize,
+        &&body: PreparationBody,
+        admitted: bool
+    ) -> PreparationID {
+        self.preparations[index] = &&body;
+        self.headers[index].admitted = admitted;
+        return { index: index };
+    }
+
+    const fn start_header(&self, index: usize, checkpoint: PreparationCheckpoint) {
+        self.headers[index].phase = .Running(checkpoint);
+    }
+
+    const fn selections(self, owner: usize) -> Vector<usize> {
+        var result: Vector<usize> = [];
+        for index in self.bodies[owner].headers {
+            result.push(self.headers[index].selection);
+        }
+        return result;
+    }
+
+    const fn respond_to_header(&self, id: PreparationID, response: PreparationResponse) {
+        match response {
+            .Selected(region, _) => {
+                self.headers[id.index].selection = match region {
+                    .Present(original) => original.index + 1,
+                    .Absent => 0usize,
+                };
+            },
+            .Item(ordinal, _, _) => { self.headers[id.index].selection = ordinal + 1; },
+            .Prepared => {},
+        }
+        match self.bodies[self.headers[id.index].owner].product {
+            .Working(&preparation, _) => respond(&preparation, id, response),
+            .Committed => assert(false, "a committed job cannot receive a preparation response"),
+        }
+    }
+
+    const fn complete_header(&self, id: PreparationID) {
+        self.headers[id.index].phase = .Prepared;
+        self.respond_to_header(id, .Prepared);
+    }
+
+    const fn needs_admission(self, index: usize) -> bool =>
+        match self.headers[index].product {
+            .Committed => false,
+            _ => true,
+        };
+
+    const fn header_admitted(self, index: usize) -> bool => self.headers[index].admitted;
+
+    const fn admit_header(&self, index: usize, &&body: PreparationBody) {
+        match self.headers[index].phase {
+            .Prepared => {},
+            _ => assert(false, "admission follows header completion"),
+        }
+        self.preparations[index] = &&body;
+        self.headers[index].admitted = true;
+    }
+
+    const fn commit_header(&self, index: usize) {
+        assert(self.headers[index].admitted, "a header commits its final admitted body");
+        self.headers[index].product = .Committed;
+        self.headers[index].regions = [];
+        self.headers[index].bindings = [];
+        self.headers[index].expansion = [];
+    }
+
+    const fn active_checkpoints(self, owner: usize) -> Vector<PreparationCheckpoint> {
+        var checkpoints: Vector<PreparationCheckpoint> = [];
+        for index in self.bodies[owner].headers {
+            match self.headers[index].phase {
+                .Running(checkpoint) => checkpoints.push(checkpoint),
+                _ => {},
+            }
+        }
+        return checkpoints;
+    }
+
+    const fn retain_selected(&self, index: usize) {
+        self.bodies[index].retained = true;
+    }
+
+    const fn finish(&self) {
+        for index in 0..self.bodies.length() {
+            if self.bodies[index].retained && self.phase(index) == .Ready {
+                let owner = self.owner(index);
+                self.commit(owner);
+            }
+            let job = addressof(self.bodies[index]);
+            match job->product {
+                .Committed => {},
+                .Working(_, _) => assert(false, "publication releases committed preparation work"),
+            }
+        }
+        for header in self.headers {
+            match header.product {
+                .Committed => {},
+                _ => assert(false, "publication releases committed header work"),
+            }
+            match header.phase {
+                .Prepared => {},
+                .Normalizing | .Running(_) => assert(
+                    false,
+                    "publication requires every header preparation to finish"
+                ),
+            }
+            assert(header.admitted, "publication requires final header admission");
+        }
+    }
+}
+
+const fn root_input(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    values: StaticValues,
+    key: SourceOccurrence,
+    context: StaticRootContext,
+    purpose: StaticPurpose
+) -> BodyInput {
+    let source = match key.site {
+        .Expression(source) => source,
+        .Parameter(_, _) | .Binding(_) => {
+            assert(false, "binding roots are materialized values");
+        },
+    };
+    return {
+        syntax: syntax_view(modules[source.source].syntax, modules[source.source].source.bytes),
+        catalog: catalog,
+        module: source.source,
+        lexical: context.lexical,
+        environment: match key.environment {
+            .Module => .Module,
+            .Callable(id) => .Callable(id),
+            .Instance(id) => .Instance(id),
+            .Test(id) => .Test(id),
+        },
+        expansion: key.expansion,
+        purpose: purpose,
+        values: values,
+        return_target: .Static,
+        await_allowed: true,
+        failures: [],
+        enclosing: scope_view(context.enclosing),
+    };
+}
+
+const fn body_input(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    values: StaticValues,
+    initializers: Initializers,
+    owner: JobOwner,
+    purpose: StaticPurpose
+) -> BodyInput {
+    match owner {
+        .Function(id) => {
+            let callable = catalog.functions[id.index].callable;
+            let definition = catalog.callables[callable.index].definition;
+            let location = definition_source(catalog.declarations, definition);
+            let signature = equation(catalog.callables, callable);
+            var input = module_type_input(modules, catalog, location.source, values);
+            input.lexical = lexical_owner(input.catalog.declarations, definition);
+            input.environment = .Instance(id);
+            input.return_target = .Function(
+                match catalog.functions[id.index].instance_result {
+                    .Found(type) => .Concrete(type),
+                    .Missing => signature.result,
+                }
+            );
+            input.await_allowed = signature.asynchronous;
+            input.failures = signature.failures;
+            input.purpose = .Value;
+            return match closure_source(catalog, definition) {
+                .Found(source) => closure_input(input, source),
+                .Missing => input,
+            };
+        },
+        .Root(id) => {
+            let index = initializers.attachment_index(id);
+            let sources = initializers.attachments();
+            assert(index < sources.length(), "a root job has a typed source product");
+            return root_input(
+                modules,
+                catalog,
+                values,
+                sources[index].request.key,
+                sources[index].request.context,
+                purpose
+            );
+        },
+        .Test(id, source, declaration) => {
+            var input = module_type_input(modules, catalog, source, values);
+            input.environment = .Test(id);
+            input.return_target = .Test(modules[source].syntax.tests[declaration].stage);
+            input.await_allowed = modules[source].syntax.tests[declaration].asynchronous
+                || modules[source].syntax.tests[declaration].stage == .Static;
+            input.purpose = .Value;
+            return input;
+        },
+    }
+}
+

@@ -1,0 +1,3 @@
+const owned = "retained constant" as String;
+const view = owned.as_str();
+fn text() -> str => view;

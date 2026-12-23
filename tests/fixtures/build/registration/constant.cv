@@ -1,0 +1,4 @@
+const test "Build: a constant-only suite still evaluates its tests" {
+    check(6 * 7 == 42);
+    println("const: passed");
+}

@@ -1,0 +1,620 @@
+import evaluation.native.model using {
+    ExecutionInput,
+    ExecutionLimit,
+    InputChannel,
+    NativeHost,
+    limited_input
+}
+import evaluation.value.freeze using { FrozenView, retained_callable_issue }
+import evaluation.value.storage using {
+    take_byte_projection,
+    ChildIDs,
+    Address,
+    Memory,
+    ObjectID,
+    address_alive,
+    store,
+    value_view
+}
+import evaluation.value.transfer using { copy_value, copy_work }
+import output.capture using CapturedOutput;
+import semantic.program.model using {
+    AnalysisError,
+    analysis_error,
+    AnalysisFailure,
+    AnalysisIssue,
+    Declaration,
+    CallableHead,
+    CallableID,
+    LoadedConstant,
+    ExecutionInterrupted,
+    ExecutionUnavailable,
+    CatchID,
+    CheckedBinding,
+    CheckedBody,
+    CheckedControl,
+    CheckedExpression,
+    CheckedFunction,
+    CheckedPattern,
+    CheckedRecord,
+    CheckedEnum,
+    CheckedRegion,
+    CheckedTest,
+    ReportCallSite,
+    ReportContext,
+    ReportIssue,
+    StaticEnvironment,
+    StaticRootDefinition,
+    StaticRootID,
+    StaticPurpose,
+}
+import semantic.type.canonical using { Type, TypeID }
+import semantic.type.contents using TypeContents;
+import semantic.type.forms using TypeParameterContract;
+import source.text using { SourceInfo, Span, add_context }
+
+enum ExecutionStage {
+    Static,
+    Interpreted,
+}
+
+struct Evaluation {
+    memory: Memory,
+    value: ObjectID,
+    output: CapturedOutput,
+}
+
+enum FailurePhase {
+    Pending,
+    Propagated,
+}
+
+struct SourceFailure {
+    source: usize,
+    span: Span,
+    value: ObjectID,
+    phase: FailurePhase,
+    calls: Vector<ReportCallSite>,
+}
+
+enum Transfer {
+    Return(ObjectID),
+    Break,
+    Continue,
+    Failure(SourceFailure),
+    Error(AnalysisError),
+    Interrupted(ExecutionInterrupted),
+    Unavailable(ExecutionUnavailable),
+    Cancelled(usize, Span),
+    TestStop,
+    Assertion,
+}
+
+enum ConstantInputs {
+    Completed(FrozenView),
+    Initializers([StaticRootDefinition]),
+}
+
+struct PreparationBody {
+    source: usize,
+    span: Span,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+}
+
+struct EnumCodeRequest {
+    enumeration: usize,
+    source: usize,
+    span: Span,
+}
+
+struct ConstantRequest {
+    id: StaticRootID,
+    source: usize,
+    span: Span,
+    purpose: StaticPurpose,
+    report_context: ReportContext,
+}
+
+// These requests suspend work for semantic preparation without unwinding it.
+enum ExecutionRequest {
+    Contract(CallableID),
+    Instance(CallableID),
+    Constant(ConstantRequest),
+    EnumCode(EnumCodeRequest),
+}
+
+struct ProgramView {
+    sources: [SourceInfo],
+    callables: [CallableHead<TypeID, TypeID>],
+    declarations: [Declaration],
+    types: [Type],
+    type_contents: [TypeContents],
+    type_parameters: [Vector<TypeParameterContract>],
+    functions: [CheckedFunction],
+    tests: [CheckedTest],
+    preparations: [PreparationBody],
+    records: [CheckedRecord],
+    enums: [CheckedEnum],
+    // Publication removes this formation-only table.
+    pending_enum_codes: [bool],
+    constants: ConstantInputs,
+    instance_arguments: [Vector<StaticRootID>],
+}
+
+const fn require_codes(
+    program: ProgramView,
+    enumeration: usize,
+    source: usize,
+    span: Span
+) throw ExecutionRequest {
+    if enumeration < program.pending_enum_codes.length()
+        && program.pending_enum_codes[enumeration] =>
+        throw .EnumCode({
+            enumeration: enumeration,
+            source: source,
+            span: span
+        });
+}
+
+const fn require_retained_value(
+    program: ProgramView,
+    memory: Memory,
+    value: ObjectID,
+    source: usize,
+    span: Span
+) throw Transfer {
+    let issue = retained_callable_issue(
+        {
+            types: program.types,
+            records: program.records,
+            contents: program.type_contents
+        },
+        value_view(memory.values),
+        value
+    );
+    if !issue.is_empty() => throw transfer_error(source, span, issue);
+}
+
+struct Input {
+    program: ProgramView,
+    source: usize,
+    bindings: [CheckedBinding<TypeID>],
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    patterns: [CheckedPattern<TypeID>],
+    controls: [CheckedControl<TypeID, Vector<TypeID>>],
+    regions: [CheckedRegion],
+}
+
+struct BranchUse {
+    source: usize,
+    branch: Span,
+    reached: bool,
+}
+
+const fn observe_branch(&uses: Vector<BranchUse>, source: usize, span: Span) {
+    for i in 0..uses.length() {
+        if uses[i].reached || uses[i].source != source => continue;
+        if uses[i].branch.start <= span.start && span.end <= uses[i].branch.end =>
+            uses[i].reached = true;
+    }
+}
+
+struct State {
+    ordered_output: bool,
+    watched: usize,
+    branches: Vector<BranchUse>,
+    result: Evaluation,
+    stage: ExecutionStage,
+    trace: bool,
+    script_diagnostics: bool,
+    native: NativeHost,
+    ran_native: bool,
+    validation: Validation,
+    preparing: StaticEnvironment,
+    required: Vector<PreparationEffect>,
+    block_output: CapturedOutput,
+    input_channel: InputChannel,
+    purpose: StaticPurpose,
+    remaining: ExecutionLimit,
+    construction_limit: ExecutionLimit,
+    loaded: Vector<LoadedConstant>,
+    reports: Vector<ReportIssue>,
+    report_context: ReportContext,
+    construction_peak: ptr<&usize>,
+}
+
+// Execution retains live results and loading retains frozen graphs before publication.
+const fn publish_constant(
+    &state: State,
+    id: StaticRootID,
+    value: ObjectID,
+    purpose: StaticPurpose
+) {
+    while state.loaded.length() <= id.index {
+        state.loaded.push(.Missing);
+    }
+    let prior = state.loaded[id.index];
+    state.loaded[id.index] = match prior {
+        .Value(_) => prior,
+        _ if purpose == .Value => .Value(value),
+        .TypeDependency(first, _) => .TypeDependency(first, value),
+        .Missing => .TypeDependency(value, value),
+    };
+}
+
+// The frame itself can own a scalar until a consumer needs its location.
+// Materialized owners never return to inline storage while the binding lives.
+enum BindingStorage {
+    Integer(u64),
+    Owned(Address),
+    Borrowed(Address),
+}
+
+struct Binding {
+    local: usize,
+    storage: BindingStorage,
+}
+
+// Parameters and preparation captures are already addressable.
+const fn binding_address(binding: Binding) -> Address =>
+    match binding.storage {
+        .Owned(address) | .Borrowed(address) => address,
+        .Integer(_) => assert(false, "expected a materialized binding"),
+    };
+
+enum StorageOwnership {
+    Borrowed,
+    Owned(Address),
+}
+
+struct Caught {
+    id: CatchID,
+    failure: SourceFailure,
+    ownership: StorageOwnership,
+}
+
+const fn transfer_error(source: usize, span: Span, message: str) -> Transfer =>
+    .Error(analysis_error(source, span, message));
+
+const fn unavailable_error(source: usize, span: Span, message: str) -> Transfer =>
+    .Unavailable({
+        calls: [],
+        source: source,
+        span: span,
+        message: message
+    });
+
+const fn selected(
+    source: usize,
+    span: Span,
+    memory: Memory,
+    value: Address
+) -> ObjectID throw Transfer {
+    if !address_alive(memory, value) =>
+        throw transfer_error(source, span, "pointer target storage is no longer alive");
+    return value.object;
+}
+
+const fn step(input: Input, span: Span, &state: State) throw Transfer =>
+    step_at(input.source, span, &state)?;
+
+const fn step_at(source: usize, span: Span, &state: State) throw Transfer {
+    check_construction(source, span, state)?;
+    match state.remaining {
+        .Unlimited => {},
+        .Limited(remaining) => {
+            if remaining == 0 => throw .Interrupted({
+                source: source,
+                span: span,
+                limit: .Steps,
+            });
+            state.remaining = .Limited(remaining - 1);
+        },
+    }
+}
+
+// A bounded copy must fit before it allocates any child. The copy itself
+// accounts for the constructed payload in both execution modes.
+// A byte selected from compact storage already has a fresh scalar row.
+// Only change its parent when the consumer asks for an independent value.
+const fn snapshot_element(
+    source: usize,
+    span: Span,
+    object: ObjectID,
+    &state: State
+) -> ObjectID throw Transfer {
+    if take_byte_projection(&state.result.memory, object) => return object;
+    return copy_operand(source, span, object, &state)?;
+}
+
+const fn copy_operand(
+    source: usize,
+    span: Span,
+    object: ObjectID,
+    &state: State
+) -> ObjectID throw Transfer {
+    match state.construction_limit {
+        .Limited(_) => admit_construction(
+            source,
+            span,
+            copy_work(state.result.memory, object),
+            state
+        )?,
+        .Unlimited => {},
+    }
+    return copy_value(&state.result.memory, object);
+}
+
+const fn admit_construction(
+    source: usize,
+    span: Span,
+    amount: usize,
+    state: State
+) -> void throw Transfer {
+    match state.construction_limit {
+        .Unlimited => {},
+        .Limited(limit) => {
+            let used = state.result.memory.construction;
+            if used > limit || amount > limit - used => throw .Interrupted({
+                source: source,
+                span: span,
+                limit: .Construction,
+            });
+            if amount != 0 {
+                let peak = state.construction_peak;
+                if peak != nullptr && used + amount > *peak => *peak = used + amount;
+            }
+        },
+    }
+}
+
+const fn construction_allowance(state: State) -> ExecutionLimit =>
+    match state.construction_limit {
+        .Unlimited => .Unlimited,
+        .Limited(limit) => .Limited(
+            if state.result.memory.construction >= limit { 0 } else { limit - state.result.memory.construction }
+        ),
+    };
+
+const fn construction_exceeded(state: State) -> bool =>
+    match state.construction_limit {
+        .Unlimited => false,
+        .Limited(limit) => state.result.memory.construction > limit,
+    };
+
+const fn construction_interruption(source: usize, span: Span) -> Transfer =>
+    .Interrupted({
+        source: source,
+        span: span,
+        limit: .Construction
+    });
+
+const fn check_construction(source: usize, span: Span, state: State) throw Transfer {
+    if construction_exceeded(state) => throw construction_interruption(source, span);
+}
+
+const maximum_depth = 128usize;
+
+const fn check_depth(source: usize, span: Span, depth: usize) -> void throw Transfer {
+    if depth >= maximum_depth => throw .Interrupted({
+        source: source,
+        span: span,
+        limit: .Depth,
+    });
+}
+
+const fn execution_state(input: ExecutionInput, const stage: ExecutionStage) -> State => {
+    result: {
+        output: if input.trace || (stage == .Interpreted && input.live_output) {
+            CapturedOutput::terminal()
+        } else { CapturedOutput::new() },
+        value: { index: 0 },
+        ...
+    },
+    remaining: if stage == .Static { input.static_limits.steps } else { input.runtime_limits.steps },
+    construction_limit: if stage == .Static {
+        input.static_limits.construction
+    } else {
+        input.runtime_limits.construction
+    },
+    native: input.native,
+    stage: stage,
+    trace: input.trace,
+    script_diagnostics: input.script_diagnostics,
+    validation: .None,
+    preparing: .Module,
+    block_output: CapturedOutput::new(),
+    purpose: .Value,
+    report_context: .None,
+    ...
+};
+
+enum Effect {
+    Print,
+    Environment
+}
+
+struct PreparationEffect {
+    function: usize,
+    effect: Effect,
+    source: usize,
+    span: Span,
+}
+
+// A local initializer can run before its enclosing function is called.
+// Retain only the first site for each permission, never the effect itself.
+const fn require_effect(&state: State, effect: Effect, source: usize, span: Span) throw Transfer {
+    match effect {
+        .Print => {
+            if state.validation == .Predicate =>
+                throw transfer_error(source, span, "signature predicate cannot print");
+        },
+        .Environment => {
+            if state.validation != .None =>
+                throw unavailable_error(source, span, "environment access during type validation");
+        },
+    }
+    match state.preparing {
+        .Instance(owner) => {
+            for item in state.required {
+                if item.function == owner.index && item.effect == effect => return;
+            }
+            state.required.push({
+                function:owner.index,
+                effect:effect,
+                source:source,
+                span:span
+            });
+        },
+        _ => {},
+    }
+}
+
+const fn check_preparation(&state: State, function: usize) throw Transfer {
+    if state.validation == .None {
+        match state.preparing {
+            .Instance(_) => {},
+            _ => return,
+        }
+    }
+    for i in 0..state.required.length() {
+        let item = state.required[i];
+        if item.function == function =>
+            require_effect(&state, item.effect, item.source, item.span)?;
+    }
+}
+
+enum Validation {
+    None,
+    Predicate,
+    Block
+}
+
+const fn tracing(state: State) -> bool => state.trace && state.stage == .Interpreted;
+
+// A source failure becomes a source diagnostic only at an execution root.
+// Operational interruption is carried separately by execution_stop.
+private const fn execution_error(exit: Transfer) -> AnalysisError =>
+    match exit {
+        .Error(error) => error,
+        .Cancelled(source, span) => {
+            module: source,
+            error: {
+                span: span,
+                message: "execution cancelled",
+                ...
+            }
+        },
+        .Failure(failure) => {
+            module: failure.source,
+            error: {
+                span: failure.span,
+                message: "typed failure escaped execution",
+                ...
+            },
+        },
+        _ => {
+            assert(false, "execution root must finish with a value or failure");
+        },
+    };
+
+private const fn execution_stop(exit: Transfer) -> AnalysisIssue =>
+    match exit {
+        .Interrupted(interruption) => .Interrupted(interruption),
+        .Unavailable(issue) => .Unavailable(issue),
+        _ => .Source(execution_error(exit)),
+    };
+
+const fn report_issues(reports: [ReportIssue]) -> Vector<AnalysisIssue> {
+    var issues: Vector<AnalysisIssue> = [];
+    append_report_issues(&issues, reports);
+    return issues;
+}
+
+const fn append_report_issues(&issues: Vector<AnalysisIssue>, reports: [ReportIssue]) {
+    for report in reports {
+        issues.push(.Report(report));
+    }
+}
+
+// Report controls have already recorded their owned diagnostic at the operation.
+const fn append_execution_issue(&issues: Vector<AnalysisIssue>, exit: Transfer) {
+    match exit {
+        .TestStop | .Assertion => {},
+        _ => issues.push(execution_stop(exit)),
+    }
+}
+
+// A static declaration owns its failure boundary, even inside another root.
+const fn escaped(exit: Transfer) -> Transfer =>
+    match exit {
+        .Error(_)
+            | .Interrupted(_)
+            | .Unavailable(_)
+            | .Cancelled(_, _)
+            | .TestStop
+            | .Assertion => exit,
+        _ => .Error(execution_error(exit)),
+    };
+
+const fn const_block_transfer(exit: Transfer, note: str) -> Transfer {
+    let failure = escaped(exit);
+    match failure {
+        .Error(error) if !note.is_empty() => {
+            var diagnosed = error;
+            add_context(&diagnosed.error, note);
+            return .Error(&&diagnosed);
+        },
+        _ => return &&failure,
+    }
+}
+
+const test "Execution: copy admission precedes construction and accounts for nested payloads" {
+    var state = execution_state(limited_input(16, .Empty), .Static);
+    let child = store(
+        &state.result.memory,
+        {
+            kind: .Text("abc"),
+            ...
+        }
+    );
+    let parent = store(
+        &state.result.memory,
+        {
+            kind: .Elements(ChildIDs::listed([child])),
+            ...
+        }
+    );
+    let before = state.result.memory.values.indices.length();
+    let span = Span {
+        start: 3,
+        end: 7
+    };
+    state.construction_limit = .Limited(7);
+    try {
+        copy_operand(2, span, parent, &state)?;
+        fail("a nested copy must fit before allocating its first child");
+    } catch {
+        Transfer(reason) => match reason {
+            .Interrupted(detail) => check(
+                detail.limit == .Construction
+                && detail.source == 2
+                && detail.span.start == span.start
+                && detail.span.end == span.end
+            ),
+            _ => fail("expected a construction interruption"),
+        },
+    }
+    check(state.result.memory.values.indices.length() == before);
+    check(state.result.memory.construction == 4);
+    try {
+        state.construction_limit = .Limited(8);
+        copy_operand(2, span, parent, &state)?;
+        check(state.result.memory.construction == 8);
+        state.construction_limit = .Unlimited;
+        copy_operand(2, span, parent, &state)?;
+        check(state.result.memory.construction == 12);
+    } catch {
+        Transfer(_) => fail("both the exact budget and unlimited execution admit the copy"),
+    }
+}

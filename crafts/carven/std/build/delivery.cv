@@ -1,0 +1,500 @@
+import .fingerprint using { Signatures, file_fingerprint, fingerprint, metadata_key, signature_key }
+import .lock using clean_root;
+import .lookup_batch using { LookupProbe, lookup_recipe }
+import .objects using { ObjectFile, decode_dependencies }
+import .platform using { cached_text, directory, resolve }
+import std::ascii using is_digit;
+import std::build using BuildError;
+import std::collections using { HashMap, HashSet, Lookup }
+import std::fs using {
+    FileError,
+    FileLock,
+    canonical,
+    copy_file_if_different,
+    join,
+    link_status,
+    parent,
+    posix_revision,
+    signature,
+    remove,
+    single_link_path,
+    write_text_atomic,
+    write_text_new
+}
+import std::json using { JSONValue, JSONValueError }
+import std::utf using { TextSplitCursor, starts_with }
+
+struct UnitProbe {
+    // A new view builds immediately. An existing one checks its inputs first.
+    lookup: Vector<String>,
+    native: Vector<String>,
+    identity: Vector<String>,
+    view: String,
+    main: String,
+}
+
+struct DeliveredUnit {
+    key: String,
+    path: String,
+    inputs: Vector<String>,
+    before: String,
+    lease: Lookup<FileLock>,
+}
+
+private const fn write_mapping(
+    path: str,
+    view: str,
+    tree: str,
+    existing: bool
+) -> bool throw FileError + JSONValueError {
+    let name = JSONValue::string(view).to_json()?;
+    let backing = JSONValue::string(tree).to_json()?;
+    var mapping: String = "{\"version\":0,\"use-external-names\":false,\"roots\":[{\"type\":\"directory-remap\",\"name\":";
+    mapping.append(name);
+    mapping.append(",\"external-contents\":");
+    mapping.append(backing);
+    mapping.append("}]}");
+    if cached_text(path) == mapping => return true;
+    if existing => return false;
+    write_text_atomic(path, mapping)?;
+    return true;
+}
+
+class Delivery {
+    root: String,
+    generated: String,
+    relative: String,
+    search: String,
+    guard: String,
+    device: u64,
+    cutoff: u64,
+    stable: HashSet<String>,
+    sources: HashSet<String>,
+    imported: HashSet<String>,
+    external_files: HashSet<String>,
+    observed: Signatures,
+    headers: HashSet<String>,
+    contents: HashMap<String, String>,
+
+    const fn new(
+        root: String,
+        generated: String,
+        search: str,
+        sdk: str
+    ) -> Delivery throw BuildError => {
+        root: resolve(root)?,
+        generated: resolve(generated)?,
+        relative: generated,
+        search: fingerprint([], [search]),
+        guard: join(sdk, "carven/std/build/lookup_guard.hpp"),
+        device: 0,
+        cutoff: 0,
+        stable: HashSet<String>::new(),
+        sources: HashSet<String>::new(),
+        imported: HashSet<String>::new(),
+        external_files: HashSet<String>::new(),
+        observed: Signatures::new(),
+        headers: HashSet<String>::new(),
+        contents: HashMap<String, String>::new(),
+    };
+
+    const fn add_source(&self, path: String, headers: [String], sdk: str, closed: bool) {
+        var eligible = closed;
+        for header in headers {
+            if starts_with(header, sdk) => continue;
+            let name = header;
+            self.imported.insert(&&name);
+            eligible = true;
+        }
+        if eligible {
+            let key = path;
+            self.sources.insert(&&key);
+        }
+    }
+
+    const fn add_header(&self, path: String) {
+        let key = path;
+        self.headers.insert(&&key);
+    }
+
+    const fn disjoint(self, inputs: [String]) -> bool {
+        try {
+            let views = join(self.root, "views");
+            let cwd = canonical(".")?;
+            for input in inputs {
+                let path = join(cwd, input);
+                var parts = TextSplitCursor::by_char(path, '/');
+                var lexical: Vector<String> = [];
+                while {
+                    match parts.next() {
+                        .Found(name) => {
+                            if name.is_empty() || name == "." => continue;
+                            if name == ".." {
+                                if lexical.is_empty() => return false;
+                                lexical.pop();
+                            } else {
+                                lexical.push(name);
+                            }
+                        },
+                        .Missing => break,
+                    }
+                }
+                var normalized: String = "";
+                for part in lexical {
+                    normalized.push('/');
+                    normalized.append(part);
+                }
+                let physical = single_link_path(path);
+                if physical.is_empty()
+                    || normalized == views
+                    || starts_with(normalized, f"{views}/")
+                    || physical == views
+                    || starts_with(physical, f"{views}/") =>
+                    return false;
+            }
+            return true;
+        } catch {
+            FileError(_) => return false,
+        }
+    }
+
+    const fn logical(self, source: String) -> str =>
+        str::from_utf8_unchecked(
+            source.bytes.slice(self.generated.byte_length() + 1, source.byte_length())
+        );
+
+    const fn eligible(self, source: String) -> bool =>
+        self.sources.contains(source) && starts_with(source, f"{self.generated}/");
+
+    private const fn content(&self, path: String) -> String {
+        let known = self.contents.find(path);
+        if known != nullptr => return *known;
+        if self.observed.frames([path]).is_empty() => return "";
+        let digest = file_fingerprint(path);
+        let key = path;
+        let entry = digest;
+        self.contents.insert(&&key, &&entry);
+        return digest;
+    }
+
+    const fn object(self, key: str) -> String {
+        if key.byte_length() != 32 => return "";
+        for byte in key.bytes {
+            if !is_digit(byte) && !(byte >= 0x61 && byte <= 0x66) => return "";
+        }
+        return join(self.root, f"objects/{key}.o");
+    }
+
+    private const fn prepare(
+        &self,
+        role: ObjectFile,
+        compiler: str,
+        existing: bool
+    ) -> Lookup<UnitProbe> throw FileError + BuildError + JSONValueError {
+        let logical = self.logical(role.source);
+        if single_link_path(role.source) != role.source => return .Missing;
+        let source_digest = self.content(role.source);
+        if source_digest.is_empty() => return .Missing;
+        let source_key = fingerprint([], [logical, source_digest]);
+        let view = join(self.root, f"views/{source_key}");
+        let main = join(view, logical);
+        let marker = join(view, "source.name");
+        // A source view is immutable. Its create-only name record also anchors
+        // the writer lease until the complete source is published.
+        // A new source cannot have a previous object in this view. For an
+        // existing source Clang can identify any earlier dependency set.
+        let direct = !existing && link_status(main)? == .Missing;
+        if direct {
+            directory(clean_root(parent(main))?)?;
+            if !write_text_new(marker, logical)?
+                && (single_link_path(marker) != marker || cached_text(marker) != logical) =>
+                return .Missing;
+            let writer = FileLock::acquire(marker, true, false)?;
+            match writer {
+                .Missing => return .Missing,
+                .Found(_) => {},
+            }
+            if link_status(main)? == .Missing => copy_file_if_different(role.source, main)?;
+        }
+        if single_link_path(main) != main || file_fingerprint(main) != source_digest =>
+            return .Missing;
+        // Restore cleanup ownership only after validating an orphaned source.
+        if !existing && link_status(marker)? == .Missing => write_text_new(marker, logical)?;
+
+        // Keep the include spelling stable across roles. The current product
+        // already owns its complete tree. Only headers Clang opens need a digest.
+        let overlay = if existing { canonical(f"{role.state_file}.vfs")? } else {
+            f"{role.state_file}.vfs"
+        };
+        if !write_mapping(overlay, view, self.generated, existing)? => return .Missing;
+        var arguments: Vector<String> = [];
+        for argument in role.command.slice(0, role.argument_count) {
+            arguments.push(
+                if argument == f"-I{self.relative}" || argument == f"-I{self.generated}" {
+                    f"-I{view}"
+                } else { argument }
+            );
+        }
+        let base = arguments.length();
+        arguments.append(["-ivfsoverlay", overlay, "-include-pch", role.prefix]);
+        if existing {
+            arguments.append(
+                [
+                    "-imacros",
+                    self.guard,
+                    "-Werror=date-time",
+                    "-MD",
+                    "-MF",
+                    f"{role.state_file}.inputs",
+                    "-MT",
+                    "object",
+                    "-c",
+                    main,
+                    "-o",
+                    f"{role.state_file}.pending.o"
+                ]
+            );
+            return .Found({
+                native: &&arguments,
+                view: view,
+                main: main,
+                ...
+            });
+        }
+        // Both actions forbid conditional file queries. The actual include
+        // trace and opened files identify the projected tree, while search
+        // retains the compiler and the full search space outside that tree.
+        var identity = Vector<String>::from_slice(arguments.slice(0, base));
+        identity.append(
+            ["native header receipt v4", compiler, self.search, source_key, role.prefix]
+        );
+        if self.cutoff == 0 {
+            let barrier = f"{role.state_file}.start";
+            write_text_atomic(barrier, "")?;
+            let (device, cutoff) = posix_revision(signature(barrier)?);
+            self.device = device;
+            self.cutoff = cutoff;
+            remove(barrier)?;
+            if self.cutoff == 0 => return .Missing;
+        }
+        let mappings = [canonical(overlay)?, self.guard];
+        if self.observed.frames(mappings).is_empty() => return .Missing;
+        let inputs = f"{role.state_file}.inputs";
+        let trace = f"{role.state_file}.includes";
+        write_text_atomic(trace, "")?;
+        arguments.append(
+            ["-fshow-skipped-includes", "-Xclang", "-header-include-file", "-Xclang", trace]
+        );
+        arguments.append(
+            ["-imacros", self.guard, "-Werror=date-time", "-MD", "-MF", inputs, "-MT", "object"]
+        );
+        var lookup: Vector<String> = [];
+        if !direct {
+            // The lookup must import the same binary PCH. -E reopens its text.
+            lookup = arguments;
+            lookup.append(
+                ["-w", "-fsyntax-only", "-Xclang", "-skip-function-bodies", main, "-o", inputs]
+            );
+        }
+        arguments.append(["-c", main, "-o", f"{role.state_file}.pending.o"]);
+        return .Found({
+            lookup: &&lookup,
+            native: &&arguments,
+            identity: &&identity,
+            view: view,
+            main: main,
+        });
+    }
+
+    const fn probe(&self, role: ObjectFile, compiler: str) -> Lookup<UnitProbe> =>
+        try {
+            self.prepare(role, compiler, false)?
+        } catch {
+            FileError(_) | BuildError(_) | JSONValueError(_) => .Missing,
+        };
+
+    const fn lookup(
+        &self,
+        role: ObjectFile,
+        compiler: str,
+        node: str,
+        &&paths: HashSet<String>,
+        &observed: Signatures
+    ) -> Lookup<LookupProbe> {
+        try {
+            let overlay = canonical(f"{role.state_file}.vfs")?;
+            if single_link_path(overlay) != overlay
+                || observed.frames([overlay, self.guard]).is_empty() =>
+                return .Missing;
+            match self.prepare(role, compiler, true)? {
+                .Missing => return .Missing,
+                .Found(probe) => {
+                    let object = self.object(node);
+                    let receipt = f"{object}.state";
+                    let proof = [probe.main, receipt, role.state_file];
+                    if !paths.contains(receipt)
+                        || !paths.contains(overlay)
+                        || !paths.contains(self.guard)
+                        || !paths.contains(probe.main)
+                        || observed.frames(proof).is_empty()
+                        || !current_object(object, node)
+                        || file_fingerprint(probe.main) != self.content(role.source) =>
+                        return .Missing;
+                    return .Found({
+                        source: probe.main,
+                        command: probe.native,
+                        recipe: metadata_key([lookup_recipe(role), object]),
+                        view: .Found({
+                            view: probe.view,
+                            generated: self.generated,
+                            overlay: overlay,
+                            inputs: &&paths,
+                        }),
+                    });
+                },
+            }
+        } catch {
+            BuildError(_) | FileError(_) | JSONValueError(_) => return .Missing,
+        }
+    }
+
+    private const fn observation(
+        &self,
+        role: ObjectFile,
+        probe: UnitProbe
+    ) -> Lookup<DeliveredUnit> throw FileError + BuildError {
+        let deps = f"{role.state_file}.inputs";
+        var identity = probe.identity;
+
+        let view = probe.view;
+        var saw_main = false;
+        var paths: Vector<String> = [];
+        var external_paths: Vector<String> = [role.prefix];
+        let prefix = f"{view}/";
+        let trace_path = f"{role.state_file}.includes";
+        let trace = cached_text(trace_path);
+        remove(trace_path)?;
+        if trace.is_empty() => return .Missing;
+        identity.push(fingerprint([], [trace]));
+        let ordered = decode_dependencies(cached_text(deps));
+        for path in ordered {
+            if path == probe.main => saw_main = true;
+            if starts_with(path, prefix) {
+                let tail = str::from_utf8_unchecked(
+                    path.bytes.slice(prefix.byte_length(), path.byte_length())
+                );
+                let file = join(self.generated, tail);
+                let physical = single_link_path(file);
+                if file == role.source {
+                    if physical != file => return .Missing;
+                } else {
+                    if !self.headers.contains(physical) => return .Missing;
+                    if file != physical => paths.push(physical);
+                }
+                let content = self.content(physical);
+                if content.is_empty() => return .Missing;
+                identity.append([tail, content]);
+                paths.push(file);
+            } else {
+                if !self.external_files.contains(path) {
+                    if starts_with(canonical(path)?, f"{self.generated}/") => return .Missing;
+                    let key = path;
+                    self.external_files.insert(&&key);
+                }
+                // File revisions still guard the action. An imported header
+                // rewritten with identical bytes needs no new object version.
+                if self.imported.contains(path) && single_link_path(path) == path {
+                    let content = self.content(path);
+                    if content.is_empty() => return .Missing;
+                    identity.append([path, content]);
+                } else {
+                    external_paths.push(path);
+                }
+                paths.push(path);
+            }
+        }
+        if !saw_main => return .Missing;
+        let files = self.observed.frames(external_paths);
+        if files.is_empty() => return .Missing;
+        // The first digest can be computed after Clang returns. Require the
+        // same pre-action revision for mapped files and external dependencies.
+        paths.push(role.prefix);
+        for path in paths {
+            if self.stable.contains(path) => continue;
+            let (device, revision) = posix_revision(signature(path)?);
+            if device != self.device || revision == 0 || revision >= self.cutoff => return .Missing;
+            let stable = path;
+            self.stable.insert(&&stable);
+        }
+        identity.push(files);
+        let key = fingerprint([], identity);
+
+        let path = self.object(key);
+        let overlay = canonical(f"{role.state_file}.vfs")?;
+        let mappings = [overlay, self.guard];
+        if signature_key(mappings, []) != self.observed.key(mappings, []) => return .Missing;
+        paths.append([overlay, probe.main]);
+        let before = self.observed.key(paths, []);
+        if before.is_empty() => return .Missing;
+        directory(clean_root(parent(path))?)?;
+        // Every variant of this source already shares an immutable marker.
+        let marker = join(view, "source.name");
+        if single_link_path(marker) != marker => return .Missing;
+        let lease = FileLock::acquire(marker, true, false)?;
+        match lease {
+            .Missing => return .Missing,
+            .Found(_) => {},
+        }
+        return .Found({
+            key: key,
+            path: path,
+            inputs: &&paths,
+            before: before,
+            lease: lease
+        });
+    }
+
+    const fn select(&self, role: ObjectFile, probe: UnitProbe) -> Lookup<DeliveredUnit> =>
+        try {
+            self.observation(role, probe)?
+        } catch {
+            FileError(_) | BuildError(_) => .Missing,
+        };
+}
+
+private const fn current_object(path: str, key: str) -> bool {
+    let stamp = signature_key([path], [key]);
+    return !stamp.is_empty() && cached_text(f"{path}.state") == stamp;
+}
+
+const fn delivered(unit: DeliveredUnit) -> bool => current_object(unit.path, unit.key);
+
+const fn accept_delivery(&unit: DeliveredUnit, role: ObjectFile, publish: bool) throw BuildError {
+    if signature_key(unit.inputs, []) != unit.before => throw BuildError {
+        message: f"native inputs changed while compiling '{role.source}'",
+        ...
+    };
+    try {
+        if publish {
+            copy_file_if_different(f"{role.state_file}.pending.o", unit.path)?;
+            remove(f"{role.state_file}.pending.o")?;
+            let stamp = signature_key([unit.path], [unit.key]);
+            if stamp.is_empty() => throw BuildError {
+                message: f"missing production object '{unit.path}'",
+                ...
+            };
+            write_text_atomic(f"{unit.path}.state", stamp)?;
+        }
+        // The object key includes the actual include trace and inputs. Keep
+        // that object's receipt, independent of other versions of this source.
+        unit.inputs.push(f"{unit.path}.state");
+        remove(f"{role.state_file}.inputs")?;
+        remove(f"{role.state_file}.stderr")?;
+        write_text_atomic(f"{role.state_file}.node", unit.key)?;
+    } catch {
+        FileError(_) => throw BuildError {
+            message: f"cannot publish production object '{unit.path}'",
+            ...
+        },
+    }
+}

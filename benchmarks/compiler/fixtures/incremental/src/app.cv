@@ -1,0 +1,6 @@
+import .facade using create_value;
+
+private fn main() {
+    let value = create_value(41);
+    println(value.number);
+}

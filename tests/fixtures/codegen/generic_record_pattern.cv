@@ -1,0 +1,43 @@
+struct Box<T> {
+    value: T,
+    ready: bool,
+}
+
+const fn integer(thing: Box<i32>) -> i32 =>
+    match thing {
+        Box { value, ... } => value
+    };
+
+const fn available<T>(thing: Box<T>) -> bool =>
+    match thing {
+        Box { ready, ... } => ready
+    };
+
+private const fn explicit(thing: Box<i32>) -> i32 =>
+    match thing {
+        Box<i32> { value, ... } => value
+    };
+
+const frozen = integer({
+    value: 40,
+    ready: true
+});
+
+private fn main() {
+    var number = Box<i32> {
+        value: frozen,
+        ready: true
+    };
+    match number {
+        Box { &value, ... } => { value += 2; }
+    }
+    assert(explicit(number) == 42);
+    println(
+        integer(number),
+        available(number),
+        available(Box<bool> {
+            value: true,
+            ready: false
+        })
+    );
+}

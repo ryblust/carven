@@ -1,0 +1,91 @@
+import workloads.arguments using { ArgumentError, report, sample_count }
+import std::fs using { FileError, read_bytes }
+import std::json using { JSONParseError, JSONValue, JSONValueError, decode_string }
+import std::meta using active_case;
+import std::simd.scan using { find_from, one_of }
+import std::time using { TimePoint, TimeRangeError }
+import std::utf using UTF8Error;
+
+private fn status(bytes: [u8], parse: bool) -> String {
+    try {
+        if parse {
+            let value = JSONValue::parse_bytes(bytes)?;
+            return value.to_json()?;
+        }
+        JSONValue::validate_bytes(bytes)?;
+        return "ok";
+    } catch {
+        JSONParseError(error) => return f"JSON {active_case(error.kind).name} {error.offset}",
+        UTF8Error(error) =>
+            return f"UTF8 {active_case(error.kind).name} {error.offset} {error.sequence_start}",
+        JSONValueError(error) => return f"JSONValue {active_case(error).name}",
+    }
+}
+
+private fn decode_status(bytes: [u8]) -> String {
+    if bytes.is_empty() || bytes[0] != 0x22 => return "-";
+    try {
+        let result = decode_string(str::from_utf8(bytes)?)?;
+        let wrapper = JSONValue::string(result);
+        return wrapper.to_json()?;
+    } catch {
+        JSONParseError(error) => return f"JSON {active_case(error.kind).name} {error.offset}",
+        UTF8Error(error) =>
+            return f"UTF8 {active_case(error.kind).name} {error.offset} {error.sequence_start}",
+        JSONValueError(error) => return f"JSONValue {active_case(error).name}",
+    }
+}
+
+private fn accepted(bytes: [u8]) -> u64 {
+    try {
+        JSONValue::validate_bytes(bytes)?;
+        return 1;
+    } catch {
+        JSONParseError(_) | UTF8Error(_) => return 0,
+    }
+}
+
+private const separators = one_of([0x00, 0x22, 0x5c]);
+
+private fn count(bytes: [u8]) -> u64 {
+    var offset = 0usize;
+    var hits = 0u64;
+    while offset < bytes.length() {
+        let stop = find_from(bytes, offset, separators);
+        if stop == bytes.length() => return hits;
+        hits += 1;
+        offset = stop + 1;
+    }
+    return hits;
+}
+
+private fn main(args) throw ArgumentError + FileError + TimeRangeError {
+    let bytes = read_bytes(args[0])?;
+    let action = args[1].as_str();
+    if action == "contract" {
+        var start = 0usize;
+        while start < bytes.length() {
+            let size = (bytes[start] as usize)
+            | ((bytes[start + 1] as usize) << 8) | ((bytes[start + 2] as usize) << 16);
+            start += 3;
+            let end = start + size;
+            let input = bytes.slice(start, end);
+            println(f"{status(input, false)} | {status(input, true)} | {decode_status(input)}");
+            start = end;
+        }
+        return;
+    }
+    let iterations = sample_count(args.slice(1, args.length()))?;
+    let started = TimePoint::now();
+    var checksum = 0u64;
+    if action == "scan" {
+        for _ in 0..iterations {
+            checksum += count(bytes);
+        }
+    } else {
+        for _ in 0..iterations {
+            checksum += accepted(bytes);
+        }
+    }
+    report(started, iterations, checksum)?;
+}

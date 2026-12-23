@@ -1,0 +1,804 @@
+import .artifacts using { verify_artifacts, verify_private_records }
+import .await_leaf using verify_await_leaf;
+import .callables using verify_callables;
+import .enum_values using verify_enum_values;
+import .floating using verify_floating_inputs;
+import .frozen_integers using verify_frozen_integers;
+import .function_results using verify_function_results;
+import .native_inventory using {
+    verify_compile_inputs,
+    verify_directory_aliases,
+    verify_native_inventory,
+    verify_prefix_conditions
+}
+import .payload_storage using verify_payload_storage;
+import .project using {
+    VerificationError,
+    fixture_project,
+    build,
+    compare_cold,
+    execute,
+    expect,
+    module_object,
+    split_marker,
+    variant
+}
+import .scope using {
+    verify_field_proof,
+    verify_generic_record_pattern,
+    verify_late_const,
+    verify_named_fields,
+    verify_nested_copy_proof,
+    verify_wildcard_shadow
+}
+import .static_blocks using verify_static_blocks;
+import tests.support.fixtures using copy_fixture;
+import tests.support.native using { ProcessFailure, test_workspace }
+import std::fs using {
+    FileError,
+    canonical,
+    create_directories,
+    join,
+    parent,
+    read_text,
+    resolve,
+    signature,
+    write_text
+}
+import std::process using { ProcessError, operating_system, run, run_with }
+import std::testing using { CaseReportError, run_cases }
+import std::utf using { contains, starts_with }
+
+private fn seeded_project(directory: str, name: str) -> String throw FileError {
+    let work = fixture_project(directory, name)?;
+    copy_fixture(f"incremental/{name}", work)?;
+    return work;
+}
+
+private fn capture(
+    compiler: str,
+    work: str,
+    arguments: [String],
+    label: str
+) -> String throw FileError + ProcessError + VerificationError {
+    let output = join(parent(work), f"{label}.log");
+    let diagnostic = join(parent(work), f"{label}.error.log");
+    let result = run_with(
+        compiler,
+        arguments,
+        {
+            directory: work,
+            stdout: output,
+            stderr: diagnostic,
+        }
+    )?;
+    expect(result == 0, f"reflection query failed: {read_text(diagnostic)?}")?;
+    return read_text(output)?;
+}
+
+private fn reflection(
+    compiler: str,
+    directory: str,
+    name: str,
+    original: str,
+    changed_model: str,
+    expected: str
+) throw FileError + ProcessError + VerificationError {
+    let work = seeded_project(directory, name)?;
+    build(compiler, work, "seed", true)?;
+    execute(work, original)?;
+
+    // The query site and its returned metadata stay unchanged. Only the nominal
+    // declaration it observes changes across semantic archive restoration.
+    write_text(join(work, "model.cv"), changed_model)?;
+    build(compiler, work, "warm", true)?;
+    execute(work, expected)?;
+    expect(
+        capture(compiler, work, ["interpret", "main.cv"], "warm-metadata")? == expected,
+        "native and fresh interpreted metadata disagree"
+    )?;
+}
+
+private fn enum_cases(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "enum_cases")?;
+    let model = join(work, "model.cv");
+    let key = "struct Key { tag: Tag, loan: Loan }\n";
+    let initial_row = "struct Row { first_reflected_field: i32 }\n";
+    write_text(
+        model,
+        f"enum Tag: u8 {{ A, B }}\nenum Loan {{ Spare(str), View(str) }}\n{key}{initial_row}"
+    )?;
+    let picker = join(work, "picker.cv");
+    let picker_source = "import model using Tag;\nconst fn pick() -> Tag =>";
+    write_text(picker, f"{picker_source} .B;\n")?;
+    write_text(
+        join(work, "tag_info.cv"),
+        "import model using Tag;\nimport std::meta using active_case;\nfn ordinal(tag: Tag) -> usize => active_case(tag).index;\n"
+    )?;
+    write_text(
+        join(work, "metadata_count.cv"),
+        r"""
+        import std::meta using meta;
+        import model using { Row, Tag }
+
+        const fn fields<T>() -> usize => meta<T>().fields.length();
+        fn rows() -> usize => fields<Row>();
+        fn members() -> usize => meta<Tag>().cases.length();
+        """
+    )?;
+    let tag_match = join(work, "tag_match.cv");
+    let match_b = "import model using Tag;\nfn is_b(tag: Tag) -> bool => match tag { .B => true, ";
+    write_text(tag_match, f"{match_b}_ => false }};\n")?;
+    write_text(
+        join(work, "picked_choice.cv"),
+        r"""
+        import picker using pick;
+
+        fn picked_choice() -> i32 {
+            const if pick() as u8 == 2u8 { return 42; }
+            else { return 13; }
+        }
+        """
+    )?;
+    write_text(
+        join(work, "default_choice.cv"),
+        r"""
+        import model using Tag;
+
+        fn choose() -> i32 {
+            const if (Tag {}) == Tag::A { return 7; }
+            else { return 9; }
+        }
+        """
+    )?;
+    let behavior = join(work, "behavior.cv");
+    let helper = r"""
+        import model using { Key, Loan }
+
+        fn specialize(const key: Key) -> str {
+            const if key.loan != .View("literal") { return "wrong-loan"; }
+            const if key.tag as u8 == 2u8 { return "shifted"; }
+            else { return "selected"; }
+        }
+
+        fn borrow_view(loan: Loan) -> str => match loan {
+            .View(text) => text,
+            _ => "fallback",
+        };
+        """;
+    write_text(behavior, f"{helper}\nfn revision() -> i32 => 1;\n")?;
+    let main_file = join(work, "main.cv");
+    let source = r"""
+        import behavior using { borrow_view, revision, specialize }
+        import default_choice using choose;
+        import metadata_count using { members, rows }
+        import model using Tag;
+        import picked_choice using picked_choice;
+        import picker using pick;
+        import tag_info using ordinal;
+        import tag_match using is_b;
+        import std::meta using active_case;
+        enum Node { Op(Tag), End }
+        const fn select() -> Tag => .B;
+        const frozen = select() as u8;
+        const first: Tag = {};
+        fn visit(node: Node) -> i32 => match node { .Op(_) => 1, .End => 0 };
+        fn main() {
+            let runtime_first = Tag {};
+            var text = String::from_str("live");
+            let kept = borrow_view(.Spare(text.as_str()));
+            text.append("!");
+            println(
+                frozen, ordinal(select()), active_case(first).name, active_case(runtime_first).name,
+                visit(.Op(.B)), specialize({ tag: .B, loan: .View("literal") }),
+                kept, text, revision(), choose()
+            );
+            let picked = pick();
+            println(picked as u8, picked_choice(), is_b(picked), members(), rows());
+        }
+        """;
+    write_text(main_file, source)?;
+    build(compiler, work, "initial", true)?;
+    execute(work, "1 1 A A 1 selected fallback live! 1 7\n1 13 true 2 1\n")?;
+
+    let reader = module_object(work, "tag_match")?;
+    let before = signature(reader)?;
+    let selector = module_object(work, "picker")?;
+    let selector_before = signature(selector)?;
+    // Only the enum owner changes. The picker and pattern reader both keep
+    // spelling .B while its underlying value changes and is restored.
+    for (label, tags, ordinal) in [
+        ("enum-only-append", "A, B, C", 1),
+        ("enum-only-insert", "A, C, B", 2),
+        ("enum-only-restore", "A, B", 1)
+    ] {
+        let row = if label == "enum-only-append" {
+            "struct Row { first_reflected_field: i32, second_reflected_field: bool }\n"
+        } else { initial_row };
+        write_text(
+            model,
+            f"enum Tag: u8 {{ {tags} }}\nenum Loan {{ Spare(str), View(str) }}\n{key}{row}"
+        )?;
+        build(compiler, work, label, true)?;
+        if label == "enum-only-append" => expect(
+            signature(reader)? == before && signature(selector)? == selector_before,
+            "appending an unrelated enum member rebuilt an object that only selects .B"
+        )?;
+        let branch = if ordinal == 2 { "shifted" } else { "selected" };
+        let picked = if ordinal == 2 { 42 } else { 13 };
+        let first_line = f"{ordinal} {ordinal} A A 1 {branch} fallback live! 1 7";
+        let members = if label == "enum-only-restore" { 2 } else { 3 };
+        let count = if label == "enum-only-append" { 2 } else { 1 };
+        execute(work, f"{first_line}\n{ordinal} {picked} true {members} {count}\n")?;
+    }
+    // Force the helper module to materialize its retained specialization on append.
+    write_text(behavior, f"{helper}\nfn revision() -> i32 => 2;\n")?;
+    for (label, tags, loans, ordinal, first, picked, picked_ordinal) in [
+        ("append", "A, B, C", "Spare(str), View(str), Extra(str)", 1, "A", "C", 2),
+        ("insert", "C, A, B", "Spare(str), Extra(str), View(str)", 2, "C", "C", 0),
+        ("reorder", "B, A", "View(str), Spare(str)", 0, "B", "A", 1),
+    ] {
+        write_text(
+            model,
+            f"enum Tag: u8 {{ {tags} }}\nenum Loan {{ {loans} }}\n{key}{initial_row}"
+        )?;
+        write_text(picker, f"{picker_source} .{picked};\n")?;
+        // This two-case input seeds the explicit coverage proof used by the next owner edit.
+        if label == "reorder" => write_text(tag_match, f"{match_b}.A => false }};\n")?;
+        build(compiler, work, label, true)?;
+        let branch = if ordinal == 2 { "shifted" } else { "selected" };
+        let choice = if first == "A" { 7 } else { 9 };
+        let picked_choice = if picked_ordinal == 2 { 42 } else { 13 };
+        let first_line = f"{ordinal} {ordinal} {first} {first} 1 {branch} fallback live! 2 {choice}";
+        let members = if label == "reorder" { 2 } else { 3 };
+        let expected = f"{first_line}\n{picked_ordinal} {picked_choice} false {members} 1\n";
+        execute(work, expected)?;
+        if label == "append" || label == "reorder" => expect(
+            capture(compiler, work, ["interpret", "main.cv"], f"{label}-interpreted")? == expected,
+            "retained enum body or contract disagrees with fresh analysis"
+        )?;
+    }
+
+    // The retained return contract must protect View's backing, even after it changes slot.
+    let spare = split_marker(source, ".Spare(text.as_str())");
+    expect(spare.found, "expected the fixture's spare loan")?;
+    write_text(main_file, f"{spare.before}.View(text.as_str()){spare.after}")?;
+    build(compiler, work, "borrowed-case", false)?;
+    let borrowed = read_text(join(parent(work), "borrowed-case.error.log"))?;
+    expect(
+        contains(borrowed, "cannot modify storage while its contents are borrowed"),
+        "the restored return contract selected the wrong enum payload"
+    )?;
+    write_text(main_file, source)?;
+    let declarations = f"enum Loan {{ View(str), Spare(str) }}\n{key}{initial_row}";
+    write_text(model, f"enum Tag: u8 {{ B, A, C }}\n{declarations}")?;
+    build(compiler, work, "no-longer-exhaustive", false)?;
+    let coverage = read_text(join(parent(work), "no-longer-exhaustive.error.log"))?;
+    expect(
+        contains(coverage, "tag_match.cv:")
+        && contains(coverage, "match patterns are not exhaustive"),
+        "adding a third case should invalidate is_b's explicit two-case match"
+    )?;
+    write_text(model, f"enum Tag: u8 {{ A, C }}\n{declarations}")?;
+    build(compiler, work, "missing-case", false)?;
+    let missing = read_text(join(parent(work), "missing-case.error.log"))?;
+    expect(contains(missing, "unknown enum case"), "the removed named case was retained")?;
+}
+
+private fn enum_wildcard_coverage(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "enum_wildcard")?;
+    let model = join(work, "model.cv");
+    let consumer = join(work, "consumer.cv");
+    let main_file = join(work, "main.cv");
+    let helpers = r"""
+        import model using Kind;
+
+        fn read(value: Kind) -> i32 => match value {
+            .A => 1,
+            _ => 2,
+        };
+
+        fn nested(value: Kind, flag: bool) -> i32 => match (value, flag) {
+            (.A, false) if flag => 6,
+            (.A, false) => 5,
+            (_, true) => 7,
+            (_, false) => 8,
+        };
+        """;
+    let source = r"""
+        import consumer using { nested, read, revision }
+        fn main() {
+            println(read(.A), nested(.Data(false), false), nested(.A, false), nested(.A, true), revision());
+        }
+        """;
+    write_text(model, "enum Kind { A, B, Data(bool) }\n")?;
+    write_text(consumer, f"{helpers}\nfn revision() -> i32 => 1;\n")?;
+    write_text(main_file, source)?;
+    build(compiler, work, "initial", true)?;
+    execute(work, "1 8 5 7 1\n")?;
+
+    // Put another witness before the earlier one and materialize the reused bodies.
+    write_text(model, "enum Kind { New, A, B, Data(bool) }\n")?;
+    write_text(consumer, f"{helpers}\nfn revision() -> i32 => 2;\n")?;
+    build(compiler, work, "prepend-witness", true)?;
+    execute(work, "1 8 5 7 2\n")?;
+
+    write_text(model, "enum Kind { A, Data(bool) }\n")?;
+    build(compiler, work, "payload-only-witness", true)?;
+    execute(work, "1 8 5 7 2\n")?;
+
+    write_text(model, "enum Kind { A }\n")?;
+    write_text(main_file, "import consumer using read; fn main() { println(read(.A)); }\n")?;
+    let warning = "warning [CV-FLOW-UNREACHABLE-MATCH-ARM]";
+    build(compiler, work, "covered-warm", true)?;
+    execute(work, "1\n")?;
+    compare_cold(compiler, work, "covered", "1\n")?;
+    for mode in ["warm", "cold"] {
+        let log = read_text(join(parent(work), f"covered-{mode}.error.log"))?;
+        let wildcard = split_marker(log, warning);
+        let nested = split_marker(wildcard.after, warning);
+        expect(
+            wildcard.found
+            && nested.found
+            && !contains(nested.after, warning)
+            && contains(nested.before, "_ => 2")
+            && contains(nested.after, "(_, false) => 8"),
+            f"the {mode} build should warn once per unreachable arm at its source location"
+        )?;
+    }
+    build(compiler, work, "covered-unchanged", true)?;
+    expect(
+        !contains(read_text(join(parent(work), "covered-unchanged.error.log"))?, warning),
+        "an unchanged build should reuse its artifacts without repeating the warning"
+    )?;
+
+    write_text(model, "enum Kind { A, B }\n")?;
+    write_text(main_file, "import consumer using read; fn main() { println(read(.B)); }\n")?;
+    build(compiler, work, "restored-wildcard", true)?;
+    execute(work, "2\n")?;
+    expect(
+        !contains(read_text(join(parent(work), "restored-wildcard.error.log"))?, warning),
+        "restoring a case should make the wildcard useful again"
+    )?;
+}
+
+private fn specialized_scan(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = seeded_project(directory, "instance")?;
+    build(compiler, work, "initial", true)?;
+    execute(work, "33 true\n")?;
+    let entry = join(work, "main.cv");
+    let program = read_text(entry)?;
+    let call = split_marker(program, "println(length, vector);");
+    expect(call.found, "expected the fixture's output statement")?;
+    write_text(entry, f"{call.before}println(vector, length);{call.after}")?;
+    build(compiler, work, "same-arguments", true)?;
+    execute(work, "true 33\n")?;
+    write_text(entry, program)?;
+    let config = join(work, "policy.cv");
+    let original = read_text(config)?;
+    let imports = "import std::simd.scan using one_of;\n";
+    for sample in [
+        ("false", "ab", "33 false\n"),
+        ("false", "a", "32 false\n"),
+        ("true", "a", "32 true\n"),
+    ] {
+        write_text(
+            config,
+            f"{imports}const vector_scan = {sample.0};\nconst accepted = one_of(\"{sample.1}\".bytes);\n"
+        )?;
+        build(compiler, work, "changed-arguments", true)?;
+        execute(work, sample.2)?;
+    }
+    write_text(config, original)?;
+    build(compiler, work, "restored-arguments", true)?;
+    execute(work, "33 true\n")?;
+}
+
+private fn staged_caller(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "staged_caller")?;
+    let bridge = join(work, "bridge.cv");
+    let source = read_text("tests/fixtures/incremental/bridge.cv")?;
+    write_text(bridge, source)?;
+    let main_file = join(work, "main.cv");
+    let imports = "import bridge using dispatch;\n";
+    write_text(main_file, f"{imports}fn main() => println(dispatch(1));\n")?;
+    build(compiler, work, "seed", true)?;
+    execute(work, "11\n")?;
+    write_text(main_file, f"{imports}fn main() => println(dispatch(2));\n")?;
+    build(compiler, work, "reuse", true)?;
+    execute(work, "12\n")?;
+    let abi = split_marker(source, "fn offset(value: i32)");
+    expect(abi.found, "expected an i32 native overload")?;
+    let wide = f"{abi.before}fn offset(value: i64){abi.after}";
+    write_text(bridge, wide)?;
+    build(compiler, work, "native-signature", true)?;
+    execute(work, "22\n")?;
+    let argument = split_marker(wide, "apply(value, true)");
+    expect(argument.found, "expected the active specialization")?;
+    write_text(bridge, f"{argument.before}apply(value, false){argument.after}")?;
+    build(compiler, work, "static-argument", true)?;
+    execute(work, "2\n")?;
+    let effect = "private const fn selected() -> bool { println(\"selected\"); return true; }";
+    write_text(bridge, f"{argument.before}apply(value, selected()){argument.after}\n{effect}\n")?;
+    for label in ["static-effect", "static-effect-unchanged"] {
+        build(compiler, work, label, true)?;
+        expect(
+            read_text(join(parent(work), f"{label}.log"))? == "selected\n",
+            "the static argument must perform its effect once on each build"
+        )?;
+    }
+    execute(work, "22\n")?;
+
+    // The same instance may select a different branch without changing its arguments.
+    let choice = split_marker(wide, "const if active");
+    let policy = join(work, "policy.cv");
+    write_text(
+        bridge,
+        f"import policy using enabled;\n{choice.before}const if active && enabled(){choice.after}"
+    )?;
+    for (label, enabled, expected) in [
+        ("enabled", "true", "22\n"),
+        ("disabled", "false", "2\n"),
+        ("reverted", "true", "22\n"),
+    ] {
+        write_text(policy, f"const fn enabled() -> bool => {enabled};\n")?;
+        build(compiler, work, label, true)?;
+        execute(work, expected)?;
+    }
+}
+
+private fn staged_failures(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "staged_failures")?;
+    let library = join(work, "lib.cv");
+    let prefix = r"""
+        struct Fault {}
+        fn call<T>(x: T) {
+            const if x is i32 { phase(); } else { println(1); }
+        }
+
+        """;
+    let valid = f"{prefix}private fn phase() => println(2);\n";
+    write_text(library, valid)?;
+    let source = join(work, "main.cv");
+    for (step, argument, output) in [
+        ("seed", "true", "1\n"),
+        ("select", "1", "2\n"),
+        ("restore", "true", "1\n")
+    ] {
+        write_text(source, f"import lib using call; fn main() {{ call({argument}); }}\n")?;
+        build(compiler, work, step, true)?;
+        execute(work, output)?;
+    }
+    write_text(library, f"{prefix}private fn phase() {{ throw Fault {{}}; }}\n")?;
+    build(compiler, work, "unselected", false)?;
+    let diagnostic = read_text(join(parent(work), "unselected.error.log"))?;
+    expect(contains(diagnostic, "pending failures require propagation"), diagnostic)?;
+    write_text(library, valid)?;
+    build(compiler, work, "recover", true)?;
+    execute(work, "1\n")?;
+}
+
+private fn module_constant_template(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "module_constant_template")?;
+    let values = join(work, "values.cv");
+    write_text(values, "const delta = 10;\n")?;
+    write_text(
+        join(work, "offset.cv"),
+        r"""
+        import values using delta;
+        fn offset(n: i32, const enabled: bool) -> i32 {
+            const if enabled { return n + delta; } else { return n; }
+        }
+        """
+    )?;
+    let entry = join(work, "main.cv");
+    write_text(entry, "import offset using offset;\nfn main() => println(offset(1, true));\n")?;
+    build(compiler, work, "seed", true)?;
+    execute(work, "11\n")?;
+    write_text(entry, "import offset using offset;\nfn main() => println(offset(2, true));\n")?;
+    write_text(values, "const unrelated = 72;\nconst delta = 37;\n")?;
+    build(compiler, work, "relocated", true)?;
+    execute(work, "39\n")?;
+}
+
+private fn recursive_access(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "recursive_access")?;
+    let common = r"""
+        struct Counts { left: i32, right: i32 }
+        fn walk(&s: Counts, depth: i32) { if depth > 0 => branch(&s, depth - 1); }
+        fn branch(&s: Counts, depth: i32) {
+            if depth > 0 { left(&s, depth - 1); right(&s, depth - 1); }
+        }
+        fn left(&s: Counts, depth: i32) {
+            s.left += 1;
+            if depth > 0 => walk(&s, depth - 1);
+        }
+        """;
+    let entry = "fn main() { var s = Counts {}; walk(&s, 4); println(s.left, s.right, revision()); }";
+    for (label, next, revision, output) in [
+        ("initial", "walk", 0, "1 1 0\n"),
+        ("redirected", "branch", 0, "2 2 0\n"),
+        ("unrelated", "branch", 1, "2 2 1\n"),
+        ("restored", "walk", 1, "1 1 1\n"),
+        ("unrelated", "walk", 2, "1 1 2\n")
+    ] {
+        let recurse = f"if depth > 0 => {next}(&s, depth - 1);";
+        let right = f"fn right(&s: Counts, depth: i32) {{ s.right += 1; {recurse} }}";
+        write_text(
+            join(work, "main.cv"),
+            f"{common}\n{right}\nfn revision() -> i32 => {revision};\n{entry}\n"
+        )?;
+        build(compiler, work, label, true)?;
+        execute(work, output)?;
+    }
+}
+
+private fn verify_core(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = seeded_project(directory, "core")?;
+    let logs = parent(work);
+    let binary = join(work, "build/debug/bin/app");
+    build(compiler, work, "cold", true)?;
+    execute(work, "42 17 3 6 5\n")?;
+    let leaf = join(work, "leaf.cv");
+    let original = read_text(leaf)?;
+    write_text(leaf, "fn number() -> i32 => 43;\n")?;
+    build(compiler, work, "body", true)?;
+    execute(work, "43 17 3 6 5\n")?;
+    let prior = signature(binary)?;
+    write_text(
+        leaf,
+        "struct Changed {}\nfn number() -> i32 throw Changed { throw Changed {}; }\n"
+    )?;
+    build(compiler, work, "contract", false)?;
+    expect(signature(binary)? == prior, "failed analysis replaced the executable")?;
+    write_text(leaf, original)?;
+    // Structural type facts come from the consumed signature. Changing that
+    // signature must invalidate the caller even without a separate shape read.
+    write_text(leaf, "fn number() -> (i32, i32) => (43, 44);\n")?;
+    build(compiler, work, "structural-signature", false)?;
+    write_text(leaf, original)?;
+    // Keep the declaration surface fixed while the body acquires a failure.
+    // Speculative restoration must report the same error as source analysis.
+    write_text(leaf, "struct Fault {}\nfn number() -> i32 => 42;\n")?;
+    build(compiler, work, "inferred-failure-seed", true)?;
+    let committed = signature(binary)?;
+    write_text(leaf, "struct Fault {}\nfn number() -> i32 { throw Fault {}; }\n")?;
+    build(compiler, work, "inferred-failure-warm", false)?;
+    expect(signature(binary)? == committed, "failed analysis replaced the executable")?;
+    expect(
+        run("/bin/rm", ["-rf", join(work, "build/debug/state/app/semantic")])? == 0,
+        "cannot clear the fixture's semantic state"
+    )?;
+    build(compiler, work, "inferred-failure-cold", false)?;
+    let diagnostic = read_text(join(logs, "inferred-failure-cold.error.log"))?;
+    expect(
+        !diagnostic.is_empty()
+        && read_text(join(logs, "inferred-failure-warm.error.log"))? == diagnostic,
+        "retained evidence changed the source diagnostic"
+    )?;
+    write_text(leaf, original)?;
+    build(compiler, work, "inferred-failure-restore", true)?;
+    execute(work, "42 17 3 6 5\n")?;
+
+    let independent = join(work, "independent.cv");
+    let independent_source = read_text(independent)?;
+    let selection = split_marker(independent_source, "First as Selected");
+    expect(selection.found, "type selection fixture has no import alias")?;
+    write_text(independent, f"{selection.before}Second as Selected{selection.after}")?;
+    build(compiler, work, "type-selection", false)?;
+    write_text(independent, independent_source)?;
+    variant(
+        compiler,
+        work,
+        "layout.cv",
+        "struct Pair { right: i32, left: i32 }\nfn make_pair() -> Pair => { left: 3, right: 7 };\n",
+        "42 17 3 6 5\n",
+        "layout"
+    )?;
+    variant(
+        compiler,
+        work,
+        "value.cv",
+        "const factor = 3;\nfn scaled() -> i32 => factor * 3;\n",
+        "42 17 3 9 5\n",
+        "static"
+    )?;
+    variant(
+        compiler,
+        work,
+        "generic.cv",
+        "fn choose<T>(&&first: T, &&second: T, take_first: bool) -> T =>\n    if take_first { &&second } else { &&first };\n",
+        "42 17 3 6 9\n",
+        "generic"
+    )?;
+    create_directories(join(work, "src"))?;
+    write_text(join(work, "src/leaf.cv"), "fn number() -> i32 => 999;\n")?;
+    build(compiler, work, "ambiguous-module", false)?;
+    expect(run("/bin/rm", ["-rf", join(work, "src")])? == 0, "cannot remove ambiguous fixture")?;
+    build(compiler, work, "restored", true)?;
+    execute(work, "42 17 3 6 5\n")?;
+    build(compiler, work, "unchanged", true)?;
+    execute(work, "42 17 3 6 5\n")?;
+    write_text(join(work, "build/debug/state/app/semantic/index.json"), "{interrupted index")?;
+    write_text(leaf, "fn number() -> i32 => 44;\n")?;
+    build(compiler, work, "invalid-store", true)?;
+    execute(work, "44 17 3 6 5\n")?;
+    write_text(leaf, original)?;
+    build(compiler, work, "invalid-store-restore", true)?;
+    execute(work, "42 17 3 6 5\n")?;
+    let value_path = join(work, "value.cv");
+    let original_value = read_text(value_path)?;
+    write_text(
+        value_path,
+        "const fn amount() -> i32 { println(\"static effect\"); return 2; }\nconst factor = amount();\nfn scaled() -> i32 => factor * 3;\n"
+    )?;
+    build(compiler, work, "effectful", true)?;
+    execute(work, "42 17 3 6 5\n")?;
+    build(compiler, work, "effectful-unchanged", true)?;
+    for label in ["effectful", "effectful-unchanged"] {
+        let output = read_text(join(logs, f"{label}.log"))?;
+        let effect = split_marker(output, "static effect\n");
+        expect(
+            effect.found && !contains(effect.after, "static effect\n"),
+            "each build must perform the static effect once"
+        )?;
+    }
+    write_text(value_path, original_value)?;
+    build(compiler, work, "effectful-restore", true)?;
+    execute(work, "42 17 3 6 5\n")?;
+}
+
+private fn verify_struct_reflection(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    reflection(
+        compiler,
+        directory,
+        "records",
+        "value i32\nvalue i32\nvalue bool\n",
+        "struct Box<T> { values: Vector<T> }\n",
+        "values Vector<i32>\nvalues Vector<i32>\nvalues Vector<bool>\n"
+    )?;
+}
+
+private fn verify_enum_reflection(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let changed_enum = r"""
+        enum Signal<T> { Data(T, bool), Idle }
+        const fn number() -> Signal<i32> => .Data(7, true);
+        const fn flag() -> Signal<bool> => .Data(false, true);
+        """;
+    let enum_output = "Data 0 2\nData 0 2 Data 0 2\nData Data\n";
+    reflection(
+        compiler,
+        directory,
+        "enums",
+        "Value 1 1\nValue 1 1 Value 1 1\nValue Value\n",
+        changed_enum,
+        enum_output
+    )?;
+    let enum_work = join(directory, "enums/project");
+    write_text(
+        join(enum_work, "model.cv"),
+        r"""
+            struct Signal<T> { value: T }
+            const fn number() -> Signal<i32> => { value: 7 };
+            const fn flag() -> Signal<bool> => { value: false };
+            """
+    )?;
+    build(compiler, enum_work, "non-enum", false)?;
+    expect(
+        contains(
+            read_text(join(parent(enum_work), "non-enum.error.log"))?,
+            "active_case(value) requires "
+        ),
+        "restored generic metadata lost its enum requirement"
+    )?;
+    write_text(join(enum_work, "model.cv"), changed_enum)?;
+    build(compiler, enum_work, "enum-restored", true)?;
+    execute(enum_work, enum_output)?;
+}
+
+// One registration supplies the public case name and its check. Only
+// independent projects are scheduled separately. Edits stay in sequence.
+private fn scenarios(
+    visit: fn(str, fn(str, str) -> void throw FileError + ProcessError + VerificationError) -> void throw FileError + ProcessError + VerificationError
+) throw FileError + ProcessError + VerificationError {
+    visit("core", verify_core)?;
+    visit("reflection-struct", verify_struct_reflection)?;
+    visit("reflection-enum", verify_enum_reflection)?;
+    visit("enum-cases", enum_cases)?;
+    visit("enum-values", verify_enum_values)?;
+    visit("enum-coverage", enum_wildcard_coverage)?;
+    visit("instances-specialized-scan", specialized_scan)?;
+    visit("instances-staged-caller", staged_caller)?;
+    visit("instances-staged-failures", staged_failures)?;
+    visit("instances-module-constant-template", module_constant_template)?;
+    visit("frozen-inputs-integers", verify_frozen_integers)?;
+    visit("frozen-inputs-floats", verify_floating_inputs)?;
+    visit("callables-targets", verify_callables)?;
+    visit("callables-function-results", verify_function_results)?;
+    visit("await-leaf", verify_await_leaf)?;
+    visit("payload-storage", verify_payload_storage)?;
+    visit("native-inventory", verify_native_inventory)?;
+    if operating_system() != .Windows =>
+        visit("native-directory-aliases", verify_directory_aliases)?;
+    if operating_system() == .MacOS => visit("native-prefix-conditions", verify_prefix_conditions)?;
+    if operating_system() == .MacOS => visit("native-compile-inputs", verify_compile_inputs)?;
+    visit("scope-named-fields", verify_named_fields)?;
+    visit("scope-generic-record-pattern", verify_generic_record_pattern)?;
+    visit("scope-field-proof", verify_field_proof)?;
+    visit("scope-wildcard-shadow", verify_wildcard_shadow)?;
+    visit("scope-nested-copy-proof", verify_nested_copy_proof)?;
+    visit("scope-late-const", verify_late_const)?;
+    visit("artifacts", verify_artifacts)?;
+    visit("private-records", verify_private_records)?;
+    visit("static-blocks", verify_static_blocks)?;
+    visit("recursive-access", recursive_access)?;
+}
+
+private fn main(args) throw FileError + ProcessError + VerificationError + CaseReportError {
+    var incremental_cases: Vector<String> = [];
+    scenarios([&incremental_cases](name, _) { incremental_cases.push(name); })?;
+    if run_cases(incremental_cases)? => return;
+    expect(
+        args.length() == 1 || args.length() == 2,
+        "expected the compiler executable path and an optional incremental fixture name"
+    )?;
+    let compiler = canonical(args[0])?;
+    let selected: str = if args.length() == 2 { args[1] } else { "" };
+    let grouped = ["scope", "reflection", "instances", "frozen-inputs", "callables"].contains(
+        selected
+    );
+    if args.length() == 2 => expect(
+        grouped || incremental_cases.contains(selected),
+        f"unknown incremental fixture '{selected}'"
+    )?;
+    let workspace = try {
+        test_workspace("build/tests")?
+    } catch {
+        ProcessFailure(error) => throw VerificationError { message: error.message },
+    };
+    let name: String = if selected.is_empty() { "incremental" } else { f"incremental-{selected}" };
+    let directory = resolve(join(workspace, name))?;
+    if workspace == "build/tests" =>
+        expect(run("/bin/rm", ["-rf", directory])? == 0, "cannot clear incremental fixture")?;
+    create_directories(directory)?;
+    scenarios(
+        [selected, grouped, compiler, directory](name, verify) {
+            if selected.is_empty()
+                || selected == name
+                || (grouped && starts_with(name, f"{selected}-")) =>
+                verify(compiler, directory)?;
+        }
+    )?;
+    if selected.is_empty() => println("incremental definitions: passed");
+    else => println(f"incremental fixture {selected} passed");
+}

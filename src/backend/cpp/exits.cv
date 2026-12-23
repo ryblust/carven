@@ -1,0 +1,301 @@
+import .spelling using { indent, return_keyword }
+import backend.lowering.delivery using { BodyExit, direct_return_scope }
+import semantic.program.model using CatchID;
+
+// A protected destination retains its live receiver's lexical stack index.
+enum FailureDestination {
+    Function,
+    Protected(usize),
+}
+
+// A protected scope always stores a synchronous payload. An escaping
+// asynchronous failure must instead initialize the task completion.
+const fn accepts_box(destination: FailureDestination, asynchronous: bool) -> bool =>
+    match destination {
+        .Protected(_) => true,
+        .Function => !asynchronous,
+    };
+
+private struct FailureReceiver {
+    storage: usize,
+    used: bool,
+    child_scopes: usize,
+}
+
+private enum LoopTarget {
+    Native(usize),
+    Stepped(usize, usize),
+    Expanded(usize, usize, usize),
+}
+
+private struct ActiveCatch {
+    id: CatchID,
+    subject: usize,
+}
+
+// The active exit targets capture which child scopes each transfer must close.
+class ScopeExits {
+    receivers: Vector<FailureReceiver>,
+    propagation: Vector<FailureDestination>,
+    catches: Vector<ActiveCatch>,
+    loops: Vector<LoopTarget>,
+    child_scopes: Vector<usize>,
+    result_used: bool,
+    stop_observed: bool,
+
+    const fn new() -> ScopeExits => { ... };
+
+    const fn reset(&self) {
+        self.child_scopes.clear();
+        self.receivers.clear();
+        self.propagation.clear();
+        self.catches.clear();
+        self.result_used = false;
+        self.stop_observed = false;
+    }
+
+    const fn used_result(self) -> bool => self.result_used;
+
+    const fn allows_direct_return(self) -> bool =>
+        direct_return_scope({
+            has_receiver: !self.receivers.is_empty(),
+            in_catch: !self.catches.is_empty(),
+            has_children: !self.child_scopes.is_empty(),
+        });
+
+    const fn child_depth(self) -> usize => self.child_scopes.length();
+
+    const fn enter_children(&self, scope: usize) {
+        self.child_scopes.push(scope);
+    }
+
+    const fn current_child_scope(self) -> usize {
+        assert(!self.child_scopes.is_empty(), "child startup has a lexical owner scope");
+        return self.child_scopes.last();
+    }
+
+    const fn enter_receiver(&self, storage: usize) {
+        self.receivers.push({
+            storage: storage,
+            child_scopes: self.child_scopes.length(),
+            ...
+        });
+    }
+
+    const fn leave_receiver(&self) -> bool => self.receivers.pop().used;
+
+    const fn propagate_to_current(&self) {
+        self.propagation.push(self.failure_destination());
+    }
+
+    const fn propagate_to_function(&self) {
+        self.propagation.push(.Function);
+    }
+
+    const fn leave_propagation(&self) {
+        self.propagation.pop();
+    }
+
+    const fn propagation_target(self) -> FailureDestination {
+        assert(!self.propagation.is_empty(), "pending failures have a checked propagation site");
+        return self.propagation.last();
+    }
+
+    const fn enter_catch(&self, id: CatchID, subject: usize) {
+        self.catches.push({
+            id: id,
+            subject: subject
+        });
+    }
+
+    const fn leave_catch(&self) {
+        self.catches.pop();
+    }
+
+    const fn write_rethrow(&self, &text: String, asynchronous: bool, id: CatchID, depth: usize) {
+        var index = self.catches.length();
+        while index != 0 {
+            index -= 1;
+            if self.catches[index].id.index == id.index => break;
+        }
+        assert(index < self.catches.length(), "rethrow must have a checked catch identity");
+        self.failure(&text, asynchronous, f"*cv_caught{self.catches[index].subject}", depth);
+    }
+
+    const fn enter_loop(&self) {
+        self.loops.push(.Native(self.child_scopes.length()));
+    }
+
+    const fn enter_stepped_loop(&self, next: usize) {
+        self.loops.push(.Stepped(next, self.child_scopes.length()));
+    }
+
+    const fn enter_expanded_loop(&self, end: usize, next: usize) {
+        self.loops.push(.Expanded(end, next, self.child_scopes.length()));
+    }
+
+    const fn leave_loop(&self) {
+        self.loops.pop();
+    }
+
+    const fn transfer_loop(self, &text: String, continued: bool, depth: usize) {
+        assert(!self.loops.is_empty(), "loop transfers have a containing loop");
+        let target = self.loops.last();
+        let retained = match target {
+            .Native(scopes) | .Stepped(_, scopes) | .Expanded(_, _, scopes) => scopes,
+        };
+        self.close_children(&text, retained, false, depth);
+        indent(&text, depth);
+        match target {
+            .Native(_) if continued => text.append("continue;\n"),
+            .Stepped(next, _) | .Expanded(_, next, _) if continued =>
+                text.append_format(f"goto cv_loop_next{next};\n"),
+            .Expanded(end, _, _) => text.append_format(f"goto cv_loop_end{end};\n"),
+            _ => text.append("break;\n"),
+        }
+    }
+
+    const fn emit_result(&self, &text: String, expression: str) {
+        self.result_used = true;
+        text.append(expression);
+    }
+
+    const fn close_children(
+        self,
+        &text: String,
+        retained: usize,
+        request_cancel: bool,
+        depth: usize
+    ) {
+        var index = self.child_scopes.length();
+        while index > retained {
+            index -= 1;
+            indent(&text, depth);
+            let scope = self.child_scopes[index];
+            text.append_format(
+                f"co_await cv_children{scope}.close(::carven::runtime::execution::ClosingPolicy::"
+            );
+            text.append(if request_cancel { "RequestCancelAndClose" } else { "CloseOnly" });
+            text.append(");\n");
+        }
+    }
+
+    const fn restore_child_scopes(&self, retained: usize) => self.child_scopes.truncate(retained);
+
+    const fn observed_stop(self) -> bool => self.stop_observed;
+
+    const fn observe_cancellation(&self, &text: String, temporary: usize, depth: usize) {
+        indent(&text, depth);
+        text.append_format(f"if (t{temporary}.is_cancelled()) {{\n");
+        self.close_children(&text, 0, true, depth + 1);
+        indent(&text, depth + 1);
+        self.emit_result(&text, "co_return cv_result::cancelled();\n");
+        indent(&text, depth);
+        text.append("}\n");
+    }
+
+    const fn observe_stop(&self, &text: String, exit: BodyExit, depth: usize) {
+        self.stop_observed = true;
+        indent(&text, depth);
+        text.append("if (::carven::runtime::execution::stop_requested(cv_stop_domain)) {\n");
+        self.stopped(&text, true, exit, depth + 1);
+        indent(&text, depth);
+        text.append("}\n");
+    }
+
+    const fn stopped(
+        &self,
+        &text: String,
+        asynchronous: bool,
+        exit: BodyExit,
+        depth: usize
+    ) -> void {
+        self.close_children(&text, 0, true, depth);
+        indent(&text, depth);
+        match exit {
+            .Test if !asynchronous => {
+                text.append("return;\n");
+                return;
+            },
+            .Test => {},
+            .Function(stops) => assert(
+                stops || asynchronous,
+                "the callable contract carries every test stop"
+            ),
+        }
+        return_keyword(&text, asynchronous);
+        self.emit_result(&text, "cv_result::stopped();\n");
+    }
+
+    const fn failure_destination(self) -> FailureDestination =>
+        if self.receivers.is_empty() { .Function } else { .Protected(self.receivers.length() - 1) };
+
+    const fn begin_failure(
+        &self,
+        &text: String,
+        asynchronous: bool,
+        destination: FailureDestination,
+        depth: usize
+    ) -> void {
+        indent(&text, depth);
+        match destination {
+            .Function => {
+                if !self.child_scopes.is_empty() {
+                    self.emit_result(&text, "{ auto cv_pending_failure = cv_result::failure(");
+                } else {
+                    return_keyword(&text, asynchronous);
+                    self.emit_result(&text, "cv_result::failure(");
+                }
+            },
+            .Protected(receiver) => {
+                self.receivers[receiver].used = true;
+                let storage = self.receivers[receiver].storage;
+                text.append_format(f"cv_failure{storage}.emplace(");
+            },
+        }
+    }
+
+    const fn end_failure(
+        self,
+        &text: String,
+        destination: FailureDestination,
+        depth: usize
+    ) -> void {
+        match destination {
+            .Function => {
+                text.append(");\n");
+                if !self.child_scopes.is_empty() {
+                    self.close_children(&text, 0, true, depth + 1);
+                    indent(&text, depth + 1);
+                    text.append("co_return ::std::move(cv_pending_failure);\n");
+                    indent(&text, depth);
+                    text.append("}\n");
+                }
+            },
+            .Protected(receiver) => {
+                text.append(");\n");
+                let selected = self.receivers[receiver];
+                self.close_children(&text, selected.child_scopes, true, depth);
+                indent(&text, depth);
+                text.append_format(f"goto cv_failure_at{selected.storage};\n");
+            },
+        }
+    }
+
+    const fn deliver_failure(
+        &self,
+        &text: String,
+        asynchronous: bool,
+        destination: FailureDestination,
+        value: str,
+        depth: usize
+    ) -> void {
+        self.begin_failure(&text, asynchronous, destination, depth);
+        text.append(value);
+        self.end_failure(&text, destination, depth);
+    }
+
+    const fn failure(&self, &text: String, asynchronous: bool, value: str, depth: usize) -> void {
+        self.deliver_failure(&text, asynchronous, self.failure_destination(), value, depth);
+    }
+}

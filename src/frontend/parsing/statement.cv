@@ -1,0 +1,510 @@
+import .control using { control_expression, starts_control }
+import .expression using { expression, prefix }
+import .recovery using { ParseCheckpoint, checkpoint, recover_statement_error, rewind }
+import .state using {
+    ParserState,
+    accept,
+    append_binding_target,
+    append_expression,
+    current,
+    expect,
+    follows_completion_name,
+    operation,
+    source_stage,
+    spelling,
+    starts_test,
+    take_operation,
+    update
+}
+import .tree using {
+    BindingKind,
+    BindingTargetID,
+    CForForm,
+    ConstBlock,
+    ExprID,
+    OptionalExpr,
+    ParameterAccess,
+    Statement,
+    StatementKind,
+    TestName,
+    TypeAnnotation,
+}
+import .type using read_type;
+import frontend.lexing.token using { Token, TokenKind }
+import frontend.lexing.text using decode_text;
+import source.text using { CompileError, byte_span, compile_error }
+import std::collections using Lookup;
+
+private const fn assignment(kind: TokenKind) -> bool =>
+    match kind {
+        .Equal
+            | .PlusEqual
+            | .MinusEqual
+            | .StarEqual
+            | .SlashEqual
+            | .PercentEqual
+            | .ShiftLeftEqual
+            | .ShiftRightEqual
+            | .AmpersandEqual
+            | .PipeEqual
+            | .CaretEqual => true,
+        _ => false,
+    };
+
+private const fn update_action(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    allow_construct: bool
+) -> Statement throw CompileError {
+    let operation = current(tokens, state);
+    state.position += 1;
+    let target = prefix(bytes, tokens, &state, allow_construct)?;
+    let end = tokens[state.position - 1];
+    return {
+        kind: .Update(target, operation.kind),
+        span: {
+            start: operation.span.start,
+            end: end.span.end
+        },
+    };
+}
+
+const fn starts_transfer(kind: TokenKind) -> bool =>
+    match kind {
+        .Return | .Throw | .Rethrow | .Break | .Continue => true,
+        _ => false,
+    };
+
+// A completed expression may extend past the cursor through other arguments
+// and closing delimiters. Only the completion parse has an empty identifier.
+private const fn statement_end(
+    tokens: [Token],
+    &state: ParserState,
+    start: usize,
+    header: bool,
+    message: str
+) -> Token throw CompileError {
+    let next = current(tokens, state);
+    if !header && state.recovering && next.kind != .Semicolon {
+        let boundary = match next.kind {
+            .RightBrace | .End | .Let | .Var | .Const | .Return | .Throw | .While | .For => true,
+            .Identifier => tokens[state.position + 1].kind == .LeftParen,
+            _ => false,
+        };
+        if boundary {
+            var i = state.position;
+            while i > 0 {
+                --i;
+                let token = tokens[i];
+                if start > token.span.start as usize => break;
+                if token.kind == .Identifier && token.span.start == token.span.end {
+                    let end = tokens[state.position - 1].span.end as usize;
+                    return {
+                        kind: .Semicolon,
+                        span: byte_span(end, end)
+                    };
+                }
+            }
+        }
+    }
+    return expect(tokens, &state, .Semicolon, message)?;
+}
+
+const fn transfer_statement(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    semicolon: bool
+) -> Statement throw CompileError {
+    let token = current(tokens, state);
+    state.position += 1;
+    let bare = if semicolon {
+        current(tokens, state).kind == .Semicolon
+    } else {
+        current(tokens, state).kind == .Comma || current(tokens, state).kind == .RightBrace
+    };
+    let kind = if token.kind == .Return {
+        if bare {
+            StatementKind::ReturnVoid
+        } else {
+            StatementKind::Return(expression(bytes, tokens, &state, true)?)
+        }
+    } else if token.kind == .Throw {
+        StatementKind::Throw(expression(bytes, tokens, &state, true)?)
+    } else if token.kind == .Break {
+        StatementKind::Break
+    } else if token.kind == .Continue {
+        StatementKind::Continue
+    } else {
+        StatementKind::Rethrow
+    };
+    if semicolon => statement_end(
+        tokens,
+        &state,
+        token.span.start as usize,
+        false,
+        "expected ';' after control transfer"
+    )?;
+    return {
+        kind: &&kind,
+        span: byte_span(token.span.start as usize, tokens[state.position - 1].span.end as usize)
+    };
+}
+
+private const fn expression_action(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    value: ExprID,
+    start: usize,
+    allow_construct: bool
+) -> Statement throw CompileError {
+    let selected = operation(tokens, state);
+    let kind = if assignment(selected.kind) {
+        take_operation(tokens, &state, selected);
+        let right = expression(bytes, tokens, &state, allow_construct)?;
+        StatementKind::Assign(value, selected.kind, right)
+    } else {
+        StatementKind::Expression(value)
+    };
+    return {
+        kind: &&kind,
+        span: byte_span(start, tokens[state.position - 1].span.end as usize)
+    };
+}
+
+const fn expression_statement(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    value: ExprID,
+    start: usize,
+    header: bool
+) -> Statement throw CompileError {
+    var action = expression_action(bytes, tokens, &state, value, start, true)?;
+    let message = match action.kind {
+        .Assign(_, _, _) => "expected ';' after assignment",
+        _ => "expected ';' after expression",
+    };
+    let end = statement_end(tokens, &state, start, header, message)?;
+    action.span.end = end.span.end;
+    return action;
+}
+
+struct RangeHeader {
+    access: ParameterAccess,
+    target: BindingTargetID,
+    annotation: TypeAnnotation,
+}
+
+const fn range_header(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> Lookup<RangeHeader> throw CompileError {
+    let access = if accept(tokens, &state, .Ampersand) { ParameterAccess::Write } else { .Read };
+    let target = binding_target(bytes, tokens, &state)?;
+    var annotation = TypeAnnotation::Inferred;
+    if accept(tokens, &state, .Colon) => annotation = .Explicit(read_type(bytes, tokens, &state)?);
+    if !accept(tokens, &state, .In) => return .Missing;
+    return .Found({ access, target, annotation });
+}
+
+private const fn c_for_form(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> CForForm throw CompileError {
+    var initializer: Vector<Statement> = [];
+    if !accept(tokens, &state, .Semicolon) {
+        let token = current(tokens, state);
+        let action = if binding_start(token.kind) {
+            binding_statement(bytes, tokens, &state, true)?
+        } else {
+            let start = token.span.start as usize;
+            let value = expression(bytes, tokens, &state, true)?;
+            expression_statement(bytes, tokens, &state, value, start, true)?
+        };
+        initializer.push(&&action);
+    }
+    if current(tokens, state).kind == .Semicolon => throw compile_error(
+        current(tokens, state).span,
+        "C-style for requires a condition; write a loop without one as 'while { }'"
+    );
+    let condition = expression(bytes, tokens, &state, true)?;
+    expect(tokens, &state, .Semicolon, "expected second ';' in C-style for header")?;
+    var steps: Vector<Statement> = [];
+    if current(tokens, state).kind != .LeftBrace {
+        while {
+            let token = current(tokens, state);
+            let action = if update(token.kind) {
+                update_action(bytes, tokens, &state, false)?
+            } else {
+                let value = expression(bytes, tokens, &state, false)?;
+                expression_action(bytes, tokens, &state, value, token.span.start as usize, false)?
+            };
+            steps.push(&&action);
+            if !accept(tokens, &state, .Comma) => break;
+            if current(tokens, state).kind == .LeftBrace =>
+                throw compile_error(current(tokens, state).span, "expected for step after ','");
+        }
+    }
+    let body = block(bytes, tokens, &state)?;
+    return {
+        initializer: &&initializer,
+        condition: condition,
+        steps: &&steps,
+        body: &&body
+    };
+}
+
+private const fn for_kind(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> StatementKind throw CompileError {
+    let start = current(tokens, state).span;
+    let stage = source_stage(tokens, &state);
+    expect(tokens, &state, .For, "expected 'for'")?;
+    let saved = checkpoint(state);
+    let header = try {
+        range_header(bytes, tokens, &state)?
+    } catch {
+        CompileError(_) => Lookup<RangeHeader>::Missing,
+    };
+    match header {
+        .Found(range) => {
+            let iterable = expression(bytes, tokens, &state, false)?;
+            let body = block(bytes, tokens, &state)?;
+            return .For({
+                stage: stage,
+                access: range.access,
+                target: range.target,
+                value_type: range.annotation,
+                iterable: iterable,
+                body: &&body,
+            });
+        },
+        .Missing => {},
+    }
+    rewind(&state, saved);
+    if stage == .Static => throw compile_error(start, "'const for' requires a range header");
+    return .CFor(c_for_form(bytes, tokens, &state)?);
+}
+
+const fn binding_target(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> BindingTargetID throw CompileError {
+    let token = current(tokens, state);
+    if state.depth >= 128 => throw compile_error(
+        token.span,
+        "binding target nesting exceeds the initial compiler limit"
+    );
+    state.depth += 1;
+    let target = match token.kind {
+        .Identifier => {
+            state.position += 1;
+            append_binding_target(&state, .Name(spelling(bytes, token.span)), token.span)
+        },
+        .LeftParen => {
+            state.position += 1;
+            var elements: Vector<BindingTargetID> = [];
+            var tuple = false;
+            if current(tokens, state).kind != .RightParen {
+                elements.push(binding_target(bytes, tokens, &state)?);
+                while accept(tokens, &state, .Comma) {
+                    tuple = true;
+                    if current(tokens, state).kind == .RightParen => break;
+                    elements.push(binding_target(bytes, tokens, &state)?);
+                }
+            }
+            let end = expect(tokens, &state, .RightParen, "expected ')' after binding target")?;
+            if elements.length() == 1 && !tuple {
+                elements[0]
+            } else {
+                append_binding_target(
+                    &state,
+                    .Tuple(&&elements),
+                    byte_span(token.span.start as usize, end.span.end as usize)
+                )
+            }
+        },
+        _ => throw compile_error(token.span, "expected a name or tuple binding target"),
+    };
+    state.depth -= 1;
+    return target;
+}
+
+const fn starts_const_block(tokens: [Token], state: ParserState) -> bool =>
+    current(tokens, state).kind == .Const
+    && (tokens[state.position + 1].kind == .LeftBrace || tokens[state.position + 1].kind == .Text);
+
+const fn const_block(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> ExprID throw CompileError {
+    let keyword = expect(tokens, &state, .Const, "expected 'const'")?;
+    let token = current(tokens, state);
+    var label = TestName::Anonymous;
+    if token.kind == .Text {
+        state.position += 1;
+        label = .Named(decode_text(bytes, token.span)?);
+    }
+    let body = block(bytes, tokens, &state)?;
+    state.const_block_count += 1;
+    return append_expression(
+        &state,
+        .ConstBlock({
+            label: &&label,
+            body: &&body
+        }),
+        {
+            start: keyword.span.start,
+            end: tokens[state.position - 1].span.end
+        }
+    );
+}
+
+const fn statement(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> Statement throw CompileError {
+    let token = current(tokens, state);
+    if starts_test(tokens, state) =>
+        throw compile_error(token.span, "test declarations are only allowed at module scope");
+    if starts_const_block(tokens, state) {
+        let value = const_block(bytes, tokens, &state)?;
+        // A local block shares the static binding preparation and discards its unit value.
+        let discard = append_binding_target(&state, .Name("_"), token.span);
+        return {
+            kind: .ConstBlock(discard, value),
+            span: state.output.expressions[value.index].span
+        };
+    }
+    if starts_control(tokens, state) {
+        let value = control_expression(bytes, tokens, &state, true)?;
+        return {
+            kind: .Control(value),
+            span: state.output.expressions[value.index].span
+        };
+    }
+    if starts_transfer(token.kind) {
+        return transfer_statement(bytes, tokens, &state, true)?;
+    }
+    if update(token.kind) {
+        var action = update_action(bytes, tokens, &state, true)?;
+        let end = expect(tokens, &state, .Semicolon, "expected ';' after update action")?;
+        action.span.end = end.span.end;
+        return action;
+    }
+    if token.kind == .For || (token.kind == .Const && tokens[state.position + 1].kind == .For) {
+        let kind = for_kind(bytes, tokens, &state)?;
+        return {
+            kind: &&kind,
+            span: byte_span(token.span.start as usize, tokens[state.position - 1].span.end as usize)
+        };
+    }
+    if binding_start(token.kind) => return binding_statement(bytes, tokens, &state, false)?;
+    if accept(tokens, &state, .While) {
+        let condition = if current(tokens, state).kind == .LeftBrace {
+            OptionalExpr::None
+        } else {
+            OptionalExpr::Value(expression(bytes, tokens, &state, false)?)
+        };
+        let body = block(bytes, tokens, &state)?;
+        return {
+            kind: .While(condition, &&body),
+            span: byte_span(token.span.start as usize, tokens[state.position - 1].span.end as usize)
+        };
+    }
+    let value = expression(bytes, tokens, &state, true)?;
+    return expression_statement(bytes, tokens, &state, value, token.span.start as usize, false)?;
+}
+
+private const fn binding_start(kind: TokenKind) -> bool =>
+    kind == .Let || kind == .Var || kind == .Const || kind == .Async;
+
+private const fn binding_statement(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    header: bool
+) -> Statement throw CompileError {
+    let token = current(tokens, state);
+    state.position += 1;
+    if token.kind == .Async => expect(tokens, &state, .Let, "expected 'let' after 'async'")?;
+    let target = binding_target(bytes, tokens, &state)?;
+    if token.kind == .Async {
+        match state.output.binding_targets[target.index].kind {
+            .Name(name) if name != "_" => {},
+            _ => throw CompileError {
+                code: .ChildNameRequired,
+                span: token.span,
+                message: "an async binding requires one child name",
+                ...
+            },
+        }
+    }
+    var annotation = TypeAnnotation::Inferred;
+    if accept(tokens, &state, .Colon) => annotation = .Explicit(read_type(bytes, tokens, &state)?);
+    let next = current(tokens, state).kind;
+    let value = if (next == .Semicolon || next == .RightBrace)
+        && follows_completion_name(tokens, state)
+    {
+        // Only the probe can end at its incomplete type. The binding visitor
+        // observes that type before it reaches this temporary initializer.
+        append_expression(&state, .Integer("0"), tokens[state.position - 1].span)
+    } else {
+        expect(tokens, &state, .Equal, "expected '=' before binding initializer")?;
+        expression(bytes, tokens, &state, true)?
+    };
+    let end = statement_end(
+        tokens,
+        &state,
+        token.span.start as usize,
+        header,
+        "expected ';' after binding"
+    )?;
+    let kind = match token.kind {
+        .Const => BindingKind::Const,
+        .Var => BindingKind::Var,
+        .Async => BindingKind::Async,
+        _ => BindingKind::Let,
+    };
+    return {
+        kind: .Bind(target, kind, annotation, value),
+        span: byte_span(token.span.start as usize, end.span.end as usize)
+    };
+}
+
+const fn block(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> Vector<Statement> throw CompileError {
+    expect(tokens, &state, .LeftBrace, "expected '{' before body")?;
+    if state.depth >= 128 => throw compile_error(
+        current(tokens, state).span,
+        "block nesting exceeds the initial compiler limit"
+    );
+    state.depth += 1;
+    var body: Vector<Statement> = [];
+    while current(tokens, state).kind != .RightBrace {
+        if current(tokens, state).kind == .End =>
+            expect(tokens, &state, .RightBrace, "expected '}' before end of source")?;
+        let saved = if state.recovering { checkpoint(state) } else { ParseCheckpoint {} };
+        try {
+            body.push(statement(bytes, tokens, &state)?);
+        } catch {
+            CompileError(error) => recover_statement_error(tokens, &state, saved, error)?,
+        }
+    }
+    state.position += 1;
+    state.depth -= 1;
+    return body;
+}

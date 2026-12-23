@@ -1,0 +1,282 @@
+import .call using source_argument;
+import .closure using { closure_arguments, materialize_closure, synthetic_parameters }
+import .context using { BodyInput, BodyState, append_value, observes_member, publish_region }
+import .expr using source_builtin;
+import .receiver using ReceiverParameter;
+import frontend.parsing.tree using { ExprID, ParameterAccess }
+import output.capture using PrintMode;
+import semantic.callable.check using FunctionCheck;
+import semantic.callable.contracts using SignatureView;
+import semantic.program.closures using closure_site;
+import semantic.program.model using {
+    CheckedOptionalValue,
+    CheckedReport,
+    ConstructionRequest,
+    ObservedArgument,
+    ObservedOwner,
+    ReportKind,
+    ValueID,
+}
+import semantic.program.standard using { FactoryParameter, factory_parameter_name }
+import semantic.type.canonical using { CallableShape, Intrinsic }
+import semantic.type.forms using { FailureRef, TypeRef }
+import semantic.type.query using {
+    ExpectedType,
+    TypeModel,
+    body_type_model,
+    callable_shape,
+    is_builtin,
+    shape,
+    simd_type_layout,
+}
+import source.text using { CompileError, Span, compile_error }
+
+struct IntrinsicSite {
+    name: Span,
+    owner: ObservedOwner,
+    parameter: FactoryParameter,
+}
+
+// Builtins have no authored declaration. Observe the types and access selected
+// by normal construction; the editor does not resolve the operation again.
+const fn observe_intrinsic(
+    input: BodyInput,
+    state: BodyState,
+    site: IntrinsicSite,
+    operation: Intrinsic,
+    slots: [ReceiverParameter],
+    arguments: [ExprID],
+    operands: [ValueID],
+    result: TypeRef
+) throw CompileError + ConstructionRequest {
+    if !observes_member(state, site.name) => return;
+    let first = match site.owner {
+        .Associated(_) => 0usize,
+        .Receiver(_, _) => 1usize,
+    };
+    var parameters: Vector<ObservedArgument> = [];
+    for index in 0..arguments.length() {
+        let operand = operands[first + index];
+        let name = if slots.is_empty() {
+            factory_parameter_name(site.parameter)
+        } else { slots[index].name };
+        parameters.push({
+            value_type: state.output.expressions[operand.index].value_type,
+            access: source_argument(input, arguments[index])?.access,
+            name: String::from_str(name)
+        });
+    }
+    var failures: Vector<TypeRef> = [];
+    // Associated checked factories append their typed failure as a hidden
+    // operand, after all authored arguments have been checked.
+    for index in first + arguments.length()..operands.length() {
+        failures.push(state.output.expressions[operands[index].index].value_type);
+    }
+    throw ConstructionRequest::Observed(
+        .Intrinsic(operation, site.owner, &&parameters, result, &&failures)
+    );
+}
+
+enum BuiltinOutput {
+    Print(PrintMode),
+    Report(ReportKind),
+}
+
+const fn require_print_arity(mode: PrintMode, count: usize, span: Span) throw CompileError {
+    if count == 0 && !mode.newline =>
+        throw compile_error(span, "printing without a newline requires an argument");
+}
+
+const fn require_printable(model: TypeModel, type: TypeRef, span: Span) throw CompileError {
+    match shape(model, type) {
+        .Builtin(.StrCharsView) => throw compile_error(span, "character views are not printable"),
+        .Builtin(_) => match simd_type_layout(model, type) {
+            .Present(_) => throw compile_error(span, "this value is not printable yet"),
+            .Absent => {},
+        },
+        .CppNamed | .CppQuery | .Pointer(_, _) | .Callable => {},
+        .Array(_, _)
+            | .Slice(_)
+            | .Vector(_)
+            | .Tuple(_)
+            | .Range(_)
+            | .Record(_, _, _)
+            | .Enum(_) => {},
+        _ => throw compile_error(span, "this value has no direct display"),
+    }
+}
+
+const fn report_condition_count(kind: ReportKind) -> usize =>
+    if kind == .Fail { 0usize } else { 1usize };
+
+const fn require_report_arity(kind: ReportKind, count: usize, span: Span) throw CompileError {
+    let required = report_condition_count(kind);
+    if count < required || count > required + 1 =>
+        throw compile_error(span, "report argument count does not match its contract");
+}
+
+const fn require_report_type(
+    model: TypeModel,
+    type: TypeRef,
+    condition: bool,
+    span: Span
+) throw CompileError {
+    if condition {
+        if !is_builtin(model, type, .Bool) =>
+            throw compile_error(span, "report conditions require bool");
+    } else {
+        if !is_builtin(model, type, .Str) && !is_builtin(model, type, .String) =>
+            throw compile_error(span, "report messages require str or String");
+    }
+}
+
+const fn emit_report(
+    input: BodyInput,
+    &&report: CheckedReport,
+    span: Span,
+    &state: BodyState
+) -> ValueID {
+    if report.kind == .Require || report.kind == .Fail => state.direct_stop = true;
+    return append_value(&state, .Report(&&report), source_builtin(input.catalog, .Void), span, {});
+}
+
+private const fn require_contract(
+    input: BodyInput,
+    operation: BuiltinOutput,
+    expected: ExpectedType,
+    span: Span
+) -> CallableShape<TypeRef, FailureRef> throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    match expected {
+        .Type(type) => {
+            match callable_shape(model, type)? {
+                .Found(signature) => {
+                    if !is_builtin(model, signature.result, .Void) => throw compile_error(
+                        span,
+                        "printing and reporting callable views require a void result"
+                    );
+                    match operation {
+                        .Print(mode) => require_print_arity(
+                            mode,
+                            signature.parameters.length(),
+                            span
+                        )?,
+                        .Report(kind) => require_report_arity(
+                            kind,
+                            signature.parameters.length(),
+                            span
+                        )?,
+                    }
+                    for index in 0..signature.parameters.length() {
+                        let parameter = signature.parameters[index];
+                        if parameter.access != .Read || parameter.stage != .Runtime =>
+                            throw compile_error(
+                                span,
+                                "printing and reporting callable views require runtime Read parameters"
+                            );
+                        match operation {
+                            .Print(_) => require_printable(model, parameter.value_type, span)?,
+                            .Report(kind) => require_report_type(
+                                model,
+                                parameter.value_type,
+                                index < report_condition_count(kind),
+                                span
+                            )?,
+                        }
+                    }
+                    return signature;
+                },
+                .Missing => {},
+            }
+        },
+        .Infer => {},
+    }
+    throw compile_error(
+        span,
+        "printing and reporting builtin values require an expected callable signature"
+    );
+}
+
+const fn output_reference(
+    input: BodyInput,
+    site: ExprID,
+    operation: BuiltinOutput,
+    expected: ExpectedType,
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let (owners, arguments) = closure_arguments(input);
+    let source = match closure_site(input.catalog, input.module, site) {
+        .Found(source) => source,
+        .Missing => {
+            let signature = require_contract(input, operation, expected, span)?;
+            throw ConstructionRequest::Closure({
+                module: input.module,
+                site: site,
+                span: span,
+                lexical: input.lexical,
+                owners: &&owners,
+                arguments: &&arguments,
+                parameters: (&&signature).parameters,
+                result: source_builtin(input.catalog, .Void),
+                failure_explicit: true,
+                ...
+            });
+        },
+    };
+    return materialize_closure(input, source, arguments, [], span, &state)?;
+}
+
+const fn inspect_output(
+    input: BodyInput,
+    signature: SignatureView<TypeRef, FailureRef>,
+    operation: BuiltinOutput,
+    span: Span,
+    &state: BodyState
+) -> FunctionCheck {
+    let operands = synthetic_parameters(signature, span, &state);
+    let value = match operation {
+        .Print(mode) => append_value(&state, .Print(operands, mode), signature.result, span, {}),
+        .Report(kind) => {
+            let required = report_condition_count(kind);
+            emit_report(
+                input,
+                {
+                    kind: kind,
+                    condition: if required == 0 { .Absent } else { .Present(operands[0]) },
+                    message: if operands.length() > required { .Present(
+                            operands[required]
+                        ) } else { .Absent },
+                    operation: span,
+                    ...
+                },
+                span,
+                &state
+            )
+        },
+    };
+    let exits = state.output.expressions[value.index].exits;
+    state.output.region = publish_region(
+        &state,
+        {
+            statements: [
+                {
+                    kind: .Expression(value),
+                    span: span,
+                    exits: exits
+                }
+            ],
+            result: .Absent,
+            exits: exits,
+            ...
+        }
+    );
+    return {
+        summary: {
+            direct_stop: state.direct_stop,
+            ...
+        },
+        implementation: .Source,
+        result: signature.result,
+    };
+}

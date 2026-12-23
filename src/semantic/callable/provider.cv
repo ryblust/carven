@@ -1,0 +1,146 @@
+import .carrier using { CarrierNames, carrier_names, native_carrier_name }
+import .contracts using function_contract;
+import semantic.program.model using {
+    CallableHead,
+    CheckedFunction,
+    CheckedProgramView,
+    Declaration,
+    DeclID,
+    FunctionID
+}
+import semantic.type.canonical using { Type, TypeID, integer_info, is_c_string_name }
+import std::collections using Lookup;
+
+struct Provider {
+    function: FunctionID,
+    definition: DeclID,
+    source: usize,
+    name: String,
+    signature: String,
+}
+
+private const fn provider_type_name(types: [Type], type: TypeID, unit: bool) -> str =>
+    match types[type.index].kind {
+        .Builtin(.Void) if unit => "void",
+        .Builtin(.Bool) => "bool",
+        .Builtin(.String) => "String",
+        .Vector(element) => match types[element.index].kind {
+            .Builtin(.U8) => "Vector<u8>",
+            _ => "",
+        },
+        .Builtin(kind) => integer_info(kind).name,
+        _ => "",
+    };
+
+const fn provider_failure_visible(declaration: Declaration, source: usize) -> bool {
+    if declaration.visibility == .Export => return true;
+    return match (declaration.scope, declaration.origin) {
+        (.Module, .Source(origin)) => origin.source == source,
+        _ => false,
+    };
+}
+
+private const fn record_identity(names: CarrierNames, source: usize, type: TypeID) -> String {
+    var index = 0usize;
+    match names.types[type.index].kind {
+        .Record(value) => { index = value; },
+        _ => return {},
+    }
+    let record = names.records[index];
+    let declaration = names.declarations[record.declaration.index];
+    if record.kind != .Struct
+        || !provider_failure_visible(declaration, source)
+        || record.fields.length() >= 4096
+        || !names.parameters[record.declaration.index].is_empty() =>
+        return {};
+    var signature = f"{declaration.module}.{declaration.name}";
+    signature.append("{struct:");
+    for field in record.fields {
+        let type_name = provider_type_name(names.types, field.value_type, false);
+        if type_name.is_empty() || type_name == "Vector<u8>" => return {};
+        signature.append_format(f"{field.name}:{type_name};");
+    }
+    signature.push('}');
+    return signature;
+}
+
+private const fn value_identity(
+    names: CarrierNames,
+    source: usize,
+    type: TypeID,
+    result: bool
+) -> String {
+    match names.types[type.index].kind {
+        .CppNamed(native) if !is_c_string_name(native) => {
+            let identity = native_carrier_name(native, names);
+            if !identity.is_empty() => return f"native{{{identity}}}";
+            return {};
+        },
+        .Record(_) if result => return record_identity(names, source, type),
+        _ => return provider_type_name(names.types, type, result),
+    }
+}
+
+// Providers compare the checked value and access contract before activation.
+const fn project_provider(
+    callables: [CallableHead<TypeID, TypeID>],
+    names: CarrierNames,
+    functions: [CheckedFunction],
+    id: FunctionID
+) -> Lookup<Provider> {
+    var definition = DeclID {};
+    match functions[id.index].body {
+        .Native(native) => {
+            match native.link {
+                .Provider(owner) => { definition = owner; },
+                .Symbol => return .Missing,
+            }
+        },
+        _ => return .Missing,
+    }
+    let declaration = names.declarations[definition.index];
+    match declaration.scope {
+        .Module => {},
+        _ => return .Missing,
+    }
+    var source = 0usize;
+    match declaration.origin {
+        .Source(location) => { source = location.source; },
+        .Provided => return .Missing,
+    }
+    let contract = function_contract(callables, functions[id.index]);
+    if contract.failures.length() > 1
+        || contract.parameters.length() != functions[id.index].parameters.length() =>
+        return .Missing;
+    let result = value_identity(names, source, contract.result, true);
+    if result.is_empty() => return .Missing;
+    var signature: String = if contract.asynchronous { "async fn(" } else { "fn(" };
+    for index in 0..contract.parameters.length() {
+        let parameter = contract.parameters[index];
+        if parameter.stage != .Runtime || parameter.access == .Write => return .Missing;
+        let name = value_identity(names, source, parameter.value_type, false);
+        if name.is_empty() => return .Missing;
+        if index != 0 => signature.push(',');
+        if parameter.access == .Take => signature.append("&&");
+        signature.append(name);
+    }
+    signature.append(")->");
+    signature.append(result);
+    signature.append(";throw(");
+    for failure in contract.failures {
+        let identity = record_identity(names, source, failure);
+        if identity.is_empty() => return .Missing;
+        signature.append(identity);
+    }
+    signature.push(')');
+    return .Found({
+        function: id,
+        definition: definition,
+        source: source,
+        name: f"{declaration.module}.{declaration.name}",
+        signature: &&signature
+    });
+}
+
+const fn provider_contract(program: CheckedProgramView, id: FunctionID) -> Lookup<Provider> =>
+    project_provider(program.callables, carrier_names(program), program.functions, id);

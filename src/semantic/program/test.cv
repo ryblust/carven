@@ -1,0 +1,58 @@
+import .catalog using CatalogView;
+import .model using { BodyEnvironment, ConstructionRequest, StaticValues }
+import frontend.parsing.tree using Test;
+import semantic.body.context using { BodyInput, BodyState, SyntaxView, publish_region }
+import semantic.body.stmt using check_block;
+import source.text using { CompileError, compile_error }
+import std::collections using HashSet;
+
+struct TestInput {
+    syntax: SyntaxView,
+    tests: [Test],
+    source: usize,
+    declaration: usize,
+    environment: BodyEnvironment,
+    values: StaticValues,
+}
+
+const fn validate_test_names(tests: [Test]) throw CompileError {
+    var names = HashSet<String>::new();
+    for declared in tests {
+        match declared.name {
+            .Anonymous => {},
+            .Named(name) => {
+                if name == "main" =>
+                    throw compile_error(declared.span, "a test cannot be named 'main'");
+                let key = name;
+                if !names.insert(&&key) =>
+                    throw compile_error(declared.span, "duplicate test name");
+            },
+        }
+    }
+}
+
+// Test bodies own their checked operations without entering the callable table.
+const fn inspect_test(
+    catalog: CatalogView,
+    input: TestInput,
+    &state: BodyState
+) throw CompileError + ConstructionRequest {
+    let body_input = BodyInput {
+        syntax: input.syntax,
+        catalog: catalog,
+        module: input.source,
+        lexical: .Module,
+        environment: input.environment,
+        values: input.values,
+        expansion: [],
+        purpose: .Value,
+        return_target: .Test(input.tests[input.declaration].stage),
+        await_allowed: input.tests[input.declaration].asynchronous
+            || input.tests[input.declaration].stage == .Static,
+        failures: [],
+        enclosing: {},
+    };
+    let checked = check_block(body_input, input.tests[input.declaration].body, &state)?;
+    let region = (&&checked).region;
+    state.output.region = publish_region(&state, &&region);
+}

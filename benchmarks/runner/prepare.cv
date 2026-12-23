@@ -1,0 +1,583 @@
+import .options using { ProductOptions, product_cases, search_cases, searches, selected }
+import .process using { Digests, capture, command, optional_tool }
+import .support using { BenchmarkError, executable, native_driver }
+import compiler.workspace using copy_tree;
+import std::compiler.installation using { ToolchainLayoutError, root }
+import std::fs using {
+    FileError,
+    canonical,
+    copy_file_if_different,
+    create_directories,
+    create_directory_new,
+    join,
+    parent,
+    status,
+}
+import std::json using { encode, JSONValue, JSONValueError }
+import std::process using operating_system;
+
+struct PreparedBuild {
+    work: String,
+    root: String,
+    bin: String,
+    logs: String,
+    cpp: String,
+    sdk: String,
+    options: ProductOptions,
+    commands: JSONValue,
+    binaries: JSONValue,
+}
+
+private const flags: [str] = [
+    "-O3",
+    "-DNDEBUG",
+    "-fno-lto",
+    "-fno-rtti",
+    "-fvisibility=hidden",
+    "-fvisibility-inlines-hidden",
+    "-Wall",
+    "-Wextra",
+];
+
+private fn execute(
+    &build: PreparedBuild,
+    label: str,
+    program: str,
+    args: [String],
+    environment: [String]
+) throw FileError + BenchmarkError + JSONValueError {
+    var argv: Vector<String> = [];
+    if !environment.is_empty() {
+        argv.push(executable("env")?);
+        argv.append(environment);
+    }
+    argv.push(program);
+    argv.append(args);
+    build.commands.set(label, encode(argv)?)?;
+    command(argv[0], argv.slice(1, argv.length()), build.root, join(build.logs, f"{label}.log"))?;
+}
+
+private fn cpp(
+    &build: PreparedBuild,
+    label: str,
+    standard: str,
+    arguments: [String]
+) throw FileError + BenchmarkError + JSONValueError {
+    var args: Vector<String> = [standard];
+    for flag in flags {
+        args.push(flag);
+    }
+    args.append(arguments);
+    let compiler = build.cpp;
+    execute(&build, label, compiler, args, [])?;
+}
+
+private fn add(
+    &build: PreparedBuild,
+    digests: Digests,
+    label: str,
+    argv: [String],
+    cases: [str]
+) throw FileError + BenchmarkError + JSONValueError {
+    if !build.binaries.has(cases[0])? {
+        var found = false;
+        for name in cases {
+            if build.options.cases.contains(name) => found = true;
+        }
+        if !found => return;
+    }
+    var inputs = JSONValue::object();
+    for path in argv {
+        inputs.set(path, JSONValue::string(digests.sha(path)?))?;
+    }
+    var provider = JSONValue::object();
+    provider.set("argv", encode(argv)?)?;
+    provider.set("inputs", &&inputs)?;
+    for name in cases {
+        if !build.options.cases.contains(name) => continue;
+        var case_providers = build.binaries.get(name)?;
+        let selected_provider = provider;
+        case_providers.set(label, &&selected_provider)?;
+        build.binaries.set(name, &&case_providers)?;
+    }
+}
+
+private fn add_scans(
+    &build: PreparedBuild,
+    digests: Digests,
+    architecture: str,
+    rust: str,
+    swift: str
+) throw FileError + BenchmarkError + JSONValueError {
+    let support = join(build.root, "runner");
+    let scan = join(build.root, "simd/cpp/scan.cpp");
+    let control = join(build.root, "control/cpp/kernel.cpp");
+    let driver = join(build.bin, "scan-main.o");
+    cpp(
+        &build,
+        "scan-main",
+        "-std=c++20",
+        [
+            "-fno-exceptions",
+            "-I",
+            support,
+            join(build.root, "simd/cpp/main.cpp"),
+            "-c",
+            "-o",
+            driver,
+        ]
+    )?;
+    let binary = join(build.bin, "scan-cpp");
+    cpp(
+        &build,
+        "scan-cpp",
+        "-std=c++20",
+        ["-fno-exceptions", scan, control, driver, "-o", binary]
+    )?;
+    add(&build, digests, "cpp", [binary], all_scan_cases())?;
+
+    if selected(build.options.cases, "simd")
+        && (architecture == "arm64" || architecture == "aarch64")
+    {
+        let neon = join(build.bin, "scan-cpp-neon");
+        cpp(
+            &build,
+            "scan-cpp-neon",
+            "-std=c++20",
+            ["-fno-exceptions", "-DPRODUCTS_NEON", scan, control, driver, "-o", neon,]
+        )?;
+        add(&build, digests, "cpp-neon", [neon], ["count_digits_33", "count_digits_65536"])?;
+    }
+    if !rust.is_empty() {
+        let object = join(build.bin, "scan-rust.o");
+        let source = join(build.root, "simd/rust/scan.rs");
+        let native = join(build.bin, "scan-rust");
+        execute(
+            &build,
+            "scan-rust-object",
+            rust,
+            [
+                "--edition=2024",
+                "--crate-type=lib",
+                "--emit=obj",
+                "-Copt-level=3",
+                "-Cpanic=abort",
+                source,
+                "-o",
+                object,
+            ],
+            []
+        )?;
+        let linker = build.cpp;
+        execute(&build, "scan-rust-link", linker, ["-fno-lto", driver, object, "-o", native], [])?;
+        add(&build, digests, "rust", [native], all_scan_cases())?;
+    }
+    if !swift.is_empty() {
+        let native = join(build.bin, "scan-swift");
+        execute(
+            &build,
+            "scan-swift",
+            swift,
+            [
+                "-O",
+                "-whole-module-optimization",
+                "-parse-as-library",
+                "-module-cache-path",
+                join(build.work, "swift-module-cache"),
+                join(build.root, "simd/swift/Scan.swift"),
+                join(build.root, "control/swift/Tags.swift"),
+                driver,
+                "-Xlinker",
+                "-lc++",
+                "-o",
+                native,
+            ],
+            []
+        )?;
+        add(&build, digests, "swift", [native], all_scan_cases())?;
+    }
+}
+
+private const fn all_scan_cases() -> [str] => product_cases("runtime").slice(0, 4);
+
+private fn cargo_configurations(
+    home: str,
+    directory: str,
+    digests: Digests
+) -> JSONValue throw FileError + BenchmarkError + JSONValueError {
+    var directories: Vector<String> = [home];
+    var ancestor: String = directory;
+    while !ancestor.is_empty() {
+        directories.push(join(ancestor, ".cargo"));
+        let outer = parent(ancestor);
+        if outer == ancestor => break;
+        ancestor = outer;
+    }
+    var configs = JSONValue::object();
+    for folder in directories {
+        for name in ["config", "config.toml"] {
+            let file = join(folder, name);
+            if status(file)? == .File => configs.set(file, JSONValue::string(digests.sha(file)?))?;
+        }
+    }
+    return configs;
+}
+
+private fn add_async(
+    &build: PreparedBuild,
+    &dependencies: JSONValue,
+    digests: Digests,
+    rust: str
+) throw FileError + BenchmarkError + JSONValueError {
+    let support = join(build.root, "runner");
+    let source = join(build.root, "async/cpp/async.cpp");
+    let binary = join(build.bin, "async-cpp");
+    let sdk = build.sdk;
+    cpp(
+        &build,
+        "async-cpp",
+        "-std=c++20",
+        ["-fno-exceptions", "-I", sdk, "-I", support, source, "-o", binary,]
+    )?;
+    add(&build, digests, "cpp-runtime", [binary], product_cases("async"))?;
+
+    if !build.options.cargo_cache.is_empty() {
+        let cargo = executable(build.options.cargo)?;
+        let cargo_home = canonical(build.options.cargo_cache)?;
+        if status(join(cargo_home, "registry"))? != .Directory =>
+            throw BenchmarkError::Failed("--cargo-cache must contain an offline registry");
+        let configs = cargo_configurations(cargo_home, build.root, digests)?;
+        let target = join(build.work, "cargo-target");
+        let sources = join(build.root, "async/rust/tokio");
+        execute(
+            &build,
+            "tokio",
+            cargo,
+            [
+                "build",
+                "--manifest-path",
+                join(sources, "Cargo.toml"),
+                "--target-dir",
+                target,
+                "--offline",
+                "--locked",
+                "--release",
+            ],
+            [f"CARGO_HOME={cargo_home}", f"CARGO_BUILD_BUILD_DIR={target}", f"RUSTC={rust}"]
+        )?;
+        let suffix = if operating_system() == .Windows { ".exe" } else { "" };
+        add(
+            &build,
+            digests,
+            "tokio",
+            [join(target, f"release/carven-async-rust-benchmark{suffix}")],
+            product_cases("async")
+        )?;
+        var identity = JSONValue::object();
+        identity.set("version", JSONValue::string("1.54.1"))?;
+        identity.set(
+            "cargo",
+            JSONValue::string(
+                capture(cargo, ["--version"], build.root, join(build.logs, "cargo-version.log"))?
+            )
+        )?;
+        identity.set("cargo_home", JSONValue::string(cargo_home))?;
+        identity.set("config_sha256", &&configs)?;
+        identity.set("lock_sha256", JSONValue::string(digests.sha(join(sources, "Cargo.lock"))?))?;
+        dependencies.set("tokio", &&identity)?;
+    }
+
+    if !build.options.async_simple.is_empty() {
+        let library = canonical(build.options.async_simple)?;
+        let revision = capture(
+            executable("git")?,
+            ["-C", library, "rev-parse", "HEAD"],
+            build.root,
+            join(build.logs, "async-simple-revision.log")
+        )?;
+        if revision != "1a5579d2f2d63a54cd7e1882b310b6a38a670d4b" =>
+            throw BenchmarkError::Failed("--async-simple must point to the 1.4 reference revision");
+        let native = join(build.bin, "async-simple");
+        cpp(
+            &build,
+            "async-simple",
+            "-std=c++20",
+            [
+                "-fexceptions",
+                "-fno-coro-aligned-allocation",
+                "-DPRODUCTS_ASYNC_SIMPLE",
+                "-I",
+                library,
+                "-I",
+                support,
+                source,
+                "-o",
+                native,
+            ]
+        )?;
+        add(&build, digests, "async-simple", [native], product_cases("async").slice(0, 5))?;
+        var identity = JSONValue::object();
+        identity.set("revision", JSONValue::string(revision))?;
+        identity.set(
+            "headers_sha256",
+            JSONValue::string(digests.tree(join(library, "async_simple"))?)
+        )?;
+        dependencies.set("async_simple", &&identity)?;
+    }
+}
+
+private fn add_search(
+    &build: PreparedBuild,
+    &identity: JSONValue,
+    &dependencies: JSONValue,
+    digests: Digests,
+    rust: str,
+    swift: str
+) throw FileError + BenchmarkError + JSONValueError {
+    if !rust.is_empty() {
+        let binary = join(build.bin, "text-rust");
+        let source = join(build.root, "text/rust/main.rs");
+        execute(
+            &build,
+            "text-rust",
+            rust,
+            ["--edition=2024", "-Copt-level=3", "-Cpanic=abort", source, "-o", binary],
+            []
+        )?;
+        add(&build, digests, "rust", [binary], search_cases())?;
+    }
+    if !swift.is_empty() {
+        let binary = join(build.bin, "text-swift");
+        let source = join(build.root, "text/swift/main.swift");
+        let cache = join(build.work, "swift-module-cache");
+        execute(
+            &build,
+            "text-swift",
+            swift,
+            ["-O", "-whole-module-optimization", "-module-cache-path", cache, source, "-o", binary],
+            []
+        )?;
+        add(&build, digests, "swift", [binary], search_cases())?;
+    }
+    if !build.options.go.is_empty() {
+        let go = executable(build.options.go)?;
+        identity.set("go", digests.identity(go, ["version"], join(build.logs, "go-version.log"))?)?;
+        let binary = join(build.bin, "text-go");
+        let source = join(build.root, "text/go/main.go");
+        let cache = join(build.work, "go-cache");
+        execute(
+            &build,
+            "text-go",
+            go,
+            ["build", "-trimpath", "-o", binary, source],
+            ["GOTOOLCHAIN=local", f"GOCACHE={cache}"]
+        )?;
+        add(&build, digests, "go", [binary], search_cases())?;
+    }
+    if !build.options.stringzilla.is_empty() {
+        let include = join(canonical(build.options.stringzilla)?, "include");
+        let binary = join(build.bin, "text-stringzilla");
+        let kernel = join(build.root, "text/cpp/kernel.cpp");
+        let driver = join(build.root, "text/cpp/main.cpp");
+        cpp(
+            &build,
+            "text-stringzilla",
+            "-std=c++20",
+            [
+                "-fno-exceptions",
+                "-DPRODUCTS_STRINGZILLA",
+                "-isystem",
+                include,
+                "-I",
+                join(build.root, "runner"),
+                kernel,
+                driver,
+                "-o",
+                binary
+            ]
+        )?;
+        dependencies.set("stringzilla", JSONValue::string(digests.tree(include)?))?;
+        add(&build, digests, "stringzilla", [binary], search_cases())?;
+    }
+}
+
+private fn add_json(
+    &build: PreparedBuild,
+    &identity: JSONValue,
+    &dependencies: JSONValue,
+    digests: Digests
+) throw FileError + BenchmarkError + JSONValueError {
+    if !build.options.glaze.is_empty() {
+        let include = join(canonical(build.options.glaze)?, "include");
+        let binary = join(build.bin, "json-glaze");
+        let support = join(build.root, "runner");
+        let lib = join(build.root, "json/cpp/glaze.cpp");
+        let main = join(build.root, "json/cpp/main.cpp");
+        cpp(
+            &build,
+            "glaze",
+            "-std=c++23",
+            ["-fno-exceptions", "-isystem", include, "-I", support, lib, main, "-o", binary,]
+        )?;
+        add(&build, digests, "glaze", [binary], product_cases("json"))?;
+        var library = JSONValue::object();
+        library.set("version", JSONValue::string("9.1.0"))?;
+        library.set("headers_sha256", JSONValue::string(digests.tree(include)?))?;
+        dependencies.set("glaze", &&library)?;
+    }
+    if !build.options.python.is_empty() {
+        let python = executable(build.options.python)?;
+        let script = join(build.root, "json/python/dom.py");
+        add(&build, digests, "python-dom", [python, script], ["events_32_dom", "events_32_tree"])?;
+        var version = digests.identity(
+            python,
+            ["--version"],
+            join(build.logs, "python-version.log")
+        )?;
+        version.set(
+            "runtime",
+            JSONValue::string(
+                capture(
+                    python,
+                    ["-c", "import sys; print(sys.version)"],
+                    build.root,
+                    join(build.logs, "python-runtime.log")
+                )?
+            )
+        )?;
+        identity.set("python_dom", &&version)?;
+    }
+}
+
+private fn checkout_sdk(compiler: str) -> String throw BenchmarkError + FileError =>
+    try {
+        join(root(compiler)?, "crafts")
+    } catch {
+        ToolchainLayoutError(error) => throw BenchmarkError::SDK(error),
+    };
+
+fn prepare_products(
+    project: str,
+    work: str,
+    options: ProductOptions
+) -> PreparedBuild throw FileError + BenchmarkError + JSONValueError {
+    create_directories(parent(work))?;
+    if !create_directory_new(work)? =>
+        throw BenchmarkError::Failed(f"product work directory already exists: {work}");
+    let root = join(work, "project");
+    let bin = join(work, "bin");
+    let logs = join(work, "logs");
+    create_directories(root)?;
+    create_directories(bin)?;
+    create_directories(logs)?;
+    for name in ["async", "callable", "compiler", "control", "json", "runner", "simd", "text"] {
+        copy_tree(join(project, name), join(root, name))?;
+    }
+    copy_file_if_different(join(project, "build.cv"), join(root, "build.cv"))?;
+    if status(join(project, "run.cv"))? == .File =>
+        copy_file_if_different(join(project, "run.cv"), join(root, "run.cv"))?;
+
+    let compiler = canonical(executable(options.carven)?)?;
+    let cxx = if options.cxx.is_empty() { native_driver(compiler)? } else { executable(
+            options.cxx
+        )? };
+    let sdk = if options.sdk.is_empty() { canonical(checkout_sdk(compiler)?)? }
+    else { canonical(options.sdk)? };
+    if status(join(sdk, "carven/runtime"))? != .Directory =>
+        throw BenchmarkError::Failed("--sdk must point to the compiler's crafts directory");
+    var build = PreparedBuild {
+        work: work,
+        root: root,
+        bin: bin,
+        logs: logs,
+        cpp: cxx,
+        sdk: sdk,
+        options: options,
+        commands: JSONValue::object(),
+        binaries: JSONValue::object(),
+    };
+    for name in options.cases {
+        build.binaries.set(name, JSONValue::object())?;
+    }
+    return build;
+}
+
+fn build_products(
+    &build: PreparedBuild,
+    digests: Digests
+) -> JSONValue throw FileError + BenchmarkError + JSONValueError {
+    let compiler = executable(build.options.carven)?;
+    let cxx = build.cpp;
+    let platform = executable("uname")?;
+    let architecture = capture(platform, ["-m"], build.root, join(build.logs, "architecture.log"))?;
+    var identity = JSONValue::object();
+    identity.set(
+        "host",
+        JSONValue::string(capture(platform, ["-srm"], build.root, join(build.logs, "host.log"))?)
+    )?;
+    identity.set("processor", JSONValue::string(architecture))?;
+    var producer = digests.identity(
+        compiler,
+        ["--version"],
+        join(build.logs, "carven-version.log")
+    )?;
+    producer.set("sdk_path", JSONValue::string(build.sdk))?;
+    producer.set("sdk_sha256", JSONValue::string(digests.tree(join(build.sdk, "carven"))?))?;
+    identity.set("carven", &&producer)?;
+    identity.set(
+        "cxx",
+        digests.identity(cxx, ["--version"], join(build.logs, "cxx-version.log"))?
+    )?;
+    identity.set("inputs_sha256", JSONValue::string(digests.tree(build.root)?))?;
+    identity.set(
+        "events_sha256",
+        JSONValue::string(digests.sha(join(build.root, "json/events_32.json"))?)
+    )?;
+    var dependencies = JSONValue::object();
+
+    let suffix = if operating_system() == .Windows { ".exe" } else { "" };
+    for suite in ["simd", "control", "async", "json", "text"] {
+        if !selected(build.options.cases, suite) => continue;
+        let target = f"bench-{suite}";
+        let binary = join(build.root, f"build/release/bin/{target}{suffix}");
+        execute(&build, f"carven-{suite}", compiler, ["build", "--release", target], [])?;
+        add(&build, digests, "carven", [binary], product_cases(suite))?;
+    }
+    let scan = selected(build.options.cases, "simd") || selected(build.options.cases, "control");
+    let async_selected = selected(build.options.cases, "async");
+    let tokio = async_selected && !build.options.cargo_cache.is_empty();
+    let rust: String = if tokio { executable(build.options.rustc)? }
+    else if scan || searches(build.options.cases) { optional_tool(build.options.rustc) }
+    else { "" };
+    if !rust.is_empty() => identity.set(
+        "rustc",
+        digests.identity(rust, ["-Vv"], join(build.logs, "rustc-version.log"))?
+    )?;
+    let swift: String = if build.options.swiftc.is_empty() { "" }
+    else { executable(build.options.swiftc)? };
+    if !swift.is_empty() => identity.set(
+        "swiftc",
+        digests.identity(swift, ["--version"], join(build.logs, "swiftc-version.log"))?
+    )?;
+    if scan => add_scans(&build, digests, architecture, rust, swift)?;
+    if async_selected => add_async(&build, &dependencies, digests, rust)?;
+    if selected(build.options.cases, "json") =>
+        add_json(&build, &identity, &dependencies, digests)?;
+    if selected(build.options.cases, "text") {
+        let support = join(build.root, "runner");
+        let kernel = join(build.root, "text/cpp/kernel.cpp");
+        let driver = join(build.root, "text/cpp/main.cpp");
+        let binary = join(build.bin, "text-cpp");
+        cpp(
+            &build,
+            "text-cpp",
+            "-std=c++20",
+            ["-fno-exceptions", "-I", support, kernel, driver, "-o", binary]
+        )?;
+        add(&build, digests, "cpp", [binary], product_cases("text"))?;
+    }
+    if searches(build.options.cases) =>
+        add_search(&build, &identity, &dependencies, digests, rust, swift)?;
+    identity.set("dependencies", &&dependencies)?;
+    return identity;
+}

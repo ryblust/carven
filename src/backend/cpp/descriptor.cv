@@ -1,0 +1,145 @@
+import .literal using { binding_text, quote_text }
+import backend.target.plan using { TargetPlanView, function_signature, type_ref, type_spelling }
+import semantic.callable.carrier using { carrier_names, native_carrier_name }
+import semantic.callable.contracts using function_contract;
+import semantic.program.boundary using {
+    boundary_owner,
+    boundary_types,
+    cpp_namespace,
+    public_identifier
+}
+import semantic.program.model using { CheckedProgramView, FunctionID }
+import semantic.type.canonical using TypeID;
+import std::collections using HashSet;
+
+const fn argument_aliases(&text: String, namespace: str, count: usize) {
+    for index in 0..count {
+        if index != 0 => text.append(", ");
+        text.append_format(f"{namespace}Argument<{index}>");
+    }
+}
+
+private const fn write_native_carriers(
+    &text: String,
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    types: [TypeID]
+) {
+    var first = true;
+    for carrier in types {
+        let name = match program.types[carrier.index].kind {
+            .CppNamed(value) => native_carrier_name(value, carrier_names(program)),
+            _ => String {},
+        };
+        if name.is_empty() => continue;
+        let spelling = type_spelling(plan, type_ref(carrier));
+        text.append(if first { "::std::make_tuple(" } else { ", " });
+        first = false;
+        text.append("::std::pair{::std::string_view(");
+        quote_text(&text, name);
+        text.append_format(f"), ::std::type_identity<{spelling}>{{}}}}");
+    }
+    if first => text.append("::std::tuple<>{}");
+    else => text.push(')');
+}
+
+private const fn descriptor_aliases(
+    &text: String,
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    types: [TypeID],
+    &seen: HashSet<usize>,
+    namespace: str
+) {
+    for type in types {
+        let owner = boundary_owner(program, type);
+        if owner.index == program.declarations.length() => continue;
+        let key = owner.index;
+        if !seen.insert(&&key) => continue;
+        let declaration = program.declarations[owner.index];
+        let scope = cpp_namespace(namespace, declaration.module);
+        let name = public_identifier(declaration.name);
+        let spelling = type_spelling(plan, type_ref(type));
+        text.append_format(f"\nnamespace {scope} {{\nusing {name} = {spelling};\n}}\n");
+    }
+}
+
+const fn descriptor(
+    &text: String,
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    id: FunctionID,
+    &seen: HashSet<usize>,
+    identity: str,
+    binding: str,
+    exported: bool
+) {
+    let types = boundary_types(program, id);
+    let scope = if exported { "carven::api" } else { "carven::providers" };
+    descriptor_aliases(&text, program, plan, types, &seen, scope);
+    if exported {
+        text.append_format(f"\ntemplate<>\nstruct carven::contract<&::{identity}> {{\n");
+        text.append("    inline static constexpr ::std::string_view binding_name = ");
+        quote_text(&text, identity);
+        text.append(";\n");
+    } else {
+        text.append_format(f"\nnamespace {identity} {{\n\n");
+    }
+    let function = program.functions[id.index];
+    let declaration = program.declarations[program.callables[function.callable.index].definition.index];
+    let contract = function_contract(program.callables, function);
+    let signature = function_signature(plan, id);
+    let indent = if exported { "    " } else { "" };
+    let storage = if exported { "    inline static constexpr" } else { "inline constexpr" };
+    text.append_format(
+        f"{indent}using Result = {type_spelling(plan, type_ref(contract.result))};\n"
+    );
+    text.append_format(f"{indent}using Completion = {type_spelling(plan, signature.result)};\n");
+    text.append_format(f"{indent}using Parameters = ::std::tuple<");
+    for index in 0..signature.parameters.length() {
+        if index != 0 => text.append(", ");
+        let parameter = contract.parameters[function.parameters[index].source_index];
+        text.append(type_spelling(plan, type_ref(parameter.value_type)));
+    }
+    text.append_format(f">;\n{indent}using Arguments = ::std::tuple<");
+    for index in 0..signature.parameters.length() {
+        if index != 0 => text.append(", ");
+        text.append(type_spelling(plan, signature.parameters[index]));
+    }
+    text.append_format(f">;\n{indent}using Failures = ::std::tuple<");
+    for index in 0..contract.failures.length() {
+        if index != 0 => text.append(", ");
+        text.append(type_spelling(plan, type_ref(contract.failures[index])));
+    }
+    text.append_format(
+        f">;\n{indent}template<::std::size_t I> using Parameter = ::std::tuple_element_t<I, Parameters>;\n"
+    );
+    text.append_format(
+        f"{indent}template<::std::size_t I> using Argument = ::std::tuple_element_t<I, Arguments>;\n"
+    );
+    text.append_format(f"{storage} ::std::string_view source_module = ");
+    quote_text(&text, declaration.module);
+    text.append_format(f";\n{storage} ::std::string_view source_name = ");
+    quote_text(&text, declaration.name);
+    text.append_format(
+        f";\n{storage} ::std::array<::carven::runtime::hosting::ParameterAccess, {contract.parameters.length()}> parameter_accesses{{"
+    );
+    for index in 0..contract.parameters.length() {
+        if index != 0 => text.append(", ");
+        let access: str = match contract.parameters[index].access {
+            .Read => "Read",
+            .Write => "Write",
+            .Take => "Take",
+        };
+        text.append_format(f"::carven::runtime::hosting::ParameterAccess::{access}");
+    }
+    text.append_format(f"}};\n{storage} auto service = ::carven::runtime::hosting::make_service<");
+    quote_text(&text, f"{declaration.module}.{declaration.name}");
+    text.append_format(
+        f", Result, Arguments, Failures, {contract.asynchronous}>(parameter_accesses, "
+    );
+    write_native_carriers(&text, program, plan, types);
+    text.append(", ");
+    binding_text(&text, binding);
+    text.append(");\n");
+}

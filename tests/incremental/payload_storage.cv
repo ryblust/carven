@@ -1,0 +1,76 @@
+import .project using {
+    VerificationError,
+    fixture_project,
+    build,
+    compare_translation,
+    execute,
+    expect,
+    module_object
+}
+import std::fs using { FileError, join, signature, write_text }
+import std::process using ProcessError;
+
+fn verify_payload_storage(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "payload_storage")?;
+    let wrapper = join(work, "wrapper.cv");
+    write_text(join(work, "keeper.cv"), "fn code() -> i32 => 1;\n")?;
+    write_text(
+        join(work, "produce.cv"),
+        r"""
+        import model using { Fault, fault }
+        import wrapper using { Notice, notice }
+        fn produce(reject: bool) -> Notice throw Fault {
+            if reject => throw fault();
+            return notice();
+        }
+        """
+    )?;
+    write_text(
+        join(work, "main.cv"),
+        r"""
+        import model using Fault;
+        import keeper using code;
+        import produce using produce;
+        fn main() {
+            for reject in [false, true] {
+                let value = try {
+                    match produce(reject)? { .Item(item) => item.pair[0] as i32 + code(), .Empty => 0, }
+                } catch { Fault(item) => item.pair[1] as i32, };
+                println(value);
+            }
+        }
+        """
+    )?;
+    var keeper = String {};
+    var before = String {};
+    for (label, type, cases) in [
+        ("plain", "[u8; 2]", "Empty, Item(Fault)"),
+        ("owning", "Vector<u8>", "Empty, Item(Fault)"),
+        ("reordered", "Vector<u8>", "Item(Fault), Empty"),
+        ("borrowed", "[u8]", "Empty, Item(Fault)"),
+        ("restored", "[u8; 2]", "Empty, Item(Fault)"),
+    ] {
+        // Keep the native source inventory fixed across both storage policies.
+        write_text(
+            wrapper,
+            f"import model using {{ Fault, fault }}\nenum Notice {{ {cases} }}\nfn notice() -> Notice => .Item(fault());\n"
+        )?;
+        let pair = if label == "borrowed" { "backing" } else { "[40, 7]" };
+        write_text(
+            join(work, "model.cv"),
+            f"private const backing: [u8; 2] = [40, 7];\nstruct Fault {{ pair: {type} }}\nfn fault() -> Fault => {{ pair: {pair} }};\n"
+        )?;
+        build(compiler, work, label, true)?;
+        execute(work, "41\n7\n")?;
+        if label == "plain" {
+            keeper = module_object(work, "keeper")?;
+            before = signature(keeper)?;
+            continue;
+        }
+        expect(signature(keeper)? == before, "a storage decision rebuilt an unrelated object")?;
+        if label == "owning" => compare_translation(compiler, work, label, "41\n7\n")?;
+    }
+}

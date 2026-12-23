@@ -1,0 +1,88 @@
+struct Box {
+    value: i32,
+}
+
+fn traced(label: str, value: i32) -> i32 {
+    println(label);
+    return value;
+}
+
+fn text_view(value: String) -> str => value.as_str();
+
+private fn main() {
+    var plain = f"plain";
+    plain.append("!");
+    plain.append_format(f"{1}");
+    println(f"".is_empty(), plain);
+
+    let escaped = f"\u{7b}escaped\u{7d}\0{'我'}";
+    println(escaped.byte_length(), escaped.bytes[9]);
+    println("NUL:\u{0}123456789");
+    println("UTF-8: café 我🙂 é我🙂 é我🙂 é我🙂 é我🙂 é我🙂 é我🙂 é我🙂");
+    println(f"{{value}}={42:04x}/{true}/{'我'}/{"x":>3}/{()}");
+    println(f"{f"inner {2}"} {String::from_str("}")} {'{'} {Box { value: 3 }.value}");
+    let raw = r##"f"{not a hole}"\n"##;
+    println(f"{raw}");
+
+    println(
+        f"""
+        {f"""
+            nested: {7}
+        """}
+          tail
+    """
+    );
+    println(
+        f"""
+        {if true {
+            // Braces in hole comments do not close the hole: }
+            "one"
+        } else {
+            "two"
+        }}
+          done
+    """
+    );
+
+    var counter = 1;
+    println(
+        f"{counter} {if true {
+            counter += 1;
+            counter
+        } else {
+            0
+        }} {counter}"
+    );
+    println(f"{traced("value", 7):0{traced("width", 3)}} {traced("last", 9)}");
+
+    var owner: String = "original";
+    let alias = f"{owner} {if true {
+            owner.append(" changed");
+            7
+        } else {
+            0
+        }}";
+    owner.append("!");
+    println(alias);
+    let independent = f"{owner.as_str()}";
+    owner.append("?");
+    println(independent);
+    owner = f"{owner.as_str()}!";
+    println(owner);
+    println(f"{String::from_str("temporary backing beyond a small string buffer").as_str()}");
+    println(
+        f"{text_view(String::from_str("temporary call backing stays alive through formatting"))}"
+    );
+
+    var sum = 0;
+    for byte in String::from_str("scope").bytes {
+        sum += byte as i32;
+    }
+    println(sum);
+    match String::from_str("match temporary").as_str() {
+        text => {
+            let alias = text;
+            println(alias);
+        },
+    }
+}

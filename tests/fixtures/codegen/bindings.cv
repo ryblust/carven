@@ -1,0 +1,111 @@
+import std::meta using construct;
+
+struct Packet {
+    enabled: bool,
+    count: i32,
+    text: String,
+    EOF: i32
+}
+
+fn values(&calls: i32) -> (bool, i32, String) {
+    calls += 1;
+    return (true, 7, "normal");
+}
+
+private fn shadow(namespace: i32, _Upper: i32, value_: i32, v1: i32) -> i32 {
+    if namespace > 0 {
+        let namespace = namespace + _Upper;
+        return namespace + value_ + v1;
+    }
+    return v1;
+}
+
+private fn score(value: i32) -> i32 => value + 2;
+
+private fn next(&counter: i32) -> i32 {
+    counter += 1;
+    return counter;
+}
+
+private fn route(value: i32, &probes: i32) -> i32 {
+    var result = 0;
+    if value > 7 {
+        result = 1;
+    }
+    else if value > 3 {
+        result = 2;
+    }
+    else if next(&probes) == 1 {
+        result = 3;
+    }
+    else {
+        result = 4;
+    }
+    return result;
+}
+
+private enum Missing {
+    Field
+}
+
+private struct Pair {
+    first: String,
+    second: String,
+}
+
+private fn read(&calls: i32, stop: i32) -> String throw Missing {
+    calls += 1;
+    if calls == stop => throw .Field;
+    return String::from_str("owned field with a separately allocated buffer");
+}
+
+private fn pair(&calls: i32, stop: i32) -> Pair throw Missing =>
+    construct<Pair>((read(&calls, stop)?, read(&calls, stop)?));
+
+private fn main() throw Missing {
+    for stop in 0..3 {
+        var attempts = 0;
+        try {
+            let item = pair(&attempts, stop)?;
+            assert(stop == 0 && attempts == 2 && item.first == item.second);
+        } catch {
+            Missing(_) => assert(stop > 0 && attempts == stop),
+        }
+    }
+
+    var rows: Vector<Pair> = [];
+    var reads = 0;
+    rows.push(pair(&reads, 0)?);
+    assert(reads == 2 && rows.length() == 1);
+    try {
+        rows.push(pair(&reads, 4)?);
+        assert(false);
+    } catch {
+        Missing(_) => assert(reads == 4 && rows.length() == 1 && rows[0].first == rows[0].second),
+    }
+
+    var probes = 0;
+    assert(route(9, &probes) == 1);
+    assert(route(4, &probes) == 2);
+    assert(probes == 0);
+    assert(route(0, &probes) == 3);
+    assert(route(0, &probes) == 4);
+    assert(probes == 2);
+
+    let score = score(40);
+    var counter = 0;
+    let selected = match next(&counter) {
+        1 => score + 1,
+        _ => next(&counter),
+    };
+    assert(selected == 43 && counter == 1);
+    let namespace_ = 1;
+    let namespace = 2;
+    let t0 = shadow(namespace_, namespace, 3, 4);
+    var calls = 0;
+    let (enabled, count, text) = values(&calls);
+    let packet = Packet { &&enabled, &&count, &&text, t0 };
+    assert(packet.EOF == 10);
+    let (_, kept, _) = (false, packet.count, "discarded" as String);
+    println(packet.enabled, kept, packet.text, calls);
+}

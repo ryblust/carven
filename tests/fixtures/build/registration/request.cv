@@ -1,0 +1,43 @@
+import .plan using plan;
+import std::build using { BuildError, BuildPlan }
+import std::build.project using ResolvedProject;
+import std::utf using contains;
+
+private fn reject(candidate: BuildPlan, reason: str) {
+    try {
+        ResolvedProject::resolve(candidate, {})?;
+        assert(false, f"expected plan rejection: {reason}");
+    } catch {
+        BuildError(error) => assert(contains(error.message, reason), error.message),
+    }
+}
+
+let resolved = ResolvedProject::resolve(
+    plan(),
+    {
+        profile: .Found(.Debug),
+        profiles: {
+            debug: [.Optimize(.Size), .RTTI(true)],
+            ...
+        },
+        options: {
+            settings: [.RTTI(false)],
+            ...
+        },
+    }
+)?;
+
+var candidate = plan();
+candidate.tests[0].arguments = [.ExecutablePath("archive")];
+reject(candidate, "must be an executable target");
+candidate.tests[0].arguments = [.ArtifactPath("suite")];
+reject(candidate, "has no output");
+
+candidate = plan();
+candidate.tests[0].name = "tool";
+reject(candidate, "duplicate build target");
+candidate = plan();
+candidate.targets[1].output_path = "bin/suite.test";
+reject(candidate, "duplicate build output");
+
+println(resolved.query()?.to_json()?);

@@ -1,0 +1,270 @@
+import .reuse using digest;
+import project.model using Compilation;
+import semantic.product.codec.binary using Writer;
+import std::collections using { HashMap, Lookup }
+import std::utf using starts_with;
+
+private struct Edge {
+    source: usize,
+    membership: u8,
+}
+
+struct SourceClosure {
+    topology: String,
+    closed_sources: Vector<bool>,
+}
+
+private const fn incoming_edges(
+    project: Compilation,
+    indices: HashMap<String, usize>
+) -> Lookup<Vector<Vector<Edge>>> {
+    var outgoing: Vector<Vector<Edge>> = [];
+    var incoming: Vector<Vector<Edge>> = [];
+    var authored = HashMap<(usize, u32, u32), bool>::new();
+    for source in 0..project.modules.length() {
+        outgoing.push([]);
+        incoming.push([]);
+        for imported in project.modules[source].syntax.imports {
+            let site = (source, imported.span.start, imported.span.end);
+            let wildcard = imported.wildcard;
+            authored.insert(&&site, &&wildcard);
+        }
+    }
+    for dependency in project.dependencies {
+        let importer = indices.find(dependency.importer);
+        let imported = indices.find(dependency.imported);
+        if importer == nullptr || imported == nullptr => return .Missing;
+        if dependency.source_required && starts_with(project.modules[*imported].source.path, "<") =>
+            return .Missing;
+        // Spans identify authored directives. Their offsets do not enter the stamp.
+        let site = authored.find((*importer, dependency.span.start, dependency.span.end));
+        let kind = if site == nullptr { 4u8 } else if *site { 2u8 } else { 1u8 };
+        outgoing[*importer].push({
+            source: *imported,
+            membership: if dependency.source_required { kind << 3u8 } else { kind },
+        });
+    }
+    // Discovery publishes modules in name order. Append importers in that order
+    // to each target, coalescing visits without sorting dependency sites.
+    for source in 0..outgoing.length() {
+        for edge in outgoing[source] {
+            let last = incoming[edge.source].length();
+            if last != 0 && incoming[edge.source][last - 1].source == source {
+                incoming[edge.source][last - 1].membership |= edge.membership;
+            } else {
+                incoming[edge.source].push({
+                    source: source,
+                    membership: edge.membership
+                });
+            }
+        }
+    }
+    return .Found(&&incoming);
+}
+
+private const fn topology(project: Compilation, incoming: [Vector<Edge>]) -> String {
+    var output = Writer::archive();
+    output.text("carven-source-topology-v1");
+    output.count(project.modules.length());
+    for source in 0..project.modules.length() {
+        let module = project.modules[source];
+        output.text(module.name);
+        output.text(module.source.path);
+        output.count(incoming[source].length());
+        for edge in incoming[source] {
+            output.count(edge.source);
+            output.byte(edge.membership);
+        }
+    }
+    return digest(output.view());
+}
+
+private const fn closed_sources(
+    incoming: [Vector<Edge>],
+    unchanged: [bool],
+    same_topology: bool
+) -> Vector<bool> {
+    var closed = Vector<bool>::with_capacity(unchanged.length());
+    var pending: Vector<usize> = [];
+    for source in 0..unchanged.length() {
+        closed.push(same_topology && unchanged[source]);
+        if same_topology && !unchanged[source] => pending.push(source);
+    }
+    while !pending.is_empty() {
+        let changed = pending.pop();
+        for edge in incoming[changed] {
+            if !closed[edge.source] => continue;
+            closed[edge.source] = false;
+            pending.push(edge.source);
+        }
+    }
+    return closed;
+}
+
+const fn source_closure(
+    project: Compilation,
+    indices: HashMap<String, usize>,
+    unchanged: [bool],
+    prior_topology: str
+) -> SourceClosure {
+    match incoming_edges(project, indices) {
+        .Missing => return {
+            topology: String {},
+            closed_sources: closed_sources([], unchanged, false)
+        },
+        .Found(incoming) => {
+            let stamp = topology(project, incoming);
+            return {
+                topology: stamp,
+                closed_sources: closed_sources(incoming, unchanged, stamp == prior_topology),
+            };
+        },
+    }
+}
+
+private const fn example() -> Compilation => {
+    modules: [
+        {
+            name: "consumer",
+            source: {
+                path: "consumer.cv",
+                ...
+            },
+            syntax: {
+                imports: [
+                    {
+                        span: {
+                            start: 2,
+                            end: 5
+                        },
+                        ...
+                    }
+                ],
+                ...
+            },
+            ...
+        },
+        {
+            name: "cycle",
+            source: {
+                path: "cycle.cv",
+                ...
+            },
+            ...
+        },
+        {
+            name: "leaf",
+            source: {
+                path: "leaf.cv",
+                ...
+            },
+            ...
+        },
+        {
+            name: "unrelated",
+            source: {
+                path: "unrelated.cv",
+                ...
+            },
+            ...
+        },
+    ],
+    dependencies: [
+        {
+            importer: "consumer",
+            imported: "cycle",
+            span: {
+                start: 2,
+                end: 5
+            },
+            source_required: true,
+        },
+        {
+            importer: "cycle",
+            imported: "consumer",
+            source_required: true,
+            ...
+        },
+        {
+            importer: "cycle",
+            imported: "leaf",
+            source_required: true,
+            ...
+        },
+    ],
+    ...
+};
+
+private const fn example_indices(project: Compilation) -> HashMap<String, usize> {
+    var result = HashMap<String, usize>::new();
+    for source in 0..project.modules.length() {
+        let name = project.modules[source].name;
+        let position = source;
+        result.insert(&&name, &&position);
+    }
+    return result;
+}
+
+const test "Products: source closure invalidation follows import cycles without touching peers" {
+    var project = example();
+    let indices = example_indices(project);
+    let previous = source_closure(project, indices, [true, true, true, true], "");
+    // Site order, offsets, and repeat visits do not change the resolved graph.
+    let moved = project.dependencies.remove(0);
+    project.dependencies.push(moved);
+    project.dependencies[2].span = {
+        start: 10,
+        end: 14
+    };
+    project.modules[0].syntax.imports[0].span = {
+        start: 10,
+        end: 14
+    };
+    project.dependencies.push(project.dependencies[2]);
+    let current = source_closure(project, indices, [true, true, false, true], previous.topology);
+    check(current.topology == previous.topology);
+    check(!current.closed_sources[0]);
+    check(!current.closed_sources[1]);
+    check(!current.closed_sources[2]);
+    check(current.closed_sources[3]);
+}
+
+const test "Products: a moved or differently resolved source disables every closure proof" {
+    var project = example();
+    let indices = example_indices(project);
+    let previous = source_closure(project, indices, [true, true, true, true], "");
+    project.modules[0].syntax.imports[0].wildcard = true;
+    let wildcard = source_closure(project, indices, [true, true, true, true], previous.topology);
+    check(wildcard.topology != previous.topology);
+    for source in wildcard.closed_sources {
+        check(!source);
+    }
+
+    project.modules[0].syntax.imports.clear();
+    let implicit = source_closure(project, indices, [true, true, true, true], wildcard.topology);
+    check(implicit.topology != wildcard.topology);
+    for source in implicit.closed_sources {
+        check(!source);
+    }
+
+    project.dependencies[0].source_required = false;
+    let optional = source_closure(project, indices, [true, true, true, true], implicit.topology);
+    check(optional.topology != implicit.topology);
+    for source in optional.closed_sources {
+        check(!source);
+    }
+
+    project.modules[2].source.path = "src/leaf.cv";
+    let moved = source_closure(project, indices, [true, true, true, true], optional.topology);
+    check(moved.topology != optional.topology);
+    for source in moved.closed_sources {
+        check(!source);
+    }
+
+    project.dependencies[2].imported = "missing";
+    let missing = source_closure(project, indices, [true, true, true, true], moved.topology);
+    check(missing.topology.is_empty());
+    for source in missing.closed_sources {
+        check(!source);
+    }
+}

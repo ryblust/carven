@@ -1,5 +1,0 @@
-import .math using answer;
-
-test "Modules: sibling modules share one analysis catalog" {
-    check(answer() == 42);
-}

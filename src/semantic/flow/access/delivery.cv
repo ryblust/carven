@@ -1,0 +1,338 @@
+import evaluation.value.storage using { ObjectID, value_element, value_length, value_row }
+import semantic.body.operand using { OperandView, iteration_use, match_subject_use }
+import semantic.constant.integer using { KnownInteger, known_integer }
+import semantic.program.catalog using CatalogView;
+import semantic.program.inputs using read_value;
+import semantic.program.model using { CheckedBody, CheckedExpression, OperandUse, ValueID }
+import semantic.type.canonical using { simd_contract, simd_control_limit }
+import semantic.type.forms using { FailureRef, TypeRef }
+import semantic.type.graph using parameter_dependent;
+import semantic.type.proof using prove;
+import semantic.type.query using { TypeModel, shape, simd_type_layout, source_cpp_operands }
+import source.text using { CompileError, compile_error }
+
+// A read snapshot already proves Copy. A value taken from a place
+// needs its own permission check, including when the place owns storage.
+const fn require_delivery(
+    model: TypeModel,
+    expression: CheckedExpression<TypeRef, Vector<FailureRef>>,
+    use: OperandUse
+) -> void throw CompileError {
+    if use != .Value || !expression.has_place => return;
+    match prove(model, expression.value_type, .Copy) {
+        .Yes => {},
+        .Pending => {},
+        .No => throw compile_error(expression.span, "this value cannot be copied"),
+    }
+}
+
+private enum ControlObject {
+    Absent,
+    Present(ObjectID),
+}
+
+private const fn control_source(
+    expressions: [CheckedExpression<TypeRef, Vector<FailureRef>>],
+    source: ValueID
+) -> ValueID {
+    var value = source;
+    while true {
+        match expressions[value.index].kind {
+            .Freeze(frozen) => { value = frozen.value; },
+            _ => return value,
+        }
+    }
+    return value;
+}
+
+private const fn control_object(
+    model: TypeModel,
+    expressions: [CheckedExpression<TypeRef, Vector<FailureRef>>],
+    source: ValueID
+) -> ControlObject {
+    let value = control_source(expressions, source);
+    match expressions[value.index].kind {
+        .Constant(reference) => {
+            return match read_value(model.values, reference.root, .TypeDependency, .Observe) {
+                .Found(loaded) => {
+                    var object = loaded;
+                    for field in reference.projection {
+                        object = value_element(model.values.objects, object, field);
+                    }
+                    .Present(object)
+                },
+                .Missing => .Absent,
+            };
+        },
+        _ => {},
+    }
+    return .Absent;
+}
+
+private const fn control_integer(
+    model: TypeModel,
+    expressions: [CheckedExpression<TypeRef, Vector<FailureRef>>],
+    source: ValueID
+) -> KnownInteger throw CompileError {
+    match control_object(model, expressions, source) {
+        .Present(object) => {
+            match value_row(model.values.objects, object.index)[0].kind {
+                .Integer(value) => return .Value(value),
+                _ => {},
+            }
+        },
+        .Absent => {},
+    }
+    var remaining = ~0usize;
+    return known_integer(
+        {
+            model: model,
+            expressions: expressions
+        },
+        control_source(expressions, source),
+        &remaining
+    )?;
+}
+
+const fn require_intrinsic_delivery(
+    model: TypeModel,
+    expressions: [CheckedExpression<TypeRef, Vector<FailureRef>>],
+    expression: CheckedExpression<TypeRef, Vector<FailureRef>>
+) -> void throw CompileError {
+    match expression.kind {
+        .Intrinsic(operation, values) if operation == .VectorFromSlice
+            || operation == .VectorAppend => {
+            let owner = if operation == .VectorFromSlice {
+                expression.value_type
+            } else {
+                expressions[values[0].index].value_type
+            };
+            let element = match shape(model, owner) {
+                .Vector(type) => type,
+                _ => {
+                    assert(false, "Vector element copying requires an owning Vector");
+                },
+            };
+            let copy = prove(model, element, .Copy);
+            if copy == .No || (copy == .Pending && !parameter_dependent(model.forms, element)) =>
+                throw compile_error(
+                    expression.span,
+                    "Vector element copying requires copyable elements"
+                );
+        },
+        .Intrinsic(.Simd(operation), values) => {
+            let contract = simd_contract(operation);
+            let selected = match contract.control {
+                .Runtime => contract.inputs.length(),
+                .Static(index) => index,
+            };
+            if selected == contract.inputs.length() => return;
+            let owner = if contract.factory {
+                expression.value_type
+            } else {
+                expressions[values[0].index].value_type
+            };
+            let layout = match simd_type_layout(model, owner) {
+                .Present(value) => value,
+                .Absent => {
+                    assert(false, "SIMD controls belong to a logical layout");
+                },
+            };
+            let limit = simd_control_limit(contract, layout);
+            let control = values[selected];
+            let span = expressions[control.index].span;
+            if contract.inputs[selected] == .Indices {
+                match control_object(model, expressions, control) {
+                    .Present(object) => {
+                        for index in 0..value_length(model.values.objects, object) {
+                            let element = value_element(model.values.objects, object, index);
+                            match value_row(model.values.objects, element.index)[0].kind {
+                                .Integer(value) => {
+                                    if value >= limit as u64 => throw compile_error(
+                                        span,
+                                        "SIMD static control is out of bounds"
+                                    );
+                                },
+                                _ => assert(
+                                    false,
+                                    "static SIMD array controls contain byte integers"
+                                ),
+                            }
+                        }
+                    },
+                    .Absent => {
+                        match expressions[control_source(expressions, control).index].kind {
+                            .Array(elements) => {
+                                for element in elements {
+                                    match control_integer(model, expressions, element)? {
+                                        .Value(value) => {
+                                            if value >= limit as u64 => throw compile_error(
+                                                span,
+                                                "SIMD static control is out of bounds"
+                                            );
+                                        },
+                                        .Unknown | .Pending(_) => {},
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    },
+                }
+            } else {
+                match control_integer(model, expressions, control)? {
+                    .Value(value) => {
+                        if value >= limit as u64 =>
+                            throw compile_error(span, "SIMD static control is out of bounds");
+                    },
+                    .Unknown | .Pending(_) => {},
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+struct DeliveryStart {
+    expressions: usize,
+    regions: usize,
+    controls: usize,
+    patterns: usize,
+}
+
+// Type delivery is structural. Ownership successors do not make an invalid
+// operation valid inside an unselected branch of a generic definition.
+const fn validate_deliveries(
+    catalog: CatalogView,
+    model: TypeModel,
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    start: DeliveryStart
+) -> void throw CompileError {
+    for expression in body.expressions.slice(start.expressions, body.expressions.length()) {
+        require_intrinsic_delivery(model, body.expressions, expression)?;
+        let operands = OperandView<TypeRef>::of(
+            expression.kind,
+            source_cpp_operands(expression.kind, model, expression.value_type),
+            catalog.callables,
+            catalog.functions,
+            .Value
+        );
+        for index in 0..operands.length() {
+            let operand = operands.at(index);
+            require_delivery(model, body.expressions[operand.value.index], operand.use)?;
+        }
+        match expression.kind {
+            .Report(report) => match report.message {
+                .Present(value) => require_delivery(model, body.expressions[value.index], .Read)?,
+                .Absent => {},
+            },
+            _ => {},
+        }
+    }
+    for region in body.regions.slice(start.regions, body.regions.length()) {
+        for statement in region.statements {
+            match statement.kind {
+                .StartChild(_, value)
+                    | .Bind(_, value)
+                    | .Assign(_, _, value)
+                    | .RestoreOwner(_, value)
+                    | .Return(value)
+                    | .Throw(value) => require_delivery(
+                    model,
+                    body.expressions[value.index],
+                    .Value
+                )?,
+                .Expression(value) => require_delivery(
+                    model,
+                    body.expressions[value.index],
+                    .Value
+                )?,
+                .While(condition, _, _) => match condition {
+                    .Present(value) => require_delivery(
+                        model,
+                        body.expressions[value.index],
+                        .Value
+                    )?,
+                    .Absent => {},
+                },
+                .For(form) => require_delivery(
+                    model,
+                    body.expressions[form.iterable.index],
+                    iteration_use(body.bindings[form.target.holder].origin)
+                )?,
+                .ReturnVoid
+                    | .Break
+                    | .Continue
+                    | .Control(_)
+                    | .Rethrow(_)
+                    | .ExpandedLoop(_) => {},
+            }
+        }
+        match region.result {
+            .Present(value) => require_delivery(model, body.expressions[value.index], .Value)?,
+            .Absent => {},
+        }
+    }
+    for control in body.controls.slice(start.controls, body.controls.length()) {
+        match control.kind {
+            .If(branches, _) => {
+                for branch in branches {
+                    require_delivery(model, body.expressions[branch.condition.index], .Value)?;
+                }
+            },
+            .Match(subject, arms) => {
+                require_delivery(
+                    model,
+                    body.expressions[subject.index],
+                    match_subject_use(body.expressions[subject.index])
+                )?;
+                for arm in arms {
+                    match arm.guard {
+                        .Present(value) => require_delivery(
+                            model,
+                            body.expressions[value.index],
+                            .Value
+                        )?,
+                        .Absent => {},
+                    }
+                }
+            },
+            .Try(form) => {
+                for arm in form.arms {
+                    match arm.guard {
+                        .Present(value) => require_delivery(
+                            model,
+                            body.expressions[value.index],
+                            .Value
+                        )?,
+                        .Absent => {},
+                    }
+                }
+            },
+            .Region(_) => {},
+        }
+    }
+    for pattern in body.patterns.slice(start.patterns, body.patterns.length()) {
+        match pattern.kind {
+            .Range(lower, upper, _) => {
+                match lower {
+                    .Present(value) => require_delivery(
+                        model,
+                        body.expressions[value.index],
+                        .Value
+                    )?,
+                    .Absent => {},
+                }
+                match upper {
+                    .Present(value) => require_delivery(
+                        model,
+                        body.expressions[value.index],
+                        .Value
+                    )?,
+                    .Absent => {},
+                }
+            },
+            _ => {},
+        }
+    }
+}

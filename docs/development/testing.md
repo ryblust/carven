@@ -1,208 +1,75 @@
-# Testing
+# Test a change
 
-This document defines repository test responsibilities, case design, fixtures,
-and validation.
+[Documentation](../README.md) · [Contents](README.md) · [中文](../zh/development/testing.md)
 
-## Responsibilities
+Start with a small example that shows what a caller should observe.
+If the compiler must reject an input, isolate the smallest example that
+triggers the error. Check the reason and location, then change only the
+invalid part and verify that the corrected example works.
 
-| Group | Boundary | Evidence |
-| --- | --- | --- |
-| `internal` | Compiler components | Analysis results, diagnostics, retention, algorithms, and publication |
-| `language` | Compiled Carven programs and execution hosts | Values, access, ownership, control, recovery, modules, closures, and inline tests |
-| `crafts` | Public source-package APIs | Library results through C++20 consumer builds |
-| `interop` | C++ providers and consumers | Boundary types, native calls, source fragments, and resource ownership |
-| `cli` | Compiler processes and interpretation | Arguments, exit status, reports, source selection, emitted files, and execution |
-| `format` | Formatting and file operations | Preserved source, layout, batch results, and replacement |
-| `workspace` | Source snapshots and queries | Versioned locations, selection reuse, invalidation, and navigation |
-| `lsp` | Language-server protocol | Framing, byte lengths, and UTF-16 positions |
-| `examples` / `runtime` | Application workflows | Output, pipelines, native providers, and application state |
+## Choose a test
 
-Choose the group by the tested boundary, independently of implementation language
-or a `std::` module path. Keep application checks with their sources under `examples/`.
+| Question | Test location or command |
+| --- | --- |
+| Does a helper preserve a local invariant? | Inline `test` in its module |
+| Does this operation work during static evaluation? | `const test` for the stage-specific behavior |
+| Can an independent caller use the standard API? | [Standard consumers](../../tests/standard/), outside distributed Crafts |
+| Did semantic analysis or C++ generation change? | `carven test -g compiler` |
+| Did source discovery or invalidation change? | `carven test -g build` |
+| Do the formatter and editor work on the same edit? | `carven test -g format` and `carven test -g editor` |
+| Does the native caller observe the contract? | `carven test -g interop` and [external projects](../../tests/integration/) |
 
-Validate installed build scripts and external adapters in toolchain acceptance.
-Check object reuse and invalidation with small C++ inputs through the build
-Craft's object-compilation function. Same-Craft fixtures can exercise internal
-declarations through ordinary module visibility. Compile library consumers with
-their Crafts targets; reserve CLI interpretation for their hosted execution.
+Run related input cases together in one process. Start a separate process
+when the behavior depends on the command line, exit status, installation,
+linker, terminal or process isolation. Assert the expected return values,
+mutations and ownership changes directly. Match structured diagnostics by code and relevant
+source range. Check exact text when presentation is itself the contract.
 
-Use focused internal tests for algorithms and compiler results that program-level
-execution cannot expose.
+## Find the owning suite
 
-Check SDK results, budgets, and session state through structured APIs. Check public
-C++ compatibility by compiling header consumers.
+The [root plan](../../build.cv) collects compiler behavior in `tests/analysis`,
+`tests/execution` and `tests/host`. The last group exercises interpreter
+bindings and pending operations. The separate `tests/hosting` suite embeds
+Carven in C++. The programs in `tests/standard` exercise the public library API.
 
-Reuse representative sources across static execution, interpretation, and native
-execution. Keep broad value and offset tables in native tests. Add a separate
-execution-context case for a distinct responsibility such as retained static
-results, interpreter accounting, native storage, or host input.
+[External projects](../../tests/integration/README.md) exercise the installed
+[CMake](../../cmake/) and [Xmake](../../xmake/) adapters. The [test driver](../../tests/run.cv)
+runs the native suites, generated programs and installation checks. Use
+`tests/fixtures` for inputs and `tests/support` for reusable test helpers.
 
-## Targets and execution
+## Reproduce and verify
 
-Declare each group's targets in its own `xmake.lua`; include groups at the project
-root. Use ordinary Xmake targets with `carven` for `.cv` sources. Include
-runtime headers directly in pure C++ consumers. Mark tests, examples, benchmarks,
-and development tools as non-default targets.
-
-Group sources in one target per native configuration and entry contract.
-Declare inline-only suites as binary targets with `tests = true`.
-Keep example checks with their application declarations. Extend an existing
-target when its entry, settings, and linkage fit. Add a separate target only for a
-distinct native or entry requirement.
-
-Multiple `add_tests` registrations normally share an executable; supplying per-test
-`files` creates a derived build. Use fresh processes for independent stream inputs
-and host state. Use a harness only for input setup, pipelines, or output and artifact
-observations that ordinary registrations cannot express. Keep dependent pipeline
-steps sequential. Check the specified exit status, output, and file effects.
-Bound process duration, including isolated termination checks.
-
-Register compiler CLI checks on test-only targets that depend on the executable.
-Pass built executable targets to the shared process checks and use their runtime
-environment.
-
-Reuse the shared test entry and support modules for internal, formatter, and
-workspace executables. Let Xmake schedule test concurrency. Choose partitions by
-execution cost; keep process startup and repeated fixture setup small relative
-to the work.
-
-Compile Hosting consumers as ordinary C++23 translation units against public
-headers and the static library. Use C++20 for baseline generated-code consumers.
-
-Use process isolation when termination itself is the contract under test.
-Distinguish the specified termination from unrelated crashes, sanitizer failures,
-and timeouts. Do not manufacture invalid internal state solely to exercise assertion
-handlers.
-
-Use the internal termination module for isolated compiler cases. Let Xmake run
-native termination scenarios as separate processes and check their output.
-Construct internal fixtures in the child before observing the operation's
-termination. Use the generated entry for ordinary inline suites.
-
-Check the same API contracts in portable and accelerated Crafts implementations.
-Select instruction-set options on consumer targets where supported. Run ordinary
-library behavior once; share sources for APIs with a distinct portable implementation.
-
-## Evidence
-
-Choose each case by its observable contract and the evidence it adds. Assert
-values, effects, lifetimes, output, or structured results in normally completing
-tests. Admit equivalent implementations that preserve those observations.
-
-Keep assertions at the owning boundary. Prefer structured diagnostic results over
-failed compiler invocations. Check diagnostic codes, severity, and source attachments
-through compiler APIs where available. Check rendered bytes in presentation tests.
-Check business failure and cancellation payloads, recovery, and cleanup in normally
-completing tests.
-
-Name tests by their observed behavior. Name independent inputs and retain those
-names in failure context. Merge cases with the same input class, execution path,
-and observation. Use separate cases for independent compilations; use `each` for
-observations sharing state or a dependent sequence.
-
-Exercise admission through the public call or loading boundary that owns it.
-Keep representative failures for distinct contracts such as type, access, shape,
-and lifetime. A second route to the same rejection needs independent evidence.
-
-Use comparison assertions for values and contextual predicates for opaque objects.
-Compare text contents with explicit lengths for binary data. Compare optional
-results with their expected values or `std::nullopt`. Compute expensive failure
-context only when needed.
-
-Guard premises before indexing, dereferencing, or reading a result variant. After a
-failed nonfatal premise assertion, return from the case before making dependent
-observations. Reserve the internal harness's `require` for unrecoverable fixture
-construction.
-
-Observe control flow through values and local counters or traces. Observe ownership
-through construction, transfer, mutation, execution, and destruction. Include
-conditional paths and recovered failures. Use native fixtures only for observations
-Carven cannot express. Use `async test` for asynchronous test bodies and await
-operations directly; keep explicit async entry or native-driver fixtures when
-that boundary is the contract under test. Use observable progress to establish
-async order; do not infer suspension or input consumption from fixed sleeps.
-
-Use exact text for output contracts, raw payload preservation, and serialization
-encoding. Do not fix generated temporary names, selected helpers, complete bodies,
-intermediate node kinds, or storage layouts. Test public native signatures by
-compiling consumers and test generated behavior by running them.
-
-State the bound or work avoided in each cost assertion. Use deep, wide, or shared
-inputs when validating stack use or growth bounds. Scope measurements to the
-operation under test. Keep ordinary resource-accounting cases small; do not exhaust
-production budgets in routine tests. Reserve boundary-sized inputs for the
-size or depth limit itself; use small inputs for mutation and lifetime behavior.
-
-Check retained generic and staged definitions, source ownership, and ordinary and
-test generation in artifact-reuse cases. Observe static effects to verify that
-retained generation does not execute analysis again. Distinguish retained results
-from fresh input or time observations in host-effect cases. Measure work across
-edits and execute the resulting programs in incremental workloads.
-
-## Fixtures
-
-Reuse built test executables for process child fixtures.
-
-Use the shared process checks for ordinary argument, input, output, and artifact
-observations. Use specialized harnesses for exact-byte filesystem workflows and
-pipelines. Feed consumers the producer's output bytes. Return observation failures
-as failed test results.
-
-Initialize observable state in each case. Give concurrent invocations independent
-temporary directories and streams. Retain failed artifacts and remove successful
-temporary state. Reuse a working directory only when later steps depend on earlier
-files or effects.
-
-Use ordinary source files for behavioral tests. Use `.cv.fixture` where fixture bytes
-are the subject. Fix source positions only when attribution is the contract.
-Use bare Carven declarations for helpers shared within a test project, hosted
-entries, and their source types. Use `export` for cross-craft APIs or cases whose
-contract exercises exported declarations. Use `export(cpp)` for generated entry
-points called by C++ consumers; their signature types may remain bare. Exercise
-C++ signature dependencies independently of cross-craft source visibility.
-Check expected bytes, source preservation, idempotence, and stability under irrelevant
-whitespace in formatter fixtures. Format and parse repository programs in corpus tests.
-
-## Validation
-
-Run commands from the repository root through `./xmakew`; use `.\xmakew.ps1` on
-Windows with the same arguments.
-
-Use the repository's built compiler, checkout Crafts, build rules, and native
-configuration. Use the configured C++ compiler for object-compilation tests.
-Select built tool paths explicitly for child processes. Set the installed `bin`
-explicitly in relocated-toolchain tests.
-
-Build the compiler before running the relevant groups or the full suite:
+Start in the repository root. These commands narrow a failure from the
+compiler group to the `cpp-codegen` suite and then to its `pipeline` case.
 
 ```sh
-./xmakew build
-./xmakew test
+carven test --release -g compiler
+carven test --release cpp-codegen
+build/release/bin/cpp-codegen.test build/release/bin/carven pipeline
 ```
 
-Rebuild after compiler changes before rerunning tests. Release CI runs
-`tools/release/check.mjs` to check the installed package, runs editor protocol
-tests against its extraction, and uploads the resulting artifacts.
+For a language feature, compare static, interpreted and native behavior
+where applicable. Audit uses in products, tools, Crafts, examples, tests and
+embedded source strings. Keep an unusual spelling only where the case depends
+on it. Check completion while typing, Hover, navigation, diagnostics after a
+separate error, and recovery after undo.
 
-| Command | Action |
-| --- | --- |
-| `./xmakew build` | Build the compiler |
-| `./xmakew test -g <group>` | Run a selected test group |
-| `./xmakew test` | Run all registered tests |
-| `./xmakew build carven-format` | Build the formatter |
-| `./xmakew format-check` | Check C++ and Carven formatting |
-| `./xmakew format` | Apply C++ and Carven formatting |
-| `./xmakew check clang.tidy` | Analyze handwritten and generated C++ |
-| `./xmakew clean` | Clear build outputs |
+After [bootstrapping](README.md), run `build/release/bin/carven interpret tests/run.cv` from the repository root. For native
+changes, use `carven run --release clang_tidy.cv -- --all --release --warnings-as-errors`
+with clang-tidy installed. Check public headers from standalone consumers.
 
-For unexpected compiler, module, BMI, dependency-order, or apparently impossible
-type errors, run `./xmakew clean` and `./xmakew build`, then reproduce before
-diagnosing source code.
+## Measure a performance change
 
-Build `carven-format` before checking or applying formatting. Rebuild and test after
-formatting changes sources.
+Run `carven interpret run.cv -- --help` in [benchmarks](../../benchmarks/).
+Keep the toolchain, CPU, input, build profile and job limit fixed. Check that both versions produce the same result or reject the input
+for the same reason before you start timing. Alternate the two builds and
+report cold, warm and edited runs separately. Track memory, code size and
+compile cost as well as elapsed time. Confirm a local improvement on the
+complete workload.
 
-## Editor tooling
+## Keep a reproducible record
 
-Run Node-based protocol and VS Code tests separately using the
-[editor test instructions](../../editors/vscode/development.md#automated-checks).
+Record the revisions compared, machine, toolchain, flags, exact commands,
+input and expected result. Include the measurements and what they cover.
+Keep failure cases and logs with the experiment. Put the conclusion and a
+small reproducible example in the relevant guide.

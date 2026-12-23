@@ -1,0 +1,187 @@
+import std::simd using { f32x8, mask8, mask32, u8x16, u8x32 }
+import std::simd.scan using {
+    byte_range,
+    count_where,
+    find_from,
+    find_where,
+    match_set,
+    prefix_end,
+    prefix_where,
+    set_union
+}
+
+private const fn stamped(&trace: i32, digit: i32) -> f32x8 {
+    trace = trace * 10 + digit;
+    return f32x8::splat(digit as f32);
+}
+
+private fn control_effect(&trace: i32, digit: i32) -> bool {
+    trace = trace * 10 + digit;
+    return true;
+}
+
+private const fn same_float(actual: f32, expected: f32) -> bool {
+    if expected != expected {
+        return actual != actual;
+    }
+    return actual == expected && (expected != 0.0 || 1.0 / actual == 1.0 / expected);
+}
+
+test "SIMD: floating methods preserve scalar contracts in each lane" {
+    let infinity = 1.0f32 / 0.0;
+    let nan = 0.0f32 / 0.0;
+    let values = f32x8::from_array([-0.0, 0.0, -3.0, 4.0, -infinity, infinity, nan, 0.25]);
+    let other = f32x8::from_array([0.0, -0.0, 2.0, 9.0, 1.0, -infinity, 1.0, nan]);
+    let lower = f32x8::from_array([-1.0, -1.0, -2.0, -1.0, -1.0, -1.0, -1.0, -1.0]);
+    let finite: mask8 = values.is_finite();
+    check(finite.bits() == 0x8f);
+    let roots = values.sqrt();
+    let magnitudes = values.abs();
+    let smaller = values.min(other);
+    let larger = values.max(other);
+    let bounded = values.clamp(lower, 1.0);
+    for lane in 0usize..8 {
+        let value = values.lane(lane);
+        check(same_float(roots.lane(lane), value.sqrt()));
+        check(same_float(magnitudes.lane(lane), value.abs()));
+        check(same_float(smaller.lane(lane), value.min(other.lane(lane))));
+        check(same_float(larger.lane(lane), value.max(other.lane(lane))));
+        check(same_float(bounded.lane(lane), value.clamp(lower.lane(lane), 1.0)));
+    }
+    check((1.0 / values.clamp(0.0, 0.0)).lane(0) < 0.0);
+}
+
+test "SIMD: floating method operands run once in source order" {
+    var trace = 0;
+    let bounded = stamped(&trace, 1).clamp(stamped(&trace, 2).lane(0), stamped(&trace, 3));
+    check(trace == 123 && (bounded == 2.0).all());
+    var value = f32x8::splat(-2.0);
+    let snapshot = value.max(
+        if true {
+            value = f32x8::splat(3.0);
+            -1.0f32
+        } else {
+            0.0f32
+        }
+    );
+    check((snapshot == -1.0).all() && (value == 3.0).all());
+}
+
+test "SIMD: proven controls preserve operand effects and lane values" {
+    var trace = 0;
+    let value = stamped(&trace, 1).with_lane(
+        ((control_effect(&trace, 2) && false) as usize),
+        stamped(&trace, 3).lane(7)
+    );
+    check(trace == 123);
+    check(value.lane(0) == 3.0 && value.lane(7) == 1.0);
+    check(value.lane((control_effect(&trace, 4) && false) as usize) == 3.0);
+    check(trace == 1234);
+}
+
+private const fn verify_lookup() {
+    check(mask32::from_bits(0x80000001).count() == 2);
+    check(mask32::from_bits(0x80000000).first_or(99) == 31);
+    check(u8x16::splat(255).sum() == 4080);
+    check(u8x32::splat(255).sum() == 8160);
+    var entries: [u8; 32] = {};
+    for index in 0usize..32 {
+        entries[index] = (index * 7 + 19) as u8;
+    }
+    let narrow = u8x16::load(entries.slice(), 0);
+    let wide = u8x32::from_array(entries);
+    // Cover every byte index, including values that wrap in native shuffles.
+    for first in 0usize..8 {
+        var indices: [u8; 32] = {};
+        for lane in 0usize..32 {
+            indices[lane] = (first * 32 + lane) as u8;
+        }
+        let selected = wide.lookup(u8x32::from_array(indices)).to_array();
+        let selected_narrow = narrow.lookup(u8x32::from_array(indices)).to_array();
+        for lane in 0usize..32 {
+            let index = indices[lane] as usize;
+            let expected = if index < 32 { entries[index] } else { 0u8 };
+            check(selected[lane] == expected);
+            let expected_narrow = if index < 16 { entries[index] } else { 0u8 };
+            check(selected_narrow[lane] == expected_narrow);
+        }
+        for half in 0usize..2 {
+            let narrow_indices = u8x16::load(indices.slice(), half * 16);
+            let selected = narrow.lookup(narrow_indices).to_array();
+            let selected_wide = wide.lookup(narrow_indices).to_array();
+            for lane in 0usize..16 {
+                let index = indices[half * 16 + lane] as usize;
+                let expected = if index < 16 { entries[index] } else { 0u8 };
+                check(selected[lane] == expected);
+                let expected_wide = if index < 32 { entries[index] } else { 0u8 };
+                check(selected_wide[lane] == expected_wide);
+            }
+        }
+    }
+}
+
+const test "SIMD: constant byte lookups use the table width for bounds" {
+    verify_lookup();
+}
+
+test "SIMD: byte lookups cross register boundaries and zero out-of-range lanes" {
+    verify_lookup();
+}
+
+private const dense = set_union(
+    byte_range(0, 31),
+    set_union(
+        byte_range(33, 63),
+        set_union(byte_range(65, 127), set_union(byte_range(129, 191), byte_range(193, 255))),
+    ),
+);
+
+private const fn dense_member(byte: u8) -> bool {
+    return byte != 32 && byte != 64 && byte != 128 && byte != 192;
+}
+
+test "SIMD: dense byte sets match scalar membership across blocks and tails" {
+    var data: [u8; 257] = {};
+    for block in 0usize..8 {
+        var values: [u8; 32] = {};
+        var expected: u32 = 0;
+        for lane in 0usize..32 {
+            let index = block * 32 + lane;
+            data[index] = index as u8;
+            let byte = (index * 17) as u8;
+            values[lane] = byte;
+            if dense_member(byte) {
+                expected |= 1u32 << (lane as u32);
+            }
+        }
+        check(match_set(u8x32::from_array(values), dense).bits() == expected);
+    }
+    for length in [0usize, 1, 31, 32, 33, 63, 64, 65, 255, 256, 257] {
+        let bytes = data.slice(0, length);
+        var count = length;
+        for rejected in [32usize, 64, 128, 192] {
+            if rejected < length {
+                count -= 1;
+            }
+        }
+        var prefix: usize = 0;
+        while prefix < length && dense_member(bytes[prefix]) {
+            prefix += 1;
+        }
+        check(count_where(bytes, dense) == count);
+        check(prefix_where(bytes, dense) == prefix);
+        check(find_where(bytes, dense) == 0);
+    }
+    for start in [0usize, 1, 31, 32, 33, 63, 64, 65, 127, 128, 129, 191, 192, 193, 256, 257] {
+        var first = start;
+        while first < 257 && dense_member(data[first]) == false {
+            first += 1;
+        }
+        var prefix = start;
+        while prefix < 257 && dense_member(data[prefix]) {
+            prefix += 1;
+        }
+        check(prefix_end(data, start, dense) == prefix);
+        check(find_from(data, start, dense) == first);
+    }
+}

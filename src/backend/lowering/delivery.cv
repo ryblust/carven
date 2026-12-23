@@ -1,0 +1,731 @@
+import backend.target.plan using same_failures;
+import semantic.callable.contracts using function_contract;
+import semantic.failure.closed using has_failure;
+import semantic.program.model using {
+    BindingOrigin,
+    CheckedBody,
+    CheckedBinding,
+    CheckedExpression,
+    CheckedOptionalValue,
+    CheckedOperand,
+    CheckedPattern,
+    CheckedProgramView,
+    CheckedStatement,
+    FunctionID,
+    ValueID,
+    root_return_binding
+}
+import semantic.type.canonical using { TypeID, integer_info, is_cpp, simd_layout }
+import semantic.type.contents using { can_store_inline, has }
+
+private enum ReturnData {
+    Snapshot,
+    Scalar,
+    Failure,
+    Inline,
+    Owner,
+    Fresh,
+}
+
+// The final automatic slot may share storage with the return destination when
+// its C++ move and moved-from cleanup have no user-defined effects. Built-in
+// String and Vector transfer backing ownership. A cold operation transfers its
+// frame and clears the previous owner. Generated aggregates inherit the contract
+// from their stored values.
+private const fn return_data(
+    program: CheckedProgramView,
+    type: TypeID,
+    const mode: ReturnData
+) -> bool {
+    match program.types[type.index].kind {
+        .Builtin(.String) | .Vector(_) => return mode == .Owner || mode == .Fresh,
+        // FunctionRef, like a slice, copies the descriptor without moving its backing.
+        .Builtin(.Str) | .Builtin(.StrCharsView) | .Pointer(_, _) | .Slice(_) | .Callable(_) =>
+            return mode == .Fresh || mode == .Snapshot,
+        .Operation(_, _) => return mode == .Fresh,
+        .Builtin(.Void) => return mode == .Snapshot,
+        .Builtin(.Bool) | .Builtin(.Char) | .Builtin(.F32) | .Builtin(.F64) => return true,
+        .Builtin(kind) => {
+            if integer_info(kind).width != 0 => return true;
+            return mode != .Scalar
+                && mode != .Failure
+                && match simd_layout(kind) {
+                    .Present(_) => true,
+                    .Absent => false,
+                };
+        },
+        .Record(record) => {
+            if mode != .Fresh && mode != .Snapshot && program.records[record].kind != .Struct =>
+                return false;
+            for field in program.records[record].fields {
+                if !return_data(program, field.value_type, mode) => return false;
+            }
+            return true;
+        },
+        .Array(element, count) => return match mode {
+            .Scalar | .Failure => false,
+            .Snapshot => count != 0 && return_data(program, element, .Snapshot),
+            .Inline | .Owner => return_data(program, element, .Inline),
+            .Fresh => count == 0 || return_data(program, element, .Fresh),
+        },
+        .Tuple(elements) => {
+            if mode != .Fresh && mode != .Snapshot => return false;
+            for element in elements {
+                if !return_data(program, element, mode) => return false;
+            }
+            return true;
+        },
+        .Enum(item) => {
+            // Numeric enums lower directly to an enum class with an integer base.
+            match program.enums[item].profile {
+                .Numeric(_) => return true,
+                .Payload => {},
+            }
+            if mode != .Fresh && mode != .Snapshot && mode != .Failure => return false;
+            if mode == .Snapshot && has(program.type_contents, type, .Storage) => return false;
+            for variant in program.enums[item].cases {
+                for element in variant.payload {
+                    if !return_data(program, element, mode) => return false;
+                }
+            }
+            return true;
+        },
+        _ => return false,
+    }
+}
+
+// A checked, independent value may initialize an exact destination by copy
+// when its representation has no observable move or moved-from destruction.
+const fn snapshot_data(program: CheckedProgramView, type: TypeID) -> bool =>
+    return_data(program, type, .Snapshot);
+
+// A concrete source value can stay in the same slot through a fixed const
+// reference. Any later transfer or mutable use still controls the storage.
+const fn readonly_storage(program: CheckedProgramView, type: TypeID) -> bool =>
+    return_data(program, type, .Fresh);
+
+const fn copies_exact_value(
+    program: CheckedProgramView,
+    source: TypeID,
+    destination: TypeID
+) -> bool =>
+    source.index == destination.index && snapshot_data(program, destination);
+
+// A built-in scalar conversion observes its operand value. Native conversions
+// can select an overload on the operand's C++ value category.
+private const fn scalar_conversion_type(program: CheckedProgramView, type: TypeID) -> bool =>
+    match program.types[type.index].kind {
+        .Builtin(_) => scalar_data(program, type),
+        .Enum(item) => match program.enums[item].profile {
+            .Numeric(_) => true,
+            .Payload => false,
+        },
+        _ => false,
+    };
+
+const fn reads_conversion(program: CheckedProgramView, source: TypeID, target: TypeID) -> bool =>
+    scalar_conversion_type(program, source) && scalar_conversion_type(program, target);
+
+const fn copies_element(program: CheckedProgramView, container: TypeID, source: TypeID) -> bool =>
+    match program.types[container.index].kind {
+        .Array(item, _) | .Range(item) | .Vector(item) =>
+            source.index == item.index && snapshot_data(program, item),
+        _ => false,
+    };
+
+const fn scalar_data(program: CheckedProgramView, type: TypeID) -> bool =>
+    return_data(program, type, .Scalar);
+
+const fn reads_return_slot(program: CheckedProgramView, source: TypeID, result: TypeID) -> bool =>
+    source.index == result.index && scalar_data(program, result);
+
+// The exact failure destination can copy source aggregates made of scalars.
+// Box transfer consumes the existing outcome storage.
+const fn copies_failure_payload(program: CheckedProgramView, type: TypeID, boxed: bool) -> bool =>
+    !boxed && return_data(program, type, .Failure);
+
+const fn inline_data(program: CheckedProgramView, type: TypeID) -> bool =>
+    return_data(program, type, .Inline);
+
+// A source-owned result has a known C++ value type. When its local storage
+// cannot be merged with the destination, construct that destination explicitly:
+// the checked copy/move still occurs once, including native member effects.
+// Delegated C++ results retain their original copy-initialization contract.
+const fn construct_return_value(program: CheckedProgramView, type: TypeID) -> bool =>
+    !is_cpp(program.types[type.index].kind);
+
+enum IterationElement {
+    Reference,
+    Value,
+    Snapshot,
+}
+
+// Built-in read iteration has the same element order through const begin/end.
+// Reading the prepared range keeps its backing and cleanup scope intact.
+const fn reads_iteration_source(program: CheckedProgramView, type: TypeID) -> bool =>
+    match program.types[type.index].kind {
+        .Array(_, _) | .Vector(_) | .Slice(_) | .Range(_) | .Builtin(.StrCharsView) => true,
+        _ => false,
+    };
+
+// Storage-bearing elements are read in place. An inline aggregate from a
+// collection still owns a snapshot. Keep it distinct from the dereference
+// and leave by-value iterators and scalar elements as direct declarations.
+const fn iteration_element(
+    program: CheckedProgramView,
+    iterable: TypeID,
+    element: TypeID
+) -> IterationElement {
+    if has(program.type_contents, element, .Storage) => return .Reference;
+    match program.types[iterable.index].kind {
+        .Array(_, _) | .Vector(_) | .Slice(_) => {},
+        _ => return .Value,
+    }
+    return match program.types[element.index].kind {
+        .Record(_) | .Tuple(_) => .Snapshot,
+        .Enum(item) => match program.enums[item].profile {
+            .Numeric(_) => .Value,
+            .Payload => .Snapshot,
+        },
+        _ => .Value,
+    };
+}
+
+const fn iteration_input(holder: usize) -> String => f"cv_iteration_element{holder}";
+
+private const fn source_call_result(
+    program: CheckedProgramView,
+    expression: CheckedExpression<TypeID, Vector<TypeID>>,
+    result: TypeID
+) -> bool {
+    if expression.has_place || expression.value_type.index != result.index => return false;
+    match expression.kind {
+        .Call(.Instance(id), _) => {
+            if !source_producer(program, id) => return false;
+            let contract = function_contract(program.callables, program.functions[id.index]);
+            if contract.asynchronous {
+                return match program.types[result.index].kind {
+                    .Operation(value, _) => value.index == contract.result.index,
+                    _ => false,
+                };
+            }
+            return contract.result.index == result.index
+                && contract.failures.is_empty()
+                && !contract.stops_test;
+        },
+        _ => return false,
+    }
+}
+
+// These completed layout facts exclude cleanup, borrowed backing and opaque
+// native lifecycle effects. Plain records and payload enums need no holder
+// when their result is explicitly discarded.
+private const fn trivial_discard_type(program: CheckedProgramView, result: TypeID) -> bool =>
+    !has(program.type_contents, result, .Storage)
+    && !has(program.type_contents, result, .Operation)
+    && !has(program.type_contents, result, .NativeRead)
+    && !has(program.type_contents, result, .View)
+    && !has(program.type_contents, result, .Pointer)
+    && !has(program.type_contents, result, .MoveOnly);
+
+// Discarding the result retains evaluation, but removes its lexical storage.
+const fn trivial_discard_result(
+    program: CheckedProgramView,
+    expression: CheckedExpression<TypeID, Vector<TypeID>>,
+    result: TypeID
+) -> bool {
+    if expression.has_place
+        || expression.value_type.index != result.index
+        || !trivial_discard_type(program, result) =>
+        return false;
+    return match expression.kind {
+        .Intrinsic(.VectorRemove | .VectorPop, _) => true,
+        _ => source_call_result(program, expression, result),
+    };
+}
+
+private const fn exact_result(
+    expression: CheckedExpression<TypeID, Vector<TypeID>>,
+    result: TypeID
+) -> bool =>
+    expression.value_type.index == result.index
+    && expression.temporary_backings.is_empty()
+    && expression.pending.is_empty();
+
+const fn terminal_result(
+    expression: CheckedExpression<TypeID, Vector<TypeID>>,
+    result: TypeID
+) -> bool => exact_result(expression, result) && !expression.has_place && expression.exits.normal;
+
+// An exact scalar carries no owner or backing out of the selected region.
+// Its delivery can happen before leaving the region, while normal lexical
+// cleanup still runs on the way out.
+const fn direct_branch_result(
+    program: CheckedProgramView,
+    expression: CheckedExpression<TypeID, Vector<TypeID>>,
+    result: TypeID
+) -> bool {
+    if !terminal_result(expression, result) => return false;
+    return match program.types[result.index].kind {
+        .Builtin(_) | .Enum(_) => scalar_data(program, result),
+        _ => false,
+    };
+}
+
+const fn self_contained_transfer(program: CheckedProgramView, type: TypeID) -> bool =>
+    !has(program.type_contents, type, .View)
+    && !has(program.type_contents, type, .Pointer)
+    && !has(program.type_contents, type, .Operation)
+    && return_data(program, type, .Fresh);
+
+const fn transferable_box(program: CheckedProgramView, type: TypeID) -> bool =>
+    !can_store_inline(program.type_contents, type) && self_contained_transfer(program, type);
+
+// Final admission materializes native descriptors even for unselected modules.
+// A reserved body in the published program has the ordinary source ABI.
+const fn source_producer(program: CheckedProgramView, function: FunctionID) -> bool =>
+    match program.functions[function.index].body {
+        .Source(_) | .Reserved => true,
+        .Native(_) | .Provided(_) => false,
+    };
+
+enum BodyExit {
+    Function(bool),
+    Test,
+}
+
+struct ReturnScope {
+    has_receiver: bool,
+    in_catch: bool,
+    has_children: bool,
+}
+
+const fn direct_return_scope(scope: ReturnScope) -> bool =>
+    !scope.has_receiver && !scope.in_catch && !scope.has_children;
+
+// Outcome widening can transfer an indirect success without a second box.
+// It requires a strict subset, not a permutation or a plain source result.
+private const fn widens_owner(
+    program: CheckedProgramView,
+    result: TypeID,
+    source: [TypeID],
+    destination: [TypeID]
+) -> bool {
+    if source.is_empty()
+        || source.length() >= destination.length()
+        || can_store_inline(program.type_contents, result)
+        || has(program.type_contents, result, .NativeRead) =>
+        return false;
+    match program.types[result.index].kind {
+        .Builtin(.String) => return false,
+        _ => {},
+    }
+    for failure in source {
+        if !has_failure(destination, failure) => return false;
+    }
+    return true;
+}
+
+// Both exact and widening returns must exclude observable payload transfers.
+private const fn relay_call(
+    program: CheckedProgramView,
+    call: CheckedExpression<TypeID, Vector<TypeID>>,
+    result: TypeID,
+    exit: BodyExit,
+    failures: [TypeID]
+) -> bool {
+    if call.has_place
+        || call.value_type.index != result.index
+        || !call.temporary_backings.is_empty() =>
+        return false;
+    match call.kind {
+        .Call(.Instance(target), _) => {
+            if !source_producer(program, target) => return false;
+            let signature = function_contract(program.callables, program.functions[target.index]);
+            if signature.asynchronous
+                || exit != .Function(signature.stops_test)
+                || signature.result.index != result.index
+                || (!same_failures(signature.failures, failures)
+                    && (call.dispatch
+                        || !widens_owner(program, result, signature.failures, failures)))
+                || match program.types[result.index].kind {
+                    .Builtin(.Void) => false,
+                    _ => !self_contained_transfer(program, result),
+                }
+            {
+                return false;
+            }
+            for failure in failures {
+                if !self_contained_transfer(program, failure) => return false;
+            }
+            return true;
+        },
+        _ => return false,
+    }
+}
+
+enum ReturnPlan {
+    Prepare,
+    Relay(ValueID),
+    Initialize,
+}
+
+// The caller has an unprepared result and a clear, synchronous exit.
+// Forward an existing carrier as a whole. Otherwise, a fresh initializer
+// can run here only after its operands have completed in the caller.
+const fn plan_return(
+    program: CheckedProgramView,
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    value: ValueID,
+    result: TypeID,
+    exit: BodyExit,
+    failures: [TypeID],
+    opaque: bool,
+    const native_return: bool
+) -> ReturnPlan {
+    let expression = addressof(expressions[value.index]);
+    if !terminal_result(*expression, result) => return .Prepare;
+    var transported = !failures.is_empty();
+    match exit {
+        .Function(stops) => { transported = transported || stops; },
+        .Test => return .Prepare,
+    }
+    if transported {
+        let raw = match expression->kind {
+            .Propagate(operand) => operand,
+            _ => value,
+        };
+        if (raw.index != value.index || failures.is_empty())
+            && relay_call(program, expressions[raw.index], result, exit, failures) =>
+            return .Relay(raw);
+        // A factory must not allocate success storage before a call with effects.
+        if opaque || !aggregate_initializer(*expression) => return .Prepare;
+    }
+    if opaque && !native_return => return .Prepare;
+    let native = has(program.type_contents, result, .NativeRead);
+    if native && (!native_return || transported) => return .Prepare;
+    return if fresh_initializer(program, *expression, result, native) {
+        .Initialize
+    } else { .Prepare };
+}
+
+const fn aggregate_initializer(expression: CheckedExpression<TypeID, Vector<TypeID>>) -> bool =>
+    match expression.kind {
+        .Construct(_) | .EnumCase(_, _) | .Tuple(_) => true,
+        _ => false,
+    };
+
+// Prepare operands in source order, then build the exact prvalue where
+// it will live. Native fields retain their existing return convention.
+const fn direct_result(
+    program: CheckedProgramView,
+    expression: CheckedExpression<TypeID, Vector<TypeID>>,
+    result: TypeID,
+    const returning: bool
+) -> bool {
+    if !terminal_result(expression, result) => return false;
+    let native = has(program.type_contents, result, .NativeRead);
+    if native && !returning => return false;
+    return fresh_initializer(program, expression, result, native);
+}
+
+private const fn fresh_initializer(
+    program: CheckedProgramView,
+    expression: CheckedExpression<TypeID, Vector<TypeID>>,
+    result: TypeID,
+    native: bool
+) -> bool =>
+    match expression.kind {
+        .Construct(_) => native || self_contained_transfer(program, result),
+        .Call(.Instance(_), _) =>
+            source_call_result(program, expression, result)
+            && (native || self_contained_transfer(program, result)),
+        .EnumCase(_, _) | .Array(_) | .Tuple(_) | .VectorLiteral(_) | .Format(_) =>
+            !native && self_contained_transfer(program, result),
+        _ => false,
+    };
+
+// The consumer must still prove a fresh automatic owner in its return scope.
+// These forms finish their operand delivery before creating the returned value.
+const fn fresh_automatic_result(
+    program: CheckedProgramView,
+    expression: CheckedExpression<TypeID, Vector<TypeID>>,
+    result: TypeID
+) -> bool {
+    if !exact_result(expression, result) => return false;
+    if expression.has_place {
+        // Return preparation copies the place into new automatic storage.
+        // The original place and any backing remain alive as before.
+        return return_data(program, result, .Fresh);
+    }
+    let direct = match expression.kind {
+        .Construct(_)
+            | .EnumCase(_, _)
+            | .Tuple(_)
+            | .Array(_)
+            | .VectorLiteral(_)
+            | .Format(_)
+            | .Field(_, _) => true,
+        // A prepared Take has already transferred the source into its own slot.
+        .Take(_) => true,
+        .Cast(_, .Explicit) | .Default => match program.types[result.index].kind {
+            .Builtin(.String) => true,
+            _ => false,
+        },
+        .Call(.Instance(_), _) => source_call_result(program, expression, result),
+        _ => false,
+    };
+    return direct && return_data(program, result, .Fresh);
+}
+
+const fn taken_place(
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    value: ValueID,
+    destination: TypeID
+) -> CheckedOptionalValue {
+    let expression = addressof(expressions[value.index]);
+    match expression->kind {
+        .Take(source) if expression->exits.normal && exact_result(*expression, destination) => {
+            let operand = addressof(expressions[source.index]);
+            if operand->has_place && operand->exits.normal && exact_result(*operand, destination) =>
+                return .Present(source);
+        },
+        _ => {},
+    }
+    return .Absent;
+}
+
+// An ordered aggregate can initialize a destination from a checked owner
+// without starting the lifetime of a separate intermediate owner.
+const fn aggregate_transfer(
+    program: CheckedProgramView,
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    value: ValueID,
+    destination: TypeID
+) -> CheckedOperand {
+    match taken_place(expressions, value, destination) {
+        .Present(source) if self_contained_transfer(program, destination)
+            && !has(program.type_contents, destination, .NativeRead) => {
+            // A checked Take of a place requires a complete runtime local owner.
+            return {
+                value: source,
+                use: if snapshot_data(program, destination) { .Read } else { .Take },
+            };
+        },
+        _ => {},
+    }
+    return {
+        value: value,
+        use: .Value
+    };
+}
+
+// Returning through a const reference takes a distinct snapshot even when
+// the local's address has been observed. Only a proven owner can use NRVO.
+const fn inline_return_operand(
+    program: CheckedProgramView,
+    bindings: [CheckedBinding<TypeID>],
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    result: TypeID,
+    value: ValueID
+) -> CheckedOptionalValue {
+    var input = value;
+    match taken_place(expressions, value, result) {
+        .Present(source) => { input = source; },
+        .Absent => {
+            let expression = addressof(expressions[value.index]);
+            if !expression->exits.normal
+                || !exact_result(*expression, result)
+                || !scalar_conversion_type(program, result) =>
+                return .Absent;
+        },
+    }
+    match expressions[input.index].kind {
+        .Local(index) => return match (bindings[index].storage, bindings[index].origin) {
+            (.Runtime, .Local(_)) if input.index == value.index
+                || snapshot_data(program, result)
+                || inline_data(program, result) =>
+                .Present(input),
+            (.Runtime, .Parameter(_)) if input.index == value.index => .Present(input),
+            _ => .Absent,
+        },
+        _ => return .Absent,
+    }
+}
+
+struct SourceReturn {
+    snapshot: bool,
+    binding: usize,
+    value: ValueID,
+    eligible: bool,
+}
+
+const fn root_source_return(
+    program: CheckedProgramView,
+    uses: BindingUses,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    result: TypeID
+) -> SourceReturn {
+    if !uses.known() => return {};
+    let region = body.region.index;
+    let expressions: [CheckedExpression<TypeID, Vector<TypeID>>] = body.expressions;
+    let selected = root_return_binding(expressions, body.regions[region]);
+    if selected == 0 => return {};
+    let binding = selected - 1;
+    if body.return_identity == 0 {
+        if uses.observed()[binding].references != 1 => return {};
+    } else if body.return_identity != selected => return {};
+    let statements: [CheckedStatement] = body.regions[region].statements;
+    let last = statements.length() - 1;
+    let value = ValueID { index: expressions.length() - 1 };
+    let operand = ValueID { index: value.index - 1 };
+    if !expressions[value.index].exits.normal
+        || expressions[value.index].has_place
+        || expressions[value.index].value_type.index != result.index
+        || !expressions[value.index].pending.is_empty()
+        || !expressions[value.index].temporary_backings.is_empty() =>
+        return {};
+    if !expressions[operand.index].has_place
+        || expressions[operand.index].value_type.index != result.index
+        || body.bindings[binding].value_type.index != result.index =>
+        return {};
+    match body.bindings[binding].origin {
+        .Local(_) => {},
+        _ => return {},
+    }
+    match body.bindings[binding].storage {
+        .Runtime => {},
+        .Constant(_) => return {},
+    }
+    let snapshot = snapshot_data(program, result);
+    if !snapshot {
+        if body.return_identity != selected => return {};
+        match program.types[result.index].kind {
+            .Vector(_) | .Builtin(.String) => {},
+            .Record(_) => {
+                if has(program.type_contents, result, .View)
+                    || has(program.type_contents, result, .Pointer)
+                    || has(program.type_contents, result, .Operation)
+                    || !return_data(program, result, .Owner) =>
+                    return {};
+            },
+            // Fixed arrays of plain values have inline, effect-free storage.
+            // The ordinary local proof still excludes observed addresses.
+            _ => {
+                if !inline_data(program, result) => return {};
+            },
+        }
+    }
+    for statement in statements.slice(0, last) {
+        match statement.kind {
+            .Bind(target, _) if target.holder == binding => {
+                match body.patterns[target.pattern.index].kind {
+                    .Binding(local) if local == binding => return {
+                        snapshot: snapshot,
+                        binding: binding,
+                        value: value,
+                        eligible: true
+                    },
+                    _ => return {},
+                }
+            },
+            _ => {},
+        }
+    }
+    return {};
+}
+
+struct BindingUse {
+    references: usize,
+    transfer: bool,
+}
+
+// Opaque C++ may refer to a binding without a checked Local expression.
+// Keep its lexical holder, but still honour checked moves from that holder.
+class BindingUses {
+    entries: Vector<BindingUse>,
+    opaque: bool,
+
+    const fn opaque_scope() -> BindingUses => {
+        opaque: true,
+        ...
+    };
+
+    const fn collect(
+        program: CheckedProgramView,
+        body: CheckedBody<TypeID, Vector<TypeID>>,
+        fragments: bool,
+        native: bool
+    ) -> BindingUses {
+        var entries = Vector<BindingUse>::with_capacity(body.bindings.length());
+        for _ in body.bindings {
+            entries.push({});
+        }
+        var opaque = fragments;
+        for expression in body.expressions {
+            match expression.kind {
+                .Local(local) => { entries[local].references += 1; },
+                .Child(operation) => match operation {
+                    .Await(local)
+                        | .Close(local)
+                        | .Cancel(local) => { entries[local].references += 1; },
+                    .Wait(locals) => {
+                        for local in locals {
+                            entries[local].references += 1;
+                        }
+                    },
+                },
+                .Take(value) | .Await(value) => match body.expressions[value.index].kind {
+                    .Local(local) if fragments
+                        || native
+                        || !snapshot_data(
+                            program,
+                            body.bindings[local].value_type
+                        ) => { entries[local].transfer = true; },
+                    _ => {},
+                },
+                .Cpp(_) => { opaque = true; },
+                _ => {},
+            }
+        }
+        for region in body.regions {
+            for statement in region.statements {
+                match statement.kind {
+                    .RestoreOwner(local, _) => { entries[local].references += 1; },
+                    _ => {},
+                }
+            }
+        }
+        return {
+            entries: &&entries,
+            opaque: opaque
+        };
+    }
+
+    const fn known(self) -> bool => !self.opaque && !self.entries.is_empty();
+
+    const fn observed(self) -> [BindingUse] =>
+        if self.opaque { [] } else { self.entries };
+
+    const fn unused(self, local: usize) -> bool =>
+        !self.opaque && self.entries[local].references == 0;
+
+    const fn immutable(self, local: usize, origin: BindingOrigin) -> bool =>
+        match origin {
+            .Local(mutable) => !mutable && !self.entries[local].transfer,
+            .Constant | .Child => true,
+            .Selection(access) => access != .Write,
+            .Parameter(_) => {
+                assert(false, "binding statements do not introduce parameters");
+            },
+        };
+}
+
+// Internal bindings may have no source name and still be referenced by ID.
+// Discard only from observed uses, independently of source spelling.
+const fn trivial_discard_binding(
+    program: CheckedProgramView,
+    binding: CheckedBinding<TypeID>,
+    observed: bool
+) -> bool =>
+    !observed && trivial_discard_type(program, binding.value_type);

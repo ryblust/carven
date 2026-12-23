@@ -1,0 +1,443 @@
+import .expression using expression;
+import .pattern using read_pattern;
+import .recovery using { ParseCheckpoint, checkpoint, recover_statement_error }
+import .state using {
+    ParserState,
+    accept,
+    append_expression,
+    current,
+    expect,
+    source_stage,
+    spelling,
+    starts_named_initializers
+}
+import .statement using {
+    range_header,
+    expression_statement,
+    starts_transfer,
+    statement,
+    transfer_statement
+}
+import .tree using {
+    BranchBody,
+    CatchAlternative,
+    CatchArm,
+    ExprID,
+    IfBranch,
+    IfForm,
+    MatchArm,
+    MatchForm,
+    OptionalBranch,
+    OptionalExpr,
+    Statement,
+    TryForm,
+    TypeAnnotation,
+}
+import .type using read_type;
+import frontend.lexing.token using Token;
+import source.text using { CompileError, Span, byte_span, compile_error }
+
+const fn for_value(bytes: [u8], tokens: [Token], &state: ParserState) -> ExprID throw CompileError {
+    let start = current(tokens, state).span;
+    state.position += 2;
+    let header = match range_header(bytes, tokens, &state)? {
+        .Found(range) => range,
+        .Missing => throw compile_error(
+            current(tokens, state).span,
+            "expected 'in' before tuple source"
+        ),
+    };
+    let source = expression(bytes, tokens, &state, false)?;
+    expect(tokens, &state, .FatArrow, "expected '=>' before iteration value")?;
+    let item = expression(bytes, tokens, &state, true)?;
+    let end = state.output.expressions[item.index].span.end;
+    return append_expression(
+        &state,
+        .ForValue(
+            {
+                stage:.Static,
+                access:header.access,
+                target:header.target,
+                value_type:header.annotation,
+                iterable:source,
+                body:[],
+            },
+            item
+        ),
+        {
+            start:start.start,
+            end:end
+        }
+    );
+}
+
+const fn starts_control(tokens: [Token], state: ParserState) -> bool {
+    let kind = current(tokens, state).kind;
+    if kind == .If || kind == .Match || kind == .Try => return true;
+    if kind != .Const => return false;
+    let next = tokens[state.position + 1].kind;
+    return next == .If || next == .Match;
+}
+
+private const fn inherits_role(state: ParserState, id: ExprID) -> bool =>
+    match state.output.expressions[id.index].kind {
+        .Match(_) | .Try(_) => true,
+        .If(form) => {
+            var braced = true;
+            for branch in form.branches {
+                if !branch.body.braced => braced = false;
+            }
+            match form.otherwise {
+                .None => {},
+                .Value(body) => {
+                    if !body.braced => braced = false;
+                },
+            }
+            braced
+        },
+        _ => false,
+    };
+
+private const fn branch_item(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    &statements: Vector<Statement>,
+    &tail: OptionalExpr
+) -> bool throw CompileError {
+    let token = current(tokens, state);
+    if token.kind == .End => expect(tokens, &state, .RightBrace, "expected '}' after branch body")?;
+    if starts_control(tokens, state) {
+        let value = control_expression(bytes, tokens, &state, true)?;
+        if inherits_role(state, value)
+            && !accept(tokens, &state, .Semicolon)
+            && current(tokens, state).kind == .RightBrace
+        {
+            tail = .Value(value);
+            return true;
+        }
+        statements.push({
+            kind: .Control(value),
+            span: state.output.expressions[value.index].span
+        });
+        return false;
+    }
+    let starts_statement = match token.kind {
+        .Let
+            | .Var
+            | .Const
+            | .Async
+            | .Return
+            | .Throw
+            | .Rethrow
+            | .While
+            | .For
+            | .Break
+            | .Continue
+            | .PlusPlus
+            | .MinusMinus => true,
+        _ => false,
+    };
+    if starts_statement {
+        statements.push(statement(bytes, tokens, &state)?);
+        return false;
+    }
+    let value = expression(bytes, tokens, &state, true)?;
+    if current(tokens, state).kind == .RightBrace {
+        tail = .Value(value);
+        return true;
+    }
+    statements.push(
+        expression_statement(bytes, tokens, &state, value, token.span.start as usize, false)?
+    );
+    return false;
+}
+
+private const fn branch_block(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> BranchBody throw CompileError {
+    let start = expect(tokens, &state, .LeftBrace, "expected '{' before branch body")?;
+    if state.depth >= 128 =>
+        throw compile_error(start.span, "branch nesting exceeds the initial compiler limit");
+    state.depth += 1;
+    var statements: Vector<Statement> = [];
+    var tail = OptionalExpr::None;
+    while current(tokens, state).kind != .RightBrace {
+        if current(tokens, state).kind == .End =>
+            expect(tokens, &state, .RightBrace, "expected '}' after branch body")?;
+        let saved = if state.recovering { checkpoint(state) } else { ParseCheckpoint {} };
+        try {
+            if branch_item(bytes, tokens, &state, &statements, &tail)? => break;
+        } catch {
+            CompileError(error) => recover_statement_error(tokens, &state, saved, error)?,
+        }
+    }
+    let end = expect(tokens, &state, .RightBrace, "expected '}' after branch body")?;
+    state.depth -= 1;
+    return {
+        statements: &&statements,
+        tail: tail,
+        span: {
+            start: start.span.start,
+            end: end.span.end
+        },
+        braced: true
+    };
+}
+
+private const fn if_body(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    statement_form: bool
+) -> BranchBody throw CompileError {
+    if !statement_form || current(tokens, state).kind != .FatArrow {
+        return branch_block(bytes, tokens, &state)?;
+    }
+    let start = expect(tokens, &state, .FatArrow, "expected '=>' before simple statement")?;
+    let kind = current(tokens, state).kind;
+    if starts_control(tokens, state)
+        || kind == .While
+        || kind == .For
+        || (kind == .Const && tokens[state.position + 1].kind == .For) =>
+        throw compile_error(current(tokens, state).span, "expected a simple statement after '=>'");
+    let body = statement(bytes, tokens, &state)?;
+    let span = Span {
+        start: start.span.start,
+        end: body.span.end
+    };
+    return {
+        statements: [&&body],
+        tail: .None,
+        span: span,
+        braced: false
+    };
+}
+
+private const fn if_form(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    statement_form: bool
+) -> IfForm throw CompileError {
+    let start = current(tokens, state);
+    let stage = source_stage(tokens, &state);
+    expect(tokens, &state, .If, "expected 'if'")?;
+    if state.depth >= 128 =>
+        throw compile_error(start.span, "conditional nesting exceeds the initial compiler limit");
+    state.depth += 1;
+    var branches: Vector<IfBranch> = [];
+    var otherwise = OptionalBranch::None;
+    while {
+        let condition = expression(bytes, tokens, &state, false)?;
+        let operator = current(tokens, state);
+        let tested_type = if accept(tokens, &state, .Is) {
+            if stage != .Static =>
+                throw compile_error(operator.span, "a type test requires 'const if'");
+            TypeAnnotation::Explicit(read_type(bytes, tokens, &state)?)
+        } else {
+            TypeAnnotation::Inferred
+        };
+        if !branches.is_empty() {
+            match (branches[0].tested_type, tested_type) {
+                (.Explicit(_), .Inferred) | (.Inferred, .Explicit(_)) => throw compile_error(
+                    operator.span,
+                    "an if chain cannot mix type tests and value conditions"
+                ),
+                _ => {},
+            }
+        }
+        let body = if_body(bytes, tokens, &state, statement_form)?;
+        branches.push({
+            condition: condition,
+            tested_type: tested_type,
+            body: &&body
+        });
+        if !accept(tokens, &state, .Else) => break;
+        if !accept(tokens, &state, .If) {
+            otherwise = .Value(if_body(bytes, tokens, &state, statement_form)?);
+            break;
+        }
+    }
+    state.depth -= 1;
+    return {
+        stage: stage,
+        branches: &&branches,
+        otherwise: &&otherwise,
+        span: {
+            start: start.span.start,
+            end: tokens[state.position - 1].span.end
+        }
+    };
+}
+
+const fn control_expression(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    statement_form: bool
+) -> ExprID throw CompileError {
+    let kind = if current(tokens, state).kind == .Const {
+        tokens[state.position + 1].kind
+    } else {
+        current(tokens, state).kind
+    };
+    if kind == .If {
+        let form = if_form(bytes, tokens, &state, statement_form)?;
+        let span = form.span;
+        return append_expression(&state, .If(&&form), span);
+    }
+    if kind == .Try {
+        let form = try_form(bytes, tokens, &state)?;
+        let span = form.span;
+        return append_expression(&state, .Try(&&form), span);
+    }
+    let form = match_form(bytes, tokens, &state)?;
+    let span = form.span;
+    return append_expression(&state, .Match(&&form), span);
+}
+
+private const fn arm_body(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> BranchBody throw CompileError {
+    let token = current(tokens, state);
+    if token.kind == .LeftBrace && !starts_named_initializers(tokens, state.position + 1) {
+        return branch_block(bytes, tokens, &state)?;
+    }
+    if starts_transfer(token.kind) {
+        let transfer = transfer_statement(bytes, tokens, &state, false)?;
+        let span = transfer.span;
+        return {
+            statements: [&&transfer],
+            tail: .None,
+            span: span,
+            braced: false
+        };
+    }
+    let value = expression(bytes, tokens, &state, true)?;
+    return {
+        statements: [],
+        tail: .Value(value),
+        span: state.output.expressions[value.index].span,
+        braced: false
+    };
+}
+
+private const fn match_form(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> MatchForm throw CompileError {
+    let start = current(tokens, state);
+    let stage = source_stage(tokens, &state);
+    expect(tokens, &state, .Match, "expected 'match'")?;
+    if state.depth >= 128 =>
+        throw compile_error(start.span, "match nesting exceeds the initial compiler limit");
+    state.depth += 1;
+    let subject = expression(bytes, tokens, &state, false)?;
+    expect(tokens, &state, .LeftBrace, "expected '{' after match subject")?;
+    var arms: Vector<MatchArm> = [];
+    while current(tokens, state).kind != .RightBrace {
+        let pattern = read_pattern(bytes, tokens, &state)?;
+        var guard = OptionalExpr::None;
+        if accept(tokens, &state, .If) => guard = .Value(expression(bytes, tokens, &state, true)?);
+        expect(tokens, &state, .FatArrow, "expected '=>' after match pattern")?;
+        let body = arm_body(bytes, tokens, &state)?;
+        arms.push({
+            pattern: pattern,
+            guard: guard,
+            body: &&body,
+            span: {
+                start: state.output.patterns[pattern.index].span.start,
+                end: tokens[state.position - 1].span.end
+            }
+        });
+        if !accept(tokens, &state, .Comma) => break;
+    }
+    let end = expect(tokens, &state, .RightBrace, "expected '}' after match arms")?;
+    state.depth -= 1;
+    return {
+        stage: stage,
+        subject: subject,
+        arms: &&arms,
+        span: {
+            start: start.span.start,
+            end: end.span.end
+        }
+    };
+}
+
+private const fn catch_alternative(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> CatchAlternative throw CompileError {
+    let start = current(tokens, state);
+    if start.kind == .Identifier && spelling(bytes, start.span) == "_" {
+        state.position += 1;
+        return {
+            kind: .Wildcard,
+            span: start.span
+        };
+    }
+    if start.kind != .Identifier && start.kind != .ColonColon =>
+        throw compile_error(start.span, "expected a failure type or '_' in catch");
+    let owner = read_type(bytes, tokens, &state)?;
+    expect(tokens, &state, .LeftParen, "expected '(' after catch failure type")?;
+    let pattern = read_pattern(bytes, tokens, &state)?;
+    let end = expect(tokens, &state, .RightParen, "expected ')' after catch payload pattern")?;
+    return {
+        kind: .Typed(owner, pattern),
+        span: {
+            start: start.span.start,
+            end: end.span.end
+        }
+    };
+}
+
+private const fn try_form(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> TryForm throw CompileError {
+    let start = expect(tokens, &state, .Try, "expected 'try'")?;
+    if state.depth >= 128 =>
+        throw compile_error(start.span, "try nesting exceeds the initial compiler limit");
+    state.depth += 1;
+    let body = branch_block(bytes, tokens, &state)?;
+    expect(tokens, &state, .Catch, "expected 'catch' after try body")?;
+    expect(tokens, &state, .LeftBrace, "expected '{' after 'catch'")?;
+    var arms: Vector<CatchArm> = [];
+    while current(tokens, state).kind != .RightBrace {
+        let arm_start = current(tokens, state).span.start as usize;
+        var alternatives: Vector<CatchAlternative> = [catch_alternative(bytes, tokens, &state)?];
+        while accept(tokens, &state, .Pipe) {
+            alternatives.push(catch_alternative(bytes, tokens, &state)?);
+        }
+        var guard = OptionalExpr::None;
+        if accept(tokens, &state, .If) => guard = .Value(expression(bytes, tokens, &state, true)?);
+        expect(tokens, &state, .FatArrow, "expected '=>' after catch pattern")?;
+        let handler = arm_body(bytes, tokens, &state)?;
+        arms.push({
+            alternatives: &&alternatives,
+            guard: guard,
+            body: &&handler,
+            span: byte_span(arm_start, tokens[state.position - 1].span.end as usize)
+        });
+        if !accept(tokens, &state, .Comma) => break;
+    }
+    let end = expect(tokens, &state, .RightBrace, "expected '}' after catch arms")?;
+    state.depth -= 1;
+    return {
+        body: &&body,
+        arms: &&arms,
+        span: {
+            start: start.span.start,
+            end: end.span.end
+        }
+    };
+}

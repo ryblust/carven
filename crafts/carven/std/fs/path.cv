@@ -1,0 +1,5 @@
+import <carven/std/fs/path.hpp>;
+
+import(cpp) const fn parent(path: str) -> String = ::carven::standard::fs::parent;
+import(cpp) const fn join(base: str, path: str) -> String = ::carven::standard::fs::join;
+import(cpp) const fn filename(path: str) -> String = ::carven::standard::fs::filename;

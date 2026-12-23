@@ -1,511 +1,1469 @@
-import .compilation using compile_plan;
-import .fingerprint using fingerprint;
-
-import .inputs using {
-    BuildInput,
-    ImplementationIndex,
-    compilation_inputs,
-    implementation_files,
-    index_implementations,
-    input_closure,
-    record_dependencies,
-    required_syslinks,
-    source_roots,
+import .artifacts using { claim_closed_storage, record_output, record_product }
+import .cache using wait_for_sdk;
+import .clean using run_cache;
+import .compilation using {
+    ImplementationManifest,
+    OwnedImplementation,
+    ProvidedImplementation,
+    decode,
+    produce,
 }
-
-import .objects using { compile_objects, native_identity, native_platform, object_path }
-import .plan using { ResolvedPlan, append_paths, append_carven_sources }
-
-import .platform using {
-    files,
-    run,
-    canonical,
-    process_error,
-    directory,
-    remove,
-    cached_text,
-    write_text,
+import .delivery using Delivery;
+import .graph using { InputGraph, required_system_libraries }
+import .interfaces using commit_interfaces;
+import .library using { Reuse, new_reuse, report_reuse }
+import .link using { build_product, default_link_environment, executable_command }
+import .lock using { claim_build, release_build, try_product, wait_for_product }
+import .native using { prepare, supports_authored_reuse }
+import .objects using { DriverProbe, dependency_flag, native_platform, object_path }
+import .plan using { ResolvedPlan, ResolvedTarget, append_paths, source_plan }
+import .platform using { cached_text, canonical, directory, resolve }
+import .progress using { BuildProgress, Progress }
+import .receipt using { Receipt, Recipe, same_recipe }
+import .reuse using { current, eligible_target, key, manifest_path, manifest_stamp, resume }
+import .schedule using { Schedule, replay }
+import .testing using TestQueue;
+import .units using {
+    CompileGroup,
+    GeneratedJob,
+    PendingUnit,
+    Units,
+    complete_generated_job,
+    advance_delivery,
+    complete_production_job,
+    current_generated_donor,
+    discard_generated,
+    finish_unit,
+    has_production,
+    next_unit,
+    prepare_units,
+    use_role_object
 }
-
+import .work using { ProductRequest, TestRequest, Work, uses_shared_authored_source }
 import std::build using { BuildError, BuildOutput }
 import std::collections using { HashMap, HashSet, Lookup }
-import std::compiler using { CompilerError, read_manifest }
-import std::fs using { parent, join }
-import std::json using JSONValueError;
+import std::compiler using { Compilation, CompilationUnit, NominalLayout }
+import std::compiler.link using SystemLibraries;
+import std::compiler.timing using { begin_phase, end_phase }
+import std::fs using { FileLock, join, parent }
+import std::process using { environment_set, operating_system }
+import std::utf using { ends_with, starts_with }
 
-import std::process using { ProcessError, environment, find_executable }
+private struct ImplementationObject {
+    path: String,
+    stamp: String,
+    abi: String,
+}
 
-import std::utf using ends_with;
+private struct ImplementationArchive {
+    manifest: ImplementationManifest,
+    stamp: String,
+    objects: HashMap<String, ImplementationObject>,
+}
 
-private const fn native_tool(variable: str, fallback: str) -> String throw BuildError {
-    let configured = try {
-        environment(variable)?
-    } catch {
-        ProcessError(error) => throw process_error(f"cannot read {variable}", error),
+private struct ImplementationInputs {
+    objects: HashMap<String, String>,
+    owners: HashMap<String, usize>,
+}
+
+private struct Archive {
+    generated: String,
+    headers: Vector<String>,
+    types: HashSet<String>,
+    layouts: HashMap<String, NominalLayout>,
+    modules: HashSet<String>,
+    native_sources: HashSet<String>,
+    requirements: Vector<SystemLibraries>,
+    implementations: Lookup<ImplementationArchive>,
+}
+
+private const fn used_private_prefix(group: CompileGroup) -> bool =>
+    match group.native.pch {
+        .Missing => group.prefix.is_empty(),
+        .Found(_) => group.prefix == join(group.native.native_root, "runtime-prefix.pch"),
     };
-    let selected = if configured.is_empty() { fallback } else { configured.as_str() };
-    return try {
-        find_executable(selected)?
-    } catch {
-        ProcessError(error) => throw process_error(f"cannot find tool '{selected}'", error),
+
+private const fn archive_header(root: str, path: str) -> String {
+    let prefix: String = if ends_with(root, "/") { root } else { f"{root}/" };
+    assert(starts_with(path, prefix), "a provided header belongs to its generated product");
+    return String::from_utf8_unchecked(path.bytes.slice(prefix.byte_length(), path.byte_length()));
+}
+
+private const fn archive_result(
+    compilation: Compilation,
+    generated: str,
+    implementations: [String],
+    packaged: HashMap<String, String>,
+    &&requirements: Vector<SystemLibraries>
+) -> Archive throw BuildError {
+    var selected = HashSet<String>::with_capacity(implementations.length());
+    append_paths(&selected, implementations);
+    var root = String {};
+    var headers: Vector<String> = [];
+    var types = HashSet<String>::new();
+    var layouts = HashMap<String, NominalLayout>::new();
+    var modules = HashSet<String>::new();
+    var generated_sources = HashSet<String>::new();
+    for artifact in compilation.artifacts {
+        if artifact.kind != .NativeSource => continue;
+        let path = artifact.path;
+        generated_sources.insert(&&path);
+    }
+    var native_sources = HashSet<String>::new();
+    for source in implementations {
+        if generated_sources.contains(source) => continue;
+        let path = source;
+        native_sources.insert(&&path);
+    }
+    for unit in compilation.native_units {
+        // Downstream links still see the dependency that owns this member.
+        // Packaging it into this archive preserves its standalone C++ ABI.
+        if !selected.contains(unit.path) || packaged.contains(unit.path) => continue;
+        match unit.source {
+            .Found(source) if ends_with(source, ".cv") => {
+                let path = source;
+                modules.insert(&&path);
+            },
+            _ => {},
+        }
+        if !unit.provided_headers.is_empty() && root.is_empty() => root = canonical(generated)?;
+        for header in unit.provided_headers {
+            headers.push(archive_header(root, header));
+        }
+        for type in unit.provided_types {
+            let identity = type;
+            types.insert(&&identity);
+        }
+        for layout in unit.nominal_layouts {
+            let identity = layout.identity;
+            let owner = layout;
+            layouts.insert(&&identity, &&owner);
+        }
+    }
+    return {
+        generated: &&root,
+        headers: &&headers,
+        types: &&types,
+        layouts: &&layouts,
+        modules: &&modules,
+        native_sources: &&native_sources,
+        requirements: &&requirements,
+        implementations: .Missing,
     };
 }
 
-private struct TargetCompilation {
-    roots: Vector<usize>,
-    inputs: Vector<usize>,
-    objects: Vector<String>,
-    implementations: HashSet<String>,
+private struct BuildBatch {
+    driver: DriverProbe,
+    test_action: bool,
+    announce: bool,
+    publish_prefix: bool,
+    products: usize,
+    archives: HashMap<usize, Archive>,
+    authored: bool,
 }
 
-private struct CompileGroup {
-    key: String,
-    arguments: Vector<String>,
-    inputs: Vector<BuildInput>,
-    index: ImplementationIndex,
-    completed: HashSet<String>,
-    search_roots: HashSet<String>,
-    identity: String,
-}
+private const fn shared_authored_driver() -> bool =>
+    // The Apple driver can encode the original -I options in native output.
+    !environment_set("RC_DEBUG_OPTIONS") && !environment_set("RC_DEBUG_PREFIX_MAP");
 
-private const fn inside(path: str, root: str) -> bool {
-    var current = path as String;
-    while !current.is_empty() {
-        if current == root => return true;
-        let next = parent(current);
-        if next == current => break;
-        current = next;
+private const fn supports_closed_executable(plan: ResolvedPlan, target: ResolvedTarget) -> bool {
+    if plan.profile != .Release
+        || target.kind != .Executable
+        || target.settings.lto != .Thin
+        || !target.settings.pch
+        || !target.compile_flags.is_empty()
+        || !target.defines.is_empty()
+        || !target.compile_inputs.is_empty()
+        || !shared_authored_driver()
+        || operating_system() != .MacOS =>
+        return false;
+    match target.role {
+        .TestTarget(_) => return false,
+        .Product => {},
+    }
+    for source in target.sources {
+        if ends_with(source, ".cpp") => return true;
     }
     return false;
 }
 
-private const fn search_identity(
-    roots: [String],
-    excluded: str,
-    artifacts: HashSet<String>,
-    &inventories: HashMap<String, String>
-) -> String throw BuildError {
-    var values: Vector<String> = [];
-    for root in roots {
-        let found = inventories.find(root);
-        if found != nullptr {
-            values.append([root, *found]);
-            continue;
+private struct ProductWork {
+    index: usize,
+    output: BuildOutput,
+    progress: Progress,
+    units: Units,
+    receipt: Receipt,
+    compilation: Compilation,
+    modules: HashSet<String>,
+    implementation_inputs: ImplementationInputs,
+    owned_implementations: Vector<OwnedImplementation>,
+    inherited: Vector<SystemLibraries>,
+    recipe: Recipe,
+    manifest: String,
+    digest: String,
+    accepted: String,
+    proof: String,
+    replayable: bool,
+}
+
+private enum ProductPreparation {
+    Empty,
+    Ready(BuildOutput),
+    Pending(ProductWork)
+}
+
+private const fn supports_implementation_target(target: ResolvedTarget) -> bool =>
+    target.defines.is_empty()
+    && target.compile_flags.is_empty()
+    && target.compile_inputs.is_empty()
+    && target.settings.lto == .Off;
+
+private const fn coherent_implementation_target(
+    producer: ResolvedTarget,
+    consumer: ResolvedTarget
+) -> bool =>
+    supports_implementation_target(consumer)
+    && producer.settings.cpp_standard == consumer.settings.cpp_standard
+    && producer.settings.rtti == consumer.settings.rtti
+    && producer.settings.exceptions == consumer.settings.exceptions;
+
+private const fn implementation_offers(
+    owner: ResolvedPlan,
+    selected: usize,
+    batch: BuildBatch
+) -> (Vector<String>, Vector<String>) throw BuildError {
+    var manifests: Vector<String> = [];
+    var digests: Vector<String> = [];
+    for dependency in owner.targets[selected].dependencies {
+        let archive = batch.archives.find(dependency);
+        if archive == nullptr => continue;
+        match archive->implementations {
+            .Found(impl) if coherent_implementation_target(
+                owner.targets[dependency],
+                owner.targets[selected]
+            ) => {
+                if manifest_stamp(impl.manifest.manifest) != impl.stamp => throw BuildError {
+                    message: f"implementation archive '{owner.targets[dependency].name}' changed while starting its consumer",
+                    ...
+                };
+                let path = impl.manifest.manifest;
+                let digest = impl.manifest.digest;
+                manifests.push(&&path);
+                digests.push(&&digest);
+            },
+            _ => {},
         }
-        // Explicit inputs below the work root remain inputs. Ancestor
-        // searches exclude compiler and build products from their inventory.
-        let excluded_root = if inside(root, excluded) { "" } else { excluded };
-        let entries = files({
-            root: root,
-            recursive: true,
-            excluded_root: excluded_root
-        })?;
-        var paths: Vector<String> = [];
-        for path in entries {
-            if !artifacts.contains(path) => paths.push(path);
+    }
+    return (&&manifests, &&digests);
+}
+
+private const fn implementation_inputs(
+    owner: ResolvedPlan,
+    selected: usize,
+    batch: BuildBatch,
+    generated: str,
+    units: [CompilationUnit],
+    provided: [ProvidedImplementation]
+) -> ImplementationInputs throw BuildError {
+    var objects = HashMap<String, String>::new();
+    var owners = HashMap<String, usize>::new();
+    if provided.is_empty() => return {
+        objects: &&objects,
+        owners: &&owners,
+    };
+    let root = canonical(generated)?;
+    let target = owner.targets[selected];
+    for proof in provided {
+        let candidate = join(root, proof.member.unit);
+        var selected_source = false;
+        for unit in units {
+            if unit.path != candidate => continue;
+            match unit.source {
+                .Found(source) if source == proof.member.source => { selected_source = true; },
+                _ => {},
+            }
+            break;
         }
-        let identity = fingerprint([], paths);
-        values.append([root, identity]);
-        let key = root;
-        inventories.insert(&&key, &&identity);
+        if !selected_source
+            || !starts_with(proof.member.unit, "modules/")
+            || !ends_with(proof.member.unit, ".cpp")
+            || objects.contains(candidate) =>
+            throw BuildError {
+                message: f"invalid provided implementation '{proof.member.source}'",
+                ...
+            };
+        var found = false;
+        for dependency in target.dependencies {
+            let archive = batch.archives.find(dependency);
+            if archive == nullptr => continue;
+            match archive->implementations {
+                .Found(implementation)
+                if implementation.manifest.manifest == proof.archive.manifest
+                    && implementation.manifest.digest == proof.archive.digest
+                    && manifest_stamp(implementation.manifest.manifest) == implementation.stamp
+                    && coherent_implementation_target(owner.targets[dependency], target) => {
+                    let member = implementation.objects.find(proof.member.source);
+                    if member == nullptr
+                        || member->abi != proof.member.abi
+                        || manifest_stamp(member->path) != member->stamp =>
+                        continue;
+                    let object = member->path;
+                    let path = candidate;
+                    objects.insert(&&path, &&object);
+                    let consumer_unit = candidate;
+                    let dependency_index = dependency;
+                    owners.insert(&&consumer_unit, &&dependency_index);
+                    found = true;
+                    break;
+                },
+                _ => {},
+            }
+        }
+        if !found => throw BuildError {
+            message: f"no current native owner for provided implementation '{proof.member.source}'",
+            ...
+        };
     }
-    return fingerprint([], values);
+    return {
+        objects: &&objects,
+        owners: &&owners
+    };
 }
 
-private const fn provided_by_dependency(
-    source: String,
-    dependencies: [usize],
-    selected: [TargetCompilation]
-) -> bool {
-    for dependency in dependencies {
-        if selected[dependency].implementations.contains(source) => return true;
+private const fn prepare_product(
+    owner: ResolvedPlan,
+    selected: usize,
+    &batch: BuildBatch,
+    request: ProductRequest,
+    &checked_tests: HashSet<String>,
+    interactive: bool,
+    slots: usize
+) -> ProductPreparation throw BuildError {
+    var plan = source_plan(owner, selected);
+    plan.jobs = slots;
+    let targets: [ResolvedTarget] = plan.targets;
+    let product = plan.order.last();
+    let target = targets[product];
+    let progress = Progress::new(target.name, interactive);
+    let layout = target.layout;
+    let generated = layout.generated;
+    let no_entry = target.kind == .StaticLibrary;
+    let test_product = request.tests && !no_entry;
+    let independent = match target.role {
+        .Product => false,
+        .TestTarget(_) => true,
+    };
+    let work_identity = resolve(plan.output_directory)?;
+    let output = BuildOutput {
+        name: target.name,
+        path: target.output,
+        kind: target.kind
+    };
+    var artifact_index = HashSet<String>::new();
+    let artifact = target.output_identity;
+    artifact_index.insert(&&artifact);
+    // An archive or an opaque link input can provide a native entry.
+    var needs_entry = target.kind == .Executable
+        && !test_product
+        && target.libraries.is_empty()
+        && target.link_flags.is_empty()
+        && target.system_libraries.is_empty();
+    var all_sources = HashSet<String>::new();
+    for input in targets {
+        append_paths(&all_sources, input.sources);
     }
-    return false;
-}
+    if test_product && all_sources.is_empty() => return .Empty;
+    record_product(layout, plan.root)?;
+    let tests: (Vector<String>, Vector<String>, Vector<String>) = if test_product {
+        var blocked = HashSet<String>::new();
+        for index in target.source_dependencies {
+            append_paths(&blocked, targets[index].sources);
+        }
+        (
+            target.test_roots,
+            blocked.into_values(),
+            if independent { [] } else {
+                Vector<String>::from_slice(checked_tests.values())
+            }
+        )
+    } else { ([], [], []) };
 
-// A product record includes its output as well as every known input. Named
-// external libraries and unrestricted flags are deliberately not assumed stable.
-private const fn build_product(
-    command: [String],
-    dependencies: [String],
-    output: str,
-    state: str,
-    identity: str,
-    reusable: bool,
-    archive: bool
-) throw BuildError {
-    var paths = Vector<String>::from_slice(dependencies);
-    paths.append([command[0], output as String]);
-    var values = Vector<String>::from_slice(command);
-    values.push(identity as String);
-    let current = if reusable { fingerprint(paths, values) } else { "" };
-    if !current.is_empty() && current == cached_text(state) => return;
-    write_text(state, "")?;
-    if archive => remove(output)?;
-    run(command)?;
-    if reusable => write_text(state, fingerprint(paths, values))?;
-}
-
-private const fn test_entry(generated: str) -> Lookup<String> throw BuildError {
-    try {
-        let manifest = read_manifest(generated)?;
-        if manifest.get("runtime_test_count")?.as_i64()? == 0 => return .Missing;
-        let artifacts = manifest.get("artifacts")?;
-        for artifact in artifacts.elements()? {
-            if artifact.get("role")?.as_str()? == "test-entry" => return .Found(
-                join(generated, artifact.get("path")?.as_str()?)
+    var types = HashMap<String, usize>::new();
+    var layouts: Vector<NominalLayout> = [];
+    for dependency in owner.targets[selected].dependencies {
+        if owner.targets[dependency].kind != .StaticLibrary => continue;
+        needs_entry = false;
+        let archive = batch.archives.find(dependency);
+        assert(archive != nullptr, "link dependencies are built in topological order");
+        for type in archive->types.values() {
+            let prior = types.find(type);
+            if prior != nullptr => throw BuildError {
+                message: f"archives '{owner.targets[*prior].name}' and '{owner.targets[dependency].name}' both provide Carven type '{type}'",
+                ...
+            };
+            let identity = type;
+            let index = dependency;
+            types.insert(&&identity, &&index);
+            let definition = archive->layouts.find(type);
+            layouts.push(
+                if definition != nullptr { *definition } else { NominalLayout {
+                        identity: type,
+                        ...
+                    } }
             );
         }
-        throw BuildError { message: "test generation did not provide an entry" };
-    } catch {
-        CompilerError(error) => throw BuildError { message: error.message },
-        JSONValueError(_) => throw BuildError { message: "invalid test compilation manifest" },
+    }
+
+    progress.preparing(target.output);
+    let implementations = implementation_offers(owner, selected, batch)?;
+    let archive = !implementations.0.is_empty()
+        || (no_entry && all_sources.length() == 1 && supports_implementation_target(target));
+    let production = produce(
+        plan.root,
+        all_sources.values(),
+        generated,
+        test_product,
+        &&tests,
+        independent,
+        no_entry,
+        needs_entry,
+        layout.state,
+        &&layouts,
+        archive,
+        &&implementations
+    )?;
+    let manifest = manifest_path(production);
+    let closed_executable = supports_closed_executable(plan, target);
+    let can_reuse = !test_product
+        && (batch.test_action || batch.products <= 1)
+        && !batch.publish_prefix
+        && !closed_executable
+        && operating_system() == .MacOS
+        && eligible_target(owner.targets[selected]);
+    if can_reuse => begin_phase("Check build cache");
+    let stamp = if can_reuse { manifest_stamp(manifest) } else { String {} };
+    let link_state = join(layout.state, "link.state");
+    let saved = if stamp.is_empty() { String {} } else { cached_text(link_state) };
+    let attempt = resume(
+        plan,
+        work_identity,
+        artifact_index,
+        saved,
+        manifest,
+        stamp,
+        &batch.driver
+    );
+    if can_reuse => end_phase("Check build cache");
+    if attempt.hit {
+        commit_interfaces(layout, target.name, owner.profile, manifest, test_product);
+        record_output(layout, target.output)?;
+        if batch.announce => progress.finish(output.path);
+        return .Ready(output);
+    }
+
+    begin_phase("Read product manifest");
+    let decoded = decode(production, generated, join(layout.state, "queries"))?;
+    end_phase("Read product manifest");
+    if decoded.product.test_runner {
+        match target.role {
+            .TestTarget(run) if !run.cases.is_empty() => throw BuildError {
+                message: f"test '{target.name}' requires a program entry to run named cases",
+                ...
+            },
+            _ => {},
+        }
+    }
+    if test_product && !independent => append_paths(&checked_tests, decoded.test_owners);
+    if test_product
+        && (!independent || decoded.product.test_runner)
+        && decoded.product.runtime_test_count == 0 =>
+        return .Empty;
+    var includes = decoded.product.include_dirs;
+    var headers = HashSet<String>::new();
+    var modules = HashSet<String>::new();
+    var archived_sources = HashSet<String>::new();
+    var inherited: Vector<SystemLibraries> = [];
+    for dependency in owner.targets[selected].dependencies {
+        if owner.targets[dependency].kind != .StaticLibrary => continue;
+        let archive = batch.archives.find(dependency);
+        assert(archive != nullptr, "link dependencies are built in topological order");
+        if !archive->generated.is_empty() => includes.push(archive->generated);
+        for header in archive->headers {
+            let name = header;
+            if !headers.insert(&&name) => throw BuildError {
+                message: f"several archives provide '{header}'",
+                ...
+            };
+        }
+        for source in archive->modules.values() {
+            let path = source;
+            if !modules.insert(&&path) => throw BuildError {
+                message: f"several dependency archives compile Carven source '{source}'",
+                ...
+            };
+        }
+        append_paths(&archived_sources, archive->native_sources.values());
+        inherited.append(archive->requirements);
+    }
+    let owned_inputs = implementation_inputs(
+        owner,
+        selected,
+        batch,
+        generated,
+        decoded.product.native_units,
+        decoded.provided
+    )?;
+    if !owned_inputs.objects.is_empty() {
+        for unit in decoded.product.native_units {
+            if !owned_inputs.objects.contains(unit.path) => continue;
+            let source = unit.path;
+            archived_sources.insert(&&source);
+        }
+    }
+    if !types.is_empty() {
+        for unit in decoded.product.native_units {
+            for type in unit.provided_types {
+                let prior = types.find(type);
+                if prior != nullptr => throw BuildError {
+                    message: f"product '{target.name}' and archive '{owner.targets[*prior].name}' both provide Carven type '{type}'",
+                    ...
+                };
+            }
+        }
+    }
+    if !headers.is_empty() {
+        let root = resolve(generated)?;
+        for unit in decoded.product.native_units {
+            for header in unit.provided_headers {
+                let name = archive_header(root, header);
+                if headers.contains(name) => throw BuildError {
+                    message: f"product and archive both provide '{name}'",
+                    ...
+                };
+            }
+        }
+    }
+    let accepted = if !stamp.is_empty() && manifest_stamp(manifest) == stamp {
+        stamp
+    } else { String {} };
+    let recipe = Recipe {
+        manifest: accepted,
+        includes: includes,
+        pch: decoded.product.pch
+    };
+    let replayable = !accepted.is_empty() && decoded.builtin && decoded.product.cacheable;
+    var checked = false;
+    begin_phase("Prepare native build");
+    let native = match attempt.replayed {
+        .Found(replayed) if replayable && same_recipe(replayed.recipe, recipe) => {
+            checked = true;
+            replayed.preparation
+        },
+        _ => prepare(
+            plan,
+            work_identity,
+            includes,
+            decoded.product.pch,
+            artifact_index,
+            batch.publish_prefix,
+            &batch.driver
+        )?,
+    };
+    end_phase("Prepare native build");
+    let eligible = !accepted.is_empty()
+        && native.reusable
+        && decoded.product.crafts.is_empty()
+        && !decoded.product.inputs.is_empty();
+    let flag = if eligible { dependency_flag(true, native.full_depfile)? } else { "" };
+    let proof = if eligible { key(plan, native, accepted, flag) } else { String {} };
+    if !checked
+        && !proof.is_empty()
+        && current(saved, proof, plan, native, flag)?
+        && manifest_stamp(manifest) == accepted
+    {
+        commit_interfaces(layout, target.name, owner.profile, manifest, test_product);
+        record_output(layout, target.output)?;
+        if batch.announce => progress.finish(output.path);
+        return .Ready(output);
+    }
+
+    let graph = InputGraph::for_product(decoded.product, native.providers, targets)?;
+    let roots: [usize; 1] = [graph.target(product)];
+    let receipt = Receipt::new(!proof.is_empty());
+    var generated_sources = HashSet<String>::new();
+    if !native.generated_arguments.is_empty() {
+        for artifact in decoded.product.artifacts {
+            if artifact.kind != .NativeSource => continue;
+            let path = artifact.path;
+            generated_sources.insert(&&path);
+        }
+    }
+    var authored_sources = HashSet<String>::new();
+    let direct = batch.authored && uses_shared_authored_source(target);
+    let paired = decoded.builtin && !request.authored_group.is_empty();
+    if native.reusable && (direct || paired) {
+        // Project roots and imported source libraries nominate authored files.
+        // Only selected graph nodes ever reach the object reuse check.
+        for craft in decoded.product.crafts {
+            for member in craft.targets {
+                if member.kind == "source-library" => append_paths(&all_sources, member.sources);
+            }
+        }
+        for source in all_sources.values() {
+            if !ends_with(source, ".cpp") || generated_sources.contains(source) => continue;
+            let path = source;
+            authored_sources.insert(&&path);
+        }
+    }
+    let native_production = closed_executable && native.complete_dependencies;
+    var delivery: Lookup<Delivery> = .Missing;
+    if decoded.builtin
+        && decoded.product.cacheable
+        && !native.bundled_identity.is_empty()
+        && native.shared.publish
+        && !native.shared.header.is_empty()
+        && native.direct_view
+        && !environment_set("RC_DEBUG_OPTIONS")
+        && !environment_set("RC_DEBUG_PREFIX_MAP")
+    {
+        let cache = join(layout.scope, f"state/.carven-closed-objects/{target.name}");
+        if claim_closed_storage(cache) {
+            var inputs = Delivery::new(cache, generated, native.shared.identity, native.sdk)?;
+            for artifact in decoded.product.artifacts {
+                if artifact.kind == .GeneratedHeader => inputs.add_header(artifact.path);
+            }
+            // Closed sources and native imports use the same physical source view.
+            // Only the observed inputs and the full command can select an object.
+            let sdk = f"{native.sdk}/";
+            for unit in decoded.product.native_units {
+                let closed = decoded.product.closed_native_inputs.contains(unit.path);
+                match unit.source {
+                    .Found(source) if source != unit.path =>
+                        inputs.add_source(unit.path, unit.headers, sdk, closed),
+                    _ => {},
+                }
+            }
+            delivery = .Found(&&inputs);
+        }
+    }
+    let peers = native.shared.publish
+        && batch.authored
+        && closed_executable
+        && decoded.builtin
+        && decoded.product.cacheable
+        && !native.bundled_identity.is_empty()
+        && native.direct_view
+        && native.reusable
+        && target.include_dirs.is_empty()
+        && target.headers.is_empty();
+    let group = CompileGroup {
+        peers: {
+            root: if peers { resolve(generated)? } else { "" },
+            relative: generated,
+            rows: HashMap<String, Vector<String>>::new(),
+            ...
+        },
+        delivery: &&delivery,
+        native: &&native,
+        graph: &&graph,
+        generated_sources: &&generated_sources,
+        authored_sources: &&authored_sources,
+        authored_group: request.authored_group,
+        direct_authored: direct,
+        scheduled: HashSet<String>::new(),
+        prefix: "",
+        closed_inputs: decoded.product.closed_native_inputs,
+        closed_runtime_headers: decoded.product.closed_runtime_headers,
+        closed_root: if (!native_production
+                && (request.authored_group.is_empty() || target.generated_source_root.is_empty()))
+            || !decoded.builtin
+            || !decoded.product.cacheable
+            || decoded.product.closed_native_inputs.is_empty()
+            || !shared_authored_driver()
+        { String {} } else { resolve(generated)? },
+        closed_prefix: .Missing,
+        production: if native_production {
+            join(layout.scope, f"state/.carven-closed-objects/{target.name}")
+        } else { "" },
+    };
+    let units = prepare_units(&&group, target, roots, &&archived_sources, receipt, progress)?;
+    return .Pending({
+        index: selected,
+        output: &&output,
+        progress: &&progress,
+        units: &&units,
+        receipt: &&receipt,
+        modules: &&modules,
+        implementation_inputs: &&owned_inputs,
+        owned_implementations: decoded.owned,
+        inherited: &&inherited,
+        recipe: &&recipe,
+        manifest: &&manifest,
+        digest: decoded.digest,
+        accepted: &&accepted,
+        proof: &&proof,
+        replayable: replayable,
+        compilation: (&&decoded).product,
+    });
+}
+
+private const fn publish_product(
+    owner: ResolvedPlan,
+    &batch: BuildBatch,
+    tests: bool,
+    &work: ProductWork,
+    slots: usize
+) throw BuildError {
+    let selected = work.index;
+    let target = owner.targets[selected];
+    let layout = target.layout;
+    let generated = layout.generated;
+    let no_entry = target.kind == .StaticLibrary;
+    let group = addressof(work.units.group);
+    let roots = work.units.roots;
+    let archived_sources = work.units.archived_sources;
+    let link_state = join(layout.state, "link.state");
+    let closure = group->graph.closure(roots)?;
+    group->graph.check_archive_sources(
+        closure,
+        work.modules,
+        work.implementation_inputs.objects,
+        target.name
+    )?;
+    var implementations = group->graph.implementations(closure)?;
+    if !archived_sources.is_empty() {
+        var owned: Vector<String> = [];
+        for source in implementations {
+            if !archived_sources.contains(source)
+                || work.implementation_inputs.objects.contains(source) =>
+                owned.push(source);
+        }
+        implementations = &&owned;
+    }
+    var objects: Vector<String> = [];
+    var linked_implementation_counts = HashMap<usize, usize>::new();
+    for source in implementations {
+        let provider = work.implementation_inputs.objects.find(source);
+        if provider == nullptr {
+            let shared = work.units.production_objects.find(source);
+            objects.push(
+                if shared == nullptr { object_path(layout.objects, source) } else { *shared }
+            );
+        } else {
+            objects.push(*provider);
+            let archive = work.implementation_inputs.owners.find(source);
+            assert(archive != nullptr);
+            let count = linked_implementation_counts.find_mut(*archive);
+            if count == nullptr {
+                let index = *archive;
+                linked_implementation_counts.insert(&&index, 1);
+            } else {
+                *count += 1;
+            }
+        }
+    }
+    let requirements = group->graph.system_requirements(closure);
+    let native_reusable = group->native.reusable;
+    let identity = group->native.compiler_identity;
+    let path = target.output;
+    let output_directory = parent(path);
+    if !output_directory.is_empty() => directory(output_directory)?;
+    if no_entry {
+        let archiver = group->native.archiver;
+        var command: Vector<String> = [archiver, "rcs", path];
+        command.append(objects);
+        var result = archive_result(
+            work.compilation,
+            generated,
+            implementations,
+            work.implementation_inputs.objects,
+            &&requirements
+        )?;
+
+        build_product(
+            {
+                arguments: &&command,
+                budget: .Unmanaged
+            },
+            objects,
+            target,
+            join(layout.state, "archive.state"),
+            identity,
+            native_reusable,
+            slots,
+            &work.progress
+        )?;
+        if !work.owned_implementations.is_empty()
+            && !work.digest.is_empty()
+            && !work.manifest.is_empty()
+            && work.owned_implementations.length() == objects.length()
+        {
+            let root = canonical(generated)?;
+            var owned = HashMap<String, ImplementationObject>::new();
+            for member in work.owned_implementations {
+                if !starts_with(member.unit, "modules/") || !ends_with(member.unit, ".cpp") =>
+                    continue;
+                let source = join(root, member.unit);
+                var declared = false;
+                for row in work.compilation.native_units {
+                    if row.path != source => continue;
+                    match row.source {
+                        .Found(identity) if identity == member.source => { declared = true; },
+                        _ => {},
+                    }
+                    break;
+                }
+                if !declared => continue;
+                let output = object_path(layout.objects, source);
+                var archived = false;
+                for object in objects {
+                    if object == output {
+                        archived = true;
+                        break;
+                    }
+                }
+                if !archived => continue;
+                let path = resolve(output)?;
+                let stamp = manifest_stamp(path);
+                if stamp.is_empty() => continue;
+                let identity = member.source;
+                owned.insert(
+                    &&identity,
+                    {
+                        path: path,
+                        stamp: stamp,
+                        abi: member.abi
+                    }
+                );
+            }
+            let manifest = manifest_stamp(work.manifest);
+            if !manifest.is_empty() && owned.length() == objects.length() =>
+                result.implementations = .Found({
+                    manifest: {
+                        manifest: work.manifest,
+                        digest: work.digest
+                    },
+                    stamp: manifest,
+                    objects: &&owned,
+                });
+        }
+        let id = selected;
+        batch.archives.insert(&&id, &&result);
+    } else {
+        var link: Vector<String> = [group->native.arguments[0]];
+        var link_inputs = objects;
+        var reusable = native_reusable
+            && target.compile_flags.is_empty()
+            && default_link_environment();
+        var default_platform = target.compile_flags.is_empty();
+        var bundled_link = true;
+        link.append(target.compile_flags);
+        link.append(objects);
+        let dependencies = owner.targets[selected].dependencies;
+        var position = dependencies.length();
+        while position > 0 {
+            position -= 1;
+            let index = dependencies[position];
+            let count = linked_implementation_counts.find(index);
+            let built = batch.archives.find(index);
+            if count != nullptr && built != nullptr {
+                match built->implementations {
+                    .Found(implementation) if implementation.objects.length() == *count => continue,
+                    _ => {},
+                }
+            }
+            let dependency = owner.targets[index];
+            if dependency.kind != .StaticLibrary => continue;
+            link.push(dependency.output);
+            link_inputs.push(dependency.output);
+        }
+        var link_targets = dependencies;
+        link_targets.push(selected);
+        position = link_targets.length();
+        while position > 0 {
+            position -= 1;
+            let dependency = owner.targets[link_targets[position]];
+            // Only the SDK archive has a closed input contract. Its canonical
+            // path and file signature participate in the normal link record.
+            if !dependency.compile_inputs.is_empty() || !dependency.library_dirs.is_empty() {
+                reusable = false;
+                bundled_link = false;
+            }
+            for library_directory in dependency.library_dirs {
+                link.push(f"-L{canonical(library_directory)?}");
+            }
+            for library in dependency.libraries {
+                bundled_link = false;
+                match library {
+                    .Name(name) => {
+                        reusable = false;
+                        link.push(f"-l{name}");
+                    },
+                    .File(file) => {
+                        reusable = false;
+                        let resolved = canonical(file)?;
+                        link.push(resolved);
+                        link_inputs.push(resolved);
+                    },
+                    .Hosting => {
+                        let archive = if operating_system() == .Windows {
+                            "lib/carven-hosting.lib"
+                        } else {
+                            "lib/libcarven-hosting.a"
+                        };
+                        let path = canonical(join(parent(group->native.sdk), archive))?;
+                        link.push(path);
+                        link_inputs.push(path);
+                    },
+                }
+            }
+            if !dependency.link_flags.is_empty() => reusable = false;
+            default_platform = default_platform && dependency.link_flags.is_empty();
+            link.append(dependency.link_flags);
+        }
+        // The environment already queried the driver's default target. Custom
+        // driver flags require a query of this complete link invocation.
+        let platform = if default_platform { group->native.platform } else {
+            native_platform(link, join(layout.state, "link-target"))?
+        };
+        var inherited = work.inherited;
+        inherited.append(requirements);
+        let system_libraries = required_system_libraries(inherited, platform);
+        if !system_libraries.is_empty() {
+            reusable = false;
+            bundled_link = false;
+        }
+        for library in system_libraries {
+            link.push(f"-l{library}");
+        }
+        // LLD reads every input and reuses only its own ThinLTO backend work.
+        let bundled_files: Lookup<[String]> = if default_platform && bundled_link {
+            .Found(link_inputs)
+        } else { .Missing };
+        let command = executable_command(
+            link,
+            target,
+            owner.profile,
+            platform,
+            group->native.triple,
+            group->native.bundled_identity,
+            default_platform,
+            !tests && reusable && eligible_target(owner.targets[selected]),
+            bundled_files
+        );
+        let link_record = build_product(
+            command,
+            link_inputs,
+            target,
+            link_state,
+            identity,
+            reusable,
+            slots,
+            &work.progress
+        )?;
+        if !work.proof.is_empty()
+            && reusable
+            && platform == "macos"
+            && used_private_prefix(*group)
+            && manifest_stamp(work.manifest) == work.accepted
+        {
+            let replay: Lookup<Recipe> = if work.replayable { .Found(
+                    work.recipe
+                ) } else { .Missing };
+            work.receipt.publish(link_state, work.proof, link_record, objects, replay);
+        }
+    }
+    commit_interfaces(layout, target.name, owner.profile, work.manifest, tests);
+    if batch.announce => work.progress.finish(work.output.path);
+}
+
+private const fn libraries_ready(
+    plan: ResolvedPlan,
+    target: ResolvedTarget,
+    complete: [bool]
+) -> bool throw BuildError {
+    for library in target.libraries {
+        match library {
+            .File(file) => {
+                let path = resolve(file)?;
+                for index in plan.order {
+                    if !complete[index] && plan.targets[index].output_identity == path =>
+                        return false;
+                }
+            },
+            .Name(_) | .Hosting => {},
+        }
+    }
+    return true;
+}
+
+private const fn dependencies_ready(
+    plan: ResolvedPlan,
+    selected: usize,
+    complete: [bool]
+) -> bool throw BuildError {
+    let target = plan.targets[selected];
+    for index in target.dependencies {
+        if !complete[index] => return false;
+    }
+    if target.kind != .Executable => return true;
+    for index in target.dependencies {
+        if !libraries_ready(plan, plan.targets[index], complete)? => return false;
+    }
+    return libraries_ready(plan, target, complete)?;
+}
+
+private struct ActiveUnit {
+    product: usize,
+    pending: PendingUnit,
+}
+
+private const fn submit_unit(&schedule: Schedule, &pending: PendingUnit) throw BuildError {
+    match pending.delivery {
+        .Checking(probe) => {
+            let command: [String] = if probe.lookup.is_empty() { probe.native } else { probe.lookup };
+            if schedule.try_compile(command, f"{pending.object.state_file}.stderr") => return;
+        },
+        .Local => {},
+        .Selected(_, _) => assert(false, "a delivered object cannot be submitted again"),
+    }
+    pending.delivery = .Local;
+    match pending.generated {
+        .Found(job) => {
+            if schedule.try_compile(job.command, job.stderr) => return;
+        },
+        .Missing => {},
+    }
+    discard_generated(&pending);
+    use_role_object(&pending);
+    schedule.compile(pending.object.command)?;
+}
+
+private const fn replay_donor_diagnostics(pending: PendingUnit) throw BuildError {
+    match pending.generated {
+        .Found(job) if !job.donor_diagnostics.is_empty() => {
+            match replay(job.donor_diagnostics, true) {
+                .Found(error) => throw error,
+                .Missing => {},
+            }
+        },
+        _ => {},
     }
 }
 
-const fn execute_plan(plan: ResolvedPlan, tests: bool) -> Vector<BuildOutput> throw BuildError {
-    var targets = plan.targets;
-    let order = plan.order;
-    let output_root = plan.output_directory;
-    let work_root = join(output_root, ".carven");
-    let generated = join(work_root, "application/generated");
-    let work_identity = plan.work_directory;
-    let project_root = plan.root;
-    let project_crafts = plan.crafts_root;
-
-    var outputs: Vector<BuildOutput> = [];
-    var artifact_index = HashSet<String>::with_capacity(targets.length());
-    var all_sources = HashSet<String>::new();
-    var selected: Vector<TargetCompilation> = [];
-    for target in targets {
-        selected.push({
-            roots: [],
-            inputs: [],
-            objects: [],
-            implementations: HashSet<String>::new()
-        });
-        if target.kind == .SourceLibrary => continue;
-        outputs.push({
-            name: target.name,
-            path: target.output,
-            kind: target.kind
-        });
-        let artifact = target.output_identity;
-        artifact_index.insert(&&artifact);
-        append_carven_sources(&all_sources, target.sources);
-        for dependency in target.dependencies {
-            if targets[dependency].kind == .SourceLibrary {
-                append_carven_sources(&all_sources, targets[dependency].sources);
-            }
-        }
-    }
-    if outputs.is_empty() || (tests && all_sources.is_empty()) => return [];
-
-    directory(work_root)?;
-    directory(join(work_root, "application"))?;
-    let compilation = compile_plan(
-        all_sources.values(),
-        generated,
-        join(work_root, "application/checked"),
-        plan.query_directory,
-        tests
-    )?;
-    if tests {
-        match test_entry(generated)? {
-            .Missing => return [],
-            .Found(entry) => {
-                for index in 0..targets.length() {
-                    if targets[index].kind == .Executable => targets[index].sources.push(entry);
-                }
+private const fn finish_writes(
+    &running: Vector<ActiveUnit>,
+    &leases: Vector<Vector<Lookup<FileLock>>>,
+    &schedule: Schedule
+) throw BuildError {
+    while !running.is_empty() {
+        match schedule.complete(running.length())? {
+            .Object(child) => {
+                var unit = running.remove(child.index);
+                replay_donor_diagnostics(unit.pending)?;
+                discard_generated(&unit.pending);
             },
+            .Test(_, _) => {},
         }
     }
-    let cxx = native_tool("CXX", "clang++")?;
-    let identity = native_identity(cxx, output_root)?;
-    var inputs = compilation_inputs(compilation)?;
-    var source_index = index_implementations(inputs);
-    for target in targets {
-        for source in target.sources {
-            if !source_index.sources.contains(source) {
-                let row = inputs.length();
-                let key = source;
-                source_index.sources.insert(&&key, &&row);
-                inputs.push({
-                    unit: .Source(
-                        source,
-                        if ends_with(source, ".cv") { .Missing } else { .Found(source) }
-                    ),
-                    dependencies: [],
-                    headers: [],
-                    syslinks: []
-                });
-            }
-        }
+    // Test children can start a nested build and need those same leases.
+    leases.clear();
+}
+
+// A ready product can publish its archive or executable while unrelated
+// objects are compiling. One coordinator owns all receipts and donor claims.
+private const fn execute_ready(
+    plan: ResolvedPlan,
+    &batch: BuildBatch,
+    &reuse: Reuse,
+    products: [ProductRequest],
+    tests: [TestRequest],
+    groups: usize,
+    &schedule: Schedule
+) -> Vector<BuildOutput> throw BuildError {
+    var feedback = BuildProgress::begin(batch.products, batch.announce);
+    // Slot zero is the empty input for ordinary products and independent tests.
+    var coverage: Vector<HashSet<String>> = [];
+    for _ in 0..(groups + 1) {
+        coverage.push(HashSet<String>::new());
     }
-    // Resolve explicit source ownership before adding this project's targets.
-    let craft_index = index_implementations(inputs);
-    let first_target = inputs.length();
-    for target in targets {
-        inputs.push({
-            unit: .Target(target.name),
-            dependencies: [],
-            headers: target.headers,
-            syslinks: target.native.syslinks
-        });
-    }
-    for row in 0..targets.length() {
-        if targets[row].kind == .SourceLibrary {
-            for source in targets[row].sources {
-                let found_source = craft_index.sources.find(source);
-                assert(found_source != nullptr);
-                inputs[first_target + row].dependencies.push(*found_source);
-            }
-        } else {
-            inputs[first_target + row].dependencies = source_roots(
-                targets[row].sources,
-                craft_index
-            )?;
-        }
-        for dependency in targets[row].dependencies {
-            inputs[first_target + row].dependencies.push(first_target + dependency);
-        }
-        selected[row].roots.push(first_target + row);
+    var started: Vector<bool> = [];
+    var complete: Vector<bool> = [];
+    var work_items: Vector<Lookup<ProductWork>> = [];
+    var write_leases: Vector<Vector<Lookup<FileLock>>> = [];
+    var results: Vector<Lookup<BuildOutput>> = [];
+    for target in plan.targets {
+        let source_only = target.kind == .SourceLibrary;
+        started.push(source_only);
+        complete.push(source_only);
+        work_items.push(.Missing);
+        write_leases.push([]);
+        results.push(.Missing);
     }
 
-    var groups: Vector<CompileGroup> = [];
-    var target_groups = HashMap<usize, usize>::new();
-    for index in 0..targets.length() {
-        if targets[index].kind == .SourceLibrary => continue;
-        let options = targets[index].native;
-        var search_roots = HashSet<String>::new();
-        append_paths(&search_roots, [project_root, project_crafts]);
-        append_paths(&search_roots, compilation.include_dirs);
-        for source in targets[index].sources {
-            if !ends_with(source, ".cv") => append_paths(&search_roots, [parent(source)]);
-        }
-        for dependency in targets[index].dependencies {
-            if targets[dependency].kind != .SourceLibrary => continue;
-            for source in targets[dependency].sources {
-                if !ends_with(source, ".cv") => append_paths(&search_roots, [parent(source)]);
-            }
-        }
-
-        var arguments: Vector<String> = [cxx, "-std=c++20", f"-I{generated}"];
-        for path in compilation.include_dirs {
-            arguments.push(f"-I{path}");
-        }
-        arguments.append(["-Icrafts", "-I."]);
-        for path in options.include_dirs {
-            let directory = canonical(path)?;
-            arguments.push(f"-I{directory}");
-            append_paths(&search_roots, [directory]);
-        }
-        for definition in options.defines {
-            arguments.push(f"-D{definition}");
-        }
-        arguments.append(options.compile_flags);
-
-        let key = fingerprint([], arguments);
-        var group = groups.length();
-        for row in 0..groups.length() {
-            if groups[row].key == key => group = row;
-        }
-        if group == groups.length() {
-            var input_index = index_implementations(inputs);
-            // Local targets already supply the selected build context. Only
-            // Craft declarations resolve otherwise unqualified source owners.
-            input_index.owners = craft_index.owners;
-            groups.push({
-                key: key,
-                arguments: &&arguments,
-                inputs: inputs,
-                index: &&input_index,
-                completed: HashSet<String>::new(),
-                search_roots: HashSet<String>::new(),
-                identity: "",
-            });
-        }
-        append_paths(&groups[group].search_roots, search_roots.values());
-        let target = index;
-        target_groups.insert(&&target, &&group);
-    }
-
-    var inventories = HashMap<String, String>::with_capacity(groups.length());
-    for group in 0..groups.length() {
-        let inputs = search_identity(
-            groups[group].search_roots.values(),
-            work_identity,
-            artifact_index,
-            &inventories
-        )?;
-        groups[group].identity = fingerprint([], [identity, inputs]);
-    }
-
-    for target in order {
-        if targets[target].kind == .SourceLibrary => continue;
-        let found_group = target_groups.find(target);
-        assert(found_group != nullptr);
-        let group = *found_group;
-        let object_root = f"{output_root}/.carven/objects/{groups[group].key}";
-        let required = implementation_files(
-            input_closure(selected[target].roots, groups[group].inputs, groups[group].index)?,
-            groups[group].inputs
-        )?;
-        var pending_sources: Vector<String> = [];
-        for source in required {
-            if !provided_by_dependency(
-                source,
-                targets[target].dependencies,
-                selected
-            ) => pending_sources.push(source);
-        }
-
-        while !pending_sources.is_empty() {
-            var sources: Vector<String> = [];
-            for source in pending_sources {
-                if provided_by_dependency(
-                    source,
-                    targets[target].dependencies,
-                    selected
-                ) => continue;
-                if !groups[group].completed.contains(source) => sources.push(source);
-            }
-            if sources.is_empty() => break;
-            let pending = compile_objects(
-                groups[group].arguments,
-                sources,
-                object_root,
-                groups[group].identity,
-                compilation.cacheable
-            )?;
-            for object in pending.files {
-                let source = object.source;
-                groups[group].completed.insert(&&source);
-            }
-            pending_sources = record_dependencies(
-                pending.files,
-                &groups[group].inputs,
-                groups[group].index
-            )?;
-        }
-
-        selected[target].inputs = input_closure(
-            selected[target].roots,
-            groups[group].inputs,
-            groups[group].index
-        )?;
-        let final_required = implementation_files(selected[target].inputs, groups[group].inputs)?;
-        for source in final_required {
-            if !provided_by_dependency(source, targets[target].dependencies, selected) {
-                let owned = source;
-                selected[target].implementations.insert(&&owned);
-                selected[target].objects.push(object_path(object_root, source));
-            }
-        }
-    }
-
-    directory(join(work_root, "products"))?;
-    for index in order {
-        let target = targets[index];
-        if target.kind == .SourceLibrary => continue;
-        let path = target.output;
-        let directory_path = parent(path);
-        if !directory_path.is_empty() => directory(directory_path)?;
-        var reachable: Vector<bool> = [];
-        for _ in targets {
-            reachable.push(false);
-        }
-        reachable[index] = true;
-        for dependency in targets[index].dependencies {
-            reachable[dependency] = true;
-        }
-
-        match target.kind {
-            .SourceLibrary => {},
-            .StaticLibrary => {
-                let archiver = native_tool("AR", "ar")?;
-                var archive: Vector<String> = [archiver, "rcs", path];
-                archive.append(selected[index].objects);
-                build_product(
-                    archive,
-                    selected[index].objects,
-                    path,
-                    f"{work_root}/products/{target.name}.state",
-                    identity,
-                    compilation.cacheable,
-                    true
-                )?;
-            },
-            .Executable => {
-                var link: Vector<String> = [cxx];
-                var link_inputs = selected[index].objects;
-                var reusable = compilation.cacheable && target.native.compile_flags.is_empty();
-                link.append(target.native.compile_flags);
-                link.append(selected[index].objects);
-                // Reverse topological order places every archive before its own dependencies.
-                var position = order.length();
-                while position > 0 {
-                    position -= 1;
-                    let dependency = order[position];
-                    if reachable[dependency]
-                        && targets[dependency].kind == .StaticLibrary
-                        && dependency != index {
-                        link.push(targets[dependency].output);
-                        link_inputs.push(targets[dependency].output);
+    var test_queue = TestQueue::new(tests, &schedule);
+    var running: Vector<ActiveUnit> = [];
+    var claims = HashSet<String>::new();
+    var remaining = batch.products;
+    var prepared = 0usize;
+    var cursor = 0usize;
+    var timing = false;
+    var link_waiting = false;
+    let compile_phase: str = if batch.products > 1 { "Active C++ jobs" } else { "Compile C++" };
+    try {
+        while remaining > 0 || test_queue.pending() {
+            let submitted_test = test_queue.pending()
+                && !link_waiting
+                && schedule.available() != 0
+                && (prepared == 0 || !running.is_empty() || schedule.available() > 1)
+                && test_queue.submit_ready(plan, tests, complete, results, &schedule)?;
+            if remaining == 0 && !test_queue.pending() => break;
+            var admitted = false;
+            var blocked = String {};
+            if !link_waiting && prepared < schedule.capacity() && schedule.available() != 0 {
+                for index in plan.order {
+                    if started[index] => continue;
+                    match products[index].predecessor {
+                        .Found(prior) if !started[prior] => continue,
+                        _ => {},
                     }
-                }
-                position = order.length();
-                while position > 0 {
-                    position -= 1;
-                    let dependency = order[position];
-                    if !reachable[dependency] => continue;
-                    for library_directory in targets[dependency].native.library_dirs {
-                        link.push(f"-L{canonical(library_directory)?}");
+                    if !dependencies_ready(plan, index, complete)? => continue;
+                    var (leases, busy) = try_product(plan.targets[index], true)?;
+                    if !busy.is_empty() {
+                        blocked = &&busy;
+                        continue;
                     }
-                    for library in targets[dependency].native.libraries {
-                        match library {
-                            .Name(name) => {
-                                link.push(f"-l{name}");
-                                reusable = false;
+                    var pending_reader = false;
+                    for dependency in plan.targets[index].dependencies {
+                        let archive = batch.archives.find(dependency);
+                        if archive == nullptr => continue;
+                        match archive->implementations {
+                            .Found(_) if coherent_implementation_target(
+                                plan.targets[dependency],
+                                plan.targets[index]
+                            ) => {
+                                let (readers, busy) = try_product(plan.targets[dependency], false)?;
+                                if !busy.is_empty() {
+                                    blocked = &&busy;
+                                    pending_reader = true;
+                                    break;
+                                }
+                                leases.append(readers);
                             },
-                            .File(file) => {
-                                let resolved = canonical(file)?;
-                                link.push(resolved);
-                                link_inputs.push(resolved);
-                            },
+                            _ => {},
                         }
                     }
-                    if !targets[dependency].native.link_flags.is_empty() => reusable = false;
-                    link.append(targets[dependency].native.link_flags);
-                }
-                var input_rows = HashSet<usize>::new();
-                for dependency in order {
-                    if !reachable[dependency] => continue;
-                    for row in selected[dependency].inputs {
-                        let owned = row;
-                        input_rows.insert(&&owned);
+                    if pending_reader => continue;
+                    let slots = schedule.available();
+                    started[index] = true;
+                    admitted = true;
+                    match prepare_product(
+                        plan,
+                        index,
+                        &batch,
+                        products[index],
+                        &coverage[products[index].coverage],
+                        feedback.detail(),
+                        slots
+                    )? {
+                        .Empty => {
+                            complete[index] = true;
+                            remaining -= 1;
+                        },
+                        .Ready(output) => {
+                            results[index] = .Found(output);
+                            complete[index] = true;
+                            remaining -= 1;
+                        },
+                        .Pending(work) => {
+                            work_items[index] = .Found(work);
+                            write_leases[index] = &&leases;
+                            prepared += 1;
+                        },
                     }
+                    break;
                 }
-                let platform = native_platform(link, f"{work_root}/link-target")?;
-                let syslinks = required_syslinks(input_rows.values(), inputs, platform);
-                if !syslinks.is_empty() => reusable = false;
-                for library in syslinks {
-                    link.push(f"-l{library}");
+            }
+
+            var blocked_sdk = String {};
+            var probed = 0usize;
+            var published = false;
+            while (!link_waiting || running.is_empty())
+                && probed < plan.order.length()
+                && schedule.available() != 0
+            {
+                let position = cursor;
+                let index = plan.order[position];
+                cursor = (cursor + 1) % plan.order.length();
+                var launched = false;
+                match work_items[index] {
+                    .Missing => {},
+                    .Found(&work) => {
+                        begin_phase("Plan C++ actions");
+                        let next = next_unit(
+                            &work.units,
+                            plan.targets[index],
+                            &reuse,
+                            &work.receipt,
+                            &work.progress,
+                            claims,
+                            &blocked_sdk
+                        )?;
+                        end_phase("Plan C++ actions");
+                        match next {
+                            .Missing => {
+                                if work.units.complete {
+                                    let target = plan.targets[index];
+                                    // LTO has its own worker pool. Let active
+                                    // Clang jobs finish before starting the link.
+                                    if target.kind == .Executable
+                                        && target.link_lto != .Off
+                                        && !running.is_empty()
+                                    {
+                                        // Keep this link at the head of the
+                                        // queue until the pool is empty.
+                                        cursor = position;
+                                        link_waiting = true;
+                                    } else {
+                                        begin_phase("Publish native product");
+                                        publish_product(
+                                            plan,
+                                            &batch,
+                                            products[index].tests,
+                                            &work,
+                                            schedule.available()
+                                        )?;
+                                        end_phase("Publish native product");
+                                        results[index] = .Found(work.output);
+                                        published = true;
+                                        link_waiting = false;
+                                    }
+                                }
+                            },
+                            .Found(pending) => {
+                                var pending = pending;
+                                if !pending.share.is_empty() {
+                                    let key = pending.share;
+                                    claims.insert(&&key);
+                                }
+                                if !timing {
+                                    begin_phase(compile_phase);
+                                    timing = true;
+                                }
+                                feedback.compiling(work.progress);
+                                submit_unit(&schedule, &pending)?;
+                                work.units.running += 1;
+                                running.push({
+                                    product: index,
+                                    pending: &&pending
+                                });
+                                launched = true;
+                            },
+                        }
+                    },
                 }
-                link.append(["-o", path]);
-                build_product(
-                    link,
-                    link_inputs,
-                    path,
-                    f"{work_root}/products/{target.name}.state",
-                    identity,
-                    reusable,
-                    false
-                )?;
-            },
+                if published {
+                    work_items[index] = .Missing;
+                    write_leases[index].clear();
+                    complete[index] = true;
+                    prepared -= 1;
+                    remaining -= 1;
+                    break;
+                }
+                if launched {
+                    if admitted && schedule.available() != 0 => break;
+                    probed = 0;
+                } else {
+                    probed += 1;
+                }
+            }
+
+            if admitted || published || submitted_test => continue;
+            if !schedule.has_children() {
+                if !blocked_sdk.is_empty() {
+                    // Leases live on native actions. Drain those actions before
+                    // blocking on an external compilation of the same slot.
+                    wait_for_sdk(blocked_sdk);
+                    continue;
+                }
+                if prepared == 0 && !blocked.is_empty() {
+                    wait_for_product(blocked)?;
+                    continue;
+                }
+                throw BuildError {
+                    message: "selected products have a cycle through native library outputs",
+                    ...
+                };
+            }
+            match schedule.complete(running.length())? {
+                .Test(suite, failed) => {
+                    if failed {
+                        finish_writes(&running, &write_leases, &schedule)?;
+                        schedule.drain(plan, tests, true)?;
+                    }
+                    test_queue.complete(schedule, suite);
+                },
+                .Object(result) => {
+                    var unit = running.remove(result.index);
+                    replay_donor_diagnostics(unit.pending)?;
+                    match work_items[unit.product] {
+                        .Found(&work) => {
+                            if advance_delivery(&work.units, &unit.pending, result.status) {
+                                submit_unit(&schedule, &unit.pending)?;
+                                running.push(&&unit);
+                                continue;
+                            }
+                            let production: Lookup<GeneratedJob> = match unit.pending.generated {
+                                .Found(job) if has_production(job) => .Found(job),
+                                _ => .Missing,
+                            };
+                            let proof: Lookup<bool> = match production {
+                                .Found(job) => .Found(
+                                    result.status == 0
+                                    && complete_production_job(
+                                        &work.units,
+                                        &unit.pending,
+                                        job,
+                                        &reuse
+                                    )
+                                ),
+                                .Missing => match unit.pending.generated {
+                                    .Found(job) if !job.ticket.is_empty() => .Found(
+                                        result.status == 0
+                                        && complete_generated_job(
+                                            &work.units,
+                                            unit.pending,
+                                            job,
+                                            &reuse
+                                        )
+                                    ),
+                                    .Found(job) if result.status == 0
+                                        && !current_generated_donor(
+                                            &reuse,
+                                            unit.pending.object,
+                                            job
+                                        ) =>
+                                        .Found(false),
+                                    _ => .Missing,
+                                },
+                            };
+                            match proof {
+                                .Found(hit) => {
+                                    discard_generated(&unit.pending);
+                                    if !hit {
+                                        // The same scheduler slot now runs the original Clang
+                                        // action, with its stderr and dependency destination.
+                                        use_role_object(&unit.pending);
+                                        schedule.compile(unit.pending.object.command)?;
+                                        running.push(&&unit);
+                                        continue;
+                                    }
+                                },
+                                _ if result.status != 0 => {
+                                    discard_generated(&unit.pending);
+                                    throw BuildError {
+                                        message: f"compiling '{unit.pending.object.path}' failed with exit code {result.status}",
+                                        ...
+                                    };
+                                },
+                                _ => {},
+                            }
+                            if running.is_empty() {
+                                end_phase(compile_phase);
+                                timing = false;
+                            }
+                            if !unit.pending.share.is_empty() => claims.remove(unit.pending.share);
+                            work.units.running -= 1;
+                            finish_unit(&work.units, &unit.pending, &reuse, &work.receipt)?;
+                            feedback.delivered(running.length());
+                        },
+                        .Missing => assert(
+                            false,
+                            "an active object retains its product until publication"
+                        ),
+                    }
+                },
+            }
         }
-        println(f"Built {path}");
+    } catch {
+        BuildError(_) => {
+            try {
+                finish_writes(&running, &write_leases, &schedule)?;
+                schedule.drain(plan, tests, true)?;
+            } catch {
+                BuildError(_) => {},
+            }
+            if timing => end_phase(compile_phase);
+            rethrow;
+        },
     }
 
+    var outputs: Vector<BuildOutput> = [];
+    for index in plan.order {
+        match results[index] {
+            .Found(output) => outputs.push(output),
+            .Missing => {},
+        }
+    }
     return outputs;
+}
+
+enum BuildMode {
+    Product,
+    Standalone,
+}
+
+private const fn prepare_batch(plan: ResolvedPlan, mode: BuildMode, testing: bool) -> BuildBatch {
+    var prefix_targets = 0usize;
+    var products = 0usize;
+    for target in plan.targets {
+        if target.kind == .Executable && target.settings.pch => prefix_targets += 1;
+        if target.kind != .SourceLibrary => products += 1;
+    }
+    return {
+        driver: {},
+        test_action: testing,
+        announce: mode != .Standalone,
+        publish_prefix: !testing && prefix_targets > 1,
+        products: products,
+        archives: HashMap<usize, Archive>::new(),
+        authored: products > 1 && supports_authored_reuse(plan) && shared_authored_driver(),
+    };
+}
+
+const fn execute_plan(plan: ResolvedPlan, mode: BuildMode) -> Vector<BuildOutput> throw BuildError {
+    let lease = claim_build(
+        if mode == .Standalone { run_cache } else { plan.output_directory.as_str() },
+        false
+    )?;
+    var schedule = Schedule::new(plan.jobs)?;
+    var batch = prepare_batch(plan, mode, false);
+    var products: Vector<ProductRequest> = [];
+    for _ in plan.targets {
+        products.push({ ... });
+    }
+    var reuse = new_reuse(
+        plan.output_directory,
+        plan.root,
+        batch.products > 1 && operating_system() == .MacOS
+    )?;
+    let outputs = execute_ready(plan, &batch, &reuse, products, [], 0, &schedule)?;
+    report_reuse(reuse);
+    release_build(lease)?;
+    return outputs;
+}
+
+const fn execute_work(work: Work, &reuse: Reuse, &schedule: Schedule) throw BuildError {
+    if work.tests.is_empty() => return;
+    var batch = prepare_batch(work.plan, .Product, true);
+    execute_ready(
+        work.plan,
+        &batch,
+        &reuse,
+        work.products,
+        work.tests,
+        work.owners.length(),
+        &schedule
+    )?;
+    schedule.drain(work.plan, work.tests, false)?;
 }

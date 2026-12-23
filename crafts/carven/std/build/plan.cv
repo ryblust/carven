@@ -1,29 +1,78 @@
+import .command using { Command, select_profile }
+import .layout using { ProductLayout, product_layout, product_output, test_layout }
 import .platform using { canonical, resolve }
-import std::build using { BuildError, BuildPlan, BuildTarget, TargetKind, NativeOptions }
+import .settings using { EffectiveSettings, merge_lto, resolve_settings }
+import std::build using {
+    BuildError,
+    BuildPlan,
+    BuildProfile,
+    BuildTarget,
+    ResolveOptions,
+    ActionSelection,
+    NativeOptions,
+    TestArgument,
+    LinkLibrary,
+    LTO,
+    TargetKind,
+    valid_target_name,
+}
 import std::collections using HashSet;
-import std::fs using join;
+import std::compiler.link using SystemLibraries;
+import std::compiler.timing using { begin_phase, end_phase }
+import std::fs using { join, parent }
 import std::process using { OperatingSystem, operating_system }
 import std::utf using { ends_with, starts_with }
 
+struct TestInvocation {
+    arguments: Vector<TestArgument>,
+    cases: Vector<String>,
+}
+
+enum TargetRole {
+    Product,
+    TestTarget(TestInvocation),
+}
+
 struct ResolvedTarget {
     name: String,
+    groups: Vector<String>,
     kind: TargetKind,
+    role: TargetRole,
+    automatic_build: bool,
+    automatic_test: bool,
     sources: Vector<String>,
+    test_roots: Vector<String>,
+    generated_source_root: String,
     headers: Vector<String>,
-    native: NativeOptions,
+    // Keep declared header lookup roots when selecting a product across archives.
+    header_roots: Vector<String>,
+    settings: EffectiveSettings,
+    include_dirs: Vector<String>,
+    defines: Vector<String>,
+    compile_flags: Vector<String>,
+    compile_inputs: Vector<String>,
+    library_dirs: Vector<String>,
+    link_flags: Vector<String>,
+    libraries: Vector<LinkLibrary>,
+    system_libraries: Vector<SystemLibraries>,
+    link_lto: LTO,
     dependencies: Vector<usize>,
+    // SourceLibrary edges contribute to this product before an archive boundary.
+    source_dependencies: Vector<usize>,
     output: String,
     output_identity: String,
+    layout: ProductLayout,
 }
 
 struct ResolvedPlan {
     root: String,
     crafts_root: String,
     output_directory: String,
-    work_directory: String,
-    query_directory: String,
+    profile: BuildProfile,
     targets: Vector<ResolvedTarget>,
     order: Vector<usize>,
+    cxx: String,
+    jobs: usize,
 }
 
 const fn append_paths(&paths: HashSet<String>, additions: [String]) {
@@ -33,25 +82,21 @@ const fn append_paths(&paths: HashSet<String>, additions: [String]) {
     }
 }
 
-const fn append_carven_sources(&paths: HashSet<String>, additions: [String]) {
+private const fn append_carven_sources(&paths: HashSet<String>, additions: [String]) {
     for path in additions {
         if ends_with(path, ".cv") => append_paths(&paths, [path]);
     }
 }
 
 private const fn validate_name(value: str) throw BuildError {
-    if value.is_empty() => throw BuildError { message: "target name is empty" };
-    for byte in value.bytes {
-        if !(byte >= 0x61 && byte <= 0x7a)
-            && !(byte >= 0x41 && byte <= 0x5a)
-            && !(byte >= 0x30 && byte <= 0x39)
-            && byte != 0x2d
-            && byte != 0x5f {
-            throw BuildError {
-                message: "target name must contain only letters, digits, '-' or '_'"
-            };
-        }
-    }
+    if value.is_empty() => throw BuildError {
+        message: "target name is empty",
+        ...
+    };
+    if !valid_target_name(value) => throw BuildError {
+        message: "target name must contain only letters, digits, '-' or '_'",
+        ...
+    };
 }
 
 // Output names must remain distinct on case-insensitive filesystems as well.
@@ -71,7 +116,10 @@ private const fn target_index(targets: [BuildTarget], name: str) -> usize throw 
     for index in 0..targets.length() {
         if targets[index].name == name => return index;
     }
-    throw BuildError { message: f"unknown build dependency '{name}'" };
+    throw BuildError {
+        message: f"unknown build dependency '{name}'",
+        ...
+    };
 }
 
 // Declaration order resolves independent targets; dependencies precede their consumers.
@@ -81,20 +129,23 @@ private const fn target_order(targets: [BuildTarget]) -> Vector<usize> throw Bui
         validate_name(targets[index].name)?;
         for previous in 0..index {
             if same_name(targets[index].name, targets[previous].name) => throw BuildError {
-                message: f"duplicate build target '{targets[index].name}'"
+                message: f"duplicate build target '{targets[index].name}'",
+                ...
             };
         }
         for dependency in targets[index].dependencies {
             let selected = target_index(targets, dependency)?;
             if targets[selected].kind == .Executable => throw BuildError {
-                message: f"dependency '{dependency}' is an executable"
+                message: f"dependency '{dependency}' is an executable",
+                ...
             };
-            if targets[index].kind == .SourceLibrary
-                && targets[selected].kind != .SourceLibrary => throw BuildError {
-                message: f"source library '{targets[
+            if targets[index].kind == .SourceLibrary && targets[selected].kind != .SourceLibrary =>
+                throw BuildError {
+                    message: f"source library '{targets[
                         index
-                    ].name}' cannot depend on product '{dependency}'"
-            };
+                    ].name}' cannot depend on product '{dependency}'",
+                    ...
+                };
         }
         completed.push(false);
     }
@@ -114,79 +165,188 @@ private const fn target_order(targets: [BuildTarget]) -> Vector<usize> throw Bui
             }
         }
         if order.length() == before => throw BuildError {
-            message: "build target dependencies contain a cycle"
+            message: "build target dependencies contain a cycle",
+            ...
         };
     }
 
     return order;
 }
 
-private const fn output_path(target: BuildTarget, root: str, windows: bool) -> String {
-    if !target.output.is_empty() => return join(root, target.output);
-    let name = target.name;
-    return match target.kind {
-        .Executable => if windows { f"{root}/{name}.exe" } else { f"{root}/{name}" },
-        .StaticLibrary => if windows { f"{root}/{name}.lib" } else { f"{root}/lib{name}.a" },
-        .SourceLibrary => "",
-    };
+private const fn output_path(target: BuildTarget, layout: ProductLayout, windows: bool) -> String =>
+    if !target.output_path.is_empty() { join(
+            layout.scope,
+            target.output_path
+        ) } else { product_output(layout, target.kind, windows) };
+
+private const fn reserve_output(&artifacts: HashSet<String>, path: str) throw BuildError {
+    let identity = resolve(path)?;
+    for previous in artifacts.values() {
+        if same_name(identity, previous) => throw BuildError {
+            message: f"duplicate build output '{path}'",
+            ...
+        };
+    }
+    artifacts.insert(&&identity);
 }
 
 private const fn source_path(path: str, root: str) -> String throw BuildError {
     let identity = canonical(path)?;
     if !ends_with(path, ".cv") => return identity;
-    let prefix = if ends_with(root, "/") { root as String } else { f"{root}/" };
+    let prefix: String = if ends_with(root, "/") { root } else { f"{root}/" };
     if !starts_with(identity, prefix) => throw BuildError {
-        message: f"source '{path}' is outside project root '{root}'"
+        message: f"source '{path}' is outside project root '{root}'",
+        ...
     };
     return identity;
 }
 
 private const fn validate_source_library(target: BuildTarget) throw BuildError {
     if target.kind != .SourceLibrary => return;
-    let native = target.native;
-    if !target.output.is_empty()
-        || !native.include_dirs.is_empty()
-        || !native.defines.is_empty()
-        || !native.compile_flags.is_empty()
-        || !native.library_dirs.is_empty()
-        || !native.link_flags.is_empty()
-        || !native.libraries.is_empty() => throw BuildError {
-        message: f"source library '{target.name}' provides sources, headers, dependencies and syslinks; output and native build options belong to its consumer"
+    if !target.output_path.is_empty()
+        || !target.options.settings.is_empty()
+        || !target.profiles.debug.is_empty()
+        || !target.profiles.release.is_empty()
+        || !target.options.native.include_dirs.is_empty()
+        || !target.options.native.defines.is_empty()
+        || !target.options.native.compile_flags.is_empty()
+        || !target.options.native.compile_inputs.is_empty()
+        || !target.options.native.library_dirs.is_empty()
+        || !target.options.native.link_flags.is_empty()
+        || !target.options.native.libraries.is_empty() =>
+        throw BuildError {
+            message: f"source library '{target.name}' can declare system_libraries; output and other build settings belong to its consumer",
+            ...
+        };
+}
+
+private const fn resolve_link_lto(
+    target: ResolvedTarget,
+    targets: [ResolvedTarget]
+) -> LTO throw BuildError {
+    var lto = target.settings.lto;
+    for dependency in target.dependencies {
+        if targets[dependency].kind == .StaticLibrary {
+            lto = merge_lto(lto, targets[dependency].settings.lto)?;
+        }
+    }
+    return lto;
+}
+
+private const fn validate_input(
+    targets: [BuildTarget],
+    name: str,
+    executable: bool
+) throw BuildError {
+    let index = target_index(targets, name)?;
+    if executable && targets[index].kind != .Executable => throw BuildError {
+        message: f"execution input '{name}' must be an executable target",
+        ...
     };
+    if targets[index].kind == .SourceLibrary => throw BuildError {
+        message: f"artifact input '{name}' has no output",
+        ...
+    };
+}
+
+private const fn validate_argument(
+    targets: [BuildTarget],
+    argument: TestArgument
+) throw BuildError {
+    match argument {
+        .Text(_) => {},
+        .ExecutablePath(name) => validate_input(targets, name, true)?,
+        .ArtifactPath(name) => validate_input(targets, name, false)?,
+    }
+}
+
+// Test targets share the product graph and keep their execution arguments.
+private const fn declarations(plan: BuildPlan) -> Vector<BuildTarget> throw BuildError {
+    var targets = plan.targets;
+    for program in plan.tests {
+        for argument in program.arguments {
+            validate_argument(plan.targets, argument)?;
+        }
+        var cases = HashSet<String>::new();
+        for name in program.cases {
+            if name.is_empty() => throw BuildError {
+                message: f"empty case name in test '{program.name}'",
+                ...
+            };
+            let owned = name;
+            if !cases.insert(&&owned) => throw BuildError {
+                message: f"duplicate case '{name}' in test '{program.name}'",
+                ...
+            };
+        }
+        targets.push({
+            name: program.name,
+            groups: program.groups,
+            kind: .Executable,
+            sources: program.sources,
+            dependencies: program.dependencies,
+            profiles: program.profiles,
+            options: program.options,
+            disabled: program.disabled,
+            ...
+        });
+    }
+    return targets;
 }
 
 // Resolution reads declarations and source inventories. It never creates outputs
 // or invokes application analysis, a compiler process, or a linker.
-const fn resolve_plan(plan: BuildPlan) -> ResolvedPlan throw BuildError {
-    if plan.targets.is_empty() => throw BuildError { message: "a build needs at least one target" };
-    let order = target_order(plan.targets)?;
-    let output_root = if plan.output_directory.is_empty() {
+const fn resolve_plan(
+    plan: BuildPlan,
+    request: ResolveOptions,
+    root: str
+) -> ResolvedPlan throw BuildError {
+    if plan.targets.is_empty() && plan.tests.is_empty() => throw BuildError {
+        message: "a build needs at least one target",
+        ...
+    };
+    let profile = match request.profile {
+        .Missing => plan.profile,
+        .Found(value) => value,
+    };
+    let declared = declarations(plan)?;
+    let order = target_order(declared)?;
+    let output_root = if plan.build_directory.is_empty() {
         "build"
     } else {
-        plan.output_directory.as_str()
+        plan.build_directory.as_str()
     };
-    let work_root = resolve(join(output_root, ".carven"))?;
-    let project_root = canonical(".")?;
-    let project_crafts = resolve("crafts")?;
+    let project_root = canonical(root)?;
+    let project_crafts = resolve(join(project_root, "crafts"))?;
     let windows = operating_system() == OperatingSystem::Windows;
 
     var outputs: Vector<String> = [];
-    var artifact_index = HashSet<String>::with_capacity(plan.targets.length());
-    for target in plan.targets {
+    var settings: Vector<EffectiveSettings> = [];
+    var native: Vector<NativeOptions> = [];
+    var layouts: Vector<ProductLayout> = [];
+    var artifact_index = HashSet<String>::with_capacity(declared.length());
+    for target in declared {
+        let index = layouts.length();
         validate_source_library(target)?;
-        let path = output_path(target, output_root, windows);
+        let (effective, options) = resolve_settings(profile, plan, target, request)?;
+        native.push(&&options);
+        let product = product_layout(output_root, profile, target.name);
+        let layout = if index < plan.targets.length() { product } else { test_layout(product) };
+        let path = output_path(target, layout, windows);
+        settings.push(&&effective);
+        layouts.push(&&layout);
         if target.kind == .SourceLibrary {
             outputs.push("");
             continue;
         }
-        let identity = resolve(path)?;
-        for previous in artifact_index.values() {
-            if same_name(identity, previous) => throw BuildError {
-                message: f"duplicate build output '{path}'"
-            };
-        }
-        artifact_index.insert(&&identity);
+        reserve_output(&artifact_index, path)?;
         outputs.push(&&path);
+    }
+
+    // A custom product path cannot overwrite an automatic test runner.
+    for index in 0..plan.targets.length() {
+        let layout = test_layout(layouts[index]);
+        reserve_output(&artifact_index, product_output(layout, .Executable, windows))?;
     }
 
     var shared_sources = HashSet<String>::new();
@@ -195,28 +355,76 @@ const fn resolve_plan(plan: BuildPlan) -> ResolvedPlan throw BuildError {
     }
 
     var targets: Vector<ResolvedTarget> = [];
-    for index in 0..plan.targets.length() {
-        let target = plan.targets[index];
+    for target in declared {
+        let index = targets.length();
         var sources = shared_sources;
+        var test_roots = HashSet<String>::new();
+        let product = index < plan.targets.length();
         for source in target.sources {
-            append_paths(&sources, [source_path(source, project_root)?]);
+            let path = source_path(source, project_root)?;
+            append_paths(&sources, [path]);
+            append_carven_sources(&test_roots, [path]);
         }
         var headers: Vector<String> = [];
         for header in target.headers {
             headers.push(canonical(header)?);
         }
+        var compile_inputs: Vector<String> = [];
+        if target.kind != .SourceLibrary {
+            for path in native[index].compile_inputs {
+                if path.is_empty() => throw BuildError {
+                    message: f"empty native compile input for target '{target.name}'",
+                    ...
+                };
+                // Keep the path that the tool will open, including aliases.
+                // Validate selected inputs when their native work is prepared.
+                compile_inputs.push(join(project_root, path));
+            }
+        }
         if sources.is_empty()
             && target.dependencies.is_empty()
-            && (target.kind != .SourceLibrary || headers.is_empty()) => throw BuildError {
-            message: f"target '{target.name}' needs at least one source"
-        };
+            && (target.kind != .SourceLibrary || headers.is_empty()) =>
+            throw BuildError {
+                message: f"target '{target.name}' needs at least one source",
+                ...
+            };
         targets.push({
             name: target.name,
+            groups: target.groups,
             kind: target.kind,
-            sources: Vector<String>::from_slice(sources.values()),
+            role: if product {
+                .Product
+            } else {
+                let suite = plan.tests[index - plan.targets.length()];
+                .TestTarget({
+                    arguments: suite.arguments,
+                    cases: suite.cases
+                })
+            },
+            automatic_build: product && !target.disabled,
+            automatic_test: product || !target.disabled,
+            sources: sources.into_values(),
+            test_roots: test_roots.into_values(),
+            generated_source_root: if profile == .Release && target.kind == .StaticLibrary {
+                f"carven-generated/{target.name}"
+            } else { "" },
             headers: &&headers,
-            native: target.native,
+            header_roots: [],
+            settings: settings[index],
+            include_dirs: native[index].include_dirs,
+            defines: native[index].defines,
+            compile_flags: native[index].compile_flags,
+            compile_inputs: &&compile_inputs,
+            library_dirs: native[index].library_dirs,
+            link_flags: native[index].link_flags,
+            libraries: native[index].libraries,
+            system_libraries: if target.kind == .SourceLibrary {
+                target.options.native.system_libraries
+            } else { native[index].system_libraries },
+            layout: layouts[index],
+            link_lto: .Off,
             dependencies: [],
+            source_dependencies: [],
             output: outputs[index],
             output_identity: if target.kind == .SourceLibrary {
                 ""
@@ -229,82 +437,245 @@ const fn resolve_plan(plan: BuildPlan) -> ResolvedPlan throw BuildError {
     // Dependency closure belongs to the plan; queries and execution consume it.
     for index in order {
         var reachable = HashSet<usize>::new();
-        for name in plan.targets[index].dependencies {
-            let dependency = target_index(plan.targets, name)?;
+        var source_dependencies = HashSet<usize>::new();
+        var header_roots = HashSet<String>::new();
+        for header in targets[index].headers {
+            let directory = parent(header);
+            header_roots.insert(&&directory);
+        }
+        for name in declared[index].dependencies {
+            let dependency = target_index(declared, name)?;
+            append_paths(&header_roots, targets[dependency].header_roots);
+            let source_library = targets[dependency].kind == .SourceLibrary;
             for inherited in targets[dependency].dependencies {
                 let row = inherited;
                 reachable.insert(&&row);
+                if source_library {
+                    let source = inherited;
+                    source_dependencies.insert(&&source);
+                }
+            }
+            if source_library {
+                let source = dependency;
+                source_dependencies.insert(&&source);
             }
             reachable.insert(&&dependency);
         }
         for dependency in order {
             if reachable.contains(dependency) => targets[index].dependencies.push(dependency);
+            if source_dependencies.contains(dependency) =>
+                targets[index].source_dependencies.push(dependency);
+        }
+        targets[index].header_roots = header_roots.into_values();
+        if targets[index].kind == .Executable {
+            let lto = resolve_link_lto(targets[index], targets)?;
+            targets[index].link_lto = lto;
         }
     }
 
     return {
         root: project_root,
         crafts_root: project_crafts,
-        output_directory: output_root as String,
-        work_directory: work_root,
-        query_directory: join(work_root, "queries"),
+        output_directory: output_root,
+        profile: profile,
         targets: &&targets,
-        order: order
+        order: order,
+        cxx: plan.cxx,
+        jobs: 0,
     };
 }
 
-// Each native test program retains its target's dependency and compilation contexts.
-const fn test_plan(plan: ResolvedPlan, selected: usize) -> ResolvedPlan throw BuildError {
-    let output_root = join(plan.output_directory, f"tests/{plan.targets[selected].name}");
-    let windows = operating_system() == OperatingSystem::Windows;
-    var positions: Vector<usize> = [];
+const fn empty_selection(plan: ResolvedPlan) -> ResolvedPlan => {
+    root: plan.root,
+    crafts_root: plan.crafts_root,
+    output_directory: plan.output_directory,
+    profile: plan.profile,
+    cxx: plan.cxx,
+    jobs: plan.jobs,
+    ...
+};
+
+// Both product selection and test scheduling append in dependency order.
+const fn append_target(
+    &result: ResolvedPlan,
+    source: ResolvedTarget,
+    positions: [usize],
+    const sources_only: bool
+) -> usize {
+    var target = source;
+    for &dependency in target.source_dependencies {
+        assert(positions[dependency] != ~0usize);
+        dependency = positions[dependency];
+    }
+    const if sources_only => target.dependencies = target.source_dependencies;
+    else {
+        for &dependency in target.dependencies {
+            assert(positions[dependency] != ~0usize);
+            dependency = positions[dependency];
+        }
+    }
+    let position = result.targets.length();
+    result.order.push(position);
+    result.targets.push(&&target);
+    return position;
+}
+
+// Selection preserves dependency order while remapping the selected target graph.
+private const fn selected_plan(
+    plan: ResolvedPlan,
+    roots: [usize],
+    const sources_only: bool
+) -> ResolvedPlan {
+    var included: Vector<bool> = Vector<bool>::with_capacity(plan.targets.length());
+    var positions: Vector<usize> = Vector<usize>::with_capacity(plan.targets.length());
     for _ in plan.targets {
-        positions.push(plan.targets.length());
+        included.push(false);
+        positions.push(~0usize);
     }
-    var targets: Vector<ResolvedTarget> = [];
-    var order: Vector<usize> = [];
+    for root in roots {
+        included[root] = true;
+        let dependencies: [usize] = const if sources_only {
+            plan.targets[root].source_dependencies
+        } else { plan.targets[root].dependencies };
+        for dependency in dependencies {
+            included[dependency] = true;
+        }
+    }
+
+    var result = empty_selection(plan);
     for index in plan.order {
-        var included = index == selected;
-        for dependency in plan.targets[selected].dependencies {
-            if dependency == index => included = true;
-        }
-        if !included => continue;
-        var target = plan.targets[index];
-        if index == selected => target.kind = .Executable;
-        target.output = match target.kind {
-            .Executable => if windows {
-                f"{output_root}/{target.name}.exe"
-            } else {
-                f"{output_root}/{target.name}"
-            },
-            .StaticLibrary => if windows {
-                f"{output_root}/{target.name}.lib"
-            } else {
-                f"{output_root}/lib{target.name}.a"
-            },
-            .SourceLibrary => "",
-        };
-        target.output_identity = if target.kind == .SourceLibrary {
-            ""
-        } else {
-            resolve(target.output)?
-        };
-        target.dependencies.clear();
-        for dependency in plan.targets[index].dependencies {
-            assert(positions[dependency] != plan.targets.length());
-            target.dependencies.push(positions[dependency]);
-        }
-        positions[index] = targets.length();
-        order.push(targets.length());
-        targets.push(&&target);
+        if !included[index] => continue;
+        let position = append_target(&result, plan.targets[index], positions, sources_only);
+        positions[index] = position;
     }
-    return {
-        root: plan.root,
-        crafts_root: plan.crafts_root,
-        output_directory: output_root,
-        work_directory: resolve(join(output_root, ".carven"))?,
-        query_directory: plan.query_directory,
-        targets: &&targets,
-        order: &&order
+    return result;
+}
+
+// Validate the complete request before any build or test action starts.
+const fn action_targets(
+    plan: ResolvedPlan,
+    selection: ActionSelection,
+    const products_only: bool
+) -> Vector<usize> throw BuildError {
+    var selected = HashSet<usize>::new();
+    match selection {
+        .Only(names) => {
+            for name in names {
+                var found = plan.targets.length();
+                for index in plan.order {
+                    let product = match plan.targets[index].role {
+                        .Product => true,
+                        .TestTarget(_) => false,
+                    };
+                    if plan.targets[index].name == name && (!products_only || product) =>
+                        found = index;
+                }
+                if found == plan.targets.length() => throw BuildError {
+                    message: if products_only { f"unknown build target '{name}'" } else { f"unknown test '{name}'" },
+                    ...
+                };
+                if !selected.insert(&&found) => throw BuildError {
+                    message: f"duplicate action target '{name}'",
+                    ...
+                };
+            }
+        },
+        .Automatic | .All | .Group(_) => {
+            for index in plan.order {
+                let target = plan.targets[index];
+                let product = match target.role {
+                    .Product => true,
+                    .TestTarget(_) => false
+                };
+                if products_only && !product => continue;
+                let include = match selection {
+                    .Automatic =>
+                        const if products_only { target.automatic_build } else { target.automatic_test },
+                    .Group(name) => {
+                        var member = false;
+                        for group in target.groups {
+                            if group == name {
+                                member = true;
+                                break;
+                            }
+                        }
+                        member
+                    },
+                    _ => true,
+                };
+                if !include => continue;
+                let key = index;
+                selected.insert(&&key);
+            }
+        },
+    }
+    match selection {
+        .Group(name) if selected.is_empty() => throw BuildError {
+            message: const if products_only { f"no build products selected by group '{name}'" }
+            else { f"no targets selected by group '{name}'" },
+            ...
+        },
+        _ => {},
+    }
+    var result: Vector<usize> = [];
+    for index in plan.order {
+        if selected.contains(index) => result.push(index);
+    }
+    return result;
+}
+
+const fn build_plan(
+    plan: ResolvedPlan,
+    selection: ActionSelection
+) -> ResolvedPlan throw BuildError =>
+    selected_plan(plan, action_targets(plan, selection, true)?, false);
+
+const fn program_plan(plan: ResolvedPlan, selected: usize) -> ResolvedPlan =>
+    selected_plan(plan, [selected], false);
+
+// A producer owns the selected target and only source-level dependencies.
+const fn source_plan(plan: ResolvedPlan, selected: usize) -> ResolvedPlan =>
+    selected_plan(plan, [selected], true);
+
+// A runner has its own entry. Its static dependencies keep their ordinary
+// no-entry recipes and artifact identity.
+const fn test_plan(plan: ResolvedPlan, selected: usize) -> ResolvedPlan throw BuildError {
+    var result = selected_plan(plan, [selected], false);
+    let root = result.order.last();
+    match result.targets[root].role {
+        .TestTarget(_) => return result,
+        .Product => {},
+    }
+    result.targets[root].kind = .Executable;
+    let lto = resolve_link_lto(result.targets[root], result.targets)?;
+    let layout = test_layout(result.targets[root].layout);
+    let output = product_output(layout, .Executable, operating_system() == .Windows);
+    result.targets[root].link_lto = lto;
+    result.targets[root].layout = layout;
+    result.targets[root].output = output;
+    result.targets[root].output_identity = resolve(output)?;
+    return result;
+}
+
+const fn resolve_command(plan: BuildPlan, command: Command) -> ResolvedPlan throw BuildError {
+    let profile = select_profile(command.profile, plan.profile);
+    begin_phase("Resolve build plan");
+    var resolved = try {
+        resolve_plan(
+            plan,
+            {
+                profile: .Found(profile),
+                ...
+            },
+            "."
+        )?
+    } catch {
+        BuildError(_) => {
+            end_phase("Resolve build plan");
+            rethrow;
+        },
     };
+    end_phase("Resolve build plan");
+    resolved.jobs = command.jobs;
+    return resolved;
 }

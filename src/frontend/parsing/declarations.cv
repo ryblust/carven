@@ -1,0 +1,88 @@
+import .tree using SyntaxFile;
+import std::order using sort_by;
+
+enum ItemKind {
+    Function,
+    Constant,
+    ConstBlock,
+    Test,
+    Record,
+    Enum,
+}
+
+struct Item {
+    kind: ItemKind,
+    index: usize,
+    start: usize,
+}
+
+// The parser stores categories separately. Keep the original source ordering
+// for inspection without changing the syntax product or rescanning tokens.
+private const fn earlier(left: Item, right: Item) -> bool => left.start < right.start;
+
+struct Declarations {
+    items: Vector<Item>,
+    members: Vector<Vector<usize>>,
+}
+
+const fn declarations(syntax: SyntaxFile) -> Declarations {
+    var members: Vector<Vector<usize>> = [];
+    var items: Vector<Item> = [];
+    for index in 0..syntax.records.length() {
+        members.push([]);
+        items.push({
+            kind: .Record,
+            index: index,
+            start: syntax.records[index].span.start as usize
+        });
+    }
+    for index in 0..syntax.functions.length() {
+        let definition = addressof(syntax.functions[index]);
+        match definition->owner {
+            .Module => items.push({
+                kind: .Function,
+                index: index,
+                start: definition->span.start as usize
+            }),
+            .Associated(owner) | .Receiver(owner) if owner.index < syntax.records.length() => {
+                let record = syntax.records[owner.index].span;
+                if definition->span.start >= record.start && definition->span.end <= record.end =>
+                    members[owner.index].push(index);
+            },
+            _ => {},
+        }
+    }
+    for index in 0..syntax.constants.length() {
+        items.push({
+            kind: .Constant,
+            index: index,
+            start: syntax.constants[index].span.start as usize
+        });
+    }
+    for index in 0..syntax.const_blocks.length() {
+        items.push({
+            kind: .ConstBlock,
+            index: index,
+            start: syntax.expressions[syntax.const_blocks[index].index].span.start as usize,
+        });
+    }
+    for index in 0..syntax.tests.length() {
+        items.push({
+            kind: .Test,
+            index: index,
+            start: syntax.tests[index].span.start as usize
+        });
+    }
+    for index in 0..syntax.enums.length() {
+        items.push({
+            kind: .Enum,
+            index: index,
+            start: syntax.enums[index].span.start as usize
+        });
+    }
+    sort_by(&items, earlier);
+    return {
+        items: &&items,
+        members: &&members
+    };
+}

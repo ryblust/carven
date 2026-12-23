@@ -1,0 +1,46 @@
+import std::async using when_all;
+import std::io using {
+    InputTooLarge,
+    ReadResult,
+    StdinError,
+    StdoutError,
+    stdin,
+    write_stdout_async
+}
+import std::time using { TimeRangeError, Timeout, timeout }
+import std::utf using UTF8Error;
+
+const fn check_line(value: ReadResult<String>, expected: str) {
+    match value {
+        .Data(text) => assert(text == expected, "unexpected input line"),
+        .End => assert(false, "expected another input line"),
+    }
+}
+
+private async fn main() throw StdinError + StdoutError + InputTooLarge + UTF8Error {
+    let input = stdin();
+    let _ = input.read_line();
+    let discarded = try {
+        await timeout(input.read_line(), 0ns)?;
+        false
+    } catch {
+        Timeout(_) => true,
+        TimeRangeError(_) => false,
+    };
+    assert(discarded, "a timed-out read must leave input available");
+    let limited = try {
+        await input.with_line_limit(1).read_line()?;
+        false
+    } catch {
+        InputTooLarge(issue) => issue.limit == 1,
+    };
+    assert(limited, "the configured line limit must be enforced");
+    let (first, second) = await when_all(input.read_line(), input.read_line())?;
+    check_line(first, "first");
+    check_line(second, "");
+    check_line(await input.read_line()?, "end");
+    match await input.read_line()? {
+        .End => await write_stdout_async(Vector<u8>::from_slice("input verified\n".bytes))?,
+        .Data(_) => assert(false, "expected end of input"),
+    }
+}

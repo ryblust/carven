@@ -1,0 +1,215 @@
+import .model using { Binding, State, binding_address, construction_allowance }
+import evaluation.native.model using limit_value;
+import evaluation.value.storage using {
+    ObjectID,
+    account_construction,
+    address_alive,
+    byte_backing,
+    store,
+    text,
+    object_row,
+}
+import semantic.product.codec.binary using { ProductError, Reader, Writer }
+import semantic.program.model using FunctionID;
+import semantic.type.canonical using TypeID;
+import std::collections using { HashMap, Lookup }
+
+private struct Domain {
+    name: String,
+    result: TypeID,
+}
+
+private struct Answer {
+    value: u64,
+    steps: usize,
+    construction: usize,
+    // A successful preflight can require more room than the work it charges.
+    allowance: usize,
+}
+
+private struct Measurement {
+    key: String,
+    activation: usize,
+    steps: usize,
+    construction: usize,
+    first_object: usize,
+}
+
+// Full argument keys keep string lengths and integer boundaries unambiguous.
+// Limit the working set independently of the language's execution budgets.
+private const capacity = 1024usize;
+private const key_limit = 512usize;
+
+private const fn invocation_key(name: str, bindings: [Binding], state: State) -> String {
+    if name.byte_length() + 5 > key_limit => return {};
+    var key = f"{name.byte_length()}:{name}";
+    for local in bindings {
+        let address = binding_address(local);
+        if !address_alive(state.result.memory, address) => return {};
+        let id = address.object;
+        match object_row(state.result.memory, id.index)[0].kind {
+            .Integer(value) => key.append_format(f"i{value};"),
+            .Text(value) if value.byte_length() <= key_limit =>
+                key.append_format(f"s{value.byte_length()}:{value}"),
+            .TextView(view) if view.length <= key_limit
+                && byte_backing(state.result.memory, id) => {
+                let value = text(state.result.memory, id);
+                key.append_format(f"v{value.byte_length()}:{value}");
+            },
+            _ => return {},
+        }
+        if key.byte_length() > key_limit => return {};
+    }
+    return key;
+}
+
+class ScalarCalls {
+    enabled: bool,
+    domains: HashMap<usize, Domain>,
+    previous: HashMap<String, Answer>,
+    current: HashMap<String, Answer>,
+    pending: Lookup<Measurement>,
+
+    const fn disabled() -> ScalarCalls => {
+        domains: HashMap<usize, Domain>::new(),
+        previous: HashMap<String, Answer>::new(),
+        current: HashMap<String, Answer>::new(),
+        pending: .Missing,
+        ...
+    };
+
+    const fn start(bytes: [u8]) -> ScalarCalls {
+        var calls = ScalarCalls::disabled();
+        calls.enabled = true;
+        try {
+            if !bytes.is_empty() => calls.read(bytes)?;
+        } catch {
+            ProductError(_) => calls.previous.clear(),
+        }
+        return calls;
+    }
+
+    private const fn read(&self, bytes: [u8]) throw ProductError {
+        var input = Reader::archive(bytes);
+        let count = input.sequence()?;
+        if count > capacity => throw ProductError { message: "too many scalar calls" };
+        for _ in 0..count {
+            let key = input.text_view()?;
+            if key.byte_length() > key_limit => throw ProductError { message: "invalid call key" };
+            let answer = Answer {
+                value: input.integer()?,
+                steps: input.count()?,
+                construction: input.count()?,
+                allowance: input.count()?,
+            };
+            if answer.construction > answer.allowance =>
+                throw ProductError { message: "invalid scalar call construction budget", };
+            let name: String = key;
+            self.previous.insert(&&name, &&answer);
+        }
+        input.finish()?;
+    }
+
+    const fn publication(self) -> Vector<u8> {
+        if self.current.is_empty() => return [];
+        var output = Writer::archive();
+        output.count(self.current.length());
+        for item in self.current.entries() {
+            output.text(item.key);
+            output.integer(item.value.value);
+            output.count(item.value.steps);
+            output.count(item.value.construction);
+            output.count(item.value.allowance);
+        }
+        return output.finish();
+    }
+
+    const fn active(self) -> bool => self.enabled;
+
+    const fn register(&self, id: FunctionID, &&name: String, result: TypeID) {
+        let slot = id.index;
+        let domain = Domain {
+            name: &&name,
+            result: result
+        };
+        self.domains.insert(&&slot, &&domain);
+    }
+
+    const fn enter(
+        &self,
+        id: FunctionID,
+        activation: usize,
+        bindings: [Binding],
+        &state: State
+    ) -> Lookup<ObjectID> {
+        let domain = self.domains.find(id.index);
+        if domain == nullptr => return .Missing;
+        let steps = limit_value(state.remaining);
+        let allowance = limit_value(construction_allowance(state));
+        let peak = state.construction_peak;
+        if steps == ~0usize || allowance == ~0usize || peak == nullptr => return .Missing;
+        var key = invocation_key(domain->name, bindings, state);
+        if key.is_empty() => return .Missing;
+        let prior = self.previous.find(key);
+        if prior != nullptr && steps >= prior->steps && allowance >= prior->allowance {
+            let answer = *prior;
+            let value = store(
+                &state.result.memory,
+                {
+                    value_type: domain->result,
+                    kind: .Integer(answer.value)
+                }
+            );
+            state.remaining = .Limited(steps - answer.steps);
+            account_construction(&state.result.memory, answer.construction);
+            if self.current.length() < capacity {
+                self.current.insert(&&key, &&answer);
+            }
+            return .Found(value);
+        }
+        if self.current.length() < capacity {
+            *peak = state.result.memory.construction;
+            self.pending = .Found({
+                key: &&key,
+                activation: activation,
+                steps: steps,
+                construction: state.result.memory.construction,
+                first_object: state.result.memory.values.indices.length(),
+            });
+        }
+        return .Missing;
+    }
+
+    const fn returned(&self, activation: usize, value: ObjectID, state: State) {
+        let peak = state.construction_peak;
+        if peak == nullptr => return;
+        match self.pending {
+            .Found(measure) if measure.activation == activation
+                && value.index >= measure.first_object =>
+                match object_row(state.result.memory, value.index)[0].kind {
+                    .Integer(bits) => {
+                        let used = state.result.memory.construction;
+                        let required = if *peak > used { *peak } else { used };
+                        let answer = Answer {
+                            value: bits,
+                            steps: measure.steps - limit_value(state.remaining),
+                            construction: used - measure.construction,
+                            allowance: required - measure.construction,
+                        };
+                        let key = measure.key;
+                        self.current.insert(&&key, &&answer);
+                    },
+                    _ => {},
+                },
+            _ => {},
+        }
+    }
+
+    const fn leave(&self, activation: usize) {
+        let closing = match self.pending {
+            .Found(measure) => measure.activation == activation,
+            .Missing => false,
+        };
+        if closing => self.pending = .Missing;
+    }
+}

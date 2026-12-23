@@ -1,0 +1,120 @@
+import std::fs using { FileError, join, parent, read_text, status }
+import std::process using { Process, ProcessError, ProcessGroup, RunOptions, run, run_with }
+import <cstdlib>;
+
+private import(cpp) fn exit(code: i32) -> void = ::std::exit;
+
+struct VerificationError {
+    message: String,
+}
+
+private fn expect(condition: bool, message: str) throw VerificationError {
+    if !condition => throw VerificationError { message: message };
+}
+
+private fn expect_system_error(
+    program: str,
+    options: RunOptions,
+    reason: str
+) throw VerificationError {
+    try {
+        run_with(program, ["child", "unexpected"], options)?;
+    } catch {
+        ProcessError(.System(code)) => {
+            expect(code != 0, reason)?;
+            return;
+        },
+    }
+    throw VerificationError { message: reason };
+}
+
+private async fn main(args) throw FileError + ProcessError + VerificationError {
+    if args.length() == 1 && args[0] == "pipe" {
+        print(read_text("location")?);
+        exit(127);
+        return;
+    }
+    if args.length() == 2 && args[0] == "silent" {
+        exit(if args[1] == "first" { 17 } else { 31 });
+        return;
+    }
+    if args.length() == 2 && args[0] == "child" {
+        let location = read_text("location")?;
+        print(f"out {args[1]} {location}|");
+        eprint(f"err {args[1]} {location}|");
+        exit(23);
+        return;
+    }
+
+    expect(args.length() == 1, "expected the compiled process fixture path")?;
+    let child = args[0];
+    let piped = Process::spawn_in(child, ["pipe"], "child")?;
+    piped.close_input()?;
+    var bytes: Vector<u8> = [];
+    while {
+        match await piped.read(4096)? {
+            .End => break,
+            .Data(data) => bytes.append(data),
+        }
+    }
+    expect(await piped.wait()? == 127, "a real exit 127 must not be a launch failure")?;
+    expect(str::from_utf8_unchecked(bytes) == "child", "piped child used the wrong directory")?;
+
+    let independent = ProcessGroup::new();
+    let group = ProcessGroup::new();
+    independent.spawn_inherited(child, ["silent", "first"])?;
+    group.spawn_inherited(child, ["silent", "second"])?;
+    group.spawn_inherited(child, ["silent", "first"])?;
+    var pending: Vector<i32> = [31, 17];
+    while !pending.is_empty() {
+        let finished = group.wait()?;
+        expect(
+            finished.index < pending.length() && pending.remove(finished.index) == finished.status,
+            "completion must identify the child whose status was returned"
+        )?;
+    }
+    expect(independent.wait()?.status == 17, "waiting on a group consumed an unrelated child")?;
+    expect(run(child, ["child", "run"])? == 23, "run lost the child exit status")?;
+    for (label, directory, stdout, stderr) in [
+        ("default", "", "", ""),
+        ("stdout", "", "stdout.log", ""),
+        ("stderr", "", "", "stderr.log"),
+        ("both", "child", "both.out", "both.err"),
+        ("shared", "", "shared.log", "shared.log"),
+    ] {
+        let code = run_with(child, ["child", label], { directory, stdout, stderr })?;
+        expect(code == 23, f"{label} lost the child exit status")?;
+    }
+    expect(read_text("stdout.log")? == "out stdout parent|", "stdout redirection lost output")?;
+    expect(read_text("stderr.log")? == "err stderr parent|", "stderr redirection lost output")?;
+    expect(
+        read_text("both.out")? == "out both child|"
+        && read_text("both.err")? == "err both child|"
+        && status("child/both.out")? == .Missing
+        && status("child/both.err")? == .Missing,
+        "relative redirections and child working directory must resolve independently"
+    )?;
+    let shared = read_text("shared.log")?;
+    expect(
+        shared == "out shared parent|err shared parent|"
+        || shared == "err shared parent|out shared parent|",
+        "redirections to one file must preserve both streams"
+    )?;
+
+    expect_system_error(
+        join(parent(child), "missing-process"),
+        {},
+        "launch must return a nonzero system error"
+    )?;
+    for (operation, directory, stdout, stderr) in [
+        ("opening stdout", "", "missing/out", ""),
+        ("opening stderr", "", "", "missing/err"),
+        ("changing directory", "missing", "", ""),
+    ] {
+        expect_system_error(
+            child,
+            { directory, stdout, stderr },
+            f"{operation} must return a nonzero system error"
+        )?;
+    }
+}

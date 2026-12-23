@@ -1,0 +1,54 @@
+import frontend.parsing.tree using ParameterAccess;
+import semantic.program.catalog using CatalogView;
+import semantic.program.inputs using ReadPort;
+import semantic.type.forms using TypeRef;
+import semantic.type.proof using { prove, TypeRequirement }
+import semantic.type.query using type_model;
+import source.text using { CompileError, Span, compile_error }
+
+const fn require_async_input(
+    catalog: CatalogView,
+    value: TypeRef,
+    access: ParameterAccess,
+    span: Span
+) -> void throw CompileError {
+    let requirement = match access {
+        .Write => TypeRequirement::AsyncWrite,
+        .Read => .AsyncRead,
+        .Take => .AsyncTake,
+    };
+    if prove(
+        type_model(
+            catalog,
+            {
+                inputs: ReadPort::none(),
+                ...
+            }
+        ),
+        value,
+        requirement
+    ) == .No =>
+        throw compile_error(
+            span,
+            "async inputs require value or native borrowed Read, builtin value Write, or referent-free owning Take"
+        );
+}
+
+const fn require_async_result(
+    catalog: CatalogView,
+    value: TypeRef,
+    span: Span
+) -> void throw CompileError {
+    if prove(
+        type_model(
+            catalog,
+            {
+                inputs: ReadPort::none(),
+                ...
+            }
+        ),
+        value,
+        .AsyncCompletion
+    ) == .No =>
+        throw compile_error(span, "async completion values must be independent of source backing");
+}

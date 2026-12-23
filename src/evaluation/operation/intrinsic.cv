@@ -1,0 +1,525 @@
+import .integer using { compare, parse_integer }
+import .sequence using search_sequence;
+import .simd using simd;
+import .vector using {
+    new_vector,
+    vector_append,
+    vector_from_slice,
+    vector_push,
+    vector_remove,
+    vector_reserve,
+    vector_truncate,
+}
+import evaluation.execution.model using {
+    Input,
+    State,
+    Transfer,
+    admit_construction,
+    check_construction,
+    transfer_error,
+    step
+}
+import evaluation.value.access using { integer_type, require_sequence, sequence_index, unit }
+import evaluation.value.storage using {
+    Arguments,
+    ObjectID,
+    ValueKind,
+    account_construction,
+    bits,
+    byte_at,
+    byte_backing,
+    byte_range,
+    capacity,
+    element,
+    invalidate_text,
+    length,
+    sequence_view,
+    store,
+    text,
+    value_real,
+    value_real32,
+    value_view,
+    object_row,
+    object_slot,
+    object_type,
+    value_row,
+}
+import evaluation.value.transfer using exchange;
+import semantic.program.model using ReportMessage;
+import semantic.type.canonical using { BuiltinType, Intrinsic, TypeID, intrinsic_failure }
+import source.text using Span;
+import std::core using NumberParseError;
+import std::utf using { UTF8Error, UTF8Validator, encode_utf8 }
+
+private const fn factory_failure(
+    input: Input,
+    operation: Intrinsic,
+    arguments: Arguments,
+    span: Span
+) -> Transfer {
+    let value = match intrinsic_failure(operation) {
+        .Operand(index) => arguments.at(index),
+        .None => {
+            assert(false, "a checked factory has a typed failure operand");
+        },
+    };
+    return .Failure({
+        source: input.source,
+        span: span,
+        value: value,
+        phase: .Pending,
+        ...
+    });
+}
+
+private const fn parse_real(kind: BuiltinType, spelling: str) -> ValueKind throw NumberParseError =>
+    if kind == .F32 { .Real32(f32::parse(spelling)?) } else { .Real(f64::parse(spelling)?) };
+
+private const fn real_method(operation: Intrinsic, args: Arguments, state: State) -> ValueKind {
+    let values = value_view(state.result.memory.values);
+    let receiver = args.at(0);
+    return match value_row(values, receiver.index)[0].kind {
+        .Real32(first) => match operation {
+            .FloatIsFinite => .Boolean(first.is_finite()),
+            .FloatAbs => .Real32(first.abs()),
+            .FloatSqrt => .Real32(first.sqrt()),
+            .FloatMin => .Real32(first.min(value_real32(values, args.at(1)))),
+            .FloatMax => .Real32(first.max(value_real32(values, args.at(1)))),
+            .FloatClamp => .Real32(
+                first.clamp(value_real32(values, args.at(1)), value_real32(values, args.at(2)))
+            ),
+            _ => {
+                assert(false, "checked floating method");
+            },
+        },
+        .Real(first) => match operation {
+            .FloatIsFinite => .Boolean(first.is_finite()),
+            .FloatAbs => .Real(first.abs()),
+            .FloatSqrt => .Real(first.sqrt()),
+            .FloatMin => .Real(first.min(value_real(values, args.at(1)))),
+            .FloatMax => .Real(first.max(value_real(values, args.at(1)))),
+            .FloatClamp => .Real(
+                first.clamp(value_real(values, args.at(1)), value_real(values, args.at(2)))
+            ),
+            _ => {
+                assert(false, "checked floating method");
+            },
+        },
+        _ => {
+            assert(false, "a floating method requires a floating receiver");
+        },
+    };
+}
+
+private const fn method_assertion(
+    input: Input,
+    span: Span,
+    condition: str,
+    &&message: ReportMessage,
+    &state: State
+) -> Transfer {
+    state.reports.push({
+        context: state.report_context,
+        source: input.source,
+        span: span,
+        kind: .Assert,
+        condition: String::from_str(condition),
+        message: &&message,
+        ...
+    });
+    return .Assertion;
+}
+
+private const fn require_ordered_float_bounds(
+    input: Input,
+    args: Arguments,
+    span: Span,
+    &state: State
+) throw Transfer {
+    let values = value_view(state.result.memory.values);
+    let lower = args.at(1);
+    let upper = args.at(2);
+    let ordered = match value_row(values, lower.index)[0].kind {
+        .Real32(first) => first <= value_real32(values, upper),
+        _ => value_real(values, lower) <= value_real(values, upper),
+    };
+    if !ordered {
+        throw method_assertion(input, span, "lower <= upper", .Absent, &state);
+    }
+}
+
+const fn intrinsic(
+    input: Input,
+    operation: Intrinsic,
+    result_type: TypeID,
+    args: Arguments,
+    span: Span,
+    &state: State
+) -> ObjectID throw Transfer {
+    for argument in args.held() {
+        require_sequence(state.result.memory, argument.object, input.source, span)?;
+    }
+    match operation {
+        .SequenceContains | .SequenceIndexOf => return search_sequence(
+            input,
+            operation,
+            result_type,
+            args,
+            span,
+            &state
+        )?,
+        .SequenceFirst | .SequenceLast => assert(
+            false,
+            "sequence endpoints lower to checked indices"
+        ),
+        .Swap => {
+            exchange(&state.result.memory, args.at(0), args.at(1));
+            return unit(input.program, &state);
+        },
+        .IntegerMin | .IntegerMax | .IntegerClamp => {
+            let info = integer_type(input.program, result_type);
+            let value = bits(state.result.memory, args.at(0));
+            let other = bits(state.result.memory, args.at(1));
+            let result = match operation {
+                .IntegerMin => if compare(.Less, info, value, other) { value } else { other },
+                .IntegerMax => if compare(.Greater, info, value, other) { value } else { other },
+                _ => {
+                    let high = bits(state.result.memory, args.at(2));
+                    if compare(.Greater, info, other, high) {
+                        throw method_assertion(
+                            input,
+                            span,
+                            "low <= high",
+                            .Present("clamp requires low <= high"),
+                            &state
+                        );
+                    }
+                    if compare(.Less, info, value, other) { other }
+                    else if compare(.Greater, info, value, high) { high }
+                    else { value }
+                },
+            };
+            return store(
+                &state.result.memory,
+                {
+                    value_type: result_type,
+                    kind: .Integer(result)
+                }
+            );
+        },
+        .IntegerParse => {
+            let info = integer_type(input.program, result_type);
+            match parse_integer(input, info, args.at(0), span, &state)? {
+                .Value(value) => return store(
+                    &state.result.memory,
+                    {
+                        value_type: result_type,
+                        kind: .Integer(value)
+                    }
+                ),
+                .Invalid => throw factory_failure(input, operation, args, span),
+            }
+        },
+        .FloatParse => {
+            let source = args.at(0);
+            let count = length(state.result.memory, source);
+            for _ in 0..count {
+                step(input, span, &state)?;
+            }
+            let kind = match input.program.types[result_type.index].kind {
+                .Builtin(kind) => kind,
+                _ => {
+                    assert(false, "floating parsing requires a floating result type");
+                },
+            };
+            let parsed = try {
+                if byte_backing(state.result.memory, source) {
+                    parse_real(
+                        kind,
+                        str::from_utf8_unchecked(byte_range(state.result.memory, source))
+                    )?
+                } else {
+                    admit_construction(input.source, span, count, state)?;
+                    let content = text(state.result.memory, source);
+                    account_construction(&state.result.memory, count);
+                    check_construction(input.source, span, state)?;
+                    parse_real(kind, content)?
+                }
+            } catch {
+                NumberParseError(_) => throw factory_failure(input, operation, args, span),
+            };
+            return store(
+                &state.result.memory,
+                {
+                    value_type: result_type,
+                    kind: &&parsed,
+                }
+            );
+        },
+        .FloatIsFinite | .FloatAbs | .FloatMin | .FloatMax | .FloatClamp | .FloatSqrt => {
+            if operation == .FloatClamp => require_ordered_float_bounds(input, args, span, &state)?;
+            let result = real_method(operation, args, state);
+            return store(
+                &state.result.memory,
+                {
+                    value_type: result_type,
+                    kind: &&result
+                }
+            );
+        },
+        .VectorNew => return new_vector(input, result_type, 0, span, &state)?,
+        .VectorWithCapacity => return new_vector(
+            input,
+            result_type,
+            bits(state.result.memory, args.at(0)) as usize,
+            span,
+            &state
+        )?,
+        .VectorFromSlice => return vector_from_slice(input, result_type, args.at(0), span, &state)?,
+        .VectorAppend => {
+            vector_append(input, args.at(0), args.at(1), span, &state)?;
+            return unit(input.program, &state);
+        },
+        .VectorCapacity => return store(
+            &state.result.memory,
+            {
+                value_type: result_type,
+                kind: .Integer(capacity(state.result.memory, args.at(0)) as u64)
+            }
+        ),
+        .VectorReserve => {
+            vector_reserve(
+                input,
+                args.at(0),
+                bits(state.result.memory, args.at(1)) as usize,
+                span,
+                &state
+            )?;
+            return unit(input.program, &state);
+        },
+        .VectorRemove | .VectorPop => {
+            let owner = args.at(0);
+            let count = length(state.result.memory, owner);
+            let offset = if operation == .VectorRemove {
+                sequence_index(
+                    input.program,
+                    state.result.memory,
+                    args.at(1),
+                    count,
+                    input.source,
+                    span
+                )?
+            } else {
+                if count == 0 {
+                    throw method_assertion(
+                        input,
+                        span,
+                        "!items.is_empty()",
+                        .Present("pop requires a nonempty Vector"),
+                        &state
+                    );
+                }
+                count - 1
+            };
+            return vector_remove(input, owner, offset, span, &state)?;
+        },
+        .VectorClear | .VectorTruncate => {
+            let limit = if operation == .VectorClear { 0usize } else {
+                bits(state.result.memory, args.at(1)) as usize
+            };
+            vector_truncate(input, args.at(0), limit, span, &state)?;
+            return unit(input.program, &state);
+        },
+        .StringNew => return store(
+            &state.result.memory,
+            {
+                value_type: result_type,
+                kind: .Text(String {})
+            }
+        ),
+        .StringFromStr => {
+            let value = text(state.result.memory, args.at(0));
+            return store(
+                &state.result.memory,
+                {
+                    value_type: result_type,
+                    kind: .Text(&&value)
+                }
+            );
+        },
+        .StringAsStr | .StringChars => {
+            let view = sequence_view(state.result.memory, args.at(0));
+            return store(
+                &state.result.memory,
+                {
+                    value_type: result_type,
+                    kind: .TextView(view)
+                }
+            );
+        },
+        .CharFromU32 | .CharFromU32Unchecked => {
+            let value = if operation == .CharFromU32 {
+                element(state.result.memory, args.at(0), 0)
+            } else { args.at(0) };
+            let scalar = bits(state.result.memory, value);
+            if scalar > 0x10ffff || (scalar >= 0xd800 && scalar <= 0xdfff) {
+                if operation == .CharFromU32 => throw factory_failure(input, operation, args, span);
+                throw transfer_error(
+                    input.source,
+                    span,
+                    "char::from_u32_unchecked requires a Unicode scalar value"
+                );
+            }
+            return store(
+                &state.result.memory,
+                {
+                    value_type: result_type,
+                    kind: .Character(char::from_u32_unchecked(scalar as u32))
+                }
+            );
+        },
+        .StrFromUtf8Unchecked => {
+            try {
+                var validator = UTF8Validator::new();
+                if byte_backing(state.result.memory, args.at(0)) {
+                    validator.feed(byte_range(state.result.memory, args.at(0)))?;
+                } else {
+                    for index in 0..length(state.result.memory, args.at(0)) {
+                        validator.push(byte_at(state.result.memory, args.at(0), index))?;
+                    }
+                }
+                validator.check_complete()?;
+            } catch {
+                UTF8Error(_) => throw transfer_error(
+                    input.source,
+                    span,
+                    "from_utf8_unchecked requires valid UTF-8"
+                ),
+            }
+            let view = sequence_view(state.result.memory, args.at(0));
+            return store(
+                &state.result.memory,
+                {
+                    value_type: result_type,
+                    kind: .TextView(view)
+                }
+            );
+        },
+        .StringBytes => {
+            let view = sequence_view(state.result.memory, args.at(0));
+            return store(
+                &state.result.memory,
+                {
+                    value_type: result_type,
+                    kind: .Slice(view)
+                }
+            );
+        },
+        .Simd(operation) => return simd(input, operation, result_type, args, span, &state)?,
+        .SequenceSlice => {
+            let original = sequence_view(state.result.memory, args.at(0));
+            let begin = if args.length() == 1 {
+                0usize
+            } else {
+                bits(state.result.memory, args.at(1)) as usize
+            };
+            let end = if args.length() == 1 {
+                original.length
+            } else {
+                bits(state.result.memory, args.at(2)) as usize
+            };
+            if begin > end || end > original.length =>
+                throw transfer_error(input.source, span, "slice bounds are out of range");
+            let empty_array = match input.program.types[
+                object_type(state.result.memory, args.at(0).index).index
+            ].kind {
+                .Array(_, extent) => extent == 0,
+                _ => false,
+            };
+            let kind: ValueKind = if empty_array {
+                .EmptySlice
+            } else {
+                match object_row(state.result.memory, args.at(0).index)[0].kind {
+                    .EmptySlice => .EmptySlice,
+                    _ => .Slice({
+                        source: original.source,
+                        start: original.start + begin,
+                        length: end - begin,
+                        text_generation: original.text_generation,
+                    }),
+                }
+            };
+            return store(
+                &state.result.memory,
+                {
+                    value_type: result_type,
+                    kind: &&kind,
+                }
+            );
+        },
+        .SequenceLength | .StringByteLength => {
+            let count = length(state.result.memory, args.at(0));
+            return store(
+                &state.result.memory,
+                {
+                    value_type: result_type,
+                    kind: .Integer(count as u64)
+                }
+            );
+        },
+        .SequenceIsEmpty => {
+            let empty = length(state.result.memory, args.at(0)) == 0;
+            return store(
+                &state.result.memory,
+                {
+                    value_type: result_type,
+                    kind: .Boolean(empty)
+                }
+            );
+        },
+        .VectorPush => {
+            vector_push(input, args.at(0), args.at(1), span, &state)?;
+            return unit(input.program, &state);
+        },
+        .StringAppend => {
+            let bytes = length(state.result.memory, args.at(1));
+            admit_construction(input.source, span, bytes, state)?;
+            let suffix = text(state.result.memory, args.at(1));
+            account_construction(&state.result.memory, bytes);
+            invalidate_text(&state.result.memory, args.at(0));
+            let slot = object_slot(state.result.memory, args.at(0).index);
+            match state.result.memory.values.payloads[slot].kind {
+                .Text(&contents) => contents.append(suffix),
+                _ => assert(false, "checked string append requires owned text"),
+            }
+            return unit(input.program, &state);
+        },
+        .StringClear => {
+            invalidate_text(&state.result.memory, args.at(0));
+            let slot = object_slot(state.result.memory, args.at(0).index);
+            match state.result.memory.values.payloads[slot].kind {
+                .Text(&contents) => contents.clear(),
+                _ => assert(false, "checked string clear requires owned text"),
+            }
+            return unit(input.program, &state);
+        },
+        .StringPush => {
+            let scalar = match object_row(state.result.memory, args.at(1).index)[0].kind {
+                .Character(scalar) => scalar,
+                _ => {
+                    assert(false, "checked string push requires a character");
+                },
+            };
+            let bytes = encode_utf8(scalar).width;
+            admit_construction(input.source, span, bytes, state)?;
+            account_construction(&state.result.memory, bytes);
+            invalidate_text(&state.result.memory, args.at(0));
+            let slot = object_slot(state.result.memory, args.at(0).index);
+            match state.result.memory.values.payloads[slot].kind {
+                .Text(&contents) => contents.push(scalar),
+                _ => assert(false, "checked string push requires owned text"),
+            }
+            return unit(input.program, &state);
+        },
+    }
+}

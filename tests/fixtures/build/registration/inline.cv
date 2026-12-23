@@ -1,0 +1,6 @@
+import .second using answer;
+
+test "Build: selected product runs its inline entry" {
+    check(answer() == 42);
+    println("inline: passed");
+}

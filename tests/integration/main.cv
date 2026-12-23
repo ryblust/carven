@@ -1,0 +1,731 @@
+import project.load using { load_project, toolchain }
+import project.model using LoadError;
+import tests.support.native using {
+    ProcessFailure,
+    executable_failure,
+    Run,
+    native_compiler,
+    invoke,
+    process_status,
+}
+import tests.support.product using { ProductError, append_product }
+import std::fs using {
+    FileError,
+    canonical,
+    create_directories,
+    join,
+    read_text,
+    write_bytes,
+    write_text,
+}
+import std::process using { ProcessError, RunOptions, executable }
+import std::utf using { contains, ends_with, find, starts_with }
+
+private struct Mismatch {
+    name: String,
+    expected: String,
+    actual: String,
+}
+
+private enum IntegrationError {
+    Usage,
+    Load(LoadError),
+    IO(FileError),
+    Process(ProcessFailure),
+    Product(ProductError),
+    Mismatch(Mismatch),
+}
+
+private struct Case {
+    name: str,
+    path: str,
+    runtime_output: str,
+    directory: str,
+    tests: bool,
+    native_sources: Vector<String>,
+    arguments: Vector<String>,
+}
+
+private struct Tools {
+    driver: String,
+    native: String,
+    crafts: String,
+    output: String,
+}
+
+private fn ensure_directory(path: str) throw IntegrationError {
+    try {
+        create_directories(path)?;
+    } catch {
+        FileError(error) => throw .IO(error),
+    }
+}
+
+private fn resolve(path: str) -> String throw IntegrationError =>
+    try {
+        canonical(path)?
+    } catch {
+        FileError(error) => throw .IO(error),
+    };
+
+private fn read_file(path: str) -> String throw IntegrationError =>
+    try {
+        read_text(path)?
+    } catch {
+        FileError(error) => throw .IO(error),
+    };
+
+private fn write_file(path: str, text: str) throw IntegrationError {
+    try {
+        write_text(path, text)?;
+    } catch {
+        FileError(error) => throw .IO(error),
+    }
+}
+
+private fn run_integration_command(command: Run) throw IntegrationError {
+    try {
+        invoke(command)?;
+    } catch {
+        ProcessFailure(error) => throw .Process(error),
+    }
+}
+
+private fn prepare_tools() -> Tools throw IntegrationError {
+    ensure_directory("build/tests/e2e")?;
+    let installed = try {
+        toolchain()?
+    } catch {
+        LoadError(error) => throw .Load(error),
+    };
+    let driver = try {
+        executable()?
+    } catch {
+        ProcessError(error) => throw .Process(executable_failure(error)),
+    };
+
+    let native = try {
+        native_compiler(driver)?
+    } catch {
+        FileError(error) => throw .IO(error),
+        ProcessFailure(error) => throw .Process(error),
+    };
+    return {
+        driver: resolve(driver)?,
+        native: &&native,
+        crafts: join(installed, "crafts"),
+        output: resolve("build/tests/e2e")?,
+    };
+}
+
+private fn expect(name: str, expected: str, actual: str) throw IntegrationError {
+    if actual != expected {
+        throw .Mismatch({
+            name: name,
+            expected: expected,
+            actual: actual,
+        });
+    }
+}
+
+private fn build_program(
+    tools: Tools,
+    scenario: Case,
+    static_output: str
+) -> String throw IntegrationError {
+    let product = join(tools.output, scenario.name);
+    let compilation = join(tools.output, f"{scenario.name}-static.txt");
+    var request: Vector<String> = ["compile", scenario.path, "-o", product];
+    if scenario.tests => request.push("--tests");
+    run_integration_command({
+        program: tools.driver,
+        arguments: request,
+        directory: scenario.directory,
+        output: compilation,
+    })?;
+    expect(f"{scenario.name} static compilation", static_output, read_file(compilation)?)?;
+
+    let binary = join(tools.output, f"{scenario.name}.exe");
+    var arguments: Vector<String> = ["-std=c++20", "-I", tools.crafts];
+    try {
+        append_product(&arguments, product)?;
+    } catch {
+        FileError(error) => throw .IO(error),
+        ProductError(error) => throw .Product(error),
+    }
+    arguments.append(scenario.native_sources);
+    arguments.append(["-o", binary]);
+    run_integration_command({
+        program: tools.native,
+        arguments: arguments,
+        ...
+    })?;
+    return binary;
+}
+
+private fn run_program(
+    tools: Tools,
+    name: str,
+    arguments: [String],
+    directory: str
+) -> String throw IntegrationError {
+    let output = join(tools.output, f"{name}.txt");
+    run_integration_command({
+        program: join(tools.output, f"{name}.exe"),
+        arguments: arguments,
+        directory: directory,
+        output: output,
+    })?;
+    return read_file(output)?;
+}
+
+private fn verify_native(tools: Tools, scenario: Case, static_output: str) throw IntegrationError {
+    build_program(tools, scenario, static_output)?;
+    let output = run_program(tools, scenario.name, scenario.arguments, scenario.directory)?;
+    expect(f"{scenario.name} runtime", scenario.runtime_output, output)?;
+}
+
+private fn verify_interpreted(
+    tools: Tools,
+    scenario: Case,
+    static_output: str,
+    driver: str
+) throw IntegrationError {
+    let interpreted = join(tools.output, f"{scenario.name}-interpreted.txt");
+    var arguments: Vector<String> = ["interpret", scenario.path];
+    if !scenario.arguments.is_empty() {
+        arguments.push("--");
+        arguments.append(scenario.arguments);
+    }
+    run_integration_command({
+        program: driver,
+        arguments: arguments,
+        output: interpreted,
+        ...
+    })?;
+    expect(
+        f"{scenario.name} interpreted",
+        f"{static_output}{scenario.runtime_output}",
+        read_file(interpreted)?
+    )?;
+}
+
+private fn verify(tools: Tools, scenario: Case, static_output: str) throw IntegrationError {
+    verify_native(tools, scenario, static_output)?;
+    verify_interpreted(tools, scenario, static_output, tools.driver)?;
+}
+
+private fn verify_evaluation(tools: Tools) throw IntegrationError {
+    let scenario = Case {
+        name: "evaluation",
+        path: "tests/fixtures/execution/evaluation.cv",
+        runtime_output: "20\nvalue: ready 955\nfalse\nvalue: ready!? 0\nvalue: ready!? value: ready!?#\n2\n31\n1/2/3 3 4\nstop 2 2\nstop 4 4\n3 100 1 1\n9\né\u{0}我\n6\n11\noutput.cpp\n0\n7 99\n42\n41\n43\n4\n24\n8 1\naxy\nvalue: ready!?#\n12 10\n8 12\n7\nCounter\nok\nbefore after\nafter 3\npublished\nreleased view\ntrue -1\n5 4\n8\n6 20 20\ntrue 9\n22\n24\n11 11\ntrue\ntrue 4\n5\n",
+        ...
+    };
+    let checked = join(tools.output, "evaluation-checked.txt");
+    run_integration_command({
+        program: tools.driver,
+        arguments: ["check", scenario.path],
+        output: checked,
+        ...
+    })?;
+    expect("evaluation static checking", "prepared\n", read_file(checked)?)?;
+    verify(tools, scenario, "prepared\n")?;
+    let channel = Case {
+        name: "channel",
+        path: "tests/fixtures/execution/channel.cv",
+        runtime_output: "60\n",
+        native_sources: [join(tools.crafts, "carven/std/channel/native.cpp")],
+        ...
+    };
+    let binary = build_program(tools, channel, "")?;
+    expect("native channel", channel.runtime_output, run_program(tools, channel.name, [], "")?)?;
+    verify_interpreted(tools, channel, "", tools.driver)?;
+    let error = join(tools.output, "stalled.txt");
+    for interpreted in [false, true] {
+        let command = if interpreted { tools.driver } else { binary };
+        let args: Vector<String> = if interpreted {
+            ["interpret", channel.path, "--", "stall"]
+        } else { ["stall"] };
+        let status = try {
+            process_status(
+                command,
+                args,
+                {
+                    stderr: error,
+                    ...
+                }
+            )?
+        } catch {
+            ProcessFailure(problem) => throw .Process(problem),
+        };
+        let message = read_file(error)?;
+        if status != 1
+            || !reported_once(message, "no runnable task")
+            || !contains(message, "channel.cv:")
+            || contains(message, ".cpp")
+            || (interpreted && !contains(message, "await idle.receive()")) =>
+            throw .Mismatch({
+                name: "stalled channel",
+                expected: "one source diagnostic and exit status 1",
+                actual: message,
+            });
+    }
+}
+
+private const fn reported_once(text: str, marker: str) -> bool =>
+    match find(text, marker) {
+        .Found(offset) =>
+            !contains(
+                str::from_utf8_unchecked(
+                    text.bytes.slice(offset + marker.byte_length(), text.byte_length())
+                ),
+                marker
+            ),
+        .Missing => false,
+    };
+
+private fn verify_entry_failure(tools: Tools) throw IntegrationError {
+    let work = join(tools.output, "entry");
+    ensure_directory(work)?;
+    write_file(
+        join(work, "library.cv"),
+        r"""
+        struct Fault { code: i32, message: String }
+        fn load() throw Fault { throw Fault { code: 23, message: "missing" }; }
+        """
+    )?;
+    let output = join(work, "stdout.txt");
+    let error = join(work, "stderr.txt");
+    for mode in ["sync", "async", "implicit"] {
+        var source: String = "import library using { Fault, load }\n";
+        if mode == "implicit" {
+            source.append("load()?;\n");
+        } else {
+            let prefix = if mode == "async" { "async " } else { "" };
+            let call = if mode == "async" { "await read()" } else { "load()" };
+            source.append_format(f"private {prefix}fn main(args) throw Fault {{\n");
+            source.append_format(f"    if args.is_empty() => {call}?;\n");
+            source.append_format(
+                f"    try {{ {call}?; }} catch {{ Fault(f) => println(f.code), }}\n}}\n"
+            );
+            if mode == "async" =>
+                source.append("private async fn read() throw Fault { load()?; }\n");
+        }
+        write_file(join(work, "main.cv"), source)?;
+        let binary = build_program(
+            tools,
+            {
+                name: f"entry-{mode}",
+                directory: work,
+                path: "main.cv",
+                ...
+            },
+            ""
+        )?;
+        for interpreted in [false, true] {
+            let command = if interpreted { tools.driver } else { binary };
+            var arguments: Vector<String> = if interpreted { ["interpret", "main.cv"] } else { [] };
+            let options = RunOptions {
+                directory: work,
+                stdout: output,
+                stderr: error,
+                ...
+            };
+            let status = try {
+                process_status(command, arguments, options)?
+            } catch {
+                ProcessFailure(problem) => throw .Process(problem),
+            };
+            let diagnostic = read_file(error)?;
+            let located = if interpreted {
+                reported_once(diagnostic, "CV-INTERPRET-EXECUTION")
+                && contains(diagnostic, "library.cv:2:")
+                && contains(diagnostic, "throw Fault")
+                && contains(diagnostic, "while interpreting this function call")
+                && contains(diagnostic, "main.cv:")
+            } else {
+                contains(diagnostic, "main.cv:2:1:")
+                && contains(diagnostic, "escaped the program entry")
+            };
+            if status != 1
+                || !located
+                || !reported_once(diagnostic, "failure:")
+                || !contains(diagnostic, "library.Fault")
+                || !contains(diagnostic, "code: 23")
+                || !contains(diagnostic, "missing")
+                || contains(diagnostic, ".cpp")
+                || contains(diagnostic, "generated/")
+            {
+                throw .Mismatch({
+                    name: f"{mode} entry failure",
+                    expected: "one located failure on stderr and exit status 1",
+                    actual: f"status {status} {diagnostic}",
+                });
+            }
+            expect("uncaught stdout", "", read_file(output)?)?;
+            if mode == "implicit" => continue;
+            if interpreted => arguments.push("--");
+            arguments.push("catch");
+            try {
+                let result = process_status(command, arguments, options)?;
+                expect("caught exit", "0", f"{result}")?;
+            } catch {
+                ProcessFailure(problem) => throw .Process(problem),
+            }
+            expect("caught stdout", "23\n", read_file(output)?)?;
+            expect("caught stderr", "", read_file(error)?)?;
+        }
+    }
+}
+
+private fn verify_modules(tools: Tools) throw IntegrationError {
+    verify_native(
+        tools,
+        {
+            name: "modules",
+            path: "src/main.cv",
+            directory: resolve("tests/fixtures/projects/modules")?,
+            runtime_output: "42\ntrue\nfalse\n",
+            ...
+        },
+        ""
+    )?;
+}
+
+private fn verify_scanner(tools: Tools) throw IntegrationError {
+    let root = resolve("tests/fixtures/projects/scanner")?;
+    build_program(
+        tools,
+        {
+            name: "scanner",
+            path: "src/main.cv",
+            directory: root,
+            ...
+        },
+        ""
+    )?;
+    let output = run_program(tools, "scanner", ["sample.cv"], root)?;
+    let summary = "tokens\n19\nwords\n7\nnumbers\n2\nsymbols\n10\nsymbol sum\n658\nbyte spans\n";
+    if !starts_with(output, summary) {
+        throw .Mismatch({
+            name: "scanner summary",
+            expected: summary,
+            actual: output,
+        });
+    }
+    if !ends_with(output, "\ntrue\n") {
+        throw .Mismatch({
+            name: "scanner source enum equality",
+            expected: "the final line is true",
+            actual: output,
+        });
+    }
+
+    let missing = join(tools.output, "missing-scanner-input.cv");
+    expect(
+        "scanner missing input",
+        f"source read failed\n{missing}\ncannot open file\n",
+        run_program(tools, "scanner", [missing], root)?
+    )?;
+    let invalid = join(tools.output, "invalid-scanner-input.cv");
+    try {
+        let bytes: [u8; 1] = [0xff];
+        write_bytes(invalid, bytes)?;
+    } catch {
+        FileError(error) => throw .IO(error),
+    }
+    expect(
+        "scanner UTF-8 failure",
+        f"source read failed\n{invalid}\ninvalid UTF-8\n",
+        run_program(tools, "scanner", [invalid], root)?
+    )?;
+}
+
+private fn verify_tests(tools: Tools) throw IntegrationError {
+    verify_native(
+        tools,
+        {
+            name: "testing",
+            path: "tests/fixtures/testing/passing.cv",
+            runtime_output: "runtime test\n",
+            tests: true,
+            ...
+        },
+        "static test\n"
+    )?;
+    let interpreted = join(tools.output, "testing-interpreted.txt");
+    run_integration_command({
+        program: tools.driver,
+        arguments: ["test", "tests/fixtures/testing/passing.cv"],
+        output: interpreted,
+        ...
+    })?;
+    expect("interpreted tests", "static test\nruntime test\n", read_file(interpreted)?)?;
+
+    let failing_executable = build_program(
+        tools,
+        {
+            name: "testing-failures",
+            path: "tests/fixtures/testing/failures.cv",
+            tests: true,
+            ...
+        },
+        ""
+    )?;
+    for interpreted in [false, true] {
+        let output = join(
+            tools.output,
+            if interpreted {
+                "testing-failure-interpreted.txt"
+            } else {
+                "testing-failure-native.txt"
+            }
+        );
+        let arguments: Vector<String> = if interpreted {
+            ["test", "tests/fixtures/testing/failures.cv"]
+        } else {
+            []
+        };
+        var rejected = false;
+        try {
+            invoke({
+                program: if interpreted { tools.driver } else { failing_executable },
+                arguments: arguments,
+                output: output,
+                ...
+            })?;
+        } catch {
+            ProcessFailure(error) => match error.cause {
+                .Exit(_, 1) => { rejected = true; },
+                _ => throw .Process(error),
+            },
+        }
+        if !rejected => throw .Mismatch({
+            name: "failed test exit",
+            expected: "exit status 1",
+            actual: "success"
+        });
+        expect(
+            "test stop and next case",
+            "continued\nnext test\nasync constructed\n",
+            read_file(output)?
+        )?;
+    }
+}
+
+private fn verify_source_conflict(tools: Tools) throw IntegrationError {
+    let root = join(tools.output, "ambiguous");
+    ensure_directory(join(root, "src"))?;
+    let entry = join(root, "main.cv");
+    write_file(entry, "import value using answer; fn main() { println(answer()); }")?;
+    write_file(join(root, "value.cv"), "fn answer() -> i32 => 1;")?;
+    write_file(join(root, "src/value.cv"), "fn answer() -> i32 => 2;")?;
+    let expected_path = resolve(entry)?;
+
+    try {
+        load_project("main.cv", root)?;
+        throw .Mismatch({
+            name: "source conflict",
+            expected: "different files cannot define the same logical module",
+            actual: "the project was accepted",
+        });
+    } catch {
+        LoadError(failure) => match failure {
+            .Source(error) => expect("source conflict location", expected_path, error.path)?,
+            _ => throw .Load(failure),
+        },
+    }
+}
+
+private fn selected(arguments: [String], name: str) -> bool =>
+    arguments.is_empty() || arguments[0] == name;
+
+private fn main(args) throw IntegrationError {
+    if args.length() > 1 => throw .Usage;
+    let scenarios = [
+        Case {
+            name: "or_patterns",
+            path: "tests/fixtures/execution/or_patterns.cv",
+            runtime_output: "42\n24\n0\n7\n8\n99 1\nfirst backing\nsecond backing\n7\n",
+            ...
+        },
+        {
+            name: "ranges",
+            path: "tests/fixtures/execution/ranges.cv",
+            runtime_output: "1 1234\n7 8 0\n1\n2 13\nfalse true false\n-1 1 1\n0 1\ntrue\n1 2\n7 12\n8 3\n",
+            ...
+        },
+        {
+            name: "unit",
+            path: "tests/fixtures/execution/unit.cv",
+            runtime_output: "() true () 2 6\n2 () () 5\n() 7 () () 0\ntrue\ntrue\n()()\n",
+            ...
+        },
+        {
+            name: "static_keys",
+            path: "tests/fixtures/execution/static_keys.cv",
+            runtime_output: "2\n10\n10\n999\n",
+            ...
+        },
+        {
+            name: "frozen_backing",
+            path: "tests/fixtures/projects/pool/main.cv",
+            runtime_output: "true 42\n7 11 true\n",
+            ...
+        },
+        {
+            name: "arithmetic",
+            path: "tests/fixtures/execution/arithmetic.cv",
+            runtime_output: "-2147483648\nfalse\ntrue\n0\n0\n255\n-2147483648\n3\n255 255\n-128 -32768 -2147483648 -9223372036854775808\n255 65535 4294967295 18446744073709551615\n-128\n0 1\n0 4294967294\n0 1 0\n18446744073709551615 -1 0\n256 3 3 8\n-9223372036854775808 0\n-2 1099511627776 0\n2\n1 2 4 5\n255 65408 25105\ntrue true\n100\n26\n",
+            ...
+        },
+        {
+            name: "entry_result",
+            path: "tests/fixtures/execution/entry_result.cv",
+            runtime_output: "42\n",
+            ...
+        },
+        {
+            name: "control_flow",
+            path: "tests/fixtures/execution/flow.cv",
+            runtime_output: "1\n6\n3\n4\n7\nrange\n509\n5\n9\ncondition\n8\ncondition\n42\ncondition\n-1\n-1\ncondition\n8\n-1 0 5\n2\n2 11\nunit\ntrue\n",
+            ...
+        },
+        {
+            name: "borrowed_view",
+            path: "tests/fixtures/execution/borrowed_view.cv",
+            runtime_output: "a borrowed view must keep the caller's original backing alive after returning\n3 0 98\n4 92 34\nfirst\n  second\n我🙂 é 🙂\n25105 true\nscalar\na slice descriptor must retain the caller's original String element backing\nsecond\nsecond\nfirst\nsecond\nfirst\nsecond second!\né我é我\n65\n0\n233\n25105\n128512\n1 aé\ntrue true\n",
+            ...
+        },
+        {
+            name: "matching",
+            path: "tests/fixtures/execution/matching.cv",
+            runtime_output: "3\n5 7\n3 7\n9 6\n14\n16\n1 27\nloan\nloan!\n4 5 20\n5 1\n3 2 3\n5\n4\n-4\nsubject\n7\n12\n99\n13\n2\na payload view must retain its caller's original String backing\na literal scalar argument does not own returned view backing\n42\n5\n0\n1\na record pattern retains its caller's original String backing\n1 3\n23 generic\n1\n0\n7 1\n5 2\n3 3\nowned\n",
+            ...
+        },
+        {
+            name: "arrays",
+            path: "tests/fixtures/execution/arrays.cv",
+            runtime_output: "1 7 3\n11\n2\n0 true\n7\n8\n7 8\narray\n6\nsubject\n34\n1\n99\n7 3\n109\n7\n3\nfirst\nsecond\nfirst copied owner\n1\n2\n3\nstart!\nname! 7\n-128 1\n127 2\n255 7\n1 2 3 3 0\n6 8 retained 0\n4 5 6 7 7\ntuple\n4 5 6\n12 3\n7\n3 9 9\n",
+            ...
+        },
+        {
+            name: "text",
+            path: "tests/fixtures/execution/text.cv",
+            runtime_output: "true plain!1\n13 0\nNUL:\u{0}123456789\nUTF-8: café 我🙂 é我🙂 é我🙂 é我🙂 é我🙂 é我🙂 é我🙂 é我🙂\n{value}=002a/true/我/  x/()\ninner 2 } { 3\nf\"{not a hole}\"\\n\nnested: 7\n  tail\none\n  done\n1 2 2\nvalue\nwidth\nlast\n007 9\noriginal changed 7\noriginal changed!\noriginal changed!?!\ntemporary backing beyond a small string buffer\ntemporary call backing stays alive through formatting\n538\nmatch temporary\n",
+            ...
+        },
+        {
+            name: "failures",
+            path: "tests/fixtures/execution/failures.cv",
+            runtime_output: "first\ncombined 7\nformat\ncaught format 4\nstopped 41\nstatement\ncaught 2\ndeclared 9 1\nlexical source\nlexical 31\nguard 3\nguard 7\npartial 10 103 7\noutward 17 19\nrethrow 11\nrecursive 13\nview payload\npayload!\nfirst second!\n",
+            ...
+        },
+    ];
+    var known = args.is_empty();
+    for scenario in scenarios {
+        if selected(args, scenario.name) => known = true;
+    }
+    let specialized: [str; 12] = [
+        "checked_char",
+        "checked_char_error",
+        "cpp",
+        "initializer",
+        "numeric_enum",
+        "evaluation",
+        "entry_failure",
+        "entry_arguments",
+        "modules",
+        "scanner",
+        "source_conflict",
+        "testing"
+    ];
+    for name in specialized {
+        if selected(args, name) => known = true;
+    }
+    if !known => throw .Usage;
+
+    let tools = prepare_tools()?;
+    for scenario in scenarios {
+        if selected(args, scenario.name) {
+            verify(tools, scenario, "")?;
+        }
+    }
+
+    if selected(args, "checked_char") {
+        let scenario = Case {
+            name: "checked_char",
+            path: "tests/fixtures/execution/checked_char.cv",
+            runtime_output: "128578 65 0\n",
+            ...
+        };
+        verify_native(tools, scenario, "")?;
+        verify_interpreted(tools, scenario, "", tools.driver)?;
+    }
+    if selected(args, "checked_char_error") {
+        let scenario = Case {
+            name: "checked_char_error",
+            path: "tests/fixtures/execution/checked_char_error.cv",
+            runtime_output: "128578 128578\n55296 55296\n1114112 1114112\nAB invalid\nAB 2 CB invalid\n",
+            ...
+        };
+        verify_native(tools, scenario, "")?;
+        verify_interpreted(tools, scenario, "", tools.driver)?;
+    }
+    if selected(args, "cpp") {
+        verify_native(
+            tools,
+            {
+                name: "cpp",
+                path: "tests/fixtures/projects/cpp/main.cv",
+                runtime_output: "12 12\n15 123 ()\nready\n23\n4 7 7\n7 5\n18\n18 99\n99 101\n1 0 0\n0\n1 0 1\n2 0 2\n3 0 3\ntrue\n",
+                ...
+            },
+            ""
+        )?;
+    }
+    if selected(args, "initializer") {
+        verify_native(
+            tools,
+            {
+                name: "initializer",
+                path: "tests/fixtures/projects/initializer/main.cv",
+                runtime_output: "true\n",
+                native_sources: ["tests/fixtures/projects/initializer/probe.cpp"],
+                ...
+            },
+            ""
+        )?;
+    }
+    if selected(args, "numeric_enum") {
+        verify_native(
+            tools,
+            {
+                name: "numeric_enum",
+                path: "tests/fixtures/execution/numeric_enum.cv",
+                runtime_output: "4 1 2\ntrue false\n2 1 2\n",
+                ...
+            },
+            ""
+        )?;
+    }
+    if selected(args, "evaluation") => verify_evaluation(tools)?;
+    if selected(args, "entry_failure") => verify_entry_failure(tools)?;
+    if selected(args, "entry_arguments") {
+        let scenario = Case {
+            name: "entry_arguments",
+            path: "tests/fixtures/execution/entry_arguments.cv",
+            runtime_output: "5\n[-O]\n[--help]\n[]\n[我😀]\n[--]\n",
+            arguments: ["-O", "--help", "", "我😀", "--"],
+            ...
+        };
+        verify_native(tools, scenario, "")?;
+        verify_interpreted(tools, scenario, "", tools.driver)?;
+    }
+    if selected(args, "modules") => verify_modules(tools)?;
+    if selected(args, "scanner") => verify_scanner(tools)?;
+    if selected(args, "source_conflict") => verify_source_conflict(tools)?;
+    if selected(args, "testing") => verify_tests(tools)?;
+    println("Generated programs passed");
+}

@@ -1,0 +1,103 @@
+import std::build using BuildPlan;
+
+fn plan() -> BuildPlan => {
+    profile: .Release,
+    profiles: {
+        release: [.Optimize(.Size)],
+        ...
+    },
+    options: {
+        settings: [.RTTI(true)],
+        ...
+    },
+    targets: [
+        {
+            name: "suite",
+            groups: ["process"],
+            kind: .SourceLibrary,
+            sources: ["inline.cv"],
+            disabled: true,
+            ...
+        },
+        {
+            name: "tool",
+            sources: ["tool.cpp"],
+            dependencies: ["archive"],
+            output_path: "tools/selected-tool",
+            profiles: {
+                release: [.Optimize(.Speed)],
+                ...
+            },
+            options: {
+                settings: [.RTTI(false)],
+                ...
+            },
+            ...
+        },
+        {
+            name: "archive",
+            disabled: true,
+            kind: .StaticLibrary,
+            sources: ["archive.cpp"],
+            ...
+        },
+        {
+            name: "unused",
+            disabled: true,
+            sources: ["unbuilt.cpp"],
+            ...
+        },
+        {
+            name: "consumer",
+            disabled: true,
+            sources: ["consumer.cv"],
+            ...
+        },
+        {
+            name: "constant",
+            disabled: true,
+            kind: .StaticLibrary,
+            sources: ["constant.cv"],
+            dependencies: ["archive"],
+            ...
+        },
+        {
+            name: "exit",
+            sources: ["exit.cpp"],
+            disabled: true,
+            ...
+        },
+        {
+            name: "native-only",
+            kind: .SourceLibrary,
+            sources: ["unbuilt.cpp"],
+            ...
+        },
+    ],
+    tests: [
+        {
+            name: "process",
+            sources: ["main.cpp"],
+            arguments: [
+                .ExecutablePath("tool"),
+                .ArtifactPath("archive"),
+                .ArtifactPath("exit"),
+                .Text("literal"),
+            ],
+            ...
+        },
+        {
+            name: "optional",
+            groups: ["process"],
+            sources: ["tool.cpp"],
+            disabled: true,
+            ...
+        },
+        {
+            name: "second",
+            sources: ["second.cv"],
+            ...
+        },
+    ],
+    ...
+};

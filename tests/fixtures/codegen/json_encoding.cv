@@ -1,0 +1,71 @@
+import .json_sequences using write_sequences;
+import std::core using bool as Flag;
+import std::json using { JSONValueError, encode }
+
+private struct Flags {
+    enabled: Flag,
+    count: i32,
+    label: String,
+}
+
+private struct Empty {}
+
+private enum Choice {
+    Ready
+}
+
+private struct Box<T> {
+    value: T,
+}
+
+private const fn box_kind<T>(value: T) -> i32 {
+    const if value is Box<Flag> {
+        return 1;
+    } else {
+        return 2;
+    }
+}
+
+private const frozen_flag = encode(false)?.to_json()?;
+private const frozen_number = encode(-42)?.to_json()?;
+private const frozen_text = encode<String>("a\"b")?.to_json()?;
+
+private const fn record(enabled: Flag) -> String throw JSONValueError =>
+    encode(
+        Box<Flags> {
+            value: {
+                enabled: enabled,
+                count: -42,
+                label: "a\"b"
+            }
+        }
+    )?.to_json()?;
+
+private const fn rejects_nested_case() -> bool =>
+    try {
+        encode(Box<Choice> { value: .Ready })?;
+        false
+    } catch {
+        JSONValueError(error) => error == .WrongKind,
+    };
+
+private const frozen_record = record(false)?;
+
+private fn write_scalars(empty: bool) throw JSONValueError {
+    let text: String = "a\"b";
+    println(frozen_flag, frozen_number, frozen_text);
+    println(encode(empty)?.to_json()?, encode(-42)?.to_json()?, encode(text)?.to_json()?);
+    println(frozen_record);
+    println(record(empty)?, encode(Empty {})?.to_json()?);
+    println(
+        rejects_nested_case(),
+        encode(18446744073709551615u64)?.to_json()?,
+        encode(1.5)?.to_json()?
+    );
+    println(box_kind(Box<bool> { value: true }), box_kind(Box<i32> { value: 1 }));
+}
+
+private fn main(args) throw JSONValueError {
+    write_scalars(args.is_empty())?;
+    write_sequences(args.is_empty())?;
+}

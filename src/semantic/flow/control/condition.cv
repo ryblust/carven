@@ -1,0 +1,71 @@
+import evaluation.value.storage using { value_element, value_row }
+import semantic.program.inputs using read_value;
+import semantic.program.model using { CheckedExpression, StaticValues, ValueID }
+
+enum Truth {
+    Unknown,
+    False,
+    True,
+}
+
+const fn truth(value: bool) -> Truth => if value { .True } else { .False };
+
+const fn invert(value: Truth) -> Truth =>
+    match value {
+        .Unknown => .Unknown,
+        .False => .True,
+        .True => .False,
+    };
+
+// False determines conjunction; true determines disjunction.
+const fn join_truth(first: Truth, second: Truth, const stop: bool) -> Truth {
+    const terminal = truth(stop);
+    if first == terminal || second == terminal => return terminal;
+    if first == .Unknown || second == .Unknown => return .Unknown;
+    return truth(!stop);
+}
+
+private const fn boolean_pair<T, F>(
+    expressions: [CheckedExpression<T, F>],
+    left: ValueID,
+    right: ValueID,
+    values: StaticValues,
+    const stop: bool
+) -> Truth {
+    let first = known_boolean(expressions, left, values);
+    const terminal = truth(stop);
+    if first == terminal => return terminal;
+    return join_truth(first, known_boolean(expressions, right, values), stop);
+}
+
+// Only already-typed pure Boolean structure is observed. Calls, reports and
+// other effectful operations remain unknown; this query never executes them.
+const fn known_boolean<T, F>(
+    expressions: [CheckedExpression<T, F>],
+    id: ValueID,
+    values: StaticValues
+) -> Truth =>
+    match expressions[id.index].kind {
+        .Boolean(value) => truth(value),
+        .Constant(reference) => {
+            var known = Truth::Unknown;
+            match read_value(values, reference.root, .TypeDependency, .Observe) {
+                .Found(loaded) => {
+                    var object = loaded;
+                    for projection in reference.projection {
+                        object = value_element(values.objects, object, projection);
+                    }
+                    match value_row(values.objects, object.index)[0].kind {
+                        .Boolean(value) => { known = truth(value); },
+                        _ => {},
+                    }
+                },
+                .Missing => {},
+            }
+            known
+        },
+        .Unary(.Not, value) => invert(known_boolean(expressions, value, values)),
+        .Binary(.And, left, right) => boolean_pair(expressions, left, right, values, false),
+        .Binary(.Or, left, right) => boolean_pair(expressions, left, right, values, true),
+        _ => .Unknown,
+    };

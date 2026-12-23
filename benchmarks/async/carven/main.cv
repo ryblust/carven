@@ -1,0 +1,55 @@
+import runner.arguments using { ArgumentError, report, sample_count, unknown_case }
+import std::async using { when_all, yield_once }
+import std::time using { TimePoint, TimeRangeError }
+
+private enum Workload {
+    Sync,
+    Ready,
+    Yield,
+    Stored,
+    StoredYield,
+    JoinReady,
+    JoinYield,
+}
+
+private async fn leaf(value: u64, deferred: bool) -> u64 {
+    if deferred => await yield_once();
+    return value + 1;
+}
+
+private async fn measure(iterations: u64, const workload: Workload) throw TimeRangeError {
+    const deferred = workload == .Yield || workload == .StoredYield || workload == .JoinYield;
+    var checksum = 0u64;
+    let started = TimePoint::now();
+    for index in 0..iterations {
+        let value = (42u64 + index) % 1048576;
+        const if workload == .Sync {
+            checksum += value + 1;
+        } else if workload == .JoinReady || workload == .JoinYield {
+            let (left, right) = await when_all(leaf(value, deferred), leaf(value + 1, deferred));
+            checksum += left + right;
+        } else if workload == .Stored || workload == .StoredYield {
+            let operation = leaf(value, deferred);
+            let following = value + 1;
+            checksum += await operation + following;
+        } else {
+            checksum += await leaf(value, deferred);
+        }
+    }
+    report(started, iterations, checksum)?;
+}
+
+private async fn main(args) throw ArgumentError + TimeRangeError {
+    let iterations = sample_count(args)?;
+    let name = args[0].as_str();
+    match name {
+        "sync" => await measure(iterations, .Sync)?,
+        "ready" => await measure(iterations, .Ready)?,
+        "yield" => await measure(iterations, .Yield)?,
+        "stored" => await measure(iterations, .Stored)?,
+        "stored_yield" => await measure(iterations, .StoredYield)?,
+        "join2_ready" => await measure(iterations, .JoinReady)?,
+        "join2_yield" => await measure(iterations, .JoinYield)?,
+        _ => throw unknown_case(name),
+    }
+}

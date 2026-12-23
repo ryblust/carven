@@ -1,0 +1,496 @@
+import .borrow using {
+    element_fact,
+    normalize_references,
+    protect_carriers,
+    protect_origins,
+    protect_views,
+    restore_protection,
+}
+import .exit using {
+    FlowExit,
+    Local,
+    NullPlace,
+    loop_successor,
+    merge_exit,
+    merge_joined_flow,
+    merge_locals,
+    same_locals,
+    trim_flow,
+}
+import .local using { asynchronous_call, retain }
+import .nulls using put_null;
+import .place using { ProtectionMode }
+import .pointer using { assume_condition, bool_value, null_index, project_null_places }
+import .region using { RegionResult, bind_target, walk_region }
+import .state using {
+    AccessState,
+    contains_pointer,
+    enter_scope,
+    leave_scope,
+    local_id_index,
+    may_write_pointer,
+}
+import .value using { cpp_operands, evaluate, frozen_fact }
+import semantic.body.operand using { OperandView, iteration_use }
+import semantic.callable.contracts using { source_call_parameter }
+import semantic.flow.control.condition using Truth;
+import semantic.program.model using {
+    CheckedBindingTarget,
+    CheckedOptionalRegion,
+    CheckedOptionalValue,
+    CheckedPatternID,
+    ControlID,
+    RegionID,
+    ValueID,
+}
+import semantic.type.canonical using Intrinsic;
+import semantic.type.forms using TypeRef;
+import semantic.type.query using shape;
+import source.text using CompileError;
+
+private const fn null_source_places(
+    state: AccessState,
+    id: ValueID
+) -> Vector<NullPlace> throw CompileError =>
+    match state.output.expressions[id.index].kind {
+        .Local(binding) => {
+            let local = local_id_index(state, binding);
+            if local == state.locals.length() {
+                []
+            } else {
+                state.locals[local].null_places
+            }
+        },
+        .Field(base, field) => project_null_places(null_source_places(state, base)?, .Field(field)),
+        .Index(base, index) => {
+            let places = null_source_places(state, base)?;
+            match null_index(state, base, index)? {
+                .Known(index) => project_null_places(places, .Element(index)),
+                .Unknown => places,
+            }
+        },
+        .Propagate(value) => null_source_places(state, value)?,
+        _ => [],
+    };
+
+private const fn loop_forget_value(
+    &state: AccessState,
+    id: ValueID,
+    exposing: bool
+) throw CompileError {
+    if !contains_pointer(&state, state.output.expressions[id.index].value_type) => return;
+    let places = null_source_places(state, id)?;
+    for place in places {
+        let local = local_id_index(state, place.local);
+        if local < state.locals.length() {
+            put_null(&state.locals[local].nulls, place.path, .Unknown);
+            if exposing => state.locals[local].exposed = true;
+        }
+    }
+    if places.is_empty() {
+        match state.output.expressions[id.index].kind {
+            .Dereference(_) => {
+                for index in 0..state.locals.length() {
+                    if state.locals[index].exposed => state.locals[index].nulls.clear();
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+private const fn loop_pattern_writes(
+    &state: AccessState,
+    id: CheckedPatternID
+) -> void throw CompileError {
+    match state.output.patterns[id.index].kind {
+        .Range(lower, upper, _) => {
+            let bounds: [CheckedOptionalValue; 2] = [lower, upper];
+            for bound in bounds {
+                match bound {
+                    .Present(value) => loop_expression_writes(&state, value)?,
+                    .Absent => {},
+                }
+            }
+        },
+        .Product(fields) => {
+            for field in fields {
+                loop_pattern_writes(&state, field.pattern)?;
+            }
+        },
+        .EnumCase(_, fields) | .Or(fields) => {
+            for field in fields {
+                loop_pattern_writes(&state, field)?;
+            }
+        },
+        _ => {},
+    }
+}
+
+private const fn loop_control_writes(
+    &state: AccessState,
+    id: ControlID
+) -> void throw CompileError {
+    let static_inputs = state.output.controls[id.index].needs_preparation;
+    match state.output.controls[id.index].kind {
+        .If(branches, otherwise) => {
+            for branch in branches {
+                if !static_inputs => loop_expression_writes(&state, branch.condition)?;
+                loop_region_writes(&state, branch.body)?;
+            }
+            match otherwise {
+                .Present(region) => loop_region_writes(&state, region)?,
+                .Absent => {},
+            }
+        },
+        .Match(subject, arms) => {
+            if !static_inputs => loop_expression_writes(&state, subject)?;
+            for arm in arms {
+                if !static_inputs {
+                    loop_pattern_writes(&state, arm.pattern)?;
+                    match arm.guard {
+                        .Present(value) => loop_expression_writes(&state, value)?,
+                        .Absent => {},
+                    }
+                }
+                loop_region_writes(&state, arm.body)?;
+            }
+        },
+        .Try(attempt) => {
+            loop_region_writes(&state, attempt.body)?;
+            for arm in attempt.arms {
+                for alternative in arm.alternatives {
+                    match alternative.kind {
+                        .Typed(_, pattern) => loop_pattern_writes(&state, pattern)?,
+                        .Wildcard => {},
+                    }
+                }
+                match arm.guard {
+                    .Present(value) => loop_expression_writes(&state, value)?,
+                    .Absent => {},
+                }
+                loop_region_writes(&state, arm.body)?;
+            }
+        },
+        .Region(body) => loop_region_writes(&state, body)?,
+    }
+}
+
+private const fn loop_expression_writes(
+    &state: AccessState,
+    id: ValueID
+) -> void throw CompileError {
+    match state.output.expressions[id.index].kind {
+        .Control(control) => {
+            loop_control_writes(&state, control)?;
+            return;
+        },
+        .Call(target, values) => {
+            if !asynchronous_call(state, target) {
+                for index in 0..values.length() {
+                    let parameter = source_call_parameter(
+                        state.catalog.callables,
+                        state.catalog.functions,
+                        target,
+                        index
+                    );
+                    if parameter.access == .Write =>
+                        loop_forget_value(&state, values[index], true)?;
+                    if may_write_pointer(&state, parameter.value_type) {
+                        for local in 0..state.locals.length() {
+                            if state.locals[local].exposed => state.locals[local].nulls.clear();
+                        }
+                    }
+                }
+            }
+        },
+        .Invoke(_, arguments) => {
+            for argument in arguments {
+                if argument.use == .Place => loop_forget_value(&state, argument.value, true)?;
+            }
+        },
+        .Cpp(values) => match cpp_operands(state, id) {
+            .Query(_, operands) => {
+                for index in 0..values.length() {
+                    if operands[index].access == .Write =>
+                        loop_forget_value(&state, values[index], true)?;
+                    if may_write_pointer(&state, operands[index].value_type) {
+                        for local in 0..state.locals.length() {
+                            if state.locals[local].exposed => state.locals[local].nulls.clear();
+                        }
+                    }
+                }
+            },
+            .Absent => {},
+        },
+        .Format(form) => match form.receiver {
+            .Absent => {},
+            .Present(receiver) => loop_forget_value(&state, receiver, true)?,
+        },
+        .Report(report) => {
+            let values: [CheckedOptionalValue; 2] = [report.condition, report.message];
+            for value in values {
+                match value {
+                    .Present(value) => loop_expression_writes(&state, value)?,
+                    .Absent => {},
+                }
+            }
+            return;
+        },
+        .Binary(.And, left, right) | .Binary(.Or, left, right) => {
+            loop_expression_writes(&state, left)?;
+            loop_expression_writes(&state, right)?;
+            return;
+        },
+        _ => {},
+    }
+    let calls = match state.output.expressions[id.index].kind {
+        .Call(target, _) => !asynchronous_call(state, target),
+        .Invoke(_, _)
+            | .Await(_)
+            | .Child(.Await(_))
+            | .Child(.Wait(_))
+            | .Child(.Close(_))
+            | .Cpp(_)
+            | .Print(_, _)
+            | .Format(_)
+            | .Intrinsic(_, _) => true,
+        _ => false,
+    };
+    if calls {
+        for local in 0..state.locals.length() {
+            if state.locals[local].exposed => state.locals[local].nulls.clear();
+        }
+    }
+    let operands = OperandView<TypeRef>::of(
+        state.output.expressions[id.index].kind,
+        cpp_operands(state, id),
+        state.catalog.callables,
+        state.catalog.functions,
+        .Read
+    );
+    for index in 0..operands.length() {
+        loop_expression_writes(&state, operands.at(index).value)?;
+    }
+}
+
+// This is a write-set query over the completed body, not another execution or
+// admission pass. Havoc loses proofs without advancing an execution revision.
+private const fn loop_region_writes(&state: AccessState, id: RegionID) -> void throw CompileError {
+    var has_pointers = false;
+    for local in state.locals {
+        if !local.null_places.is_empty() || !local.nulls.is_empty() => has_pointers = true;
+    }
+    if !has_pointers => return;
+    for statement in state.output.regions[id.index].statements {
+        match statement.kind {
+            .StartChild(_, value)
+                | .Bind(_, value)
+                | .Expression(value)
+                | .Return(value)
+                | .Throw(value) => loop_expression_writes(&state, value)?,
+            .Assign(target, _, value) => {
+                loop_forget_value(&state, target, false)?;
+                loop_expression_writes(&state, target)?;
+                loop_expression_writes(&state, value)?;
+            },
+            .RestoreOwner(local, value) => {
+                let selected = local_id_index(state, local);
+                if selected < state.locals.length() => state.locals[selected].nulls.clear();
+                loop_expression_writes(&state, value)?;
+            },
+            .Control(control) => loop_control_writes(&state, control)?,
+            .While(condition, body, steps) => {
+                match condition {
+                    .Present(value) => loop_expression_writes(&state, value)?,
+                    .Absent => {},
+                }
+                loop_region_writes(&state, body)?;
+                match steps {
+                    .Present(id) => loop_region_writes(&state, id)?,
+                    .Absent => {},
+                }
+            },
+            .For(form) => {
+                if !form.needs_preparation => loop_expression_writes(&state, form.iterable)?;
+                loop_region_writes(&state, form.body)?;
+            },
+            .ExpandedLoop(bodies) => {
+                for body in bodies {
+                    loop_region_writes(&state, body)?;
+                }
+            },
+            _ => {},
+        }
+    }
+    match state.output.regions[id.index].result {
+        .Present(value) => loop_expression_writes(&state, value)?,
+        .Absent => {},
+    }
+}
+
+const fn loop(
+    &state: AccessState,
+    condition: CheckedOptionalValue,
+    body: RegionID,
+    for_target: CheckedBindingTarget,
+    iterable: CheckedOptionalValue,
+    static_inputs: bool,
+    steps: CheckedOptionalRegion
+) -> Vector<FlowExit> throw CompileError {
+    let before = state.locals;
+    let count = before.length();
+    var header = before;
+    var flow: Vector<FlowExit> = [];
+    while true {
+        state.locals = header;
+        var known = Truth::True;
+        match condition {
+            .Present(value) => {
+                if !evaluate(&state, value, .Value, &flow)? {
+                    break;
+                }
+                known = bool_value(state, value);
+            },
+            .Absent => {},
+        }
+        match iterable {
+            .Present(_) => { known = .Unknown; },
+            .Absent => {},
+        }
+        if known != .True {
+            match condition {
+                .Present(value) => {
+                    let before_condition = state.locals;
+                    if assume_condition(&state, value, false) =>
+                        merge_exit(&flow, .Normal, state.locals);
+                    state.locals = &&before_condition;
+                },
+                .Absent => merge_exit(&flow, .Normal, state.locals),
+            }
+        }
+        if known == .False => break;
+        loop_region_writes(&state, body)?;
+        match steps {
+            .Present(id) => loop_region_writes(&state, id)?,
+            .Absent => {},
+        }
+        match condition {
+            .Present(value) => {
+                if !assume_condition(&state, value, true) => break;
+            },
+            .Absent => {},
+        }
+        let protected = state.protections.length();
+        let scope = enter_scope(&state, body);
+        match iterable {
+            .Present(value) => {
+                let origin = if static_inputs {
+                    frozen_fact(&state, value, state.output.expressions[value.index].value_type)
+                } else {
+                    retain(
+                        &state,
+                        value,
+                        iteration_use(state.output.bindings[for_target.holder].origin)
+                    )
+                };
+                protect_origins(&state, origin.places, .Consume);
+                let sequence = state.output.expressions[value.index].value_type;
+                let read_protection: ProtectionMode = match shape(state.model, sequence) {
+                    // Whole-array assignment preserves iterator slots. A
+                    // projected array can still have a relocatable carrier.
+                    .Array(_, _) => {
+                        if !static_inputs => protect_carriers(&state, value);
+                        .Consume
+                    },
+                    _ => {
+                        protect_origins(&state, origin.places, .Structural);
+                        .Read
+                    },
+                };
+                if !static_inputs => protect_views(&state, value);
+                let element_type = state.output.bindings[for_target.holder].value_type;
+                let element = element_fact(&state, origin, sequence, element_type, .Element);
+                bind_target(
+                    &state,
+                    for_target,
+                    element,
+                    read_protection,
+                    state.output.bindings[for_target.holder].span
+                )?;
+            },
+            .Absent => {},
+        }
+        var checked = RegionResult {};
+        let normal = walk_region(&state, body, &checked)?;
+        leave_scope(&state, scope);
+        restore_protection(&state, protected);
+        trim_flow(&checked.flow, count);
+        state.locals.truncate(count);
+        if !loop_successor(&flow, (&&checked).flow, &state.locals, normal) => break;
+        match steps {
+            .Present(id) => {
+                var step = RegionResult {};
+                let advances = walk_region(&state, id, &step)?;
+                merge_joined_flow(&flow, (&&step).flow);
+                if !advances => break;
+            },
+            .Absent => {},
+        }
+        var next = before;
+        merge_locals(&next, state.locals);
+        // Only loop feedback widens loans at recursive type-subtree boundaries.
+        // Ordinary branch joins preserve the complete projections.
+        for index in 0..next.length() {
+            next[index].borrows = normalize_references(
+                state,
+                state.output.bindings[next[index].id].value_type,
+                next[index].borrows
+            );
+            next[index].holds = normalize_references(
+                state,
+                state.output.bindings[next[index].id].value_type,
+                next[index].holds
+            );
+        }
+        if same_locals(header, next) => break;
+        header = &&next;
+    }
+    state.locals = &&before;
+    return flow;
+}
+
+const fn restore_site(
+    &state: AccessState,
+    region: RegionID,
+    statement: usize,
+    local: usize,
+    value: ValueID
+) {
+    if !state.deliver => return;
+    for found in state.products.delivery.restores {
+        if found.region.index == region.index && found.statement == statement => return;
+    }
+    state.products.delivery.restores.push({
+        region: region,
+        statement: statement,
+        local: local,
+        value: value
+    });
+}
+
+const fn expanded_loop(
+    &state: AccessState,
+    bodies: [RegionID]
+) -> Vector<FlowExit> throw CompileError {
+    var flow: Vector<FlowExit> = [];
+    var next = true;
+    for body in bodies {
+        if !next => break;
+        var checked = RegionResult {};
+        let normal = walk_region(&state, body, &checked)?;
+        next = loop_successor(&flow, (&&checked).flow, &state.locals, normal);
+    }
+    if next => merge_exit(&flow, .Normal, state.locals);
+    return flow;
+}

@@ -1,9 +1,11 @@
+import .time.clock using { monotonic_now, wait_until }
 import std::async using { Operation, cancel_point }
 
 export struct Duration {
     nanoseconds: i64
 }
 
+// The duration, time point or difference exceeds the range of an `i64` in nanoseconds.
 export struct TimeRangeError {}
 
 export struct Timeout {}
@@ -12,8 +14,8 @@ private const minimum_nanoseconds = -9223372036854775808i64;
 private const maximum_nanoseconds = 9223372036854775807i64;
 
 private const fn scaled(value: i64, factor: i64) -> Duration throw TimeRangeError {
-    if value < minimum_nanoseconds / factor
-        || value > maximum_nanoseconds / factor => throw TimeRangeError {};
+    if value < minimum_nanoseconds / factor || value > maximum_nanoseconds / factor =>
+        throw TimeRangeError {};
     return { nanoseconds: value * factor };
 }
 
@@ -31,11 +33,19 @@ private const fn checked_add_nanoseconds(base: i64, offset: i64) -> i64 throw Ti
     return base + offset;
 }
 
+private const fn checked_subtract_nanoseconds(base: i64, offset: i64) -> i64 throw TimeRangeError {
+    if offset > 0 && base < minimum_nanoseconds + offset => throw TimeRangeError {};
+    if offset < 0 && base > maximum_nanoseconds + offset => throw TimeRangeError {};
+    return base - offset;
+}
+
+// Uses a monotonic clock. Use differences between points to measure elapsed time.
 export class TimePoint {
     nanoseconds_since_epoch: i64,
 
     const fn now() -> TimePoint => { nanoseconds_since_epoch: monotonic_now() };
 
+    // Offsets the current time. A negative duration gives a point in the past.
     const fn after(duration: Duration) -> TimePoint throw TimeRangeError => {
         nanoseconds_since_epoch: checked_add_nanoseconds(monotonic_now(), duration.nanoseconds)?
     };
@@ -47,6 +57,26 @@ export class TimePoint {
         )?
     };
 
+    // Returns a negative duration when `earlier` is later than this point.
+    const fn duration_since(self, earlier: TimePoint) -> Duration throw TimeRangeError => {
+        nanoseconds: checked_subtract_nanoseconds(
+            self.nanoseconds_since_epoch,
+            earlier.nanoseconds_since_epoch
+        )?
+    };
+
+    const fn elapsed(self) -> Duration throw TimeRangeError =>
+        TimePoint::now().duration_since(self)?;
+
+    // Compare against the logical deadline even when it is outside the clock's range.
+    const fn elapsed_at_least(self, earlier: TimePoint, duration: Duration) -> bool {
+        let origin = earlier.nanoseconds_since_epoch;
+        let offset = duration.nanoseconds;
+        if offset > 0 && origin > maximum_nanoseconds - offset => return false;
+        if offset < 0 && origin < minimum_nanoseconds - offset => return true;
+        return self.nanoseconds_since_epoch >= origin + offset;
+    }
+
     const fn is_before(self, other: TimePoint) -> bool =>
         self.nanoseconds_since_epoch < other.nanoseconds_since_epoch;
 
@@ -55,6 +85,7 @@ export class TimePoint {
     const fn wait(self) -> Operation<void> => wait_until(self.nanoseconds_since_epoch);
 }
 
+// Checks for cancellation even when the duration is zero or negative and no wait is needed.
 export const async fn sleep(duration: Duration) throw TimeRangeError {
     await cancel_point();
     if duration.nanoseconds <= 0 => return;
@@ -62,6 +93,4 @@ export const async fn sleep(duration: Duration) throw TimeRangeError {
     await deadline.wait();
 }
 
-export const async fn sleep_until(point: TimePoint) {
-    await point.wait();
-}
+export const fn sleep_until(point: TimePoint) -> Operation<void> => point.wait();

@@ -1,0 +1,677 @@
+import tools.setup.windows using { copy_tree, hashes as windows_hashes, remove_tree, system_tool }
+import tools.setup.xclang using {
+    XclangError,
+    copy_native_bundle,
+    digest_marker,
+    has_native_bundle,
+    native_archive_name,
+    native_installation_prefix,
+    stage_native_archive,
+}
+import std::collections using Lookup;
+import std::fs using {
+    FileError,
+    copy_file_if_different,
+    create_directory_new,
+    create_directories,
+    filename,
+    files,
+    join,
+    link_status,
+    parent,
+    read_link,
+    read_text,
+    remove,
+    rename_new,
+    resolve,
+    signature,
+    status,
+    symlink_new,
+    write_text,
+}
+import std::process using {
+    ProcessError,
+    environment,
+    find_executable,
+    operating_system,
+    run,
+    run_with
+}
+import std::utf using starts_with;
+
+private const programs = ["carven", "carven-format", "carven-analyzer", "carven-lsp"];
+private const marker_prefix = "carven-toolchain-v1\n";
+
+private enum InstallCause {
+    File(FileError),
+    Process(ProcessError),
+    Rule(String),
+}
+
+private struct RecoveryFailure {
+    original: InstallCause,
+    recovery: InstallCause,
+    work: String,
+}
+
+private struct InstallError {
+    message: String,
+    recovery: Lookup<RecoveryFailure>,
+}
+
+private struct Installation {
+    prefix: String,
+    entries: String,
+    work: String,
+    identity: String,
+    native_archive: String,
+    previous: bool,
+    published: bool,
+    new_entries: Vector<String>,
+}
+
+private const fn install_error(message: str) -> InstallError => {
+    message: message,
+    ...
+};
+
+private const fn describe(cause: InstallCause) -> String =>
+    match cause {
+        .File(error) => error.message,
+        .Process(.System(code)) => f"process error {code}",
+        .Rule(message) => message,
+    };
+
+private const fn recovery_failure(
+    original: InstallCause,
+    recovery: InstallCause,
+    work: str
+) -> InstallError => {
+    message: f"{describe(original)}. Recovery failed: {describe(recovery)}. Inspect {work}.",
+    recovery: .Found({
+        original: original,
+        recovery: recovery,
+        work: work
+    }),
+};
+
+private const fn command(program: str, arguments: [String]) throw ProcessError + InstallError {
+    let code = run(program, arguments)?;
+    if code != 0 => throw install_error(f"{program} failed with status {code}");
+}
+
+// Hash relative paths in the publication directory so relocating a bundle
+// does not change its identity or the names in its checksum file.
+private const fn hashes(
+    paths: [String],
+    directory: str,
+    output: str
+) -> String throw FileError + ProcessError + InstallError {
+    if operating_system() == .Windows {
+        let contents = windows_hashes(paths, directory, output)?;
+        if contents.is_empty() => throw install_error(f"failed to hash files under {directory}");
+        return contents;
+    }
+    let linux = operating_system() == .Linux;
+    let program = if linux { "/usr/bin/sha256sum" } else { "/usr/bin/shasum" };
+    var arguments: Vector<String> = if linux { ["--"] } else { ["-a", "256", "--"] };
+    arguments.append(paths);
+    let code = run_with(
+        program,
+        arguments,
+        {
+            directory: directory,
+            stdout: output,
+            ...
+        }
+    )?;
+    if code != 0 => throw install_error(f"{program} failed with status {code}. Output: {output}");
+    return read_text(output)?;
+}
+
+private const fn without_slashes(text: str) -> String {
+    let bytes = text.bytes;
+    var end = bytes.length();
+    let windows = operating_system() == .Windows;
+    while end > 1 && (bytes[end - 1] == 0x2f || (windows && bytes[end - 1] == 0x5c)) {
+        end -= 1;
+    }
+    return String::from_utf8_unchecked(bytes.slice(0, end));
+}
+
+private const fn exists(path: str) -> bool throw FileError => link_status(path)? != .Missing;
+
+// Resolve parent aliases without following the final publication name.
+private const fn resolve_destination(path: str) -> String throw FileError {
+    let name = filename(path);
+    if name.is_empty() || name == "." || name == ".." => return resolve(path)?;
+    let directory = parent(path);
+    return join(resolve(if directory.is_empty() { "." } else { directory })?, name);
+}
+
+// The old marker establishes installation ownership only. Every published
+// replacement has the complete bundle identity required by build reuse.
+private const fn managed_marker(directory: str, legacy: bool) -> bool throw FileError {
+    let marker = join(directory, ".carven-toolchain");
+    if link_status(marker)? != .File => return false;
+    let text = read_text(marker)?;
+    return digest_marker(text, marker_prefix)
+        || digest_marker(text, native_installation_prefix)
+        || (legacy && digest_marker(text, "development "));
+}
+
+private const fn validate_entry(
+    installation: Installation,
+    name: str
+) throw FileError + InstallError {
+    let entry = join(installation.entries, name);
+    match link_status(entry)? {
+        .Missing => return,
+        .Other if read_link(entry)? == join(installation.prefix, f"bin/{name}") => return,
+        _ => throw install_error(f"refusing to replace an unrelated command entry: {entry}"),
+    }
+}
+
+private const fn validate(installation: Installation) throw FileError + InstallError {
+    let prefix = installation.prefix;
+    match link_status(prefix)? {
+        .Missing => {},
+        .Directory if managed_marker(prefix, true)? => {},
+        .Other => throw install_error(
+            f"refusing a symbolic-link or special toolchain prefix: {prefix}"
+        ),
+        _ => throw install_error(f"refusing to replace an unmanaged toolchain: {prefix}"),
+    }
+    if !installation.entries.is_empty() {
+        for name in programs {
+            validate_entry(installation, name)?;
+        }
+    }
+}
+
+private const fn prepare_native(
+    installation: Installation,
+    stage: str
+) -> String throw FileError + ProcessError + InstallError =>
+    try {
+        if !installation.native_archive.is_empty() {
+            stage_native_archive(installation.native_archive, installation.work, stage)?
+        } else {
+            let built = resolve("build/native-toolchain")?;
+            let verified = join(built, native_archive_name);
+            let prefix = installation.prefix;
+            if status(verified)? == .File {
+                stage_native_archive(verified, installation.work, stage)?
+            } else if has_native_bundle(built)? {
+                copy_native_bundle(built, installation.work, stage)?
+            } else if status(prefix)? == .Directory && has_native_bundle(prefix)? {
+                copy_native_bundle(prefix, installation.work, stage)?
+            } else {
+                throw install_error(
+                    "missing xclang. Run bootstrap.cv with --xclang-archive before installing"
+                );
+            }
+        }
+    } catch {
+        XclangError(error) => throw install_error(error.message),
+    };
+
+private const fn prepare(
+    installation: Installation
+) -> String throw FileError + ProcessError + InstallError {
+    let windows = operating_system() == .Windows;
+    let suffix = if windows { ".exe" } else { "" };
+    let products = resolve("build/release/bin")?;
+    let crafts = resolve("crafts/carven")?;
+
+    for name in programs {
+        let source = join(products, f"{name}{suffix}");
+        try {
+            find_executable(source)?;
+        } catch {
+            ProcessError(_) => throw install_error(f"missing executable Release product: {source}"),
+        }
+    }
+
+    if status(crafts)? != .Directory => throw install_error(f"missing Crafts tree: {crafts}");
+    let hosting = resolve("tools/hosting/include/carven/hosting")?;
+    let library = if windows { "lib/carven-hosting.lib" } else { "lib/libcarven-hosting.a" };
+    let archive_path = resolve(join("build/release", library))?;
+
+    if status(archive_path)? != .File =>
+        throw install_error(f"missing Release Hosting library: {archive_path}");
+
+    for header in [
+        join(hosting, "entry.hpp"),
+        join(hosting, "api.hpp"),
+        join(crafts, "runtime/execution/execution.hpp"),
+    ] {
+        if status(header)? != .File => throw install_error(f"missing SDK header: {header}");
+    }
+
+    let stage = join(installation.work, "stage");
+    create_directories(join(stage, "bin"))?;
+    create_directories(join(stage, "crafts"))?;
+    create_directories(join(stage, "lib"))?;
+    var executables: Vector<String> = ["0755"];
+
+    for name in programs {
+        let target = join(stage, f"bin/{name}{suffix}");
+        copy_file_if_different(join(products, f"{name}{suffix}"), target)?;
+        executables.push(target);
+    }
+
+    let sdk = join(stage, "crafts/carven");
+    let api = join(sdk, "hosting");
+    if windows {
+        if !copy_tree(crafts, sdk)? || !copy_tree(hosting, api)? =>
+            throw install_error(f"cannot stage SDK in {sdk}");
+    } else {
+        command("/bin/chmod", executables)?;
+        // Follow source links while copying: the installed bundle owns actual files.
+        command("/bin/cp", ["-RL", crafts, sdk])?;
+        command("/bin/cp", ["-RL", hosting, api])?;
+    }
+    copy_file_if_different(archive_path, join(stage, library))?;
+
+    let cmake = join(stage, "share/cmake/Carven");
+    let xmake = join(stage, "share/xmake/carven");
+    create_directories(cmake)?;
+    create_directories(xmake)?;
+    for name in ["Carven.cmake", "CarvenConfig.cmake"] {
+        copy_file_if_different(join("cmake", name), join(cmake, name))?;
+    }
+    copy_file_if_different("xmake/xmake.lua", join(xmake, "xmake.lua"))?;
+    var permissions: Vector<String> = ["0644"];
+
+    // files() publishes lexical path order. Relative names keep the identity
+    // independent of the staging/install location; all executable bits are fixed.
+    var inputs: Vector<String> = [];
+    let prefix = f"{stage}/";
+
+    for path in files({
+        root: stage,
+        recursive: true,
+        ...
+    })? {
+        if !starts_with(path, prefix) => throw install_error(f"unexpected staging path '{path}'");
+        let relative = str::from_utf8_unchecked(
+            path.bytes.slice(prefix.byte_length(), path.byte_length())
+        );
+        if starts_with(relative, "crafts/")
+            || starts_with(relative, "lib/")
+            || starts_with(relative, "share/") =>
+            permissions.push(path);
+        inputs.push(relative);
+    }
+
+    if !windows && permissions.length() > 1 => command("/bin/chmod", permissions)?;
+    let contents = hashes(inputs, stage, join(installation.work, "files.sha256"))?;
+
+    let description = join(installation.work, "bundle.inputs");
+    let native = prepare_native(installation, stage)?;
+    let native_input = f"xclang-sha256={native}\n";
+
+    write_text(
+        description,
+        f"{native_installation_prefix}bin=0755\ncrafts=0644\nlib=0644\nshare=0644\n{native_input}{contents}"
+    )?;
+
+    let digest = hashes(
+        ["bundle.inputs"],
+        installation.work,
+        join(installation.work, "bundle.sha256")
+    )?;
+
+    if digest.byte_length() < 64 => throw install_error("invalid SHA-256 output");
+    let identity = String::from_utf8_unchecked(digest.bytes.slice(0, 64));
+    write_text(join(stage, ".carven-toolchain"), f"{native_installation_prefix}{identity}\n")?;
+
+    if !managed_marker(stage, false)? => throw install_error("invalid bundle identity");
+    command(join(stage, f"bin/carven{suffix}"), ["--version"])?;
+    return identity;
+}
+
+private const fn move_new(source: str, destination: str) throw FileError + InstallError {
+    if !rename_new(source, destination)? =>
+        throw install_error(f"destination already exists: {destination}");
+}
+
+private const fn publish(&installation: Installation) throw FileError + InstallError {
+    validate(installation)?;
+
+    if exists(installation.prefix)? {
+        let previous = join(installation.work, "previous");
+        move_new(installation.prefix, previous)?;
+        installation.previous = true;
+
+        if link_status(previous)? != .Directory || !managed_marker(previous, true)? =>
+            throw install_error(
+                f"toolchain prefix changed during installation: {installation.prefix}"
+            );
+    }
+
+    move_new(join(installation.work, "stage"), installation.prefix)?;
+    installation.published = true;
+
+    if installation.entries.is_empty() => return;
+    create_directories(installation.entries)?;
+
+    for name in programs {
+        let entry = join(installation.entries, name);
+        if symlink_new(join(installation.prefix, f"bin/{name}"), entry)? {
+            installation.new_entries.push(name);
+        } else {
+            validate_entry(installation, name)?;
+        }
+    }
+}
+
+private const fn rollback(installation: Installation) throw FileError + InstallError {
+    let prefix = installation.prefix;
+
+    if installation.published {
+        let marker = join(prefix, ".carven-toolchain");
+
+        if link_status(prefix)? != .Directory || link_status(marker)? != .File =>
+            throw install_error(f"published toolchain changed during installation: {prefix}");
+
+        let current = read_text(marker)?;
+
+        if current != f"{native_installation_prefix}{installation.identity}\n" =>
+            throw install_error(f"published toolchain changed during installation: {prefix}");
+
+        move_new(prefix, join(installation.work, "stage"))?;
+    }
+
+    if installation.previous => move_new(join(installation.work, "previous"), prefix)?;
+
+    for name in installation.new_entries {
+        validate_entry(installation, name)?;
+        remove(join(installation.entries, name))?;
+    }
+}
+
+private const fn cleanup(work: str) throw FileError + ProcessError + InstallError {
+    if operating_system() == .Windows => return remove_tree(work)?;
+    command("/bin/rm", ["-rf", work])?;
+}
+
+private fn recover(
+    work: str,
+    original: InstallCause,
+    undo: fn() -> void throw FileError + InstallError
+) throw InstallError {
+    try {
+        undo()?;
+        cleanup(work)?;
+    } catch {
+        FileError(error) => throw recovery_failure(original, .File(error), work),
+        ProcessError(error) => throw recovery_failure(original, .Process(error), work),
+        InstallError(error) => throw recovery_failure(original, .Rule(error.message), work),
+    }
+}
+
+private const fn finish(work: str) throw InstallError {
+    try {
+        cleanup(work)?;
+    } catch {
+        FileError(error) => throw install_error(
+            f"Published successfully. Cleanup failed: {error.message}. Inspect {work}."
+        ),
+        ProcessError(error) => {
+            let cause = describe(.Process(error));
+            throw install_error(
+                f"Published successfully. Cleanup failed: {cause}. Inspect {work}."
+            );
+        },
+        InstallError(error) =>
+            throw install_error(
+                f"Published successfully. Cleanup failed: {error.message}. Inspect {work}."
+            ),
+    }
+}
+
+// A private sibling directory serializes publication and keeps rename on
+// one filesystem. Failed recovery preserves the directory for inspection.
+private const fn begin_installation(
+    prefix: str,
+    entries: str,
+    native_archive: str,
+    operation: str
+) -> Installation throw FileError + ProcessError + InstallError {
+    create_directories(parent(prefix))?;
+    let work = f"{prefix}.install-lock";
+    let acquired = if operating_system() == .Windows {
+        create_directory_new(work)?
+    } else { run("/bin/mkdir", ["-m", "0700", work])? == 0 };
+    if !acquired => throw install_error(f"{operation} is locked. Inspect {work} before retrying.");
+    return {
+        prefix: prefix,
+        entries: entries,
+        work: &&work,
+        native_archive: native_archive,
+        ...
+    };
+}
+
+private fn install(
+    prefix: str,
+    entries: str,
+    native_archive: str
+) throw FileError + ProcessError + InstallError {
+    var installation = begin_installation(prefix, entries, native_archive, "installation")?;
+    try {
+        validate(installation)?;
+        installation.identity = prepare(installation)?;
+        publish(&installation)?;
+    } catch {
+        FileError(error) => {
+            recover(
+                installation.work,
+                .File(error),
+                [installation]() { rollback(installation)?; }
+            )?;
+            rethrow;
+        },
+        ProcessError(error) => {
+            recover(
+                installation.work,
+                .Process(error),
+                [installation]() { rollback(installation)?; }
+            )?;
+            rethrow;
+        },
+        InstallError(error) => {
+            recover(
+                installation.work,
+                .Rule(error.message),
+                [installation]() { rollback(installation)?; }
+            )?;
+            rethrow;
+        },
+    }
+    finish(installation.work)?;
+    println(f"Installed Carven {installation.identity} in {prefix}");
+    if !entries.is_empty() => println(f"Command entries are in {entries}");
+}
+
+private const fn rollback_archive(
+    output: str,
+    packed: str,
+    stamp: str
+) throw FileError + InstallError {
+    if stamp.is_empty() || link_status(output)? != .File || signature(output)? != stamp =>
+        throw install_error(f"published archive changed during export: {output}");
+    move_new(output, packed)?;
+}
+
+private fn archive(output: str, native_archive: str) throw FileError + ProcessError + InstallError {
+    let name = filename(output);
+    if name.is_empty() => throw install_error("archive output must name a file");
+    let checksum = f"{output}.sha256";
+
+    if exists(output)? || exists(checksum)? =>
+        throw install_error(f"archive output already exists: {output}");
+
+    let installation = begin_installation(output, "", native_archive, "archive")?;
+    let packed_directory = join(installation.work, "archive");
+    let packed = join(packed_directory, name);
+    var published = false;
+    var stamp = String {};
+
+    try {
+        prepare(installation)?;
+        create_directories(packed_directory)?;
+        let tar = if operating_system() == .Windows { system_tool(
+                "tar.exe"
+            )? } else { "/usr/bin/tar" };
+        // AppleDouble sidecars appear as extra .cv files to portable archive readers.
+        var args: Vector<String> = [];
+        if operating_system() == .MacOS => args.push("--no-mac-metadata");
+        args.append(["-czf", packed, "-C", join(installation.work, "stage"), "."]);
+        command(tar, args)?;
+
+        let sealed = join(installation.work, "archive.sha256");
+        hashes([name], packed_directory, sealed)?;
+        move_new(packed, output)?;
+
+        published = true;
+        stamp = signature(output)?;
+        move_new(sealed, checksum)?;
+    } catch {
+        FileError(error) => {
+            recover(
+                installation.work,
+                .File(error),
+                [output, packed, published, stamp]() {
+                    if published => rollback_archive(output, packed, stamp)?;
+                }
+            )?;
+            rethrow;
+        },
+        ProcessError(error) => {
+            recover(
+                installation.work,
+                .Process(error),
+                [output, packed, published, stamp]() {
+                    if published => rollback_archive(output, packed, stamp)?;
+                }
+            )?;
+            rethrow;
+        },
+        InstallError(error) => {
+            recover(
+                installation.work,
+                .Rule(error.message),
+                [output, packed, published, stamp]() {
+                    if published => rollback_archive(output, packed, stamp)?;
+                }
+            )?;
+            rethrow;
+        },
+    }
+    finish(installation.work)?;
+    println(f"Exported {output}");
+}
+
+private const fn read_path(args: [String], &index: usize, &path: String) throw InstallError {
+    let option = args[index];
+    index += 1;
+    if !path.is_empty()
+        || index == args.length()
+        || args[index].is_empty()
+        || starts_with(args[index], "-") =>
+        throw install_error(f"{option} requires one path");
+    path = args[index];
+}
+
+private fn main(args) throw FileError + ProcessError + InstallError {
+    let host = operating_system();
+    if host != .MacOS && host != .Linux && host != .Windows =>
+        throw install_error("installation supports macOS, Linux x86-64 and Windows x64");
+    var prefix = String {};
+    var entries = String {};
+    var archive_output = String {};
+    var native_archive = String {};
+    var index = 0usize;
+
+    while index < args.length() {
+        let argument = args[index];
+        if argument.is_empty() => throw install_error("installation paths cannot be empty");
+        if argument == "--help" || argument == "-h" {
+            println("Usage: carven interpret install.cv -- [PREFIX] [--bin-dir DIR]");
+            println("       carven interpret install.cv -- --archive PATH.tar.gz");
+            println("Packaging: add --xclang-archive PATH.tar.xz to use the pinned host archive.");
+            println("Build the tools and Hosting SDK with carven build --release -g distribution.");
+            if host == .Windows {
+                println("Default: %LOCALAPPDATA%/Carven. Add its bin directory to PATH.");
+            } else {
+                println("Default: ~/.local/share/carven and ~/.local/bin (honors XDG_DATA_HOME).");
+            }
+            println(
+                "An explicit PREFIX installs bin/, crafts/, lib/ and share/ without extra command links."
+            );
+            println("Finish active builds before replacing an installed toolchain.");
+            return;
+        }
+
+        match argument {
+            "--xclang-archive" => read_path(args, &index, &native_archive)?,
+            "--archive" => read_path(args, &index, &archive_output)?,
+            "--bin-dir" => read_path(args, &index, &entries)?,
+            _ => {
+                if !prefix.is_empty() || starts_with(argument, "-") =>
+                    throw install_error(f"unexpected installation argument: {argument}");
+                prefix = argument;
+            },
+        }
+        index += 1;
+    }
+
+    if !archive_output.is_empty() {
+        if !prefix.is_empty() || !entries.is_empty() =>
+            throw install_error("--archive cannot be combined with installation paths");
+        if exists(archive_output)? || exists(f"{archive_output}.sha256")? =>
+            throw install_error(f"archive output already exists: {archive_output}");
+        archive(resolve_destination(archive_output)?, native_archive)?;
+        return;
+    }
+
+    if host == .Windows {
+        if !entries.is_empty() =>
+            throw install_error("use PREFIX/bin on PATH instead of --bin-dir on Windows");
+        if prefix.is_empty() {
+            let local = environment("LOCALAPPDATA")?;
+            if local.is_empty() => throw install_error("LOCALAPPDATA is not set");
+            prefix = join(local, "Carven");
+        }
+        prefix = without_slashes(prefix);
+        let leaf = filename(prefix);
+        if leaf.is_empty() || leaf == "." || leaf == ".." || parent(prefix) == prefix =>
+            throw install_error("refusing a volume root or relative directory marker");
+    } else if prefix.is_empty() {
+        let home = environment("HOME")?;
+        let data = environment("XDG_DATA_HOME")?;
+        if home.is_empty() && data.is_empty() => throw install_error("HOME is not set");
+        let data_root: String = if data.is_empty() { join(home, ".local/share") } else { data };
+        prefix = join(data_root, "carven");
+        if entries.is_empty() {
+            if home.is_empty() => throw install_error("HOME is not set");
+            entries = join(home, ".local/bin");
+        }
+    }
+
+    prefix = without_slashes(prefix);
+
+    if link_status(prefix)? == .Other =>
+        throw install_error(f"refusing a symbolic-link or special toolchain prefix: {prefix}");
+    prefix = resolve_destination(prefix)?;
+
+    if !entries.is_empty() => entries = resolve(entries)?;
+
+    if parent(prefix) == prefix || entries == prefix || starts_with(entries, f"{prefix}/") =>
+        throw install_error("command entries must be outside a non-root toolchain prefix");
+
+    install(prefix, entries, native_archive)?;
+}

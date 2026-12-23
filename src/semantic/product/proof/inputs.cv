@@ -1,0 +1,309 @@
+import .binding using {
+    BoundInputs,
+    BoundObservations,
+    InputUse,
+    ObservationStatus,
+    expected_input,
+    materialize_inputs
+}
+import .observations using { observation_encoding, read_expected_input }
+import project.model using ParsedModule;
+import semantic.product.archive.model using { ArchiveView, InputPhase, ProductDependency }
+import semantic.product.archive.partitions using { ArchivedCandidates, pack_view }
+import semantic.product.codec.binary using { ArchiveRange, ProductError, Reader }
+import semantic.product.codec.frames using { Frame, read_frame }
+import semantic.product.reference.capture using static_input;
+import semantic.product.reference.context using finish_decoding;
+import semantic.product.reference.identity using Identities;
+import semantic.product.reference.restore using {
+    Binding,
+    ReferenceGraph,
+    bytes_at,
+    complete_binding
+}
+import semantic.program.catalog using { Catalog, signature_fact }
+import semantic.program.inputs using { ExpectedInput, Inputs, fixed_input, same_evidence }
+import semantic.program.model using { CallableID, ConstructionRequest }
+import std::collections using Lookup;
+
+private const fn phase_index(phase: InputPhase) -> usize =>
+    match phase {
+        .Structure => 0,
+        .StaticValues => 1
+    };
+
+struct InputChecks {
+    pending: [ExpectedInput],
+    uses: [InputUse],
+    shared: usize,
+}
+
+// The immutable stream supplies use sites. Once the shared reference closure
+// is ready, the graph can deliver the same slot to other consumers.
+class InputImport {
+    phases: [ArchiveRange; 2],
+    next: [usize; 2],
+    proof: BoundInputs,
+    pending_reads: [Vector<ExpectedInput>; 2],
+    checked: [Vector<InputUse>; 2],
+    shared: [usize; 2],
+    owner: Lookup<CallableID>,
+
+    const fn empty() -> InputImport => {
+        phases: [ArchiveRange {}, ArchiveRange {}],
+        next: [0, 0],
+        proof: {
+            phases: [[], []],
+            locals: [],
+            changing: [],
+        },
+        pending_reads: [[], []],
+        checked: [[], []],
+        shared: [0, 0],
+        owner: .Missing,
+    };
+
+    const fn begin(
+        archive: ArchiveView,
+        span: ArchiveRange,
+        owner: Lookup<CallableID>
+    ) -> InputImport throw ProductError {
+        var reader = Reader::archive(bytes_at(archive, span)?);
+        var result = InputImport::empty();
+        for phase in 0usize..2 {
+            let length = reader.count()?;
+            let start = span.start + reader.position();
+            reader.take(length)?;
+            result.phases[phase] = {
+                start: start,
+                end: start + length
+            };
+            result.next[phase] = start;
+        }
+        reader.finish()?;
+        result.owner = owner;
+        return result;
+    }
+
+    const fn read(
+        &self,
+        &archived: ArchivedCandidates,
+        pack: usize,
+        &state: Binding,
+        modules: [ParsedModule],
+        &catalog: Catalog,
+        &identities: Identities,
+        phase: InputPhase,
+        &observations: BoundObservations
+    ) -> void throw ProductError + ProductDependency + ConstructionRequest {
+        let archive = pack_view(archived.prior, pack);
+        let slots = archived.observations.slots(pack);
+        let group = phase_index(phase);
+        assert(
+            group == 0 || self.next[0] == self.phases[0].end,
+            "structural inputs precede static inputs"
+        );
+        let base = self.next[group];
+        let end = self.phases[group].end;
+        var reader = Reader::archive(
+            bytes_at(
+                archive,
+                {
+                    start: base,
+                    end: end
+                }
+            )?
+        );
+        while reader.position() < end - base {
+            let tag = reader.byte()?;
+            let entry: (InputUse, ObservationStatus) = match tag {
+                0 => {
+                    let frame = read_frame(&reader, base, .Local)?;
+                    let input = decode(
+                        archive,
+                        &archived.domains[pack].graph,
+                        &state,
+                        frame,
+                        modules,
+                        &catalog,
+                        &identities,
+                        false
+                    )?;
+                    if static_input(input.read.subject) != (group == 1) => throw ProductError {
+                        message: "a local input is outside its prerequisite phase",
+                    };
+                    let slot = self.proof.locals.length();
+                    self.proof.locals.push(&&input);
+                    (.Local(slot), .Pending)
+                },
+                3 | 4 => {
+                    if group != 0 => throw ProductError {
+                        message: "an owner signature is outside its prerequisite phase",
+                    };
+                    let owner = match self.owner {
+                        .Found(callable) => callable,
+                        .Missing => { throw ProductError {
+                                message: "an owner signature has no callable"
+                            }; },
+                    };
+                    let expected = signature_fact(catalog.signature_facts, owner);
+                    match expected {
+                        .Known(_, _) => {},
+                        .Missing => throw ProductError {
+                            message: "an owner signature has no formed head"
+                        },
+                    }
+                    // The completed interface is checked against this head
+                    // before the group can publish the projected observation.
+                    let slot = self.proof.locals.length();
+                    self.proof.locals.push({
+                        read: {
+                            subject: .Callable(owner, .Signature),
+                            demand: if tag == 4 { .Require } else { .Observe },
+                        },
+                        expected: expected,
+                    });
+                    (.Local(slot), .Current)
+                },
+                1 | 2 => {
+                    let slot = reader.count()?;
+                    if slot >= slots.length() => throw ProductError {
+                        message: "checked input is outside its shared table",
+                    };
+                    let identity = slots[slot];
+                    let bound = match observations.bound(identity) {
+                        .Found(bound) => bound,
+                        .Missing => {
+                            let record = archived.observations.location(identity);
+                            // Shared recipes use no local IDs. Finish their
+                            // member closure before delivering the shared atom.
+                            var scope = Binding {
+                                source: state.source,
+                                origin: state.origin,
+                                previous_origin: state.previous_origin,
+                                ...
+                            };
+                            let input = decode(
+                                pack_view(archived.prior, record.pack),
+                                &archived.domains[record.pack].graph,
+                                &scope,
+                                record.frame,
+                                modules,
+                                &catalog,
+                                &identities,
+                                true
+                            )?;
+                            let encoding = observation_encoding(input.read.subject, .Missing);
+                            // A ready head already supplies the current answer.
+                            // An unresolved or changed read follows phase order.
+                            let status = match input.read.subject {
+                                .Callable(callable, .Signature) => {
+                                    let current = signature_fact(catalog.signature_facts, callable);
+                                    match current {
+                                        .Known(_, _) if same_evidence(current, input.expected) =>
+                                            ObservationStatus::Current,
+                                        _ => .Pending,
+                                    }
+                                },
+                                _ => .Pending,
+                            };
+                            observations.bind(identity, &&input, encoding, status)
+                        },
+                    };
+                    let encoding = observations.encoding(bound);
+                    if (group == 0 && encoding != .SharedStructure)
+                        || (group == 1 && encoding != .SharedQuery) =>
+                        throw ProductError {
+                            message: "a shared input has an incompatible context",
+                        };
+                    let use: InputUse = if tag == 2 {
+                        if group != 1 => throw ProductError {
+                            message: "a structural input cannot inherit a callable environment",
+                        };
+                        match self.owner {
+                            .Missing => throw ProductError {
+                                message: "an archived type query has no callable owner",
+                            },
+                            .Found(_) => {},
+                        }
+                        InputUse::Owner(bound)
+                    } else { InputUse::Shared(bound) };
+                    (use, observations.status(bound))
+                },
+                _ => throw ProductError { message: "invalid checked input record" },
+            };
+            let (use, status) = entry;
+            self.proof.phases[group].push(use);
+            match status {
+                .Current => { self.shared[group] += 1; },
+                .Changed => throw ProductError { message: "an archived observation has changed" },
+                .Pending => {
+                    let input = expected_input(self.proof, observations, use, self.owner);
+                    self.pending_reads[group].push(&&input);
+                    self.checked[group].push(use);
+                },
+            }
+            self.next[group] = base + reader.position();
+        }
+
+        reader.finish()?;
+
+        complete_binding(&state, &catalog)?;
+    }
+
+    const fn checks(self, phase: InputPhase) -> InputChecks {
+        let group = phase_index(phase);
+        return {
+            pending: self.pending_reads[group],
+            uses: self.checked[group],
+            shared: self.shared[group]
+        };
+    }
+
+    // Keep the unresolved part of the proof for the group's final check.
+    const fn finish_phase(&self, observations: BoundObservations, phase: InputPhase) {
+        let group = phase_index(phase);
+        for index in 0..self.checked[group].length() {
+            let use = self.checked[group][index];
+            let fixed = match use {
+                .Local(_) => fixed_input(self.pending_reads[group][index]),
+                .Shared(slot) | .Owner(slot) => observations.status(slot) == .Current,
+            };
+            if !fixed => self.proof.changing.push(use);
+        }
+        self.checked[group].clear();
+        self.pending_reads[group].clear();
+    }
+
+    const fn finish(&&self) -> BoundInputs {
+        for group in 0usize..2 {
+            assert(
+                self.next[group] == self.phases[group].end,
+                "input delivery follows both phases"
+            );
+            assert(self.checked[group].is_empty(), "input delivery follows verification");
+        }
+        return (&&self).proof;
+    }
+
+    const fn materialize(self, observations: BoundObservations) -> Inputs =>
+        materialize_inputs(self.proof, observations, self.owner);
+}
+
+private const fn decode(
+    archive: ArchiveView,
+    &graph: ReferenceGraph,
+    &state: Binding,
+    frame: Frame,
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    &identities: Identities,
+    complete: bool
+) -> ExpectedInput throw ProductError + ProductDependency + ConstructionRequest {
+    graph.bind_frame(archive, &state, frame, modules, &catalog, &identities)?;
+    if complete => complete_binding(&state, &catalog)?;
+    var input = graph.decoder(archive, frame, state, modules, catalog, addressof(&identities))?;
+    let read = read_expected_input(&input)?;
+    finish_decoding(input)?;
+    return read;
+}

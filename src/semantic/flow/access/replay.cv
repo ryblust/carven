@@ -1,0 +1,70 @@
+import .exit using Local;
+import .place using { ContainedReference, PlaceOrigin, Protection }
+import .summary using AccessChange;
+import semantic.program.model using CallableID;
+import semantic.type.forms using TypeRef;
+import source.text using Span;
+
+// These facts belong to one call and one fixed parameter type. Local writes
+// change the selected storage contents, not the type's properties.
+enum CallProperty {
+    Unknown,
+    Known(bool),
+}
+
+struct CallTypeFacts {
+    value_type: TypeRef,
+    snapshot: CallProperty,
+    view: CallProperty,
+}
+
+// Call inputs retain the selected storage separately from copied view contents.
+struct CallArgument {
+    places: Vector<PlaceOrigin>,
+    borrows: Vector<ContainedReference>,
+    holds: Vector<ContainedReference>,
+}
+
+struct CallObservation {
+    callee: CallableID,
+    arguments: Vector<CallArgument>,
+    types: Vector<CallTypeFacts>,
+    locals: Vector<Local>,
+    protections: Vector<Protection>,
+    span: Span,
+    prefix: usize,
+    mutations: bool,
+}
+
+// A scheduled member without observations needs a body walk. Otherwise
+// each site owns the suffix it has not yet applied, in execution order.
+struct AccessReplay {
+    calls: Vector<CallObservation>,
+    queued: bool,
+}
+
+const fn notify(&record: AccessReplay, callee: CallableID, change: AccessChange) -> bool {
+    var observed = false;
+    for &site in record.calls {
+        if site.callee.index != callee.index => continue;
+        observed = true;
+        match change {
+            .None => return false,
+            .Body => break,
+            .CallEffects(prefix, mutations) => {
+                if prefix < site.prefix => site.prefix = prefix;
+                site.mutations = site.mutations || mutations;
+            },
+        }
+    }
+    if !observed => return false;
+    if change == .Body => record.calls.clear();
+    if record.queued => return false;
+    record.queued = true;
+    return true;
+}
+
+struct ReplayPass {
+    record: ptr<&AccessReplay>,
+    members: [bool],
+}

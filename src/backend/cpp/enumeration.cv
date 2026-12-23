@@ -1,0 +1,265 @@
+import .spelling using { tuple_member, type_name }
+import backend.target.plan using TargetPlanView;
+import semantic.program.model using CheckedEnum;
+import semantic.type.canonical using TypeID;
+import semantic.type.contents using { TypeContents, can_store_inline }
+
+const fn payload_type(plan: TargetPlanView, fields: [TypeID], &text: String) {
+    text.append("::carven::runtime::Tuple<");
+    for index in 0..fields.length() {
+        if index != 0 => text.append(", ");
+        type_name(plan, &text, fields[index]);
+    }
+    text.append(">");
+}
+
+// The tagged-union plan excludes native lifecycles. Here an inline payload
+// can be copied without changing the source or invoking user code.
+const fn inline_payload(contents: [TypeContents], fields: [TypeID]) -> bool {
+    for field in fields {
+        if !can_store_inline(contents, field) => return false;
+    }
+    return true;
+}
+
+// A generated tag selects a concrete tuple parameter or union member.
+// Only the generic variant constructor needs the payload type for deduction.
+const fn construction(
+    plan: TargetPlanView,
+    name: str,
+    enumeration: usize,
+    item: usize,
+    fields: [TypeID],
+    &text: String
+) {
+    text.append_format(f"{name}{{");
+    if plan.types.tagged_enums[enumeration] {
+        if plan.types.owned_enums[enumeration] {
+            text.append_format(f"{{::std::in_place_index<{item}>, ");
+        } else {
+            text.append_format(f"{{{{.carven_case{item} = ");
+        }
+    } else {
+        if !plan.types.outlined_enums[enumeration] =>
+            text.append_format(f"{name}::carven_storage{{");
+        text.append_format(f"::std::in_place_index<{item}>, ");
+        payload_type(plan, fields, &text);
+    }
+}
+
+const fn finish_construction(plan: TargetPlanView, enumeration: usize, item: usize, &text: String) {
+    if plan.types.tagged_enums[enumeration] {
+        if plan.types.owned_enums[enumeration] => text.append("}}");
+        else => text.append_format(f"}}, {item}}}}}");
+    } else {
+        text.append(if plan.types.outlined_enums[enumeration] { "}" } else { "}}" });
+    }
+}
+
+const fn payload_projection(plan: TargetPlanView, enumeration: usize, item: usize, &text: String) {
+    text.push('(');
+    if !plan.types.tagged_enums[enumeration] => text.append_format(f"::std::get<{item}>(");
+    text.push('(');
+}
+
+const fn finish_projection(
+    plan: TargetPlanView,
+    enumeration: usize,
+    item: usize,
+    field: usize,
+    &text: String
+) {
+    if plan.types.tagged_enums[enumeration] =>
+        text.append_format(f").carven_data.carven_case{item}");
+    else => text.append(").carven_data)");
+    tuple_member(&text, field);
+    text.push(')');
+}
+
+private const fn tag_type(count: usize) -> str {
+    if count <= 256 => return "::std::uint8_t";
+    if count <= 65536 => return "::std::uint16_t";
+    return "::std::size_t";
+}
+
+private const fn equality(enumeration: CheckedEnum, name: str, qualified: bool, &text: String) {
+    if qualified => text.append_format(f"\nbool {name}::");
+    else => text.append("    bool ");
+    text.append_format(f"operator==(const {name}& other) const noexcept {{\n");
+    let indent = if qualified { "" } else { "    " };
+    text.append_format(
+        f"{indent}    if (carven_data.carven_tag != other.carven_data.carven_tag) return false;\n"
+    );
+    text.append_format(f"{indent}    switch (carven_data.carven_tag) {{\n");
+    for item in 0..enumeration.cases.length() {
+        text.append_format(f"{indent}    case {item}: return ");
+        if enumeration.cases[item].payload.is_empty() => text.append("true;\n");
+        else => text.append_format(
+            f"carven_data.carven_case{item} == other.carven_data.carven_case{item};\n"
+        );
+    }
+    text.append_format(f"{indent}    }}\n{indent}    return false;\n{indent}}}\n");
+}
+
+// Each case constructs directly in its union member. Only the checked, active case
+// may be projected. The language-owned alternatives cannot leave storage valueless.
+const fn tagged_storage(
+    plan: TargetPlanView,
+    contents: [TypeContents],
+    enumeration: CheckedEnum,
+    index: usize,
+    name: str,
+    equal: bool,
+    &text: String
+) {
+    let owned = plan.types.owned_enums[index];
+    text.append("    struct carven_storage {\n        union {\n");
+    for item in 0..enumeration.cases.length() {
+        text.append("            ");
+        payload_type(plan, enumeration.cases[item].payload, &text);
+        text.append_format(f" carven_case{item}");
+        if !owned && item == 0 => text.append("{}");
+        text.append(";\n");
+    }
+    text.append_format(
+        f"        }};\n        {tag_type(enumeration.cases.length())} carven_tag = 0;\n"
+    );
+    text.append(
+        "        constexpr auto index() const noexcept -> ::std::size_t { return carven_tag; }\n"
+    );
+    if owned => owned_operations(contents, enumeration, "", &text);
+    text.append("    };\n    carven_storage carven_data;\n");
+    if equal {
+        if owned =>
+            text.append_format(f"    bool operator==(const {name}& other) const noexcept;\n");
+        else => equality(enumeration, name, false, &text);
+    }
+}
+
+private enum CaseOperation {
+    Construct,
+    Destroy,
+    Assign,
+}
+
+private const fn switch_case_fields(
+    contents: [TypeContents],
+    enumeration: CheckedEnum,
+    operation: CaseOperation,
+    moving: bool,
+    &text: String
+) {
+    text.append("    switch (carven_tag) {\n");
+    for item in 0..enumeration.cases.length() {
+        let transfer = moving && !inline_payload(contents, enumeration.cases[item].payload);
+        text.append_format(f"    case {item}: ");
+        match operation {
+            .Construct => {
+                text.append_format(f"::std::construct_at(::std::addressof(carven_case{item}), ");
+                other_case(item, transfer, &text);
+                text.append("); ");
+            },
+            .Destroy => {
+                if !enumeration.cases[item].payload.is_empty() =>
+                    text.append_format(f"::std::destroy_at(::std::addressof(carven_case{item})); ");
+            },
+            .Assign => {
+                text.append_format(f"carven_case{item} = ");
+                other_case(item, transfer, &text);
+                text.append("; ");
+            },
+        }
+        text.append("break;\n");
+    }
+    text.append("    }\n");
+}
+
+private const fn other_case(item: usize, moving: bool, &text: String) {
+    if moving => text.append("::std::move(");
+    text.append_format(f"other.carven_case{item}");
+    if moving => text.append(")");
+}
+
+private const fn owned_operations(
+    contents: [TypeContents],
+    enumeration: CheckedEnum,
+    owner: str,
+    &text: String
+) {
+    let declarations = owner.is_empty();
+    let prefix: String = if declarations { "        " } else { f"{owner}::carven_storage::" };
+    let result: String = if declarations { "carven_storage" } else { f"{owner}::carven_storage" };
+    text.append_format(f"{prefix}carven_storage() noexcept");
+    text.append(if declarations { ";\n" } else { " : carven_case0{} {}\n" });
+    for item in 0..enumeration.cases.length() {
+        text.append_format(f"{prefix}carven_storage(::std::in_place_index_t<{item}>, ");
+        text.append_format(f"decltype(carven_case{item})&& value) noexcept");
+        if declarations => text.append(";\n");
+        else {
+            let source = if inline_payload(contents, enumeration.cases[item].payload) {
+                "value"
+            } else { "::std::move(value)" };
+            text.append_format(f"\n    : carven_case{item}({source}), carven_tag({item}) {{}}\n");
+        }
+    }
+    for (argument, moving) in [("const carven_storage&", false), ("carven_storage&&", true)] {
+        if !declarations => text.append("\n");
+        let transfer = if moving { "::std::move(other)" } else { "other" };
+        text.append_format(f"{prefix}carven_storage({argument} other) noexcept");
+        if declarations => text.append(";\n");
+        else => text.append_format(
+            f" : carven_tag(other.carven_tag) {{ carven_construct({transfer}); }}\n"
+        );
+        if declarations => text.append("        auto ");
+        else => text.append_format(f"\nauto {prefix}");
+        text.append_format(f"operator=({argument} other) noexcept -> {result}&");
+        if declarations {
+            text.append(";\n");
+        } else {
+            text.append(" {\n    if (carven_tag != other.carven_tag) {\n");
+            text.append("        carven_destroy();\n        carven_tag = other.carven_tag;\n");
+            text.append_format(
+                f"        carven_construct({transfer});\n        return *this;\n    }}\n"
+            );
+            switch_case_fields(contents, enumeration, .Assign, moving, &text);
+            text.append("    return *this;\n}\n");
+        }
+    }
+    if !declarations => text.append("\n");
+    text.append_format(f"{prefix}~carven_storage() noexcept");
+    text.append(if declarations { ";\n" } else { " { carven_destroy(); }\n" });
+    if owner.is_empty() => text.append("    private:\n");
+    for (argument, moving) in [("const carven_storage&", false), ("carven_storage&&", true)] {
+        if declarations => text.append("        void ");
+        else => text.append_format(f"\nvoid {prefix}");
+        text.append_format(f"carven_construct({argument} other) noexcept");
+        if declarations {
+            text.append(";\n");
+        } else {
+            text.append(" {\n");
+            switch_case_fields(contents, enumeration, .Construct, moving, &text);
+            text.append("}\n");
+        }
+    }
+    if declarations => text.append("        void ");
+    else => text.append_format(f"\nvoid {prefix}");
+    text.append("carven_destroy() noexcept");
+    if declarations {
+        text.append(";\n");
+    } else {
+        text.append(" {\n");
+        switch_case_fields(contents, enumeration, .Destroy, false, &text);
+        text.append("}\n");
+    }
+}
+
+const fn tagged_operations(
+    contents: [TypeContents],
+    enumeration: CheckedEnum,
+    name: str,
+    equal: bool,
+    &text: String
+) {
+    owned_operations(contents, enumeration, name, &text);
+    if equal => equality(enumeration, name, true, &text);
+}

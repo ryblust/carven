@@ -1,0 +1,357 @@
+import std::collections using { HashMap, HashSet, StaticIndex, valid_key }
+import std::parallel using { MapOptions, map, map_prepared }
+import std::simd.bytes using equal_bytes;
+import std::time using { TimePoint, TimeRangeError, nanoseconds }
+
+private const fn select_tail(&calls: usize) -> usize {
+    calls += 1;
+    return 0;
+}
+
+const test "Standard: tail operations preserve capacity and transfer the last owner" {
+    var groups = Vector<Vector<i32>>::with_capacity(8);
+    groups.push(Vector<i32>::with_capacity(42));
+    groups.push([2, 3]);
+    groups.truncate(3);
+    groups.truncate(2);
+    check(groups.length() == 2);
+    groups.truncate(1);
+    let last = groups.pop();
+    check(last.capacity() == 42 && groups.is_empty() && groups.capacity() == 8);
+    groups.truncate(0);
+    groups.push([4, 5]);
+    let temporary: Vector<i32> = [1, 2];
+    check((&&temporary).length() == 2);
+    var calls = 0usize;
+    let end = groups[select_tail(&calls)].pop();
+    check(calls == 1 && end == 5 && groups[0].length() == 1);
+}
+
+test "Standard: popping an owner precedes conversion to a borrowed argument" {
+    var data: Vector<Vector<i32>> = [[1, 2], [3]];
+    var flat: Vector<i32> = [];
+    flat.append(data.pop());
+    flat.append(data.pop());
+    check(flat.length() == 3 && flat[0] == 3 && flat[2] == 2);
+}
+
+const test "Standard: integer extrema preserve signedness and bound equal values" {
+    let first = -128i8;
+    let last = ~0u64;
+    check(first.min(0) == first && first.max(127) == 127);
+    check(last.min(1) == 1 && last.max(0) == last);
+    check(last.clamp(0, 9) == 9 && first.clamp(-1, 1) == -1);
+    check(first.clamp(3, 3) == 3 && last.clamp(last, last) == last);
+}
+
+const test "Standard: sequence queries borrow text and return the first equal position" {
+    let names: Vector<String> = ["oak", "elm", "elm"];
+    let query: str = "elm";
+    let view: [String] = names;
+    match (names.index_of(query), view.index_of("ash")) {
+        (.Found(1), .Missing) => {},
+        _ => fail("search must distinguish a first match from a missing key"),
+    }
+    let empty: [i32; 0] = [];
+    let numbers: [i32; 3] = [7, 9, 7];
+    check(names.contains(names[0]) && !empty.contains(0));
+    check(numbers.contains(9) && !numbers.contains(5));
+}
+
+const test "Standard: byte search returns the first lane across blocks" {
+    var bytes = [0u8; 161];
+    bytes[63] = 7;
+    bytes[64] = 7;
+    bytes[160] = 9;
+    match (bytes.index_of(7), bytes.index_of(9), bytes.index_of(1)) {
+        (.Found(63), .Found(160), .Missing) => {},
+        _ => fail("byte search must keep address order and inspect the tail"),
+    }
+}
+
+test "Standard: consuming a set preserves the order of remaining elements" {
+    var names = HashSet<String>::new();
+    names.insert("oak");
+    names.insert("elm");
+    names.insert("ash");
+    names.remove("elm");
+    names.insert("oak");
+    let values = names.into_values();
+    check(values.length() == 2 && values[0] == "oak" && values[1] == "ash");
+}
+
+const test "Standard: removing colliding keys preserves lookup and insertion order" {
+    var map = HashMap<usize, usize>::new();
+    for key in [2usize, 5usize, 10usize, 18usize] {
+        let owned = key;
+        map.insert(&&owned, key + 1);
+    }
+    match (map.remove(2), map.remove(18), map.remove(2)) {
+        (.Found(3), .Found(19), .Missing) => {},
+        _ => fail("removal must return the original value exactly once"),
+    }
+    check(map.contains(5) && map.contains(10) && !map.contains(18));
+    check(!map.insert(10, 0) && map.insert(2, 9));
+    let items = map.entries();
+    check(items.length() == 3 && items[0].key == 5 && items[1].value == 11 && items[2].key == 2);
+}
+
+private const words: [str; 8] = [
+    "when_all",
+    "when_any",
+    "first_successful",
+    "yield_once",
+    "checkpoint",
+    "cancel_requested",
+    "close",
+    "wait_ready",
+];
+
+private const word_index = StaticIndex<str>::new(words);
+private const path_index = StaticIndex<(str, str)>::new(
+    [("std::async", "close"), ("std::io", "close"), ("ab", "c"), ("a", "bc"),]
+);
+
+private const fn verify_index() {
+    for index in 0..words.length() {
+        match word_index.find(words[index]) {
+            .Found(position) => check(position == index),
+            .Missing => fail("declared keys must be found in declaration order"),
+        }
+    }
+    check(!word_index.contains(""));
+    check(!word_index.contains("when_all_extended"));
+    check(!word_index.contains("when_alt"));
+    check(!path_index.contains(("std::time", "close")));
+    check(!path_index.contains(("ab", "bc")));
+    match (path_index.find(("ab", "c")), path_index.find(("a", "bc"))) {
+        (.Found(2), .Found(3)) => {},
+        _ => fail("compound keys preserve their component boundaries"),
+    }
+}
+
+const test "Standard: static index preserves exact keys and their positions" {
+    verify_index();
+}
+
+test "Standard: native lookup consumes a statically prepared index" {
+    verify_index();
+}
+
+private const fn dense_keys() -> [u64; 129] {
+    var keys: [u64; 129] = {};
+    for index in 0..keys.length() {
+        keys[index] = index as u64;
+    }
+    return keys;
+}
+
+private const dense_index = StaticIndex<u64>::new(dense_keys());
+
+test "Standard: bounded static probing finds every key after seed search misses" {
+    for index in 0usize..129 {
+        match dense_index.find(index as u64) {
+            .Found(position) => check(position == index),
+            .Missing => fail("probing must find every declaration"),
+        }
+    }
+    for key in 129u64..258 {
+        check(!dense_index.contains(key));
+    }
+}
+
+test "Standard: byte equality covers full blocks and unaligned tails" {
+    var left: [u8; 69] = [0; 69];
+    var right: [u8; 70] = [0; 70];
+    for offset in 0usize..66 {
+        let byte = (offset * 41) as u8;
+        left[1 + offset] = byte;
+        right[2 + offset] = byte;
+    }
+    for length in [0usize, 1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65] {
+        let bytes = left.slice(1, 1 + length);
+        check(equal_bytes(bytes, right.slice(2, 2 + length)));
+        check(!equal_bytes(bytes, right.slice(2, 3 + length)));
+        for offset in 0..length {
+            right[2 + offset] ^= 255;
+            check(!equal_bytes(bytes, right.slice(2, 2 + length)));
+            right[2 + offset] ^= 255;
+        }
+        right[2 + length] ^= 255;
+        check(equal_bytes(bytes, right.slice(2, 2 + length)));
+        right[2 + length] ^= 255;
+    }
+}
+
+test "Standard: elapsed time and signed thresholds" {
+    let start = TimePoint::now();
+    try {
+        let future = start.shifted(60s)?;
+        check(future.elapsed_at_least(start, 60s));
+        check(!future.elapsed_at_least(start, 60000000001ns));
+        check(future.elapsed()?.nanoseconds < 0);
+
+        let maximum = nanoseconds(9223372036854775807i64);
+        let minimum = nanoseconds(-9223372036854775808i64);
+        // A failed shift already puts the starting point on the desired side of zero.
+        let upper = try {
+            future.shifted(maximum)?
+        } catch {
+            TimeRangeError(_) => future,
+        };
+        let lower = try {
+            start.shifted(minimum)?
+        } catch {
+            TimeRangeError(_) => start,
+        };
+        check(!upper.elapsed_at_least(upper, maximum));
+        check(lower.elapsed_at_least(lower, minimum));
+    } catch {
+        TimeRangeError(_) => fail("elapsed time must be representable"),
+    }
+}
+
+private const fn square(value: i32) -> i32 => value * value;
+
+private const fn transform(const work: fn(i32) -> i32, values: [i32]) -> Vector<i32> {
+    let selected = work;
+    return values |> map(selected, 2);
+}
+
+test "Standard: a static worker survives forwarding and is selected per call" {
+    const frozen = transform(square, [2, 3]);
+    let actual = transform(square, [4, 5]);
+    require(frozen.length() == 2 && actual.length() == 2);
+    check(frozen[0] == 4 && frozen[1] == 9 && actual[0] == 16 && actual[1] == 25);
+}
+
+private fn width(text: str) -> usize => text.byte_length();
+
+test "Standard: map borrows text and leaves the source usable" {
+    var text: String = "abc";
+    let measure: fn(str) -> usize = width;
+    let lengths = [text.as_str(), "x", text.as_str()] |> map(measure, 2);
+    text.append("d");
+    check(text == "abcd");
+    check(lengths.length() == 3 && lengths[0] == 3 && lengths[1] == 1 && lengths[2] == 3);
+}
+
+private enum LoadFailure {
+    Missing
+}
+private enum WorkFailure {
+    Negative(i32)
+}
+
+private fn prepare(key: i32) -> i32 throw LoadFailure {
+    if key == 0 => throw .Missing;
+    return key;
+}
+
+private fn double(&&value: i32) -> i32 throw WorkFailure {
+    if value < 0 => throw .Negative(value);
+    return value * 2;
+}
+
+private fn prepare_measured(key: i32) -> (i32, usize) throw LoadFailure => (prepare(key)?, ~0usize);
+
+private fn tagged(key: i32) -> (i32, usize) => (key, 4);
+private fn total(&&item: (i32, usize)) -> i32 => item.0 + (item.1 as i32);
+
+test "Standard: a tuple consumed whole carries ordinary data" {
+    let consume: fn(&&(i32, usize)) -> i32 = total;
+    let values = [3, 5]
+        |> map_prepared(
+            tagged,
+            consume,
+            {
+                slots: 2,
+                ...
+            }
+        );
+    require(values.length() == 2);
+    check(values[0] == 7 && values[1] == 9);
+}
+
+test "Standard: prepared inputs may exceed the prefetch watermark" {
+    for budget in [0usize, 64usize] {
+        let options = MapOptions {
+            slots: 2,
+            prefetch_bytes: budget
+        };
+        try {
+            let values = map_prepared([3, 5, 3, 2], prepare_measured, double, options)?;
+            require(values.length() == 4);
+            check(values[0] == 6 && values[1] == 10 && values[2] == 6 && values[3] == 4);
+        } catch {
+            LoadFailure(_) | WorkFailure(_) => fail("valid map inputs failed"),
+        }
+        try {
+            map_prepared([-2, 0], prepare_measured, double, options)?;
+            fail("map accepted invalid inputs");
+        } catch {
+            WorkFailure(.Negative(value)) => check(value == -2),
+            LoadFailure(_) => fail("work failure at the earlier input must win"),
+        }
+    }
+}
+
+test "Standard: ordered map publishes values and failures in input order" {
+    for slots in [1usize, 2usize, 4usize] {
+        let options = MapOptions {
+            slots: slots,
+            ...
+        };
+        try {
+            let values = map_prepared([3, 5, 3], prepare, double, options)?;
+            require(values.length() == 3);
+            check(values[0] == 6 && values[1] == 10 && values[2] == 6);
+        } catch {
+            LoadFailure(_) | WorkFailure(_) => fail("valid map inputs failed"),
+        }
+        try {
+            map_prepared([-2, 0], prepare, double, options)?;
+            fail("map accepted invalid inputs");
+        } catch {
+            WorkFailure(.Negative(value)) => check(value == -2),
+            LoadFailure(_) => fail("work failure at the earlier input must win"),
+        }
+        try {
+            map_prepared([0, -2], prepare, double, options)?;
+            fail("map accepted invalid inputs");
+        } catch {
+            LoadFailure(.Missing) => {},
+            WorkFailure(_) => fail("preparation failure at the earlier input must win"),
+        }
+    }
+}
+
+const test "Standard: invalid keys are ordinary false results outside signatures" {
+    check(!valid_key<f64>());
+    check(!valid_key<(i32, f64)>());
+    check(!valid_key<[f64; 0]>());
+    check(valid_key<([i32; 0], i32)>());
+}
+
+private struct Endpoint {
+    value: i32
+}
+
+private const fn endpoints(&calls: usize) -> Vector<Endpoint> {
+    calls += 1;
+    return [{ value: 1 }, { value: 2 }];
+}
+
+private const fn endpoint_sum(items: [Endpoint]) -> i32 => items.first().value + items.last().value;
+
+const test "Standard: sequence endpoints select an element without repeating the receiver" {
+    var calls = 0usize;
+    check(endpoints(&calls).last().value == 2 && calls == 1);
+    var values = endpoints(&calls);
+    let old = values.last();
+    values.last().value = 7;
+    check(old.value == 2 && endpoint_sum(values) == 8 && calls == 2);
+    var single = [Endpoint { value: 3 }];
+    single.first().value += 1;
+    check(single.last().value == 4);
+}

@@ -1,0 +1,54 @@
+import std::ascii using is_whitespace;
+
+const fn fields(text: str) -> Vector<String> {
+    var result: Vector<String> = [];
+    var offset = 0usize;
+    let bytes = text.bytes;
+    while offset < bytes.length() {
+        if is_whitespace(bytes[offset]) {
+            offset += 1;
+            continue;
+        }
+        let start = offset;
+        while offset < bytes.length() && !is_whitespace(bytes[offset]) {
+            offset += 1;
+        }
+        result.push(str::from_utf8_unchecked(bytes.slice(start, offset)));
+    }
+    return result;
+}
+
+const fn ordered(values: [f64]) -> Vector<f64> {
+    var sorted = Vector<f64>::from_slice(values);
+    for index in 1..sorted.length() {
+        let item = sorted[index];
+        var cursor = index;
+        while cursor > 0 && sorted[cursor - 1] > item {
+            sorted[cursor] = sorted[cursor - 1];
+            cursor -= 1;
+        }
+        sorted[cursor] = item;
+    }
+    return sorted;
+}
+
+private const fn median_sorted(values: [f64]) -> f64 {
+    let center = values.length() / 2;
+    if values.length() % 2 == 0 => return (values[center - 1] + values[center]) / 2;
+    return values[center];
+}
+
+const fn median_and_mad(values: [f64]) -> (f64, f64) {
+    let midpoint = median_sorted(ordered(values));
+    var deviations = Vector<f64>::with_capacity(values.length());
+    for value in values {
+        deviations.push(if value < midpoint { midpoint - value } else { value - midpoint });
+    }
+    return (midpoint, median_sorted(ordered(deviations)));
+}
+
+const fn paired_ratio_range(ratios: [f64]) -> (f64, f64, f64) {
+    let sorted = ordered(ratios);
+    let quartile = sorted.length() / 4;
+    return (median_sorted(sorted), sorted[quartile], sorted[sorted.length() - 1 - quartile]);
+}

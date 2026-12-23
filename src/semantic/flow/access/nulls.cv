@@ -1,0 +1,136 @@
+enum Nullability {
+    Unknown,
+    Null,
+    NonNull,
+}
+
+enum NullProjection {
+    Field(usize),
+    Element(usize),
+    Payload(usize, usize),
+}
+
+struct NullFact {
+    path: Vector<NullProjection>,
+    state: Nullability,
+}
+
+private const fn same_null_projection(left: NullProjection, right: NullProjection) -> bool =>
+    match left {
+        .Field(index) => match right {
+            .Field(other) => index == other,
+            _ => false,
+        },
+        .Element(index) => match right {
+            .Element(other) => index == other,
+            _ => false,
+        },
+        .Payload(item, index) => match right {
+            .Payload(other_item, other_index) => item == other_item && index == other_index,
+            _ => false,
+        },
+    };
+
+const fn null_prefix(prefix: [NullProjection], path: [NullProjection]) -> bool {
+    if prefix.length() > path.length() => return false;
+    for index in 0..prefix.length() {
+        if !same_null_projection(prefix[index], path[index]) => return false;
+    }
+    return true;
+}
+
+const fn null_at(facts: [NullFact], path: [NullProjection]) -> Nullability {
+    var selected = Nullability::Unknown;
+    var length = 0usize;
+    for fact in facts {
+        if fact.path.length() >= length && null_prefix(fact.path, path) {
+            selected = fact.state;
+            length = fact.path.length();
+        }
+    }
+    return selected;
+}
+
+const fn put_null(&facts: Vector<NullFact>, path: [NullProjection], value: Nullability) {
+    var index = 0usize;
+    while index < facts.length() {
+        if null_prefix(path, facts[index].path) => facts.remove(index);
+        else => index += 1;
+    }
+    // Absence inherits the nearest remaining ancestor. Keep an Unknown barrier
+    // only when it must override a known aggregate default.
+    if null_at(facts, path) == value => return;
+    facts.push({
+        path: Vector<NullProjection>::from_slice(path),
+        state: value
+    });
+}
+
+const fn store_nulls(&facts: Vector<NullFact>, path: [NullProjection], value: [NullFact]) {
+    put_null(&facts, path, null_at(value, []));
+    for fact in value {
+        if fact.path.is_empty() => continue;
+        var target = Vector<NullProjection>::from_slice(path);
+        target.append(fact.path);
+        put_null(&facts, target, fact.state);
+    }
+}
+
+const fn project_nulls(facts: [NullFact], projection: NullProjection) -> Vector<NullFact> {
+    var result: Vector<NullFact> = [];
+    let root = null_at(facts, [projection]);
+    if root != .Unknown => result.push({
+        path: [],
+        state: root
+    });
+    for fact in facts {
+        if !fact.path.is_empty() && same_null_projection(fact.path[0], projection) {
+            result.push({
+                path: Vector<NullProjection>::from_slice(fact.path.slice(1, fact.path.length())),
+                state: fact.state,
+            });
+        }
+    }
+    return result;
+}
+
+const fn join_nulls(&left: Vector<NullFact>, right: [NullFact]) {
+    if left.is_empty() && right.is_empty() => return;
+    let before = left;
+    left.clear();
+    let root = null_at(before, []);
+    if root == null_at(right, []) && root != .Unknown => left.push({
+        path: [],
+        state: root
+    });
+    let inputs: [[NullFact]; 2] = [before, right];
+    for facts in inputs {
+        for fact in facts {
+            if fact.path.is_empty() => continue;
+            var found = false;
+            for previous in left {
+                if previous.path.length() == fact.path.length()
+                    && null_prefix(previous.path, fact.path) =>
+                    found = true;
+            }
+            if found => continue;
+            let value = null_at(before, fact.path);
+            left.push({
+                path: fact.path,
+                state: if value == null_at(right, fact.path) { value } else { .Unknown },
+            });
+        }
+    }
+}
+
+const fn same_nulls(left: [NullFact], right: [NullFact]) -> bool {
+    if left.is_empty() && right.is_empty() => return true;
+    if null_at(left, []) != null_at(right, []) => return false;
+    let inputs: [[NullFact]; 2] = [left, right];
+    for facts in inputs {
+        for fact in facts {
+            if null_at(left, fact.path) != null_at(right, fact.path) => return false;
+        }
+    }
+    return true;
+}

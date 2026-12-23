@@ -1,0 +1,109 @@
+import frontend.parsing.tree using SyntaxFile;
+import source.excerpt using { Excerpt, excerpt }
+import source.file using SourceLimit;
+import source.text using {
+    CompileError,
+    SourceNote,
+    SourcePosition,
+    SourceErrorCode,
+    SourceSnapshot,
+    Span,
+    position
+}
+import std::fs using FileError;
+import std::process using ProcessError;
+
+struct ParsedModule {
+    name: String,
+    source: SourceSnapshot,
+    syntax: SyntaxFile,
+    explicit_root: bool,
+    test_owned: bool,
+}
+
+struct RecoveredModule {
+    module: ParsedModule,
+    issues: Vector<ModuleError>,
+}
+
+struct ModuleDependency {
+    importer: String,
+    imported: String,
+    span: Span,
+    source_required: bool,
+}
+
+struct Compilation {
+    modules: Vector<ParsedModule>,
+    dependencies: Vector<ModuleDependency>,
+    entry: String,
+}
+
+enum Location {
+    Source(Span, SourcePosition),
+    Path,
+}
+
+struct ModuleSyntaxError {
+    code: SourceErrorCode,
+    span: Span,
+    position: SourcePosition,
+    message: String,
+    help: String,
+    excerpt: Excerpt,
+}
+
+struct ModuleNote {
+    note: SourceNote,
+    position: SourcePosition,
+    excerpt: Excerpt,
+}
+
+struct ModuleError {
+    code: SourceErrorCode,
+    path: String,
+    location: Location,
+    message: String,
+    help: String,
+    excerpt: Excerpt,
+    related: Vector<ModuleNote>,
+    additional_syntax_errors: Vector<ModuleSyntaxError>,
+}
+
+enum LoadError {
+    Source(ModuleError),
+    Limit(SourceLimit),
+    IO(FileError),
+    Toolchain(ProcessError),
+    Resources(String),
+}
+
+const fn located_error(path: str, bytes: [u8], error: CompileError) -> ModuleError {
+    var issue = ModuleError {
+        path: path,
+        code: error.code,
+        location: .Source(error.span, position(bytes, error.span.start as usize)),
+        message: error.message,
+        help: error.help,
+        excerpt: excerpt(bytes, error.span),
+        ...
+    };
+    for note in error.related {
+        issue.related.push({
+            note: note,
+            position: position(bytes, note.span.start as usize),
+            excerpt: excerpt(bytes, note.span)
+        });
+    }
+    return issue;
+}
+
+const fn module_error(source: SourceSnapshot, error: CompileError) -> ModuleError =>
+    located_error(source.path, source.bytes, error);
+
+const fn project_error(path: str, message: str) -> ModuleError => {
+    path: path,
+    location: .Path,
+    message: message,
+    ...
+};

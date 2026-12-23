@@ -1,0 +1,294 @@
+import std::collections using ByteDigest;
+import source.text using { Span, byte_span, source_byte_limit }
+import std::utf using { UTF8Error, UnicodeScalarError }
+
+struct ArchiveRange {
+    start: usize,
+    end: usize,
+}
+
+struct ProductError {
+    message: String,
+}
+
+const fn read_source_span(&reader: Reader) -> Span throw ProductError {
+    let start = reader.count()?;
+    let end = reader.count()?;
+    if start > end || end > source_byte_limit =>
+        throw ProductError { message: "checked source span is outside its byte range", };
+    return byte_span(start, end);
+}
+
+// Canonical fact digests and generated identities keep their original byte
+// stream. The archive transport packs natural counts without changing facts.
+private enum CountEncoding {
+    Fixed,
+    Compact
+}
+
+private enum Destination {
+    Canonical,
+    Archive,
+    Digest(ByteDigest)
+}
+
+class Writer {
+    bytes: Vector<u8>,
+    destination: Destination,
+
+    const fn new() -> Writer => {
+        bytes: [],
+        destination: .Canonical
+    };
+
+    const fn archive() -> Writer => {
+        bytes: [],
+        destination: .Archive
+    };
+
+    const fn fingerprint() -> Writer => {
+        bytes: [],
+        destination: .Digest(ByteDigest::new())
+    };
+
+    const fn digest(self) -> (u64, u64) =>
+        match self.destination {
+            .Digest(value) => value.value(),
+            _ => {
+                assert(false, "a fingerprint writer owns the digest");
+            },
+        };
+
+    const fn byte(&self, value: u8) {
+        self.append([value]);
+    }
+
+    const fn integer(&self, value: u64) {
+        let encoded: [u8; 8] = const for i in 0u64..8 => ((value >> (i * 8)) & 255) as u8;
+        self.append(encoded);
+    }
+
+    const fn count(&self, value: usize) {
+        if match self.destination {
+            .Archive => false,
+            _ => true
+        } {
+            self.integer(value as u64);
+            return;
+        }
+        var remaining = value as u64;
+        while remaining >= 128 {
+            self.byte(((remaining & 127u64) as u8) | 128u8);
+            remaining >>= 7u64;
+        }
+        self.byte(remaining as u8);
+    }
+
+    const fn boolean(&self, value: bool) {
+        self.byte(if value { 1u8 } else { 0u8 });
+    }
+
+    const fn text(&self, value: str) {
+        self.count(value.byte_length());
+        self.append(value.bytes);
+    }
+
+    const fn append(&self, bytes: [u8]) {
+        match &self.destination {
+            .Digest(&value) => value.update(bytes),
+            _ => self.bytes.append(bytes),
+        }
+    }
+
+    const fn position(self) -> usize => self.bytes.length();
+
+    const fn view(self) -> [u8] => self.bytes;
+
+    const fn clear(&self) {
+        self.bytes.clear();
+    }
+
+    const fn finish(&&self) -> Vector<u8> => (&&self).bytes;
+}
+
+class Reader {
+    bytes: [u8],
+    offset: usize,
+    encoding: CountEncoding,
+
+    const fn new(bytes: [u8]) -> Reader => {
+        bytes: bytes,
+        offset: 0,
+        encoding: .Fixed
+    };
+
+    const fn archive(bytes: [u8]) -> Reader => {
+        bytes: bytes,
+        offset: 0,
+        encoding: .Compact
+    };
+
+    const fn byte(&self) -> u8 throw ProductError {
+        if self.offset == self.bytes.length() =>
+            throw ProductError { message: "truncated checked definition product", };
+        let value = self.bytes[self.offset];
+        self.offset += 1;
+        return value;
+    }
+
+    const fn integer(&self) -> u64 throw ProductError {
+        var value = 0u64;
+        for shift in 0usize..8 {
+            value |= (self.byte()? as u64) << ((shift * 8) as u64);
+        }
+        return value;
+    }
+
+    const fn count(&self) -> usize throw ProductError {
+        let value = if self.encoding == .Fixed { self.integer()? } else { self.natural()? };
+        if value > (~0usize as u64) =>
+            throw ProductError { message: "checked definition count exceeds the host range", };
+        return value as usize;
+    }
+
+    private const fn natural(&self) -> u64 throw ProductError {
+        var value = 0u64;
+        for group in 0usize..10 {
+            let byte = self.byte()?;
+            if group == 9 && byte > 1u8 =>
+                throw ProductError { message: "checked definition count exceeds the host range", };
+            value |= ((byte & 127u8) as u64) << ((group * 7) as u64);
+            if (byte & 128u8) == 0 {
+                if group != 0 && byte == 0 =>
+                    throw ProductError { message: "noncanonical checked definition count", };
+                return value;
+            }
+        }
+        throw ProductError { message: "checked definition count exceeds the host range" };
+    }
+
+    const fn boolean(&self) -> bool throw ProductError =>
+        match self.byte()? {
+            0 => false,
+            1 => true,
+            _ => {
+                throw ProductError { message: "invalid checked definition boolean" };
+            },
+        };
+
+    const fn take(&self, count: usize) -> [u8] throw ProductError {
+        if count > self.bytes.length() - self.offset =>
+            throw ProductError { message: "truncated checked definition payload", };
+        let begin = self.offset;
+        self.offset += count;
+        return self.bytes.slice(begin, self.offset);
+    }
+
+    const fn text_view(&self) -> str throw ProductError {
+        let count = self.count()?;
+        let bytes = self.take(count)?;
+        try {
+            return str::from_utf8(bytes)?;
+        } catch {
+            UTF8Error(_) => throw ProductError { message: "invalid product UTF-8" },
+        }
+    }
+
+    const fn text(&self) -> String throw ProductError => self.text_view()?;
+
+    const fn character(&self) -> char throw ProductError {
+        let scalar = self.integer()?;
+        if scalar > 0x10ffffu64 => throw ProductError { message: "invalid product scalar" };
+        try {
+            return char::from_u32(scalar as u32)?;
+        } catch {
+            UnicodeScalarError(_) => throw ProductError { message: "invalid product scalar" },
+        }
+    }
+
+    const fn sequence(&self) -> usize throw ProductError {
+        let count = self.count()?;
+        if count > self.bytes.length() - self.offset =>
+            throw ProductError { message: "invalid checked definition sequence length", };
+        return count;
+    }
+
+    const fn position(self) -> usize => self.offset;
+
+    const fn finish(self) throw ProductError {
+        if self.offset != self.bytes.length() =>
+            throw ProductError { message: "trailing checked definition payload", };
+    }
+}
+
+test "Products: packed counts preserve wide values and UTF-8" {
+    try {
+        let counts: Vector<usize> = [0, 1, 127, 128, 16383, 16384, ~0usize];
+        var output = Writer::archive();
+        for count in counts {
+            output.count(count);
+        }
+        output.integer(0xfedcba9876543210u64);
+        output.integer(0x0123456789abcdefu64);
+        output.text("Carven 中文 🌱");
+        let bytes = output.finish();
+        var input = Reader::archive(bytes);
+        for count in counts {
+            check(input.count()? == count);
+        }
+        check(input.integer()? == 0xfedcba9876543210u64);
+        check(input.integer()? == 0x0123456789abcdefu64);
+        check(input.text()? == "Carven 中文 🌱");
+        input.finish()?;
+    } catch {
+        ProductError(_) => fail("packed product lost a count, digest or text value"),
+    }
+}
+
+test "Products: malformed packed counts are rejected" {
+    let cases: Vector<Vector<u8>> = [
+        [],
+        [128u8],
+        [128u8, 0u8],
+        [129u8, 0u8],
+        [255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 2u8],
+        [128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 1u8],
+    ];
+    for bytes in cases {
+        var accepted = false;
+        try {
+            var input = Reader::archive(bytes);
+            input.count()?;
+            accepted = true;
+        } catch {
+            ProductError(_) => {}
+        }
+        check(!accepted);
+    }
+}
+
+const test "Products: source spans reject oversized archive offsets" {
+    var output = Writer::archive();
+    output.count(source_byte_limit);
+    output.count(source_byte_limit);
+    var input = Reader::archive(output.view());
+    try {
+        let eof = read_source_span(&input)?;
+        check(eof.start == eof.end && eof.end as usize == source_byte_limit);
+    } catch {
+        ProductError(issue) => fail(issue.message),
+    }
+    const if (~0usize) > source_byte_limit {
+        var invalid = Writer::archive();
+        invalid.count(0);
+        invalid.count(source_byte_limit + 1);
+        var reader = Reader::archive(invalid.view());
+        let rejected = try {
+            read_source_span(&reader)?;
+            false
+        } catch {
+            ProductError(_) => true,
+        };
+        check(rejected);
+    }
+}

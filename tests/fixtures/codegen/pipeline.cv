@@ -1,0 +1,75 @@
+private struct Failure {}
+
+private fn own() -> String => "one" |> String::from_str();
+
+private fn finish(&&text: String, suffix: str) -> String {
+    var kept = &&text;
+    kept.append(suffix);
+    return kept;
+}
+
+private fn extend(&text: String, suffix: str) {
+    text.append(suffix);
+}
+
+private fn forward<T>(&&value: T) -> T => value;
+private fn read(text: String) -> usize => text.byte_length();
+
+private fn via(f: fn(&&String, str) -> String, &&text: String) -> String =>
+    (&&text) |> f(" callback");
+
+private fn mark(&trace: Vector<i32>, x: i32) -> i32 {
+    trace.push(x);
+    return x;
+}
+
+private fn join(left: i32, right: i32, &trace: Vector<i32>) -> i32 {
+    trace.push(3);
+    return left + right;
+}
+
+private fn stop(value: i32, &trace: Vector<i32>) -> i32 throw Failure {
+    trace.push(value);
+    throw Failure {};
+}
+
+private fn skip(value: i32, &trace: Vector<i32>) -> i32 {
+    trace.push(99);
+    return value;
+}
+
+private const fn add(first: i32, second: i32) -> i32 => first + second;
+private const fn static_first(const value: i32, addend: i32) -> i32 => value + addend;
+private const result = 20 + 20 |> static_first(2);
+private const chained = 37 |> add(2) |> add(3);
+
+private async fn complete(value: i32) -> i32 => value;
+
+private async fn main() {
+    assert(result == 42 && chained == 42);
+    assert((await (result |> complete())) == 42);
+    let ordinary = finish(own(), " path");
+    assert(ordinary == "one path");
+    var text = own();
+    (&text) |> extend(" write");
+    assert(text == "one write");
+    let consumed = (&&text) |> finish(" take") |> forward<String>();
+    assert(consumed == "one write take");
+    let callback = via(finish, own());
+    assert(callback == "one callback");
+    assert((own() |> finish(" temp") |> read()) == 8);
+    assert((ordinary |> read()) == 8 && ordinary == "one path");
+
+    var trace: Vector<i32> = [];
+    let code = try {
+        mark(&trace, 1)
+            |> join(mark(&trace, 2), &trace)
+            |> stop(&trace)?
+            |> skip(&trace)
+    } catch {
+        Failure(_) => -1,
+    };
+    assert(code == -1 && trace.length() == 4);
+    assert(trace[0] == 1 && trace[1] == 2 && trace[2] == 3 && trace[3] == 3);
+    println(ordinary, consumed, callback, code);
+}

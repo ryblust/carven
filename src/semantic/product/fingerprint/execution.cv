@@ -1,0 +1,201 @@
+import .types using write_type;
+import evaluation.execution.memo using ScalarCalls;
+import project.model using ParsedModule;
+import semantic.callable.contracts using definition_source;
+import semantic.callable.equations using canonical_equation;
+import semantic.callable.product using SourceProduct;
+import semantic.product.codec.binary using Writer;
+import semantic.product.codec.body using write_body;
+import semantic.product.codec.frames using flush_frame;
+import semantic.product.reference.context using { Encoder, ReferenceTable, domain_index }
+import semantic.product.reference.identity using definition_key;
+import semantic.program.catalog using { CatalogView, declared_callable }
+import semantic.program.model using { CheckedFunction, FunctionID }
+import semantic.type.canonical using { TypeID, integer_info }
+import std::collections using ByteDigest;
+
+// Only a source loop over value arguments can enter this table. The complete
+// current function and its ordinary invocation must exist before a hit.
+private const fn scalar(catalog: CatalogView, type: TypeID) -> bool =>
+    match catalog.types[type.index].kind {
+        .Builtin(kind) => integer_info(kind).width != 0,
+        _ => false,
+    };
+
+private const fn local_type(catalog: CatalogView, type: TypeID) -> bool =>
+    match catalog.types[type.index].kind {
+        .Builtin(.Bool) | .Builtin(.Str) | .Builtin(.Void) => true,
+        .Range(element) | .Slice(element) => scalar(catalog, element),
+        _ => scalar(catalog, type),
+    };
+
+private const fn scalar_loop(catalog: CatalogView, function: CheckedFunction) -> bool {
+    let signature = canonical_equation(catalog.canonical_callables, function.callable);
+    if !signature.constant || signature.asynchronous || !scalar(catalog, signature.result) =>
+        return false;
+    for parameter in signature.parameters {
+        if parameter.stage != .Runtime || parameter.access != .Read => return false;
+        match catalog.types[parameter.value_type.index].kind {
+            .Builtin(.Str) => {},
+            _ if scalar(catalog, parameter.value_type) => {},
+            _ => return false,
+        }
+    }
+    match function.body {
+        .Source(body) => {
+            if !body.initializers.is_empty() => return false;
+            for binding in body.bindings {
+                if !local_type(catalog, binding.value_type) => return false;
+                match binding.storage {
+                    .Runtime => {},
+                    _ => return false,
+                }
+            }
+            for expression in body.expressions {
+                if !local_type(catalog, expression.value_type) => return false;
+                match expression.kind {
+                    .Integer(_)
+                        | .Boolean(_)
+                        | .Local(_)
+                        | .Binary(_, _, _)
+                        | .Unary(_, _)
+                        | .Control(_)
+                        | .Cast(_, _)
+                        | .Range(_, _, _)
+                        | .Index(_, _)
+                        | .Intrinsic(.StringByteLength, _)
+                        | .Intrinsic(.StringBytes, _)
+                        | .Intrinsic(.SequenceLength, _) => {},
+                    .Take(operand) => {
+                        match body.expressions[operand.index].kind {
+                            .Local(index) if index >= function.parameters.length()
+                                && scalar(catalog, body.bindings[index].value_type) => {},
+                            _ => return false,
+                        }
+                    },
+                    _ => return false,
+                }
+            }
+            for control in body.controls {
+                match control.kind {
+                    .If(_, _) | .Region(_) => {},
+                    _ => return false,
+                }
+            }
+            for pattern in body.patterns {
+                match pattern.kind {
+                    .Binding(_) | .Wildcard => {},
+                    _ => return false,
+                }
+            }
+            var loop = false;
+            for region in body.regions {
+                for statement in region.statements {
+                    match statement.kind {
+                        .For(_) | .While(_, _, _) => { loop = true; },
+                        .Assign(place, _, _) => {
+                            match body.expressions[place.index].kind {
+                                .Local(index) if index >= function.parameters.length() => {},
+                                _ => return false,
+                            }
+                        },
+                        .Bind(_, _)
+                            | .Return(_)
+                            | .Control(_)
+                            | .Expression(_)
+                            | .Break
+                            | .Continue => {},
+                        _ => return false,
+                    }
+                }
+            }
+            return loop;
+        },
+        _ => return false,
+    }
+}
+
+// The checked recipe and concrete primitive types identify the computation.
+// Successful execution cannot observe source positions. If a budget or an
+// argument misses, the current executable supplies the exact diagnostic site.
+const fn register_scalar_loop(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    product: SourceProduct,
+    id: FunctionID,
+    &calls: ScalarCalls
+) {
+    if product.demands.preparation => return;
+    let function = catalog.functions[id.index];
+    let callable = function.callable;
+    let definition = catalog.callables[callable.index].definition;
+    match catalog.declarations[definition.index].scope {
+        .Module => {},
+        _ => return,
+    }
+    if declared_callable(catalog, definition).index != callable.index
+        || !catalog.type_forms.parameters[definition.index].is_empty()
+        || !scalar_loop(catalog, function) =>
+        return;
+
+    let origin = definition_source(catalog.declarations, definition);
+    var encoder = Encoder {
+        output: Writer::archive(),
+        references: ReferenceTable::new(),
+        modules: modules,
+        declarations: catalog.declarations,
+        source: origin.source,
+        origin: origin.span,
+        omit_spans: true,
+        ...
+    };
+    match product.implementation {
+        .Source(body) => write_body(&encoder, catalog, body),
+        _ => return,
+    }
+    for use in encoder.uses {
+        match use.domain {
+            .Type | .Bound => {},
+            _ => return,
+        }
+    }
+
+    var key = Writer::archive();
+    flush_frame(&key, &encoder);
+    for type in encoder.references.values(domain_index(.Type)) {
+        write_type(&key, catalog, modules, .Concrete({ index: type }));
+    }
+    for type in encoder.references.values(domain_index(.Bound)) {
+        write_type(&key, catalog, modules, .Bound({ index: type }));
+    }
+    let signature = canonical_equation(catalog.canonical_callables, callable);
+    write_type(&key, catalog, modules, .Concrete(signature.result));
+    for parameter in function.parameters {
+        key.count(parameter.local_id);
+        key.count(parameter.source_index);
+        write_type(
+            &key,
+            catalog,
+            modules,
+            .Concrete(signature.parameters[parameter.source_index].value_type)
+        );
+    }
+    match function.body {
+        .Source(body) => {
+            for local in body.bindings {
+                write_type(&key, catalog, modules, .Concrete(local.value_type));
+            }
+            for value in body.expressions {
+                write_type(&key, catalog, modules, .Concrete(value.value_type));
+            }
+        },
+        _ => return,
+    }
+
+    var digest = ByteDigest::new();
+    digest.update(key.view());
+    let (first, second) = digest.value();
+    let owner = definition_key(catalog.declarations, definition);
+    let name = f"{owner}@{first:016x}{second:016x}";
+    calls.register(id, &&name, signature.result);
+}

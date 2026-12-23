@@ -1,0 +1,306 @@
+import std::analysis using {
+    AnalysisError,
+    BoundFunction,
+    EditConflict,
+    FileEdit,
+    preview_edits,
+    review_plan,
+    ImportSite,
+    Module,
+    SemanticReview,
+    Snapshot,
+    semantic_impact,
+    source_impact
+}
+import std::build using BuildProfile;
+import std::collections using ByteDigest;
+
+private const fn file(path: String, digest: String, consumers: Vector<ImportSite>) -> Module => {
+    path: path,
+    digest: digest,
+    consumers: consumers,
+    ...
+};
+
+const test "Analysis: changed imports survive equal reachability and different module order" {
+    let before = Snapshot {
+        coverage: .Complete,
+        modules: [
+            file("entry", "", []),
+            file("left", "a", [{ "entry", {} }]),
+            file("right", "b", [{ "entry", {} }]),
+            file("data", "", [{ "left", { 2, 6 } }, { "left", { 8, 12 } }]),
+            file("other", "", []),
+        ],
+        ...
+    };
+    let after = Snapshot {
+        coverage: .Complete,
+        modules: [
+            file("data", "", [{ "right", { 3, 7 } }]),
+            file("right", "c", [{ "entry", {} }]),
+            file("entry", "", []),
+            file("left", "d", [{ "entry", {} }]),
+            file("other", "", []),
+        ],
+        ...
+    };
+    try {
+        let delta = source_impact(before, after)?;
+        check(delta.before.changed.length() == 2 && delta.after.changed.length() == 2);
+        check(delta.before.affected.length() == 3 && delta.before.affected[0] == 0);
+        check(delta.after.affected.length() == 3 && delta.after.affected[0] == 1);
+        check(delta.before.edges.length() == 1 && delta.after.edges.length() == 1);
+        let old = delta.before.edges[0];
+        let added = delta.after.edges[0];
+        check(old.consumer == 1 && old.dependency == 3 && old.span.start == 2);
+        check(added.consumer == 1 && added.dependency == 0 && added.span.start == 3);
+        let reverse = source_impact(after, before)?;
+        check(reverse.before.edges[0].dependency == 0);
+        check(source_impact(before, before)?.after.affected.is_empty());
+    } catch {
+        AnalysisError(_) => fail("complete snapshots must compare"),
+    }
+}
+
+const test "Analysis: removed sources and added sources use separate closures" {
+    let before = Snapshot {
+        coverage: .Complete,
+        modules: [
+            file("x", "", [{ "y", {} }]),
+            file("y", "", [{ "x", {} }]),
+            file("old", "", [{ "x", {} }])
+        ],
+        ...
+    };
+    let after = Snapshot {
+        coverage: .Complete,
+        modules: [
+            file("new", "", [{ "x", {} }]),
+            file("y", "", [{ "x", {} }]),
+            file("x", "", [{ "y", {} }])
+        ],
+        ...
+    };
+    try {
+        let delta = source_impact(before, after)?;
+        check(delta.before.edges.length() == 1 && delta.before.edges[0].dependency == 2);
+        check(delta.after.edges.length() == 1 && delta.after.edges[0].dependency == 0);
+        check(delta.before.affected.length() == 3 && delta.after.affected.length() == 3);
+    } catch {
+        AnalysisError(_) => fail("complete snapshots must compare"),
+    }
+}
+
+const test "Analysis: changing an entry affects its users even with identical source" {
+    let before = Snapshot {
+        coverage: .Complete,
+        modules: [
+            {
+                path: "main",
+                entry_targets: ["a", "b"],
+                ...
+            },
+            file("extra", "", []),
+        ],
+        ...
+    };
+    var after = before;
+    after.modules[0].entry_targets = ["b", "a"];
+    try {
+        check(source_impact(before, after)?.after.changed.is_empty());
+        after.modules[0].entry_targets = ["a", "c"];
+        let delta = source_impact(before, after)?;
+        check(delta.before.affected.length() == 1 && delta.before.affected[0] == 0);
+        check(delta.after.affected.length() == 1 && delta.after.affected[0] == 0);
+        check(delta.after.edges.is_empty());
+    } catch {
+        AnalysisError(_) => fail("entry ownership must compare"),
+    }
+}
+
+const test "Analysis: unrelated revisions and incomplete inventories cannot clear a change" {
+    let current = Snapshot {
+        coverage: .Complete,
+        profile: .Found(BuildProfile::Debug),
+        ...
+    };
+    var candidate = current;
+    candidate.profile = .Found(.Release);
+    try {
+        let _ = source_impact(current, candidate)?;
+        fail("cross-profile comparison accepted");
+    } catch {
+        AnalysisError(.Stale) => {},
+        AnalysisError(_) => fail("expected an incompatible snapshot"),
+    }
+    candidate = current;
+    candidate.coverage = .Partial;
+    try {
+        let _ = source_impact(candidate, current)?;
+        fail("partial comparison accepted");
+    } catch {
+        AnalysisError(.Incomplete(.Partial)) => {},
+        AnalysisError(_) => fail("expected partial coverage"),
+    }
+}
+
+const test "Analysis: checked uses stay within their own entry and revision" {
+    let first = BoundFunction {
+        entry: "a",
+        identity: "read",
+        signature: "i32",
+        ...
+    };
+    let user = BoundFunction {
+        entry: "a",
+        identity: "caller",
+        uses: [{ "read", "function-value", { 7, 11 } }],
+        unresolved: 1,
+        unresolved_sites: [{ "indirect-call", { 22, 25 } }],
+        ...
+    };
+    let second = BoundFunction {
+        entry: "b",
+        identity: "read",
+        signature: "i32",
+        ...
+    };
+    let before = SemanticReview {
+        root: "demo",
+        entries: ["a", "b"],
+        functions: [first, user, second],
+        diagnostics: {
+            coverage: .Complete,
+            ...
+        },
+        ...
+    };
+    var after = before;
+    after.entries = ["b", "a"];
+    after.functions = [second, user, first];
+    after.functions[2].signature = "u32";
+    try {
+        let delta = semantic_impact(before, after)?;
+        check(delta.before.changes.length() == 1 && delta.before.changes[0].index == 0);
+        check(delta.after.changes.length() == 1 && delta.after.changes[0].index == 2);
+        check(delta.after.changes[0].signature && !delta.after.changes[0].edited);
+        check(delta.after.affected.length() == 2 && !delta.after.affected.contains(0usize));
+        check(delta.after.uses.length() == 1 && delta.after.uses[0].user == 1);
+        check(delta.after.unresolved.length() == 1 && delta.after.unresolved[0] == 1);
+    } catch {
+        AnalysisError(_) => fail("a checked comparison must retain both entries"),
+    }
+    after.functions[2] = first;
+    after.functions[1].unresolved_sites[0].span = { 25, 28 };
+    try {
+        check(semantic_impact(before, after)?.after.affected.is_empty());
+        after.functions[1].unresolved_sites[0].kind = "opaque-expression";
+        let delta = semantic_impact(before, after)?;
+        check(delta.after.changes.length() == 1 && delta.after.changes[0].bindings);
+        check(delta.after.changes[0].index == 1 && delta.after.uses.is_empty());
+    } catch {
+        AnalysisError(_) => fail("unresolved sites retain their kind independently of position"),
+    }
+    after.entries = ["a"];
+    try {
+        let _ = semantic_impact(before, after)?;
+        fail("different entry scopes accepted");
+    } catch {
+        AnalysisError(.Stale) => {},
+        AnalysisError(_) => fail("expected different scopes"),
+    }
+}
+
+const test "Analysis: edits use checked byte positions in the original snapshot" {
+    let source = "甲abc";
+    var stamp = ByteDigest::new();
+    stamp.update(source.bytes);
+    let (first, second) = stamp.value();
+    let scan = Snapshot {
+        coverage: .Complete,
+        modules: [file("a", f"{first:016x}{second:016x}", [])],
+        ...
+    };
+    let patch = FileEdit {
+        original: { "a", source },
+        edits: [{ { 5, 6 }, "c", "!" }, { { 0, 3 }, "甲", "abcd" }],
+    };
+    try {
+        let proposed = preview_edits(scan, [patch])?;
+        check(proposed.length() == 1 && proposed[0].text == "abcdab!");
+    } catch {
+        _ => fail("valid out-of-order edits were rejected"),
+    }
+    for span in [
+        (1usize, 3usize),
+        (4usize, 6usize),
+        (5usize, 5usize),
+        (7usize, 8usize),
+        (5usize, 3usize)
+    ] {
+        var invalid = patch;
+        invalid.edits[1].span = { span.0, span.1 };
+        if span.0 == 4 => invalid.edits[1].expected = "bc";
+        try {
+            let _ = preview_edits(scan, [invalid])?;
+            fail("invalid edit accepted");
+        } catch {
+            EditConflict(_) => {},
+            _ => fail("wrong conflict reason"),
+        }
+    }
+    try {
+        let _ = preview_edits(scan, [patch, patch])?;
+        fail("duplicate edit group accepted");
+    } catch {
+        EditConflict(_) => {},
+        _ => fail("wrong duplicate reason"),
+    }
+    for stale in [true, false] {
+        var invalid = patch;
+        if stale => invalid.original.text = "甲abe";
+        else => invalid.edits[0].expected = "y";
+        try {
+            let _ = preview_edits(scan, [invalid])?;
+            fail("stale edit accepted");
+        } catch {
+            AnalysisError(.Stale) => {},
+            _ => fail("wrong stale reason"),
+        }
+    }
+}
+
+const test "Analysis: review roots follow each profile and preserve explicit entry order" {
+    var snapshot = Snapshot {
+        coverage: .Complete,
+        modules: [
+            file("library", "a", [{ "first", {} }, { "second", {} }]),
+            file("first", "b", []),
+            file("second", "c", []),
+            file("other", "d", []),
+        ],
+        ...
+    };
+    snapshot.modules[1].entry_targets=["app", "alternate"];
+    snapshot.modules[2].targets=["app"];
+    snapshot.modules[3].entry_targets=["other"];
+    try {
+        let direct = review_plan(snapshot, ["other"], ["library", "library"])?;
+        check(direct.affected.length()==3 && direct.entries.length()==2);
+        check(direct.entries[0]=="other" && direct.entries[1]=="first");
+        snapshot.modules[2].entry_targets=["client"];
+        let more = review_plan(snapshot, ["second"], ["library"])?;
+        check(more.entries.length()==2 && more.entries[0]=="second" && more.entries[1]=="first");
+    } catch {
+        _ => fail("complete import closure was rejected"),
+    }
+    snapshot.coverage=.Partial;
+    try {
+        let _ = review_plan(snapshot, ["first"], [])?;
+        fail("incomplete source graph accepted");
+    } catch {
+        AnalysisError(.Incomplete(.Partial)) => {},
+        _ => fail("unexpected incomplete plan error"),
+    }
+}

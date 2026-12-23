@@ -1,0 +1,109 @@
+// Help labels and prose are ASCII. Wrapping leaves command spellings intact.
+class HelpPage {
+    text: String,
+    width: usize,
+
+    const fn new(title: str, width: usize) -> HelpPage {
+        var page = HelpPage {
+            width: width,
+            ...
+        };
+        page.words(title, 0, 0);
+        return page;
+    }
+
+    private const fn spaces(&self, count: usize) {
+        for _ in 0..count {
+            self.text.push(' ');
+        }
+    }
+
+    private const fn words(&self, text: str, start: usize, indent: usize) {
+        var column = start;
+        var next = 0usize;
+        while next < text.byte_length() {
+            while next < text.byte_length() && text.bytes[next] == 32 {
+                next += 1;
+            }
+            let first = next;
+            while next < text.byte_length() && text.bytes[next] != 32 {
+                next += 1;
+            }
+            if first == next => break;
+            if first != 0 {
+                if column + 1 + next - first > self.width {
+                    self.text.push('\n');
+                    self.spaces(indent);
+                    column = indent;
+                } else {
+                    self.text.push(' ');
+                    column += 1;
+                }
+            }
+            self.text.append(str::from_utf8_unchecked(text.bytes.slice(first, next)));
+            column += next - first;
+        }
+        self.text.push('\n');
+    }
+
+    const fn section(&self, title: str) {
+        self.text.append_format(f"\n{title}\n");
+    }
+
+    const fn usage(&self, forms: [str]) {
+        self.section("Usage");
+        for form in forms {
+            self.spaces(2);
+            self.words(form, 2, 6);
+        }
+    }
+
+    const fn prose(&self, text: str) {
+        self.text.push('\n');
+        self.words(text, 0, 0);
+    }
+
+    const fn row(&self, label: str, description: str, longest: usize) {
+        let column = longest + 4;
+        if label.byte_length() > longest || column + 26 > self.width || longest > self.width / 2 {
+            self.spaces(2);
+            self.words(label, 2, 6);
+            self.spaces(4);
+            self.words(description, 4, 4);
+        } else {
+            self.text.append_format(f"  {label}");
+            self.spaces(column - 2 - label.byte_length());
+            self.words(description, column, column);
+        }
+    }
+
+    const fn table(&self, title: str, rows: [(String, String)]) {
+        self.section(title);
+        var longest = 0usize;
+        for row in rows {
+            if row.0.byte_length() > longest => longest = row.0.byte_length();
+        }
+        for row in rows {
+            self.row(row.0, row.1, longest);
+        }
+    }
+
+    const fn finish(&&self) -> String => (&&self).text;
+}
+
+test "Help: descriptions align and reflow at the target width" {
+    let rows: [(String, String); 2] = [("-o", "Write output."), ("--verbose", "Show more.")];
+    var wide = HelpPage::new("Example", 80);
+    wide.table("Options", rows);
+    check(
+        wide.finish() == "Example\n\nOptions\n  -o         Write output.\n  --verbose  Show more.\n"
+    );
+    var extra = HelpPage::new("Example", 80);
+    extra.row("--verbose", "Show more.", 2);
+    check(extra.finish() == "Example\n  --verbose\n    Show more.\n");
+    var narrow = HelpPage::new("Example", 32);
+    narrow.table("Options", rows);
+    check(
+        narrow.finish() == "Example\n\nOptions\n  -o\n    Write output.\n  --verbose\n    Show more.\n"
+    );
+}

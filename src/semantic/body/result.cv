@@ -1,0 +1,168 @@
+import .context using { BodyInput, FunctionResult }
+import frontend.parsing.tree using { BranchBody, ExprID, Expression, Function, Statement }
+import semantic.constant.request using call_instance;
+import semantic.failure.graph using read_terms;
+import semantic.program.model using { CallableID, ConstructionRequest, StaticRootID }
+import semantic.type.display using type_mismatch;
+import semantic.type.forms using { FailureRef, TypeRef }
+import semantic.type.query using {
+    TypeModel,
+    field_type,
+    nominal_arguments,
+    operation_failures,
+    prove_same_type,
+    shape
+}
+import source.text using { CompileError, Span, compile_error }
+
+private const fn control_returns(expressions: [Expression], id: ExprID) -> bool {
+    match expressions[id.index].kind {
+        .If(form) => {
+            for branch in form.branches {
+                if branch_returns(expressions, branch.body) => return true;
+            }
+            match form.otherwise {
+                .None => {},
+                .Value(branch) => return branch_returns(expressions, branch),
+            }
+        },
+        .Match(form) => {
+            for arm in form.arms {
+                if branch_returns(expressions, arm.body) => return true;
+            }
+        },
+        .Try(form) => {
+            if branch_returns(expressions, form.body) => return true;
+            for arm in form.arms {
+                if branch_returns(expressions, arm.body) => return true;
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+private const fn branch_returns(expressions: [Expression], branch: BranchBody) -> bool {
+    if body_returns(expressions, branch.statements) => return true;
+    if branch.braced {
+        match branch.tail {
+            .None => {},
+            .Value(tail) => return control_returns(expressions, tail),
+        }
+    }
+    return false;
+}
+
+private const fn body_returns(expressions: [Expression], statements: [Statement]) -> bool {
+    for statement in statements {
+        match statement.kind {
+            .Return(_) => return true,
+            .Control(id) => {
+                if control_returns(expressions, id) => return true;
+            },
+            .For(loop) => {
+                if body_returns(expressions, loop.body) => return true;
+            },
+            .CFor(loop) => {
+                if body_returns(expressions, loop.body) => return true;
+            },
+            .While(_, body) => {
+                if body_returns(expressions, body) => return true;
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// A body without value-return syntax already has a unit result. Calls in
+// those bodies do not introduce a result-type dependency.
+const fn needs_result_inference(function: Function, expressions: [Expression]) -> bool {
+    match function.result {
+        .Explicit(_) => return false,
+        .Inferred => {},
+    }
+    return match function.body {
+        .Native(_) => false,
+        .Source(body) => body_returns(expressions, body),
+    };
+}
+
+private const fn require_result_failures(
+    model: TypeModel,
+    failures: FailureRef
+) throw ConstructionRequest {
+    for term in read_terms(model.forms, model.callables, [failures], .Closed, model.inputs) {
+        match term.atom {
+            .Callable(callable) => throw .Contract(callable, .Failures),
+            .Type(_) | .Parameter(_) => {},
+        }
+    }
+}
+
+private const fn require_result_type(model: TypeModel, value: TypeRef) throw ConstructionRequest {
+    match shape(model, value) {
+        .Pointer(child, _) | .Slice(child) | .Range(child) | .Vector(child) | .Array(child, _) =>
+            require_result_type(model, child)?,
+        .Tuple(count) => {
+            for index in 0..count {
+                require_result_type(model, field_type(model, value, index))?;
+            }
+        },
+        .Record(_, _, _) | .Enum(_) => {
+            for argument in nominal_arguments(model, value) {
+                match argument {
+                    .Type(type) => require_result_type(model, type)?,
+                    .Failures(failures) => require_result_failures(model, failures)?,
+                }
+            }
+        },
+        .Operation(success) => {
+            require_result_type(model, success)?;
+            require_result_failures(model, operation_failures(model, value)?)?;
+        },
+        _ => {},
+    }
+}
+
+const fn record_return_type(
+    model: TypeModel,
+    &result: FunctionResult,
+    value_type: TypeRef,
+    span: Span
+) throw CompileError + ConstructionRequest {
+    match result {
+        .Declared | .Instance => {},
+        .Inferred(.Infer) => { result = .Inferred(.Type(value_type)); },
+        .Inferred(.Type(expected)) => {
+            match prove_same_type(model, expected, value_type) {
+                .Yes => {},
+                .No => throw type_mismatch(span, model, expected, value_type),
+                .Pending => {
+                    require_result_type(model, expected)?;
+                    require_result_type(model, value_type)?;
+                    throw compile_error(
+                        span,
+                        "inferred return types must agree; specify a result type"
+                    );
+                },
+            }
+        },
+    }
+}
+
+// A call and a function view must observe the same completed instance.
+const fn selected_result(
+    input: BodyInput,
+    callable: CallableID,
+    &&roots: Vector<StaticRootID>
+) -> TypeRef throw ConstructionRequest {
+    let id = call_instance(input, callable, roots)?;
+    match input.catalog.functions[id.index].instance_result {
+        .Found(type) => return .Concrete(type),
+        .Missing => throw .Instance({
+            callable: callable,
+            arguments: &&roots
+        }),
+    }
+}

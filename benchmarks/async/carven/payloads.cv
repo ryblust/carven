@@ -1,0 +1,52 @@
+import std::async using { cancel_point, when_all, yield_once }
+
+private const text = "An owned string that exceeds the small-string buffer and survives suspension.";
+
+private fn scalar() -> u64 => text.byte_length() as u64;
+private fn string_value() -> String => String::from_str(text);
+
+private fn vector_value() -> Vector<String> {
+    var result = Vector<String>::with_capacity(2);
+    result.push(string_value());
+    result.push(string_value());
+    return result;
+}
+
+private fn weight<T>(value: T) -> u64 {
+    const if value is u64 {
+        return value;
+    } else if value is String {
+        return value.byte_length() as u64;
+    } else {
+        return (value[0].byte_length() + value[1].byte_length()) as u64;
+    }
+}
+
+private async fn part<T>(&stage: u32, const slow: bool, &&value: T) -> T {
+    stage = 1;
+    const if slow {
+        await yield_once();
+        await cancel_point();
+    }
+    stage = 2;
+    return value;
+}
+
+private async fn joined<T>(&stage: u32, &&first_value: T, &&second_value: T) -> u64 {
+    var first = 0u32;
+    let (left, right) = await when_all(
+        part<T>(&first, false, &&first_value),
+        part<T>(&stage, true, &&second_value)
+    );
+    return weight(left) + weight(right);
+}
+
+private export(cpp) async fn scalar_join(&stage: u32) -> u64 =>
+    await joined<u64>(&stage, scalar(), scalar());
+
+private export(cpp) async fn string_join(&stage: u32) -> u64 =>
+    await joined<String>(&stage, string_value(), string_value());
+
+private export(cpp) async fn vector_join(&stage: u32) -> u64 =>
+    await joined<Vector<String>>(&stage, vector_value(), vector_value());
+

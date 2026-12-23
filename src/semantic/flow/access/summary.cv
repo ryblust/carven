@@ -1,0 +1,159 @@
+import semantic.program.access using {
+    ConflictSet,
+    InputView,
+    MutationKind,
+    input_view,
+    own_input,
+    MutationEffect,
+    ReturnedBorrow,
+    WriteBorrowEffect,
+    path_contains,
+    same_path,
+}
+import semantic.program.model using CallableContract;
+import semantic.type.forms using { FailureRef, TypeRef }
+
+enum AccessChange {
+    None,
+    CallEffects(usize, bool),
+    Body,
+}
+
+struct AccessSummary {
+    mutations: Vector<MutationEffect>,
+    writes: Vector<WriteBorrowEffect>,
+    returned_borrows: Vector<ReturnedBorrow>,
+    conflicts: ConflictSet,
+    stable_reads: Vector<bool>,
+}
+
+private const fn input_contains(ancestor: InputView, descendant: InputView) -> bool =>
+    ancestor.parameter == descendant.parameter
+    && ancestor.kind == descendant.kind
+    && path_contains(ancestor.path, descendant.path);
+
+// These rows map subtrees. An identity row does not subsume a permutation of
+// two fields, even when both paths have an empty common prefix.
+private const fn same_returned_borrow(left: ReturnedBorrow, right: ReturnedBorrow) -> bool =>
+    left.mapping == right.mapping
+    && left.retention == right.retention
+    && same_path(left.destination, right.destination)
+    && left.source.parameter == right.source.parameter
+    && left.source.kind == right.source.kind
+    && same_path(left.source.path, right.source.path);
+
+const fn merge_returned_borrows(
+    &borrows: Vector<ReturnedBorrow>,
+    incoming: [ReturnedBorrow]
+) -> bool {
+    var changed = false;
+    for source in incoming {
+        var found = false;
+        for prior in borrows {
+            if same_returned_borrow(prior, source) => found = true;
+        }
+        if found => continue;
+        borrows.push(source);
+        changed = true;
+    }
+    return changed;
+}
+
+const fn merge_mutation(
+    &mutations: Vector<MutationEffect>,
+    target: InputView,
+    kind: MutationKind
+) -> bool {
+    for prior in mutations {
+        if (prior.kind == .Structural || kind == .Content)
+            && input_contains(input_view(prior.target), target) =>
+            return false;
+    }
+    let added = MutationEffect {
+        target: own_input(target),
+        kind: kind
+    };
+    var index = 0usize;
+    while index < mutations.length() {
+        let prior = addressof(mutations[index]);
+        if (kind == .Structural || prior->kind == .Content)
+            && input_contains(input_view(added.target), input_view(prior->target))
+        {
+            mutations.remove(index);
+        } else {
+            index += 1;
+        }
+    }
+    mutations.push(&&added);
+    return true;
+}
+
+private const fn merge_mutations(
+    &mutations: Vector<MutationEffect>,
+    incoming: [MutationEffect]
+) -> bool {
+    var changed = false;
+    for source in incoming {
+        if merge_mutation(&mutations, input_view(source.target), source.kind) => changed = true;
+    }
+    return changed;
+}
+
+private const fn write_contains(
+    ancestor: WriteBorrowEffect,
+    descendant: WriteBorrowEffect
+) -> bool =>
+    ancestor.retention == descendant.retention
+    && input_contains(input_view(ancestor.target), input_view(descendant.target))
+    && input_contains(input_view(ancestor.source), input_view(descendant.source));
+
+const fn merge_writes(&writes: Vector<WriteBorrowEffect>, incoming: [WriteBorrowEffect]) -> bool {
+    var changed = false;
+    for source in incoming {
+        var covered = false;
+        for prior in writes {
+            if write_contains(prior, source) => covered = true;
+        }
+        if covered => continue;
+        var index = 0usize;
+        while index < writes.length() {
+            if write_contains(source, writes[index]) {
+                writes.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        writes.push(source);
+        changed = true;
+    }
+    return changed;
+}
+
+// Each projection grows independently. Only mutation and conflict changes
+// can be replayed against previously observed call sites.
+const fn merge_access(
+    &contract: CallableContract<TypeRef, FailureRef>,
+    &&summary: AccessSummary
+) -> AccessChange {
+    let mutations = merge_mutations(&contract.mutations, summary.mutations);
+    let writes = merge_writes(&contract.writes, summary.writes);
+    let returned = merge_returned_borrows(&contract.returned_borrows, summary.returned_borrows);
+    var stable = false;
+    for index in 0..summary.stable_reads.length() {
+        if !summary.stable_reads[index] => continue;
+        while contract.stable_reads.length() <= index {
+            contract.stable_reads.push(false);
+        }
+        if !contract.stable_reads[index] {
+            contract.stable_reads[index] = true;
+            stable = true;
+        }
+    }
+    let prefix = contract.conflicts.merge((&&summary).conflicts);
+    if writes || returned || stable => return .Body;
+    if !mutations && prefix == contract.conflicts.view().checks.length() => return .None;
+    // A synchronous store can change the origins between mutation and
+    // conflict checks. The pre-call observation cannot stand for both.
+    if !contract.asynchronous && !contract.writes.is_empty() => return .Body;
+    return .CallEffects(prefix, mutations);
+}

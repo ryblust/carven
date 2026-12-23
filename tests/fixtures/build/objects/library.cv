@@ -1,0 +1,20 @@
+import "native.hpp" using probe;
+import .numbers using identity as scalar_identity;
+import .peer using borrowed;
+import .shared using { choose, window }
+
+private export(cpp) fn identity(value: i32) -> i32 {
+    let alias = borrowed();
+    assert(addressof(window[0]) == addressof(alias[0]));
+    return choose(scalar_identity(value));
+}
+
+test "authored initializer order and presence" {
+    assert(identity(42) == 42);
+    assert(choose("test-only") == "test-only");
+    assert(probe::order() as i32 == 1234);
+    assert(probe::branch() as i32 == 7);
+    assert(probe::alias_value() as i32 == 9);
+    assert(probe::asm_value() as i32 == 66);
+    println("inline: 1234 / 7 / B");
+}

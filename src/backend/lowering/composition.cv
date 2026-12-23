@@ -1,0 +1,118 @@
+import .admit using { SourceBodyView, source_view }
+import .leaf using await_operation;
+import semantic.callable.contracts using function_contract;
+import semantic.program.model using { CheckedExpression, CheckedProgramView, ValueID }
+import semantic.type.canonical using { TypeID, integer_info }
+
+private const fn plain(program: CheckedProgramView, type: TypeID) -> bool =>
+    match program.types[type.index].kind {
+        .Builtin(kind) =>
+            integer_info(kind).width != 0
+            || kind == .Bool
+            || kind == .F32
+            || kind == .F64
+            || kind == .Void,
+        _ => false,
+    };
+
+// A completed frame can stay in the batch until the other children finish.
+// Admit only activations whose storage and cleanup are unobservable.
+private const fn batch_body(program: CheckedProgramView, body: SourceBodyView) -> bool {
+    for binding in body.bindings {
+        if !plain(program, binding.value_type) => return false;
+    }
+    for expression in body.expressions {
+        if !expression.temporary_backings.is_empty() || !expression.pending.is_empty() =>
+            return false;
+        match expression.kind {
+            .Call(.Instance(target), args) if args.is_empty() => {
+                match program.functions[target.index].body {
+                    .Provided(.YieldOnce | .Checkpoint | .CancelPoint | .CancelRequested) => {},
+                    _ => return false,
+                }
+            },
+            .Take(_) => {},
+            .Await(_)
+                | .Default
+                | .Integer(_)
+                | .Floating(_)
+                | .Boolean(_)
+                | .Local(_)
+                | .Constant(_)
+                | .Unary(_, _)
+                | .Binary(_, _, _)
+                | .Control(_)
+                | .Cast(_, _) if plain(program, expression.value_type) => {},
+            _ => return false,
+        }
+    }
+    for control in body.controls {
+        match control.kind {
+            .If(_, _) | .Region(_) => {},
+            _ => return false,
+        }
+    }
+    for region in body.regions {
+        for statement in region.statements {
+            match statement.kind {
+                .Bind(_, _)
+                    | .Assign(_, _, _)
+                    | .Return(_)
+                    | .ReturnVoid
+                    | .Expression(_)
+                    | .Control(_) => {},
+                _ => return false,
+            }
+        }
+    }
+    return true;
+}
+
+private const fn batch_operand(
+    program: CheckedProgramView,
+    source: usize,
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    id: ValueID
+) -> bool {
+    let value = await_operation(expressions, id);
+    match expressions[value.index].kind {
+        .Call(.Instance(target), _) => {
+            let function = addressof(program.functions[target.index]);
+            match function->body {
+                .Source(body) => {
+                    let definition = program.callables[function->callable.index].definition;
+                    match program.declarations[definition.index].origin {
+                        .Source(origin) if origin.source == source => {},
+                        _ => return false,
+                    }
+                    let signature = function_contract(program.callables, *function);
+                    if !signature.asynchronous
+                        || !signature.failures.is_empty()
+                        || !plain(program, signature.result) =>
+                        return false;
+                    for parameter in signature.parameters {
+                        if parameter.access != .Read
+                            || parameter.stage != .Runtime
+                            || !plain(program, parameter.value_type) =>
+                            return false;
+                    }
+                    return batch_body(program, source_view(body));
+                },
+                _ => return false,
+            }
+        },
+        _ => return false,
+    }
+}
+
+const fn batch_inputs(
+    program: CheckedProgramView,
+    source: usize,
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    inputs: [ValueID]
+) -> bool {
+    for input in inputs {
+        if !batch_operand(program, source, expressions, input) => return false;
+    }
+    return !inputs.is_empty();
+}

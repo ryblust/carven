@@ -1,0 +1,143 @@
+import std::core using NumberParseError;
+import std::fs using { FileError, canonical }
+import std::utf using { split_once_char, starts_with }
+
+const all_cases: [str] = [
+    "direct_named",
+    "known_named",
+    "known_view",
+    "direct_closure",
+    "erased_named",
+    "erased_closure"
+];
+
+const usage = "usage: carven interpret callable/compare.cv -- LABEL=BINARY... [--rounds N] [--minimum-ms N] [--seed N] [--output FILE] [--cases CASE...]";
+
+struct ComparisonError {
+    message: String,
+}
+
+struct Program {
+    label: String,
+    path: String,
+}
+
+struct Options {
+    rounds: usize,
+    minimum_ms: u64,
+    seed: u64,
+    output: String,
+    cases: Vector<String>,
+    programs: Vector<Program>,
+    cpp: usize,
+}
+
+private fn integer(name: str, value: str) -> u64 throw ComparisonError =>
+    try {
+        u64::parse(value)?
+    } catch {
+        NumberParseError(_) => throw ComparisonError { message: f"{name} requires a u64" },
+    };
+
+private fn check_case(name: str) throw ComparisonError {
+    if all_cases.contains(name) => return;
+    throw ComparisonError { message: f"unknown callable case '{name}'" };
+}
+
+private fn add_program(
+    &programs: Vector<Program>,
+    &cpp: usize,
+    argument: str
+) throw ComparisonError + FileError {
+    let binding = split_once_char(argument, '=');
+    if binding.before.is_empty() || binding.after.is_empty() =>
+        throw ComparisonError { message: f"expected LABEL=BINARY, got '{argument}'" };
+    for program in programs {
+        if program.label == binding.before =>
+            throw ComparisonError { message: f"repeated program label '{binding.before}'" };
+    }
+    if binding.before == "cpp" => cpp = programs.length();
+    programs.push({
+        label: binding.before,
+        path: canonical(binding.after)?
+    });
+}
+
+fn parse(args: [String]) -> Options throw ComparisonError + FileError {
+    var result = Options {
+        rounds: 15,
+        minimum_ms: 30,
+        seed: 1729,
+        output: "build/measurements/callable/comparison.json",
+        cpp: ~0usize,
+        ...
+    };
+    var index = 0usize;
+    var positional = false;
+    while index < args.length() {
+        let argument = args[index].as_str();
+        index += 1;
+        if positional || !starts_with(argument, "-") {
+            add_program(&result.programs, &result.cpp, argument)?;
+            continue;
+        }
+        if argument == "--" {
+            positional = true;
+            continue;
+        }
+
+        let option = split_once_char(argument, '=');
+        let name = option.before;
+        if name == "--cases" {
+            result.cases = [];
+            if option.found {
+                check_case(option.after)?;
+                result.cases.push(option.after);
+            } else {
+                while index < args.length() && !starts_with(args[index], "-") {
+                    check_case(args[index])?;
+                    result.cases.push(args[index]);
+                    index += 1;
+                }
+            }
+            if result.cases.is_empty() =>
+                throw ComparisonError { message: "--cases requires one or more case names" };
+            continue;
+        }
+
+        if name != "--rounds" && name != "--minimum-ms" && name != "--seed" && name != "--output" =>
+            throw ComparisonError { message: f"unknown option '{name}'" };
+        let value: str = if option.found {
+            option.after
+        } else {
+            if index == args.length() || starts_with(args[index], "--") =>
+                throw ComparisonError { message: f"{name} requires a value" };
+            index += 1;
+            args[index - 1].as_str()
+        };
+        match name {
+            "--rounds" => {
+                let rounds = integer(name, value)?;
+                if rounds == 0 || rounds > (~0usize) as u64 =>
+                    throw ComparisonError { message: "--rounds must be positive and fit in usize" };
+                result.rounds = rounds as usize;
+            },
+            "--minimum-ms" => {
+                let milliseconds = integer(name, value)?;
+                if milliseconds == 0 =>
+                    throw ComparisonError { message: "--minimum-ms must be positive" };
+                result.minimum_ms = milliseconds;
+            },
+            "--seed" => { result.seed = integer(name, value)?; },
+            _ => { result.output = value; },
+        }
+    }
+    if result.cpp == ~0usize =>
+        throw ComparisonError { message: "include cpp=BINARY as the common calibration baseline" };
+    if result.cases.is_empty() {
+        for name in all_cases {
+            result.cases.push(name);
+        }
+    }
+    return result;
+}

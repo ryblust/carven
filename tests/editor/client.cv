@@ -1,0 +1,134 @@
+import tools.lsp.protocol using { Outbox, PositionCursor, ProtocolError, position_json }
+import tools.lsp.worker using WorkerError;
+import tools.workspace.frame using FrameError;
+import std::fs using FileError;
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::process using { Process, ProcessError }
+import std::time using TimeRangeError;
+import std::utf using { UTF8Error, find }
+
+enum ProbeFailure {
+    Usage,
+    Timeout,
+    Process(ProcessError),
+    File(FileError),
+    Protocol(ProtocolError),
+    Frame(FrameError),
+    JSON(JSONParseError),
+    Value(JSONValueError),
+    Worker(WorkerError),
+    UTF8(UTF8Error),
+    Time(TimeRangeError),
+    Mismatch(String),
+}
+
+enum ProbeResult {
+    Complete,
+    Failed(ProbeFailure)
+}
+
+const fn expect(condition: bool, message: str) throw ProbeFailure {
+    if !condition => throw .Mismatch(message);
+}
+
+private const fn fixture_offset(
+    source: str,
+    needle: str,
+    advance: usize
+) -> usize throw ProbeFailure =>
+    match find(source, needle) {
+        .Found(offset) => offset + advance,
+        .Missing => throw .Mismatch(
+            "the protocol fixture must contain its queried declaration or use"
+        ),
+    };
+
+fn locate(
+    source: str,
+    needle: str,
+    advance: usize
+) -> JSONValue throw ProtocolError + JSONValueError + ProbeFailure {
+    var cursor = PositionCursor::new();
+    return position_json(cursor.seek(source, fixture_offset(source, needle, advance)?)?)?;
+}
+
+fn symbol_range(
+    source: str,
+    needle: str,
+    advance: usize,
+    length: usize
+) -> JSONValue throw ProtocolError + JSONValueError + ProbeFailure {
+    let start = fixture_offset(source, needle, advance)?;
+    var cursor = PositionCursor::new();
+    var value = JSONValue::object();
+    value.set("start", position_json(cursor.seek(source, start)?)?)?;
+    value.set("end", position_json(cursor.seek(source, start + length)?)?)?;
+    return value;
+}
+
+const fn message(method: str, &&params: JSONValue, id: i64) -> JSONValue throw JSONValueError {
+    var value = JSONValue::object();
+    value.set("jsonrpc", JSONValue::string("2.0"))?;
+    value.set("method", JSONValue::string(method))?;
+    value.set("params", &&params)?;
+    if id != 0 => value.set("id", JSONValue::integer(id))?;
+    return value;
+}
+
+const fn at(uri: str, point: JSONValue) -> JSONValue throw JSONValueError {
+    var document = JSONValue::object();
+    document.set("uri", JSONValue::string(uri))?;
+    var params = JSONValue::object();
+    params.set("textDocument", &&document)?;
+    let selected = point;
+    params.set("position", &&selected)?;
+    return params;
+}
+
+const fn document(uri: str, version: i64) -> JSONValue throw JSONValueError {
+    var value = JSONValue::object();
+    value.set("uri", JSONValue::string(uri))?;
+    value.set("version", JSONValue::integer(version))?;
+    return value;
+}
+
+const fn open_document(uri: str, source: str, version: i64) -> JSONValue throw JSONValueError {
+    var opened = document(uri, version)?;
+    opened.set("languageId", JSONValue::string("carven"))?;
+    opened.set("text", JSONValue::string(source))?;
+    var params = JSONValue::object();
+    params.set("textDocument", &&opened)?;
+    return message("textDocument/didOpen", &&params, 0)?;
+}
+
+const fn edit(uri: str, source: str, version: i64) -> JSONValue throw JSONValueError {
+    var changed = JSONValue::object();
+    changed.set("text", JSONValue::string(source))?;
+    var edits = JSONValue::array();
+    edits.push(&&changed)?;
+    var params = JSONValue::object();
+    params.set("textDocument", document(uri, version)?)?;
+    params.set("contentChanges", &&edits)?;
+    return message("textDocument/didChange", &&params, 0)?;
+}
+
+const fn cancel_request(id: i64) -> JSONValue throw JSONValueError {
+    var params = JSONValue::object();
+    params.set("id", JSONValue::integer(id))?;
+    return message("$/cancelRequest", &&params, 0)?;
+}
+
+async fn send_messages(
+    process: Process,
+    &&values: Vector<JSONValue>
+) throw JSONValueError + ProcessError {
+    var outbox = Outbox::new();
+    for value in values {
+        outbox.send(value)?;
+    }
+    var bytes: Vector<u8> = [];
+    for frame in outbox.drain() {
+        bytes.append(frame);
+    }
+    await process.write_all(&&bytes)?;
+}

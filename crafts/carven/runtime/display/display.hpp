@@ -2,11 +2,17 @@
 
 #include <carven/runtime/display/text.hpp>
 #include <carven/runtime/format/format.hpp>
+#include <carven/runtime/format/real.hpp>
+#include <carven/runtime/text/scalar.hpp>
 #include <carven/runtime/value/stateless.hpp>
 
+#include <charconv>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
+#include <exception>
 #include <functional>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -42,18 +48,32 @@ public:
                 quoted(value, false);
             }
         } else if constexpr (std::is_same_v<T, char32_t>) {
-            quoted(carven::runtime::format_argument(value).as_str(), true);
+            const auto encoded = encode_valid_utf8(value);
+            quoted(std::string_view(encoded.bytes.data(), encoded.width), true);
+        } else if constexpr (std::is_same_v<std::remove_cv_t<T>, bool>) {
+            text(value ? "true" : "false");
+        } else if constexpr (std::is_same_v<std::remove_cv_t<T>, char>) {
+            const auto byte = static_cast<char>(value);
+            text(std::string_view(&byte, 1));
         } else if constexpr (std::is_same_v<T, char8_t>
                              || std::is_same_v<T, char16_t>
                              || std::is_same_v<T, wchar_t>) {
-            text(std::format("{}", +value));
+            integer(+value);
+        } else if constexpr (std::is_integral_v<T>
+                             && std::numeric_limits<T>::digits <= 64) {
+            integer(value);
+        } else if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>) {
+            detail::write_shortest_real(value, [this](std::string_view spelling) noexcept {
+                text(spelling);
+            });
         } else if constexpr (std::is_arithmetic_v<T>) {
+            // Retain the library's conversion for long double and extended numbers.
             text(std::format("{}", carven::runtime::format_argument(value)));
         } else if constexpr (std::is_pointer_v<T> && std::is_convertible_v<T, const void*>) {
             if (value == nullptr) {
                 text("nullptr");
             } else {
-                text(std::format("{}", static_cast<const void*>(value)));
+                pointer(static_cast<const void*>(value));
             }
         } else {
             text("<opaque>");
@@ -114,6 +134,30 @@ public:
     auto line(std::size_t depth) noexcept -> void { buffer.line(depth); }
 
 private:
+    auto number(const char* begin, std::to_chars_result converted) noexcept -> void {
+        if (converted.ec != std::errc()) {
+            std::terminate();
+        }
+        text(std::string_view(begin, converted.ptr));
+    }
+
+    template<typename Integer>
+    auto integer(Integer value) noexcept -> void {
+        char buffer[std::numeric_limits<Integer>::digits10 + 3];
+        number(buffer, std::to_chars(buffer, buffer + sizeof(buffer), value));
+    }
+
+    auto pointer(const void* value) noexcept -> void {
+        constexpr auto digits = std::numeric_limits<std::uintptr_t>::digits;
+        char buffer[2 + (digits + 3) / 4];
+        buffer[0] = '0';
+        buffer[1] = 'x';
+        number(
+            buffer,
+            std::to_chars(buffer + 2, buffer + sizeof(buffer), reinterpret_cast<std::uintptr_t>(value), 16)
+        );
+    }
+
     static constexpr auto depth_limit = std::size_t {8};
     static constexpr auto element_limit = std::size_t {64};
 

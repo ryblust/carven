@@ -1,0 +1,24 @@
+private fn pair_plain(&&text: String, &&items: Vector<i32>) -> (String, Vector<i32>) =>
+    (&&text, &&items);
+
+private fn pair_matched(&&text: String, &&items: Vector<i32>) -> (String, Vector<i32>) {
+    match items.length() {
+        _ => {},
+    }
+    return (&&text, &&items);
+}
+
+private fn main() {
+    let message = "this long string must retain its storage through the tuple";
+    for matched in [false, true] {
+        let text: String = message;
+        let items: Vector<i32> = [11, 22, 33];
+        let (stored, values) = if matched { pair_matched(&&text, &&items) }
+        else { pair_plain(&&text, &&items) };
+        assert(stored == message && values.length() == 3 && values[2] == 33);
+    }
+    let owner: String = message;
+    let (count, (stored, tail)) = (message.byte_length(), (&&owner, 17i32));
+    assert(stored == message && count == stored.byte_length() && tail == 17);
+    println("tuple transfer verified");
+}

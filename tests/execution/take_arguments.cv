@@ -1,0 +1,108 @@
+import compilation.analysis using check_source;
+import compilation.report using CompilationFailure;
+import evaluation.native.model using limited_input;
+import tests.support.analysis using source_diagnostic;
+import tests.support.execution using interpret;
+import std::utf using contains;
+
+test "Take arguments: checked calls consume fresh expressions once" {
+    let source = r"""
+        struct Box { value: String }
+        struct Fault {}
+
+        const fn own(&&value: String) -> String => value;
+        const fn own_box(&&value: Box) -> Box => value;
+        const fn relay<T>(&&value: T) -> T => value;
+        const fn fresh(text: str) -> String => text;
+        const fn counted(&calls: i32) -> String {
+            calls += 1;
+            return fresh("direct");
+        }
+        const fn fallible(ok: bool) -> String throw Fault {
+            if ok => return "propagated";
+            throw Fault {};
+        }
+        const async fn later(&&value: String) -> String => value;
+        const message = own(fresh("static"));
+
+        const async fn main() {
+            let n = 1;
+            let total = relay(&&n + 2 * 3);
+            assert(total == 7 && n == 1);
+            var calls = 0;
+            let box = own_box({ value: "aggregate" });
+            let named = fresh("named");
+            let indirect: fn(&&String) -> String = own;
+            println(own((counted(&calls))), calls, message, box.value);
+            println(relay(fresh("generic")), relay<String>(fresh("specialized")));
+            println(indirect(fresh("indirect")), own(&&named), own(&&fresh("explicit")));
+            println(own((Box { value: "projected" }).value));
+            try {
+                println(own(fallible(true)?));
+                own(fallible(false)?);
+            } catch {
+                Fault(_) => println("caught"),
+            }
+            println(await later(fresh("async")));
+        }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(10000, .Empty))?;
+        check(
+            output.text(.Standard) ==
+            "direct 1 static aggregate\ngeneric specialized\nindirect named explicit\nprojected\npropagated\ncaught\nasync\n"
+        );
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Take arguments: delegated C++ results still require explicit access" {
+    let source = r"""
+        fn own(&&value: String) -> String => value;
+        fn main() { own(::native::factory()); }
+        """;
+    try {
+        check_source(source.bytes, limited_input(100000, .Empty))?;
+        fail("an unmarked delegated C++ argument was accepted");
+    } catch {
+        CompilationFailure(failure) => check(
+            contains(
+                source_diagnostic(failure).message,
+                "delegated C++ expression requires explicit &&"
+            )
+        ),
+    }
+}
+
+test "Take arguments: existing places require the ownership marker" {
+    let marker = "taking an existing place requires explicit &&";
+    let owner = "Take requires a complete source owner";
+    for (body, expected) in [
+        ("let owned: String = \"owned\"; own(owned);", marker),
+        ("var owned: String = \"owned\"; own((owned));", marker),
+        ("let box = Box { value: \"field\" }; own(box.value);", owner),
+        ("let items: [String; 1] = [\"item\"]; own(items[0]);", owner),
+        ("let borrowed: str = \"view\"; own(borrowed);", marker),
+        ("own(saved);", owner),
+        ("let owned: String = \"owned\"; relay(owned);", marker),
+        ("let owned: String = \"owned\"; let f: fn(&&String) -> String = own; f(owned);", marker),
+    ] {
+        let source = f"""
+            struct Box {{ value: String }}
+            const saved: String = "frozen";
+            fn own(&&value: String) -> String => value;
+            fn relay<T>(&&value: T) -> T => value;
+            fn main() {{ {body} }}
+            """;
+        try {
+            check_source(source.bytes, limited_input(100000, .Empty))?;
+            fail(f"an unmarked source place was accepted: {body}");
+        } catch {
+            CompilationFailure(failure) => {
+                let message = source_diagnostic(failure).message;
+                if !contains(message, expected) => fail(f"unexpected error for {body}: {message}");
+            },
+        }
+    }
+}

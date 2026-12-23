@@ -1,0 +1,4 @@
+import .model using Box;
+import std::meta using { FieldInfo, meta }
+
+const fn fields<T>() -> [FieldInfo<Box<T>>] => meta<Box<T>>().fields;

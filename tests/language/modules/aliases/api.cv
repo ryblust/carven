@@ -1,5 +1,0 @@
-struct Value {
-    number: i32
-}
-
-const fn number() -> i32 => 7;

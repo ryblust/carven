@@ -1,0 +1,267 @@
+import .context using BodyView;
+import .display using display_dependencies;
+import .literal using text_view;
+import .output using BodyOutput;
+import .spelling using {
+    binary_symbol,
+    continuation_depth,
+    finish_stage,
+    integer_operation,
+    is_integer,
+    list_element,
+    stage_break
+}
+import .value using ValueEmitter;
+import backend.lowering.operand using { comparison_borrows, direct_binary, direct_equality_operand }
+import backend.target.name using display_name;
+import semantic.program.model using { CheckedProgramView, ValueID }
+import semantic.type.canonical using { BinaryOperation, TypeID, is_comparison }
+import source.text using Span;
+
+struct ConditionObservation {
+    writer: usize,
+    left: str,
+    right: str,
+}
+
+const fn write_observation_sources(&text: String, observation: ConditionObservation, depth: usize) {
+    list_element(&text, depth, 3);
+    text_view(&text, observation.left);
+    list_element(&text, depth, 4);
+    text_view(&text, observation.right);
+}
+
+private const fn binary_operand(
+    renderer: ValueEmitter,
+    &output: BodyOutput,
+    context: BodyView,
+    value: ValueID,
+    name: str,
+    native: bool,
+    borrowed: bool
+) {
+    if native => renderer.read_storage(&output, context, value);
+    else => output.text.append(if borrowed { "const auto& " } else { "const auto " });
+    output.text.append(name);
+    output.text.append(" = ");
+    if borrowed => renderer.place(&output, context, value);
+    else => renderer.snapshot(&output, context, value);
+    output.text.push(';');
+}
+
+private const fn binary_operands(
+    renderer: ValueEmitter,
+    program: CheckedProgramView,
+    &output: BodyOutput,
+    context: BodyView,
+    operation: BinaryOperation,
+    left: ValueID,
+    right: ValueID,
+    depth: usize
+) -> bool {
+    let comparison = is_comparison(operation);
+    let native_left = comparison && renderer.native_comparison_operand(context, left);
+    let native_right = comparison && renderer.native_comparison_operand(context, right);
+    let (borrow_left, borrow_right) = comparison_borrows(
+        program,
+        context.expressions,
+        context.bindings,
+        context.uses,
+        operation,
+        left,
+        right
+    );
+    let borrow = (borrow_left || borrow_right)
+        && !renderer.has_prepared(left)
+        && !renderer.has_prepared(right);
+    binary_operand(renderer, &output, context, left, "cv_l", native_left, borrow && borrow_left);
+    stage_break(&output.text, depth);
+    binary_operand(renderer, &output, context, right, "cv_r", native_right, borrow && borrow_right);
+    stage_break(&output.text, depth);
+    return native_left || native_right;
+}
+
+private const fn observed_operand(
+    renderer: ValueEmitter,
+    program: CheckedProgramView,
+    &output: BodyOutput,
+    context: BodyView,
+    value: ValueID,
+    binding: str
+) {
+    let type = context.expressions[value.index].value_type;
+    display_dependencies(program, type, &output.displays);
+    output.text.append("::carven::runtime::structural_display(");
+    if binding.is_empty() => renderer.value(&output, context, value);
+    else => output.text.append(binding);
+    output.text.append_format(f", ::carven::generated::{display_name(program, type)})");
+}
+
+const fn observed_comparison(
+    renderer: ValueEmitter,
+    program: CheckedProgramView,
+    &output: BodyOutput,
+    context: BodyView,
+    operation: BinaryOperation,
+    left: ValueID,
+    right: ValueID,
+    observation: ConditionObservation,
+    temporary: usize,
+    depth: usize,
+    native_scope: bool
+) {
+    // Release both operands before preparing the failure message. Native
+    // expressions can also observe the enclosing C++ function.
+    if native_scope => output.text.append_format(f"const bool t{temporary} = ([&]() -> bool {{");
+    else {
+        output.text.append_format(f"bool t{temporary};\n");
+        stage_break(&output.text, depth);
+        output.text.push('{');
+    }
+    let result: String = if native_scope { "cv_passed" } else { f"t{temporary}" };
+    let binding: str = if native_scope { "const bool cv_passed" } else { result.as_str() };
+    let scope = depth + 1;
+    stage_break(&output.text, scope);
+    let (left_binding, right_binding): (str, str) = match renderer.binary_comparison(
+        context,
+        operation,
+        left,
+        right
+    ) {
+        .Values => {
+            binary_operands(renderer, program, &output, context, operation, left, right, scope);
+            output.text.append_format(f"{binding} = static_cast<bool>(cv_l");
+            output.text.append(binary_symbol(operation));
+            output.text.append("cv_r);");
+            ("cv_l", "cv_r")
+        },
+        .Tag(subject, selected) => {
+            output.text.append("const auto& cv_subject = ");
+            renderer.read_input(&output, context, subject);
+            output.text.push(';');
+            stage_break(&output.text, scope);
+            output.text.append_format(f"{binding} = cv_subject.carven_data.index()");
+            output.text.append(binary_symbol(operation));
+            output.text.append_format(f"{selected}ULL;");
+            (
+                if left.index == subject.index { "cv_subject" } else { "" },
+                if right.index == subject.index { "cv_subject" } else { "" },
+            )
+        },
+    };
+    stage_break(&output.text, scope);
+    output.text.append_format(f"if (!{result}) ::carven::runtime::observe_operands(");
+    let arguments = scope + 1;
+    list_element(&output.text, arguments, 0);
+    output.text.append_format(f"cv_explanation{observation.writer}");
+    list_element(&output.text, arguments, 1);
+    observed_operand(renderer, program, &output, context, left, left_binding);
+    list_element(&output.text, arguments, 2);
+    observed_operand(renderer, program, &output, context, right, right_binding);
+    write_observation_sources(&output.text, observation, arguments);
+    stage_break(&output.text, scope);
+    output.text.append(");");
+    if native_scope {
+        stage_break(&output.text, scope);
+        output.text.append("return cv_passed;");
+    }
+    stage_break(&output.text, depth);
+    output.text.append(if native_scope { "}());\n" } else { "}\n" });
+}
+
+const fn emit_binary(
+    renderer: ValueEmitter,
+    program: CheckedProgramView,
+    &output: BodyOutput,
+    context: BodyView,
+    result_type: TypeID,
+    operation: BinaryOperation,
+    left: ValueID,
+    right: ValueID,
+    span: Span,
+    scope: usize
+) -> void {
+    if scope != 0 => stage_break(&output.text, scope);
+    match renderer.binary_comparison(context, operation, left, right) {
+        .Values => {},
+        .Tag(subject, selected) => {
+            if scope != 0 => output.text.append("return ");
+            output.text.append("([&]() -> bool { const auto cv_tag = (");
+            renderer.read_input(&output, context, subject);
+            output.text.append(").carven_data.index(); return cv_tag");
+            output.text.append(binary_symbol(operation));
+            output.text.append_format(f"{selected}ULL; }}())");
+            return;
+        },
+    }
+    if operation == .And
+        || operation == .Or
+        || ((operation == .Equal || operation == .NotEqual)
+            && !renderer.has_prepared(left)
+            && !renderer.has_prepared(right)
+            && direct_equality_operand(program.types, context.expressions, left)
+            && direct_equality_operand(program.types, context.expressions, right))
+    {
+        if scope != 0 => output.text.append("return ");
+        let start = output.text.byte_length();
+        output.text.append("(");
+        renderer.value(&output, context, left);
+        if (operation == .And || operation == .Or) && output.text.byte_length() - start > 96 {
+            let depth = continuation_depth(
+                str::from_utf8_unchecked(output.text.bytes.slice(0, start))
+            );
+            stage_break(&output.text, depth);
+            output.text.append(if operation == .And { "&& " } else { "|| " });
+        } else => output.text.append(binary_symbol(operation));
+        renderer.value(&output, context, right);
+        output.text.append(")");
+        return;
+    }
+    let direct = direct_binary(program, context.expressions, left, right);
+    let depth = if direct || scope != 0 { scope } else { continuation_depth(output.text) };
+    var native = false;
+    if direct {
+        if scope != 0 => output.text.append("return ");
+        // Preserve the Carven result type even for promoted C++ bitwise operands.
+        output.text.append("static_cast<");
+        renderer.write_type(&output.text, result_type);
+        output.text.append(">(");
+    } else {
+        if scope == 0 {
+            output.text.append("([&]() -> ");
+            renderer.write_type(&output.text, result_type);
+            output.text.append(" {");
+            stage_break(&output.text, depth);
+        }
+        native = binary_operands(
+            renderer,
+            program,
+            &output,
+            context,
+            operation,
+            left,
+            right,
+            depth
+        );
+        output.text.append(if native { "return static_cast<bool>(" } else { "return " });
+    }
+    let helper = integer_operation(operation);
+    let runtime = !helper.0.is_empty()
+        && is_integer(program.types, context.expressions[left.index].value_type);
+    if runtime => output.text.append_format(f"::carven::runtime::{helper.0}(");
+    if direct => renderer.snapshot(&output, context, left);
+    else => output.text.append("cv_l");
+    output.text.append(if runtime { ", " } else { binary_symbol(operation) });
+    if direct => renderer.snapshot(&output, context, right);
+    else => output.text.append("cv_r");
+    if runtime {
+        if helper.1 {
+            output.text.append(", ");
+            renderer.write_site(&output.text, context.source, span);
+        }
+        output.text.append(")");
+    }
+    if native && !direct => output.text.append(")");
+    if direct => output.text.push(')');
+    else if scope == 0 => finish_stage(&output.text, depth);
+}

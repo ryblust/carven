@@ -1,0 +1,98 @@
+import .terminal using { Terminal, diagnostic_terminal, label }
+import output.diagnostic using { Site, render_error }
+import project.model using ModuleError;
+import source.display using append_words;
+
+private const fn report(
+    terminal: Terminal,
+    site: Site,
+    message: str,
+    kind: str,
+    color: str
+) -> String =>
+    render_error(
+        site,
+        message,
+        terminal.columns,
+        label(kind, color, terminal.color),
+        if terminal.wrap { kind.byte_length() } else { 0usize }
+    );
+
+const fn error(site: Site, message: str) -> String =>
+    report(diagnostic_terminal(), site, message, "error:", "1;31");
+
+private const indent = "          ";
+
+private const fn annotation_text(title: str, message: str, width: usize) -> String {
+    var text = f"  = {title} ";
+    var start = 0usize;
+    for index in 0..message.byte_length() {
+        if message.bytes[index] == 0x0a {
+            append_words(&text, message.bytes.slice(start, index), width, indent);
+            text.push('\n');
+            text.append(indent);
+            start = index + 1;
+        }
+    }
+    append_words(&text, message.bytes.slice(start, message.byte_length()), width, indent);
+    return text;
+}
+
+private const fn annotation(terminal: Terminal, kind: str, color: str, message: str) -> String {
+    var text = annotation_text(label(kind, color, terminal.color), message, terminal.columns);
+    text.push('\n');
+    return text;
+}
+
+const fn note(message: str) -> String =>
+    annotation(diagnostic_terminal(), "note:", "1;36", message);
+
+const fn help(message: str) -> String =>
+    annotation(diagnostic_terminal(), "help:", "1;32", message);
+
+private const fn located_error(
+    terminal: Terminal,
+    site: Site,
+    message: str,
+    advice: str
+) -> String {
+    var text = report(terminal, site, message, "error:", "1;31");
+    if !advice.is_empty() => text.append(annotation(terminal, "help:", "1;32", advice));
+    return text;
+}
+
+const fn source_error(issue: ModuleError) -> String {
+    let site = match issue.location {
+        .Path => Site::Path(issue.path),
+        .Source(_, position) => Site::Source(issue.path, position, issue.excerpt),
+    };
+    let terminal = diagnostic_terminal();
+    var text = located_error(terminal, site, issue.message, issue.help);
+    for item in issue.related {
+        text.append(
+            report(
+                terminal,
+                .Source(issue.path, item.position, item.excerpt),
+                item.note.message,
+                "note:",
+                "1;36"
+            )
+        );
+    }
+    for extra in issue.additional_syntax_errors {
+        text.append(
+            located_error(
+                terminal,
+                .Source(issue.path, extra.position, extra.excerpt),
+                extra.message,
+                extra.help
+            )
+        );
+    }
+    return text;
+}
+
+const test "CLI: annotations wrap at the requested width and keep explicit line breaks" {
+    let expected = "  = note: one\n          two\n          three";
+    check(annotation_text("note:", "one two\nthree", 15) == expected);
+}

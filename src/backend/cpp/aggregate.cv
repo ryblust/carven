@@ -1,0 +1,284 @@
+import .context using BodyView;
+import .defaults using needs_selection;
+import .enumeration using { construction, finish_construction }
+import .output using BodyOutput;
+import .spelling using {
+    begin_stage,
+    list_depth,
+    list_element,
+    end_list,
+    end_fields,
+    finish_stage,
+    stage_break
+}
+import .value using { ValueEmitter, write_materialized, write_snapshot }
+import backend.lowering.delivery using { aggregate_transfer, copies_exact_value, inline_data }
+import backend.lowering.initialization using Construction;
+import backend.lowering.operand using source_position;
+import backend.lowering.record using { RecordConstruction }
+import backend.target.plan using { TargetPlanView, name_spelling }
+import semantic.program.model using { CheckedOperand, CheckedProgramView, ValueID }
+import semantic.type.canonical using TypeID;
+import semantic.type.contents using has;
+
+// Evaluation and placement have independent orders. Staging reads the values
+// the enclosing body prepared and fixes source order before constructing fields.
+private const fn stage_argument(
+    renderer: ValueEmitter,
+    &output: BodyOutput,
+    context: BodyView,
+    index: usize,
+    value: ValueID,
+    immutable: bool,
+    field: TypeID,
+    depth: usize
+) -> String {
+    match renderer.saved_input(&output, context, value, field, false) {
+        .Found(input) => return input,
+        .Missing => {},
+    }
+    stage_break(&output.text, depth);
+    if immutable => output.text.append("const ");
+    output.text.append_format(f"auto a{index} = ");
+    if renderer.copies_input(context, value, field) =>
+        renderer.initialize_value(&output, context, value, field);
+    else => renderer.value(&output, context, value);
+    output.text.push(';');
+    return if immutable { f"a{index}" } else { f"::std::move(a{index})" };
+}
+
+private const fn begin_positionals(
+    renderer: ValueEmitter,
+    &output: BodyOutput,
+    context: BodyView,
+    values: [ValueID],
+    fields: [TypeID],
+    construction: Construction,
+    return_depth: usize
+) -> (Vector<String>, usize) {
+    if return_depth == 0 && construction == .Direct => return ([], 0);
+    var arguments: Vector<String> = [];
+    let depth = if return_depth == 0 { begin_stage(&output.text, values.length()) }
+    else { return_depth };
+    if construction == .Staged {
+        for index in 0..values.length() {
+            arguments.push(
+                stage_argument(
+                    renderer,
+                    &output,
+                    context,
+                    index,
+                    values[index],
+                    renderer.copies_input(context, values[index], fields[index]),
+                    fields[index],
+                    depth
+                )
+            );
+        }
+    }
+    stage_break(&output.text, depth);
+    output.text.append("return ");
+    return (&&arguments, depth);
+}
+
+private const fn tuple_initializer(
+    renderer: ValueEmitter,
+    &output: BodyOutput,
+    context: BodyView,
+    values: [ValueID],
+    fields: [TypeID],
+    staged: [String],
+    transfers: [CheckedOperand]
+) {
+    if !values.is_empty() => output.text.push('{');
+    let depth = list_depth(output.text, values.length());
+    for index in 0..values.length() {
+        list_element(&output.text, depth, index);
+        if index != 0 => output.text.push('{');
+        if !staged.is_empty() => output.text.append(staged[index]);
+        else if transfers.is_empty() =>
+            renderer.initialize_value(&output, context, values[index], fields[index]);
+        else {
+            let transfer = transfers[index];
+            if transfer.use == .Take => renderer.deliver(&output, context, transfer.value, .Take);
+            else => renderer.initialize_value(&output, context, transfer.value, fields[index]);
+        }
+    }
+    end_fields(&output.text, .Nested, values.length());
+}
+
+const fn record_value(
+    renderer: ValueEmitter,
+    &output: BodyOutput,
+    context: BodyView,
+    program: CheckedProgramView,
+    target: TargetPlanView,
+    record: usize,
+    plan: RecordConstruction,
+    construction: Construction,
+    return_depth: usize
+) {
+    let staged = construction == .Staged;
+    var arguments: Vector<String> = [];
+    let depth = if return_depth == 0 && staged {
+        begin_stage(&output.text, plan.inputs.length())
+    } else { return_depth };
+    if staged {
+        arguments.reserve(plan.inputs.length());
+        let source_fields = renderer.initialization(context).source_record(record);
+        for index in 0..plan.inputs.length() {
+            let input = plan.inputs[index];
+            let field = plan.fields[input.field].value_type;
+            let type = context.expressions[input.value.index].value_type;
+            // A language default has no source evaluation to sequence. Keep the
+            // default-enum dependency even when the field needs only empty braces.
+            if (source_fields || copies_exact_value(program, type, field))
+                && type.index == field.index
+                && !renderer.has_prepared(input.value)
+                && match context.expressions[input.value.index].kind {
+                    .Default => true,
+                    _ => false
+                }
+                && !has(program.type_contents, type, .NativeRead)
+                && !needs_selection(program, target, &output, type)
+            {
+                arguments.push("{}");
+                continue;
+            }
+            let immutable = if plan.form == .Prepared { copies_exact_value(
+                    program,
+                    type,
+                    field
+                ) } else {
+                inline_data(program, type)
+                || (source_fields && renderer.copies_input(context, input.value, field))
+            };
+            arguments.push(
+                stage_argument(
+                    renderer,
+                    &output,
+                    context,
+                    index,
+                    input.value,
+                    immutable,
+                    field,
+                    depth
+                )
+            );
+        }
+    }
+    if staged || return_depth != 0 {
+        stage_break(&output.text, depth);
+        output.text.append("return ");
+    } else if construction == .NativeScope {
+        output.text.append("([&]() { return ");
+    }
+    let name = name_spelling(target, target.names.records[record]);
+    output.text.append_format(f"{name}{{");
+    let fields = list_depth(output.text, plan.fields.length());
+    for index in 0..plan.fields.length() {
+        list_element(&output.text, fields, index);
+        let field = plan.fields[index].value_type;
+        let source = source_position(plan, index);
+        let input = plan.inputs[source];
+        if staged {
+            output.text.append(arguments[source]);
+        }
+        else if construction == .Prepared {
+            let value = renderer.require_prepared(input.value);
+            if copies_exact_value(
+                program,
+                context.expressions[input.value.index].value_type,
+                field
+            ) =>
+                write_snapshot(&output, value);
+            else => write_materialized(&output, value);
+        } else {
+            let operand: CheckedOperand = if plan.form == .Braced
+                && !renderer.has_prepared(input.value)
+            {
+                aggregate_transfer(program, context.expressions, input.value, field)
+            } else { {
+                    value: input.value,
+                    use: .Value
+                } };
+            if operand.use == .Take => renderer.deliver(&output, context, operand.value, .Take);
+            else => renderer.initialize_value(&output, context, operand.value, field);
+        }
+    }
+    end_list(&output.text, fields);
+    if return_depth == 0 && (staged || construction == .NativeScope) =>
+        finish_stage(&output.text, depth);
+}
+
+const fn tuple_value(
+    renderer: ValueEmitter,
+    &output: BodyOutput,
+    context: BodyView,
+    result: TypeID,
+    fields: [TypeID],
+    elements: [ValueID],
+    transfers: [CheckedOperand],
+    return_depth: usize
+) {
+    var direct = !transfers.is_empty();
+    for index in 0..transfers.length() {
+        if renderer.has_prepared(elements[index]) || renderer.has_prepared(transfers[index].value) {
+            direct = false;
+            break;
+        }
+    }
+    let form = if direct { Construction::Direct } else { renderer.element_construction(
+            context,
+            elements,
+            fields
+        ) };
+    let (staged, depth) = begin_positionals(
+        renderer,
+        &output,
+        context,
+        elements,
+        fields,
+        form,
+        return_depth
+    );
+    renderer.write_type(&output.text, result);
+    tuple_initializer(
+        renderer,
+        &output,
+        context,
+        elements,
+        fields,
+        staged,
+        if direct { transfers } else { [] }
+    );
+    if return_depth == 0 && form != .Direct => finish_stage(&output.text, depth);
+}
+
+const fn payload_value(
+    renderer: ValueEmitter,
+    &output: BodyOutput,
+    context: BodyView,
+    plan: TargetPlanView,
+    enumeration: usize,
+    item: usize,
+    payload: [TypeID],
+    arguments: [ValueID],
+    return_depth: usize
+) {
+    let form = renderer.element_construction(context, arguments, payload);
+    let (staged, depth) = begin_positionals(
+        renderer,
+        &output,
+        context,
+        arguments,
+        payload,
+        form,
+        return_depth
+    );
+    let name = name_spelling(plan, plan.names.enums[enumeration]);
+    construction(plan, name, enumeration, item, payload, &output.text);
+    tuple_initializer(renderer, &output, context, arguments, payload, staged, []);
+    finish_construction(plan, enumeration, item, &output.text);
+    if return_depth == 0 && form != .Direct => finish_stage(&output.text, depth);
+}

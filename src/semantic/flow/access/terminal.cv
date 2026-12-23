@@ -1,0 +1,102 @@
+import .exit using { FlowExit, Local, merge_exit }
+import .place using { ContainedReference, PlaceOrigin }
+import .state using { AccessState, snapshot }
+import semantic.type.forms using FailureTerm;
+import source.text using Span;
+
+// A parameter's leading slot survives lexical trimming. Its storage can
+// escape only through that slot, never through a later local or temporary.
+const fn storage_parameter(state: AccessState, locals: [Local], origin: PlaceOrigin) -> usize {
+    match origin.root {
+        .Local(id) if id < locals.length() && locals[id].id == id => {
+            match state.output.bindings[id].origin {
+                .Parameter(index) => return index,
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return state.parameters.length();
+}
+
+const fn retain_read(&state: AccessState, index: usize) {
+    if state.parameters[index].stage != .Runtime => return;
+    while state.products.summary.stable_reads.length() <= index {
+        state.products.summary.stable_reads.push(false);
+    }
+    state.products.summary.stable_reads[index] = true;
+}
+
+// No continuation can observe a terminal frame. Pending and isolated flows
+// can discard these Read candidates before the root asks for type evidence.
+private const fn collect_reads(
+    state: AccessState,
+    &flow: Vector<FlowExit>,
+    locals: [Local],
+    references: [ContainedReference]
+) {
+    for reference in references {
+        let index = storage_parameter(state, locals, reference.source);
+        if index < state.parameters.length() && state.parameters[index].access == .Read =>
+            merge_exit(&flow, .Retain(index), []);
+    }
+}
+
+const fn finish_path(state: AccessState, &flow: Vector<FlowExit>, locals: [Local]) {
+    if !state.summarize || state.role != .Function => return;
+    for local in locals {
+        match state.output.bindings[local.id].origin {
+            .Parameter(index) => {
+                if state.parameters[index].access != .Write => continue;
+                collect_reads(state, &flow, locals, local.borrows);
+                collect_reads(state, &flow, locals, local.holds);
+            },
+            _ => break,
+        }
+    }
+}
+
+const fn finish_body(&state: AccessState, normal: bool, flow: [FlowExit]) {
+    if !state.summarize || state.role != .Function => return;
+    var retained: Vector<FlowExit> = [];
+    for exit in flow {
+        match exit.kind {
+            .Retain(_) => merge_exit(&retained, exit.kind, []),
+            .Failure(_, references, _) => {
+                finish_path(state, &retained, exit.locals);
+                collect_reads(state, &retained, exit.locals, references);
+            },
+            _ => {},
+        }
+    }
+    if normal => finish_path(state, &retained, state.locals);
+    for exit in retained {
+        match exit.kind {
+            .Retain(index) if !snapshot(&state, state.parameters[index].value_type) => retain_read(
+                &state,
+                index
+            ),
+            _ => {},
+        }
+    }
+}
+
+// A catch resumes the frame at the failure site. An escaping payload
+// with borrowed backing still needs the lexical checks at each scope.
+const fn failure_exit(
+    state: AccessState,
+    &flow: Vector<FlowExit>,
+    term: FailureTerm,
+    borrows: [ContainedReference],
+    span: Span
+) {
+    if !state.catching && borrows.is_empty() {
+        finish_path(state, &flow, state.locals);
+        return;
+    }
+    merge_exit(
+        &flow,
+        .Failure(term, Vector<ContainedReference>::from_slice(borrows), span),
+        state.locals
+    );
+}

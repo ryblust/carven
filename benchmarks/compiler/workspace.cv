@@ -1,0 +1,158 @@
+import runner.process using Digests;
+import runner.support using { BenchmarkError, launch_logged }
+import runner.workspace using { new_workspace, reports_root }
+import std::compiler.installation using { ToolchainLayoutError, root }
+import std::fs using {
+    FileError,
+    canonical,
+    create_directories,
+    entries,
+    files,
+    join,
+    link_status,
+    parent,
+    read_bytes,
+    read_text,
+    remove,
+    rename_new,
+    resolve,
+    status,
+    write_bytes,
+    write_text_new
+}
+import std::json using { JSONValue, JSONValueError }
+import std::utf using starts_with;
+
+fn copy_tree(source: str, destination: str) throw FileError {
+    for path in files({
+        root: source,
+        recursive: true,
+        ...
+    })? {
+        let relative = str::from_utf8_unchecked(
+            path.bytes.slice(source.byte_length() + 1, path.byte_length())
+        );
+        let target = join(destination, relative);
+        create_directories(parent(target))?;
+        write_bytes(target, read_bytes(path)?)?;
+    }
+}
+
+// Remove old descendants, including an output that was a directory in another producer.
+fn clear_files(directory: str) throw FileError {
+    if link_status(directory)? != .Directory => return;
+    for path in entries(directory)? {
+        if link_status(path)? == .Directory => clear_files(path)?;
+        remove(path)?;
+    }
+}
+
+fn discard_output(path: str) throw FileError + BenchmarkError {
+    if link_status(path)? != .Directory || canonical(path)? != path =>
+        throw BenchmarkError::Failed(f"unexpected private benchmark output: {path}");
+    clear_files(path)?;
+    remove(path)?;
+}
+
+const fn within(path: str, root: str) -> bool =>
+    path == root || starts_with(path, f"{root}/");
+
+fn claim_replay(
+    project: str,
+    suite: str,
+    requested: str
+) -> String throw FileError + BenchmarkError {
+    if link_status(requested)? == .Other =>
+        throw BenchmarkError::Failed(f"--work must name a directory directly: {requested}");
+    let work = resolve(requested)?;
+    let source = parent(project);
+    let reports = reports_root(project);
+    if work == project
+        || work == source
+        || within(work, reports)
+        || within(reports, work)
+        || within(work, join(project, "compiler")) =>
+        throw BenchmarkError::Failed(f"cannot use a source or report directory as --work: {work}");
+    if suite == "self" || suite == "daily" {
+        for directory in ["src", "crafts", "tools", "tests"] {
+            if within(work, join(source, directory)) =>
+                throw BenchmarkError::Failed(f"--work is inside a source tree to snapshot: {work}");
+        }
+    }
+    if link_status(work)? == .Missing => create_directories(work)?;
+    if link_status(work)? != .Directory || canonical(work)? != work => throw BenchmarkError::Failed(
+        f"--work must be a directory without symlink redirects: {work}"
+    );
+
+    let marker = join(work, ".carven-compiler-benchmark");
+    let identity = f"carven-compiler-benchmark-v1\n{suite}\n";
+    if link_status(marker)? == .Missing && entries(work)?.is_empty() =>
+        write_text_new(marker, identity)?;
+    if link_status(marker)? != .File || read_text(marker)? != identity =>
+        throw BenchmarkError::Failed(
+            f"--work must be empty or belong to the {suite} benchmark: {work}"
+        );
+    if !write_text_new(join(work, ".active"), "")? =>
+        throw BenchmarkError::Failed(f"--work is already claimed by a benchmark: {work}");
+    return work;
+}
+
+fn release_replay(work: str) throw FileError {
+    if !work.is_empty() => remove(join(work, ".active"))?;
+}
+
+fn prepare_workspace(path: str, replay: str) throw FileError + BenchmarkError {
+    let directory = parent(path);
+    if link_status(directory)? == .Missing => create_directories(directory)?;
+    if link_status(directory)? != .Directory || canonical(directory)? != directory =>
+        throw BenchmarkError::Failed(f"benchmark workspace parent redirects: {directory}");
+    let marker = join(directory, ".compiler-workspace");
+    if !replay.is_empty() {
+        if link_status(path)? == .Missing && link_status(marker)? == .Missing =>
+            write_text_new(marker, path)?;
+        if link_status(marker)? != .File || read_text(marker)? != path =>
+            throw BenchmarkError::Failed(f"benchmark workspace has no matching owner: {path}");
+    }
+    if link_status(path)? != .Missing {
+        if replay.is_empty() || link_status(path)? != .Directory || canonical(path)? != path =>
+            throw BenchmarkError::Failed(f"unexpected existing benchmark workspace: {path}");
+        let previous = new_workspace(directory, "previous")?;
+        if !rename_new(path, join(previous, "workspace"))? =>
+            throw BenchmarkError::Failed(f"cannot preserve previous benchmark workspace: {path}");
+    }
+    create_directories(path)?;
+}
+
+fn relocate_kit(source: str, destination: str) throw FileError + BenchmarkError {
+    if !rename_new(source, destination)? =>
+        throw BenchmarkError::Failed(f"cannot relocate benchmark kit {source} to {destination}");
+}
+
+fn stage_kit(
+    compiler: str,
+    destination: str,
+    evidence: str
+) -> JSONValue throw FileError + BenchmarkError + JSONValueError {
+    let sdk_root = try {
+        root(compiler)?
+    } catch {
+        ToolchainLayoutError(error) => throw BenchmarkError::SDK(error),
+    };
+    if canonical(join(sdk_root, "bin/carven"))? != compiler
+        || status(join(sdk_root, ".carven-toolchain"))? != .File =>
+        throw BenchmarkError::Failed(f"expected an installed toolchain: {sdk_root}");
+    create_directories(evidence)?;
+    let digests = Digests::new(evidence)?;
+    var result = digests.identity(compiler, ["--version"], join(evidence, "version.txt"))?;
+    result.set("seal", JSONValue::string(read_text(join(sdk_root, ".carven-toolchain"))?))?;
+    result.set("crafts_sha256", JSONValue::string(digests.tree(join(sdk_root, "crafts/carven"))?))?;
+    for tool in ["carven-format", "carven-analyzer", "carven-lsp"] {
+        result.set(tool, JSONValue::string(digests.sha(join(sdk_root, f"bin/{tool}"))?))?;
+    }
+    let log = join(evidence, "copy.log");
+    if launch_logged("/bin/cp", ["-R", sdk_root, destination], parent(destination), log)? != 0 =>
+        throw BenchmarkError::Failed(
+            f"cannot stage private toolchain {sdk_root}; see {log}.stderr"
+        );
+    return result;
+}

@@ -1,0 +1,754 @@
+import .catalog using { Catalog, CatalogView, catalog_view, declared_callable }
+import .groups using { DependencyGroups, dependency_groups }
+import .inputs using { InputSubject, same_evidence }
+import .model using { CallableID, ConstructionRequest }
+import project.model using ParsedModule;
+import semantic.callable.contracts using { callable_state, definition_source }
+import semantic.callable.product using { SourceContracts, declaration_product, publish_interface }
+import semantic.product.archive.layouts using { import_layout, layout_graph, read_layouts }
+import semantic.product.archive.model using {
+    CandidateHeader,
+    DefinitionArchive,
+    DefinitionWork,
+    ImportedInterface,
+    InterfaceReuse,
+    LayoutDemand,
+    LayoutHeader,
+}
+import semantic.product.archive.partitions using {
+    ArchivedCandidates,
+    base_pack,
+    pack_owners,
+    pack_view
+}
+import semantic.product.codec.binary using ProductError;
+import semantic.product.proof.binding using {
+    BoundObservations,
+    InterfaceProof,
+    ProofScope,
+    expected_input
+}
+import semantic.product.proof.evidence using { EvidenceSnapshot, ResolvedEvidence }
+import semantic.product.proof.inputs using InputChecks;
+import semantic.product.proof.qualification using current_scope;
+import semantic.product.reference.identity using { Identities, source_digest }
+import semantic.product.reference.restore using ReferenceGraph;
+import semantic.type.canonical using TypeID;
+import std::collections using { HashMap, HashSet, Lookup }
+
+enum CandidateBinding {
+    Missing,
+    Source(CallableID),
+    Application,
+}
+
+struct InterfacePlan {
+    candidates: Vector<CandidateBinding>,
+    selected: Vector<bool>,
+    groups: DependencyGroups,
+    module_slots: Vector<usize>,
+    qualified: Vector<bool>,
+}
+
+// Resolve the source declaration once for every record it owns. A retained
+// partition has the source digest of its last complete module publication.
+private const fn source_candidates(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    headers: [CandidateHeader],
+    identities: Identities,
+    reuse: InterfaceReuse,
+    &work: DefinitionWork
+) -> (Vector<Lookup<CallableID>>, Vector<bool>) {
+    var sources: Vector<Lookup<CallableID>> = [];
+    var unchanged: Vector<bool> = [];
+    for header in headers {
+        var source = Lookup<CallableID>::Missing;
+        var current = false;
+        if header.declaration {
+            match identities.callable(catalog, header.owner) {
+                .Missing => {},
+                .Found(callable) => {
+                    let origin = definition_source(
+                        catalog.declarations,
+                        catalog.callables[callable.index].definition
+                    );
+                    if modules[origin.source].name == header.module {
+                        source = .Found(callable);
+                        if reuse.enabled && reuse.unchanged[origin.source] {
+                            current = true;
+                        } else {
+                            let digest = source_digest(modules, catalog, callable);
+                            work.source_digests += 1;
+                            current = digest.0 == header.source_digest.0
+                                && digest.1 == header.source_digest.1;
+                        }
+                    }
+                },
+            }
+        }
+        sources.push(source);
+        unchanged.push(current);
+    }
+    return (&&sources, &&unchanged);
+}
+
+// Plan from the archived graph and current declarations. Only admission
+// binds applications, runs construction requests, and publishes proofs.
+const fn plan_reuse(
+    modules: [ParsedModule],
+    catalog: Catalog,
+    archive: ArchivedCandidates,
+    identities: Identities,
+    reuse: InterfaceReuse,
+    &work: DefinitionWork
+) -> InterfacePlan {
+    let headers: [CandidateHeader] = archive.headers;
+    var qualified: Vector<bool> = [];
+    var counts: Vector<usize> = [];
+    var declarations: Vector<usize> = [];
+    for source in 0..modules.length() {
+        qualified.push(reuse.enabled && reuse.unchanged[source]);
+        counts.push(0);
+        declarations.push(0);
+    }
+    for function in catalog.function_sources {
+        let declaration = catalog.callables[function.callable.index].definition;
+        let source = definition_source(catalog.output.declarations, declaration).source;
+        declarations[source] += 1;
+    }
+    var module_slots: Vector<usize> = [];
+    for header in headers {
+        let found = catalog.modules.find(header.module);
+        let source = if found != nullptr { *found } else { modules.length() };
+        module_slots.push(source);
+        if source >= modules.length() => continue;
+        if header.declaration => counts[source] += 1;
+    }
+    for source in 0..modules.length() {
+        if counts[source] == 0 || counts[source] != declarations[source] =>
+            qualified[source] = false;
+    }
+
+    let (sources, source_current) = source_candidates(
+        modules,
+        catalog_view(catalog),
+        headers,
+        identities,
+        reuse,
+        &work
+    );
+    var available: Vector<bool> = [];
+    var selected: Vector<bool> = [];
+    var pending: Vector<usize> = [];
+    for index in 0..headers.length() {
+        let origin = archive.origins[index];
+        let valid = origin < headers.length()
+            && source_current[origin]
+            && headers[index].module == headers[origin].module
+            && headers[index].source_digest.0 == headers[origin].source_digest.0
+            && headers[index].source_digest.1 == headers[origin].source_digest.1;
+        available.push(valid);
+        selected.push(false);
+        if valid && headers[index].declaration => pending.push(index);
+    }
+    // Old applications are input nodes, not work roots. A changed declaration's
+    // former call graph cannot execute now-unneeded static dependencies.
+    while !pending.is_empty() {
+        let index = pending.pop();
+        if selected[index] || !available[index] => continue;
+        selected[index] = true;
+        pending.append(headers[index].producers);
+        pending.append(headers[index].runtime_callees);
+    }
+
+    // A selected consumer may read a changed producer. Bind that identity so
+    // its current contract can be proved and compared; never import the changed
+    // producer's old observations or follow its former implementation graph.
+    var requested = selected;
+    for index in 0..headers.length() {
+        if !selected[index] => continue;
+        for producer in headers[index].producers {
+            requested[producer] = true;
+        }
+    }
+
+    var candidates: Vector<CandidateBinding> = [];
+    for index in 0..headers.length() {
+        candidates.push(
+            if !requested[index] {
+                .Missing
+            } else if headers[index].declaration {
+                match sources[index] {
+                    .Missing => .Missing,
+                    .Found(callable) => .Source(callable),
+                }
+            } else if available[index] {
+                .Application
+            } else {
+                .Missing
+            }
+        );
+    }
+
+    var edges: Vector<Vector<usize>> = [];
+    for index in 0..headers.length() {
+        edges.push(if selected[index] { headers[index].producers } else { [] });
+    }
+    let groups = dependency_groups(edges);
+    return {
+        candidates: &&candidates,
+        selected: &&selected,
+        groups: &&groups,
+        module_slots: &&module_slots,
+        qualified: &&qualified,
+    };
+}
+
+const fn disambiguate_candidates(&bound: Vector<Lookup<CallableID>>, callables: usize) {
+    // A changed type domain can coalesce previously distinct application keys.
+    // Reject both old candidates rather than publish competing evidence owners.
+    var positions: Vector<usize> = [];
+    for _ in 0..callables {
+        positions.push(~0usize);
+    }
+    for index in 0..bound.length() {
+        match bound[index] {
+            .Missing => {},
+            .Found(callable) => {
+                let previous = positions[callable.index];
+                if previous != ~0usize {
+                    bound[previous] = .Missing;
+                    bound[index] = .Missing;
+                } else {
+                    positions[callable.index] = index;
+                }
+            },
+        }
+    }
+}
+
+const fn qualified_modules(
+    &&plan: InterfacePlan,
+    archived: ArchivedCandidates,
+    published: [bool]
+) -> Vector<bool> {
+    var plan = &&plan;
+    let base = base_pack(archived.prior);
+    for index in 0..archived.headers.length() {
+        let source = plan.module_slots[index];
+        if source < plan.qualified.length()
+            && (!published[index] || archived.packs[index] != base)
+        {
+            plan.qualified[source] = false;
+        }
+    }
+    return (&&plan).qualified;
+}
+
+const fn group_member(members: [CallableID], callable: CallableID) -> bool {
+    for member in members {
+        if member.index == callable.index => return true;
+    }
+    return false;
+}
+
+private const fn scope_current(scope: ProofScope, reuse: InterfaceReuse, source: usize) -> bool {
+    if !reuse.enabled => return false;
+    if scope == .DeclarationSurface && reuse.same_surface => return true;
+    return scope != .Observations
+        && source < reuse.closed_sources.length()
+        && reuse.closed_sources[source];
+}
+
+const fn defer_inputs(
+    group: [usize],
+    headers: [CandidateHeader],
+    published: [bool],
+    reuse: InterfaceReuse,
+    sources: [usize]
+) -> bool {
+    if group.length() != 1 => return false;
+    let index = group[0];
+    if !scope_current(headers[index].scope, reuse, sources[index]) => return false;
+    for producer in headers[index].producers {
+        if !published[producer] => return false;
+    }
+    return true;
+}
+
+// Source proofs and realized bodies both require a fresh module partition.
+const fn mark_republished_modules(
+    catalog: CatalogView,
+    contracts: SourceContracts,
+    sources: usize,
+    &retained: Vector<bool>
+) {
+    if retained.is_empty() {
+        for _ in 0..sources {
+            retained.push(false);
+        }
+    }
+    for index in 0..contracts.products.length() {
+        let product = contracts.products[index];
+        if product.state != .Complete => continue;
+        let declaration = catalog.callables[index].definition;
+        match catalog.declarations[declaration.index].origin {
+            .Source(origin) if retained[origin.source] => match product.interface_proof {
+                .Source => { retained[origin.source] = false; },
+                // An equal answer can come from a different recipe. Keep the
+                // original pack only when it still qualifies for its old guard.
+                .Imported(proof) if proof.scope == .SourceClosure => {
+                    retained[origin.source] = !product.demands.preparation
+                        && current_scope(
+                            catalog,
+                            { index: index },
+                            proof,
+                            contracts.observations
+                        ) == proof.scope;
+                },
+                _ => {},
+            },
+            _ => {},
+        }
+    }
+    for function in catalog.functions {
+        match function.body {
+            .Source(_) => {
+                let declaration = catalog.callables[function.callable.index].definition;
+                let source = definition_source(catalog.declarations, declaration).source;
+                retained[source] = false;
+            },
+            _ => {},
+        }
+    }
+}
+
+// A retained consumer may need type construction. Keep its selected record
+// and the pack's reference graph until that construction is satisfied.
+class LayoutRestoration {
+    instances: HashMap<String, usize>,
+    restored: Vector<bool>,
+    pack: usize,
+    headers: Vector<LayoutHeader>,
+    position: usize,
+    owners: HashSet<String>,
+    references: Lookup<ReferenceGraph>,
+    pending: Lookup<usize>,
+    imported: bool,
+
+    const fn new(keys: [String], layouts: [LayoutDemand]) -> LayoutRestoration {
+        var instances = HashMap<String, usize>::new();
+        var restored = Vector<bool>::with_capacity(keys.length());
+        for index in 0..keys.length() {
+            let key: String = keys[index];
+            let previous = instances.find_mut(key);
+            if previous != nullptr {
+                *previous = ~0usize;
+            } else {
+                let value = index;
+                instances.insert(&&key, &&value);
+            }
+            restored.push(false);
+        }
+        for demand in layouts {
+            restored[demand.function.index] = true;
+        }
+        return {
+            instances: &&instances,
+            restored: &&restored,
+            owners: HashSet<String>::new(),
+            references: .Missing,
+            pending: .Missing,
+            ...
+        };
+    }
+
+    private const fn consumer(
+        self,
+        modules: [ParsedModule],
+        catalog: CatalogView,
+        header: LayoutHeader,
+        identities: Identities,
+        interfaces: ArchiveInterfaces,
+        partitioned: bool
+    ) -> Lookup<usize> {
+        let found = self.instances.find(header.consumer);
+        if found == nullptr => return .Missing;
+        let index = *found;
+        if index == ~0usize || self.restored[index] => return .Missing;
+        match catalog.functions[index].body {
+            .Reserved => {},
+            _ => return .Missing,
+        }
+        let callable = catalog.functions[index].callable;
+        if !interfaces.restored(callable) => return .Missing;
+        let definition = catalog.callables[callable.index].definition;
+        if !identities.contains(definition) => return .Missing;
+        if header.owner != identities.key(definition) => return .Missing;
+        let source = definition_source(catalog.declarations, definition).source;
+        if partitioned && !self.owners.contains(modules[source].name) => return .Missing;
+        return .Found(index);
+    }
+
+    private const fn open_pack(&self, archive: DefinitionArchive, &work: DefinitionWork) {
+        let pack = self.pack;
+        self.pack += 1;
+        self.position = 0;
+        self.references = .Missing;
+        self.headers = try {
+            read_layouts(pack_view(archive, pack))?
+        } catch {
+            ProductError(error) => {
+                work.rejected.push(f"layout archive: {error.message}");
+                []
+            },
+        };
+        self.owners = HashSet<String>::new();
+        if self.headers.is_empty() => return;
+        for owner in pack_owners(archive, pack) {
+            let key = owner;
+            self.owners.insert(&&key);
+        }
+    }
+
+    const fn has_imports(self) -> bool => self.imported;
+
+    const fn advance(
+        &self,
+        modules: [ParsedModule],
+        &catalog: Catalog,
+        archive: DefinitionArchive,
+        &identities: Identities,
+        interfaces: ArchiveInterfaces,
+        partitioned: bool,
+        &layouts: Vector<LayoutDemand>,
+        &work: DefinitionWork
+    ) throw ConstructionRequest {
+        while {
+            if self.position == self.headers.length() {
+                if self.pack > archive.retained.length() => return;
+                self.open_pack(archive, &work);
+                if self.headers.is_empty() => continue;
+            }
+            let header = self.headers[self.position];
+            let pending: Lookup<usize> = match self.pending {
+                .Found(index) => .Found(index),
+                .Missing => self.consumer(
+                    modules,
+                    catalog_view(catalog),
+                    header,
+                    identities,
+                    interfaces,
+                    partitioned
+                ),
+            };
+            match pending {
+                .Missing => { self.position += 1; },
+                .Found(index) => {
+                    self.pending = .Found(index);
+                    let archive = pack_view(archive, self.pack - 1);
+                    try {
+                        match self.references {
+                            .Missing => { self.references = .Found(
+                                    layout_graph(archive, header)?
+                                ); },
+                            .Found(_) => {},
+                        }
+                        let types = match self.references {
+                            .Found(&graph) => import_layout(
+                                archive,
+                                header,
+                                &graph,
+                                modules,
+                                &catalog,
+                                &identities
+                            )?,
+                            .Missing => {
+                                assert(
+                                    false,
+                                    "a matched layout consumer opens its reference domain"
+                                );
+                            },
+                        };
+                        self.pending = .Missing;
+                        self.position += 1;
+                        self.restored[index] = true;
+                        let demand = LayoutDemand {
+                            consumer: header.consumer,
+                            function: { index: index },
+                            types: &&types,
+                        };
+                        layouts.push(&&demand);
+                        self.imported = true;
+                    } catch {
+                        ProductError(error) => {
+                            work.rejected.push(f"layout {header.consumer}: {error.message}");
+                            self.pending = .Missing;
+                            self.position += 1;
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+
+private enum ArchivedInterface {
+    Source,
+    Candidate,
+    Restored
+}
+
+private const fn recursive_input(subject: InputSubject, members: [CallableID]) -> bool =>
+    match subject {
+        .Callable(callable, facet) if facet == .Failures || facet == .Access =>
+            group_member(members, callable),
+        _ => false,
+    };
+
+// One owner classifies current callable proof identities while candidate
+// inputs are prepared and atomically publishes admitted dependency groups.
+class ArchiveInterfaces {
+    statuses: Vector<ArchivedInterface>,
+    ready: bool,
+
+    const fn new() -> ArchiveInterfaces => { ... };
+
+    private const fn status(self, callable: CallableID) -> ArchivedInterface =>
+        if callable.index < self.statuses.length() { self.statuses[callable.index] }
+        else { .Source };
+
+    const fn restored(self, callable: CallableID) -> bool => self.status(callable) == .Restored;
+
+    const fn select(&self, count: usize, bound: [Lookup<CallableID>], selected: [bool]) {
+        assert(!self.ready, "archive candidates are selected once");
+        self.statuses.reserve(count);
+        for _ in 0..count {
+            self.statuses.push(.Source);
+        }
+        for index in 0..bound.length() {
+            if !selected[index] => continue;
+            match bound[index] {
+                .Found(callable) => { self.statuses[callable.index] = .Candidate; },
+                .Missing => {},
+            }
+        }
+        self.ready = true;
+    }
+
+    const fn reject(&self, callable: CallableID) {
+        self.statuses[callable.index] = .Source;
+    }
+
+    private const fn stable_observation(
+        self,
+        catalog: CatalogView,
+        subject: InputSubject,
+        current: ResolvedEvidence
+    ) -> bool {
+        match current.evidence {
+            .Missing => return false,
+            .Known(_, _) => {},
+        }
+        if current.structural => return true;
+        return match subject {
+            .Callable(callable, facet) if facet == .Failures || facet == .Access =>
+                self.ready
+                && self.status(callable) != .Candidate
+                && callable_state(catalog.callables, callable) == .Closed,
+            _ => false,
+        };
+    }
+
+    // Prerequisites must already be complete. Fingerprinting owns one immutable
+    // snapshot and can settle only evidence shared by later candidates.
+    const fn inputs_current(
+        self,
+        catalog: CatalogView,
+        evidence: EvidenceSnapshot,
+        &observations: BoundObservations,
+        checks: InputChecks,
+        members: [CallableID]
+    ) -> bool {
+        let reads = checks.pending;
+        for index in 0..reads.length() {
+            let input = addressof(reads[index]);
+            if recursive_input(input->read.subject, members) => continue;
+            // A shared recipe can be read both at module scope and by an
+            // owner in this batch. Only settled facts survive that change
+            // of context. Fresh root reads have no archive slot.
+            let shared: Lookup<usize> = if checks.uses.is_empty() { .Missing } else {
+                match checks.uses[index] {
+                    .Owner(slot) | .Shared(slot) => .Found(slot),
+                    .Local(_) => .Missing,
+                }
+            };
+            let status = match shared {
+                .Found(slot) => observations.status(slot),
+                .Missing => .Pending,
+            };
+            if status == .Current => continue;
+            if status == .Changed => return false;
+            let current = evidence.resolve(input->read.subject);
+            let matches = same_evidence(input->expected, current.evidence);
+            match shared {
+                .Found(slot) if self.stable_observation(catalog, input->read.subject, current) =>
+                    observations.settle(slot, matches),
+                _ => {},
+            }
+            if !matches => return false;
+        }
+        return true;
+    }
+
+    const fn group_members(
+        self,
+        catalog: CatalogView,
+        bound: [Lookup<CallableID>],
+        selected: [bool],
+        indices: [usize]
+    ) -> Vector<CallableID> {
+        var members: Vector<CallableID> = [];
+        for index in indices {
+            if !selected[index] => return [];
+            match bound[index] {
+                .Missing => return [],
+                .Found(callable) => members.push(callable),
+            }
+        }
+        for callable in members {
+            let original = declared_callable(catalog, catalog.callables[callable.index].definition);
+            // The exact old source proof must also have been admitted. Reproving
+            // its unchanged text under changed inputs does not qualify an old
+            // application, even when the new language contract happens to match.
+            if !group_member(members, original) && !self.restored(original) => return [];
+        }
+        return members;
+    }
+
+    // Decoding and prerequisite construction are finished for the whole group.
+    const fn publish_group(
+        &self,
+        modules: [ParsedModule],
+        &catalog: Catalog,
+        &contracts: SourceContracts,
+        headers: [CandidateHeader],
+        indices: [usize],
+        &&imported: Vector<ImportedInterface>,
+        &work: DefinitionWork,
+        verify: bool
+    ) {
+        var imported = &&imported;
+        while !imported.is_empty() {
+            let offset = imported.length() - 1;
+            let definition = imported.pop();
+            let callable = definition.callable;
+            match contracts.constructed {
+                .Found(checked) if !checked.contains(callable.index)
+                    && declaration_product(
+                        catalog_view(catalog),
+                        callable
+                    ) => { work.reused += 1; },
+                _ => {},
+            }
+            // Qualification records this successful proof handoff, independently
+            // of whether a prior static task already required its implementation.
+            let requires_preparation = definition.requires_preparation;
+            let constant_reads = definition.constant_reads;
+            let interface = definition.contract;
+            let callees = definition.implementation_callees;
+            var proof = InterfaceProof::Deferred(indices[0]);
+            if verify {
+                let index = indices[offset];
+                let inputs = (&&definition).inputs;
+                proof = .Imported({
+                    inputs: &&inputs,
+                    scope: headers[index].scope,
+                    candidate: index,
+                });
+                work.shared_proofs += 1;
+            } else {
+                assert(indices.length() == 1, "only an independent group defers input binding");
+                work.deferred_inputs += 1;
+            }
+            publish_interface(
+                modules,
+                &catalog,
+                &contracts,
+                callable,
+                &&interface,
+                &&proof,
+                requires_preparation,
+                &&constant_reads,
+                &&callees
+            );
+            self.statuses[callable.index] = .Restored;
+        }
+    }
+
+    const fn reusable_modules(
+        self,
+        catalog: CatalogView,
+        demands: [LayoutDemand],
+        sources: usize
+    ) -> Vector<bool> {
+        var reusable: Vector<bool> = [];
+        for _ in 0..sources {
+            reusable.push(true);
+        }
+        for function in catalog.function_sources {
+            let callable = function.callable;
+            if self.restored(callable) => continue;
+            let definition = catalog.callables[callable.index].definition;
+            let origin = definition_source(catalog.declarations, definition);
+            reusable[origin.source] = false;
+        }
+        var laid_out: Vector<bool> = [];
+        for _ in catalog.functions {
+            laid_out.push(false);
+        }
+        for demand in demands {
+            laid_out[demand.function.index] = true;
+        }
+        for index in 0..catalog.functions.length() {
+            if laid_out[index] => continue;
+            match catalog.functions[index].body {
+                .Reserved => {},
+                _ => continue,
+            }
+            let callable = catalog.functions[index].callable;
+            let definition = catalog.callables[callable.index].definition;
+            // An empty admitted demand is complete; an absent demand says
+            // nothing about the unmaterialized implementation's layout needs.
+            match catalog.declarations[definition.index].origin {
+                .Source(origin) => { reusable[origin.source] = false; },
+                .Provided => {},
+            }
+        }
+        return reusable;
+    }
+}
+
+const fn imported_inputs_current(
+    evidence: EvidenceSnapshot,
+    observations: BoundObservations,
+    imported: [ImportedInterface],
+    members: [CallableID]
+) -> bool {
+    for definition in imported {
+        // The imported proof isolates facts that may advance during admission.
+        for use in definition.inputs.changing {
+            let input = expected_input(
+                definition.inputs,
+                observations,
+                use,
+                .Found(definition.callable)
+            );
+            if !recursive_input(input.read.subject, members)
+                && !same_evidence(input.expected, evidence.fingerprint(input.read.subject)) =>
+                return false;
+        }
+    }
+    return true;
+}

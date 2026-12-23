@@ -1,0 +1,105 @@
+import .project using { VerificationError, fixture_project, build, compare_translation, execute }
+import std::fs using { FileError, join, write_text }
+import std::process using ProcessError;
+
+fn verify_await_leaf(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "await_leaf")?;
+    write_text(
+        join(work, "reader.cv"),
+        r"""
+        import settings using { checkpoint_leaf, suspend_leaf }
+        import std::async using { checkpoint, yield_once }
+
+        private async fn leaf(delay: bool) -> i32 {
+            if delay => await yield_once();
+            if checkpoint_leaf => await checkpoint();
+            return 7;
+        }
+
+        async fn read() -> i32 {
+            let op = leaf(suspend_leaf);
+            return await op;
+        }
+        """
+    )?;
+    write_text(
+        join(work, "main.cv"),
+        r"""
+        import reader using read;
+        import settings using { checkpoint_leaf, suspend_leaf }
+        import std::async using { checkpoint, when_all, yield_once }
+
+        private fn adjusted(value: i32) -> i32 => value + 3;
+
+        private async fn term(value: i32) -> i32 {
+            const if checkpoint_leaf { return adjusted(value); }
+            if suspend_leaf => await yield_once();
+            return value;
+        }
+
+        private async fn add(value: i32, deferred: bool) -> i32 {
+            if deferred => await yield_once();
+            if checkpoint_leaf => await checkpoint();
+            return value + 2;
+        }
+
+        private async fn mark(&observed: i32) {
+            observed = 1;
+            await yield_once();
+            observed = 2;
+        }
+
+        private async fn stored_sample(const deferred: bool) -> (i32, i32) {
+            var observed = 0;
+            async let marker = mark(&observed);
+            let op = add(40, deferred);
+            let value = await op;
+            let delivered = observed;
+            await marker;
+            return (value, delivered);
+        }
+
+        private async fn sample(const deferred: bool) -> (i32, i32) {
+            var observed = 0;
+            async let marker = mark(&observed);
+            let value = await add(40, deferred);
+            let delivered = observed;
+            await marker;
+            return (value, delivered);
+        }
+
+        async fn main() {
+            let (value, observed) = await sample(suspend_leaf);
+            let (stored, scheduled) = await stored_sample(suspend_leaf);
+            var reader_observed = 0;
+            async let reader_marker = mark(&reader_observed);
+            let result = await read();
+            let reader_scheduled = reader_observed;
+            await reader_marker;
+            let (left, right) = await when_all(term(10), term(20));
+            println(value, observed, stored, scheduled, result, reader_scheduled, left + right);
+        }
+        """
+    )?;
+    let cases = [
+        ("ready", false, false, 0),
+        ("yielded", true, false, 1),
+        ("checkpoint", false, true, 1),
+        ("two_waits", true, true, 2),
+        ("restored", false, false, 0),
+    ];
+    for (label, yields, checks, observed) in cases {
+        write_text(
+            join(work, "settings.cv"),
+            f"const suspend_leaf = {yields};\nconst checkpoint_leaf = {checks};\n"
+        )?;
+        build(compiler, work, label, true)?;
+        let sum = if checks { 36 } else { 30 };
+        let expected = f"42 {observed} 42 {observed} 7 {observed} {sum}\n";
+        execute(work, expected)?;
+        if label == "two_waits" => compare_translation(compiler, work, label, expected)?;
+    }
+}

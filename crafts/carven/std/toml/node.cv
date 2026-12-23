@@ -28,6 +28,8 @@ enum TableOrigin {
 struct Table {
     members: Vector<(String, TOMLValue)>,
     origin: TableOrigin,
+    // Zero until the parser assigns a position in its temporary index arena.
+    parse_index: u32,
 }
 
 struct Sequence {

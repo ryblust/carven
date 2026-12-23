@@ -1,0 +1,20 @@
+import .describe using { name, through }
+import .model using { flag, number }
+
+const saved = through(number());
+const saved_name = name(flag());
+
+private fn main() {
+    println(saved.name, saved.index, saved.payload_count);
+    let first = through(number());
+    let second = through(flag());
+    println(
+        first.name,
+        first.index,
+        first.payload_count,
+        second.name,
+        second.index,
+        second.payload_count
+    );
+    println(saved_name, name(number()));
+}

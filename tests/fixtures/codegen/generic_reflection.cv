@@ -1,0 +1,36 @@
+import std::meta using { TypeInfo, FieldInfo, field, construct, meta }
+
+struct Box<T> {
+    value: T
+}
+
+struct Counted<T> {
+    value: T,
+    count: i32
+}
+
+const fn describe<T>() -> TypeInfo<T> => meta<T>();
+
+const fn forward<T>() -> TypeInfo<T> => describe<T>();
+
+const fn fields<T>() -> [FieldInfo<T>] => forward<T>().fields;
+
+const fn box_fields<T>() -> [FieldInfo<Box<T>>] => meta<Box<T>>().fields;
+
+private const fn values<T>(&calls: i32, &&value: T) -> (T, i32) {
+    calls += 1;
+    return (&&value, calls);
+}
+
+const fn counted<T>(&calls: i32, &&value: T) -> Counted<T> =>
+    construct<Counted<T>>(values(&calls, &&value));
+
+private const fn increment(&value: i32) {
+    value += 1;
+}
+
+const fn increase<T>(&value: Counted<T>) {
+    increment(&field(value, 1));
+}
+
+const fn take<T>(&&value: Counted<T>) -> T => field(&&value, 0);

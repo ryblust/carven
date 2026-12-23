@@ -1,52 +1,24 @@
-# Types and context
+# Types and conversions
 
-This page defines type compatibility, inference, numeric operations, and borrowed
-slices.
+[Documentation](../README.md) · [Contents](README.md) · [中文](../zh/language/types.md)
 
-- [Types and compatibility](#types-and-compatibility)
-- [Nominal type parameters](#nominal-type-parameters)
-- [Type context and inference](#type-context-and-inference)
-- [Numeric types and conversions](#numeric-types-and-conversions)
-- [Read-only slices](#read-only-slices)
-- [Floating methods](#floating-methods)
-- [Numeric text parsing](#numeric-text-parsing)
+A type tells the compiler which values and operations are allowed. Write `let count: i32 = 3;` when you want an explicit type, or `let count = 3;` to infer it from the initializer. Function parameters, results, fields, and collection elements use the same type syntax.
 
-## Types and compatibility
+## Type identity
 
-The source-spellable builtin types are:
+Named types follow [module lookup, aliases, and defaults](modules.md). Structural `ptr` syntax has the [additional naming restrictions](keywords.md).
 
-```text
-bool  char  str  String  void
-i8 i16 i32 i64 isize
-u8 u16 u32 u64 usize
-f32 f64
-u8x16 mask16 f32x4 mask4 u8x32 mask32 f32x8 mask8
-```
-
-Scalar and text names, `Vector`, and `Range` are defaults from `std::core`.
-SIMD vector and mask names are defaults from `std::simd`; explicit imports and
-aliases remain available. Import `Operation` from `std::async`. These are
-ordinary bindings: declarations, imports, and type parameters can shadow them,
-and aliases preserve their canonical type identities. Runtime locals do not
-occupy type positions, but do shadow expression qualifiers. Only structural
-`ptr` retains its contextual reservation.
-
-`u8x16`, `mask16`, `f32x4`, `mask4`, `u8x32`, `mask32`, `f32x8`, and `mask8`
-are explicit fixed-width logical SIMD types.
-
-Structures and enums are nominal: identity comes from the declaration, not
-from structural similarity. Arrays are identified by both element type and
+Each struct, class, or enum declaration defines a distinct type. Two declarations with the same fields still define different types. This is called nominal type identity. Arrays are identified by both element type and
 extent. Nonempty tuples are identified by their ordered element types, arity,
 and nesting: `(i32, bool)` differs from `(bool, i32)` and `((i32,), bool)`.
 `(T,)` is a one-element tuple; `(T)` groups a type. Slices are identified by their
 element type. Function-view types include parameter access, parameter types,
 success result, and failure set.
 
-For Carven types, ordinary compatibility requires the same canonical type.
+Ordinary Carven values are compatible when they have the same type, after resolving aliases.
 Numbers, slices, text, callable views, and pointers have operation-specific
 contextual conversions.
-There are no general implicit numeric promotions, structural conversions,
-truthiness conversions, or opaque dynamically typed values.
+Carven does not generally promote numbers, convert matching field layouts, or treat non-Boolean values as conditions. It has no opaque dynamically typed value.
 
 `void` is the zero-information unit type, with the single value `()`. The empty
 tuple type `()` denotes the same canonical type as `void`. A completed call with
@@ -54,37 +26,48 @@ a `void` success result produces that value. It can be bound, passed as an
 argument, stored in a field, array or tuple, returned, and matched with a wildcard
 or binding pattern. Its default value is `()`, and two unit values compare equal.
 
-```carven
+```carven run
 fn finish() {}
-fn accept(value: void) {}
-fn example() {
-    let completed: void = finish();
-    let product: (i32, void) = (7, completed);
-    let units: [void; 2] = [(), ()];
-    accept(completed);
-}
+fn accept(_: void) {}
+let completed: void = finish();
+let product: (i32, void) = (7, completed);
+let units: [void; 2] = [(); 2];
+accept(product.1);
+println(units.length()); // 2
 ```
 
-Generated C++ represents unit values in ordinary value positions with
-`carven::runtime::Void`, including parameters and aggregate elements. An
-infallible synchronous callable with a unit result returns native C++ `void`,
-including native imports and exports. Async and fallible completion carriers
-likewise retain `void` as their success type. The source call still produces
-`()` when it completes successfully.
+See [C++ function boundaries](../interop/README.md) for the native representation of unit parameters and results.
 
 C++ checks construction and conversion operations involving external types.
+
+## Scalar types
+
+These names are default bindings from `std::core`. Integer widths include the sign bit for signed types. Signed integers use two's-complement arithmetic.
+
+| Type                      | Width and values                                                                             |
+| ------------------------- | -------------------------------------------------------------------------------------------- |
+| `i8`, `i16`, `i32`, `i64` | 8, 16, 32, 64 bits; a signed `N`-bit integer ranges from `-2^(N-1)` through `2^(N-1)-1`      |
+| `u8`, `u16`, `u32`, `u64` | 8, 16, 32, 64 bits; an unsigned `N`-bit integer ranges from zero through `2^N-1`             |
+| `isize`, `usize`          | Signed and unsigned pointer-width integers; analysis and target must use the same data model |
+| `f32`, `f64`              | IEEE 754 binary32 and binary64, including signed zeros, infinities, and NaNs                 |
+| `bool`                    | `false` and `true`; no implicit numeric or pointer truth conversion                          |
+| `char`                    | One Unicode scalar: U+0000..U+D7FF or U+E000..U+10FFFF                                       |
+| `void`, `()`              | The unit type, with the single value `()`                                                    |
+
+[`str` and `String`](text.md) represent borrowed and owning UTF-8 text. [SIMD types](../standard/collections.md) define fixed logical lane shapes. [Arrays, tuples, structs, classes, enums, and `Vector<T>`](aggregates.md), [slices `[T]`](slices.md), [pointers `ptr<T>` and `ptr<&T>`](pointers.md), [callable views `fn(...) -> R`](closures.md), [integer ranges `Range<T>`](operators.md), and [operations `Operation<T, throw E>`](async.md) have their own construction and access rules.
 
 ## Nominal type parameters
 
 Structs and payload enums can declare type and failure-set parameters:
 
-```carven
+```carven run
 struct Box<T> { value: T }
 enum Maybe<T> { None, Some(T) }
 
 let boxed = Box<i32> { value: 7 };
 let present = Maybe<i32>::Some(7);
 let absent: Maybe<String> = .None;
+println(boxed.value, present == .Some(7), absent == .None); // 7 true true
 ```
 
 A parameter is scoped to its declaration. Field and payload types can use type
@@ -104,8 +87,7 @@ Failure sets contain copyable nominal payload types; `throw ()` supplies the emp
 The declaration and its ordered canonical type and failure-set arguments
 determine nominal identity;
 repeated applications share that identity.
-Array extents and nominal failure payload types must be independent of type
-parameters. Callable-view signatures may use type and failure-set parameters.
+Callable-view signatures may use type and failure-set parameters.
 Named external C++ types may use type parameters as template arguments; native
 operations are checked by C++ after concrete substitution.
 
@@ -130,24 +112,24 @@ are not supported.
 Functions support the same parameter kinds and infer omitted arguments from their
 signature, actual argument types, and immediate expected result.
 
-## Type context and inference
+## Expected types
 
 An expected type is supplied by a surrounding source operation. It guides
 literal typing and the defined value conversions. An explicit annotation fixes
 the required type; an incompatible initializer is rejected.
 The following are supported sources of context:
 
-| Position | Source of expected type |
-| --- | --- |
-| Annotated binding or constant initializer | Declared type |
-| Assignment value | Destination type |
-| Call argument | Selected parameter type |
-| Return value | Declared or context-supplied callable result |
-| Structure field or enum payload initializer | Declared field or payload type |
-| Array element with an expected array type | Expected element type |
-| Tuple element with an expected tuple type | Corresponding element type |
-| Value-control result branch | Expected result type, when supplied |
-| Lambda parameter and result | Expected callable view, subject to explicit annotations |
+| Position                                    | Source of expected type                                 |
+| ------------------------------------------- | ------------------------------------------------------- |
+| Annotated binding or constant initializer   | Declared type                                           |
+| Assignment value                            | Destination type                                        |
+| Call argument                               | Selected parameter type                                 |
+| Return value                                | Declared or context-supplied callable result            |
+| Structure field or enum payload initializer | Declared field or payload type                          |
+| Array element with an expected array type   | Expected element type                                   |
+| Tuple element with an expected tuple type   | Corresponding element type                              |
+| Value-control result branch                 | Expected result type, when supplied                     |
+| Lambda parameter and result                 | Expected callable view, subject to explicit annotations |
 
 Grouping passes an existing expected type to its operand. Numeric and string
 literals and contextual enum cases use that expected type.
@@ -155,59 +137,56 @@ Context does not change a binding's declared type. An admitted value conversion
 can produce the expected type. Context does not supply an omitted call access
 marker or insert a capture.
 
-For ordinary binary operands, a direct unsuffixed numeric literal on the left
-obtains context from a right operand that is not a direct unsuffixed numeric
-literal. Otherwise the left operand receives the surrounding context and
-supplies context to the right operand. For equality, a direct contextual
-`.Case` or `.Case(...)` obtains its enum context from the other operand when
-that operand is not itself a direct contextual case. This selection precedes
-the numeric-literal rule. Logical operators instead require `bool` operands.
+For arithmetic, the expected numeric type reaches unsuffixed literal operands before evaluation. A typed operand can guide a literal on either side. Parentheses preserve that context and evaluation still proceeds left to right. With only literals and no outside expectation, floating spelling selects `f64`, otherwise the default is `i32`.
 
-Integer range bounds use the same numeric sibling-selection rule when there is
-no expected `Range<T>` type. An expected `Range<T>` supplies `T` to the bounds.
-Thus `0..text.byte_length()` has type `Range<usize>`: the literal is checked directly as
-`usize`, without converting an `i32` value. Two unsuffixed bounds without an
-expected type still default to `i32`. Suffixed literals and existing bindings
-keep their types; incompatible bounds and literals outside the selected type's
-range are rejected. This applies to stored ranges, calls, returns, and loops.
+```carven run
+let whole = 1 / 2;
+let half: f64 = (1 / 2);
+let converted = (1 / 2) as f64;
+let length = 3usize;
+println(whole, half, converted);
+println((0) + length, (1 / 2) + 0.25);
+```
 
-These sibling-selection rules inspect the direct operand form: they do not
-search inside grouping, unary operations, or composite expressions to discover
-a literal or case. Thus grouping can receive context without itself acting as
-a direct contextual operand for sibling selection. Type-context selection
-never changes runtime left-to-right evaluation order.
+The three divisions produce integer zero, floating 0.5, and zero converted to `f64`. The conversion takes place after its operand is evaluated. The final sum is 0.75. The range `0..length` uses `usize` on both sides. Comparisons use context from the operands and produce their own result type. When comparing against a case, write the known enum value first, as in `status == .Ready`.
 
-Without an annotation, a runtime binding takes its initializer's inferred
-type; later uses do not revise it. There is no general search for a
-type that would make all uses succeed. A contextual form without a determining
-context is invalid; spell the type or enum owner explicitly.
+Named values, suffixed literals, function results and explicit conversions keep their types. For `let n = 2;`, divide by `n as f64` in a floating expression. Subsequent uses never revise the type of `n`.
 
-## Numeric types and conversions
+## Contextual adaptations
+
+An expected type can select the following value adaptations:
+
+| Source                     | Expected type and result                                    |
+| -------------------------- | ----------------------------------------------------------- |
+| Unsuffixed numeric literal | An applicable numeric type within the literal’s range |
+| String literal             | An owning `String` when required                            |
+| `String`                   | A borrowed `str` view                                       |
+| Array or `Vector<T>`       | A borrowed `[T]` view                                       |
+| Concrete callable          | A compatible non-owning callable view                       |
+| `ptr<&T>`                  | `ptr<T>`, narrowing target access                           |
+
+The source's type stays unchanged. Write arguments require matching existing storage. A completed constant retains an owning String unless an explicit `str` destination requests a view. Text, slice, callable, and pointer adaptations retain their owning references' lifetime and access requirements.
+
+## Numeric literals
 
 The integer types are the fixed-width signed and unsigned types plus `isize`
 and `usize`; the floating types are `f32` and `f64`. `char` is not numeric.
 Unsuffixed integer literals default to `i32` and unsuffixed floating literals
 default to `f64`. In an expected numeric context, an unsuffixed literal may
-instead adopt a representable type from the same integer or floating family.
+adopt the expected type. An integer literal must be exactly representable to enter a floating context. For `f32`, 16777216 and 16777218 qualify, but 16777217 requires an explicit conversion such as `16777217 as f32` to accept rounding. A floating spelling cannot enter an integer context.
 Floating literal text is converted directly to the selected precision using the
 host's native parsing, without an intermediate floating type. A literal outside
-the selected type's conversion range is rejected.
+the selected type's conversion range is rejected. Negation is checked with the literal's sign, including through grouping: `-(2147483648)` is the `i32` minimum, while `2147483648` alone is out of range.
 
-Integer literals with `ns`, `us`, `ms`, or `s` suffixes produce the ordinary
-`Duration` struct declared in `std::time` without a type import. Naming `Duration` in an
-annotation or constructor requires its ordinary import from `std::time`.
-`100ms` has the same value as
-`Duration { nanoseconds: 100000000 }`; it is not a distinct numeric type.
-Scaling is checked at compilation and the result must fit signed `i64`
-nanoseconds. `-9223372036854775808ns` is admitted. Floating duration literals
-are not supported. Dynamic values use the ordinary checked constructors such
-as `milliseconds(value)?`.
+For `ns`, `us`, `ms`, and `s` suffixes and checked duration construction, see [time](../standard/async.md).
 
 Numeric types are otherwise compatible only with the identical
 canonical type. There is no implicit integer promotion, signedness conversion,
 or integer-to-floating conversion.
 
-When neither type is external C++, `expression as Type` accepts exactly:
+## `as` conversions
+
+`expression as Type` supports identity conversion and the numeric and text conversions below. Pointer erasure and restoration follow the separate [pointer conversion rules](pointers.md). Conversions involving external C++ types are checked by C++.
 
 - identity conversion between the same canonical type;
 - every integer-to-integer conversion;
@@ -222,10 +201,14 @@ It rejects narrowing `f64` to `f32`, floating-point to integer or `bool`,
 `bool` to floating-point, integer to enum, other conversions between `char` and a
 numeric type, and `String` to `str` through `as`.
 
+An integer-to-integer cast keeps the residue modulo `2^N`, where `N` is the target width. An unsigned target uses that residue; a signed target interprets the same bits as a two's-complement value.
+
 Integer-to-`bool` yields `false` for zero and `true` for every nonzero value,
 including negative values. `bool`-to-integer yields zero for `false` and one for
 `true` in the requested integer type. These conversions require `as`; they do
 not make integer conditions valid.
+
+## Arithmetic and termination
 
 Integer negate, add, subtract, multiply, and left shift wrap at the
 Carven type width; compound assignment and increment/decrement inherit the same
@@ -233,15 +216,18 @@ rule. Signed `MIN / -1` returns `MIN`, with remainder zero. Division or remainde
 by zero and a negative or out-of-width shift count terminate at runtime with a
 trap report and diagnose during static execution. Signed right shift is arithmetic.
 
+```carven run
+const wrapped: i32 = 2147483647 + 1;
+let runtime: u8 = 255u8 + 1;
+println(wrapped, runtime); // -2147483648 0
+```
+
 `isize` and `usize` are the signed and unsigned native-model integers. Their
 width is fixed by the supported compilation data model and participates in the
 ordinary integer rules above. Analysis uses the host pointer-sized integer
 widths; the target must use the same data model.
 
-`f32` and `f64` use IEEE 754 binary32 and binary64 storage. Both provide
-`is_finite() -> bool`, which is true for zeros, subnormal values, and normal
-values, and false for infinities and NaNs. The query evaluates its receiver once
-and is available in constant, interpreted, and native execution. Runtime floating
+`f32` and `f64` use IEEE 754 binary32 and binary64 storage. See [floating methods](#floating-methods) for queries and scalar operations. Runtime floating
 arithmetic and integer-to-floating conversion use the corresponding native C++
 operations. The language does not supply a rounding-mode control or a separate
 floating exception mechanism. Native floating results depend on the selected
@@ -260,39 +246,7 @@ implemented.
 
 ## Read-only slices
 
-`[T]` is a copyable, nonowning, read-only view of contiguous elements. `[T; N]`
-denotes a fixed array. Arrays and `Vector<T>` create views explicitly through
-`slice()`. When a destination requires `[T]`, either owner implicitly creates
-the same borrowed view. This applies to bindings, assignments, arguments,
-returns, and aggregate elements. Both owners also support `slice(start, end)`
-directly. Element types remain invariant; Write arguments require an actual slice
-slot. Array literals use the expected slice element type, including empty
-literals. Without a slice destination, an array remains an array. Conversion does
-not extend backing lifetimes.
-
-Calling `slice()` on an existing slice preserves its backing and range.
-Slices provide `length() -> usize`, `is_empty() -> bool`, read-only integer
-indexing, Read iteration, and `slice(start: usize, end: usize) -> [T]` with a
-half-open range. Empty ranges, including `slice(length, length)`, are valid. Invalid
-indices and ranges terminate, following array bounds handling. Slices do not
-support element writes, Write iteration, pointer extraction, or comparison.
-Their element representation is invariant; creating a view never converts or
-copies its elements. Reading an element follows the ordinary Read/value rules.
-
-Slice and text views share storage-borrow analysis. A view with known Carven
-backing protects its entire array, Vector, or String against mutation, replacement, Take, and destruction.
-Disjoint subranges are not analyzed separately. Copies, arguments, returned
-values, aggregate fields, closures, and failure values retain backing relations.
-Extracting an element also retains any borrows inside that element. Temporary
-backing follows existing expression and retained-loop rules; storing a view
-does not extend its lifetime.
-
-`str::from_utf8(bytes)` validates `[u8]` and borrows its storage.
-The returned text follows the same lifetime and mutation
-checks as slices.
-
-Constant initializers can retain completed array or Vector contents as slices
-with immutable program-lifetime backing.
+`[T]` is a read-only view; `[T; N]` is an owning fixed array. See [slices](slices.md) for construction, operations, borrowing, and constant storage. [`str::from_utf8(bytes)`](text.md) borrows `[u8]` storage under the same lifetime and mutation rules.
 
 ## Floating methods
 
@@ -302,13 +256,13 @@ native execution. Numeric arguments must have the receiver's precision;
 unsuffixed literals receive that expected type. Numeric results retain the
 receiver's precision.
 
-| Method | Contract |
-| --- | --- |
-| `value.is_finite() -> bool` | False for NaN and either infinity |
-| `value.abs()` | Positive magnitude; either zero becomes +0; NaN remains NaN |
-| `value.min(other)` / `value.max(other)` | Propagate either NaN; equal numbers retain the receiver, including its zero sign |
-| `value.clamp(lower, upper)` | Assert `lower <= upper`, including ordered bounds; preserve a NaN value and return the selected bound or value |
-| `value.sqrt()` | Preserve signed zero and +infinity; negative nonzero inputs, -infinity, and NaN produce NaN |
+| Method                                  | Contract                                                                                                       |
+| --------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `value.is_finite() -> bool`             | False for NaN and either infinity                                                                              |
+| `value.abs()`                           | Absolute value; both +0 and -0 become +0; NaN remains NaN                                                      |
+| `value.min(other)` / `value.max(other)` | Propagate either NaN; equal numbers retain the receiver, including its zero sign                               |
+| `value.clamp(lower, upper)`             | Assert `lower <= upper`, including ordered bounds; preserve a NaN value and return the selected bound or value |
+| `value.sqrt()`                          | Preserve signed zero and +infinity; negative nonzero inputs, -infinity, and NaN produce NaN                    |
 
 Equal clamp bounds are valid. Reversed or NaN bounds are assertion failures,
 including when the result is discarded; they are not typed failures. The receiver

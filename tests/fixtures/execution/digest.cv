@@ -1,0 +1,22 @@
+import std::collections using { ByteDigest, hash_bytes }
+
+private fn main() {
+    var whole = ByteDigest::new();
+    whole.update("hello".bytes);
+    var chunks = ByteDigest::new();
+    chunks.update("he".bytes);
+    chunks.update("llo".bytes);
+    let expected = whole.value();
+    let split = chunks.value();
+    assert(expected.0 == split.0 && expected.1 == split.1);
+    let before = chunks.value();
+    var copied = chunks;
+    copied.update("!".bytes);
+    let retained = chunks.value();
+    let changed = copied.value();
+    assert(retained.0 == before.0 && retained.1 == before.1);
+    assert(changed.0 != before.0 || changed.1 != before.1);
+    assert(hash_bytes("hello".bytes) == whole.value().0);
+    let (first, second) = whole.value();
+    println(f"{first:016x}{second:016x}");
+}

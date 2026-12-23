@@ -1,0 +1,1528 @@
+import tests.support.native using { ProcessFailure, test_workspace }
+import std::collections using ByteDigest;
+import std::fs using {
+    FileError,
+    canonical,
+    create_directories,
+    join,
+    parent,
+    read_bytes,
+    read_text,
+    resolve,
+    status,
+    write_bytes,
+    write_text,
+}
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::process using { Process, ProcessError, operating_system, run, run_with }
+import std::utf using { UTF8Error, contains, ends_with, find }
+
+private struct VerificationError {
+    message: String,
+}
+
+private fn expect(condition: bool, message: str) throw VerificationError {
+    if !condition => throw VerificationError { message: message };
+}
+
+private fn occurrences(text: str, part: str) -> usize {
+    assert(!part.is_empty(), "a diagnostic marker must contain text");
+    var rest = text;
+    var count = 0usize;
+    while true {
+        match find(rest, part) {
+            .Found(start) => {
+                count += 1;
+                rest = str::from_utf8_unchecked(
+                    rest.bytes.slice(start + part.byte_length(), rest.byte_length())
+                );
+            },
+            .Missing => break,
+        }
+    }
+    return count;
+}
+
+private fn digest(bytes: [u8]) -> (u64, u64) {
+    var value = ByteDigest::new();
+    value.update(bytes);
+    return value.value();
+}
+
+private struct Result {
+    status: i32,
+    output: String,
+    error: String,
+}
+
+private fn invoke(
+    compiler: str,
+    work: str,
+    arguments: [String],
+    label: str
+) -> Result throw FileError + ProcessError {
+    let logs = parent(work);
+    let output = join(logs, f"{label}.out");
+    let error = join(logs, f"{label}.err");
+    let code = run_with(
+        compiler,
+        arguments,
+        {
+            directory: work,
+            stdout: output,
+            stderr: error,
+        }
+    )?;
+    return {
+        status: code,
+        output: read_text(output)?,
+        error: read_text(error)?,
+    };
+}
+
+private fn rejected(result: Result, needle: str) throw VerificationError {
+    expect(result.status != 0, "invalid input must fail")?;
+    expect(contains(result.error, needle), f"diagnostic is missing '{needle}': {result.error}")?;
+}
+
+private fn verify_syntax_errors(
+    compiler: str,
+    work: str
+) throw FileError + ProcessError + VerificationError {
+    var source: String = "fn first() { let value = ; }\nfn second() -> ;\n";
+    for index in 3..11 {
+        source.append_format(f"fn broken_{index}() -> ;\n");
+    }
+    write_text(join(work, "syntax.cv"), source)?;
+
+    let checked = invoke(compiler, work, ["check", "syntax.cv"], "syntax-check")?;
+    rejected(checked, "syntax.cv:1:26: error:")?;
+    let ordered = match (
+        find(checked.error, "syntax.cv:1:26: error:"),
+        find(checked.error, "syntax.cv:2:16: error:")
+    ) {
+        (.Found(first), .Found(second)) => first < second,
+        _ => false,
+    };
+    expect(ordered, checked.error)?;
+    expect(occurrences(checked.error, "error:") == 8, checked.error)?;
+    expect(checked.output.is_empty(), "syntax diagnostics went to stdout")?;
+
+    let compiled = invoke(
+        compiler,
+        work,
+        ["compile", "syntax.cv", "-o", "invalid-product"],
+        "syntax-compile"
+    )?;
+    expect(compiled.status != 0 && compiled.error == checked.error, compiled.error)?;
+    expect(compiled.output.is_empty(), "invalid syntax emitted artifact stdout")?;
+    expect(status(join(work, "invalid-product"))? == .Missing, "invalid syntax wrote an artifact")?;
+
+    let duplicate = join(work, "duplicate.cv");
+    write_text(duplicate, "fn Item() {}\nstruct Item {}\n")?;
+    let human = invoke(compiler, work, ["check", "duplicate.cv"], "duplicate-human")?;
+    rejected(human, "duplicate.cv:2:8: error: duplicate declaration of 'Item'")?;
+    expect(contains(human.error, "duplicate.cv:1:4: note:"), human.error)?;
+    expect(occurrences(human.error, "error:") == 1, human.error)?;
+
+    let prefix = "// 中文\r\nstruct ";
+    let before = f"{prefix}Item {{}}\r\nfn ";
+    write_text(duplicate, f"{before}Item() {{}}\r\n")?;
+    let machine = invoke(compiler, work, ["check", "--json", "duplicate.cv"], "duplicate-json")?;
+    try {
+        let report = JSONValue::parse(machine.output)?;
+        let issues = report.elements_at("diagnostics")?;
+        expect(machine.status == 1 && issues.length() == 1, machine.output)?;
+        let primary = issues[0].get("range")?;
+        let notes = issues[0].elements_at("related")?;
+        expect(
+            issues[0].get_str("code")? == "CV-DUPLICATE-DECLARATION"
+            && primary.get_u64("start")? == before.byte_length() as u64
+            && primary.get_u64("end")? == before.byte_length() as u64 + 4
+            && notes.length() == 1
+            && notes[0].get_str("role")? == "previous_declaration"
+            && notes[0].get_str("path")? == issues[0].get_str("path")?
+            && notes[0].get("range")?.get_u64("start")? == prefix.byte_length() as u64
+            && notes[0].get("range")?.get_u64("end")? == prefix.byte_length() as u64 + 4,
+            machine.output
+        )?;
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => throw VerificationError {
+            message: machine.output
+        },
+    }
+}
+
+private fn verify_lint(
+    compiler: str,
+    work: str
+) throw FileError + ProcessError + VerificationError {
+    write_text(
+        join(work, "context.cv"),
+        r"""
+        import std::testing using require as ensure;
+        fn helper() { check(true); }
+        fn main() { ensure(true); assert(true); }
+        """
+    )?;
+    let context = invoke(compiler, work, ["lint", "context.cv"], "context-lint")?;
+    expect(
+        context.status == 0
+        && occurrences(context.error, "CV-LINT-TEST-CONTEXT") == 1
+        && contains(context.error, "context.cv:3:13:"),
+        context.error
+    )?;
+
+    write_text(
+        join(work, "take.cv"),
+        r"""
+        class Page {
+            text: String,
+            fn make() -> Page => { text: "ready" };
+            fn finish(&&self) -> String => (&&self).text;
+            fn read(self) -> String => self.text;
+        }
+        fn fresh() -> String => "fresh";
+        fn consume(&&value: String) { println(value); }
+        fn main() {
+            let named = fresh();
+            consume(&&named);
+            consume(&&fresh());
+            let page = Page::make();
+            let other = Page::make();
+            println((&&page).finish(), (&&other).read());
+            consume(&&// keep
+                fresh());
+            consume((&&fresh()));
+            let n = 1;
+            assert(identity(&&n + 2 * 3) == 7 && n == 1);
+        }
+        fn identity(&&n: i32) -> i32 => n;
+        """
+    )?;
+    let normal = invoke(compiler, work, ["check", "take.cv"], "take-check")?;
+    expect(normal.status == 0 && normal.error.is_empty(), normal.error)?;
+    let lint = invoke(compiler, work, ["lint", "take.cv"], "take-lint")?;
+    expect(lint.status == 0 && lint.output.is_empty(), lint.error)?;
+    expect(
+        occurrences(lint.error, "CV-LINT-REDUNDANT-TAKE") == 5
+        && contains(lint.error, "take.cv:12:13:")
+        && contains(lint.error, "consume(&&fresh());"),
+        lint.error
+    )?;
+
+    let take = invoke(compiler, work, ["fix", "--dry-run", "take.cv"], "take-preview")?;
+    expect(
+        take.status == 0
+        && contains(take.output, "println(page.finish(), (&&other).read());")
+        && contains(take.output, "consume(&&named);")
+        && contains(take.output, "consume(fresh());")
+        && contains(take.output, "consume(// keep\n        fresh());")
+        && contains(take.output, "consume((fresh()));")
+        && contains(take.output, "identity(n + 2 * 3) == 7 && n == 1")
+        && contains(take.output, "(&&self).text"),
+        take.output
+    )?;
+
+    let applied = invoke(compiler, work, ["fix", "take.cv"], "take-apply")?;
+    expect(applied.status == 0 && read_text(join(work, "take.cv"))? == take.output, applied.error)?;
+    let again = invoke(compiler, work, ["fix", "--dry-run", "take.cv"], "take-again")?;
+    expect(again.status == 0 && again.output == take.output, again.error)?;
+
+    let path = join(work, "cases.cv");
+    let original: str = r"""
+        import std::fs using parent;
+        const folder = parent("fixture/value.cpp");
+        const { assert(folder == "fixture"); }
+        enum Kind { WrongKind }
+        enum Other { WrongKind }
+        fn value() -> Kind { return Kind::WrongKind; }
+        fn one() throw Kind { throw Kind::WrongKind; }
+        fn two(which: bool) throw Kind + Other {
+            if which => throw Kind::WrongKind;
+            throw Other::WrongKind;
+        }
+        fn main() {
+            let chosen = value();
+            try { one()?; two(true)?; } catch { _ => {}, }
+        }
+        """;
+    write_text(path, original)?;
+    let report = invoke(compiler, work, ["lint", "--json", "cases.cv"], "cases-report")?;
+    expect(
+        report.status == 0
+        && occurrences(report.output, "CV-LINT-CONTEXTUAL-CASE") == 2
+        && occurrences(report.output, "CV-LINT-EXPRESSION-BODY") == 1,
+        report.output
+    )?;
+    let preview = invoke(compiler, work, ["fix", "--dry-run", "cases.cv"], "cases-preview")?;
+    expect(preview.status == 0 && read_text(path)? == original, preview.error)?;
+    expect(
+        contains(preview.output, "fn value() -> Kind => .WrongKind;")
+        && contains(preview.output, "throw .WrongKind;")
+        && contains(preview.output, "if which => throw Kind::WrongKind;")
+        && contains(preview.output, "throw Other::WrongKind;"),
+        preview.output
+    )?;
+    let fixed = invoke(compiler, work, ["fix", "cases.cv"], "cases-apply")?;
+    expect(fixed.status == 0 && read_text(path)? == preview.output, fixed.error)?;
+    let clean = invoke(compiler, work, ["lint", "cases.cv"], "cases-clean")?;
+    expect(clean.status == 0 && clean.error.is_empty(), clean.error)?;
+
+    let blocked = join(work, "blocked.cv");
+    let clock: str = r"""
+        import std::fs using parent;
+        import std::time using TimePoint;
+        const folder = parent("fixture/value.cpp");
+        const start = TimePoint::now();
+        fn value() -> String { return folder; }
+        """;
+    write_text(blocked, clock)?;
+    let denied = invoke(compiler, work, ["fix", "--dry-run", "blocked.cv"], "fix-clock")?;
+    rejected(denied, "environment effects are not permitted by this host")?;
+    expect(denied.output.is_empty() && read_text(blocked)? == clock, denied.error)?;
+
+    let writing: str = r"""
+        import std::fs using write_text;
+        const { write_text("guard.txt", "changed")?; }
+        fn value() -> i32 { return 1; }
+        """;
+    let guard = join(work, "guard.txt");
+    write_text(guard, "original")?;
+    write_text(blocked, writing)?;
+    let refused = invoke(compiler, work, ["fix", "blocked.cv"], "fix-write")?;
+    rejected(refused, "environment effects are not permitted by this host")?;
+    expect(read_text(blocked)? == writing && read_text(guard)? == "original", refused.error)?;
+
+    for (source, location, message) in [
+        (
+            "fn main() { println(missing_value); }\n",
+            "unknown.cv:1:21:",
+            "unknown value name 'missing_value'"
+        ),
+        ("fn main() { let value: MissingType = 0; }\n", "unknown.cv:1:24:", "unknown type name"),
+    ] {
+        write_text(join(work, "unknown.cv"), source)?;
+        let normal = invoke(compiler, work, ["check", "unknown.cv"], "unknown-check")?;
+        let lint = invoke(compiler, work, ["lint", "unknown.cv"], "unknown-lint")?;
+        rejected(normal, message)?;
+        expect(contains(normal.error, location), normal.error)?;
+        expect(
+            lint.status == normal.status && lint.error == normal.error && lint.output.is_empty(),
+            lint.error
+        )?;
+    }
+}
+
+private fn verify_interpreter_controls(
+    compiler: str,
+    work: str
+) throw FileError + ProcessError + VerificationError {
+    let source = join(work, "trace.cv");
+    write_text(source, "const { println(42); }\n")?;
+    for mode in ["interpret", "run"] {
+        let result = invoke(compiler, work, [mode, "trace.cv"], "no-entry")?;
+        rejected(result, "running a program requires a runtime entry point")?;
+        expect(
+            result.output == "42\n"
+            && contains(result.error, "trace.cv")
+            && contains(result.error, "carven check"),
+            result.error
+        )?;
+    }
+    write_text(
+        source,
+        r"""
+        const fn initial() -> i32 { println("static"); return 4; }
+        const seed = initial();
+        struct Failure {}
+        fn raises() throw Failure { throw Failure {}; }
+        fn next(value: i32) -> i32 => value + 1;
+        fn main() {
+            try { raises()?; } catch { Failure(_) => {}, }
+            println(next(seed));
+        }
+        """
+    )?;
+    let traced = invoke(compiler, work, ["interpret", "--trace", "trace.cv"], "interpret-trace")?;
+    expect(traced.status == 0 && traced.output == "static\n5\n", traced.error)?;
+    expect(
+        contains(traced.error, "trace.cv:")
+        && contains(traced.error, ": statement")
+        && contains(traced.error, "call raises")
+        && !contains(traced.error, "return raises")
+        && contains(traced.error, "call next")
+        && contains(traced.error, "return next")
+        && !contains(traced.error, "call initial"),
+        f"trace must follow the interpreted calls and successful returns: {traced.error}"
+    )?;
+    let capped = invoke(
+        compiler,
+        work,
+        ["interpret", "--max-steps", "0", "trace.cv"],
+        "interpret-zero"
+    )?;
+    rejected(capped, "step budget exhausted")?;
+    expect(capped.output == "static\n", "the runtime limit must allow static initialization")?;
+    write_text(source, "fn main() {}\n")?;
+    rejected(
+        invoke(compiler, work, ["interpret", "--max-steps", "0", "trace.cv"], "interpret-entry")?,
+        "step budget exhausted"
+    )?;
+    write_text(source, "fn main() { while true {} }\n")?;
+    let looped = invoke(
+        compiler,
+        work,
+        ["interpret", "trace.cv", "--max-steps", "40"],
+        "interpret-loop"
+    )?;
+    rejected(looped, "step budget exhausted")?;
+}
+
+private fn verify_process(
+    compiler: str,
+    work: str
+) throw FileError + ProcessError + VerificationError {
+    create_directories(work)?;
+    let project = resolve("tests/fixtures/process")?;
+    let fixture = read_text(join(project, "process.cv"))?;
+    let build = invoke(compiler, project, ["build", "--debug"], join(work, "process-build"))?;
+    expect(build.status == 0, f"cannot build the process fixture: {build.error}")?;
+    let suffix = if operating_system() == .Windows { ".exe" } else { "" };
+    let child = resolve(f"build/tests/process-project/debug/bin/process-probe{suffix}")?;
+    for interpreted in [true, false] {
+        let mode = if interpreted { "interpreted" } else { "native" };
+        let directory = join(work, mode);
+        create_directories(join(directory, "child"))?;
+        write_text(join(directory, "location"), "parent")?;
+        write_text(join(directory, "child/location"), "child")?;
+        let result = if interpreted {
+            write_text(join(directory, "process.cv"), fixture)?;
+            invoke(compiler, directory, ["interpret", "process.cv", "--", child], mode)?
+        } else {
+            invoke(child, directory, [child], mode)?
+        };
+        expect(
+            result.status == 0,
+            f"{mode} process fixture exited {result.status}: {result.error}"
+        )?;
+        expect(
+            result.output == "out run parent|out default parent|out stderr parent|"
+            && result.error == "err run parent|err default parent|err stdout parent|",
+            f"{mode} process fixture did not inherit the requested streams"
+        )?;
+    }
+}
+
+private fn invalid_encoding(result: Result) throw VerificationError {
+    rejected(result, "source is not valid UTF-8")?;
+    expect(
+        contains(result.error, "help: save the file as UTF-8"),
+        "encoding repair hint is missing"
+    )?;
+    expect(contains(result.error, "byte offset"), "encoding byte offset is missing")?;
+    expect(occurrences(result.error, "error:") == 1, "encoding error was repeated")?;
+    expect(result.output.is_empty(), "encoding error polluted stdout")?;
+}
+
+// A valid program can still change meaning after renaming. Exercise both
+// directions of capture and keep explicit aliases local to the importer.
+private fn rename_preview(
+    compiler: str,
+    work: str
+) throw FileError + ProcessError + VerificationError {
+    let root = join(work, "rename");
+    create_directories(root)?;
+    write_text(
+        join(root, "build.cv"),
+        r"""
+        import std::build using project;
+        project({targets:[
+            {name:"one",sources:["one.cv"], ...},
+            {name:"two",sources:["two.cv"], ...}
+        ], ...})?;
+        """
+    )?;
+    let api = join(root, "value.cv");
+    let one = join(root, "one.cv");
+    let two = join(root, "two.cv");
+    let declaration = "fn emit(n: i32) {}\n";
+    let direct = r"""
+        // 中文 emit
+        import .value using emit;
+        fn other(n: i32) {}
+        fn main() {
+            let local = other;
+            let action = emit;
+            emit(1);
+            println(2);
+            let text = "emit";
+        }
+        """;
+    let alias = "import .value using emit as keep; fn main() { keep(3); }\n";
+    write_text(api, declaration)?;
+    write_text(one, direct)?;
+    write_text(two, alias)?;
+    let preview = invoke(compiler, root, ["rename", "emit", "publish", "--dry-run"], "preview")?;
+    expect(
+        preview.status == 0
+        && occurrences(preview.output, "emit -> publish") == 5
+        && contains(preview.output, "Debug + Release"),
+        f"unexpected rename preview: {preview.error} {preview.output}"
+    )?;
+    for (name, reason) in [
+        ("local", "reference lost"),
+        ("println", "new reference captured"),
+        ("if", "identifiers")
+    ] {
+        let denied = invoke(compiler, root, ["rename", "emit", name, "--dry-run"], "denied")?;
+        rejected(denied, reason)?;
+        expect(denied.output.is_empty(), "a rejected rename leaked a partial edit")?;
+    }
+    expect(
+        read_text(api)? == declaration && read_text(one)? == direct && read_text(two)? == alias,
+        "rename wrote project sources"
+    )?;
+    write_text(two, "import .value using emit as emit; fn main() { emit(3); }\n")?;
+    rejected(
+        invoke(compiler, root, ["rename", "emit", "send", "--dry-run"], "same-alias")?,
+        "alias"
+    )?;
+    write_text(two, alias)?;
+    let restored = invoke(compiler, root, ["rename", "emit", "go", "--dry-run"], "restored")?;
+    expect(
+        restored.status == 0 && occurrences(restored.output, "emit -> go") == 5,
+        "a withdrawn conflict still blocked the rename"
+    )?;
+
+    // The two aliases share a declaration, and another module uses the same
+    // alias spelling. Only the chosen local binding and its uses may move.
+    let aliases = r"""
+        import .value using { emit as keep, emit // preserve this second local binding
+            as other }
+        fn main() {
+            let local = other;
+            keep(3);
+            other(4);
+            let action = keep;
+            println(5);
+        }
+        """;
+    write_text(one, aliases)?;
+    // Both references still bind the original function after emit -> other,
+    // but 'other as other' would make a later rename ambiguous.
+    let merged = invoke(compiler, root, ["rename", "emit", "other", "--dry-run"], "merged")?;
+    rejected(merged, "same-spelling import alias")?;
+    expect(merged.output.is_empty(), "an alias collision leaked proposed edits")?;
+    for at in ["1:31", "5:6"] {
+        let local = invoke(
+            compiler,
+            root,
+            ["rename", "one.cv", "--at", at, "deliver", "--dry-run"],
+            "alias"
+        )?;
+        expect(
+            local.status == 0
+            && occurrences(local.output, "keep -> deliver") == 3
+            && occurrences(local.output, " -> ") == 3
+            && !contains(local.output, "two.cv")
+            && !contains(local.output, "value.cv"),
+            f"unexpected import alias edits: {local.error} {local.output}"
+        )?;
+    }
+    for (name, reason) in [
+        ("local", "reference lost"),
+        ("println", "new reference captured"),
+        ("other", "existing import alias"),
+        ("emit", "distinct identifiers")
+    ] {
+        let denied = invoke(
+            compiler,
+            root,
+            ["rename", "one.cv", "--at", "5:6", name, "--dry-run"],
+            "blocked"
+        )?;
+        rejected(denied, reason)?;
+        expect(denied.output.is_empty(), "alias conflict leaked proposed edits")?;
+    }
+    expect(
+        read_text(api)? == declaration && read_text(one)? == aliases && read_text(two)? == alias,
+        "alias preview must not write files"
+    )?;
+
+    write_text(api, f"{declaration}struct Player {{ health:i32, mana:i32 }}\n")?;
+    let fields = r"""
+        import .value using Player;
+        struct Enemy { health:i32 }
+        fn read(p: Player) -> i32 => p.health;
+        fn main() {
+            let health = 42;
+            let p = Player { health:health, mana:2 };
+            println(read(p), "health", Enemy { health:1 }.health);
+        }
+        """;
+    write_text(one, fields)?;
+    let position: [String;6] = ["rename", "one.cv", "--at", "3:32", "life", "--dry-run"];
+    let field = invoke(compiler, root, position, "field")?;
+    expect(
+        field.status == 0 && occurrences(field.output, "health -> life") == 3,
+        f"expected only the declaration, read and initializer: {field.error} {field.output}"
+    )?;
+    rejected(
+        invoke(
+            compiler,
+            root,
+            ["rename", "one.cv", "--at", "3:32", "mana", "--dry-run"],
+            "collision"
+        )?,
+        "duplicate record field"
+    )?;
+    write_text(
+        two,
+        "import .value using Player; fn echo(p:Player) -> i32 => p.health; fn main() {}"
+    )?;
+    write_text(
+        one,
+        f"{fields}\nfn label(p:Player) -> i32 => match p {{ Player {{ health: x, ... }} => x, }};"
+    )?;
+    let labelled = invoke(compiler, root, position, "label")?;
+    expect(
+        labelled.status == 0 && occurrences(labelled.output, "health -> life") == 5,
+        f"expected both entries and only the explicit pattern label: {labelled.error} {labelled.output}"
+    )?;
+    write_text(
+        one,
+        f"{fields}\nfn local(p:Player) -> i32 => match p {{ Player {{ health, ... }} => health, }};"
+    )?;
+    rejected(invoke(compiler, root, position, "dual")?, "also declares a local")?;
+    write_text(two, alias)?;
+    write_text(
+        one,
+        f"import std::meta using meta; {fields}\nfn key() -> str => meta<Player>().fields[0].name;\n"
+    )?;
+    let observed = invoke(compiler, root, position, "observed")?;
+    expect(
+        observed.status == 0
+        && contains(observed.output, "Reflected name read at")
+        && occurrences(observed.output, "health -> life") == 3,
+        f"expected a separate field-name warning: {observed.error} {observed.output}"
+    )?;
+}
+
+private fn project_entries(
+    compiler: str,
+    work: str
+) throw FileError + ProcessError + VerificationError {
+    let project = join(work, "new-tool");
+    rejected(invoke(compiler, work, ["init"], "missing-directory")?, "carven init <directory>")?;
+    expect(status(join(work, "app"))? == .Missing, "init created an implicit app")?;
+    create_directories(project)?;
+    let ignore = join(project, ".gitignore");
+    write_text(ignore, "/notes\n")?;
+    expect(invoke(compiler, work, ["init", "new-tool"], "init")?.status == 0, "init failed")?;
+    expect(read_text(ignore)? == "/notes\n", "init overwrote an existing ignore file")?;
+    let overview = invoke(compiler, project, ["inspect"], "project-overview")?;
+    expect(
+        overview.status == 0 && contains(overview.output, "src/main.cv"),
+        "missing project entry"
+    )?;
+    let found = invoke(compiler, project, ["search", "--exact", "main"], "project-search")?;
+    expect(
+        found.status == 0
+        && contains(found.output, "main::main")
+        && !contains(found.output, "bare fn"),
+        "a default declaration must be searchable without a synthetic visibility modifier"
+    )?;
+    let literal = invoke(compiler, project, ["search", "--", "--json", "extra"], "literal-json")?;
+    expect(
+        literal.status == 2
+        && literal.output.is_empty()
+        && contains(literal.error, "expected a single selection"),
+        "a literal name must not enable JSON errors"
+    )?;
+    let invalid = invoke(compiler, project, ["inspect", "--unknown", "--json"], "json-usage")?;
+    let entry = invoke(compiler, project, ["inspect", "main", "--json"], "project-ambiguous")?;
+    try {
+        expect(
+            invalid.status == 2
+            && invalid.error.is_empty()
+            && JSONValue::parse(invalid.output)?.get_str("error")? == "unknown option '--unknown'",
+            "JSON output must apply to earlier option errors"
+        )?;
+        expect(
+            entry.status == 2
+            && entry.error.is_empty()
+            && JSONValue::parse(entry.output)?.get_str("error")? == "ambiguous",
+            "module and declaration collide"
+        )?;
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => throw VerificationError {
+            message: "invalid inspect error response"
+        },
+    }
+    let methods = invoke(
+        compiler,
+        project,
+        ["search", "method", "--std", "--export", "--json"],
+        "exported-methods"
+    )?;
+    try {
+        var parse = false;
+        var push = false;
+        var json = false;
+        for item in JSONValue::parse(methods.output)?.elements_at("items")? {
+            let name = item.get_str("qualified")?;
+            if name == "std::core::i32::parse" =>
+                parse = item.get("declared_failures")?.as_i64()? == 1;
+            if name == "std::core::Vector::push" => push = true;
+            if name == "std::json::JSONValue::parse" => json = true;
+        }
+        expect(parse && push && json, "exported methods include source and intrinsic contracts")?;
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => throw VerificationError {
+            message: "invalid exported method response"
+        },
+    }
+    let builtin = invoke(
+        compiler,
+        project,
+        ["inspect", "std::core::Vector::push", "--std", "--json"],
+        "builtin-method"
+    )?;
+    try {
+        let result = JSONValue::parse(builtin.output)?;
+        let items = result.elements_at("items")?;
+        expect(
+            builtin.status == 0
+            && items.length() == 1
+            && items[0].get_str("qualified")? == "std::core::Vector::push"
+            && items[0].get("location")?.get_str("path")?.is_empty()
+            && contains(items[0].get_str("signature")?, "Read or Take"),
+            "a built-in method must describe its contract without inventing a source path"
+        )?;
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => throw VerificationError {
+            message: "invalid builtin response"
+        },
+    }
+    let selected = invoke(
+        compiler,
+        project,
+        ["inspect", "src/main.cv", "--at", "1:4", "--refs"],
+        "project-location"
+    )?;
+    expect(
+        selected.status == 0 && contains(selected.output, "main::main"),
+        "position must resolve the entry"
+    )?;
+    expect(status(join(project, "build"))? == .Missing, "browsing must not build the project")?;
+    let initial = invoke(compiler, project, ["run"], "init-run")?;
+    expect(
+        initial.status == 0 && contains(initial.output, "Hello, Carven!"),
+        "new project did not run"
+    )?;
+
+    let source = join(project, "src/main.cv");
+    write_text(
+        source,
+        r"""
+        import std::core using i32 as Count;
+        import std::json using JSONValue;
+        fn main() { let value = JSONValue::array(); }
+        """
+    )?;
+    // Browsing a local Standard Craft must not redirect an application import.
+    let local = join(project, "crafts/carven/std");
+    create_directories(local)?;
+    write_text(join(local, "core.cv"), "")?;
+    let copy = join(local, "json.cv");
+    write_text(copy, "export struct JSONValue {}\n")?;
+    let sdk = invoke(
+        compiler,
+        project,
+        ["inspect", "src/main.cv", "--at", "3:37", "--json"],
+        "project-sdk"
+    )?;
+    try {
+        let report = JSONValue::parse(sdk.output)?;
+        let items = report.elements_at("items")?;
+        expect(
+            sdk.status == 0
+            && sdk.error.is_empty()
+            && items.length() == 1
+            && items[0].get_str("qualified")? == "std::json::JSONValue::array"
+            && items[0].elements_at("targets")?.is_empty(),
+            "the SDK reference did not resolve"
+        )?;
+        let path = items[0].get("location")?.get_string("path")?;
+        expect(
+            path == join(report.get_str("sdk")?, "crafts/carven/std/json.cv") && path != copy,
+            "wrong SDK source"
+        )?;
+        var found = false;
+        var declared = false;
+        for item in report.elements_at("modules")? {
+            if item.get_str("module")? == "std::json" =>
+                declared = item.get_str("path")? == path && !item.get_str("digest")?.is_empty();
+            if item.get_str("module")? != "main" => continue;
+            let imports = item.elements_at("imports")?;
+            found = imports.length() == 1 && imports[0].as_str()? == "std::json";
+        }
+        expect(declared, "the SDK declaration lacks its source revision")?;
+        expect(found, "a provided declaration added a source dependency")?;
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => throw VerificationError {
+            message: "invalid SDK inspection response"
+        },
+    }
+    let script = join(project, "build.cv");
+    write_text(script, "this build script must never be loaded\n")?;
+    rejected(invoke(compiler, project, ["init", "."], "existing-project")?, "already exists")?;
+    expect(
+        read_text(script)? == "this build script must never be loaded\n",
+        "init changed the project"
+    )?;
+    write_text(join(project, "src/value.cv"), "fn answer() -> i32 => 23;\n")?;
+    write_text(
+        source,
+        r"""
+        import .value using answer;
+        import <cstdlib>;
+        private import(cpp) fn exit(code: i32) -> void = ::std::exit;
+        fn main(args) { println(args[0]); exit(answer()); }
+        """
+    )?;
+    let standalone = invoke(
+        compiler,
+        project,
+        ["run", "--release", "src/main.cv", "--timings", "--", "--help"],
+        "standalone"
+    )?;
+    expect(
+        standalone.status == 23 && standalone.output == "--help\n",
+        "standalone run lost its arguments or exit code"
+    )?;
+    expect(
+        contains(standalone.error, "carven: run failed in ")
+        && contains(standalone.error, "Run executable"),
+        "a nonzero standalone exit omitted its timing report"
+    )?;
+    let nested = invoke(
+        compiler,
+        work,
+        ["run", "new-tool/src/main.cv", "--", "nested"],
+        "nested-entry"
+    )?;
+    expect(
+        nested.status == 23 && nested.output == "nested\n",
+        "a project folder was treated as a module name"
+    )?;
+    rejected(invoke(compiler, project, ["run", "absent.cv"], "missing-standalone")?, "absent.cv")?;
+}
+
+private fn inspect_source(
+    compiler: str,
+    work: str
+) throw FileError + ProcessError + VerificationError {
+    let file = join(work, "inspect.cv");
+    write_text(file, "import .absent using nope;\nfn twice(x: i32) -> Missing => x + x;\n")?;
+    let tokens = invoke(compiler, work, ["dump", "tokens", "inspect.cv"], "dump-tokens")?;
+    let ast = invoke(compiler, work, ["dump", "ast", "inspect.cv"], "dump-ast")?;
+    let both = invoke(compiler, work, ["dump", "--timings", "inspect.cv"], "dump-both")?;
+    expect(
+        tokens.status == 0 && ast.status == 0 && both.status == 0,
+        "dump tried to check the program"
+    )?;
+    expect(tokens.error.is_empty() && ast.error.is_empty(), "untimed dump produced stderr")?;
+    expect(
+        contains(tokens.output, "\n├─ Import [0, 6) \"import\"\n")
+        && contains(tokens.output, "\n└─ Semicolon "),
+        "token branches, spelling or range lost"
+    )?;
+    expect(contains(ast.output, "FunctionDeclaration"), "syntax tree lost the declaration")?;
+    expect(
+        both.output == f"==> Tokens <==\n{tokens.output}\n==> AST <==\n{ast.output}",
+        "combined dump differs from its two parts"
+    )?;
+    for stage in ["carven: dump finished in", "Source loading", "Lexing", "Parsing"] {
+        expect(contains(both.error, stage), f"timed dump omitted '{stage}'")?;
+    }
+
+    write_text(file, "fn broken(\n")?;
+    let partial = invoke(compiler, work, ["dump", "inspect.cv", "--timings"], "dump-bad-syntax")?;
+    rejected(partial, "error:")?;
+    expect(contains(partial.output, "==> Tokens <=="), "parse failure lost lexical output")?;
+    expect(!contains(partial.output, "==> AST <=="), "parse failure emitted an AST")?;
+    expect(contains(partial.error, "Parsing"), "parse failure lost stage timing")?;
+    let lexed = invoke(compiler, work, ["dump", "tokens", "inspect.cv"], "dump-lex-only")?;
+    expect(lexed.status == 0, "token dump parsed its input")?;
+
+    write_text(file, "fn @ after\n")?;
+    let invalid = invoke(compiler, work, ["dump", "--timings", "inspect.cv"], "dump-bad-byte")?;
+    rejected(invalid, "inspect.cv:1:4:")?;
+    expect(contains(invalid.output, "Invalid [3, 4) \"@\""), "invalid token lost its bytes")?;
+    expect(
+        contains(invalid.output, "Identifier [5, 10) \"after\""),
+        "scanner lost following tokens"
+    )?;
+    expect(!contains(invalid.error, "Parsing"), "lexical error reached the parser")?;
+    let no_ast = invoke(compiler, work, ["dump", "ast", "inspect.cv"], "dump-no-ast")?;
+    expect(no_ast.status != 0 && no_ast.output.is_empty(), "invalid source emitted a syntax tree")?;
+    write_bytes(file, [0xff, 0xc0, 0x80])?;
+    let encoding = invoke(compiler, work, ["dump", "tokens", "inspect.cv"], "dump-bad-utf8")?;
+    rejected(encoding, "source is not valid UTF-8")?;
+    expect(contains(encoding.output, "Invalid [0, 1) \"\\xff\""), "invalid byte was not escaped")?;
+
+    let usage = invoke(compiler, work, ["dump", "--timings", "--wrong"], "dump-invalid-option")?;
+    rejected(usage, "unknown dump option")?;
+    expect(!contains(usage.error, "dump failed in"), "timings started before validation")?;
+    let loaded = invoke(compiler, work, ["dump", "--timings", "absent.cv"], "dump-missing")?;
+    rejected(loaded, "file not found")?;
+    expect(
+        contains(loaded.error, "Source loading") && !contains(loaded.error, "Lexing"),
+        "missing input reached lexing"
+    )?;
+    write_text(file, "")?;
+    let empty = invoke(compiler, work, ["dump", "tokens", "inspect.cv"], "dump-empty")?;
+    expect(
+        empty.status == 0 && empty.output == "Tokens \"inspect.cv\"\n└─ <empty>\n",
+        "an empty token stream lost its branch"
+    )?;
+}
+
+private fn timed_commands(
+    compiler: str,
+    work: str
+) throw FileError + ProcessError + VerificationError {
+    create_directories(work)?;
+    let path = join(work, "main.cv");
+    write_text(join(work, "helper.cv"), "fn value() -> i32 => 42;\n")?;
+    write_text(
+        path,
+        r"""
+        import helper using value;
+        const fn announce() -> i32 { println("static output"); return 42; }
+        const answer = announce();
+        private fn main(args) { if value() == answer => println(args[0]); }
+        test "Driver: test output" { println("runtime test"); }
+        """
+    )?;
+
+    let checked = invoke(compiler, work, ["check", "main.cv", "--timings"], "timed-check")?;
+    expect(
+        checked.status == 0 && checked.output == "static output\n",
+        "timed check changed stdout"
+    )?;
+    for stage in [
+        "check passed",
+        "Source collection",
+        "Source loading",
+        "Lexing",
+        "Parsing",
+        "Semantic analysis",
+        "Declarations",
+        "Validation",
+        "% of total",
+    ] {
+        expect(contains(checked.error, stage), f"timed check omitted '{stage}'")?;
+    }
+    expect(
+        contains(checked.error, "\n\n  Stage")
+        && contains(checked.error, "%\n\n  Times include nested stages and may overlap.\n"),
+        "timed check did not separate the summary, stages and note"
+    )?;
+    expect(!contains(checked.error, "Execution"), "check reported unattempted execution")?;
+
+    let preview = invoke(
+        compiler,
+        work,
+        ["compile", "--stdout", "--timings", "main.cv"],
+        "preview"
+    )?;
+    expect(
+        preview.status == 0
+        && contains(preview.output, "// modules/main.cpp")
+        && !contains(preview.output, "// modules/helper.cpp")
+        && !contains(preview.output, "// carven/runtime.hpp")
+        && !contains(preview.output, "static output\n")
+        && contains(preview.error, "static output")
+        && contains(preview.error, "compilation finished"),
+        "preview mixed dependencies, timings or static output with the selected module"
+    )?;
+    let roots = invoke(
+        compiler,
+        work,
+        ["compile", "main.cv", "helper.cv", "--stdout"],
+        "preview-roots"
+    )?;
+    expect(
+        roots.status == 0
+        && contains(roots.output, "// modules/helper.cpp")
+        && contains(roots.output, "// modules/helper.hpp"),
+        "a second explicit root lost its implementation or interface"
+    )?;
+    write_text(join(work, "shape.cv"), "struct Point { value: i32 }\n")?;
+    let shape = invoke(compiler, work, ["compile", "shape.cv", "--stdout"], "preview-type")?;
+    expect(shape.status == 0 && contains(shape.output, "struct Point"), "lost a type-only root")?;
+    let all = invoke(compiler, work, ["compile", "main.cv", "--stdout=all"], "preview-all")?;
+    let generated = join(work, "build/generated");
+    expect(
+        all.status == 0
+        && contains(all.output, "// modules/helper.cpp")
+        && contains(all.output, "// carven/runtime.hpp")
+        && contains(all.output, "// carven/program-entry.cpp")
+        && status(generated)? == .Missing,
+        "full preview omitted support files or published a product"
+    )?;
+
+    let file = invoke(compiler, work, ["compile", "main.cv", "--timings"], "timed-compile")?;
+    expect(
+        file.status == 0
+        && file.output == "static output\n"
+        && status(join(generated, "manifest.json"))? == .File,
+        "default compilation lost its manifest or static output"
+    )?;
+    let implementation = read_text(join(generated, "modules/main.cpp"))?;
+    expect(
+        contains(preview.output, implementation) && contains(all.output, implementation),
+        "preview changed the emitted implementation"
+    )?;
+    for stage in ["compilation finished", "C++ generation", "Artifact writing"] {
+        expect(contains(file.error, stage), f"timed compile stderr omitted '{stage}'")?;
+    }
+
+    let interpreted = invoke(
+        compiler,
+        work,
+        ["interpret", "--timings", "main.cv", "--", "--timings"],
+        "timed-interpret"
+    )?;
+    expect(
+        interpreted.status == 0 && interpreted.output == "static output\n--timings\n",
+        "timed interpretation consumed program arguments or changed stdout"
+    )?;
+    expect(
+        contains(interpreted.error, "interpretation finished")
+        && contains(interpreted.error, "Execution"),
+        "timed interpretation lost execution"
+    )?;
+
+    let tested = invoke(compiler, work, ["test", "main.cv", "--timings"], "timed-source-test")?;
+    expect(
+        tested.status == 0
+        && contains(tested.output, "runtime test\n")
+        && contains(tested.error, "test finished")
+        && contains(tested.error, "0 static  1 runtime")
+        && contains(tested.error, "Execution"),
+        "timed source tests lost output or execution"
+    )?;
+
+    write_text(
+        join(work, "build.cv"),
+        r"""
+        import std::build using project;
+        project({ targets: [{ name: "app", sources: ["main.cv"], ... }], ... })?;
+        """
+    )?;
+    let query = invoke(compiler, work, ["query", "build.cv"], "plain-query")?;
+    let queried = invoke(compiler, work, ["query", "build.cv", "--timings"], "timed-query")?;
+    expect(
+        queried.status == 0 && query.status == 0 && queried.output == query.output,
+        "timed query changed the project JSON"
+    )?;
+    expect(
+        contains(queried.error, "query finished") && contains(queried.error, "Execution"),
+        "timed query lost script execution"
+    )?;
+
+    let help = invoke(compiler, work, ["compile", "--timings", "--help"], "timed-help")?;
+    expect(
+        help.status == 0
+        && contains(help.output, "--timings")
+        && contains(help.output, "--stdout")
+        && help.error.is_empty(),
+        "help must write to stdout without starting a timing session"
+    )?;
+    let invalid = invoke(
+        compiler,
+        work,
+        ["compile", "main.cv", "--timings", "-o", "out", "--stdout"],
+        "timed-invalid"
+    )?;
+    rejected(invalid, "--stdout")?;
+    expect(
+        !contains(invalid.error, "% of total") && invalid.output.is_empty(),
+        "an invalid command started a timing session"
+    )?;
+
+    let missing = invoke(compiler, work, ["check", "missing.cv", "--timings"], "timed-missing")?;
+    rejected(missing, "file not found")?;
+    expect(
+        contains(missing.error, "check failed")
+        && contains(missing.error, "Source collection")
+        && !contains(missing.error, "Lexing"),
+        "missing source reported work beyond collection"
+    )?;
+    write_text(path, "fn broken() -> i32 => true;\n")?;
+    let failed = invoke(
+        compiler,
+        work,
+        ["compile", "main.cv", "--timings"],
+        "timed-semantic-error"
+    )?;
+    rejected(failed, "expected 'i32', found 'bool'")?;
+    expect(
+        contains(failed.error, "compilation failed")
+        && contains(failed.error, "Semantic analysis")
+        && !contains(failed.error, "C++ generation")
+        && failed.output.is_empty(),
+        "semantic failure reported unattempted generation"
+    )?;
+}
+
+private fn verify_timing_cache(
+    compiler: str,
+    work: str
+) -> void throw FileError + ProcessError + VerificationError {
+    write_text(
+        join(work, "telemetry.cv"),
+        r"""
+        import std::compiler.timing using { begin_phase as start, end_phase as stop }
+        const fn answer() -> i32 {
+            start("Test telemetry");
+            start("Test telemetry");
+            stop("Test telemetry");
+            stop("Test telemetry");
+            return 42;
+        }
+        const value = answer();
+        fn main() { println(value); }
+        """
+    )?;
+    let arguments: [String; 5] = ["compile", "--timings", "telemetry.cv", "-o", "timed"];
+    let cold = invoke(compiler, work, arguments, "timed-cache-cold")?;
+    expect(
+        cold.status == 0
+        && contains(cold.error, "C++ generation")
+        && occurrences(cold.error, "Test telemetry") == 2,
+        "a timed compilation lost nested same-name stages"
+    )?;
+    let warm = invoke(compiler, work, arguments, "timed-cache-warm")?;
+    expect(
+        warm.status == 0
+        && contains(warm.error, "Source loading")
+        && !contains(warm.error, "Semantic analysis")
+        && !contains(warm.error, "C++ generation"),
+        "static telemetry prevented a product cache hit"
+    )?;
+}
+
+private fn verify_source_test_ownership(
+    compiler: str,
+    work: str
+) throw FileError + ProcessError + VerificationError {
+    create_directories(join(work, "crafts/dependency"))?;
+    let dependency = "crafts/dependency/api.cv";
+    write_text(
+        join(work, dependency),
+        r"""
+        export const fn answer() -> i32 => 42;
+        const { println("dependency production"); }
+        const test "dependency static" { fail("unselected test"); }
+        test "dependency runtime" { let invalid: bool = 42; }
+        """
+    )?;
+    write_text(
+        join(work, "consumer.cv"),
+        r"""
+        import dependency::api using answer;
+        const test "static" { check(answer() == 42); println("static"); }
+        test "runtime" { check(answer() == 42); println("runtime"); }
+        """
+    )?;
+    let selected = invoke(compiler, work, ["test", "consumer.cv"], "consumer-tests")?;
+    expect(
+        selected.status == 0 && selected.output == "dependency production\nstatic\nruntime\n",
+        "the consumer must initialize the dependency and run only its own tests"
+    )?;
+    let direct = invoke(compiler, work, ["test", dependency], "dependency-tests")?;
+    rejected(direct, "expected 'bool', found 'i32'")?;
+    expect(contains(direct.error, "api.cv:"), direct.error)?;
+}
+
+private fn verify_source_test_controls(
+    compiler: str,
+    work: str
+) throw FileError + ProcessError + VerificationError {
+    let source = join(work, "scenarios.cv");
+    let first = "test \"Driver: first case\" { println(\"first\"); }\n";
+    let second = "test \"Driver: second case\" { println(\"second\"); }\n";
+    write_text(source, first)?;
+    var budget = 1usize;
+    while budget <= 16 {
+        let single = invoke(
+            compiler,
+            work,
+            ["test", "scenarios.cv", "--max-steps", f"{budget}"],
+            "single-case-budget"
+        )?;
+        if single.status == 0 => break;
+        rejected(single, "step budget exhausted")?;
+        budget += 1;
+    }
+    expect(budget <= 16, "a single print did not complete with a short budget")?;
+    write_text(source, f"{first}{second}")?;
+    let both = invoke(
+        compiler,
+        work,
+        ["test", "--trace", "--max-steps", f"{budget}", "scenarios.cv"],
+        "shared-test-controls"
+    )?;
+    expect(
+        both.status == 0 && both.output == "first\nsecond\n",
+        "the budget did not reset for the second test"
+    )?;
+    expect(occurrences(both.error, ": statement") == 2, "source tests did not trace each case")?;
+
+    let project_trace = invoke(
+        compiler,
+        work,
+        ["test", "--timings", "--trace", "app"],
+        "unsupported-project-trace"
+    )?;
+    rejected(project_trace, "unknown test option '--trace'")?;
+    expect(!contains(project_trace.error, "% of total"), "invalid project test started timing")?;
+    let project_budget = invoke(
+        compiler,
+        work,
+        ["test", "app", "--max-steps", "8"],
+        "unsupported-project-budget"
+    )?;
+    rejected(project_budget, "unknown test option '--max-steps'")?;
+}
+
+private async fn verify_input(consumer: Process) throw ProcessError + VerificationError {
+    await consumer.write_all(Vector<u8>::from_slice("first\r\n\nend".bytes))?;
+    consumer.close_input()?;
+    var output: Vector<u8> = [];
+    while {
+        match await consumer.read(1024)? {
+            .Data(bytes) => output.append(bytes),
+            .End => break,
+        }
+    }
+    expect(await consumer.wait()? == 0, "interpreted stdin consumer failed")?;
+    let expected = try {
+        str::from_utf8(output)? == "input verified\n"
+    } catch {
+        UTF8Error(_) => false,
+    };
+    expect(expected, "interpreted stdin lost its read order")?;
+}
+
+private async fn main(args) throw FileError + ProcessError + VerificationError {
+    expect(args.length() == 1, "expected the compiler executable path")?;
+    let compiler = canonical(args[0])?;
+    let workspace = try {
+        test_workspace("build/tests")?
+    } catch {
+        ProcessFailure(error) => throw VerificationError { message: error.message },
+    };
+    let directory = resolve(join(workspace, "diagnostics"))?;
+    expect(run("/bin/rm", ["-rf", directory])? == 0, "cannot clear diagnostic fixture")?;
+    let work = join(directory, "project");
+    create_directories(work)?;
+    verify_process(compiler, join(directory, "process"))?;
+    verify_interpreter_controls(compiler, work)?;
+    verify_syntax_errors(compiler, work)?;
+    verify_lint(compiler, work)?;
+    let consumer = Process::spawn(compiler, ["interpret", "tests/fixtures/host/input.cv"])?;
+    await verify_input(consumer)?;
+    verify_source_test_controls(compiler, work)?;
+    verify_source_test_ownership(compiler, join(directory, "ownership"))?;
+    project_entries(compiler, work)?;
+    rename_preview(compiler, work)?;
+    inspect_source(compiler, work)?;
+    timed_commands(compiler, join(directory, "timings"))?;
+    verify_timing_cache(compiler, join(directory, "timings"))?;
+
+    let source = join(work, "main.cv");
+    write_text(
+        source,
+        """
+        import std::parallel using map;
+        private fn read(value: ptr<i32>) -> i32 => if value == nullptr { 0 } else { *value };
+        private fn main() {
+            let n = 1;
+            let values = [addressof(n)] |> map(read, 2);
+            println(values[0]);
+        }
+        """
+    )?;
+    rejected(invoke(compiler, work, ["check", "main.cv"], "parallel-pointer")?, "shared input")?;
+    write_text(
+        source,
+        """
+        import std::parallel using map_prepared;
+        fn load(key: i32) -> (i32, bool) => (key, true);
+        fn work(&&item: i32) -> i32 => item;
+        fn main() { map_prepared([1], load, work, { slots: 2, ... }); }
+        """
+    )?;
+    rejected(
+        invoke(compiler, work, ["check", "main.cv"], "parallel-charge")?,
+        "expected '(i32, usize)', found '(i32, bool)'"
+    )?;
+    write_text(
+        source,
+        """
+        import std::parallel using map;
+        fn pure(x: i32) -> i32 => x;
+        fn noisy(x: i32) -> i32 { println(x); return x; }
+        fn main() {
+            var selected: fn(i32) -> i32 = pure;
+            selected = noisy;
+            let alias = selected;
+            let values = [1] |> map(alias, 2);
+        }
+        """
+    )?;
+    rejected(invoke(compiler, work, ["check", "main.cv"], "parallel-rebind")?, "bound source")?;
+    write_text(
+        source,
+        """
+        import std::parallel using map;
+        fn noisy(value: i32) -> i32 { println(value); return value; }
+        fn main() { let result = map([1], noisy, 2); }
+        """
+    )?;
+    let unsafe_worker = invoke(compiler, work, ["check", "main.cv"], "parallel-effect")?;
+    rejected(unsafe_worker, "parallel handoff")?;
+    expect(contains(unsafe_worker.error, "main.cv:3:35"), "identify the unsafe worker argument")?;
+
+    write_text(source, "// 中文\r\nfn main() -> i32 => true;\r\n")?;
+    let machine = invoke(compiler, work, ["check", "--json", "main.cv"], "check-json")?;
+    try {
+        let report = JSONValue::parse(machine.output)?;
+        let issues = report.elements_at("diagnostics")?;
+        expect(
+            machine.status == 1
+            && report.get_str("status")? == "source_error"
+            && issues.length() == 1,
+            machine.output
+        )?;
+        let region = issues[0].get("range")?;
+        let start = "// 中文\r\nfn main() -> i32 => ".byte_length() as u64;
+        expect(
+            issues[0].get_str("code")? == "CV-TYPE-MISMATCH"
+            && region.get_u64("start")? == start
+            && region.get_u64("end")? == start + 4,
+            "machine check lost the typed error or its UTF-8 byte range"
+        )?;
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => throw VerificationError {
+            message: "invalid machine check report"
+        },
+    }
+    for command in ["check", "compile", "interpret", "test"] {
+        let result = invoke(compiler, work, [command, "main.cv"], command)?;
+        rejected(result, "expected 'i32', found 'bool'")?;
+        expect(contains(result.error, "main.cv:2:21:"), "source location is incorrect")?;
+        expect(
+            contains(
+                result.error,
+                "\n2 | fn main() -> i32 => true;\n  |                     ^^^^\n"
+            ),
+            "source range is missing or misaligned"
+        )?;
+        expect(result.output.is_empty(), "a failed source command wrote artifact stdout")?;
+    }
+
+    for sample in [
+        (
+            "fn main() { let count = 42; println(coutn); }\n",
+            "unknown value name 'coutn'",
+            "count",
+            "main.cv:1:37:"
+        ),
+        (
+            "fn answer() -> i32 => 1;\nfn main() { println(anwser()); }\n",
+            "unknown function name 'anwser'",
+            "answer",
+            "main.cv:2:21:"
+        ),
+        (
+            "struct Score { value: i32 }\nfn main() { let score = Score { value: 1 }; println(score.vaule); }\n",
+            "unknown record field 'vaule'",
+            "value",
+            "main.cv:2:59:"
+        ),
+        (
+            "fn main() { if true { let count = 42; } println(coutn); }\n",
+            "unknown value name 'coutn'",
+            "",
+            ""
+        ),
+        (
+            "fn main() { let cat = 1; let cot = 2; println(cut); }\n",
+            "unknown value name 'cut'",
+            "",
+            ""
+        ),
+    ] {
+        write_text(source, sample.0)?;
+        let result = invoke(compiler, work, ["check", "main.cv"], "spelling")?;
+        rejected(result, sample.1)?;
+        if sample.2.is_empty() {
+            expect(
+                !contains(result.error, "did you mean"),
+                "a spelling hint reached outside its scope or chose a tied candidate"
+            )?;
+        } else {
+            expect(
+                contains(result.error, f"help: did you mean '{sample.2}'?"),
+                "spelling hint is missing"
+            )?;
+            expect(contains(result.error, sample.3), "spelling hint did not point to the name")?;
+        }
+        expect(result.output.is_empty(), "source diagnostic polluted stdout")?;
+    }
+
+    var malformed = Vector<u8>::from_slice("// ".bytes);
+    malformed.append([0xc4, 0xe3]);
+    malformed.append("\nfn main() {}".bytes);
+    write_bytes(source, malformed)?;
+    invalid_encoding(invoke(compiler, work, ["check", "main.cv"], "encoding")?)?;
+    expect(digest(read_bytes(source)?) == digest(malformed), "source bytes were rewritten")?;
+    invalid_encoding(invoke(compiler, work, ["dump", "ast", "main.cv"], "encoding-dump")?)?;
+    write_bytes(source, [0xe2, 0x82])?;
+    let truncated = invoke(compiler, work, ["check", "main.cv"], "truncated")?;
+    rejected(truncated, "incomplete byte sequence")?;
+    write_text(source, "// 你好\nfn main() { println(\"你好🙂\"); }\n")?;
+    expect(
+        invoke(compiler, work, ["check", "main.cv"], "unicode")?.status == 0,
+        "valid UTF-8 was rejected"
+    )?;
+
+    for command in ["build", "run", "test", "query"] {
+        let result = invoke(compiler, work, [command], f"no-build-{command}")?;
+        rejected(result, "build.cv: error: project build file not found")?;
+        expect(
+            contains(result.error, "directory containing 'build.cv'"),
+            "project help is missing"
+        )?;
+        expect(!contains(result.error, "error code"), "project error exposed an OS code")?;
+        expect(result.output.is_empty(), "missing project wrote stdout")?;
+    }
+    let script = invoke(compiler, work, ["query", "custom.cv"], "missing-script")?;
+    rejected(script, "custom.cv: error: file not found")?;
+
+    write_text(
+        join(work, "build.cv"),
+        r"""
+        import std::build using project;
+        project({
+            targets: [{ name: "app", kind: .Executable, sources: ["main.cv"], ... }],
+            ...
+        })?;
+        """
+    )?;
+    let good = "fn main() { println(\"RUN-SUCCESS\"); }\n";
+    write_text(source, good)?;
+    expect(invoke(compiler, work, ["run"], "good")?.status == 0, "valid project did not run")?;
+    let binary = join(work, "build/debug/bin/app");
+    let before = digest(read_bytes(binary)?);
+    write_text(source, f"{good}fn wrong() -> i32 => true;\n")?;
+    let checked = invoke(compiler, work, ["check", "main.cv"], "project-check")?;
+    rejected(checked, "expected 'i32', found 'bool'")?;
+    for command in ["build", "run", "test"] {
+        let result = invoke(compiler, work, [command], f"project-{command}")?;
+        // Test discovery may announce the target before the source report.
+        expect(
+            result.status == checked.status
+            && ends_with(result.error, checked.error)
+            && occurrences(result.error, "error:") == 1,
+            result.error
+        )?;
+        expect(!contains(result.output, "RUN-SUCCESS"), "failed build ran the stale binary")?;
+        expect(digest(read_bytes(binary)?) == before, "failed build replaced its binary")?;
+    }
+    // An imported declaration takes the interpreter path. It must preserve the
+    // same failure data as the linked builder, including across catch/rethrow.
+    let build = read_text(join(work, "build.cv"))?;
+    write_text(
+        join(work, "plan.cv"),
+        r"""
+        import std::build using BuildPlan;
+        fn plan() -> BuildPlan => {
+            targets: [{ name: "app", kind: .Executable, sources: ["main.cv"], ... }],
+            ...
+        };
+        """
+    )?;
+    write_text(
+        join(work, "build.cv"),
+        r"""
+        import .plan using plan;
+        import std::build using { BuildError, project }
+        try { project(plan())?; }
+        catch { BuildError(error) => throw error, }
+        """
+    )?;
+    let fallback = invoke(compiler, work, ["run"], "interpreter")?;
+    expect(fallback.status == checked.status && fallback.error == checked.error, fallback.error)?;
+    write_text(join(work, "build.cv"), build)?;
+    write_bytes(source, [0xff])?;
+    let encoding = invoke(compiler, work, ["run"], "project-encoding")?;
+    rejected(encoding, "save the file as UTF-8")?;
+    expect(occurrences(encoding.error, "error:") == 1, "child encoding error was repeated")?;
+    write_bytes(join(work, "broken.cv"), [0xff])?;
+    write_text(source, "import .broken using missing;\nfn main() {}\n")?;
+    let dependency = invoke(compiler, work, ["check", "main.cv"], "dependency-encoding")?;
+    rejected(dependency, "broken.cv:1:1:")?;
+    expect(occurrences(dependency.error, "error:") == 1, "dependency encoding error was repeated")?;
+    let missing = invoke(compiler, work, ["check", "missing.cv"], "missing")?;
+    rejected(missing, "missing.cv: error: file not found")?;
+    let usage = invoke(compiler, work, ["bad-command"], "usage")?;
+    rejected(usage, "carven --help")?;
+    let options = invoke(compiler, work, ["compile", "--unknown"], "options")?;
+    rejected(options, "unknown compile option")?;
+    expect(contains(options.error, "carven compile --help"), "command help is missing")?;
+    let target = invoke(compiler, work, ["build", "missing"], "target")?;
+    rejected(target, "unknown build target")?;
+
+    write_text(source, "test \"Driver: failure\" { check(false, \"useful explanation\"); }\n")?;
+    let report = invoke(compiler, work, ["test", "main.cv"], "report")?;
+    rejected(report, "check failed: false")?;
+    expect(contains(report.error, "useful explanation"), "test message was dropped")?;
+    expect(contains(report.error, "Driver: failure"), "test context was dropped")?;
+    expect(occurrences(report.error, "error:") == 1, "test report was repeated")?;
+    write_text(
+        source,
+        r"""
+        const fn announce() -> i32 { eprintln("compile warning"); return 42; }
+        const value = announce();
+        fn main() { println(value); }
+        """
+    )?;
+    let warning = invoke(compiler, work, ["run"], "warning")?;
+    expect(warning.status == 0, "a successful compilation with stderr failed")?;
+    expect(
+        occurrences(warning.error, "compile warning") == 1,
+        "successful stderr was lost or repeated"
+    )?;
+    let invalid_output = invoke(
+        compiler,
+        work,
+        ["compile", "main.cv", "-o", "main.cv/generated"],
+        "product-path"
+    )?;
+    rejected(invalid_output, "main.cv/generated")?;
+    if operating_system() != .Windows {
+        expect(
+            contains(invalid_output.error, "a path component is not a directory"),
+            "product lost the filesystem error reason"
+        )?;
+    }
+    println("diagnostics: passed");
+}

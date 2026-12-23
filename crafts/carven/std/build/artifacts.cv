@@ -1,0 +1,699 @@
+import .fingerprint using {
+    MetadataFrameError,
+    append_part,
+    file_fingerprint,
+    fingerprint,
+    read_part,
+    recorded_output
+}
+import .layout using ProductLayout;
+import .lock using clean_root;
+import .platform using { canonical, file_error, resolve }
+import .receipt using link_record;
+import std::ascii using { is_digit, is_hex_digit }
+import std::build using { BuildError, valid_target_name }
+import std::collections using { HashSet, Lookup }
+import std::fs using {
+    FileError,
+    create_directories,
+    create_directory_new,
+    entries,
+    filename,
+    join,
+    link_status,
+    parent,
+    read_text,
+    remove,
+    signature,
+    write_text_atomic,
+    write_text_new
+}
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::testing using { case_report_file, case_report_version }
+import std::utf using { ends_with, starts_with }
+
+private const owner_file = ".carven-product";
+private const manifest_file = "manifest.json";
+private const test_owner_file = ".carven-test-run";
+private const test_owner = "carven-test-run-v1\n";
+private const closed_owner_file = ".carven-closed-storage";
+const closed_role_proof_file = "role-proof.state";
+const closed_role_proof_marker = "carven-closed-prefix-role-v1\n";
+const lld_cache_directory = "native/thinlto-lld";
+const production_marker = "carven-generated-object-v2\n";
+
+private const fn physical_file(path: str) -> bool throw FileError + BuildError =>
+    link_status(path)? == .File && resolve(path)? == path;
+
+private const fn physical_directory(path: str) -> bool throw FileError + BuildError =>
+    link_status(path)? == .Directory && resolve(path)? == path;
+
+private const fn artifact_text(path: str) -> Lookup<String> throw FileError + BuildError {
+    if !physical_file(path)? => return .Missing;
+    return try {
+        .Found(read_text(path)?)
+    } catch {
+        FileError(error) => match error.cause {
+            .InvalidUTF8(_) => .Missing,
+            _ => throw error,
+        },
+    };
+}
+
+const fn artifact_paths(path: str) -> Vector<String> throw FileError + BuildError =>
+    if physical_directory(path)? { entries(path)? } else { [] };
+
+const fn product_name(name: str) -> bool {
+    for suffix in [".test-library", ".test"] {
+        if ends_with(name, suffix) => return valid_target_name(
+            str::from_utf8_unchecked(name.bytes.slice(0, name.byte_length() - suffix.byte_length()))
+        );
+    }
+    return valid_target_name(name);
+}
+
+const fn digest_name(name: str, prefix: str, suffix: str, digits: usize) -> bool {
+    if name.byte_length() != prefix.byte_length() + digits + suffix.byte_length()
+        || !starts_with(name, prefix)
+        || !ends_with(name, suffix) =>
+        return false;
+    let begin = prefix.byte_length();
+    for byte in name.bytes.slice(begin, begin + digits) {
+        if !is_hex_digit(byte) => return false;
+    }
+    return true;
+}
+
+private const fn relative_file(path: str) -> bool {
+    var begin = 0usize;
+    for end in 0..path.byte_length() + 1 {
+        if end < path.byte_length() && path.bytes[end] != 0x2f {
+            if path.bytes[end] == 0x5c || path.bytes[end] == 0x3a || path.bytes[end] == 0 =>
+                return false;
+            continue;
+        }
+        let component = str::from_utf8_unchecked(path.bytes.slice(begin, end));
+        if component.is_empty() || component == "." || component == ".." => return false;
+        begin = end + 1;
+    }
+    return true;
+}
+
+private const fn below(path: str, root: str) -> bool => starts_with(path, f"{root}/");
+
+private const fn prefix_tail(text: str, prefix: str) -> str =>
+    str::from_utf8_unchecked(text.bytes.slice(prefix.byte_length(), text.byte_length()));
+
+private const fn existing_manifest(directory: str) -> String throw FileError {
+    let current = join(directory, manifest_file);
+    return if link_status(current)? == .Missing { join(
+            directory,
+            "carven/manifest.json"
+        ) } else { current };
+}
+
+private const fn owner(project: str) -> String => f"carven-product-v1\n{project}\n";
+
+private const fn closed_owner(project: str) -> String =>
+    f"carven-closed-storage-v1\n{project}\n";
+
+private const fn owns_closed_storage(path: str, project: str) -> bool throw FileError + BuildError {
+    if !physical_directory(path)? => return false;
+    return match artifact_text(join(path, closed_owner_file))? {
+        .Found(value) => value == closed_owner(project),
+        .Missing => false,
+    };
+}
+
+// A preexisting unmarked directory belongs to the caller, even when empty.
+const fn claim_closed_storage(path: str) -> bool {
+    try {
+        let root = clean_root(path)?;
+        let project = canonical(".")?;
+        if physical_directory(root)? => return owns_closed_storage(root, project)?;
+        create_directories(parent(root))?;
+        if create_directory_new(root)? =>
+            write_text_new(join(root, closed_owner_file), closed_owner(project))?;
+        return owns_closed_storage(root, project)?;
+    } catch {
+        FileError(_) | BuildError(_) => return false,
+    }
+}
+
+const fn record_product(layout: ProductLayout, source_root: str) throw BuildError {
+    try {
+        let state = resolve(layout.state)?;
+        let marker = join(state, owner_file);
+        let identity = owner(canonical(".")?);
+        if link_status(marker)? == .Missing {
+            let path = existing_manifest(resolve(layout.generated)?)?;
+            match artifact_text(path)? {
+                .Found(text) if manifest_root(text) != source_root => throw BuildError {
+                    message: f"existing generated output has a different owner: '{path}'",
+                    ...
+                },
+                _ => {},
+            }
+            create_directories(state)?;
+            if write_text_new(marker, identity)? => return;
+        }
+        match artifact_text(marker)? {
+            .Found(value) if value == identity => {},
+            _ => throw BuildError {
+                message: f"existing build state has a different owner: '{state}'",
+                ...
+            },
+        }
+    } catch {
+        FileError(error) => throw file_error(error),
+    }
+}
+
+const fn record_output(layout: ProductLayout, path: str) throw BuildError {
+    let scope = resolve(layout.scope)?;
+    let output = resolve(path)?;
+    if !below(output, scope) => return;
+    let relative = prefix_tail(output, f"{scope}/");
+    let state = resolve(layout.state)?;
+    let claim = join(state, f"output-{fingerprint([], [relative])}.path");
+    try {
+        if link_status(path)? != .File => return;
+        let stamp = signature(output)?;
+        if stamp.is_empty() => return;
+        var text: String = "carven-output-v1\n";
+        append_part(&text, relative);
+        append_part(&text, stamp);
+        if link_status(claim)? == .Missing && write_text_new(claim, text)? => return;
+        match artifact_text(claim)? {
+            .Found(previous) if previous != text && output_claim(previous).0 == relative =>
+                write_text_atomic(claim, text)?,
+            _ => {},
+        }
+    } catch {
+        FileError(error) => throw file_error(error),
+    }
+}
+
+const fn record_test_run(path: str) throw FileError {
+    write_text_new(join(path, test_owner_file), test_owner)?;
+}
+
+private const fn prune_empty(path: str, scope: str) throw FileError + BuildError {
+    var directory: String = path;
+    while below(directory, scope)
+        && physical_directory(directory)?
+        && entries(directory)?.is_empty()
+    {
+        remove(directory)?;
+        directory = parent(directory);
+    }
+}
+
+private const fn erase(path: str, scope: str) throw FileError + BuildError {
+    if !physical_file(path)? => return;
+    remove(path)?;
+    prune_empty(parent(path), scope)?;
+}
+
+private const fn prune_closed_storage(path: str, scope: str) throw FileError + BuildError {
+    if physical_directory(path)? && entries(path)?.length() == 1 =>
+        erase(join(path, closed_owner_file), scope)?;
+}
+
+const fn clean_prefix_cache(scope: str, project: str) throw FileError + BuildError {
+    for root in artifact_paths(join(scope, "state/.carven-closed-prefix"))? {
+        if !valid_target_name(filename(root)) || !owns_closed_storage(root, project)? => continue;
+        let accepted = join(root, "accepted");
+        if owns_closed_storage(accepted, project)? {
+            for file in artifact_paths(accepted)? {
+                if digest_name(filename(file), "", ".ref", 32) => erase(file, scope)?;
+            }
+            prune_closed_storage(accepted, scope)?;
+        }
+        for file in artifact_paths(join(root, "headers"))? {
+            if digest_name(filename(file), "", ".hpp", 32) => erase(file, scope)?;
+        }
+        for slot in artifact_paths(root)? {
+            if !digest_name(filename(slot), "", "", 32) => continue;
+            match artifact_text(join(slot, "prefix-scan.state"))? {
+                .Found(record) if starts_with(record, "carven-native-metadata-v1\n") => {
+                    for variant in artifact_paths(slot)? {
+                        if !digest_name(filename(variant), "", "", 32) => continue;
+                        for name in [
+                            "runtime-prefix.pch",
+                            "runtime-prefix.d",
+                            "runtime-prefix.state",
+                            "prefix-bytes.state"
+                        ] {
+                            erase(join(variant, name), scope)?;
+                        }
+                    }
+                    for name in ["prefix-scan.state", "prefix.ii", "prefix-scan.d", ".lock"] {
+                        erase(join(slot, name), scope)?;
+                    }
+                },
+                _ => {},
+            }
+        }
+        for slot in artifact_paths(root)? {
+            if !digest_name(filename(slot), "", "", 32) || !owns_closed_storage(slot, project)? =>
+                continue;
+            for output in artifact_paths(slot)? {
+                if !digest_name(filename(output), "", "", 32)
+                    || !owns_closed_storage(output, project)? =>
+                    continue;
+                for file in [
+                    "runtime-prefix.pch",
+                    "runtime-prefix.d",
+                    "runtime-prefix.state",
+                    "prefix-macros.state",
+                    ".lock"
+                ] {
+                    erase(join(output, file), scope)?;
+                }
+                prune_closed_storage(output, scope)?;
+            }
+            erase(join(slot, "runtime.hpp"), scope)?;
+            prune_closed_storage(slot, scope)?;
+        }
+        prune_closed_storage(root, scope)?;
+    }
+}
+
+// Validate the complete inventory before removing anything it names. A snapshot
+// may contain thousands of siblings. Check their parent once after the removals.
+private const fn clean_headers(
+    record: str,
+    tree: str,
+    scope: str,
+    text: str
+) throw FileError + BuildError {
+    var files: Vector<String> = [];
+    try {
+        var offset = 0usize;
+        while offset < text.byte_length() {
+            let name = read_part(text, &offset)?;
+            if !relative_file(name) => return;
+            files.push(join(tree, name));
+        }
+    } catch {
+        MetadataFrameError(_) => return,
+    }
+    var directories = HashSet<String>::new();
+    for path in files {
+        if !physical_file(path)? => continue;
+        remove(path)?;
+        let directory = parent(path);
+        directories.insert(&&directory);
+    }
+    for directory in directories.values() {
+        prune_empty(directory, tree)?;
+    }
+    prune_empty(tree, scope)?;
+    erase(record, scope)?;
+}
+
+const fn clean_production_cache(scope: str, project: str) throw FileError + BuildError {
+    for root in artifact_paths(join(scope, "state/.carven-closed-objects"))? {
+        if !valid_target_name(filename(root)) || !owns_closed_storage(root, project)? => continue;
+        for file in artifact_paths(join(root, "objects"))? {
+            let name = filename(file);
+            if digest_name(name, "", ".lookup", 32)
+                || digest_name(name, "", ".o.state", 32)
+                || digest_name(name, "", ".o", 32)
+                || digest_name(name, "", ".o.lock", 32) =>
+                erase(file, scope)?;
+        }
+        for record in artifact_paths(join(root, "headers"))? {
+            let name = filename(record);
+            if digest_name(name, "", ".lock", 32) {
+                erase(record, scope)?;
+                continue;
+            }
+            if !digest_name(name, "", ".files", 32) => continue;
+            let tree = join(parent(record), str::from_utf8_unchecked(name.bytes.slice(0, 32)));
+            match artifact_text(record)? {
+                .Found(text) => clean_headers(record, tree, scope, text)?,
+                .Missing => {},
+            }
+        }
+        for view in artifact_paths(join(root, "views"))? {
+            let marker = join(view, "source.name");
+            match artifact_text(marker)? {
+                .Found(name) if relative_file(name)
+                    && fingerprint([], [name, file_fingerprint(join(view, name))]) == filename(
+                        view
+                    ) => {
+                    erase(join(view, name), scope)?;
+                    erase(join(view, ".lock"), scope)?;
+                    erase(marker, scope)?;
+                },
+                _ => {},
+            }
+        }
+        for slot in artifact_paths(root)? {
+            if !digest_name(filename(slot), "", "", 32) || !owns_closed_storage(slot, project)? =>
+                continue;
+            for variant in artifact_paths(slot)? {
+                if digest_name(filename(variant), "", "", 32)
+                    && owns_closed_storage(variant, project)?
+                {
+                    if clean_production_output(variant, scope)? =>
+                        prune_closed_storage(variant, scope)?;
+                }
+            }
+            if clean_production_output(slot, scope)? {
+                erase(join(slot, "source.cpp"), scope)?;
+                prune_closed_storage(slot, scope)?;
+            }
+        }
+        prune_closed_storage(root, scope)?;
+    }
+}
+
+private const fn clean_production_output(path: str, scope: str) throw FileError + BuildError {
+    let proof = join(path, "production.state");
+    match artifact_text(proof)? {
+        .Found(value) if starts_with(value, production_marker) => erase(proof, scope)?,
+        .Missing if link_status(proof)? == .Missing => {},
+        _ => return false,
+    }
+    for file in ["unit.o", "unit.d", ".lock"] {
+        erase(join(path, file), scope)?;
+    }
+    return true;
+}
+
+private const fn cas_leaf(name: str) -> bool {
+    if !starts_with(name, "v9.") || !ends_with(name, ".leaf") || name.byte_length() <= 8 =>
+        return false;
+    for byte in name.bytes.slice(3, name.byte_length() - 5) {
+        if !is_digit(byte) => return false;
+    }
+    return true;
+}
+
+private const fn clean_prefix_probe(
+    path: str,
+    scope: str,
+    project: str
+) throw FileError + BuildError {
+    if !owns_closed_storage(path, project)? => return;
+    for name in ["role", "shared", "guard"] {
+        for suffix in ["ii", "d", "stderr", "driver", "rsp", "tree", "scan.stderr"] {
+            erase(join(path, f"{name}.{suffix}"), scope)?;
+        }
+    }
+    for name in ["syntax.stderr", "compile.stderr", "cas/lock"] {
+        erase(join(path, name), scope)?;
+    }
+    let proof = join(path, closed_role_proof_file);
+    match artifact_text(proof)? {
+        .Found(value) if starts_with(value, closed_role_proof_marker) => erase(proof, scope)?,
+        _ => {},
+    }
+    // Apple Clang's private CAS owns these format-specific artifacts.
+    for entry in artifact_paths(join(path, "cas/v1.1"))? {
+        match filename(entry) {
+            "v4.actions"
+                | "v4.actions.shared"
+                | "v9.index"
+                | "v9.index.shared"
+                | "v9.data"
+                | "v9.data.shared" => erase(entry, scope)?,
+            name if cas_leaf(name) => erase(entry, scope)?,
+            _ => {},
+        }
+    }
+    prune_closed_storage(path, scope)?;
+}
+
+private struct Manifest {
+    valid: bool,
+    files: Vector<String>,
+}
+
+private const fn manifest_root(text: str) -> String =>
+    try {
+        JSONValue::parse(text)?.get("workspace")?.get_string("root")?
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => String {},
+    };
+
+private const fn inventory(
+    directory: str,
+    path: str,
+    root: str,
+    run_key: str
+) -> Manifest throw FileError + BuildError {
+    let found = artifact_text(path)?;
+    let text: String = match found {
+        .Found(value) => value,
+        .Missing => "",
+    };
+    if text.is_empty() => return {};
+    try {
+        let manifest = JSONValue::parse(text)?;
+        let project = manifest.get("workspace")?.get_string("root")?;
+        let sources = manifest.elements_at("roots")?;
+        if run_key.is_empty() {
+            if project != root => return {};
+        } else {
+            if sources.length() != 1
+                || fingerprint([], [project, sources[0].as_string()?]) != run_key =>
+                return {};
+        }
+        var files: Vector<String> = [];
+        var identifies_itself = false;
+        for artifact in manifest.elements_at("artifacts")? {
+            let relative = artifact.get_str("path")?;
+            if !relative_file(relative)
+                || (relative != manifest_file
+                    && relative != "program.cpp"
+                    && !starts_with(relative, "carven/")
+                    && !starts_with(relative, "modules/")) =>
+                return {};
+            if relative == manifest_file || relative == "carven/manifest.json" {
+                if join(directory, relative) != path || artifact.get_str("role")? != "manifest" =>
+                    return {};
+                identifies_itself = true;
+            }
+            files.push(relative);
+        }
+        return {
+            valid: identifies_itself,
+            files: &&files
+        };
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => return {},
+    }
+}
+
+private const fn clean_objects(layout: ProductLayout) throw FileError + BuildError {
+    let root = join(layout.state, "objects");
+    for record in artifact_paths(root)? {
+        let name = filename(record);
+        if !digest_name(name, "", ".state", 32) => continue;
+        let found = artifact_text(record)?;
+        match found {
+            .Found(text) if text.is_empty() || starts_with(text, "carven-native-metadata-v1\n") => {
+                let key = str::from_utf8_unchecked(name.bytes.slice(0, 32));
+                erase(join(layout.objects, f"{key}.o"), layout.scope)?;
+                erase(join(root, f"{key}.d"), layout.scope)?;
+                for suffix in [
+                    ".node",
+                    ".vfs",
+                    ".headers-vfs",
+                    ".inputs",
+                    ".stderr",
+                    ".ii",
+                    ".start",
+                    ".includes",
+                    ".pending.o"
+                ] {
+                    erase(f"{record}{suffix}", layout.scope)?;
+                }
+                erase(record, layout.scope)?;
+            },
+            _ => {},
+        }
+    }
+}
+
+private const fn clean_thin_cache(root: str, scope: str) throw FileError + BuildError {
+    for path in artifact_paths(root)? {
+        let name = filename(path);
+        if name == "llvmcache.timestamp" || digest_name(name, "llvmcache-", "", 40) =>
+            erase(path, scope)?;
+    }
+}
+
+private const fn clean_state(layout: ProductLayout, project: str) throw FileError + BuildError {
+    let native = join(layout.state, "native");
+    for name in [
+        "compile-context",
+        "compile-context.search",
+        "cxx-resource",
+        "cxx-search",
+        "cxx-target",
+        "cxx-version",
+        "prefix.ii",
+        "prefix-conditions.state",
+        "role-conditions.ii",
+        "shared-conditions.ii",
+        "prefix-scan.d",
+        "prefix-scan.state",
+        "runtime-prefix.d",
+        "runtime-prefix.pch",
+        "runtime-prefix.state",
+        "sdk-path"
+    ] {
+        erase(join(native, name), layout.scope)?;
+    }
+    clean_thin_cache(join(native, "thinlto"), layout.scope)?;
+    let lld = join(layout.state, lld_cache_directory);
+    if owns_closed_storage(lld, project)? {
+        for slot in artifact_paths(lld)? {
+            if !digest_name(filename(slot), "", "", 32) || !owns_closed_storage(slot, project)? =>
+                continue;
+            clean_thin_cache(slot, layout.scope)?;
+            prune_closed_storage(slot, layout.scope)?;
+        }
+        prune_closed_storage(lld, layout.scope)?;
+    }
+    erase(join(layout.state, "test-extension-members.log"), layout.scope)?;
+    erase(join(layout.state, "test-extension-members.log.stderr"), layout.scope)?;
+    erase(join(layout.state, "link-target"), layout.scope)?;
+    for query in artifact_paths(join(layout.state, "queries"))? {
+        if digest_name(filename(query), "", "", 32) =>
+            erase(join(query, "query.json"), layout.scope)?;
+    }
+    let semantic = join(layout.state, "semantic");
+    for path in artifact_paths(join(semantic, "products"))? {
+        if digest_name(filename(path), "", ".bin", 32) => erase(path, layout.scope)?;
+    }
+    erase(join(semantic, "index.json"), layout.scope)?;
+    erase(join(semantic, "interfaces.pending.json"), layout.scope)?;
+    erase(join(semantic, "interfaces.json"), layout.scope)?;
+}
+
+private const fn clean_test_runs(layout: ProductLayout) throw FileError + BuildError {
+    for run in artifact_paths(join(layout.state, "test-runs"))? {
+        if !physical_directory(run)? => continue;
+        let name = filename(run);
+        var numbered = !name.is_empty();
+        for byte in name.bytes {
+            if !is_digit(byte) => numbered = false;
+        }
+        if !numbered => continue;
+        let marker = join(run, test_owner_file);
+        let stdout = join(run, "stdout.log");
+        let stderr = join(run, "stderr.log");
+        let claimed = match artifact_text(marker)? {
+            .Found(text) => text == test_owner,
+            .Missing => false,
+        };
+        if !claimed
+            && (link_status(marker)? != .Missing
+                || !physical_file(stdout)?
+                || !physical_file(stderr)?
+                || !physical_directory(join(run, "scratch"))?) =>
+            continue;
+        let report = join(run, case_report_file);
+        match artifact_text(report)? {
+            .Found(text) if starts_with(text, f"{case_report_version}\0") =>
+                erase(report, layout.scope)?,
+            _ => {},
+        }
+        let scratch = join(run, "scratch");
+        if physical_directory(scratch)? && entries(scratch)?.is_empty() => remove(scratch)?;
+        erase(stdout, layout.scope)?;
+        erase(stderr, layout.scope)?;
+        if claimed => erase(marker, layout.scope)?;
+    }
+}
+
+private const fn output_claim(data: str) -> (String, String) {
+    const prefix = "carven-output-v1\n";
+    if !starts_with(data, prefix) => return ("", "");
+    try {
+        var offset = prefix.byte_length();
+        let path: String = read_part(data, &offset)?;
+        let stamp: String = read_part(data, &offset)?;
+        if offset != data.byte_length() => return ("", "");
+        return (&&path, &&stamp);
+    } catch {
+        MetadataFrameError(_) => return ("", ""),
+    }
+}
+
+private const fn clean_outputs(layout: ProductLayout, recorded: bool) throw FileError + BuildError {
+    if recorded {
+        for claim in artifact_paths(layout.state)? {
+            let name = filename(claim);
+            if !digest_name(name, "output-", ".path", 32) => continue;
+            let found = artifact_text(claim)?;
+            let (relative, stamp): (String, String) = match found {
+                .Found(value) => output_claim(value),
+                .Missing => ("", ""),
+            };
+            if relative_file(relative) && name == f"output-{fingerprint([], [relative])}.path" {
+                let output = join(layout.scope, relative);
+                if !stamp.is_empty() && physical_file(output)? && signature(output)? == stamp =>
+                    erase(output, layout.scope)?;
+                erase(claim, layout.scope)?;
+            }
+        }
+    }
+    for state in ["link.state", "archive.state"] {
+        let record = join(layout.state, state);
+        let found = artifact_text(record)?;
+        match found {
+            .Found(value) => {
+                let (path, signature_from_link) = recorded_output(link_record(value));
+                if !path.is_empty() && !signature_from_link.is_empty() {
+                    let output = try {
+                        join(clean_root(parent(path))?, filename(path))
+                    } catch {
+                        BuildError(_) => String {},
+                    };
+                    if below(output, layout.scope)
+                        && physical_file(output)?
+                        && signature(output)? == signature_from_link =>
+                        erase(output, layout.scope)?;
+                    erase(record, layout.scope)?;
+                } else if value.is_empty() && recorded => erase(record, layout.scope)?;
+            },
+            .Missing => {},
+        }
+    }
+}
+
+const fn clean_product(
+    layout: ProductLayout,
+    project: str,
+    run_key: str
+) throw FileError + BuildError {
+    let marker = join(layout.state, owner_file);
+    let recorded = match artifact_text(marker)? {
+        .Found(value) => value == owner(project),
+        .Missing => false,
+    };
+    let path = existing_manifest(layout.generated)?;
+    let manifest = inventory(layout.generated, path, project, run_key)?;
+    if (!recorded && link_status(marker)? != .Missing)
+        || (!manifest.valid && link_status(path)? != .Missing) =>
+        return;
+    clean_prefix_probe(join(layout.state, "native/closed-prefix-probe"), layout.scope, project)?;
+    if !recorded && !manifest.valid => return;
+    clean_outputs(layout, recorded)?;
+    clean_objects(layout)?;
+    clean_test_runs(layout)?;
+    clean_state(layout, project)?;
+    for file in manifest.files {
+        if join(layout.generated, file) != path =>
+            erase(join(layout.generated, file), layout.scope)?;
+    }
+    if manifest.valid => erase(path, layout.scope)?;
+    if recorded => erase(marker, layout.scope)?;
+}

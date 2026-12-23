@@ -1,0 +1,230 @@
+import "lifetime.hpp" using codegen_fixture as probe;
+
+struct Box {
+    native: probe::Tracked,
+}
+
+fn choose(first: bool) -> Box {
+    var left = Box { native: probe::make(11) };
+    var right = Box { native: probe::make(29) };
+    if first => return &&left;
+    return &&right;
+}
+
+fn duplicate(box: Box) -> Box => box;
+
+fn observe(box: Box) -> bool => probe::same(box.native) as bool;
+
+fn exercise(first: bool) {
+    let chosen = choose(first);
+    probe::remember(chosen.native);
+    println(chosen.native.value as i32, observe(chosen));
+    let copied = duplicate(chosen);
+    println(
+        chosen.native.value as i32,
+        copied.native.value as i32,
+        observe(chosen),
+        observe(copied)
+    );
+}
+
+struct ViewFailure {}
+
+fn retain_view(values: [i32]) -> bool {
+    let _ = values;
+    return match values.length() {
+        0 => false,
+        _ => true
+    };
+}
+
+fn checked_view(&visits: i32, values: [i32], fail: bool) -> [i32] throw ViewFailure {
+    visits += 1;
+    if fail => throw ViewFailure {};
+    return values;
+}
+
+fn discard_view(&visits: i32, values: [i32], fail: bool) throw ViewFailure {
+    let _ = checked_view(&visits, values, fail)?;
+}
+
+fn exercise_discard() {
+    let values: [i32; 1] = [42];
+    let retained = retain_view(values);
+    var visits = 0;
+    var failures = 0;
+    for fail in [false, true] {
+        try {
+            discard_view(&visits, values, fail)?;
+        } catch {
+            ViewFailure(_) => { failures += 1; },
+        }
+    }
+    println("discarded", visits, failures, values[0], retained);
+}
+
+private struct Fields<T> {
+    first: T,
+    stamp: i32,
+}
+
+private fn field_stamp(&visits: i32, fail: bool) -> i32 throw ViewFailure {
+    visits += 1;
+    if fail {
+        assert((probe::live_count() as i32) == 1);
+        throw ViewFailure {};
+    }
+    return 7;
+}
+
+private fn field_plain<T>(&&first: T, &visits: i32, fail: bool) -> Fields<T> throw ViewFailure => {
+    first: &&first,
+    stamp: field_stamp(&visits, fail)?
+};
+
+private fn field_matched<T>(&&first: T, &visits: i32, fail: bool) -> Fields<T> throw ViewFailure {
+    match fail {
+        _ => {},
+    }
+    return {
+        first: &&first,
+        stamp: field_stamp(&visits, fail)?
+    };
+}
+
+private fn prepared_fields() {
+    for matched in [false, true] {
+        var visits = 0;
+        let items: Vector<probe::Tracked> = [probe::make(41)];
+        try {
+            let extra: Vector<probe::Tracked> = [probe::make(42)];
+            let stamp = field_plain(&&extra, &visits, false)?.stamp;
+            assert(stamp == 7 && visits == 1 && (probe::live_count() as i32) == 1);
+            let text = String::from_str("kept until the second field has completed");
+            let kept = if matched {
+                field_matched(&&text, &visits, false)?
+            } else { field_plain(&&text, &visits, false)? };
+            assert(kept.first == "kept until the second field has completed" && kept.stamp == 7);
+            if matched {
+                let _ = field_matched(&&items, &visits, true)?;
+            }
+            else {
+                let _ = field_plain(&&items, &visits, true)?;
+            }
+            assert(false, "second field must fail");
+        } catch {
+            ViewFailure(_) => assert(visits == 3 && (probe::live_count() as i32) == 0),
+        }
+    }
+}
+
+private fn tuple_plain<T>(&&first: T, &visits: i32, fail: bool) -> (T, i32) throw ViewFailure =>
+    (&&first, field_stamp(&visits, fail)?);
+
+private fn tuple_matched<T>(&&first: T, &visits: i32, fail: bool) -> (T, i32) throw ViewFailure {
+    match fail {
+        _ => {},
+    }
+    return (&&first, field_stamp(&visits, fail)?);
+}
+
+private fn prepared_tuples() {
+    for matched in [false, true] {
+        var visits = 0;
+        let items: Vector<probe::Tracked> = [probe::make(42)];
+        try {
+            let text = String::from_str("kept until the second tuple element has completed");
+            let (value, stamp) = if matched { tuple_matched(&&text, &visits, false)? }
+            else { tuple_plain(&&text, &visits, false)? };
+            assert(value == "kept until the second tuple element has completed" && stamp == 7);
+            if matched {
+                let _ = tuple_matched(&&items, &visits, true)?;
+            }
+            else {
+                let _ = tuple_plain(&&items, &visits, true)?;
+            }
+            assert(false, "second tuple element must fail");
+        } catch {
+            ViewFailure(_) => assert(visits == 2 && (probe::live_count() as i32) == 0),
+        }
+    }
+}
+
+private fn accept_call(&&value: Box, stamp: i32) -> i32 =>
+    (value.native.value as i32) + stamp;
+
+private fn call_stamp(&visits: i32, fail: bool) -> i32 throw ViewFailure {
+    visits += 1;
+    if fail => throw ViewFailure {};
+    return 7;
+}
+
+private fn prepared_pipeline() {
+    for fail in [false, true] {
+        var visits = 0;
+        try {
+            let value = Box { native: probe::make(35) };
+            let result = (&&value) |> accept_call(call_stamp(&visits, fail)?);
+            assert(!fail && visits == 1 && result == 42);
+        } catch {
+            ViewFailure(_) => assert(fail && visits == 1 && (probe::live_count() as i32) == 0),
+        }
+        assert((probe::live_count() as i32) == 0);
+    }
+}
+
+private fn discarded_calls() {
+    probe::begin_trace();
+    probe::borrow(probe::make(1));
+    assert((probe::end_trace() as i32) == 111);
+    for fail in [false, true] {
+        var visits = 0;
+        probe::begin_trace();
+        try {
+            probe::finish(probe::make(1), call_stamp(&visits, fail)?);
+            assert(!fail);
+        } catch {
+            ViewFailure(_) => assert(fail),
+        }
+        let expected = if fail { 1 } else { 21 };
+        assert(visits == 1 && (probe::end_trace() as i32) == expected);
+    }
+}
+
+// Tracked supports move construction but has no assignment operator.
+private fn tail_owners() {
+    var items = Vector<probe::Tracked>::with_capacity(8);
+    for i in 1..5 {
+        let item = probe::make(i);
+        items.push(&&item);
+    }
+    probe::begin_trace();
+    items.truncate(2);
+    assert((probe::end_trace() as i32) == 43);
+    assert((probe::live_count() as i32) == 2);
+    probe::begin_trace();
+    let last = items.pop();
+    assert((probe::end_trace() as i32) == 0);
+    assert((last.value as i32) == 2 && items.length() == 1 && items.capacity() == 8);
+    let next = probe::make(5);
+    items.push(&&next);
+    let first = items.remove(0);
+    assert((first.value as i32) == 1 && (items[0].value as i32) == 5);
+}
+
+private fn main() {
+    tail_owners();
+    assert((probe::live_count() as i32) == 0);
+    discarded_calls();
+    // The converted owner survives the next argument, then leaves the statement.
+    println(probe::make(22) as i32, probe::live_count() as i32);
+    println(probe::live_count() as i32);
+    prepared_pipeline();
+    prepared_fields();
+    prepared_tuples();
+    exercise_discard();
+    exercise(true);
+    println(probe::live_count() as i32);
+    exercise(false);
+    println(probe::live_count() as i32);
+}

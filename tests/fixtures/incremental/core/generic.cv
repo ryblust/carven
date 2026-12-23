@@ -1,0 +1,2 @@
+fn choose<T>(&&first: T, &&second: T, take_first: bool) -> T =>
+    if take_first { &&first } else { &&second };

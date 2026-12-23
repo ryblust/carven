@@ -1,5 +1,7 @@
 #include <carven/std/channel/native.hpp>
 
+#include <carven/runtime/execution/execution.hpp>
+
 #include <deque>
 #include <optional>
 #include <utility>
@@ -18,8 +20,8 @@ public:
 State::State(std::size_t capacity) noexcept
     : capacity(capacity) {}
 
-auto Result::take_bytes() noexcept -> runtime::Vector<std::uint8_t> {
-    return std::move(bytes);
+auto take_bytes(Result result) noexcept -> runtime::Vector<std::uint8_t> {
+    return std::move(result.bytes);
 }
 
 auto create(std::size_t capacity) noexcept -> Handle {
@@ -78,6 +80,7 @@ public:
     }
 
     auto await_resume() noexcept -> Completion;
+    auto external_wakeup() const noexcept -> bool override { return false; }
     auto poll(async::Driver& driver) noexcept -> void override;
     auto wait(std::optional<std::int64_t>) noexcept -> bool override;
 };
@@ -148,12 +151,24 @@ auto Request::wait(std::optional<std::int64_t>) noexcept -> bool {
 } // namespace
 
 auto send(Handle channel, runtime::Vector<std::uint8_t> bytes) noexcept
-    -> async::AsyncOperation<Result> {
-    co_return co_await Request(std::move(channel), true, std::move(bytes));
+    -> async::AsyncOperation<bool> {
+    auto result = co_await Request(std::move(channel), true, std::move(bytes));
+    const auto* ok = result.success_if();
+    if (!ok) {
+        co_return async::Completion<bool>::cancelled();
+    }
+    co_return async::Completion<bool>::success_from([&]() noexcept { return ok->value.available; });
 }
 
-auto receive(Handle channel) noexcept -> async::AsyncOperation<Result> {
-    co_return co_await Request(std::move(channel), false, {});
+auto receive(Handle channel) noexcept -> async::AsyncOperation<Message> {
+    auto result = co_await Request(std::move(channel), false, {});
+    auto* ok = result.success_if();
+    if (!ok) {
+        co_return async::Completion<Message>::cancelled();
+    }
+    co_return async::Completion<Message>::success_from([&]() noexcept {
+        return Message {ok->value.end, {std::move(ok->value.bytes), {}}};
+    });
 }
 
 } // namespace carven::standard::channel

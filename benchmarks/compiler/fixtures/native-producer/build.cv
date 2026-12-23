@@ -1,0 +1,35 @@
+import std::build using { BuildTarget, BuildOptions, project }
+
+private const options = BuildOptions {
+    settings: [.CppStandard(.Cpp20), .LTO(.Thin), .PCH(true), .WarningsAsErrors(true)],
+    ...
+};
+
+private const coral = BuildTarget {
+    name: "coral",
+    sources: ["probe.cpp", "coral.cv"],
+    options: options,
+    ...
+};
+
+private const birch = BuildTarget {
+    name: "birch",
+    sources: ["probe.cpp", "birch.cv"],
+    options: options,
+    ...
+};
+
+project({
+    profile: .Release,
+    targets: [coral, birch],
+    tests: [
+        {
+            name: "bridge",
+            sources: ["probe.cpp", "bridge.cpp", "bridge_api.cv"],
+            options: options,
+            arguments: [.ExecutablePath(coral.name), .ExecutablePath(birch.name)],
+            ...
+        }
+    ],
+    ...
+})?;

@@ -1,0 +1,559 @@
+import .borrow using {
+    check_failure_scope,
+    check_mutation,
+    check_return,
+    check_write_access,
+    update_references,
+    mutate_origin,
+    protect_carriers,
+    record_store,
+    restore_protection,
+}
+import .branch using evaluate_control;
+import .exit using {
+    FlowExit,
+    Local,
+    exit_index,
+    merge_exit,
+    merge_joined_flow,
+    single_flow,
+    trim_flow,
+}
+import .local using { add_local, local_fact, own_place, place_view, remember, retain }
+import .loop using { expanded_loop, loop, restore_site }
+import .pattern using { install_pattern, pattern, protect_binding }
+import .place using { ProtectionMode, ContainedReference }
+import .pointer using { forget_null_value, write_nulls }
+import .state using {
+    AccessState,
+    ValueFact,
+    enter_scope,
+    leave_scope,
+    local_id_index,
+    origin_local_index,
+}
+import .terminal using { failure_exit, finish_path }
+import .value using { evaluate, evaluate_header, expression }
+import semantic.body.context using assignment_mutation;
+import semantic.body.operand using iteration_use;
+import semantic.program.model using {
+    CheckedBindingTarget,
+    CheckedOptionalValue,
+    RegionID,
+    ValueID,
+}
+import semantic.type.canonical using AssignmentOperation;
+import semantic.type.query using shape;
+import source.text using { CompileError, Span, compile_error }
+
+struct RegionResult {
+    fact: ValueFact,
+    pending: Vector<FlowExit>,
+    flow: Vector<FlowExit>
+}
+
+// The continuation consumes the normal path. Keep other exits in source order.
+const fn resume(&state: AccessState, &flow: Vector<FlowExit>) -> bool {
+    let index = exit_index(flow, .Normal);
+    if index == flow.length() => return false;
+    let path = flow.remove(index);
+    state.locals = (&&path).locals;
+    return true;
+}
+
+const fn retained_before(state: AccessState, value: ValueID, count: usize) -> bool {
+    for retained in state.retained {
+        if retained.value.index == value.index && retained.local_count < count => return true;
+    }
+    return false;
+}
+
+const fn check_value_scope(
+    state: AccessState,
+    fact: ValueFact,
+    count: usize,
+    span: Span
+) throw CompileError {
+    if !state.admission => return;
+    let relationships: [[ContainedReference]; 2] = [fact.borrows, fact.holds];
+    for origins in relationships {
+        for reference in origins {
+            match reference.source.root {
+                .Local(_) => {
+                    if origin_local_index(state, reference.source) >= count => throw compile_error(
+                        span,
+                        "a branch result cannot outlive branch-local backing"
+                    );
+                },
+                .Temporary(value) => {
+                    if !retained_before(state, value, count) => throw compile_error(
+                        span,
+                        "a branch result cannot outlive branch-temporary backing"
+                    );
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+private const fn require_child_observations(
+    state: AccessState,
+    locals: [Local],
+    count: usize
+) throw CompileError {
+    for index in count..locals.length() {
+        if !locals[index].child_handled => throw CompileError {
+            code: .UnobservedChild,
+            span: state.output.bindings[locals[index].id].span,
+            message: "a lexical child must be observed, closed, or cancelled before its normal scope exit",
+            ...
+        };
+    }
+}
+
+// Returns can straddle a child declaration. Joining the common local prefix
+// first would silently drop the later return's observation obligation.
+private const fn finish_return(state: AccessState, &flow: Vector<FlowExit>) throw CompileError {
+    if state.admission => require_child_observations(state, state.locals, 0)?;
+    finish_path(state, &flow, state.locals);
+}
+
+const fn region(&state: AccessState, id: RegionID) -> RegionResult throw CompileError {
+    var result = RegionResult {};
+    if walk_region(&state, id, &result)? => merge_exit(&result.flow, .Normal, state.locals);
+    return result;
+}
+
+// The root consumes fallthrough in place. Only a nested region needs a
+// resumable normal exit for its enclosing control.
+const fn walk_region(
+    &state: AccessState,
+    id: RegionID,
+    &result: RegionResult
+) -> bool throw CompileError {
+    let scope = enter_scope(&state, id);
+    let count = state.locals.length();
+    let retained = state.retained.length();
+    var normal = true;
+    for index in 0..state.output.regions[id.index].statements.length() {
+        if !normal => break;
+        let step = statement(&state, id, index)?;
+        normal = step.normal;
+        merge_joined_flow(&result.flow, (&&step).exits);
+    }
+    if normal {
+        match state.output.regions[id.index].result {
+            .Present(value) => {
+                normal = expression(&state, value, .Value, &result.flow, &result.pending)?;
+                result.fact = state.facts[value.index];
+                if id.index != state.root.index || state.role != .Initializer => check_value_scope(
+                    state,
+                    result.fact,
+                    count,
+                    state.output.expressions[value.index].span
+                )?;
+            },
+            .Absent => {},
+        }
+    }
+    if state.admission {
+        for exit in result.flow {
+            match exit.kind {
+                .Normal | .Break | .Continue =>
+                    require_child_observations(state, exit.locals, count)?,
+                .Failure(_, _, _) | .Retain(_) => {},
+            }
+        }
+        if normal => require_child_observations(state, state.locals, count)?;
+    }
+    check_failure_scope(&state, result.flow, count)?;
+    trim_flow(&result.flow, count);
+    trim_flow(&result.pending, count);
+    state.locals.truncate(count);
+    state.retained.truncate(retained);
+    leave_scope(&state, scope);
+    return normal;
+}
+
+private const fn assign(
+    &state: AccessState,
+    owner: RegionID,
+    index: usize,
+    target: CheckedOptionalValue,
+    restored: usize,
+    operation: AssignmentOperation,
+    value: ValueID,
+    span: Span
+) -> StatementResult throw CompileError {
+    var flow: Vector<FlowExit> = [];
+    var local = state.locals.length();
+    var unavailable = false;
+    match target {
+        .Present(id) => {
+            match state.output.expressions[id.index].kind {
+                .Local(binding) if operation == .Set => {
+                    local = local_id_index(state, binding);
+                    unavailable = !state.locals[local].available;
+                    if unavailable && state.admission {
+                        match state.output.bindings[binding].origin {
+                            .Local(true) => {},
+                            _ => throw compile_error(
+                                span,
+                                "only a complete var can restore an unavailable owner"
+                            ),
+                        }
+                    }
+                    let target_fact = local_fact(state, binding, true, span)?;
+                    remember(&state, id, &&target_fact);
+                },
+                _ => {
+                    if !evaluate(&state, id, .Place, &flow)? => return {
+                        normal: false,
+                        exits: &&flow
+                    };
+                },
+            }
+        },
+        .Absent => {
+            local = local_id_index(state, restored);
+            unavailable = true;
+        },
+    }
+    let protected = state.protections.length();
+    match target {
+        .Present(id) => protect_carriers(&state, id),
+        .Absent => {},
+    }
+    let normal = evaluate(&state, value, .Value, &flow)?;
+
+    restore_protection(&state, protected);
+    if !normal => return {
+        normal: false,
+        exits: &&flow
+    };
+    let borrows = state.facts[value.index].borrows;
+    let holds = state.facts[value.index].holds;
+    match target {
+        .Present(id) => {
+            if operation != .Set {
+                for origin in state.facts[id.index].places {
+                    let selected = origin_local_index(state, origin);
+                    if state.admission
+                        && selected < state.locals.length()
+                        && !state.locals[selected].available =>
+                        throw compile_error(span, "compound assignment requires its prior owner");
+                }
+            }
+            check_mutation(
+                &state,
+                id,
+                assignment_mutation(state.catalog, state.output.expressions[id.index].value_type),
+                span
+            )?;
+            for origin in state.facts[id.index].places {
+                record_store(&state, origin, borrows, .Contents, span)?;
+                record_store(&state, origin, holds, .Storage, span)?;
+            }
+            match state.output.expressions[id.index].kind {
+                .Local(binding) => {
+                    let selected = local_id_index(state, binding);
+                    if operation == .Set {
+                        match state.output.expressions[value.index].kind {
+                            .Take(operand) => match state.output.expressions[operand.index].kind {
+                                .Local(source) if source == binding => throw compile_error(
+                                    span,
+                                    "an owner cannot be assigned its own Take value"
+                                ),
+                                _ => {},
+                            },
+                            _ => {},
+                        }
+                        if unavailable || !state.locals[selected].available =>
+                            restore_site(&state, owner, index, binding, value);
+                        state.locals[selected].available = true;
+                        match state.output.bindings[binding].origin {
+                            .Selection(.Write) => {},
+                            _ => {
+                                state.locals[selected].borrows = borrows;
+                                state.locals[selected].holds = holds;
+                            },
+                        }
+                    }
+                    match state.output.bindings[binding].origin {
+                        .Selection(.Write) =>
+                            update_references(&state, id, borrows, holds, operation == .Set),
+                        _ => {},
+                    }
+                },
+                _ => update_references(&state, id, borrows, holds, operation == .Set),
+            }
+        },
+        .Absent => {
+            let own = own_place(restored);
+            let places = place_view(state.locals[local].places, own);
+            for origin in places {
+                mutate_origin(
+                    &state,
+                    origin,
+                    assignment_mutation(state.catalog, state.output.bindings[restored].value_type),
+                    span
+                )?;
+                record_store(&state, origin, borrows, .Contents, span)?;
+                record_store(&state, origin, holds, .Storage, span)?;
+            }
+            state.locals[local].available = true;
+            state.locals[local].borrows = borrows;
+            state.locals[local].holds = holds;
+        },
+    }
+    match target {
+        .Present(id) => {
+            if !state.facts[id.index].null_places.is_empty() {
+                write_nulls(
+                    &state,
+                    state.facts[id.index].null_places,
+                    state.facts[value.index].nulls
+                );
+            } else {
+                forget_null_value(&state, id);
+            }
+        },
+        .Absent => write_nulls(
+            &state,
+            state.locals[local].null_places,
+            state.facts[value.index].nulls
+        ),
+    }
+    return {
+        normal: true,
+        exits: &&flow
+    };
+}
+
+// Sequential statements leave their normal state in place. Branches, loops,
+// returns and failures retain snapshots only where another path needs them.
+// Exits keep one snapshot per exit key in first-seen order.
+private struct StatementResult {
+    normal: bool,
+    exits: Vector<FlowExit>,
+}
+
+private const fn continuation(&state: AccessState, &&flow: Vector<FlowExit>) -> StatementResult {
+    var exits = &&flow;
+    let normal = resume(&state, &exits);
+    return {
+        normal: normal,
+        exits: &&exits
+    };
+}
+
+private const fn record_binding_value(
+    &state: AccessState,
+    local: usize,
+    fact: ValueFact,
+    span: Span
+) -> void throw CompileError {
+    record_store(
+        &state,
+        {
+            root: .Local(local),
+            path: []
+        },
+        fact.borrows,
+        .Contents,
+        span
+    )?;
+    record_store(
+        &state,
+        {
+            root: .Local(local),
+            path: []
+        },
+        fact.holds,
+        .Storage,
+        span
+    )?;
+}
+
+const fn bind_target(
+    &state: AccessState,
+    target: CheckedBindingTarget,
+    fact: ValueFact,
+    read_protection: ProtectionMode,
+    span: Span
+) -> void throw CompileError {
+    add_local(&state, target.holder, fact);
+    match state.output.patterns[target.pattern.index].kind {
+        .Binding(local) => {
+            assert(local == target.holder, "a named target is its own whole-value holder");
+            record_binding_value(&state, local, fact, span)?;
+            protect_binding(&state, local, read_protection);
+        },
+        .Product(_) => {
+            let selected = local_fact(state, target.holder, false, span)?;
+            let result = pattern(&state, target.pattern, selected, span, false)?;
+            assert(result.accepted && result.exits.is_empty(), "a binding target cannot fail");
+            assert(!result.rejected.reachable(), "a binding target has no rejection path");
+            // Leaves retain the selected delivery; the product skeleton no
+            // longer owns their projected loans.
+            let holder = local_id_index(state, target.holder);
+            state.locals[holder].borrows.clear();
+            state.locals[holder].holds.clear();
+            install_pattern(&state, result.bindings, read_protection);
+            for binding in result.bindings {
+                record_binding_value(&state, binding.local, binding.fact, span)?;
+            }
+        },
+        _ => assert(false, "a local target is a name or recursive tuple"),
+    }
+}
+
+private const fn statement(
+    &state: AccessState,
+    owner: RegionID,
+    index: usize
+) -> StatementResult throw CompileError {
+    let source = state.output.regions[owner.index].statements[index];
+    var flow: Vector<FlowExit> = [];
+    var normal = false;
+    match source.kind {
+        .StartChild(local, value) => {
+            normal = evaluate(&state, value, .Value, &flow)?;
+            if normal {
+                add_local(&state, local, state.facts[value.index]);
+                record_binding_value(&state, local, state.facts[value.index], source.span)?;
+            };
+        },
+        .Bind(target, value) => {
+            normal = evaluate(&state, value, .Value, &flow)?;
+            if normal {
+                bind_target(&state, target, state.facts[value.index], .Read, source.span)?;
+            }
+        },
+        .Assign(target, operation, value) => return assign(
+            &state,
+            owner,
+            index,
+            .Present(target),
+            0,
+            operation,
+            value,
+            source.span
+        )?,
+        .RestoreOwner(local, value) => return assign(
+            &state,
+            owner,
+            index,
+            .Absent,
+            local,
+            .Set,
+            value,
+            source.span
+        )?,
+        .Expression(value) => {
+            match shape(state.model, state.output.expressions[value.index].value_type) {
+                .Operation(_) => throw compile_error(
+                    source.span,
+                    "a bare cold operation never executes"
+                ),
+                _ => {},
+            }
+            normal = evaluate(&state, value, .Value, &flow)?;
+        },
+        .Return(value) => {
+            let completes = evaluate(&state, value, .Value, &flow)?;
+            if completes {
+                check_return(
+                    &state,
+                    state.facts[value.index],
+                    state.output.expressions[value.index].value_type,
+                    source.span
+                )?;
+                finish_return(state, &flow)?;
+            }
+        },
+        .ReturnVoid => {
+            finish_return(state, &flow)?;
+        },
+        .Throw(value) => {
+            let completes = evaluate(&state, value, .Value, &flow)?;
+            if completes => failure_exit(
+                state,
+                &flow,
+                {
+                    atom: .Type(state.output.expressions[value.index].value_type),
+                    ...
+                },
+                state.facts[value.index].borrows,
+                source.span
+            );
+        },
+        .Rethrow(id) => {
+            for handler in state.handlers {
+                if handler.id.index == id.index {
+                    for original in handler.failures {
+                        match original.kind {
+                            .Failure(term, borrows, _) => failure_exit(
+                                state,
+                                &flow,
+                                term,
+                                borrows,
+                                source.span
+                            ),
+                            _ => {},
+                        }
+                    }
+                }
+            }
+        },
+        .Control(id) => {
+            let checked = evaluate_control(&state, id)?;
+            let exits = (&&checked).flow;
+            return continuation(&state, &&exits);
+        },
+        .While(condition, body, steps) => {
+            let exits = loop(&state, condition, body, {}, .Absent, false, steps)?;
+            return continuation(&state, &&exits);
+        },
+        .For(form) => {
+            let value = form.iterable;
+            let use = iteration_use(state.output.bindings[form.target.holder].origin);
+            let completes = evaluate_header(&state, value, use, form.needs_preparation, &flow)?;
+            if completes {
+                let retained = state.retained.length();
+                if !form.needs_preparation {
+                    if use == .Place => check_write_access(&state, value, source.span)?;
+                    retain(&state, value, use);
+                }
+                let exits = loop(
+                    &state,
+                    .Absent,
+                    form.body,
+                    form.target,
+                    .Present(value),
+                    form.needs_preparation,
+                    .Absent
+                )?;
+                let result = continuation(&state, &&exits);
+                normal = result.normal;
+                merge_joined_flow(&flow, (&&result).exits);
+                state.retained.truncate(retained);
+            }
+        },
+        .ExpandedLoop(bodies) => {
+            let exits = expanded_loop(&state, bodies)?;
+            return continuation(&state, &&exits);
+        },
+        .Break => {
+            flow = single_flow(.Break, state.locals);
+        },
+        .Continue => {
+            flow = single_flow(.Continue, state.locals);
+        },
+    }
+    return {
+        normal: normal,
+        exits: &&flow
+    };
+}

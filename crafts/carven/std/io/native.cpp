@@ -1,5 +1,6 @@
 #include <carven/std/io/native.hpp>
 
+#include <carven/runtime/execution/execution.hpp>
 #include <carven/runtime/io/stream.hpp>
 
 #include <atomic>
@@ -11,11 +12,13 @@
 #if defined(_WIN32)
 #include <fcntl.h>
 #include <io.h>
+#include <windows.h>
 #else
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 #endif
 
@@ -34,6 +37,43 @@ auto write_stdout(std::string_view bytes) noexcept -> std::int32_t {
         return errno == 0 ? EIO : errno;
     }
     return 0;
+}
+
+auto stderr_is_terminal() noexcept -> bool {
+#if defined(_WIN32)
+    DWORD mode;
+    return GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &mode) != 0;
+#else
+    return ::isatty(STDERR_FILENO) != 0;
+#endif
+}
+
+auto terminal_columns(bool error) noexcept -> std::size_t {
+#if defined(_WIN32)
+    CONSOLE_SCREEN_BUFFER_INFO info {};
+    if (GetConsoleScreenBufferInfo(
+            GetStdHandle(error ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE),
+            &info
+        )) {
+        return static_cast<std::size_t>(info.srWindow.Right - info.srWindow.Left + 1);
+    }
+#else
+    winsize size {};
+    if (::ioctl(error ? STDERR_FILENO : STDOUT_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_col > 0) {
+        return size.ws_col;
+    }
+#endif
+    return 0;
+}
+
+auto stderr_supports_ansi() noexcept -> bool {
+#if defined(_WIN32)
+    DWORD mode = 0;
+    return GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &mode)
+        && (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+#else
+    return stderr_is_terminal();
+#endif
 }
 
 namespace {

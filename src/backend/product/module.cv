@@ -1,0 +1,489 @@
+import .artifact using {
+    Artifact,
+    ArtifactText,
+    EmissionKind,
+    ModuleBody,
+    ModuleProduct,
+    RuntimeContext,
+    angle_includes,
+    enum_profile_key,
+    explicit_native_headers,
+    needs_native_context,
+}
+import .nominal using LayoutError;
+import .partition using DefinitionGroup;
+import .plan using { Origin, Preparation, prepare_modules }
+import .reachability using { RuntimeReachability, observe_runtime }
+import backend.cpp.api using { api_definitions, api_header }
+import backend.cpp.entry using emit_test_entry;
+import backend.cpp.header using {
+    definition_header,
+    local_header,
+    module_function,
+    module_header,
+    name_declarations,
+    native_context_header,
+    native_environment_text,
+    shared_header,
+}
+import backend.cpp.lifecycle using lifecycle_definitions;
+import backend.cpp.metadata using { metadata_declarations, metadata_definitions }
+import backend.cpp.native using native_owner;
+import backend.cpp.pool using PoolWriter;
+import backend.cpp.provider using provider_header;
+import backend.cpp.render using quote_cpp_literal;
+import backend.target.layout using { LayoutInputs, LayoutPlan, consumer_contexts, no_api_consumer }
+import backend.target.plan using { TargetPlanView, name_spelling }
+import semantic.program.model using CheckedProgramView;
+import semantic.program.product using CheckedProgram;
+import source.text using position_in;
+import std::collections using { HashMap, HashSet }
+import std::compiler using NominalLayout;
+
+private const fn includes(&text: String, paths: [String]) {
+    for path in paths {
+        text.append("#include ");
+        quote_cpp_literal(&text, path);
+        text.push('\n');
+    }
+}
+
+private const fn module_text(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    layouts: LayoutPlan,
+    source: usize,
+    names: [usize],
+    artifact: Artifact,
+    body: ModuleBody
+) -> String {
+    var text = String {};
+    includes(&text, artifact.inputs);
+    angle_includes(&text, artifact.runtime_headers);
+    text.append(name_declarations(program, plan, names));
+    for context in 0..program.native_headers.length() {
+        if !layouts.contexts[source][context] => continue;
+        for path in program.native_headers[context] {
+            text.append("#include ");
+            text.append(path);
+            text.push('\n');
+        }
+    }
+    for fragment in program.cpp_source_fragments {
+        if fragment.source != source => continue;
+        let position = position_in(program.sources[source], fragment.span.start as usize);
+        text.append_format(f"\n#line {position.line} ");
+        quote_cpp_literal(&text, program.sources[source].path);
+        text.push('\n');
+        text.append(fragment.bytes);
+        text.append("\n#line 1 \"<carven-generated>\"\n");
+    }
+    if !plan.archive_scopes.is_empty() {
+        var uses_archive = plan.archive_scopes[source];
+        for function in body.references {
+            let owner = native_owner(program, function);
+            if owner < plan.archive_scopes.length() && plan.archive_scopes[owner] {
+                uses_archive = true;
+                break;
+            }
+        }
+        if uses_archive {
+            text.append(plan.archive_alias_guard);
+            text.append(plan.names.archive_guard);
+        }
+    }
+    text.append(
+        local_header(
+            program,
+            plan,
+            source,
+            layouts.records[source],
+            layouts.enums[source],
+            layouts.contexts[source],
+            body
+        )
+    );
+    text.append(PoolWriter::definitions(program, plan, source));
+    lifecycle_definitions(program, plan, source, &text);
+    metadata_declarations(&text, artifact.enum_metadata);
+    text.append(body.text);
+    api_definitions(&text, program, plan, source);
+    return text;
+}
+
+private const fn interface_environment(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    layouts: LayoutPlan,
+    consumer: usize
+) -> String {
+    if consumer == no_api_consumer || !needs_native_context(layouts.type_headers[consumer]) {
+        return {};
+    }
+    return native_environment_text(
+        program,
+        plan,
+        consumer_contexts(layouts, consumer, program.sources.length())
+    );
+}
+
+private const fn layout_consumer(layouts: LayoutPlan, origin: Origin) -> usize =>
+    match origin {
+        .Module(source) => source,
+        .ProgramEntry => layouts.entry_consumer,
+        .ModuleHeader(source) => layouts.records.length() + 1 + source,
+        .ConstantsHeader(source) => layouts.constant_consumers[source],
+        _ => no_api_consumer,
+    };
+
+// Both rendering and incremental validation consume the same name-only edges.
+private const fn forward_names(prepared: Preparation, origin: Origin) -> [usize] {
+    let consumer = layout_consumer(prepared.layouts, origin);
+    if consumer != no_api_consumer => return prepared.layouts.forwards[consumer];
+    return match origin {
+        .DefinitionHeader(group) => prepared.definitions.groups[group].forwards,
+        _ => [],
+    };
+}
+
+private const fn support_text(
+    program: CheckedProgramView,
+    prepared: Preparation,
+    origin: Origin,
+    artifact: Artifact
+) -> String {
+    let plan = prepared.plan.view();
+    match origin {
+        .RuntimeHeader => {
+            var text: String = "#pragma once\n";
+            angle_includes(&text, artifact.runtime_headers);
+            if !plan.native_aliases.is_empty() {
+                text.append(plan.archive_alias_guard);
+                text.append("namespace carven_detail_archive_abi {\n\n");
+                for alias in plan.native_aliases {
+                    text.append(alias);
+                }
+                text.append("\n}\n");
+            }
+            return text;
+        },
+        .SharedHeader => return shared_header(
+            program,
+            plan,
+            prepared.layouts.shared_contexts,
+            artifact.inputs.slice(0, 1),
+            prepared.scoped_native
+        ),
+        .NativeContextHeader => return native_context_header(
+            program,
+            plan,
+            prepared.layouts.shared_contexts,
+            artifact.inputs
+        ),
+        .NativeImports(source) => {
+            var text: String = "#pragma once\n";
+            for path in program.native_headers[source] {
+                text.append_format(f"#include {path}\n");
+            }
+            return text;
+        },
+        .ScopedTypesEntry => {
+            // The native builder validates the first include before it attaches
+            // the common PCH. Scope the selector to this single header entry.
+            var text: String = "#pragma once\n";
+            angle_includes(&text, artifact.inputs.slice(0, 1));
+            text.append_format(f"#define {explicit_native_headers}\n");
+            angle_includes(&text, artifact.inputs.slice(1, artifact.inputs.length()));
+            text.append_format(f"#undef {explicit_native_headers}\n");
+            return text;
+        },
+        .DefinitionHeader(group) => return definition_header(
+            program,
+            plan,
+            prepared.definitions.groups[group].records,
+            prepared.definitions.groups[group].enums,
+            artifact.inputs,
+            artifact.runtime_headers,
+            prepared.order,
+            forward_names(prepared, origin),
+            prepared.definitions.groups[group].api,
+            prepared.layouts.provider_records
+        ),
+        .Api(source) => {
+            let consumer = if prepared.layouts.api_consumers.is_empty() {
+                no_api_consumer
+            } else { prepared.layouts.api_consumers[source] };
+            return api_header(
+                program,
+                plan,
+                source,
+                artifact.inputs,
+                artifact.runtime_headers,
+                interface_environment(program, plan, prepared.layouts, consumer)
+            );
+        },
+        .Provider(index) => {
+            let provider = program.cpp_providers[index];
+            let consumer = prepared.layouts.provider_consumers[provider.source];
+            return provider_header(
+                program,
+                plan,
+                provider,
+                artifact.inputs,
+                artifact.runtime_headers,
+                interface_environment(program, plan, prepared.layouts, consumer)
+            );
+        },
+        .ModuleHeader(source) => return module_header(
+            program,
+            plan,
+            source,
+            prepared.layouts.shared_functions,
+            forward_names(prepared, origin),
+            artifact.inputs,
+            artifact.runtime_headers
+        ),
+        .ConstantsHeader(source) => return PoolWriter::header(
+            program,
+            plan,
+            prepared.pools.external_roots,
+            source,
+            name_declarations(program, plan, forward_names(prepared, origin)),
+            artifact.inputs,
+            artifact.runtime_headers
+        ),
+        .Constants => {
+            var text = String {};
+            includes(&text, artifact.inputs);
+            angle_includes(&text, artifact.runtime_headers);
+            text.append(PoolWriter::definitions(program, plan, program.sources.length()));
+            return text;
+        },
+        .EnumMetadata => {
+            var text = String {};
+            includes(&text, artifact.inputs);
+            text.append("#include <string_view>\n#include <utility>\n");
+            metadata_definitions(&text, program, plan, prepared.enum_metadata);
+            return text;
+        },
+        .ProgramEntry => {
+            var text = String {};
+            includes(&text, artifact.inputs);
+            angle_includes(&text, artifact.runtime_headers);
+            text.append(name_declarations(program, plan, forward_names(prepared, origin)));
+            text.append(prepared.adapter);
+            return text;
+        },
+        .Module(_) | .TestEntry => {
+            assert(false, "body outputs are consumed separately");
+        },
+    }
+}
+
+private const fn render(
+    program: CheckedProgramView,
+    prepared: Preparation,
+    index: usize
+) -> ArtifactText {
+    let origin = prepared.origins[index];
+    let artifact = addressof(prepared.artifacts[index]);
+    let text = match origin {
+        .Module(source) => module_text(
+            program,
+            prepared.plan.view(),
+            prepared.layouts,
+            source,
+            forward_names(prepared, origin),
+            *artifact,
+            prepared.bodies[source]
+        ),
+        .TestEntry => {
+            var text = String {};
+            includes(&text, artifact->inputs);
+            angle_includes(&text, artifact->runtime_headers);
+            emit_test_entry(program, prepared.plan.view(), &text);
+            text
+        },
+        _ => support_text(program, prepared, origin, *artifact),
+    };
+    return {
+        path: artifact->path,
+        text: &&text
+    };
+}
+
+// A layout group has a stable anchor, but other members may belong to
+// imported modules. Only show groups wholly owned by the explicit source.
+private const fn local_definition(program: CheckedProgramView, group: DefinitionGroup) -> bool {
+    for index in 0..group.records.length() + group.enums.length() {
+        let record = index < group.records.length();
+        if record && !group.records[index] => continue;
+        if !record && !group.enums[index - group.records.length()] => continue;
+        let declaration = if record { program.records[index].declaration }
+        else { program.enums[index - group.records.length()].declaration };
+        match program.declarations[declaration.index].origin {
+            .Source(origin) if origin.source == group.owner => {},
+            _ => return false,
+        }
+    }
+    return true;
+}
+
+// Own the semantic program; all derived views remain within complete operations.
+class Emission {
+    program: CheckedProgram,
+    prepared: Preparation,
+
+    const fn reachability(self) -> RuntimeReachability =>
+        observe_runtime(self.program.view(), self.prepared);
+
+    const fn prepare(
+        &&program: CheckedProgram,
+        inputs: LayoutInputs,
+        kind: EmissionKind,
+        native_roots: bool,
+        local_craft: bool,
+        contexts: [RuntimeContext],
+        owners: [NominalLayout],
+        selected: [usize],
+        retained: [Artifact],
+        native_owner_paths: [String]
+    ) -> Emission throw LayoutError {
+        let prepared = prepare_modules(
+            program,
+            inputs,
+            kind,
+            native_roots,
+            local_craft,
+            contexts,
+            owners,
+            selected,
+            retained,
+            native_owner_paths
+        )?;
+        return {
+            program: &&program,
+            prepared: &&prepared
+        };
+    }
+
+    // Keep support files and all module texts on the same rendering path.
+    private const fn file(&self, index: usize) -> ArtifactText {
+        let file = render(self.program.view(), self.prepared, index);
+        match self.prepared.origins[index] {
+            .Module(source) => { self.prepared.bodies[source] = { ... }; },
+            _ => {},
+        }
+        return file;
+    }
+
+    // Empty roots request every file, including generated support. Otherwise
+    // show explicit implementations first, followed by their declarations.
+    const fn preview(&&self, roots: [String]) -> Vector<ArtifactText> {
+        var emission = &&self;
+        var files: Vector<ArtifactText> = [];
+        var requested = HashSet<String>::with_capacity(roots.length());
+        for path in roots {
+            let key = path;
+            requested.insert(&&key);
+        }
+        var headers: Vector<usize> = [];
+        var layouts: Vector<(usize, usize)> = [];
+        var visible = HashSet<String>::new();
+        for index in 0..emission.prepared.artifacts.length() {
+            if roots.is_empty() {
+                files.push(&&emission.file(index));
+                continue;
+            }
+            let path = emission.prepared.artifacts[index].source;
+            if !requested.contains(path) => continue;
+            match emission.prepared.origins[index] {
+                .Module(_) => files.push(&&emission.file(index)),
+                .ModuleHeader(source) if emission.has_declarations(source) => headers.push(index),
+                .Api(_) | .Provider(_) | .ConstantsHeader(_) => headers.push(index),
+                .DefinitionHeader(group) => {
+                    layouts.push((index, group));
+                    continue;
+                },
+                _ => continue,
+            }
+            visible.insert(&&path);
+        }
+        for index in headers {
+            files.push(&&emission.file(index));
+        }
+        for (index, group) in layouts {
+            if visible.contains(emission.prepared.artifacts[index].source) => continue;
+            if local_definition(
+                emission.program.view(),
+                emission.prepared.definitions.groups[group]
+            ) =>
+                files.push(&&emission.file(index));
+        }
+        return files;
+    }
+
+    private const fn has_declarations(self, source: usize) -> bool {
+        let view = self.program.view();
+        for index in self.prepared.plan.view().names.function_order {
+            if module_function(view, source, self.prepared.layouts.shared_functions, index) =>
+                return true;
+        }
+        return false;
+    }
+
+    const fn products(&&self, reused: HashMap<String, String>) -> Vector<ModuleProduct> {
+        var emission = &&self;
+        var result: Vector<ModuleProduct> = [];
+        var owners = HashMap<String, usize>::new();
+        for index in 0..emission.prepared.artifacts.length() {
+            var artifact = emission.prepared.artifacts[index];
+            let program = emission.program.view();
+            let plan = emission.prepared.plan.view();
+            let origin = emission.prepared.origins[index];
+            let layouts = addressof(emission.prepared.layouts);
+            let consumer = layout_consumer(*layouts, origin);
+            if consumer < layouts->needed_records.length() {
+                for record in 0..program.records.length() {
+                    if !plan.names.specialized_records[record]
+                        || !layouts->needed_records[consumer][record] =>
+                        continue;
+                    let key: String = name_spelling(plan, plan.names.records[record]);
+                    if !artifact.value_inputs.contains(key) => artifact.value_inputs.push(&&key);
+                }
+            }
+            for nominal in forward_names(emission.prepared, origin) {
+                if nominal < program.records.length() => continue;
+                let enumeration = nominal - program.records.length();
+                let key = enum_profile_key(name_spelling(plan, plan.names.enums[enumeration]));
+                if !artifact.value_inputs.contains(key) => artifact.value_inputs.push(&&key);
+            }
+            let prior = owners.find(artifact.source);
+            let product = if prior != nullptr { *prior } else {
+                var owner: String = "@support";
+                if !artifact.source.is_empty() {
+                    for source in emission.program.view().sources {
+                        if source.path == artifact.source {
+                            owner = source.module;
+                            break;
+                        }
+                    }
+                    assert(owner != "@support", "a module artifact retains its defining source");
+                }
+                let key = artifact.source;
+                let slot = result.length();
+                let ordinal = slot;
+                owners.insert(&&key, &&ordinal);
+                result.push({
+                    owner: &&owner,
+                    ...
+                });
+                slot
+            };
+            if !reused.contains(artifact.path) =>
+                result[product].files.push(&&emission.file(index));
+            result[product].artifacts.push(&&artifact);
+        }
+        return result;
+    }
+}

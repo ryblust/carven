@@ -1,0 +1,397 @@
+import compilation.analysis using { analyze_project, check_source, source_project }
+import compilation.report using CompilationFailure;
+import evaluation.native.model using limited_input;
+import semantic.program.analyze using analyze;
+import semantic.program.model using { AnalysisError, AnalysisFailure }
+import tests.support.analysis using { check_test_source, source_diagnostic }
+import tests.support.execution using execute_test;
+
+test "Patterns: Or patterns share named bindings and select one guard" {
+    let source = r"""
+        enum Choice { First(i32, i32), Second(i32, i32), Empty }
+        enum Text { First(String), Second(String), Empty }
+        struct Fault { pair: (i32, i32) }
+        const fn select(value: Choice) -> i32 => match value {
+            .First(first, second) | .Second(second, first) => first * 10 + second,
+            .Empty => 0,
+        };
+        const fn view(value: Text) -> str => match value {
+            .First(text) | .Second(text) => text.as_str(),
+            .Empty => "",
+        };
+        const fn reject(&calls: i32) -> bool { calls += 1; return false; }
+        const fn positive(value: i32) -> bool {
+            if value == 0 { fail("zero"); }
+            return value > 0;
+        }
+        const fn main() {
+            println(select(.First(4, 2)), select(.Second(4, 2)));
+            println(match (0, 7) { (x, 0) | (0, x) => x, _ => -1, });
+            let values: [i32; 2] = [1, 8];
+            println(match values { [0 | 1, value] => value, _ => -1, });
+            var calls = 0;
+            let selected = match (0, 0) {
+                (x, 0) | (0, x) if reject(&calls) => x,
+                _ => 99,
+            };
+            println(selected, calls);
+            println(match Choice::Second(1, 2) {
+                .First(a, _) if positive(a) => 1,
+                .Second(_, b) if positive(b) => 2,
+                _ => 0,
+            });
+            let first = Text::First("first");
+            let second = Text::Second("second");
+            println(view(first), view(second));
+            try { throw Fault { pair: (0, 7) }; } catch {
+                Fault(Fault { pair: (value, 0) | (0, value) }) => println(value),
+                Fault(_) => println(-1),
+            }
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let expected = "42 24\n7\n8\n99 1\n2\nfirst second\n7\n";
+        check(execute_test(program, .Static, 10000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 10000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Patterns: range patterns preserve attempts and enclosing names in both execution stages" {
+    let source = r"""
+        enum Payload { Pair(i32, i32), Empty }
+        struct Fault { code: i32 }
+        const fn failed_bound(&trace: i32, digit: i32, code: i32) -> i32 throw Fault {
+            trace = trace * 10 + digit;
+            throw Fault { code: code };
+        }
+        const fn bound(&trace: i32, digit: i32, value: i32) -> i32 {
+            trace = trace * 10 + digit;
+            return value;
+        }
+        const fn parameter_bound(value: u8, const upper: u8) -> bool => match value {
+            ..=upper => true, _ => false,
+        };
+        const fn local_bound(value: u8) -> bool {
+            const upper = 255u8;
+            return match value { ..=upper => true, _ => false, };
+        }
+        const fn signed(value: i8) -> bool => match value { ..0 => true, 0..=127 => false, };
+        const fn whole_byte(value: u8) -> bool => match value { 0..=255 => true, };
+        const fn correlated(value: (bool, u8)) -> i32 => match value {
+            (false, ..128) | (true, 128..) => 1,
+            (false, 128..) | (true, ..128) => 2,
+        };
+        const fn main() {
+            var trace = 0;
+            let chosen = match 5 {
+                (bound(&trace, 1, 10))..=(bound(&trace, 2, 20)) => 0,
+                (bound(&trace, 3, 0))..=(bound(&trace, 4, 10))
+                    | (bound(&trace, 5, 0))..10 => 1,
+                _ => 2,
+            };
+            println(chosen, trace);
+            trace = 0;
+            let pair = Payload::Pair(1, 5);
+            let first = match pair { .Pair(0, (bound(&trace, 1, 0))..10) => 0, _ => 7, };
+            let empty = Payload::Empty;
+            let second = match empty {
+                .Pair(_, (bound(&trace, 2, 0))..10) => 0, .Empty => 8, _ => 9,
+            };
+            println(first, second, trace);
+            let limit = 3;
+            println(match (1, 2) { (limit, ..=limit) => limit, _ => -1, });
+            println(parameter_bound(1, 255), local_bound(255));
+            trace = 0;
+            let upper_failure = try {
+                match 5 { (bound(&trace, 1, 0))..=(failed_bound(&trace, 2, 7)?) => 0, _ => 1, }
+            } catch { Fault(error) => error.code, };
+            println(upper_failure, trace);
+            trace = 0;
+            let lower_failure = try {
+                match 5 { (failed_bound(&trace, 3, 8)?)..=(bound(&trace, 4, 10)) => 0, _ => 1, }
+            } catch { Fault(error) => error.code, };
+            println(lower_failure, trace);
+            let maximum = 18446744073709551615u64;
+            let last = match maximum {
+                0..18446744073709551615 => false, 18446744073709551615.. => true,
+            };
+            println(signed(-128), whole_byte(255), last, correlated((true, 2)));
+            let low = 5;
+            let high = 5;
+            println(match 5 { low..=high => true, _ => false, },
+                    match 5 { low..high => true, _ => false, });
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let expected = "1 1234\n7 8 0\n1\ntrue true\n7 12\n8 3\ntrue true true 2\ntrue false\n";
+        check(execute_test(program, .Static, 10000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 10000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Patterns: range coverage waits for module values without replaying static work" {
+    let source = r"""
+        enum Problem { Number(u8) }
+        const fn prepared_upper() -> u8 { print("upper"); return 255; }
+        const fn upper_value() -> u8 {
+            const result = prepared_upper();
+            return result;
+        }
+        const upper: u8 = upper_value();
+        const fn caught(value: u8) -> i32 =>
+            try { throw Problem::Number(value); 0 } catch {
+                Problem(.Number(..=upper)) => 7,
+            };
+        const fn main() { println(caught(200), upper_value()); }
+        """;
+    try {
+        let project = source_project(source.bytes)?;
+        let analysis = analyze(
+            project.modules,
+            project.entry,
+            limited_input(10000, .Empty),
+            .Tests
+        )?;
+        check(analysis.output.text(.Standard) == "upper");
+        let program = (&&analysis).program;
+        check(execute_test(program, .Static, 10000)?.output.text(.Standard) == "7 255\n");
+        check(execute_test(program, .Interpreted, 10000)?.output.text(.Standard) == "7 255\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisFailure(_) => fail(
+            "completed module bounds must close the source failure contract"
+        ),
+        AnalysisError(error) => fail(error.error.message),
+    }
+
+    for latent in [
+        r"""
+        const bound: i32 = if true { print("bound"); 10 } else { helper() };
+        const answer = helper();
+        const fn helper() -> i32 {
+            print("helper");
+            return match 5 { 0..bound => 42, _ => 0, };
+        }
+        """,
+        r"""
+        const bound: i32 = if true { print("bound"); 10 } else { middle() };
+        const answer = middle();
+        const fn middle() -> i32 => helper();
+        const fn helper() -> i32 {
+            print("helper");
+            return match 5 { 0..bound => 42, _ => 0, };
+        }
+        """,
+    ] {
+        try {
+            check(
+                check_source(latent.bytes, limited_input(1000000, .Empty))?.text(
+                    .Standard
+                ) == "boundhelper"
+            );
+        } catch {
+            CompilationFailure(_) => fail(
+                "an unexecuted fallback must not close a live module-value cycle"
+            ),
+        }
+    }
+
+    let non_exhaustive = try {
+        check_source(
+            r"""
+            const answer = f();
+            const upper: i32 = 1;
+            const fn f() -> i32 => match 10 { 0..upper => 2, };
+            """.bytes,
+            limited_input(1000000, .Empty)
+        )?;
+        false
+    } catch {
+        CompilationFailure(failure) =>
+            failure.output.is_empty()
+            && failure.issues.length() == 1
+            && match failure.issues[0] {
+                .Source(_) => true,
+                .Interrupted(_, _) | .Unavailable(_, _) | .Diagnostic(_) | .Report(_) => false,
+            },
+    };
+    check(non_exhaustive);
+
+    let missing_return = try {
+        check_source(
+            r"""
+            const upper: i32 = if true { print("bound"); 1 } else { f() };
+            const fn f() -> i32 {
+                match 10 { 0..upper => { return 2; }, _ => {}, }
+            }
+            """.bytes,
+            limited_input(1000000, .Empty)
+        )?;
+        false
+    } catch {
+        CompilationFailure(failure) =>
+            failure.output.text(.Standard) == "bound"
+            && failure.issues.length() == 1
+            && match failure.issues[0] {
+                .Source(error) =>
+                    error.message
+                    == "function can complete without returning its declared value",
+                .Interrupted(_, _) | .Unavailable(_, _) | .Diagnostic(_) | .Report(_) => false,
+            },
+    };
+    check(missing_return);
+
+    let suspended = r"""
+        const fn prepared() -> i32 { print("prepared"); return 0; }
+        const fn tick(&calls: i32) -> i32 { calls += 1; return 3; }
+        const fn limit(value: i32, const extra: i32) -> i32 {
+            const saved = prepared();
+            return value + extra + saved;
+        }
+        const test {
+            var calls = 0;
+            let selected = match 1 { 0..=limit(tick(&calls), 2) => true, _ => false, };
+            println(calls, selected);
+        }
+        """;
+    try {
+        check(
+            check_test_source(suspended.bytes, limited_input(1000000, .Empty))?.text(
+                .Standard
+            ) == "prepared1 true\n"
+        );
+    } catch {
+        CompilationFailure(_) => fail(
+            "a suspended bound must retain evaluated arguments and static effects"
+        ),
+    }
+}
+
+test "Patterns: Write patterns select original places across products and alternatives" {
+    let source = r"""
+        enum WriteSlots {
+            Pair(i32, i32),
+            Values(Vector<i32>),
+            Empty,
+        }
+
+        struct WritePoint {
+            x: i32,
+            y: i32,
+        }
+
+        struct WriteWindow {
+            view: str,
+        }
+
+        const fn write_index(&calls: usize) -> usize {
+            calls += 1;
+            return 0;
+        }
+
+        const fn reject_write_guard(&calls: i32) -> bool {
+            calls += 1;
+            return false;
+        }
+
+        const fn write_pair(&subject: WriteSlots) {
+            match subject {
+                .Pair(&value, 0) | .Pair(0, &value) => { value += 10; },
+                _ => {},
+            }
+        }
+
+        const fn write_aliases(&left: Vector<i32>, &right: Vector<i32>) {
+            match left { &selected => { right.push(2); selected.push(3); }, }
+        }
+
+        const fn write_examples() {
+            var scalar = 1;
+            match scalar { &value => { value += 2; }, }
+            println(scalar);
+
+            var pair = (2, 3);
+            match pair { (&first, &second) => { first += second; second = 7; }, }
+            println(pair.0, pair.1);
+            var point = WritePoint { x: 1, y: 2 };
+            match point { WritePoint { &x, y: &other } => { x += other; other = 7; }, }
+            println(point.x, point.y);
+            var array: [i32; 2] = [4, 5];
+            match array { [&first, &second] => { first += second; second += 1; }, }
+            println(array[0], array[1]);
+
+            var selected: WriteSlots = .Pair(0, 4);
+            write_pair(&selected);
+            println(match selected { .Pair(first, second) => first + second, _ => 0, });
+            var values: WriteSlots = .Values([1, 2]);
+            match values { .Values(&items) => { items.push(3); items[0] += 10; }, _ => {}, }
+            println(match values { .Values(items) => items[0] + items[1] + items[2], _ => 0, });
+            values = .Empty;
+
+            var calls = 0;
+            var guarded: WriteSlots = .Pair(0, 4);
+            match guarded {
+                .Pair(&value, 0) | .Pair(0, &value) if reject_write_guard(&calls) => { value = 90; },
+                .Pair(&first, &second) => { first += 2; second += 3; },
+                _ => {},
+            }
+            println(calls, match guarded { .Pair(first, second) => first * 10 + second, _ => 0, });
+
+            var backing: String = "loan";
+            var window = WriteWindow {};
+            match window { { view: &view } => { view = backing.as_str(); }, }
+            println(window.view);
+            window = WriteWindow {};
+            backing.append("!");
+            println(backing);
+
+            var snapshot = (4, 5);
+            match snapshot { (first, second) => { snapshot.0 = 20; println(first, second, snapshot.0); }, }
+            var visits = 0usize;
+            var element: [i32; 1] = [1];
+            match element[write_index(&visits)] { &value => { value += 4; }, }
+            println(element[0], visits);
+            var aliases: Vector<i32> = [1];
+            write_aliases(&aliases, &aliases);
+            println(aliases.length(), aliases[1], aliases[2]);
+
+        }
+
+        const fn main() { write_examples(); }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let expected = "3\n5 7\n3 7\n9 6\n14\n16\n1 27\nloan\nloan!\n4 5 20\n5 1\n3 2 3\n";
+        check(execute_test(program, .Static, 20000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 20000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}

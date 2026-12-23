@@ -1,0 +1,38 @@
+import std::fs using { FileError, FileReader }
+
+struct SourceLimit {
+    path: String,
+    limit: usize,
+}
+
+const fn read_source_bytes(path: str, limit: usize) -> Vector<u8> throw FileError + SourceLimit {
+    let reader = FileReader::open(path)?;
+    var bytes = Vector<u8> {};
+    const chunk_size = 65536usize;
+    while {
+        let remaining = limit - bytes.length();
+        let chunk_limit = if remaining >= chunk_size { chunk_size } else { remaining + 1 };
+        match reader.read(chunk_limit)? {
+            .Data(chunk) => {
+                // The first short read settles most source sizes without a metadata lookup.
+                if chunk.length() > remaining => throw SourceLimit {
+                    path: path,
+                    limit: limit
+                };
+                if bytes.is_empty() && chunk.length() == chunk_size {
+                    match reader.size() {
+                        .Found(size) if size > limit as u64 => throw SourceLimit {
+                            path: path,
+                            limit: limit,
+                        },
+                        _ => {},
+                    }
+                }
+                bytes.append(chunk);
+            },
+            .End => break,
+        }
+    }
+    reader.close()?;
+    return bytes;
+}

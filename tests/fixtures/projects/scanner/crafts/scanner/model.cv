@@ -1,0 +1,10 @@
+export struct Span {
+    start: usize,
+    end: usize,
+}
+
+export enum Token {
+    Word(Span),
+    Number(Span),
+    Symbol(u8, Span),
+}

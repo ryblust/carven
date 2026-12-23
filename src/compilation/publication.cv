@@ -1,0 +1,239 @@
+import .product using { CompilationProduct, ProductError }
+import .reuse using {
+    Certification,
+    digest,
+    last_proof,
+    manifest_path,
+    owned_path,
+    record_reuse,
+    revision_stamp
+}
+import .store using publish;
+import std::collections using { HashMap, HashSet }
+import std::fs using {
+    FileError,
+    canonical,
+    create_directories,
+    entries,
+    join,
+    link_status,
+    parent,
+    read_bytes,
+    read_text,
+    remove,
+    resolve,
+    write_text_atomic,
+}
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::simd.bytes using equal_bytes;
+
+private const reachability_path = "carven/reachability.json";
+
+private const fn artifact_paths(product: CompilationProduct) -> HashSet<String> throw ProductError {
+    var paths = HashSet<String>::new();
+    for module in product.modules {
+        for stored in module.artifacts {
+            let path = stored.artifact.path;
+            if !owned_path(path) || product.roots.contains(join(product.directory, path)) =>
+                throw .Invalid("generated artifact overlaps an input or has an invalid path");
+            if !paths.insert(&&path) =>
+                throw .Invalid(f"duplicate generated artifact path '{stored.artifact.path}'");
+        }
+    }
+    return paths;
+}
+
+private const fn require_output_parent(path: str) throw FileError + ProductError {
+    let base = parent(path);
+    if resolve(base)? != base =>
+        throw ProductError::Invalid(f"generated output directory has a path alias '{base}'");
+}
+
+private const fn contents_equal(path: str, text: str) -> bool throw FileError =>
+    equal_bytes(read_bytes(path)?, text.bytes);
+
+// Bind the revision around a byte comparison, including after an atomic replacement.
+// An external writer between publication and observation cannot certify other bytes.
+private const fn publish_text(path: str, text: str) -> String throw FileError + ProductError {
+    var revision = revision_stamp(path);
+    let regular = link_status(path)? == .File;
+    if regular && revision.is_empty() && canonical(path)? != path =>
+        throw ProductError::Invalid(f"generated output has a path alias '{path}'");
+    if !regular || !contents_equal(path, text)? {
+        write_text_atomic(path, text)?;
+        revision = revision_stamp(path);
+        if !revision.is_empty() && !contents_equal(path, text)? =>
+            throw ProductError::Invalid(f"generated output changed while publishing '{path}'");
+    }
+    if !revision.is_empty() && revision_stamp(path) == revision => return revision;
+    return digest(text.bytes);
+}
+
+private const fn emit_product(
+    &product: CompilationProduct
+) -> Vector<(String, String)> throw FileError + ProductError {
+    var written = HashMap<String, String>::new();
+    for module in product.generated {
+        for file in module.files {
+            let path = join(product.directory, file.path);
+            require_output_parent(path)?;
+            create_directories(parent(path))?;
+            let stamp = publish_text(path, file.text)?;
+            let name = file.path;
+            written.insert(&&name, &&stamp);
+        }
+    }
+    product.generated.clear();
+    var outputs: Vector<(String, String)> = [];
+    for module in 0..product.modules.length() {
+        for index in 0..product.modules[module].artifacts.length() {
+            let file = addressof(&product.modules[module].artifacts[index]);
+            if file->stamp.is_empty() {
+                let stamp = written.find(file->artifact.path);
+                assert(stamp != nullptr, "a generated module published the text of every artifact");
+                file->stamp = *stamp;
+            }
+            outputs.push((file->artifact.path, file->stamp));
+        }
+    }
+    return outputs;
+}
+
+const fn write_product(&product: CompilationProduct) throw ProductError {
+    try {
+        var prior: Vector<String> = [];
+        var previous = Certification {};
+        var retired = String {};
+        let inventory_path = join(product.directory, manifest_path);
+        require_output_parent(inventory_path)?;
+        let previous_path = if link_status(inventory_path)? == .Missing {
+            join(product.directory, "carven/manifest.json")
+        } else { inventory_path };
+        require_output_parent(previous_path)?;
+        let kind = link_status(previous_path)?;
+        if kind != .Missing && kind != .File =>
+            throw .Invalid(f"product inventory must be a regular file: '{previous_path}'");
+        if kind == .File {
+            try {
+                var inventory = JSONValue::parse(read_text(previous_path)?)?;
+                var identifies_itself = false;
+                for artifact in inventory.elements_at("artifacts")? {
+                    let path = artifact.get_string("path")?;
+                    if !owned_path(path) => throw .Invalid("invalid prior artifact path");
+                    if path == manifest_path || path == "carven/manifest.json" {
+                        if join(product.directory, path) != previous_path
+                            || artifact.get_str("role")? != "manifest" =>
+                            throw .Invalid("invalid prior inventory location");
+                        identifies_itself = true;
+                    }
+                    prior.push(path);
+                }
+                if !identifies_itself
+                    || inventory.get("workspace")?.get_str("root")?
+                    != product.manifest.get("workspace")?.get_str("root")? =>
+                    throw .Invalid("prior product inventory has a different owner");
+                if inventory.has("reuse")? || inventory.has("reuse_digest")? {
+                    previous = last_proof(inventory);
+                    inventory.erase("producers")?;
+                    inventory.erase("reuse")?;
+                    inventory.erase("reuse_digest")?;
+                    inventory.set("cacheable", JSONValue::boolean(false))?;
+                    retired = inventory.to_json()?;
+                }
+            } catch {
+                JSONParseError(_) | JSONValueError(_) => throw .Invalid(
+                    "invalid prior product inventory"
+                ),
+            }
+        }
+        // This complete read operation ends descriptor borrows before emission.
+        let current = artifact_paths(product)?;
+        let report_path = join(product.directory, reachability_path);
+        match product.reachability {
+            .Found(_) if current.contains(reachability_path)
+                || product.roots.contains(report_path) =>
+                throw .Invalid("runtime reachability report overlaps a product artifact or input"),
+            _ => {},
+        }
+        for path in prior {
+            if product.roots.contains(join(product.directory, path)) =>
+                throw .Invalid("prior artifact overlaps a requested input");
+        }
+        // The implicit directory can predate Carven. Check every collision
+        // before changing any files, including the previous reuse proof.
+        if product.protect {
+            var owned = HashSet<String>::with_capacity(prior.length());
+            for item in prior {
+                let name = item;
+                owned.insert(&&name);
+            }
+            for path in current.values() {
+                if owned.contains(path) => continue;
+                let absolute = join(product.directory, path);
+                require_output_parent(absolute)?;
+                if link_status(absolute)? != .Missing => throw .Invalid(
+                    f"refusing to replace unowned file '{absolute}'; select another directory with -o"
+                );
+            }
+        }
+        // Keep the previous inventory available for cleanup, but retire its
+        // reuse proof before changing any artifacts in this output tree.
+        if !retired.is_empty() => write_text_atomic(previous_path, retired)?;
+        let outputs = emit_product(&product)?;
+        var retired_parents = HashSet<String>::new();
+        for path in prior {
+            if join(product.directory, path) != previous_path && !current.contains(path) {
+                let obsolete = join(product.directory, path);
+                require_output_parent(obsolete)?;
+                if remove(obsolete)? {
+                    let directory = parent(obsolete);
+                    retired_parents.insert(&&directory);
+                }
+            }
+        }
+        create_directories(parent(inventory_path))?;
+        match product.semantic {
+            .Found(publication) => {
+                // Empty directories also participate in native header lookup.
+                // Only build-managed products own their generated directory tree.
+                for retired_parent in retired_parents.values() {
+                    var directory = retired_parent;
+                    while directory != product.directory
+                        && link_status(directory)? == .Directory
+                        && entries(directory)?.is_empty()
+                    {
+                        remove(directory)?;
+                        directory = parent(directory);
+                    }
+                }
+                publish(
+                    publication,
+                    if publication.definitions.bytes.is_empty() { [] } else { product.modules }
+                )?;
+            },
+            .Missing => {},
+        }
+        match product.reuse {
+            .Found(evidence) if outputs.length() == current.length() =>
+                record_reuse(&product.manifest, evidence, outputs, previous)?,
+            .Found(_) => product.manifest.set("cacheable", JSONValue::boolean(false))?,
+            .Missing => {},
+        }
+        let published = product.manifest.to_json()?;
+        if link_status(inventory_path)? != .File || read_text(inventory_path)? != published {
+            write_text_atomic(inventory_path, published)?;
+        }
+        if previous_path != inventory_path && !prior.is_empty() => remove(previous_path)?;
+        match product.reachability {
+            .Found(&report) => {
+                report.set("manifest_digest", JSONValue::string(digest(published.bytes)))?;
+                require_output_parent(report_path)?;
+                publish_text(report_path, report.to_json()?)?;
+            },
+            .Missing => {},
+        }
+    } catch {
+        FileError(error) => throw .IO(error),
+        JSONValueError(_) => throw .Invalid("cannot encode compilation product"),
+    }
+}

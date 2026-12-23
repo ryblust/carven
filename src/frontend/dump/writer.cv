@@ -1,0 +1,168 @@
+import .text using { bounds, quote, quote_span }
+import frontend.parsing.tree using {
+    BindingTargetID,
+    ExprID,
+    OptionalExpr,
+    PatternID,
+    Statement,
+    SyntaxTypeID
+}
+import source.text using Span;
+
+enum Content {
+    Text(String),
+    Type(String, SyntaxTypeID),
+    Expression(String, ExprID),
+    Statement(Statement),
+    Pattern(String, PatternID),
+    BindingTarget(String, BindingTargetID),
+}
+
+struct Job {
+    depth: usize,
+    is_last: bool,
+    content: Content,
+}
+
+// Store rows and unvisited children in display order. The outer loop reverses
+// each batch onto its work stack, so long operator chains use no call stack.
+class Writer {
+    base_depth: usize,
+    last_siblings: Vector<usize>,
+    jobs: Vector<Job>,
+
+    const fn new() -> Writer => {
+        base_depth: 0,
+        last_siblings: [0],
+        jobs: []
+    };
+
+    const fn at(&self, depth: usize) {
+        self.base_depth = depth;
+    }
+
+    const fn open(&self) => self.last_siblings.push(0);
+
+    const fn close(&self) {
+        self.last_siblings.pop();
+    }
+
+    private const fn enqueue(&self, &&content: Content) {
+        let level = self.last_siblings.length() - 1;
+        // A zero slot marks a new sibling group. Other slots are one-based
+        // indices of the latest job in that group.
+        let previous = self.last_siblings[level];
+        if previous != 0 => self.jobs[previous - 1].is_last = false;
+        self.jobs.push({
+            depth: self.base_depth + level,
+            is_last: true,
+            content: &&content
+        });
+        self.last_siblings[level] = self.jobs.length();
+    }
+
+    const fn transfer(&self, &pending: Vector<Job>, is_last: bool) {
+        // When a deferred node is expanded, its row inherits its place among
+        // siblings already queued by the parent batch.
+        if !is_last => self.jobs[0].is_last = false;
+        while !self.jobs.is_empty() {
+            let next = self.jobs.pop();
+            pending.push(&&next);
+        }
+        self.last_siblings[0] = 0;
+    }
+
+    const fn line(&self, text: str) => self.enqueue(.Text(text));
+
+    const fn list(&self, label: str, count: usize) {
+        self.line(f"{label} ({count})");
+        self.open();
+    }
+
+    const fn node(&self, label: str, name: str, span: Span) {
+        if label.is_empty() => self.line(f"{name} {bounds(span)}");
+        else => self.line(f"{label} {name} {bounds(span)}");
+        self.open();
+    }
+
+    const fn range(&self, label: str, span: Span) {
+        self.line(f"{label} {bounds(span)}");
+    }
+
+    const fn value(&self, label: str, text: str) {
+        self.line(f"{label} {quote(text.bytes)}");
+    }
+
+    const fn source(&self, label: str, bytes: [u8], span: Span) {
+        self.line(f"{label} {bounds(span)} {quote_span(bytes, span)}");
+    }
+
+    const fn spanned_value(&self, label: str, text: str, span: Span) {
+        self.line(f"{label} {bounds(span)} {quote(text.bytes)}");
+    }
+
+    const fn character(&self, label: str, character: char) {
+        var text = String {};
+        text.push(character);
+        self.value(label, text);
+    }
+
+    const fn type_node(&self, label: str, id: SyntaxTypeID) {
+        self.enqueue(.Type(label, id));
+    }
+
+    const fn expression(&self, label: str, id: ExprID) {
+        self.enqueue(.Expression(label, id));
+    }
+
+    const fn optional(&self, label: str, value: OptionalExpr) {
+        match value {
+            .None => self.line(f"{label} <absent>"),
+            .Value(id) => self.expression(label, id),
+        }
+    }
+
+    const fn statement(&self, statement: Statement) {
+        self.enqueue(.Statement(statement));
+    }
+
+    const fn pattern(&self, label: str, id: PatternID) {
+        self.enqueue(.Pattern(label, id));
+    }
+
+    const fn target(&self, label: str, id: BindingTargetID) {
+        self.enqueue(.BindingTarget(label, id));
+    }
+}
+
+const fn append_line(
+    &output: String,
+    &continuations: Vector<bool>,
+    depth: usize,
+    is_last: bool,
+    text: str
+) {
+    if depth != 0 {
+        let ancestors = depth - 1;
+        let abbreviated = depth > 32;
+        // Keep both ends of the prefix visible while bounding the cost of
+        // writing very deep trees, such as left-associative operator chains.
+        let leading = if abbreviated { 15usize } else { ancestors };
+        for continues in continuations.slice(0, leading) {
+            output.append(if continues { "│  " } else { "   " });
+        }
+        if abbreviated {
+            output.append("…  ");
+            for continues in continuations.slice(ancestors - 15, ancestors) {
+                output.append(if continues { "│  " } else { "   " });
+            }
+        }
+        output.append(if is_last { "└─ " } else { "├─ " });
+        if abbreviated => output.append_format(f"[depth {depth}] ");
+
+        if continuations.length() == ancestors => continuations.push(!is_last);
+        else => continuations[ancestors] = !is_last;
+    }
+    output.append(text);
+    output.push('\n');
+}

@@ -1,0 +1,146 @@
+import std::analysis using { AnalysisError, Project, PublicDeclaration, StandardLibrary }
+import std::collections using HashMap;
+import std::fs using { FileError, read_text, write_text_new }
+import std::json using { JSONParseError, JSONValue, JSONValueError, encode }
+
+private struct ReviewError {
+    message: String
+}
+
+// Compare declaration evidence, never installation paths or source offsets.
+// A public name can survive a change of implementation, layout or behavior.
+private struct Record {
+    name: String,
+    signature: String,
+    failures: i64,
+    ordinal: i64,
+    provided: bool,
+    default_available: bool,
+}
+
+private const fn record(item: PublicDeclaration) -> Record {
+    let parent = if item.container.is_empty() { item.module } else { f"{item.module}::{item.container}" };
+    return {
+        name: f"{item.kind} {parent}::{item.name}",
+        signature: item.signature,
+        failures: item.declared_failures as i64,
+        ordinal: item.ordinal as i64,
+        provided: item.path.is_empty(),
+        default_available: item.default_available,
+    };
+}
+
+private const fn save(
+    path: str,
+    library: StandardLibrary
+) throw FileError + JSONValueError + ReviewError {
+    var rows = JSONValue::array();
+    for item in library.declarations {
+        rows.push(encode(record(item))?)?;
+    }
+    var report = JSONValue::object();
+    report.set("version", JSONValue::integer(1))?;
+    report.set("identity", JSONValue::string(library.identity))?;
+    report.set("count", JSONValue::unsigned_integer(library.declarations.length() as u64))?;
+    report.set("declarations", &&rows)?;
+    if !write_text_new(path, report.to_json()?)? =>
+        throw ReviewError { f"snapshot already exists: {path}" };
+    println(f"Saved {library.declarations.length()} public declarations to {path}");
+}
+
+private const fn load(path: str) -> JSONValue throw FileError + ReviewError =>
+    try {
+        JSONValue::parse(read_text(path)?)?
+    } catch {
+        JSONParseError(error) => throw ReviewError {
+            f"{path}: invalid JSON at byte {error.offset}"
+        },
+    };
+
+private const fn compare(
+    path: str,
+    library: StandardLibrary
+) throw FileError + JSONValueError + ReviewError {
+    let prior = load(path)?;
+    let rows = prior.elements_at("declarations")?;
+    if prior.get_u64("version")? != 1
+        || prior.get_u64("count")? != rows.length() as u64
+        || rows.is_empty() =>
+        throw ReviewError { f"{path}: incomplete or unsupported snapshot" };
+    // Validate even entries that no longer exist before reporting any changes.
+    let _ = prior.get_str("identity")?;
+    var previous = HashMap<String, Record>::with_capacity(rows.length());
+    for row in rows {
+        let name = row.get_string("name")?;
+        let old = Record {
+            name: name,
+            signature: row.get_string("signature")?,
+            failures: row.get_i64("failures")?,
+            ordinal: row.get_i64("ordinal")?,
+            provided: row.get_bool("provided")?,
+            default_available: row.get_bool("default_available")?,
+        };
+        if name.is_empty() || old.signature.is_empty() || old.failures < -1 || old.ordinal < -1 =>
+            throw ReviewError { f"{path}: invalid declaration" };
+        if !previous.insert(&&name, &&old) =>
+            throw ReviewError { f"{path}: duplicate declaration" };
+    }
+    var added = 0usize;
+    var changed = 0usize;
+    for item in library.declarations {
+        let current = record(item);
+        match previous.remove(current.name) {
+            .Missing => {
+                println(f"+ {current.name}");
+                added += 1;
+            },
+            .Found(old) => {
+                if old.signature == current.signature
+                    && old.failures == current.failures
+                    && old.ordinal == current.ordinal
+                    && old.provided == current.provided
+                    && old.default_available == current.default_available =>
+                    continue;
+                changed += 1;
+                println(f"~ {current.name}");
+                if old.signature != current.signature =>
+                    println(f"  {old.signature}\n  {current.signature}");
+                if old.failures != current.failures =>
+                    println(f"  declared failures {old.failures} -> {current.failures}");
+                if old.ordinal != current.ordinal =>
+                    println(f"  ordinal {old.ordinal} -> {current.ordinal}");
+                if old.default_available != current.default_available => println(
+                    f"  default availability {old.default_available} -> {current.default_available}"
+                );
+                if old.provided != current.provided =>
+                    println(f"  compiler provided {old.provided} -> {current.provided}");
+            },
+        }
+    }
+    for item in previous.entries() {
+        println(f"- {item.key}");
+    }
+    println(
+        f"{added} added, {previous.length()} removed, {changed} changed. Check affected callers separately."
+    );
+}
+
+private async fn main(args) throw AnalysisError + FileError + ReviewError {
+    if args.length() != 2 || (args[0] != "save" && args[0] != "compare") =>
+        throw ReviewError { "expected save or compare followed by a snapshot path" };
+    var project = Project::open(".")?;
+    let library = await project.standard(1000000)?;
+    await project.close()?;
+    if library.coverage != .Complete {
+        for issue in library.issues {
+            eprintln(issue);
+        }
+        throw AnalysisError::Incomplete(library.coverage);
+    }
+    try {
+        if args[0] == "save" => save(args[1], library)?;
+        else => compare(args[1], library)?;
+    } catch {
+        JSONValueError(_) => throw ReviewError { "invalid declaration snapshot" },
+    }
+}

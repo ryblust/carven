@@ -1,0 +1,705 @@
+import .storage using {
+    ChildIDs,
+    Memory,
+    ObjectID,
+    Storage,
+    Value,
+    ValueRows,
+    ValueView,
+    account_construction,
+    address_alive,
+    bits,
+    clean_temporaries,
+    dense_values,
+    element,
+    has_value,
+    insert_value,
+    install_storage,
+    own_storage,
+    release_storage,
+    publish_value_edges,
+    sequence_view,
+    store,
+    storage_address,
+    temporary_candidates,
+    text,
+    text_matches,
+    construction_sum,
+    value_children,
+    value_sequence_alive,
+    value_slot,
+    value_view,
+    value_work,
+    object_row,
+    value_row,
+}
+import .transfer using { assign, copy_value }
+import semantic.program.model using CheckedRecord;
+import semantic.type.canonical using Type;
+import semantic.type.contents using { TypeContents, may_retain_callable }
+import std::collections using HashSet;
+
+struct FreezeError {
+    root: usize,
+    message: String,
+}
+
+struct RetainedTypes {
+    types: [Type],
+    records: [CheckedRecord],
+    contents: [TypeContents],
+}
+
+// A shape can contain a callable even when this value has an empty array or
+// selects an enum case without that payload. Only retained values are visited.
+const fn retained_callable_issue(layout: RetainedTypes, values: ValueView, root: ObjectID) -> str {
+    if !has_value(values, root)
+        || !may_retain_callable(layout.contents, value_row(values, root.index)[0].value_type) =>
+        return "";
+    var pending: Vector<ObjectID> = [root];
+    var visited = HashSet<usize>::new();
+    while !pending.is_empty() {
+        let object = pending.pop();
+        if !has_value(values, object) => continue;
+        let slot = value_slot(values, object.index);
+        let value_type = values.payloads[slot].value_type;
+        if !may_retain_callable(layout.contents, value_type) => continue;
+        let index = object.index;
+        if !visited.insert(&&index) => continue;
+        match layout.types[value_type.index].kind {
+            .Callable(_) => {
+                match values.payloads[slot].kind {
+                    .Callable(.Function(_)) if object.index == root.index => {},
+                    _ => return "callable views cannot be frozen",
+                }
+            },
+            .Record(record) if layout.records[record].origin != .Declared =>
+                return "closure owners cannot be frozen",
+            _ => {},
+        }
+        match values.payloads[slot].kind {
+            .Elements(_) | .Vector(_) | .Enum(_, _) => value_children(values, object).append_to(
+                &pending
+            ),
+            .Slice(view) => pending.push(view.source),
+            _ => {},
+        }
+    }
+    return "";
+}
+
+class Frozen {
+    objects: Vector<Value>,
+    entries: Vector<ObjectID>,
+
+    const fn freeze(memory: Memory, roots: [ObjectID]) -> Frozen throw FreezeError {
+        if roots.is_empty() => return Frozen::empty();
+        var objects = ValueRows {};
+        var entries: Vector<ObjectID> = [];
+        let values = value_view(memory.values);
+        var mapping = relocation_map(values.payloads.length());
+        for index in 0..roots.length() {
+            entries.push(
+                relocate(values, memory.storages, roots[index], &objects, &mapping, index)?
+            );
+        }
+        return {
+            objects: (&&objects).payloads,
+            entries: &&entries
+        };
+    }
+
+    const fn empty() -> Frozen => {
+        objects: [],
+        entries: []
+    };
+
+    const fn values(self) -> [Value] => self.objects;
+    const fn roots(self) -> [ObjectID] => self.entries;
+}
+
+class FrozenView {
+    objects: [Value],
+    entries: [ObjectID],
+
+    const fn of(frozen: Frozen) -> FrozenView => {
+        objects: frozen.values(),
+        entries: frozen.roots()
+    };
+
+    const fn empty() -> FrozenView => {
+        objects: [],
+        entries: []
+    };
+
+    const fn values(self) -> [Value] => self.objects;
+    const fn roots(self) -> [ObjectID] => self.entries;
+}
+
+// Loading shares retained graph nodes, so count each reachable value once.
+private const fn graph_work(values: ValueView, roots: [ObjectID]) -> usize {
+    if roots.is_empty() => return 0;
+    var visited: Vector<bool> = [];
+    for _ in 0..values.payloads.length() {
+        visited.push(false);
+    }
+    var pending = Vector<ObjectID>::from_slice(roots);
+    var result = 0usize;
+    while !pending.is_empty() {
+        let object = pending.pop();
+        if !has_value(values, object) => continue;
+        let slot = value_slot(values, object.index);
+        if visited[slot] => continue;
+        visited[slot] = true;
+        result = construction_sum(result, value_work(values.payloads[slot]));
+        match values.payloads[slot].kind {
+            .Elements(_) | .Vector(_) | .Enum(_, _) => {
+                value_children(values, object).append_to(&pending);
+            },
+            .Range(first, last, _) => {
+                pending.push(first);
+                pending.push(last);
+            },
+            .Slice(view) => pending.push(view.source),
+            .TextView(view) => pending.push(view.source),
+            _ => {},
+        }
+    }
+    return result;
+}
+
+// Publication includes exactly the reachable graph, with shared objects stored once.
+const fn frozen_work(frozen: FrozenView) -> usize {
+    var result = 0usize;
+    for value in frozen.values() {
+        result = construction_sum(result, value_work(value));
+    }
+    return result;
+}
+
+const fn freeze_work(memory: Memory, roots: [ObjectID]) -> usize =>
+    graph_work(value_view(memory.values), roots);
+
+private const unmapped = ~0usize;
+
+private const fn relocation_map(count: usize) -> Vector<usize> {
+    var mapping: Vector<usize> = [];
+    for _ in 0..count {
+        mapping.push(unmapped);
+    }
+    return mapping;
+}
+
+// A reserved slot owns its final payload storage. Its edges remain source IDs until
+// each recursive relocation finishes; no reader observes destination before publication.
+private const fn relocate(
+    source: ValueView,
+    storages: [Storage],
+    root: ObjectID,
+    &destination: ValueRows,
+    &mapping: Vector<usize>,
+    root_index: usize
+) -> ObjectID throw FreezeError {
+    if !has_value(source, root) => throw FreezeError {
+        root: root_index,
+        message: "object storage is no longer alive",
+    };
+    let source_slot = value_slot(source, root.index);
+    if mapping[source_slot] != unmapped => return { index: mapping[source_slot] };
+
+    let snapshot = source.payloads[source_slot];
+    let target = insert_value(&destination, &&snapshot);
+    let slot = destination.indices[target.index];
+    mapping[source_slot] = target.index;
+
+    match source.payloads[source_slot].kind {
+        .Elements(children) => {
+            var relocated = ChildIDs::new();
+            for index in 0..children.length() {
+                let child = relocate(
+                    source,
+                    storages,
+                    children.at(index),
+                    &destination,
+                    &mapping,
+                    root_index
+                )?;
+                relocated.push(child);
+            }
+            destination.payloads[slot].kind = .Elements(&&relocated);
+        },
+        .Vector(vector) => {
+            for index in 0..vector.elements.length() {
+                let child = relocate(
+                    source,
+                    storages,
+                    vector.elements[index],
+                    &destination,
+                    &mapping,
+                    root_index
+                )?;
+                match destination.payloads[slot].kind {
+                    .Vector(&relocated) => { relocated.elements[index] = child; },
+                    _ => assert(false, "relocation retains the source Vector storage"),
+                }
+            }
+        },
+        .Enum(selected, payload) => {
+            var relocated = ChildIDs::new();
+            for index in 0..payload.length() {
+                let child = relocate(
+                    source,
+                    storages,
+                    payload.at(index),
+                    &destination,
+                    &mapping,
+                    root_index
+                )?;
+                relocated.push(child);
+            }
+            destination.payloads[slot].kind = .Enum(selected, &&relocated);
+        },
+        .Slice(view) | .TextView(view) => {
+            if !storages.is_empty() && !value_sequence_alive(source, storages, root) =>
+                throw FreezeError {
+                    root: root_index,
+                    message: "sequence backing is no longer alive",
+                };
+            let backing = relocate(
+                source,
+                storages,
+                view.source,
+                &destination,
+                &mapping,
+                root_index
+            )?;
+            match destination.payloads[slot].kind {
+                .Slice(&relocated) | .TextView(&relocated) => {
+                    relocated.source = backing;
+                    relocated.text_generation = 0;
+                },
+                _ => assert(false, "relocation retains the source view shape"),
+            }
+        },
+        .Range(first, last, inclusive) => {
+            let begin = relocate(source, storages, first, &destination, &mapping, root_index)?;
+            let end = relocate(source, storages, last, &destination, &mapping, root_index)?;
+            destination.payloads[slot].kind = .Range(begin, end, inclusive);
+        },
+        .Pointer(.Address(_, _)) => throw FreezeError {
+            root: root_index,
+            message: "non-null pointers cannot be frozen",
+        },
+        .Callable(.Function(_)) => {},
+        .Callable(_) => throw FreezeError {
+            root: root_index,
+            message: "callable views cannot be frozen",
+        },
+        .Native(_) => throw FreezeError {
+            root: root_index,
+            message: "native owners cannot be frozen",
+        },
+        .Operation(_) | .Pending(_) => throw FreezeError {
+            root: root_index,
+            message: "cold operations cannot be frozen",
+        },
+        .Unit
+            | .Integer(_)
+            | .Real(_)
+            | .Real32(_)
+            | .Boolean(_)
+            | .Character(_)
+            | .Text(_)
+            | .EmptySlice
+            | .Floats(_)
+            | .Bytes(_)
+            | .Mask(_)
+            | .Pointer(.Null) => {},
+    }
+    return target;
+}
+
+const fn load(frozen: FrozenView, &memory: Memory) -> Vector<ObjectID> {
+    var mapping = relocation_map(frozen.values().length());
+    var roots: Vector<ObjectID> = [];
+    let first = memory.values.indices.length();
+    let values = dense_values(frozen.values());
+    try {
+        for root in frozen.roots() {
+            roots.push(relocate(values, [], root, &memory.values, &mapping, 0)?);
+        }
+    } catch {
+        FreezeError(_) => assert(false, "published frozen graphs have no native addresses"),
+    }
+    // A loaded constant owns all of its retained backing for this execution.
+    for index in first..memory.values.indices.length() {
+        let work = value_work(object_row(memory, index)[0]);
+        account_construction(&memory, work);
+        install_storage(
+            &memory,
+            { index },
+            {
+                parent: .Root,
+                root_position: ~0usize,
+                alive: true,
+                ...
+            }
+        );
+        own_storage(&memory, { index: index });
+    }
+    for index in first..memory.values.indices.length() {
+        publish_value_edges(&memory, { index: index });
+    }
+    return roots;
+}
+
+private const fn check_frozen_backing() -> void throw FreezeError {
+    var source = Memory {};
+    let number = store(
+        &source,
+        {
+            value_type: { index: 0 },
+            kind: .Integer(7)
+        }
+    );
+    let owner = store(
+        &source,
+        {
+            value_type: { index: 1 },
+            kind: .Elements(ChildIDs::listed([number]))
+        }
+    );
+    let slice = store(
+        &source,
+        {
+            value_type: { index: 2 },
+            kind: .Slice({
+                source: owner,
+                start: 0,
+                length: 1,
+                ...
+            })
+        }
+    );
+    let backing = store(
+        &source,
+        {
+            value_type: { index: 3 },
+            kind: .Text("before")
+        }
+    );
+    let view = store(
+        &source,
+        {
+            value_type: { index: 4 },
+            kind: .TextView({
+                source: backing,
+                start: 1,
+                length: 3,
+                ...
+            })
+        }
+    );
+    let range = store(
+        &source,
+        {
+            value_type: { index: 5 },
+            kind: .Range(number, number, true)
+        }
+    );
+    let bytes: Vector<ObjectID> = const for byte in [0x78u8, 0xc3, 0xa9, 0, 0x7a] =>
+    store(
+        &source,
+        {
+            value_type: { index: 0 },
+            kind: .Integer(byte as u64)
+        }
+    );
+    let byte_owner = store(
+        &source,
+        {
+            value_type: { index: 1 },
+            kind: .Vector({
+                elements: &&bytes,
+                capacity: 9
+            })
+        }
+    );
+    let byte_slice = store(
+        &source,
+        {
+            value_type: { index: 2 },
+            kind: .Slice({
+                source: byte_owner,
+                start: 1,
+                length: 3,
+                ...
+            })
+        }
+    );
+    let byte_text = store(
+        &source,
+        {
+            value_type: { index: 4 },
+            kind: .TextView({
+                source: byte_slice,
+                start: 0,
+                length: 3,
+                ...
+            })
+        }
+    );
+    let root = store(
+        &source,
+        {
+            value_type: { index: 6 },
+            kind: .Enum(
+                2,
+                ChildIDs::listed([owner, slice, backing, view, range, byte_owner, byte_text])
+            )
+        }
+    );
+    store(
+        &source,
+        {
+            value_type: { index: 3 },
+            kind: .Text("unreachable execution scratch")
+        }
+    );
+    let frozen = Frozen::freeze(source, [root, owner, slice])?;
+
+    let replacement = store(
+        &source,
+        {
+            value_type: { index: 0 },
+            kind: .Integer(99)
+        }
+    );
+    assign(&source, number, replacement);
+    let changed = store(
+        &source,
+        {
+            value_type: { index: 3 },
+            kind: .Text("source changed")
+        }
+    );
+    assign(&source, backing, changed);
+
+    var memory = Memory {};
+    let loaded_roots = load(FrozenView::of(frozen), &memory);
+    let loaded = loaded_roots[0];
+    let loaded_owner = element(memory, loaded, 0);
+    let loaded_slice = element(memory, loaded, 1);
+    let loaded_backing = element(memory, loaded, 2);
+    let loaded_view = element(memory, loaded, 3);
+    let loaded_range = element(memory, loaded, 4);
+    check(bits(memory, element(memory, loaded_owner, 0)) == 7);
+    check(bits(memory, element(memory, loaded_slice, 0)) == 7);
+    check(loaded_roots[1].index == loaded_owner.index);
+    check(loaded_roots[2].index == loaded_slice.index);
+    check(text(memory, loaded_backing) == "before");
+    check(text(memory, loaded_view) == "efo");
+    let loaded_byte_text = element(memory, loaded, 6);
+    check(text_matches(memory, loaded_byte_text, "é\0"));
+    let byte_text_copy = copy_value(&memory, loaded_byte_text);
+    let changed_byte = store(
+        &memory,
+        {
+            value_type: { index: 0 },
+            kind: .Integer(0x79)
+        }
+    );
+    let loaded_bytes = element(memory, loaded, 5);
+    assign(&memory, element(memory, loaded_bytes, 3), changed_byte);
+    check(text_matches(memory, loaded_byte_text, "éy"));
+    check(text_matches(memory, byte_text_copy, "éy"));
+
+    let slice_copy = copy_value(&memory, loaded_slice);
+    let owner_copy = copy_value(&memory, loaded_owner);
+    let next = store(
+        &memory,
+        {
+            value_type: { index: 0 },
+            kind: .Integer(17)
+        }
+    );
+    let loaded_number = element(memory, loaded_owner, 0);
+    assign(&memory, loaded_number, next);
+    check(bits(memory, element(memory, loaded_slice, 0)) == 17);
+    check(bits(memory, element(memory, slice_copy, 0)) == 17);
+    check(bits(memory, element(memory, owner_copy, 0)) == 7);
+    match object_row(memory, loaded_range.index)[0].kind {
+        .Range(first, last, inclusive) => {
+            check(inclusive);
+            check(bits(memory, first) == 17 && bits(memory, last) == 17);
+        },
+        _ => fail("a relocated range retains its endpoints"),
+    }
+
+    let later = store(
+        &memory,
+        {
+            value_type: { index: 3 },
+            kind: .Text("after!")
+        }
+    );
+    assign(&memory, loaded_backing, later);
+    check(text(memory, loaded_view) == "fte");
+
+    let independent_roots = load(FrozenView::of(frozen), &memory);
+    let independent = independent_roots[0];
+    check(bits(memory, element(memory, element(memory, independent, 1), 0)) == 7);
+    check(text(memory, element(memory, independent, 3)) == "efo");
+    check(text_matches(memory, element(memory, independent, 6), "é\0"));
+    for value in frozen.values() {
+        match value.kind {
+            .Text(contents) => check(contents != "unreachable execution scratch"),
+            _ => {},
+        }
+    }
+
+    // A loaded owner can subsequently retain newly constructed backing through
+    // a nested view; loading must register its roots before cleanup observes it.
+    let fresh = store(
+        &memory,
+        {
+            value_type: { index: 3 },
+            kind: .Text("fresh"),
+        }
+    );
+    let fresh_address = storage_address(memory, fresh);
+    let fresh_view = store(
+        &memory,
+        {
+            value_type: { index: 4 },
+            kind: .TextView({
+                source: fresh,
+                start: 0,
+                length: 5,
+                ...
+            }),
+        }
+    );
+    assign(&memory, loaded_view, fresh_view);
+    let candidates = temporary_candidates(memory, 0);
+    clean_temporaries(&memory, candidates, []);
+    if !address_alive(memory, fresh_address) {
+        fail("a frozen owner retains newly assigned view backing during cleanup");
+    }
+    check(text(memory, loaded_view) == "fresh");
+
+    let pointer = store(
+        &source,
+        {
+            value_type: { index: 7 },
+            kind: .Pointer(
+                .Address(
+                    {
+                        object: number,
+                        generation: 0
+                    },
+                    .Missing
+                )
+            )
+        }
+    );
+    try {
+        Frozen::freeze(source, [pointer])?;
+        fail("a reachable address cannot be published as frozen data");
+    } catch {
+        FreezeError(_) => {},
+    }
+    let operation = store(
+        &source,
+        {
+            value_type: { index: 8 },
+            kind: .Operation({
+                target: .Source(0),
+                captures: []
+            })
+        }
+    );
+    try {
+        Frozen::freeze(source, [operation])?;
+        fail("a cold operation cannot be published as frozen data");
+    } catch {
+        FreezeError(_) => {},
+    }
+}
+
+const test "Staging: freezing publishes independent reachable data and retains backing relationships" {
+    try {
+        check_frozen_backing()?;
+    } catch {
+        FreezeError(error) => fail(error.message),
+    }
+}
+
+test "Staging: loaded constants preserve independent owners and shared views" {
+    try {
+        check_frozen_backing()?;
+    } catch {
+        FreezeError(error) => fail(error.message),
+    }
+}
+
+test "Staging: a frozen load restores text and keeps stale addresses invalid" {
+    var memory = Memory {};
+    let backing = store(
+        &memory,
+        {
+            kind: .Text("shared"),
+            ...
+        }
+    );
+    let first = store(
+        &memory,
+        {
+            kind: .TextView({
+                source: backing,
+                length: 6,
+                ...
+            }),
+            ...
+        }
+    );
+    let second = store(
+        &memory,
+        {
+            kind: .TextView({
+                source: backing,
+                start: 1,
+                length: 5,
+                ...
+            }),
+            ...
+        }
+    );
+    let old_backing = storage_address(memory, backing);
+    try {
+        check(Frozen::freeze(memory, [])?.values().is_empty());
+        let frozen = Frozen::freeze(memory, [first, second])?;
+        release_storage(&memory, old_backing);
+        let dead_view = try {
+            Frozen::freeze(memory, [first])?;
+            false
+        } catch {
+            FreezeError(error) => error.message == "sequence backing is no longer alive",
+        };
+        check(dead_view);
+        let dead_root = try {
+            Frozen::freeze(memory, [backing])?;
+            false
+        } catch {
+            FreezeError(error) => error.message == "object storage is no longer alive",
+        };
+        check(dead_root);
+        release_storage(&memory, storage_address(memory, first));
+        release_storage(&memory, storage_address(memory, second));
+        let roots = load(FrozenView::of(frozen), &memory);
+        check(roots.length() == 2 && !address_alive(memory, old_backing));
+        check(text(memory, roots[0]) == "shared" && text(memory, roots[1]) == "hared");
+    } catch {
+        FreezeError(error) => fail(error.message),
+    }
+}

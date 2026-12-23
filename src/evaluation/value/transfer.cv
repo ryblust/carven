@@ -1,0 +1,697 @@
+import .storage using {
+    ChildIDs,
+    Memory,
+    ObjectID,
+    Value,
+    ValueKind,
+    address_alive,
+    attach_byte,
+    bits,
+    byte_at,
+    clean_temporaries,
+    construction_sum,
+    detach_storage,
+    element,
+    invalidate_text,
+    length,
+    own_storage,
+    publish_value_edges,
+    release_children,
+    release_storage,
+    sequence_view,
+    shape,
+    storage_address,
+    store,
+    store_row,
+    temporary_candidates,
+    temporary_mark,
+    text,
+    text_matches,
+    transfer_storage,
+    value_work,
+    object_row,
+    object_slot,
+    object_type,
+}
+import "../native/value.hpp" using carven::evaluation::native;
+import std::core using swap;
+
+// Count the storage constructed by copying, without following borrowed backing.
+const fn copy_work(memory: Memory, source: ObjectID) -> usize {
+    match shape(memory, source) {
+        .Native => return native_value(memory, source).clone_work() as usize,
+        .Leaf | .Text => return value_work(object_row(memory, source.index)[0]),
+        .Elements(0) | .Vector(0, _) | .Enum(_, 0) => return 0,
+        _ => {},
+    }
+    var pending: Vector<ObjectID> = [source];
+    var work = 0usize;
+    while !pending.is_empty() {
+        let current = pending.pop();
+        let slots = match shape(memory, current) {
+            .Leaf => 0usize,
+            .Native => native_value(memory, current).clone_work() as usize,
+            .Text => length(memory, current),
+            .Elements(count) | .Vector(count, _) | .Enum(_, count) => {
+                for index in 0..count {
+                    pending.push(element(memory, current, index));
+                }
+                count
+            },
+            .Range(first, last, _) => {
+                pending.push(first);
+                pending.push(last);
+                2usize
+            },
+            .Operation(_) => {
+                assert(false, "checked cold owners cannot be copied");
+            },
+        };
+        work = construction_sum(work, slots);
+        if work == ~0usize => return work;
+    }
+    return work;
+}
+
+private const fn native_value(memory: Memory, source: ObjectID) -> native::Object =>
+    match object_row(memory, source.index)[0].kind {
+        .Native(value) => value,
+        _ => {
+            assert(false, "native storage retains its exact carrier");
+        },
+    };
+
+private const fn value_kind(memory: Memory, source: ObjectID) -> ValueKind =>
+    object_row(memory, source.index)[0].kind;
+
+private const fn copy_fixed_children(
+    &memory: Memory,
+    source: ObjectID,
+    count: usize,
+    &result: ChildIDs
+) {
+    for index in 0..count {
+        let child = element(memory, source, index);
+        result.push(copy_value(&memory, child));
+    }
+}
+
+const fn copy_value(&memory: Memory, source: ObjectID) -> ObjectID {
+    let form = shape(memory, source);
+    var kind = ValueKind::Unit;
+    match form {
+        .Leaf => {
+            let copied = object_row(memory, source.index)[0];
+            return store(&memory, &&copied);
+        },
+        .Native => {
+            let value = native_value(memory, source);
+            let cloned = value.clone();
+            let work = value.clone_work() as usize;
+            return store_row(
+                &memory,
+                {
+                    value_type: object_type(memory, source.index),
+                    kind: .Native(&&cloned)
+                },
+                work
+            );
+        },
+        .Text => {
+            let copied_text = text(memory, source);
+            kind = ValueKind::Text(&&copied_text);
+        },
+        .Elements(count) => {
+            var children = ChildIDs::new();
+            copy_fixed_children(&memory, source, count, &children);
+            kind = ValueKind::Elements(&&children);
+        },
+        .Vector(count, _) => {
+            var children = Vector<ObjectID>::with_capacity(count);
+            for index in 0..count {
+                let child = element(memory, source, index);
+                children.push(copy_value(&memory, child));
+            }
+            kind = ValueKind::Vector({
+                elements: &&children,
+                capacity: count
+            });
+        },
+        .Enum(selected, count) => {
+            var payload = ChildIDs::new();
+            copy_fixed_children(&memory, source, count, &payload);
+            kind = ValueKind::Enum(selected, &&payload);
+        },
+        .Range(first, last, inclusive) => {
+            let copied_first = copy_value(&memory, first);
+            let copied_last = copy_value(&memory, last);
+            kind = ValueKind::Range(copied_first, copied_last, inclusive);
+        },
+        .Operation(_) => {
+            assert(false, "checked cold owners cannot be copied");
+        },
+    }
+    let copied = Value {
+        value_type: object_type(memory, source.index),
+        kind: &&kind
+    };
+    return store(&memory, &&copied);
+}
+
+// Move construction creates new inline storage. Owning Vector backing moves as
+// a unit, while the source's inline slots remain alive until assignment/destruction.
+const fn move_value(&memory: Memory, source: ObjectID) -> ObjectID {
+    let value_type = object_type(memory, source.index);
+    let shape = shape(memory, source);
+    invalidate_text(&memory, source);
+    let kind = match shape {
+        .Native => {
+            let moved = value_kind(memory, source);
+            memory.values.payloads[object_slot(memory, source.index)].kind = .Unit;
+            &&moved
+        },
+        .Leaf | .Text => value_kind(memory, source),
+        .Elements(count) => {
+            let children = move_elements(&memory, source, count);
+            ValueKind::Elements(ChildIDs::listed(&&children))
+        },
+        .Vector(_, _) => {
+            let moved = value_kind(memory, source);
+            memory.values.payloads[object_slot(memory, source.index)].kind = .Vector({});
+            &&moved
+        },
+        .Enum(selected, count) => {
+            let children = move_elements(&memory, source, count);
+            ValueKind::Enum(selected, ChildIDs::listed(&&children))
+        },
+        .Range(first, last, inclusive) => {
+            let begin = move_value(&memory, first);
+            let end = move_value(&memory, last);
+            ValueKind::Range(begin, end, inclusive)
+        },
+        .Operation(_) => {
+            assert(false, "checked Vector elements exclude cold operations");
+        },
+    };
+    let moved = Value {
+        value_type: value_type,
+        kind: &&kind
+    };
+    let work = match shape {
+        .Vector(_, _) | .Native => 0usize,
+        _ => value_work(moved),
+    };
+    return store_row(&memory, &&moved, work);
+}
+
+private const fn move_elements(
+    &memory: Memory,
+    source: ObjectID,
+    count: usize
+) -> Vector<ObjectID> {
+    var result = Vector<ObjectID>::with_capacity(count);
+    for index in 0..count {
+        let child = element(memory, source, index);
+        result.push(move_value(&memory, child));
+    }
+    return result;
+}
+
+const fn assign_prepared(&memory: Memory, target: ObjectID, source: ObjectID) =>
+    transfer_prepared(&memory, target, source, .Assign);
+
+const fn exchange(&memory: Memory, left: ObjectID, right: ObjectID) =>
+    transfer_prepared(&memory, left, right, .Exchange);
+
+private enum TransferMode {
+    Assign,
+    Exchange
+}
+
+// Assignment and exchange preserve addresses of inline subobjects. Owning
+// payloads move as units, including their existing allocation and capacity.
+private const fn transfer_prepared(
+    &memory: Memory,
+    target: ObjectID,
+    source: ObjectID,
+    mode: TransferMode
+) {
+    if target.index == source.index => return;
+    let value_type = object_type(memory, source.index);
+    if object_type(memory, target.index).index == value_type.index {
+        match shape(memory, source) {
+            .Elements(count) => {
+                match shape(memory, target) {
+                    .Elements(previous) if previous == count => {
+                        for index in 0..count {
+                            let destination = element(memory, target, index);
+                            let value = element(memory, source, index);
+                            transfer_prepared(&memory, destination, value, mode);
+                        }
+                        return;
+                    },
+                    _ => {},
+                }
+            },
+            .Enum(selected, count) => {
+                match shape(memory, target) {
+                    .Enum(previous_case, previous_count) if previous_case == selected
+                        && previous_count == count => {
+                        for index in 0..count {
+                            let destination = element(memory, target, index);
+                            let value = element(memory, source, index);
+                            transfer_prepared(&memory, destination, value, mode);
+                        }
+                        return;
+                    },
+                    _ => {},
+                }
+            },
+            .Range(first, last, inclusive) => {
+                match shape(memory, target) {
+                    .Range(previous_first, previous_last, prior) => {
+                        transfer_prepared(&memory, previous_first, first, mode);
+                        transfer_prepared(&memory, previous_last, last, mode);
+                        if mode == .Exchange => memory.values.payloads[object_slot(
+                                memory,
+                                source.index
+                            )].kind = .Range(first, last, prior);
+                        memory.values.payloads[object_slot(memory, target.index)] = {
+                            value_type: value_type,
+                            kind: .Range(previous_first, previous_last, inclusive)
+                        };
+                        return;
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+
+    if mode == .Exchange {
+        invalidate_text(&memory, target);
+        invalidate_text(&memory, source);
+        let left = object_slot(memory, target.index);
+        let right = object_slot(memory, source.index);
+        swap(&memory.values.payloads[left], &memory.values.payloads[right]);
+        publish_value_edges(&memory, target);
+        publish_value_edges(&memory, source);
+        return;
+    }
+    release_children(&memory, target);
+    invalidate_text(&memory, target);
+    let kind = value_kind(memory, source);
+    match kind {
+        .Native(_) | .Pending(_) => { memory.values.payloads[object_slot(
+                    memory,
+                    source.index
+                )].kind = .Unit; },
+        _ => {},
+    }
+    memory.values.payloads[object_slot(memory, target.index)] = {
+        value_type: value_type,
+        kind: &&kind
+    };
+    publish_value_edges(&memory, target);
+}
+
+const fn assign(&memory: Memory, target: ObjectID, source: ObjectID) {
+    if target.index == source.index => return;
+
+    match shape(memory, source) {
+        .Leaf | .Text => {
+            assign_prepared(&memory, target, source);
+            return;
+        },
+        _ => {},
+    }
+
+    // Snapshot the complete RHS before writes, including when it is inside target.
+    let copied = copy_value(&memory, source);
+    assign_prepared(&memory, target, copied);
+}
+
+private const fn save_integer(&memory: Memory, bits: u64) -> ObjectID {
+    let value = Value {
+        value_type: { index: 0 },
+        kind: .Integer(bits)
+    };
+    return store(&memory, &&value);
+}
+
+private const fn save_elements(&memory: Memory, &&elements: Vector<ObjectID>) -> ObjectID {
+    let value = Value {
+        value_type: { index: 1 },
+        kind: .Elements(ChildIDs::listed(&&elements))
+    };
+    return store(&memory, &&value);
+}
+
+private const fn check_snapshots() {
+    var memory = Memory {};
+    let first = save_integer(&memory, 1);
+    let children: Vector<ObjectID> = [first];
+    let original = save_elements(&memory, &&children);
+    let copied = copy_value(&memory, original);
+
+    let replacement = save_integer(&memory, 9);
+    assign(&memory, first, replacement);
+    check(bits(memory, element(memory, original, 0)) == 9);
+    check(bits(memory, element(memory, copied, 0)) == 1);
+
+    let next = save_integer(&memory, 17);
+    let source_children: Vector<ObjectID> = [next];
+    let source = save_elements(&memory, &&source_children);
+    assign(&memory, original, source);
+    check(bits(memory, element(memory, original, 0)) == 17);
+
+    assign(&memory, next, replacement);
+    check(bits(memory, element(memory, original, 0)) == 17);
+}
+
+private const fn check_views() {
+    var memory = Memory {};
+    let first = save_integer(&memory, 3);
+    let children: Vector<ObjectID> = [first];
+    let owner = save_elements(&memory, &&children);
+    let outer_children: Vector<ObjectID> = [owner];
+    let outer = save_elements(&memory, &&outer_children);
+    let slice = Value {
+        value_type: { index: 2 },
+        kind: .Slice({
+            source: owner,
+            start: 0,
+            length: 1,
+            ...
+        })
+    };
+    let view = store(&memory, &&slice);
+    let copied = copy_value(&memory, view);
+
+    check(length(memory, view) == 1 && length(memory, copied) == 1);
+    check(bits(memory, element(memory, view, 0)) == 3);
+    check(bits(memory, element(memory, copied, 0)) == 3);
+
+    let next = save_integer(&memory, 11);
+    let inner_elements: Vector<ObjectID> = [next];
+    let inner = save_elements(&memory, &&inner_elements);
+    let outer_elements: Vector<ObjectID> = [inner];
+    let replacement = save_elements(&memory, &&outer_elements);
+    assign(&memory, outer, replacement);
+    check(bits(memory, element(memory, view, 0)) == 11);
+    check(bits(memory, element(memory, copied, 0)) == 11);
+
+    let literal = Value {
+        value_type: { index: 3 },
+        kind: .Text("literal")
+    };
+    let backing = store(&memory, &&literal);
+    let borrowed_text = Value {
+        value_type: { index: 3 },
+        kind: .TextView({
+            source: backing,
+            start: 1,
+            length: 3,
+            ...
+        })
+    };
+    let borrowed = store(&memory, &&borrowed_text);
+    let copied_text = copy_value(&memory, borrowed);
+
+    check(text(memory, borrowed) == "ite");
+    check(text(memory, copied_text) == "ite");
+
+    let owning_text = Value {
+        value_type: { index: 4 },
+        kind: .Text("owner")
+    };
+    let owning = store(&memory, &&owning_text);
+    let owning_copy = copy_value(&memory, owning);
+    let replacement_text = Value {
+        value_type: { index: 4 },
+        kind: .Text("replacement")
+    };
+    let replacement_owner = store(&memory, &&replacement_text);
+    assign(&memory, owning, replacement_owner);
+    check(text(memory, owning_copy) == "owner");
+    check(text(memory, owning) == "replacement");
+
+    let byte_owner = save_elements(
+        &memory,
+        const for byte in [0x78u8, 0xc3, 0xa9, 0, 0x7a] => save_integer(&memory, byte as u64)
+    );
+    let byte_slice = store(
+        &memory,
+        {
+            value_type: { index: 2 },
+            kind: .Slice({
+                source: byte_owner,
+                start: 1,
+                length: 3,
+                ...
+            })
+        }
+    );
+    let selected = sequence_view(memory, byte_slice);
+    let byte_text = store(
+        &memory,
+        {
+            value_type: { index: 3 },
+            kind: .TextView({
+                source: selected.source,
+                start: selected.start,
+                length: selected.length,
+                ...
+            })
+        }
+    );
+    let text_copy = copy_value(&memory, byte_text);
+    check(text_matches(memory, byte_text, "é\0"));
+    check(text_matches(memory, text_copy, "é\0"));
+    check(text(memory, byte_text) == "é\0");
+    check(byte_at(memory, text_copy, 2) == 0);
+    let independent_text = text(memory, byte_text);
+    let changed_byte = save_integer(&memory, 0x79);
+    assign(&memory, element(memory, byte_owner, 3), changed_byte);
+    check(text_matches(memory, byte_text, "éy"));
+    check(text_matches(memory, text_copy, "éy"));
+    check(independent_text == "é\0");
+
+    let empty = store(
+        &memory,
+        {
+            value_type: { index: 2 },
+            kind: .EmptySlice
+        }
+    );
+    let empty_text = store(
+        &memory,
+        {
+            value_type: { index: 3 },
+            kind: .TextView({
+                source: empty,
+                ...
+            })
+        }
+    );
+    check(text_matches(memory, empty_text, ""));
+    check(text(memory, empty_text).is_empty());
+}
+
+const test "Execution: execution memory copies owned values and retains view backing" {
+    check_snapshots();
+    check_views();
+}
+
+test "Execution: execution memory preserves snapshots and live views at runtime" {
+    check_snapshots();
+    check_views();
+}
+
+test "Execution: temporary cleanup follows current ownership and retained backing" {
+    var memory = Memory {};
+    let first = save_integer(&memory, 1);
+    let second = save_integer(&memory, 2);
+    own_storage(&memory, first);
+    own_storage(&memory, second);
+    own_storage(&memory, first);
+    transfer_storage(&memory, first);
+    transfer_storage(&memory, second);
+    let first_address = storage_address(memory, first);
+    let second_address = storage_address(memory, second);
+    let transferred = temporary_candidates(memory, 0);
+    clean_temporaries(&memory, transferred, []);
+    check(!address_alive(memory, first_address) && !address_alive(memory, second_address));
+
+    let child = save_integer(&memory, 3);
+    own_storage(&memory, child);
+    let parent = save_elements(&memory, [child]);
+    let parent_address = storage_address(memory, parent);
+    let attached = temporary_candidates(memory, 0);
+    clean_temporaries(&memory, attached, []);
+    check(!address_alive(memory, parent_address));
+
+    let moved_child = save_integer(&memory, 4);
+    let moved_parent = save_elements(&memory, [moved_child]);
+    let parent_owner = own_storage(&memory, moved_parent);
+    let detached = detach_storage(&memory, moved_child);
+    let detached_candidates = temporary_candidates(memory, 0);
+    clean_temporaries(&memory, detached_candidates, []);
+    check(address_alive(memory, parent_owner) && !address_alive(memory, detached));
+
+    let backing = store(
+        &memory,
+        {
+            value_type: { index: 3 },
+            kind: .Text("kept"),
+        }
+    );
+    let backing_address = storage_address(memory, backing);
+    let view = store(
+        &memory,
+        {
+            value_type: { index: 4 },
+            kind: .TextView({
+                source: backing,
+                start: 0,
+                length: 4,
+                ...
+            }),
+        }
+    );
+    let owner = save_elements(&memory, [view]);
+    let retained = own_storage(&memory, owner);
+    let viewed = temporary_candidates(memory, 0);
+    clean_temporaries(&memory, viewed, []);
+    require(
+        address_alive(memory, backing_address),
+        "an owned descendant view retains its temporary backing"
+    );
+    check(text(memory, view) == "kept");
+    release_storage(&memory, retained);
+    let unretained = temporary_candidates(memory, 0);
+    clean_temporaries(&memory, unretained, []);
+    check(!address_alive(memory, backing_address));
+
+    // A pure owned parent can acquire a nested view after construction.
+    let empty_slice = store(
+        &memory,
+        {
+            value_type: { index: 4 },
+            kind: .EmptySlice,
+        }
+    );
+    let slice_holder = save_elements(&memory, [empty_slice]);
+    let slice_owner = own_storage(&memory, slice_holder);
+    let number = save_integer(&memory, 5);
+    let slice_backing = save_elements(&memory, [number]);
+    let slice_address = storage_address(memory, slice_backing);
+    let incoming_slice = store(
+        &memory,
+        {
+            value_type: { index: 4 },
+            kind: .Slice({
+                source: slice_backing,
+                start: 0,
+                length: 1,
+                ...
+            }),
+        }
+    );
+    assign_prepared(&memory, empty_slice, incoming_slice);
+    let changed = temporary_candidates(memory, 0);
+    clean_temporaries(&memory, changed, []);
+    require(
+        address_alive(memory, slice_address),
+        "an assigned nested view retains backing through its existing owner"
+    );
+    check(bits(memory, element(memory, empty_slice, 0)) == 5);
+    release_storage(&memory, slice_owner);
+
+    let scalar_mark = temporary_mark(memory);
+    let scalar = save_integer(&memory, 9);
+    let scalar_address = storage_address(memory, scalar);
+    let scalar_candidates = temporary_candidates(memory, scalar_mark);
+    clean_temporaries(&memory, scalar_candidates, [scalar_address]);
+    check(address_alive(memory, scalar_address) && bits(memory, scalar) == 9);
+    let released_scalar = temporary_candidates(memory, scalar_mark);
+    clean_temporaries(&memory, released_scalar, []);
+    check(!address_alive(memory, scalar_address));
+
+    let direct_mark = temporary_mark(memory);
+    let direct_backing = store(
+        &memory,
+        {
+            value_type: { index: 3 },
+            kind: .Text("direct"),
+        }
+    );
+    let direct_backing_address = storage_address(memory, direct_backing);
+    let direct_view = store(
+        &memory,
+        {
+            value_type: { index: 4 },
+            kind: .TextView({
+                source: direct_backing,
+                start: 0,
+                length: 6,
+                ...
+            }),
+        }
+    );
+    let direct_address = storage_address(memory, direct_view);
+    let direct_candidates = temporary_candidates(memory, direct_mark);
+    clean_temporaries(&memory, direct_candidates, [direct_address]);
+    require(
+        address_alive(memory, direct_backing_address),
+        "a directly retained temporary view keeps its backing"
+    );
+    check(text(memory, direct_view) == "direct");
+
+    let nested_mark = temporary_mark(memory);
+    let nested_backing = store(
+        &memory,
+        {
+            value_type: { index: 3 },
+            kind: .Text("nested"),
+        }
+    );
+    let nested_view = store(
+        &memory,
+        {
+            value_type: { index: 4 },
+            kind: .TextView({
+                source: nested_backing,
+                start: 0,
+                length: 6,
+                ...
+            }),
+        }
+    );
+    let nested_owner = save_elements(&memory, [nested_backing]);
+    let nested_owner_address = storage_address(memory, nested_owner);
+    let nested_address = storage_address(memory, nested_view);
+    let nested_candidates = temporary_candidates(memory, nested_mark);
+    clean_temporaries(&memory, nested_candidates, [nested_address]);
+    require(
+        address_alive(memory, nested_owner_address),
+        "an existing view keeps backing after attachment to a new temporary owner"
+    );
+    check(text(memory, nested_view) == "nested");
+
+    let bytes = store(
+        &memory,
+        {
+            value_type: { index: 3 },
+            kind: .Text("x"),
+        }
+    );
+    let byte_address = storage_address(memory, bytes);
+    let selected = save_integer(&memory, 120);
+    own_storage(&memory, selected);
+    attach_byte(&memory, bytes, 0, selected);
+    let projections = temporary_candidates(memory, 0);
+    clean_temporaries(&memory, projections, []);
+    check(!address_alive(memory, byte_address));
+}

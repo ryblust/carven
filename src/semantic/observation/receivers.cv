@@ -1,0 +1,138 @@
+import .factories using { BuiltinMember, simd_parameter }
+import semantic.body.receiver using {
+    ReceiverFamily,
+    ReceiverMethod,
+    ReceiverSlot,
+    receiver_arity,
+    receiver_methods,
+    text_projections
+}
+import semantic.type.canonical using {
+    builtin_name,
+    intrinsic_documentation,
+    simd_contracts,
+    simd_layout,
+    simd_matches
+}
+
+private const fn slot_text(slot: ReceiverSlot, owner: str, element: str) -> String =>
+    match slot {
+        .Builtin(kind) => builtin_name(kind),
+        .Owner => owner,
+        .Element | .Query => element,
+        .LookupIndex => "Lookup<usize>",
+        .Elements => f"[{element}]",
+        .Integer => "integer",
+        .Interpolation => "interpolation",
+    };
+
+const fn method_completion(
+    method: ReceiverMethod,
+    owner: str,
+    element: str,
+    help: bool
+) -> BuiltinMember {
+    let self = if method.use == .Write { "&self" } else { "self" };
+    var head = if owner.is_empty() { f"fn {method.name}({self}" } else {
+        f"fn {owner}::{method.name}({self}"
+    };
+    var inputs: Vector<String> = [];
+    var signature = head;
+    var note = String {};
+    for parameter in method.parameters {
+        let input = f"{parameter.name}: {slot_text(parameter.slot, owner, element)}";
+        signature.append(", ");
+        signature.append(input);
+        if help => inputs.push(&&input);
+        if parameter.allows_take => note = f"{parameter.name}: Read or Take";
+    }
+    let ending = if method.result == .Builtin(.Void) {
+        String::from_str(")")
+    } else { f") -> {slot_text(method.result, owner, element)}" };
+    signature.append(ending);
+    let empty = receiver_arity(method, 0);
+    if !help && empty && !method.parameters.is_empty() {
+        head.append(ending);
+        head.append_format(f"\n{signature}");
+        signature = &&head;
+    }
+    if !help && !note.is_empty() => signature.append_format(f"\n{note}");
+    return {
+        name: method.name,
+        detail: &&signature,
+        empty_arguments: empty,
+        parameters: &&inputs,
+        note: &&note,
+        documentation: match method.action {
+            .Intrinsic(op) => intrinsic_documentation(op),
+            .AppendFormat => "",
+        },
+        ...
+    };
+}
+
+const fn receiver_completions(
+    family: ReceiverFamily,
+    owner: str,
+    element: str,
+    writable: bool,
+    call: str
+) -> Vector<BuiltinMember> {
+    var result: Vector<BuiltinMember> = [];
+    if call.is_empty() && (family == .Builtin(.Str) || family == .Builtin(.String)) {
+        for field in text_projections {
+            let type = if field.operation == .StringBytes { "[u8]" } else { "character view" };
+            result.push({
+                name: field.name,
+                detail: f"{owner}.{field.name}: {type}",
+                property: true,
+                documentation: intrinsic_documentation(field.operation),
+                ...
+            });
+        }
+    }
+    let (common, owned) = receiver_methods(family);
+    for methods in [common, owned] {
+        for method in methods {
+            if method.use == .Write && !writable => continue;
+            if !call.is_empty() && call != method.name => continue;
+            if !call.is_empty() && !method.parameters.is_empty() && receiver_arity(method, 0) {
+                var zero = method;
+                zero.parameters = [];
+                result.push(method_completion(zero, owner, element, true));
+            }
+            result.push(method_completion(method, owner, element, !call.is_empty()));
+        }
+    }
+    match family {
+        .Builtin(kind) => match simd_layout(kind) {
+            .Present(layout) => {
+                for contract in simd_contracts {
+                    if contract.factory || !simd_matches(layout, kind, contract) => continue;
+                    if !call.is_empty() && call != contract.name => continue;
+                    var inputs: Vector<String> = [];
+                    var signature = f"fn {owner}::{contract.name}(self";
+                    for index in 1..contract.inputs.length() {
+                        let access = if contract.control == .Static(index) { "const " } else { "" };
+                        let input = f"{access}{simd_parameter(layout, contract.inputs[index])}";
+                        signature.append(", ");
+                        signature.append(input);
+                        if !call.is_empty() => inputs.push(&&input);
+                    }
+                    signature.append_format(f") -> {simd_parameter(layout, contract.result)}");
+                    result.push({
+                        name: contract.name,
+                        detail: &&signature,
+                        documentation: intrinsic_documentation(.Simd(contract.operation)),
+                        empty_arguments: contract.inputs.length() == 1,
+                        parameters: &&inputs,
+                        ...
+                    });
+                }
+            },
+            .Absent => {},
+        },
+        _ => {},
+    }
+    return result;
+}

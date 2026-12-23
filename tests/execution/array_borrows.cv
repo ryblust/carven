@@ -1,0 +1,86 @@
+import compilation.report using CompilationFailure;
+import evaluation.native.model using limited_input;
+import project.model using ModuleError;
+import source.text using span_text;
+import tests.support.analysis using { check_modules, collection_project, source_diagnostic }
+import tests.support.execution using interpret;
+
+test "Access: fixed array selections preserve disjoint loans through calls" {
+    let source = r"""
+        const index = 1usize;
+        const fn select(values: [String; 2]) -> str => values[index].as_str();
+        const fn append(&values: [String; 2], suffix: str) {
+            values[0].append_format(f"{suffix}");
+        }
+        const fn combined() -> String {
+            var values: [String; 2] = ["left", "right"];
+            let view = select(values);
+            append(&values, view);
+            values[0].append_format(f"/{values[0 + index]}");
+            return values[0];
+        }
+        const baked = combined();
+        fn main() {
+            println(baked, combined());
+            var owner: String = "original";
+            var views: [str; 2] = [owner.as_str(), "other"];
+            views[0] = "replacement";
+            owner.append("!");
+            println(owner, views[0], views[1]);
+        }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(1000000, .Empty))?;
+        check(
+            output.text(
+                .Standard
+            ) == "leftright/right leftright/right\noriginal! replacement other\n"
+        );
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Access: same, dynamic and slice selections still conflict with array writes" {
+    for body in [
+        r#"values[1].append_format(f"{values[1]}");"#,
+        r#"values[index].append_format(f"{values[1]}");"#,
+        r#"let view = values.slice(1, 2); values[0].append_format(f"{view[0]}");"#,
+    ] {
+        let source = f"""
+            fn append(&values: [String; 2], index: usize) {{ {body} }}
+            fn main() {{ var values: [String; 2] = ["", "right"]; append(&values, 0); }}
+            """;
+        try {
+            interpret(source.bytes, [], limited_input(1000000, .Empty))?;
+            fail("an incompatible array loan must reject the write");
+        } catch {
+            CompilationFailure(failure) => check(
+                source_diagnostic(
+                    failure
+                ).message == "cannot modify storage while its contents are borrowed"
+            ),
+        }
+    }
+}
+
+test "Access: sequence lookup borrows its range before computing the key" {
+    for query in ["v.contains", "v.index_of", "v.slice().contains"] {
+        let source = f"""
+            fn grow(&v: Vector<i32>) -> i32 {{ v.push(2); return 2; }}
+            fn main() {{ var v: Vector<i32> = [1]; let result = {query}(grow(&v)); }}
+            """;
+        try {
+            check_modules(collection_project(source))?;
+            fail("a search key must not invalidate the selected range");
+        } catch {
+            ModuleError(error) => {
+                check(error.code == .BorrowConflict && error.path == "main.cv");
+                match error.location {
+                    .Source(span, _) => check(span_text(source.bytes, span) == "grow(&v)"),
+                    .Path => fail("expected a conflict at the call"),
+                }
+            },
+        }
+    }
+}

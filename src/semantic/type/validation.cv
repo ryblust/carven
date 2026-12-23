@@ -1,0 +1,512 @@
+import .equivalence using { contains_equivalent }
+import .forms using {
+    failure_terms,
+    failure_term,
+    failure_term_count,
+    ArgumentRef,
+    BoundTypeID,
+    FailureRef,
+    TypeRef,
+    TypeParameter,
+    generic_parameters
+}
+import .identity using { application, same_ref }
+import .members using { member_uses }
+import .obligations using {
+    ApplicationObligations,
+    TypeOrigin,
+    definition_origin,
+    definition_roots,
+    definition_error,
+    use_origin,
+    validate_source_failures
+}
+import .proof using contains_callable_view;
+import .query using type_model;
+import semantic.program.catalog using { Catalog, CatalogView, catalog_view }
+import semantic.program.inputs using { ReadPort }
+import semantic.program.model using { AnalysisError, StaticValues }
+
+private struct ParameterEdge {
+    source: usize,
+    target: usize,
+    grows: bool,
+    origin: TypeOrigin,
+}
+
+private struct ParameterOccurrence {
+    type: TypeRef,
+    grows: bool,
+}
+
+private struct ProofWork {
+    type: TypeRef,
+    origin: TypeOrigin,
+}
+
+private enum LayoutWork {
+    Enter(ProofWork),
+    Leave(TypeRef),
+}
+
+private const fn parameter_node(
+    view: CatalogView,
+    offsets: [usize],
+    parameter: TypeParameter
+) -> usize {
+    assert(
+        parameter.index < generic_parameters(view.type_forms, parameter.owner).length(),
+        "a bound parameter belongs to its declaration contract"
+    );
+    return offsets[parameter.owner.index] + parameter.index;
+}
+
+private const fn append_edge(&edges: Vector<ParameterEdge>, edge: ParameterEdge) {
+    for previous in edges {
+        if previous.source == edge.source
+            && previous.target == edge.target
+            && previous.grows == edge.grows =>
+            return;
+    }
+    edges.push(edge);
+}
+
+private const fn failure_occurrences(
+    view: CatalogView,
+    offsets: [usize],
+    reference: FailureRef,
+    target: usize,
+    origin: TypeOrigin,
+    grows: bool,
+    &pending: Vector<ParameterOccurrence>,
+    &edges: Vector<ParameterEdge>
+) {
+    let failure_view = failure_terms(view.type_forms, reference);
+    for term_index in 0..failure_term_count(failure_view) {
+        let term = failure_term(failure_view, term_index);
+        match term.atom {
+            .Type(value) => pending.push({
+                type: value,
+                grows: grows
+            }),
+            .Parameter(parameter) => append_edge(
+                &edges,
+                {
+                    source: parameter_node(view, offsets, parameter),
+                    target: target,
+                    grows: grows,
+                    origin: origin,
+                }
+            ),
+            .Callable(_) => {},
+        }
+        for type in term.excluded {
+            pending.push({
+                type: type,
+                grows: grows
+            });
+        }
+    }
+}
+
+private const fn argument_occurrences(
+    view: CatalogView,
+    offsets: [usize],
+    argument: ArgumentRef,
+    target: usize,
+    origin: TypeOrigin,
+    &edges: Vector<ParameterEdge>
+) {
+    var pending: Vector<ParameterOccurrence> = [];
+    match argument {
+        .Type(value) => pending.push({
+            type: value,
+            grows: false
+        }),
+        .Failures(reference) => failure_occurrences(
+            view,
+            offsets,
+            reference,
+            target,
+            origin,
+            false,
+            &pending,
+            &edges
+        ),
+    }
+    while !pending.is_empty() {
+        let selected = pending.pop();
+        match selected.type {
+            .Concrete(_) => {},
+            .Bound(id) => match view.type_forms.nodes[id.index].kind {
+                .Parameter(parameter) => append_edge(
+                    &edges,
+                    {
+                        source: parameter_node(view, offsets, parameter),
+                        target: target,
+                        grows: selected.grows,
+                        origin: origin,
+                    }
+                ),
+                .Apply(application) => {
+                    for nested in application.arguments {
+                        match nested {
+                            .Type(value) => pending.push({
+                                type: value,
+                                grows: true
+                            }),
+                            .Failures(reference) => failure_occurrences(
+                                view,
+                                offsets,
+                                reference,
+                                target,
+                                origin,
+                                true,
+                                &pending,
+                                &edges
+                            ),
+                        }
+                    }
+                },
+                .Pointer(value, _) | .Slice(value) | .Array(value, _) => pending.push({
+                    type: value,
+                    grows: true
+                }),
+                .Tuple(types) => {
+                    for value in types {
+                        pending.push({
+                            type: value,
+                            grows: true
+                        });
+                    }
+                },
+                .Callable(signature) => {
+                    for parameter in signature.parameters {
+                        pending.push({
+                            type: parameter.value_type,
+                            grows: true
+                        });
+                    }
+                    pending.push({
+                        type: signature.result,
+                        grows: true
+                    });
+                    failure_occurrences(
+                        view,
+                        offsets,
+                        signature.failures,
+                        target,
+                        origin,
+                        true,
+                        &pending,
+                        &edges
+                    );
+                },
+                .Cpp(name) => {
+                    for part in name.parts {
+                        for value in part.arguments {
+                            pending.push({
+                                type: value,
+                                grows: true
+                            });
+                        }
+                    }
+                },
+                .CppQuery(query) => {
+                    match query.operation {
+                        .Name(name) | .Call(name) | .Construct(name) => {
+                            for part in name.parts {
+                                for value in part.arguments {
+                                    pending.push({
+                                        type: value,
+                                        grows: true
+                                    });
+                                }
+                            }
+                        },
+                        .Invoke | .Index | .Member(_) | .Method(_) => {},
+                    }
+                    for operand in query.operands {
+                        pending.push({
+                            type: operand.value_type,
+                            grows: true
+                        });
+                    }
+                },
+            },
+        }
+    }
+}
+
+private const fn reachable(adjacency: [Vector<usize>], start: usize, target: usize) -> bool {
+    var visited: Vector<bool> = [];
+    for _ in adjacency {
+        visited.push(false);
+    }
+    var pending: Vector<usize> = [start];
+    while !pending.is_empty() {
+        let node = pending.pop();
+        if node == target => return true;
+        if visited[node] => continue;
+        visited[node] = true;
+        pending.append(adjacency[node]);
+    }
+    return false;
+}
+
+const fn validate_growth(&catalog: Catalog) -> void throw AnalysisError {
+    let view = catalog_view(catalog);
+    // Growth edges read immutable argument recipes from these two append-only
+    // tables. Resolving a use or completing a nominal's members adds no edge.
+    let uses = view.type_forms.uses.length();
+    let applications = view.callable_applications.length();
+    if catalog.checked_growth_uses == uses && catalog.checked_growth_applications == applications =>
+        return;
+    var offsets: Vector<usize> = [0];
+    for parameters in view.type_forms.parameters {
+        offsets.push(offsets.last() + parameters.length());
+    }
+    var edges: Vector<ParameterEdge> = [];
+    for use in view.type_forms.uses {
+        match use.type {
+            .Concrete(_) => {},
+            .Bound(id) => match view.type_forms.nodes[id.index].kind {
+                .Apply(application) => match view.declarations[application.definition.index].kind {
+                    .Nominal(_) => {
+                        assert(
+                            generic_parameters(view.type_forms, application.definition).length()
+                            == application.arguments.length(),
+                            "bound nominal applications have checked arity"
+                        );
+                        for argument in 0..application.arguments.length() {
+                            argument_occurrences(
+                                view,
+                                offsets,
+                                application.arguments[argument],
+                                offsets[application.definition.index] + argument,
+                                {
+                                    module: use.module,
+                                    span: use.span
+                                },
+                                &edges
+                            );
+                        }
+                    },
+                    _ => {},
+                },
+                _ => {},
+            },
+        }
+    }
+    for application in view.callable_applications {
+        assert(
+            application.arguments.length()
+            == generic_parameters(view.type_forms, application.definition).length(),
+            "callable application arguments retain declaration arity"
+        );
+        for argument in 0..application.arguments.length() {
+            argument_occurrences(
+                view,
+                offsets,
+                application.arguments[argument],
+                offsets[application.definition.index] + argument,
+                definition_origin(view, application.definition),
+                &edges
+            );
+        }
+        match application.owner {
+            .Module | .Type(.Concrete(_)) => {},
+            .Type(.Bound(id)) => match view.type_forms.nodes[id.index].kind {
+                .Apply(owner) => {
+                    for argument in 0..owner.arguments.length() {
+                        argument_occurrences(
+                            view,
+                            offsets,
+                            owner.arguments[argument],
+                            offsets[owner.definition.index] + argument,
+                            definition_origin(view, application.definition),
+                            &edges
+                        );
+                    }
+                },
+                _ => assert(false, "an applied class owner retains its nominal application"),
+            },
+        }
+    }
+
+    var adjacency: Vector<Vector<usize>> = [];
+    for _ in 0..offsets.last() {
+        adjacency.push([]);
+    }
+    for edge in edges {
+        adjacency[edge.source].push(edge.target);
+    }
+
+    for edge in edges {
+        if edge.grows && reachable(adjacency, edge.target, edge.source) {
+            throw definition_error(
+                edge.origin,
+                "generic parameter flow grows a type argument around a recursive cycle"
+            );
+        }
+    }
+
+    catalog.checked_growth_uses = uses;
+    catalog.checked_growth_applications = applications;
+}
+
+private const fn append_layout_members(
+    view: CatalogView,
+    id: BoundTypeID,
+    values: StaticValues,
+    &pending: Vector<LayoutWork>
+) throw AnalysisError {
+    match view.type_forms.nodes[id.index].kind {
+        .Apply(application) => match view.declarations[application.definition.index].kind {
+            .Nominal(definition) => {
+                let model = type_model(view, values);
+                for (type, use) in member_uses(view.type_forms, id, definition) {
+                    let origin = use_origin(view, use);
+                    if contains_callable_view(model, type) => throw definition_error(
+                        origin,
+                        "non-owning callable view cannot be stored in a structure or enum"
+                    );
+                    pending.push(
+                        .Enter({
+                            type: type,
+                            origin: origin
+                        })
+                    );
+                }
+            },
+            _ => {},
+        },
+        _ => assert(false, "nominal member traversal starts at an application"),
+    }
+}
+
+private const fn validate_layout(
+    view: CatalogView,
+    roots: [TypeRef],
+    values: StaticValues
+) -> void throw AnalysisError {
+    var active: Vector<TypeRef> = [];
+    var finished: Vector<TypeRef> = [];
+    var pending: Vector<LayoutWork> = [];
+    for root in roots {
+        match root {
+            .Bound(id) => match view.type_forms.nodes[id.index].kind {
+                .Apply(application) => pending.push(
+                    .Enter({
+                        type: root,
+                        origin: definition_origin(view, application.definition)
+                    })
+                ),
+                _ => assert(false, "a layout root is a nominal application"),
+            },
+            .Concrete(_) => assert(false, "definition roots retain their bound application"),
+        }
+    }
+    while !pending.is_empty() {
+        match pending.pop() {
+            .Leave(value) => {
+                let previous = active.pop();
+                assert(same_ref(previous, value), "layout work retains its active path");
+                finished.push(value);
+            },
+            .Enter(work) => {
+                let value = work.type;
+                if contains_equivalent(view, values, active, value) {
+                    throw definition_error(
+                        work.origin,
+                        "nominal fields form a recursive by-value layout"
+                    );
+                }
+                if contains_equivalent(view, values, finished, value) => continue;
+                active.push(value);
+                pending.push(.Leave(value));
+                match value {
+                    .Bound(id) => match view.type_forms.nodes[id.index].kind {
+                        .Apply(_) => append_layout_members(view, id, values, &pending)?,
+                        .Array(child, _) => pending.push(
+                            .Enter({
+                                type: child,
+                                origin: work.origin
+                            })
+                        ),
+                        .Tuple(children) => {
+                            for child in children {
+                                pending.push(
+                                    .Enter({
+                                        type: child,
+                                        origin: work.origin
+                                    })
+                                );
+                            }
+                        },
+                        .Parameter(_)
+                            | .Pointer(_, _)
+                            | .Slice(_)
+                            | .Cpp(_)
+                            | .CppQuery(_)
+                            | .Callable(_) => {},
+                    },
+                    .Concrete(type) => match view.types[type.index].kind {
+                        .Array(child, _) => pending.push(
+                            .Enter({
+                                type: .Concrete(child),
+                                origin: work.origin
+                            })
+                        ),
+                        .Tuple(children) => {
+                            for child in children {
+                                pending.push(
+                                    .Enter({
+                                        type: .Concrete(child),
+                                        origin: work.origin
+                                    })
+                                );
+                            }
+                        },
+                        .Record(index) => {
+                            for field in view.records[index].fields {
+                                pending.push(
+                                    .Enter({
+                                        type: .Concrete(field.value_type),
+                                        origin: work.origin
+                                    })
+                                );
+                            }
+                        },
+                        .Enum(index) => {
+                            for item in view.enums[index].cases {
+                                for child in item.payload {
+                                    pending.push(
+                                        .Enter({
+                                            type: .Concrete(child),
+                                            origin: work.origin
+                                        })
+                                    );
+                                }
+                            }
+                        },
+                        _ => {},
+                    },
+                }
+            },
+        }
+    }
+}
+
+const fn validate_nominal_definitions(&catalog: Catalog) -> void throw AnalysisError {
+    validate_growth(&catalog)?;
+    let roots = definition_roots(&catalog);
+    let values = StaticValues {
+        inputs: ReadPort::none(),
+        ...
+    };
+    validate_source_failures(catalog_view(catalog), values)?;
+    validate_layout(catalog_view(catalog), roots, values)?;
+    let obligations = ApplicationObligations::from_roots(catalog_view(catalog), roots);
+    obligations.check(catalog_view(catalog), values)?;
+}

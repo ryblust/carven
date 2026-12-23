@@ -1,0 +1,408 @@
+import .interfaces using candidate_callable;
+import .model using {
+    ArchiveView,
+    CandidateHeader,
+    ImportedInterface,
+    InputPhase,
+    ProductDependency,
+    RootHeader,
+}
+import .partitions using { ArchivedCandidates, pack_view }
+import project.model using ParsedModule;
+import semantic.callable.contracts using { contract_signature, definition_source }
+import semantic.product.codec.atoms using { read_callables, read_static_roots }
+import semantic.product.codec.binary using ProductError;
+import semantic.product.codec.contracts using read_callable_contract;
+import semantic.product.codec.frames using Frame;
+import semantic.product.codec.roots using {
+    read_source_occurrence,
+    read_static_root,
+    read_static_root_context,
+}
+import semantic.product.fingerprint.input using accepts_signature;
+import semantic.product.proof.binding using { BoundInputs, BoundObservations, ProofScope }
+import semantic.product.proof.inputs using { InputChecks, InputImport }
+import semantic.product.reference.context using finish_decoding;
+import semantic.product.reference.identity using Identities;
+import semantic.product.reference.restore using {
+    Binding,
+    ReferenceGraph,
+    binding,
+    complete_binding,
+    frame_at,
+    local_references,
+    root_record,
+}
+import semantic.program.catalog using { Catalog, CatalogView, catalog_view }
+import semantic.program.model using {
+    CallableID,
+    ConstructionRequest,
+    SourceOccurrence,
+    StaticRootRequest
+}
+import source.text using span_bytes;
+import std::collections using ByteDigest;
+
+private const fn decode_root_key(
+    archive: ArchiveView,
+    frame: Frame,
+    graph: ReferenceGraph,
+    state: Binding,
+    modules: [ParsedModule],
+    catalog: Catalog,
+    &identities: Identities
+) -> SourceOccurrence throw ProductError {
+    var input = graph.decoder(archive, frame, state, modules, catalog, addressof(&identities))?;
+    let result = read_source_occurrence(&input)?;
+    finish_decoding(input)?;
+    return result;
+}
+
+private const fn root_header(
+    archive: ArchiveView,
+    header: CandidateHeader,
+    slot: usize
+) -> RootHeader throw ProductError {
+    let references = local_references(archive, header.local_references)?;
+    if slot >= references[0].length() =>
+        throw ProductError { message: "checked root slot is outside its candidate", };
+    return root_record(archive, references[0][slot], slot, true)?;
+}
+
+private const fn require_root_source(
+    root: RootHeader,
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    identities: Identities
+) throw ProductError {
+    let owner = match identities.declaration(root.owner) {
+        .Found(id) => id,
+        .Missing => { throw ProductError { message: "checked static owner is unavailable" }; },
+    };
+    let origin = definition_source(catalog.declarations, owner);
+    if modules[origin.source].name != root.source =>
+        throw ProductError { message: "checked static owner changed its module", };
+    var digest = ByteDigest::new();
+    digest.update(span_bytes(modules[origin.source].source.bytes, origin.span));
+    if digest.value() != root.source_digest =>
+        throw ProductError { message: "checked static definition source changed", };
+}
+
+private const phases = [InputPhase::Structure, InputPhase::StaticValues];
+
+enum RestoreStep {
+    Checks(InputChecks),
+    Ready,
+}
+
+// Each restore owns the reference binding across dependency requests. The
+// session settles returned checks before accepting a phase or admitting the value.
+class RootRestoration {
+    root: RootHeader,
+    state: Binding,
+    readings: InputImport,
+    phase: usize,
+
+    const fn begin(
+        archived: ArchivedCandidates,
+        candidate: usize,
+        slot: usize,
+        modules: [ParsedModule],
+        catalog: CatalogView,
+        identities: Identities
+    ) -> RootRestoration throw ProductError {
+        let archive = pack_view(archived.prior, archived.packs[candidate]);
+        let header = addressof(archived.headers[candidate]);
+        let root = root_header(archive, *header, slot)?;
+        require_root_source(root, modules, catalog, identities)?;
+        let state = binding(archive, *header, catalog, identities)?;
+        let readings = InputImport::begin(archive, root.inputs, .Missing)?;
+        return {
+            root: &&root,
+            state: &&state,
+            readings: &&readings,
+            ...
+        };
+    }
+
+    const fn advance(
+        &self,
+        &archived: ArchivedCandidates,
+        candidate: usize,
+        modules: [ParsedModule],
+        &catalog: Catalog,
+        &identities: Identities,
+        &observations: BoundObservations
+    ) -> RestoreStep throw ProductError + ProductDependency + ConstructionRequest {
+        if self.phase == phases.length() => return .Ready;
+        let phase = phases[self.phase];
+        self.readings.read(
+            &archived,
+            archived.packs[candidate],
+            &self.state,
+            modules,
+            &catalog,
+            &identities,
+            phase,
+            &observations
+        )?;
+        return .Checks(self.readings.checks(phase));
+    }
+
+    const fn accept(&self, observations: BoundObservations) {
+        self.readings.finish_phase(observations, phases[self.phase]);
+        self.phase += 1;
+    }
+
+    const fn request(
+        &self,
+        &archived: ArchivedCandidates,
+        candidate: usize,
+        modules: [ParsedModule],
+        &catalog: Catalog,
+        &identities: Identities,
+        observations: BoundObservations
+    ) -> StaticRootRequest throw ProductError + ProductDependency + ConstructionRequest {
+        let pack = archived.packs[candidate];
+        let archive = pack_view(archived.prior, pack);
+        let graph = addressof(&archived.domains[pack].graph);
+        let owner = match identities.declaration(self.root.owner) {
+            .Found(id) => id,
+            .Missing => { throw ProductError { message: "checked static owner is unavailable" }; },
+        };
+        let origin = definition_source(catalog.output.declarations, owner);
+        self.state.source = origin.source;
+        self.state.origin = origin.span;
+        self.state.previous_origin = self.root.origin;
+        let key_frame = frame_at(archive, self.root.key)?;
+        graph->bind_frame(archive, &self.state, key_frame, modules, &catalog, &identities)?;
+        let key = decode_root_key(
+            archive,
+            key_frame,
+            *graph,
+            self.state,
+            modules,
+            catalog,
+            &identities
+        )?;
+        let payload = frame_at(archive, self.root.payload)?;
+        graph->bind_frame(archive, &self.state, payload, modules, &catalog, &identities)?;
+        complete_binding(&self.state, &catalog)?;
+        var input = graph->decoder(
+            archive,
+            payload,
+            self.state,
+            modules,
+            catalog,
+            addressof(&identities)
+        )?;
+        let checked = read_static_root(&input, catalog_view(catalog))?;
+        let context = read_static_root_context(&input)?;
+        finish_decoding(input)?;
+        return {
+            suspended: [],
+            key: &&key,
+            root: &&checked,
+            context: &&context,
+            inputs: self.readings.materialize(observations)
+        };
+    }
+}
+
+class InterfaceRestoration {
+    state: Binding,
+    readings: InputImport,
+    phase: usize,
+
+    const fn start(
+        archived: ArchivedCandidates,
+        candidate: usize,
+        callable: CallableID,
+        catalog: CatalogView,
+        identities: Identities,
+        verify: bool,
+    ) -> InterfaceRestoration throw ProductError =>
+        InterfaceRestoration::begin(
+            pack_view(archived.prior, archived.packs[candidate]),
+            archived.headers[candidate],
+            callable,
+            catalog,
+            identities,
+            verify
+        )?;
+
+    private const fn begin(
+        archive: ArchiveView,
+        header: CandidateHeader,
+        callable: CallableID,
+        catalog: CatalogView,
+        identities: Identities,
+        verify: bool
+    ) -> InterfaceRestoration throw ProductError => {
+        state: binding(archive, header, catalog, identities)?,
+        readings: if verify { InputImport::begin(archive, header.inputs, .Found(callable))? }
+        else { InputImport::empty() },
+        phase: if verify { 0usize } else { phases.length() },
+    };
+
+    const fn deferred(
+        &identities: Identities,
+        modules: [ParsedModule],
+        &archived: ArchivedCandidates,
+        &catalog: Catalog,
+        &observations: BoundObservations,
+        index: usize,
+        callable: CallableID
+    ) -> (ProofScope, InterfaceRestoration) throw ProductError + ProductDependency + ConstructionRequest {
+        let pack = archived.packs[index];
+        let header = archived.headers[index];
+        let archive = pack_view(archived.prior, pack);
+        identities.extend(catalog.output.declarations);
+        var pending = InterfaceRestoration::begin(
+            archive,
+            header,
+            callable,
+            catalog_view(catalog),
+            identities,
+            true
+        )?;
+        for phase in phases {
+            pending.bind_phase(
+                &archived,
+                pack,
+                modules,
+                &catalog,
+                phase,
+                &identities,
+                &observations
+            )?;
+        }
+        return (header.scope, &&pending);
+    }
+
+    // Deferred proofs already bound their readers. Only the current facts are
+    // settled here, in the same phase order as an eager candidate.
+    const fn pending(self) -> RestoreStep =>
+        if self.phase == phases.length() { .Ready }
+        else { .Checks(self.readings.checks(phases[self.phase])) };
+
+    const fn advance(
+        &self,
+        &archived: ArchivedCandidates,
+        candidate: usize,
+        modules: [ParsedModule],
+        &catalog: Catalog,
+        &identities: Identities,
+        &observations: BoundObservations
+    ) -> RestoreStep throw ProductError + ProductDependency + ConstructionRequest {
+        if self.phase == phases.length() => return .Ready;
+        let phase = phases[self.phase];
+        self.bind_phase(
+            &archived,
+            archived.packs[candidate],
+            modules,
+            &catalog,
+            phase,
+            &identities,
+            &observations
+        )?;
+        return .Checks(self.readings.checks(phase));
+    }
+
+    const fn accept(&self, observations: BoundObservations) {
+        self.readings.finish_phase(observations, phases[self.phase]);
+        self.phase += 1;
+    }
+
+    const fn contract(
+        &self,
+        &archived: ArchivedCandidates,
+        candidate: usize,
+        callable: CallableID,
+        modules: [ParsedModule],
+        &catalog: Catalog,
+        &identities: Identities
+    ) -> ImportedInterface throw ProductError + ProductDependency + ConstructionRequest {
+        let pack = archived.packs[candidate];
+        let archive = pack_view(archived.prior, pack);
+        let graph = addressof(&archived.domains[pack].graph);
+        let frame = frame_at(archive, archived.headers[candidate].interface_payload)?;
+        graph->bind_frame(archive, &self.state, frame, modules, &catalog, &identities)?;
+        complete_binding(&self.state, &catalog)?;
+        var input = graph->decoder(
+            archive,
+            frame,
+            self.state,
+            modules,
+            catalog,
+            addressof(&identities)
+        )?;
+        let contract = read_callable_contract(&input)?;
+        let requires_preparation = input.input.boolean()?;
+        let constant_reads = read_static_roots(&input)?;
+        let implementation_callees = read_callables(&input)?;
+        finish_decoding(input)?;
+        if contract.state != .Closed =>
+            throw ProductError { message: "an imported contract is not closed" };
+        if !accepts_signature(modules, catalog, callable, contract_signature(contract)) =>
+            throw ProductError {
+                message: "an imported contract has a different source signature",
+            };
+        return {
+            callable: callable,
+            contract: &&contract,
+            inputs: {
+                phases: [[], []],
+                locals: [],
+                changing: []
+            },
+            requires_preparation: requires_preparation,
+            constant_reads: &&constant_reads,
+            implementation_callees: &&implementation_callees,
+        };
+    }
+
+    private const fn bind_phase(
+        &self,
+        &archived: ArchivedCandidates,
+        pack: usize,
+        modules: [ParsedModule],
+        &catalog: Catalog,
+        phase: InputPhase,
+        &identities: Identities,
+        &observations: BoundObservations
+    ) throw ProductError + ProductDependency + ConstructionRequest =>
+        self.readings.read(
+            &archived,
+            pack,
+            &self.state,
+            modules,
+            &catalog,
+            &identities,
+            phase,
+            &observations
+        )?;
+
+    const fn take_inputs(&&self) -> BoundInputs {
+        let readings = (&&self).readings;
+        return readings.finish();
+    }
+}
+
+const fn bind_archived_callable(
+    &archived: ArchivedCandidates,
+    candidate: usize,
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    &identities: Identities,
+) -> CallableID throw ProductError + ProductDependency + ConstructionRequest {
+    let pack = archived.packs[candidate];
+    return candidate_callable(
+        pack_view(archived.prior, pack),
+        archived.headers[candidate],
+        &archived.domains[pack].graph,
+        modules,
+        &catalog,
+        &identities
+    )?;
+}

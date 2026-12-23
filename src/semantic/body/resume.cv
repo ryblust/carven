@@ -1,0 +1,164 @@
+import .branches using selected_region;
+import .context using { BodyInput, BodyState, Continuation, SuspendedRegion, expanded_input }
+import .control using selected_local;
+import .draft using { checkpoint, rollback }
+import .preparation using BindingValue;
+import .scope using Local;
+import .stmt using check_block;
+import frontend.parsing.tree using OptionalBranch;
+import semantic.program.model using {
+    CheckedRegion,
+    CheckedStatement,
+    ConstructionRequest,
+    RegionID
+}
+import source.text using CompileError;
+
+// Blocks resume on entry to a region. A binding resumes after its
+// initializer has selected a region and frozen the pattern bindings.
+const fn suspension(state: BodyState, site: usize, block: bool) -> usize {
+    for i in 0..state.suspended.length() {
+        if state.suspended[i].point != .Initializer
+            && state.suspended[i].site == site
+            && (state.suspended[i].point == .Block) == block =>
+            return i;
+    }
+    return state.suspended.length();
+}
+
+// Every suspension restores one lexical block. A selection first supplies
+// the value of the declaration that interrupted it, working inside out.
+const fn resume(
+    input: BodyInput,
+    &state: BodyState,
+    slot: usize,
+    repeat: bool,
+    selected: RegionID,
+    bindings: [BindingValue]
+) -> CheckedRegion throw CompileError + ConstructionRequest {
+    while state.facts.length() < state.output.expressions.length() {
+        state.facts.push({});
+    }
+    // Checkpoints own only the records produced while checking. A retry or
+    // the next loop iteration reuses the original record, including its arms.
+    let source = state.suspended.remove(slot);
+    let mark = checkpoint(state);
+    state.resuming = true;
+    try {
+        let result = restore_region(input, &state, source, selected, bindings)?;
+        if repeat => state.suspended.push(&&source);
+        return result;
+    } catch {
+        ConstructionRequest(_) | CompileError(_) => {
+            state.initializer = .Ordinary;
+            rollback(&state, mark);
+            state.suspended.push(&&source);
+            rethrow;
+        },
+    }
+}
+
+private const fn restore_region(
+    input: BodyInput,
+    &state: BodyState,
+    source: SuspendedRegion,
+    selected: RegionID,
+    bindings: [BindingValue]
+) -> CheckedRegion throw CompileError + ConstructionRequest {
+    for item in bindings {
+        state.output.bindings[item.binding].storage = .Constant(item.reference);
+    }
+    if source.point != .Block {
+        let frames: [Continuation] = source.frames;
+        var count = frames.length();
+        var region = selected;
+        var pending = OptionalBranch::None;
+        var visible: Vector<Local> = [];
+        for arm in source.arms {
+            if arm.region.index == selected.index {
+                pending = .Value(arm.source);
+                visible = frames.last().locals;
+                var i = frames.last().sequences.length();
+                while i != 0 {
+                    i -= 1;
+                    visible.append(frames.last().sequences[i].bindings);
+                }
+                visible.append(arm.locals);
+            }
+        }
+        var prefix: Vector<CheckedStatement> = [];
+        while {
+            count -= 1;
+            let index = count;
+            let span = frames[index].statements.first().span;
+            match pending {
+                .Value(body) => {
+                    let first = state.suspended.length();
+                    state.locals = &&visible;
+                    state.depth = frames[index].depth + 1;
+                    state.loop_depth = frames[index].loops;
+                    state.value_boundaries.push(state.loop_depth);
+                    let context = if frames[index].sequences.is_empty() { input } else {
+                        expanded_input(input, frames[index].sequences.first().cursor.path)
+                    };
+                    region = selected_region(context, body, &state, .Infer, .Value, false)?.0;
+                    state.value_boundaries.pop();
+                    if state.suspended.length() > first {
+                        if state.suspended.last().point == .Tail {
+                            var next = state.suspended.last().frames.remove(0);
+                            prefix.append(next.prefix);
+                            next.prefix = &&prefix;
+                            var outer = Vector<Continuation>::from_slice(
+                                frames.slice(0, index + 1)
+                            );
+                            outer.push(&&next);
+                            state.suspended.last().frames = &&outer;
+                            return state.output.regions[region.index];
+                        }
+                    }
+                    if !prefix.is_empty() {
+                        prefix.append(state.output.regions[region.index].statements);
+                        state.output.regions[region.index].statements = &&prefix;
+                    }
+                },
+                .None => {},
+            }
+            let value = selected_local(input, &state, region, span)?;
+            state.initializer = .Selected(value, frames[index].sequences);
+            if index == 0 => break;
+            let current = addressof(frames[index]);
+            prefix = current->prefix;
+            pending = .Value({
+                statements: current->statements,
+                tail: current->tail,
+                span: span,
+                braced: true
+            });
+            visible = current->locals;
+        }
+    }
+    state.locals = source.frames[0].locals;
+    state.depth = source.frames[0].depth;
+    state.loop_depth = source.frames[0].loops;
+    match source.destination {
+        .Value(expected, narrow, span) => {
+            let value = selected_region(
+                input,
+                {
+                    statements: source.frames[0].statements,
+                    tail: source.frames[0].tail,
+                    span: span,
+                    braced: true
+                },
+                &state,
+                expected,
+                .Value,
+                narrow
+            )?;
+            return state.output.regions[value.0.index];
+        },
+        .Statement | .Suffix => {},
+    }
+    let checked = check_block(input, source.frames[0].statements, &state)?;
+    return (&&checked).region;
+}

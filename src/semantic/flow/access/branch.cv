@@ -1,0 +1,321 @@
+import .borrow using {
+    check_failure_scope,
+    protect_origins,
+    protect_references,
+    restore_protection,
+}
+import .exit using {
+    FlowExit,
+    Local,
+    exit_index,
+    local_prefix,
+    merge_exit,
+    merge_flow,
+    merge_joined_flow,
+    reverse_exits,
+    trim_flow,
+}
+import .local using retain;
+import .nulls using join_nulls;
+import .pattern using { catch_pattern, catch_rejections, install_pattern, pattern, term_possible, }
+import .place using merge_references;
+import .pointer using { assume_condition, bool_value }
+import .region using { RegionResult, check_value_scope, region, walk_region }
+import .state using { AccessState, ValueFact, enter_scope, leave_scope }
+import .value using { evaluate_header, frozen_fact }
+import semantic.body.operand using match_subject_use;
+import semantic.flow.control.condition using Truth;
+import semantic.program.model using { CheckedMatchArm, CheckedTry, ControlID, RegionID, ValueID }
+import semantic.type.forms using { FailureRef, TypeRef }
+import source.text using { CompileError, Span }
+
+// A guard runs with its arm's bindings installed. Only the common outer
+// prefix may reach another arm's exit with the same key.
+private const fn evaluate_guard(
+    &state: AccessState,
+    guard: ValueID,
+    static_inputs: bool,
+    outer: usize,
+    &flow: Vector<FlowExit>
+) -> bool throw CompileError {
+    var exits: Vector<FlowExit> = [];
+    let normal = evaluate_header(&state, guard, .Value, static_inputs, &exits)?;
+    check_failure_scope(&state, exits, outer)?;
+    trim_flow(&exits, outer);
+    merge_joined_flow(&flow, &&exits);
+    return normal;
+}
+
+// A completed arm contributes its live outer prefix directly. Only the
+// first normal arm needs a snapshot while the other arms are still pending.
+private const fn merge_arm(
+    &joined: RegionResult,
+    &&result: RegionResult,
+    normal: bool,
+    locals: [Local]
+) {
+    merge_references(&joined.fact.borrows, result.fact.borrows);
+    merge_references(&joined.fact.holds, result.fact.holds);
+    merge_flow(&joined.pending, result.pending);
+    if normal {
+        if exit_index(joined.flow, .Normal) < joined.flow.length() =>
+            join_nulls(&joined.fact.nulls, result.fact.nulls);
+        else => joined.fact.nulls = result.fact.nulls;
+    }
+    merge_joined_flow(&joined.flow, (&&result).flow);
+    if normal => merge_exit(&joined.flow, .Normal, locals);
+}
+
+private const fn plain_arm(
+    &state: AccessState,
+    body: RegionID,
+    &joined: RegionResult
+) throw CompileError {
+    var branch = RegionResult {};
+    let normal = walk_region(&state, body, &branch)?;
+    merge_arm(&joined, &&branch, normal, state.locals);
+}
+
+private const fn bound_arm(
+    &state: AccessState,
+    body: RegionID,
+    outer: usize,
+    span: Span,
+    &joined: RegionResult
+) throw CompileError {
+    var branch = RegionResult {};
+    let normal = walk_region(&state, body, &branch)?;
+    check_value_scope(state, branch.fact, outer, span)?;
+    check_failure_scope(&state, branch.flow, outer)?;
+    trim_flow(&branch.flow, outer);
+    trim_flow(&branch.pending, outer);
+    merge_arm(&joined, &&branch, normal, local_prefix(state.locals, outer));
+}
+
+const fn evaluate_control(&state: AccessState, id: ControlID) -> RegionResult throw CompileError {
+    let static_inputs = state.output.controls[id.index].needs_preparation;
+    return match state.output.controls[id.index].kind {
+        .If(branches, otherwise) => {
+            var joined = RegionResult {};
+            var remaining = true;
+            for branch in branches {
+                if !remaining => break;
+                if !evaluate_header(
+                    &state,
+                    branch.condition,
+                    .Value,
+                    static_inputs,
+                    &joined.flow
+                )? {
+                    remaining = false;
+                    break;
+                }
+                let before = state.locals;
+                let known = bool_value(state, branch.condition);
+                if known != .False && assume_condition(&state, branch.condition, true) {
+                    plain_arm(&state, branch.body, &joined)?;
+                }
+                state.locals = &&before;
+                remaining = known != .True && assume_condition(&state, branch.condition, false);
+            }
+            if remaining {
+                match otherwise {
+                    .Present(body) => plain_arm(&state, body, &joined)?,
+                    .Absent => merge_exit(&joined.flow, .Normal, state.locals),
+                }
+            }
+            &&joined
+        },
+        .Match(subject, arms) => evaluate_match(&state, subject, arms, static_inputs)?,
+        .Try(attempt) => evaluate_try(&state, attempt)?,
+        .Region(body) => region(&state, body)?,
+    };
+}
+
+private const fn protect_selection(&state: AccessState, source: ValueFact, selected: ValueFact) {
+    protect_origins(&state, source.places, .Stable);
+    protect_origins(&state, selected.places, .Stable);
+    protect_references(&state, selected.borrows, .Read);
+}
+
+private const fn evaluate_match(
+    &state: AccessState,
+    subject: ValueID,
+    arms: [CheckedMatchArm],
+    static_inputs: bool
+) -> RegionResult throw CompileError {
+    let outer = state.locals.length();
+    let retained = state.retained.length();
+    var joined = RegionResult {};
+    let use = match_subject_use(state.output.expressions[subject.index]);
+    if !evaluate_header(&state, subject, use, static_inputs, &joined.flow)? {
+        return joined;
+    }
+    let span = state.output.expressions[subject.index].span;
+    let source = if static_inputs {
+        frozen_fact(&state, subject, state.output.expressions[subject.index].value_type)
+    } else {
+        state.facts[subject.index]
+    };
+    let origin = if static_inputs { source } else { retain(&state, subject, use) };
+    for index in 0..arms.length() {
+        let arm = arms[index];
+        let protected = state.protections.length();
+        protect_selection(&state, source, origin);
+        var attempted = pattern(&state, arm.pattern, origin, span, static_inputs)?;
+        restore_protection(&state, protected);
+        merge_flow(&joined.flow, attempted.exits);
+        if attempted.accepted {
+            let scope = enter_scope(&state, arm.body);
+            install_pattern(&state, attempted.bindings, .Read);
+            var normal = true;
+            var known = Truth::True;
+            match arm.guard {
+                .Present(guard) => {
+                    let selected_protection = state.protections.length();
+                    protect_selection(&state, source, origin);
+                    normal = evaluate_guard(&state, guard, static_inputs, outer, &joined.flow)?;
+                    known = bool_value(state, guard);
+                    restore_protection(&state, selected_protection);
+                },
+                .Absent => {},
+            }
+            if normal && known != .True {
+                let before_guard = state.locals;
+                var rejected = true;
+                match arm.guard {
+                    .Present(guard) => { rejected = assume_condition(&state, guard, false); },
+                    .Absent => {},
+                }
+                if rejected {
+                    attempted.rejected.merge(local_prefix(state.locals, outer));
+                }
+                state.locals = &&before_guard;
+            }
+            var accepted = normal && known != .False;
+            match arm.guard {
+                .Present(guard) => {
+                    if accepted => accepted = assume_condition(&state, guard, true);
+                },
+                .Absent => {},
+            }
+            if accepted {
+                bound_arm(&state, arm.body, outer, span, &joined)?;
+            }
+            leave_scope(&state, scope);
+        }
+        restore_protection(&state, protected);
+        state.locals.truncate(outer);
+        if index + 1 == arms.length() => break;
+        let rejected = (&&attempted).rejected;
+        if !rejected.resume(&state.locals) => break;
+    }
+    state.retained.truncate(retained);
+    return joined;
+}
+
+private const fn evaluate_try(
+    &state: AccessState,
+    attempt: CheckedTry<TypeRef, Vector<FailureRef>>
+) -> RegionResult throw CompileError {
+    let count = state.locals.length();
+    let before = state.locals;
+    let outer = state.catching;
+    state.catching = true;
+    let checked = region(&state, attempt.body)?;
+    state.catching = outer;
+    var remaining: Vector<FlowExit> = [];
+    var joined = RegionResult {
+        fact: checked.fact,
+        pending: checked.pending,
+        ...
+    };
+    // Partitioning a region's joined exits preserves key uniqueness and order.
+    var incoming = reverse_exits((&&checked).flow);
+    while !incoming.is_empty() {
+        let exit = incoming.pop();
+        match exit.kind {
+            .Failure(_, _, _) => remaining.push(&&exit),
+            _ => joined.flow.push(&&exit),
+        }
+    }
+
+    for arm_index in 0..attempt.arms.length() {
+        let arm = attempt.arms[arm_index];
+        var next: Vector<FlowExit> = [];
+        for original in remaining {
+            match original.kind {
+                .Failure(term, borrowed, span) => {
+                    if !term_possible(state, term) => continue;
+                    state.locals = original.locals;
+                    let protected = state.protections.length();
+                    // The original payload survives guards, even when no binding names it.
+                    protect_references(&state, borrowed, .Read);
+                    let attempted = catch_pattern(&state, arm.alternatives, term, borrowed, span)?;
+                    merge_flow(&joined.flow, attempted.exits);
+                    merge_flow(&next, attempted.rejected);
+                    if attempted.accepted {
+                        let scope = enter_scope(&state, arm.body);
+                        install_pattern(&state, attempted.bindings, .Read);
+                        state.handlers.push({
+                            id: arm.id,
+                            failures: attempted.selected
+                        });
+                        var normal = true;
+                        var known = Truth::True;
+                        match arm.guard {
+                            .Present(guard) => {
+                                normal = evaluate_guard(&state, guard, false, count, &joined.flow)?;
+                                known = bool_value(state, guard);
+                            },
+                            .Absent => {},
+                        }
+                        if normal && known != .True {
+                            let before_guard = state.locals;
+                            var rejects = true;
+                            match arm.guard {
+                                .Present(guard) => {
+                                    rejects = assume_condition(&state, guard, false);
+                                },
+                                .Absent => {},
+                            }
+                            if rejects {
+                                var locals = state.locals;
+                                locals.truncate(count);
+                                for rejected in attempted.selected {
+                                    next.push({
+                                        kind: rejected.kind,
+                                        locals: locals
+                                    });
+                                }
+                            }
+                            state.locals = &&before_guard;
+                        }
+                        var accepts = normal && known != .False;
+                        match arm.guard {
+                            .Present(guard) => {
+                                if accepts => accepts = assume_condition(&state, guard, true);
+                            },
+                            .Absent => {},
+                        }
+                        if accepts {
+                            bound_arm(&state, arm.body, count, span, &joined)?;
+                        }
+                        state.handlers.pop();
+                        leave_scope(&state, scope);
+                    }
+                    restore_protection(&state, protected);
+                    state.locals.truncate(count);
+                },
+                _ => assert(false, "catch selection only receives nominal failures"),
+            }
+        }
+        remaining = catch_rejections(state, attempt, arm_index, next)?;
+    }
+
+    merge_joined_flow(&joined.flow, &&remaining);
+    check_failure_scope(&state, joined.flow, count)?;
+    trim_flow(&joined.flow, count);
+    state.locals = &&before;
+    return joined;
+}

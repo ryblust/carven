@@ -1,0 +1,23 @@
+import std::build using project;
+
+project({
+    targets: [
+        {
+            name: "pair",
+            sources: [
+                "tests/interop/hosting/document_pair.cv",
+                "tests/interop/hosting/document_pair.cpp",
+                "tests/interop/hosting/document_provider.cpp",
+            ],
+            options: {
+                settings: [.CppStandard(.Cpp23)],
+                native: {
+                    libraries: [.Hosting],
+                    ...
+                },
+            },
+            ...
+        }
+    ],
+    ...
+})?;

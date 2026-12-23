@@ -1,0 +1,157 @@
+import .binary using ProductError;
+import .tags using { read_tag, simd_operation_tags, write_tag }
+import semantic.product.reference.context using { Decoder, Encoder }
+import semantic.type.canonical using Intrinsic;
+
+const fn write_intrinsic(&encoder: Encoder, value: Intrinsic) {
+    match value {
+        .IntegerParse => {
+            encoder.output.byte(2);
+        },
+        .FloatParse => {
+            encoder.output.byte(3);
+        },
+        .FloatIsFinite => {
+            encoder.output.byte(4);
+        },
+        .VectorNew => {
+            encoder.output.byte(5);
+        },
+        .VectorWithCapacity => {
+            encoder.output.byte(6);
+        },
+        .VectorFromSlice => {
+            encoder.output.byte(7);
+        },
+        .VectorReserve => {
+            encoder.output.byte(8);
+        },
+        .VectorCapacity => {
+            encoder.output.byte(9);
+        },
+        .VectorRemove => {
+            encoder.output.byte(10);
+        },
+        .VectorClear => {
+            encoder.output.byte(11);
+        },
+        .VectorPush => {
+            encoder.output.byte(12);
+        },
+        .VectorAppend => {
+            encoder.output.byte(13);
+        },
+        .SequenceLength => {
+            encoder.output.byte(14);
+        },
+        .SequenceIsEmpty => {
+            encoder.output.byte(15);
+        },
+        .SequenceSlice => {
+            encoder.output.byte(16);
+        },
+        .StringNew => {
+            encoder.output.byte(17);
+        },
+        .StringFromStr => {
+            encoder.output.byte(18);
+        },
+        .StrFromUtf8Unchecked => {
+            encoder.output.byte(19);
+        },
+        .CharFromU32Unchecked => {
+            encoder.output.byte(20);
+        },
+        .StringAppend => {
+            encoder.output.byte(21);
+        },
+        .StringClear => {
+            encoder.output.byte(22);
+        },
+        .StringPush => {
+            encoder.output.byte(23);
+        },
+        .StringByteLength => {
+            encoder.output.byte(24);
+        },
+        .StringBytes => {
+            encoder.output.byte(25);
+        },
+        .StringChars => {
+            encoder.output.byte(26);
+        },
+        .StringAsStr => {
+            encoder.output.byte(27);
+        },
+        .FloatAbs => encoder.output.byte(29),
+        .FloatMin => encoder.output.byte(30),
+        .FloatMax => encoder.output.byte(31),
+        .FloatClamp => encoder.output.byte(32),
+        .FloatSqrt => encoder.output.byte(33),
+        .SequenceFirst => encoder.output.byte(35),
+        .SequenceLast => encoder.output.byte(36),
+        .VectorPop => encoder.output.byte(37),
+        .VectorTruncate => encoder.output.byte(38),
+        .IntegerMin => encoder.output.byte(39),
+        .IntegerMax => encoder.output.byte(40),
+        .IntegerClamp => encoder.output.byte(41),
+        .SequenceContains => encoder.output.byte(42),
+        .SequenceIndexOf => encoder.output.byte(43),
+        .CharFromU32 => encoder.output.byte(44),
+        .Swap => encoder.output.byte(34),
+        .Simd(item0) => {
+            encoder.output.byte(28);
+            write_tag(&encoder, item0);
+        },
+    }
+}
+
+const fn read_intrinsic(&decoder: Decoder) -> Intrinsic throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        2 => .IntegerParse,
+        3 => .FloatParse,
+        4 => .FloatIsFinite,
+        5 => .VectorNew,
+        6 => .VectorWithCapacity,
+        7 => .VectorFromSlice,
+        8 => .VectorReserve,
+        9 => .VectorCapacity,
+        10 => .VectorRemove,
+        11 => .VectorClear,
+        12 => .VectorPush,
+        13 => .VectorAppend,
+        14 => .SequenceLength,
+        15 => .SequenceIsEmpty,
+        16 => .SequenceSlice,
+        17 => .StringNew,
+        18 => .StringFromStr,
+        19 => .StrFromUtf8Unchecked,
+        20 => .CharFromU32Unchecked,
+        21 => .StringAppend,
+        22 => .StringClear,
+        23 => .StringPush,
+        24 => .StringByteLength,
+        25 => .StringBytes,
+        26 => .StringChars,
+        27 => .StringAsStr,
+        28 => .Simd(read_tag(&decoder, simd_operation_tags)?),
+        29 => .FloatAbs,
+        30 => .FloatMin,
+        31 => .FloatMax,
+        32 => .FloatClamp,
+        33 => .FloatSqrt,
+        34 => .Swap,
+        35 => .SequenceFirst,
+        36 => .SequenceLast,
+        37 => .VectorPop,
+        38 => .VectorTruncate,
+        39 => .IntegerMin,
+        40 => .IntegerMax,
+        41 => .IntegerClamp,
+        42 => .SequenceContains,
+        43 => .SequenceIndexOf,
+        44 => .CharFromU32,
+        _ => { throw ProductError { message: "invalid Intrinsic product tag" }; },
+    };
+}

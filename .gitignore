@@ -1,8 +1,13 @@
+.DS_Store
+/build/
+/dist/
+/benchmarks/**/build/
+/examples/build/
+/editors/vscode/node_modules/
+/editors/vscode/dist/
+
 .vscode/
 .xmake/
 .clice/
-.DS_Store
-
-/build/
 node_modules/
-/editors/vscode/dist/
+/tests/integration/**/build/

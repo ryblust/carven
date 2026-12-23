@@ -1,0 +1,370 @@
+import .declarations using { declared_member, declared_member_count, declared_nominal }
+import .description using { provided_signature, source_description }
+import .factories using BuiltinMember;
+import .model using SymbolKind;
+import .lexical using { Input, Observation, accessible, admit, find_local, publish, source_binding }
+import frontend.parsing.tree using {
+    BindingTargetID,
+    ExprID,
+    Initializer,
+    OptionalExpr,
+    SyntaxTypeID,
+    TypeAnnotation,
+    initializer_name
+}
+import semantic.body.receiver using { ReceiverFamily, receiver_arity, receiver_method }
+import semantic.program.catalog using { function_source_index }
+import semantic.program.model using { DeclID, DeclarationSource }
+import semantic.program.resolution using lookup;
+import semantic.type.forms using NominalInput;
+import source.text using { CompileError, Span, span_text }
+import std::collections using Lookup;
+
+struct SourceType {
+    module: usize,
+    type: SyntaxTypeID,
+}
+
+const fn written_type(module: usize, annotation: TypeAnnotation) -> Lookup<SourceType> =>
+    match annotation {
+        .Explicit(type) => .Found({
+            module: module,
+            type: type
+        }),
+        .Inferred => .Missing,
+    };
+
+private const fn selected(input: Input, module: usize, name: str, span: Span) -> Lookup<DeclID> =>
+    try {
+        let declaration = lookup(input.catalog, module, name, span)?;
+        if declaration.index == input.catalog.declarations.length() { .Missing } else {
+            .Found(declaration)
+        }
+    } catch {
+        CompileError(_) => .Missing,
+    };
+
+private const fn receiver_type(
+    input: Input,
+    annotation: Lookup<SourceType>
+) -> Lookup<ReceiverFamily> =>
+    match annotation {
+        .Found(type) => match input.modules[type.module].syntax.types[type.type.index].kind {
+            .Array(_, _) | .Slice(_) => .Found(.Sequence),
+            .Named(path) if !path.global && path.parts.length() == 1 => {
+                let part = path.parts[0];
+                match selected(input, type.module, part.name, part.span) {
+                    .Found(id) => match input.catalog.declarations[id.index].kind {
+                        .Vector if part.arguments.length() == 1 => match part.arguments[0] {
+                            .Type(_) => .Found(.Vector),
+                            _ => .Missing,
+                        },
+                        .Type(id) if part.arguments.is_empty() =>
+                            match input.catalog.types[id.index].kind {
+                                .Builtin(kind) => .Found(.Builtin(kind)),
+                                _ => .Missing,
+                            },
+                        _ => .Missing,
+                    },
+                    .Missing => .Missing,
+                }
+            },
+            _ => .Missing,
+        },
+        .Missing => .Missing,
+    };
+
+const fn bind_receiver(
+    input: Input,
+    target: BindingTargetID,
+    first: usize,
+    annotation: Lookup<SourceType>,
+    initializer: OptionalExpr,
+    &state: Observation
+) {
+    if first == state.locals.length() => return;
+    match input.modules[input.module].syntax.binding_targets[target.index].kind {
+        .Name(_) => {
+            state.locals[first].receiver = match (annotation, initializer) {
+                (.Missing, .Value(value)) => constructed_receiver(input, value, state),
+                _ => receiver_type(input, annotation),
+            };
+        },
+        .Tuple(_) => {},
+    }
+}
+
+private const fn constructed_receiver(
+    input: Input,
+    id: ExprID,
+    state: Observation
+) -> Lookup<ReceiverFamily> =>
+    match input.modules[input.module].syntax.expressions[id.index].kind {
+        .Construct(type, _, _) | .PositionalConstruct(type, _) if state.parameters.is_empty() =>
+            receiver_type(input, written_type(input.module, type)),
+        .Group(inner) => constructed_receiver(input, inner, state),
+        _ => .Missing,
+    };
+
+private const fn expression_receiver(
+    input: Input,
+    id: ExprID,
+    state: Observation
+) -> (Lookup<ReceiverFamily>, bool) =>
+    match input.modules[input.module].syntax.expressions[id.index].kind {
+        .Text(_) => (.Found(.Builtin(.Str)), false),
+        .Construct(_, _, _) | .PositionalConstruct(_, _) =>
+            (constructed_receiver(input, id, state), false),
+        .Path(path) if !path.global
+            && path.parts.length() == 1
+            && path.parts[0].arguments.is_empty() => {
+            let local = find_local(state.locals, path.parts[0].name);
+            if local < state.locals.length() && accessible(state, local) {
+                (state.locals[local].receiver, !state.locals[local].value.readonly)
+            } else { (.Missing, false) }
+        },
+        .Group(inner) => expression_receiver(input, inner, state),
+        _ => (.Missing, false),
+    };
+
+const fn known_receiver_method(
+    input: Input,
+    receiver: ExprID,
+    name: str,
+    arguments: usize,
+    state: Observation
+) -> bool {
+    let (owner, writable) = expression_receiver(input, receiver, state);
+    return match owner {
+        .Found(family) => match receiver_method(family, name) {
+            .Found(method) =>
+                receiver_arity(method, arguments) && (method.use != .Write || writable),
+            .Missing => false,
+        },
+        .Missing => false,
+    };
+}
+
+const fn nominal_type(input: Input, expected: Lookup<SourceType>) -> Lookup<NominalInput> =>
+    match expected {
+        .Missing => .Missing,
+        .Found(type) => match input.modules[type.module].syntax.types[type.type.index].kind {
+            .Named(path) if !path.global && path.parts.length() == 1 => {
+                let part = path.parts[0];
+                match selected(input, type.module, part.name, part.span) {
+                    .Found(declaration) => declared_nominal(input.catalog, declaration),
+                    .Missing => .Missing,
+                }
+            },
+            _ => .Missing,
+        },
+    };
+
+const fn element_type(input: Input, expected: Lookup<SourceType>) -> Lookup<SourceType> =>
+    match expected {
+        .Missing => .Missing,
+        .Found(type) => match input.modules[type.module].syntax.types[type.type.index].kind {
+            .Array(element, _) => .Found({
+                module: type.module,
+                type: element
+            }),
+            .Named(path) if !path.global
+                && path.parts.length() == 1
+                && path.parts[0].arguments.length() == 1 => {
+                let part = path.parts[0];
+                match (selected(input, type.module, part.name, part.span), part.arguments[0]) {
+                    (.Found(declaration), .Type(element)) =>
+                        match input.catalog.declarations[declaration.index].kind {
+                            .Vector => .Found({
+                                module: type.module,
+                                type: element
+                            }),
+                            _ => .Missing,
+                        },
+                    _ => .Missing,
+                }
+            },
+            _ => .Missing,
+        },
+    };
+
+struct SourceSignature {
+    module: usize,
+    function: usize,
+}
+
+enum NameSignature {
+    Missing,
+    Source(SourceSignature),
+    Provided(BuiltinMember),
+}
+
+private const fn source_signature(
+    input: Input,
+    selection: Lookup<DeclID>
+) -> Lookup<SourceSignature> {
+    match selection {
+        .Found(id) => {
+            let declaration = input.catalog.declarations[id.index];
+            match (declaration.kind, declaration.origin, declaration.scope) {
+                (.Function(callable), .Source(origin), .Module) => {
+                    let index = function_source_index(input.catalog, callable);
+                    return .Found({
+                        module: origin.source,
+                        function: input.catalog.function_sources[index].declaration
+                    });
+                },
+                _ => {},
+            }
+        },
+        .Missing => {},
+    }
+    return .Missing;
+}
+
+const fn name_signature(input: Input, name: str, span: Span) -> NameSignature {
+    let selection = selected(input, input.module, name, span);
+    match source_signature(input, selection) {
+        .Found(source) => return .Source(source),
+        .Missing => {},
+    }
+    return match selection {
+        .Found(id) => match provided_signature(
+            input.catalog,
+            input.catalog.declarations[id.index],
+            name
+        ) {
+            .Found(member) => .Provided(member),
+            .Missing => .Missing,
+        },
+        .Missing => .Missing,
+    };
+}
+
+const fn direct_signature(
+    input: Input,
+    callee: ExprID,
+    arguments: usize,
+    state: Observation
+) -> Lookup<SourceSignature> {
+    match input.syntax.expressions[callee.index].kind {
+        .Path(path) if !path.global && path.parts.length() == 1 => {
+            let name = path.parts[0];
+            if !name.arguments.is_empty()
+                || find_local(state.locals, name.name) != state.locals.length()
+                || find_local(state.parameters, name.name) != state.parameters.length() =>
+                return .Missing;
+            match source_signature(input, selected(input, input.module, name.name, name.span)) {
+                .Found(source) => {
+                    let function = input.modules[source.module].syntax.functions[source.function];
+                    if function.generic_parameters.is_empty()
+                        && function.parameters.length() == arguments =>
+                        return .Found(source);
+                },
+                .Missing => {},
+            }
+        },
+        _ => {},
+    }
+    return .Missing;
+}
+
+private const fn named_member(
+    input: Input,
+    owner: NominalInput,
+    name: str,
+    &state: Observation
+) -> Lookup<(usize, DeclarationSource)> {
+    for index in 0..declared_member_count(input.modules, owner) {
+        if !admit(&state) => break;
+        let member = declared_member(input.modules, owner, index);
+        let spelling = span_text(input.modules[member.source].source.bytes, member.name_span);
+        if spelling == name => return .Found((index, member));
+    }
+    return .Missing;
+}
+
+private const fn publish_member(
+    input: Input,
+    member: DeclarationSource,
+    span: Span,
+    kind: SymbolKind,
+    &state: Observation
+) {
+    publish(
+        &state,
+        span,
+        source_binding(
+            input.modules[member.source].source.path,
+            member.name_span,
+            kind,
+            kind == .EnumCase,
+            false
+        ),
+        false
+    );
+    describe_member(input, member.source, member.name_span, member.signature_span, &state);
+}
+
+const fn field_context(
+    input: Input,
+    owner: Lookup<NominalInput>,
+    field: Initializer,
+    &state: Observation
+) -> (bool, Lookup<SourceType>) {
+    match owner {
+        .Found(.Record(module, record)) => {
+            match named_member(input, .Record(module, record), field.name, &state) {
+                .Found((index, member)) => {
+                    publish_member(input, member, initializer_name(field), .Property, &state);
+                    let type = if input.modules[module].syntax.records[record].generic_parameters.is_empty() {
+                        written_type(
+                            module,
+                            input.modules[module].syntax.records[record].fields[index].value_type
+                        )
+                    } else { Lookup<SourceType>::Missing };
+                    return (true, type);
+                },
+                .Missing => {},
+            }
+        },
+        _ => {},
+    }
+    return (false, .Missing);
+}
+
+const fn describe_member(
+    input: Input,
+    module: usize,
+    name: Span,
+    signature: Span,
+    &state: Observation
+) {
+    if state.purpose != .Document => return;
+    let key = (module, name.start, name.end);
+    if state.member_descriptions.insert(&&key) => state.output.descriptions.push(
+        source_description(input.modules[module], name, signature, signature.start as usize)
+    );
+}
+
+const fn enum_case(
+    input: Input,
+    owner: Lookup<NominalInput>,
+    name: str,
+    span: Span,
+    &state: Observation
+) -> bool {
+    match owner {
+        .Found(.Enum(module, index)) => {
+            match named_member(input, .Enum(module, index), name, &state) {
+                .Found((_, member)) => {
+                    publish_member(input, member, span, .EnumCase, &state);
+                    return true;
+                },
+                .Missing => {},
+            }
+        },
+        _ => {},
+    }
+    return false;
+}

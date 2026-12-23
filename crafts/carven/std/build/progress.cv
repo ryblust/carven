@@ -1,0 +1,125 @@
+import std::collections using Lookup;
+import std::fs using { FileError, status }
+import std::io.terminal using { columns, stderr_is_terminal, stderr_supports_ansi }
+import std::process using { ProcessError, environment, environment_set }
+import std::time using TimePoint;
+
+private const fn interactive_terminal() -> bool {
+    if !stderr_is_terminal() || environment_set("CI") => return false;
+    return try {
+        environment("TERM")? != "dumb"
+    } catch {
+        ProcessError(_) => false,
+    };
+}
+
+// The scheduler owns the counts. A completed object may have been reused,
+// so neither submissions nor deliveries are a count of compiler invocations.
+class BuildProgress {
+    enabled: bool,
+    single: bool,
+    objects: usize,
+    updated: Lookup<TimePoint>,
+
+    const fn begin(products: usize, announce: bool) -> BuildProgress {
+        let enabled = announce && products != 0 && interactive_terminal();
+        if enabled && products > 1 => eprintln(f"{"Building":>12s}  {products} targets");
+        return {
+            enabled: enabled,
+            single: enabled && products == 1,
+            updated: .Missing,
+            ...
+        };
+    }
+
+    const fn detail(self) -> bool => self.single;
+
+    const fn compiling(&self, product: Progress) {
+        if !self.enabled => return;
+        match self.updated {
+            .Found(_) => return,
+            .Missing => {},
+        }
+        self.updated = .Found(TimePoint::now());
+        product.stage("Compiling");
+    }
+
+    const fn delivered(&self, running: usize) {
+        match self.updated {
+            .Missing => {},
+            .Found(last) => {
+                self.objects += 1;
+                let now = TimePoint::now();
+                if !now.elapsed_at_least(last, 5s) => return;
+                self.updated = .Found(now);
+                let line = f"{"Compiling":>12s}  {self.objects} objects ready";
+                let jobs = f"   {running} running";
+                if line.byte_length() + jobs.byte_length() < columns(.Stderr) =>
+                    eprintln(f"{line}{jobs}");
+                else => eprintln(line);
+            },
+        }
+    }
+}
+
+// Test children have both streams captured. Never redraw while any compiler
+// or linker could be writing to the terminal.
+const fn waiting_for_tests(jobs: usize, passed: usize, failed: usize) -> bool {
+    if !interactive_terminal() || !stderr_supports_ansi() => return false;
+    let kind = if jobs == 1 { "job" } else { "jobs" };
+    let width = columns(.Stderr);
+    let running = f"{jobs} {kind} running";
+    var line = f"{"Testing":>12s}  {running}";
+    if line.byte_length() >= width => return false;
+    if passed != 0 || failed != 0 {
+        let outcomes = if failed == 0 { f"{passed} passed" } else {
+            f"{passed} passed  {failed} failed"
+        };
+        let detail = f"{line}   Suites  {outcomes}";
+        if detail.byte_length() < width => line = &&detail;
+    }
+    // A hard interrupt can skip cleanup. Leave the cursor on a fresh line.
+    eprintln(line);
+    return true;
+}
+
+const fn clear_wait(active: bool) {
+    if active => eprint("\u{1b}[1F\u{1b}[2K");
+}
+
+class Progress {
+    target: String,
+    interactive: bool,
+    produced: bool,
+
+    const fn new(target: str, interactive: bool) -> Progress => {
+        target: target,
+        interactive: interactive,
+        ...
+    };
+
+    const fn stage(self, label: str) {
+        if self.interactive => eprintln(f"{label:>12s}  {self.target}");
+    }
+
+    const fn preparing(self, output: str) {
+        if !self.interactive => return;
+        let missing = try {
+            status(output)? == .Missing
+        } catch {
+            FileError(_) => false,
+        };
+        if missing => self.stage("Preparing");
+    }
+
+    const fn link(&self, archive: bool) {
+        self.produced = true;
+        self.stage(if archive { "Archiving" } else { "Linking" });
+    }
+
+    const fn finish(self, path: str) {
+        let label: str = if self.produced { "Built" } else { "Up to date" };
+        if self.interactive => eprintln(f"{label:>12s}  {path}");
+        else => eprintln(f"{label} {path}");
+    }
+}

@@ -1,0 +1,148 @@
+"""Measure unchanged products in randomized blocks with checked stage results."""
+import argparse
+from collections import Counter
+import hashlib
+import json
+from pathlib import Path
+import random
+from statistics import median
+import subprocess
+
+
+PHASES = ("scan", "decode", "parse", "build", "drop")
+CANDIDATES = ("original", "slots", "reserve2", "reserve4", "reserve8", "escapes", "tuple", "glaze")
+
+
+def checksum_text(node):
+    if isinstance(node, dict):
+        return sum(len(key.encode()) + checksum_text(child) for key, child in node.items())
+    if isinstance(node, list):
+        return sum(map(checksum_text, node))
+    return len(node.encode()) if isinstance(node, str) else 0
+
+
+def fixtures(work, baseline):
+    first = work / baseline / "workloads/json/events_32.json"
+    inputs = work / "inputs"
+    inputs.mkdir(exist_ok=True)
+    events = json.loads(first.read_text())
+
+    def write(name, value):
+        path = inputs / f"{name}.json"
+        path.write_text(json.dumps(value, ensure_ascii=True, separators=(",", ":")))
+        return path
+
+    def write_literal(name, text):
+        path = inputs / f"{name}.json"
+        path.write_text(text)
+        return path
+
+    return {
+        "events32": first,
+        "events256": write("events256", {"schema": 1, "records": events["records"] * 8}),
+        "small_objects": write("small_objects", {"records": [{"id": i} for i in range(256)]}),
+        "empty_objects": write("empty_objects", {"records": [{} for _ in range(512)]}),
+        "mixed_strings": write("mixed_strings", {
+            "records": [
+                {"value": f'café {i:04d} "quoted"\\folder\n\té😀\r雪\b\f' * (i % 5 + 1)}
+                for i in range(96)
+            ]
+        }),
+        "escape_free": write("escape_free", {
+            "records": [{"plain": "ABCDEFGHIJKLMNOPQRSTUVWXYZ" * 8} for _ in range(96)]
+        }),
+        "narrow_tree": write_literal("narrow_tree", (
+            '{"tree":' + '{"nested":[' * 31 + 'true' + ']}' * 31 + '}')),
+    }
+
+
+def executable(work, label, instrumented):
+    name = "allocations" if instrumented else "stages"
+    return work / label / (name if label == "glaze" else f"build/release/bin/{name}")
+
+
+def probe(work, label, phase, input_file, result, count, batch, instrumented=False):
+    binary = executable(work, label, instrumented)
+    raw = subprocess.check_output([binary, phase, str(count), input_file, str(batch)], text=True)
+    lines = raw.splitlines()
+    actual_count, elapsed, checksum = map(int, lines[-1].split())
+    assert actual_count == count and checksum == count * result, (label, phase, input_file, raw)
+    assert elapsed >= 0
+    if not instrumented:
+        assert len(lines) == 1
+        return elapsed
+    assert len(lines) == 2
+    requests, releases, volume, *samples = lines[0].split()
+    sizes = Counter({int(key): int(value) for key, value in (item.split(":") for item in samples)})
+    assert sum(sizes.values()) == int(requests)
+    assert sum(key * amount for key, amount in sizes.items()) == int(volume)
+    return {"count": count, "new": int(requests), "delete": int(releases),
+            "bytes": int(volume), "requests_by_size": dict(sorted(sizes.items()))}
+
+
+def stats(rows, name, count, baseline):
+    elapsed = [r[name] / count for r in rows]
+    ratios = sorted(r[name] / r[baseline] for r in rows)
+    midpoint = median(elapsed)
+    return {"median_ns": midpoint, "mad_ns": median(abs(x - midpoint) for x in elapsed),
+            "paired": median(ratios),
+            "inner_range": [ratios[len(rows) // 4], ratios[-1 - len(rows) // 4]]}
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("work", type=Path)
+    p.add_argument("--cases", nargs="+", default=["events32"])
+    p.add_argument("--phases", nargs="+", choices=PHASES, default=["parse"])
+    p.add_argument("--labels", nargs="+", default=list(CANDIDATES))
+    p.add_argument("--baseline", default="original")
+    p.add_argument("--rounds", type=int, default=16)
+    p.add_argument("--duration-ms", type=int, default=25)
+    p.add_argument("--batch", type=int, default=16)
+    p.add_argument("--allocations-only", action="store_true")
+    args = p.parse_args()
+    work = args.work.resolve()
+    data = fixtures(work, args.baseline)
+    rng = random.Random(20261121)
+    outputs = {"cases": {}, "toolchain_sha256": hashlib.sha256((work / "kit/bin/carven").read_bytes()).hexdigest(),
+               "batch": args.batch, "rounds": args.rounds,
+               "products": {label: {key: hashlib.sha256(executable(work, label, flag).read_bytes()).hexdigest()
+                                    for key, flag in (("timed", False), ("allocation", True))}
+                            for label in args.labels}}
+    assert args.baseline in args.labels
+    for case in args.cases:
+        data_path = data[case]
+        case_results = {"sha256": hashlib.sha256(data_path.read_bytes()).hexdigest(),
+                        "bytes": data_path.stat().st_size, "phases": {}}
+        outputs["cases"][case] = case_results
+        for phase in args.phases:
+            validators = [name for name in args.labels if phase != "decode" or name != "glaze"]
+            expected = checksum_text(json.loads(data_path.read_bytes())) if phase == "decode" else 1
+            entry = {"allocations": {
+                name: probe(work, name, phase, data_path, expected, args.batch, args.batch, True)
+                for name in validators
+            }}
+            case_results["phases"][phase] = entry
+            if args.allocations_only:
+                continue
+            count = args.batch * 8
+            chosen_ms = min(3, args.duration_ms) if phase == "drop" else args.duration_ms
+            while probe(work, args.baseline, phase, data_path, expected, count, args.batch) < chosen_ms * 1_000_000:
+                count *= 2
+            rows = []
+            for turn in range(-2, args.rounds):
+                order = [*validators, "repeat"]
+                rng.shuffle(order)
+                samples = {name: probe(work, args.baseline if name == "repeat" else name,
+                                       phase, data_path, expected, count, args.batch) for name in order}
+                assert all(samples.values())
+                if turn >= 0:
+                    rows.append(samples)
+            entry.update({"count": count, "checksum": count * expected, "rows_ns": rows,
+                          "summary": {name: stats(rows, name, count, args.baseline)
+                                      for name in (*validators, "repeat")}})
+    print(json.dumps(outputs, indent=2))
+
+
+if __name__ == "__main__":
+    main()

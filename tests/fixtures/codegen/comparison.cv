@@ -1,0 +1,63 @@
+import .choice using { Choice, Numeric, Scalar, Stop, checked, produce }
+
+private fn replace_text(&value: String) -> str {
+    value = "after";
+    return "before";
+}
+
+private fn replace_pair(&value: (String, i32)) -> (String, i32) {
+    value = ("after", 2);
+    return ("before", 1);
+}
+
+private fn main() {
+    var first: (String, i32) = ("before", 1);
+    let second: (String, i32) = ("before", 1);
+    let same_pair = first == second;
+    let snapshot = first == replace_pair(&first);
+    assert(same_pair && snapshot && first != second);
+    var text: String = "before";
+    let equal = text == f"{replace_text(&text)}";
+    assert(equal && text == "after");
+    let empty: Choice = .Empty;
+    let full: Choice = .Text("payload");
+    let same: Choice = .Text("payload");
+    println(
+        "cases",
+        empty == .Empty,
+        full == .Empty,
+        full != .Empty,
+        Choice::Empty == full,
+        Choice::Empty != full,
+        Choice::Empty == empty,
+        full == same,
+        full != same
+    );
+    let pair: Choice = .Pair(("é", [1, 2]));
+    let other: Choice = .Pair(("é", [1, 2]));
+    let scalar: Scalar = .Value(7);
+    println(
+        "payload",
+        pair != .Empty,
+        pair == other,
+        scalar == .Empty,
+        Scalar::Empty != scalar,
+        Numeric::First == Numeric::First,
+        Numeric::First != Numeric::Second
+    );
+    var visits = 0;
+    println(
+        "effects",
+        produce(&visits, false) == .Empty,
+        Choice::Empty != produce(&visits, true),
+        visits
+    );
+    try {
+        assert(checked(&visits, false)? == .Empty);
+        println("checked", visits);
+        assert(Choice::Empty != checked(&visits, true)?);
+        println("unexpected success");
+    } catch {
+        Stop(_) => println("failed", visits),
+    }
+}

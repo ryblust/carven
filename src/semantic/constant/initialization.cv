@@ -1,0 +1,383 @@
+import .roots using root_id;
+import frontend.parsing.tree using { Constant, ExprID, TypeAnnotation }
+import project.model using ParsedModule;
+import semantic.body.context using {
+    BodyInput,
+    BodyState,
+    SuspendedRegion,
+    SyntaxView,
+    body_state,
+    publish_region,
+    require_resolved,
+    syntax_view,
+}
+import semantic.body.expr using check_expression;
+import semantic.body.scope using { EnclosingScope, awaits_value }
+import semantic.program.catalog using {
+    Catalog,
+    CatalogView,
+    builtin,
+    catalog_view,
+    tracked_catalog
+}
+import semantic.program.model using {
+    AnalysisError,
+    LexicalOwner,
+    CheckedStaticRoot,
+    StaticRootID,
+    ConstructionRequest,
+    BodyEnvironment,
+    StaticValues,
+    StaticExpression,
+    ValueID,
+    StaticPurpose,
+    ExpansionStep,
+}
+import semantic.type.canonical using TypeID;
+import semantic.type.formation using { form_type, prepare_reference }
+import semantic.type.forms using { FailureRef, TypeRef }
+import semantic.type.proof using may;
+import semantic.type.query using { ExpectedType, body_type_model }
+import source.text using { CompileError, compile_error }
+
+// The caller supplies resolved declarations. Initializers have no enclosing
+// function return target or runtime parameter frame.
+struct InitializerInput {
+    syntax: SyntaxView,
+    catalog: CatalogView,
+    module: usize,
+    lexical: LexicalOwner,
+    environment: BodyEnvironment,
+    values: StaticValues,
+    purpose: StaticPurpose,
+    expansion: [ExpansionStep],
+    enclosing: EnclosingScope,
+}
+
+const fn check_initializer(
+    input: InitializerInput,
+    source: ExprID,
+    expected: ExpectedType,
+    &suspended: Vector<SuspendedRegion>
+) -> CheckedStaticRoot<TypeRef, Vector<FailureRef>> throw CompileError + ConstructionRequest {
+    var state = body_state(false);
+    if input.purpose == .TypeDependency {
+        for local in input.enclosing.locals {
+            if awaits_value(local, input.enclosing.bindings[local.id]) {
+                state.demand = .Checking;
+                break;
+            }
+        }
+    }
+    let value = inspect_initializer_expression(input, source, expected, &state)?;
+    let span = input.syntax.expressions[source.index].span;
+    let value_type = state.output.expressions[value.index].value_type;
+    if input.purpose == .TypeDependency && state.demand == .Incomplete =>
+        throw ConstructionRequest::StaticBinding(input.module, span, [(source, value_type)]);
+    state.output.region = publish_region(
+        &state,
+        {
+            statements: [],
+            result: .Present(value),
+            exits: state.output.expressions[value.index].exits,
+            ...
+        }
+    );
+    suspended = state.suspended;
+    return {
+        source: input.module,
+        span: span,
+        value_type: value_type,
+        body: (&&state).output,
+    };
+}
+
+private const fn inspect_initializer_expression(
+    input: InitializerInput,
+    source: ExprID,
+    expected: ExpectedType,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let body_input = BodyInput {
+        syntax: input.syntax,
+        catalog: input.catalog,
+        module: input.module,
+        lexical: input.lexical,
+        environment: input.environment,
+        values: input.values,
+        purpose: input.purpose,
+        expansion: input.expansion,
+        return_target: .Static,
+        await_allowed: true,
+        failures: [],
+        enclosing: input.enclosing,
+    };
+    let span = input.syntax.expressions[source.index].span;
+    let value = check_expression(body_input, source, &state, expected)?;
+    require_resolved(&state, value, span);
+    let value_type = state.output.expressions[value.index].value_type;
+    if may(body_type_model(body_input), value_type, .Operation) => throw CompileError {
+        span: span,
+        message: "cold owners cannot be frozen as constants",
+        ...
+    };
+    return value;
+}
+
+const fn inspect_module_initializer(
+    input: BodyInput,
+    source: StaticExpression,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let expected = check_annotation(input, source.annotation, &state)?;
+    return inspect_initializer_expression(
+        {
+            syntax: input.syntax,
+            catalog: input.catalog,
+            module: input.module,
+            lexical: .Module,
+            environment: .Module,
+            values: input.values,
+            purpose: .TypeDependency,
+            expansion: [],
+            enclosing: {},
+        },
+        source.initializer,
+        expected,
+        &state
+    )?;
+}
+
+const fn module_type_input(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    source: usize,
+    values: StaticValues
+) -> BodyInput => {
+    syntax: syntax_view(modules[source].syntax, modules[source].source.bytes),
+    catalog: tracked_catalog(catalog, values.inputs),
+    module: source,
+    lexical: .Module,
+    environment: .Module,
+    values: values,
+    purpose: .TypeDependency,
+    expansion: [],
+    return_target: .Static,
+    await_allowed: true,
+    failures: [],
+    enclosing: {},
+};
+
+const fn check_annotation(
+    input: BodyInput,
+    source: TypeAnnotation,
+    &state: BodyState
+) -> ExpectedType throw CompileError + ConstructionRequest {
+    match source {
+        .Inferred => return .Infer,
+        .Explicit(_) => {},
+    }
+    let id = match source {
+        .Explicit(id) => id,
+        _ => {
+            assert(false);
+        }
+    };
+    input.catalog.inputs.read(.TypeSyntax(input.module, id, .Source), .Require);
+    match input.catalog.scopes[input.module].type_expressions[id.index] {
+        .FailureParameter(_) => throw compile_error(
+            input.syntax.types[id.index].span,
+            "a failure parameter is not an object type"
+        ),
+        .Unbound | .RecordQualifier(_) => assert(
+            false,
+            "annotations are bound before type formation"
+        ),
+        .Bound(_) => {},
+    }
+    let use = match input.catalog.scopes[input.module].type_expressions[id.index] {
+        .Bound(value) => value,
+        _ => {
+            assert(false);
+        },
+    };
+    let source = input.catalog.type_forms.uses[use.index];
+    return .Type(
+        prepare_reference(
+            input,
+            source.type,
+            if source.conditional { .Found(source.span) } else { .Missing },
+            &state
+        )?
+    );
+}
+
+const fn infer_root_type(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    source: StaticExpression,
+    values: StaticValues
+) -> TypeID throw CompileError + ConstructionRequest {
+    var state = body_state(false);
+    let input = module_type_input(modules, catalog, source.source, values);
+    let expected = check_annotation(input, source.annotation, &state)?;
+    let root = check_initializer(
+        {
+            syntax: input.syntax,
+            catalog: input.catalog,
+            module: source.source,
+            lexical: .Module,
+            environment: .Module,
+            values: values,
+            purpose: .TypeDependency,
+            expansion: [],
+            enclosing: {},
+        },
+        source.initializer,
+        expected,
+        &state.suspended
+    )?;
+    var formation = body_state(false);
+    return form_type(
+        input,
+        root.value_type,
+        .Layout,
+        .Current,
+        input.syntax.expressions[source.initializer.index].span,
+        &formation
+    )?;
+}
+
+// A request unwinds the current attempt before the catalog owner satisfies it.
+const fn resolve_root_type(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    id: StaticRootID,
+    values: StaticValues
+) -> void throw AnalysisError + ConstructionRequest {
+    match catalog.root_types[id.index] {
+        .Resolved(_) => return,
+        _ => {},
+    }
+    let source = match catalog.roots.view().sources[id.index].key.site {
+        .Expression(expression) => expression,
+        .Parameter(_, _) | .Binding(_) => {
+            assert(false, "materialized roots already have a type");
+        },
+    };
+    match catalog.root_types[id.index] {
+        .Resolved(_) => return,
+        .Resolving => throw AnalysisError {
+            module: source.source,
+            error: {
+                span: modules[source.source].syntax.expressions[source.initializer.index].span,
+                message: "constant type dependencies form a cycle",
+                ...
+            },
+        },
+        .Unresolved => {},
+    }
+    catalog.root_types[id.index] = .Resolving;
+    try {
+        let value_type = infer_root_type(modules, catalog_view(catalog), source, values)?;
+        catalog.root_types[id.index] = .Resolved(value_type);
+    } catch {
+        ConstructionRequest(_) => {
+            catalog.root_types[id.index] = .Unresolved;
+            rethrow;
+        },
+        CompileError(error) => {
+            catalog.root_types[id.index] = .Unresolved;
+            throw AnalysisError {
+                module: source.source,
+                error: error
+            };
+        },
+    }
+}
+
+const fn check_constant_annotation(source: usize, declaration: Constant) throw AnalysisError {
+    match declaration.value_type {
+        .Inferred if declaration.visibility == .Export => throw AnalysisError {
+            module: source,
+            error: {
+                span: declaration.span,
+                message: "exported constants require an explicit type",
+                ...
+            },
+        },
+        _ => {},
+    }
+}
+
+const fn resolve_module_root_types(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    values: StaticValues
+) -> void throw AnalysisError + ConstructionRequest {
+    for source in 0..modules.length() {
+        for expression in modules[source].syntax.const_blocks {
+            let id = root_id(catalog.roots.view(), source, expression);
+            catalog.root_types[id.index] = .Resolved(builtin(catalog_view(catalog), .Void));
+        }
+        for declaration in modules[source].syntax.constants {
+            check_constant_annotation(source, declaration)?;
+            resolve_root_type(
+                modules,
+                &catalog,
+                root_id(catalog.roots.view(), source, declaration.initializer),
+                values
+            )?;
+        }
+    }
+}
+
+const fn check_module_root(
+    modules: [ParsedModule],
+    catalog: Catalog,
+    id: StaticRootID,
+    values: StaticValues,
+    &suspended: Vector<SuspendedRegion>
+) -> CheckedStaticRoot<TypeRef, Vector<FailureRef>> throw AnalysisError + ConstructionRequest {
+    let source = match catalog.roots.view().sources[id.index].key.site {
+        .Expression(expression) => expression,
+        .Parameter(_, _) | .Binding(_) => {
+            assert(false, "module initializers have expression sites");
+        },
+    };
+    values.inputs.read(.RootType(id), .Require);
+    let expected = match catalog.root_types[id.index] {
+        .Resolved(value_type) => value_type,
+        .Unresolved | .Resolving => throw ConstructionRequest::RootType(id),
+    };
+    try {
+        return check_initializer(
+            {
+                syntax: syntax_view(
+                    modules[source.source].syntax,
+                    modules[source.source].source.bytes
+                ),
+                catalog: tracked_catalog(catalog_view(catalog), values.inputs),
+                module: source.source,
+                lexical: .Module,
+                environment: .Module,
+                values: values,
+                purpose: .Value,
+                expansion: [],
+                enclosing: {
+                    bindings: [],
+                    pending: [],
+                    locals: []
+                },
+            },
+            source.initializer,
+            .Type(.Concrete(expected)),
+            &suspended
+        )?;
+    } catch {
+        CompileError(error) => throw AnalysisError {
+            module: source.source,
+            error: error
+        },
+    }
+}

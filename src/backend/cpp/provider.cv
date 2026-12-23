@@ -1,0 +1,206 @@
+import .api using { cpp_path, layout_includes }
+import .descriptor using { argument_aliases, descriptor }
+import .literal using quote_text;
+import .native using native_provider_namespace;
+import backend.product.artifact using angle_includes;
+import backend.target.plan using { TargetPlanView, function_signature, nominal_boundary }
+import semantic.callable.contracts using function_contract;
+import semantic.callable.provider using provider_contract;
+import semantic.program.boundary using cpp_namespace;
+import semantic.program.model using {
+    CheckedNative,
+    CheckedProgramView,
+    FunctionID,
+    ProviderModule
+}
+import semantic.type.canonical using { CppName, TypeID, integer_info }
+import std::collections using HashSet;
+
+const fn provider_path(module: str) -> String => cpp_path("carven/providers/", module);
+
+// A typed provider publishes nominal layouts even when its operations cannot
+// be registered with the interpreter. Explicit symbols supply their own ABI.
+private const fn publishes_layout(program: CheckedProgramView, id: FunctionID) -> bool {
+    let function = program.functions[id.index];
+    match function.body {
+        .Native(native) => {
+            match native.link {
+                .Symbol => return false,
+                .Provider(_) => {},
+            }
+        },
+        _ => return false,
+    }
+    let contract = function_contract(program.callables, function);
+    if !contract.failures.is_empty() || nominal_boundary(program, contract.result) => return true;
+    for parameter in contract.parameters {
+        if nominal_boundary(program, parameter.value_type) => return true;
+    }
+    return false;
+}
+
+const fn provider_boundaries(program: CheckedProgramView) -> Vector<FunctionID> {
+    var result = Vector<FunctionID>::from_slice(program.cpp_exports);
+    for module in program.cpp_providers {
+        for id in module.declarations {
+            if publishes_layout(program, id) => result.push(id);
+        }
+    }
+    return result;
+}
+
+private const fn symbol_type(program: CheckedProgramView, type: TypeID, result: bool) -> bool =>
+    match program.types[type.index].kind {
+        .Builtin(.String) | .Builtin(.Bool) | .Builtin(.F32) | .Builtin(.F64) | .Builtin(.Char) =>
+            true,
+        .Builtin(.Str) => !result,
+        .Builtin(kind) => !integer_info(kind).name.is_empty(),
+        _ => false,
+    };
+
+private const fn symbol_supported(program: CheckedProgramView, id: FunctionID) -> bool {
+    let function = program.functions[id.index];
+    let definition = program.callables[function.callable.index].definition;
+    if !program.type_forms.parameters[definition.index].is_empty() => return false;
+    match program.declarations[definition.index].scope {
+        .Module => {},
+        _ => return false,
+    }
+    let contract = function_contract(program.callables, function);
+    if contract.asynchronous
+        || !contract.failures.is_empty()
+        || !symbol_type(program, contract.result, true) =>
+        return false;
+    for parameter in contract.parameters {
+        if parameter.stage != .Runtime
+            || parameter.access != .Read
+            || !symbol_type(program, parameter.value_type, false) =>
+            return false;
+    }
+    match function.body {
+        .Native(native) => {
+            if native.target.scope != .Global || native.target.parts.is_empty() => return false;
+            for part in native.target.parts {
+                if !part.arguments.is_empty() => return false;
+            }
+        },
+        _ => return false,
+    }
+    return true;
+}
+
+private const fn symbol_name(target: CppName<TypeID>) -> String {
+    var result = String {};
+    for part in target.parts {
+        if !result.is_empty() => result.append("::");
+        result.append(part.name);
+    }
+    return result;
+}
+
+private const fn exported_symbol(
+    &text: String,
+    target: CppName<TypeID>,
+    contract: str,
+    count: usize
+) {
+    let parts = target.parts;
+    if parts.length() > 1 {
+        text.append("namespace ");
+        for index in 0..parts.length() - 1 {
+            if index != 0 => text.append("::");
+            text.append(parts[index].name);
+        }
+        text.append(" {\n\n");
+    }
+    text.append_format(f"auto ({parts.last().name})(");
+    argument_aliases(&text, f"::{contract}::", count);
+    text.append_format(f") noexcept -> ::{contract}::Result;\n");
+    if parts.length() > 1 => text.append("\n}\n");
+}
+
+private const fn write_provider(
+    &text: String,
+    &bindings: String,
+    &seen: HashSet<usize>,
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    id: FunctionID,
+    visit_symbol: bool
+) {
+    let function = program.functions[id.index];
+    let definition = program.callables[function.callable.index].definition;
+    let identity = native_provider_namespace(program, definition);
+    let count = function_signature(plan, id).parameters.length();
+    let native = match function.body {
+        .Native(native) => native,
+        _ => {
+            assert(false, "provider descriptors describe native declarations");
+        },
+    };
+    let hosted = provider_contract(program, id);
+    let binding: str = match hosted {
+        .Found(provider) => provider.signature,
+        .Missing => "",
+    };
+    descriptor(&text, program, plan, id, &seen, identity, binding, false);
+    match native.link {
+        .Provider(_) => {
+            text.append("auto (invoke)(");
+            argument_aliases(&text, "", count);
+            text.append(") noexcept -> Completion;\n");
+        },
+        .Symbol if visit_symbol => {
+            let target = symbol_name(native.target);
+            text.append("inline constexpr ::std::string_view binding_name = ");
+            quote_text(&text, target);
+            text.append(";\nusing Function = Result (*)(");
+            argument_aliases(&text, "", count);
+            text.append(") noexcept;\n");
+            bindings.append_format(
+                f"    visitor.template operator()<static_cast<::{identity}::Function>(&::{target})>(::{identity}::binding_name);\n"
+            );
+        },
+        .Symbol => {},
+    }
+    text.append("\n}\n");
+    if visit_symbol => exported_symbol(&text, native.target, identity, count);
+}
+
+const fn provider_header(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    module: ProviderModule,
+    inputs: [String],
+    runtime_headers: [String],
+    native: str
+) -> String {
+    var text: String = "// Generated from the module's import(cpp) declarations. Do not edit.\n#pragma once\n#include <carven/runtime/hosting/service.hpp>\n#include <carven/runtime/text/value.hpp>\n#include <carven/runtime/value/outcome.hpp>\n#include <carven/runtime/value/void.hpp>\n#include <array>\n#include <cstddef>\n#include <cstdint>\n#include <string_view>\n#include <tuple>\n";
+    let source_module = program.sources[module.source].module;
+    angle_includes(&text, runtime_headers);
+    text.append(native);
+    layout_includes(&text, source_module, inputs);
+    var seen = HashSet<usize>::new();
+    var bindings = String {};
+    for id in module.declarations {
+        write_provider(
+            &text,
+            &bindings,
+            &seen,
+            program,
+            plan,
+            id,
+            module.visit_symbols && symbol_supported(program, id)
+        );
+    }
+    if !module.visit_symbols => return text;
+    let namespace = cpp_namespace("carven::providers", source_module);
+    text.append_format(f"\nnamespace {namespace} {{\n\n");
+    text.append(
+        "template<typename Visitor> constexpr auto visit_native_bindings(Visitor visitor) noexcept -> void {\n"
+    );
+    if bindings.is_empty() => text.append("    static_cast<void>(visitor);\n");
+    else => text.append(bindings);
+    text.append("}\n\n}\n");
+    return text;
+}

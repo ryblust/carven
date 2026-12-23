@@ -1,0 +1,10 @@
+import .bridge using answer;
+import .generic using choose;
+import .independent using stable;
+import .layout using make_pair;
+import .value using scaled;
+
+private fn main() {
+    let pair = make_pair();
+    println(f"{answer()} {stable()} {pair.left} {scaled()} {choose<i32>(5, 9, true)}");
+}

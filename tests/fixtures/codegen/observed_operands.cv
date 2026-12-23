@@ -1,0 +1,66 @@
+private fn get(items: [i32], i: i32) -> i32 => items[i];
+
+private fn retarget(&slot: ptr<&i32>, replacement: ptr<&i32>) -> i32 {
+    slot = replacement;
+    return 5;
+}
+
+private fn make_values(&order: i32) -> Vector<i32> {
+    order = order * 10 + 1;
+    return [1, 2, 3];
+}
+
+private fn next(&order: i32) -> usize {
+    order = order * 10 + 2;
+    return 7;
+}
+
+private fn total(first: usize, second: usize) -> usize => first + second;
+
+private fn size(value: str) -> usize => value.byte_length();
+
+private fn read_view(value: String) -> usize => size(value.as_str());
+
+private fn extend(&value: String) -> usize {
+    value.append("cd");
+    return value.byte_length();
+}
+
+private fn size_before_append(&value: String) -> usize =>
+    total(value.byte_length(), extend(&value));
+
+private struct Trace {
+    value: i32,
+}
+
+private fn sum_before_change(&trace: Trace) -> i32 => trace.value + (next(&trace.value) as i32);
+
+private fn main(args) {
+    if !args.is_empty() => println(get([2, 4], 2));
+    assert(get([2, 4], 1) == 4);
+    var first = 1i32;
+    var second = 20i32;
+    var slot = addressof(&first);
+    *slot += retarget(&slot, addressof(&second));
+    assert(first == 6 && second == 20);
+    assert(slot != nullptr && *slot == 20);
+
+    var trace = Trace { value: 2 };
+    let sum = sum_before_change(&trace);
+    assert(sum == 9 && trace.value == 22);
+
+    var order = 0;
+    assert(make_values(&order).length() < next(&order), f"unexpected result {next(&order)}");
+    assert(order == 12);
+    order = 0;
+    let count = total(make_values(&order).length(), next(&order));
+    assert(count == 10 && order == 12);
+    order = 0;
+    let selected = make_values(&order)[next(&order) - 6];
+    assert(selected == 2 && order == 12);
+    var text = String::from_str("ab");
+    assert(read_view(text) == 2);
+    assert(size_before_append(&text) == 6);
+    assert(text.as_str() == "abcd");
+    println("observed operands verified");
+}

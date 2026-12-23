@@ -84,7 +84,7 @@ public:
         std::string_view explanation
     ) noexcept -> void {
         if (!active.has_value()) {
-            trap("test operation requires an active test", site);
+            trap("test operation requires an active test. Run this code from a test or use assert for a program invariant", site);
         }
         case_failed = true;
         reporter({
@@ -130,7 +130,7 @@ private:
 // A test operation outside a test traps at its own source position.
 inline auto current_test(SourceSite site) noexcept -> TestContext& {
     if (detail::active_test_context == nullptr) {
-        trap("test operation requires an active test", site);
+        trap("test operation requires an active test. Run this code from a test or use assert for a program invariant", site);
     }
     return *detail::active_test_context;
 }

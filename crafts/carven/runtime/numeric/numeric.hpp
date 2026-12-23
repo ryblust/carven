@@ -1,5 +1,6 @@
 #pragma once
 
+#include <carven/runtime/diagnostics/report.hpp>
 #include <carven/runtime/diagnostics/trap.hpp>
 
 #include <bit>
@@ -33,6 +34,24 @@ concept Integer = std::integral<Type>
     && !std::same_as<std::remove_cv_t<Type>, char16_t>
     && !std::same_as<std::remove_cv_t<Type>, char32_t>;
 
+template<Integer Type>
+constexpr auto integer_min(Type first, Type second) noexcept -> Type {
+    return first < second ? first : second;
+}
+
+template<Integer Type>
+constexpr auto integer_max(Type first, Type second) noexcept -> Type {
+    return first > second ? first : second;
+}
+
+template<Integer Type>
+constexpr auto integer_clamp(Type value, Type low, Type high, SourceSite site) noexcept -> Type {
+    if (low > high) {
+        assertion_failed(site, "assert", "low <= high", "clamp requires low <= high", "");
+    }
+    return value < low ? low : value > high ? high : value;
+}
+
 namespace detail {
 
 template<Integer Type>
@@ -59,6 +78,19 @@ constexpr auto integer_from_bits(UnsignedInteger<Type> bits) noexcept -> Type {
 }
 
 } // namespace detail
+
+template<Integer Type, std::floating_point Real>
+constexpr auto integer_from_float(Real value, SourceSite site) noexcept -> Type {
+    // Half the exclusive upper bound fits every integer type and is an exact power of two.
+    constexpr auto upper = static_cast<Real>(std::numeric_limits<Type>::max() / 2 + 1) * Real {2};
+    constexpr auto lower = static_cast<Real>(std::numeric_limits<Type>::min());
+    // When lower - 1 is not representable, no input lies strictly between it and lower.
+    const bool above = value >= lower || value > lower - Real {1};
+    if (!(above && value < upper)) {
+        trap("floating-point value is outside the integer range", site);
+    }
+    return static_cast<Type>(value);
+}
 
 template<Integer Type>
 constexpr auto integer_negate(Type operand) noexcept -> Type {

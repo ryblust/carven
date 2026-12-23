@@ -1,0 +1,65 @@
+import std::collections using Lookup;
+
+// Accepts `u8` and `char`. Case conversion leaves non-ASCII input unchanged.
+export const fn ascii_unit<T>() -> bool {
+    const if T is char => return true;
+    else if T is u8 => return true;
+    else => return false;
+}
+
+private const fn scalar<T:ascii_unit>(value: T) -> u32 {
+    const if T is char => return value as u32;
+    else if T is u8 => return value as u32;
+    else {
+        assert(false);
+    }
+}
+
+export const fn is_ascii<T:ascii_unit>(value: T) -> bool => scalar(value) < 128;
+
+export const fn is_digit<T:ascii_unit>(value: T) -> bool {
+    let code = scalar(value);
+    return code >= 48 && code <= 57;
+}
+
+export const fn is_alpha<T:ascii_unit>(value: T) -> bool {
+    let code = scalar(value) | 32;
+    return code >= 97 && code <= 122;
+}
+
+export const fn is_alphanumeric<T:ascii_unit>(value: T) -> bool =>
+    is_alpha(value) || is_digit(value);
+
+// Space, tab, LF, vertical tab, form feed and CR.
+export const fn is_whitespace<T:ascii_unit>(value: T) -> bool {
+    let code = scalar(value);
+    return code == 32 || (code >= 9 && code <= 13);
+}
+
+// Accepts both letter cases and returns `.Missing` for anything outside 0–9, A–F and a–f.
+export const fn hex_value<T:ascii_unit>(value: T) -> Lookup<u8> {
+    let code = scalar(value);
+    return match code {
+        48..=57 => .Found((code - 48) as u8),
+        65..=70 => .Found((code - 55) as u8),
+        97..=102 => .Found((code - 87) as u8),
+        _ => .Missing,
+    };
+}
+
+private const fn change_case<T:ascii_unit>(value: T, const first: u32) -> T {
+    let code = scalar(value);
+    if code < first || code >= first + 26 => return value;
+    const if T is char => return char::from_u32_unchecked(code ^ 32);
+    else => return (code ^ 32) as u8;
+}
+
+export const fn to_lower<T:ascii_unit>(value: T) -> T => change_case(value, 65);
+
+export const fn to_upper<T:ascii_unit>(value: T) -> T => change_case(value, 97);
+
+export const fn is_hex_digit<T:ascii_unit>(value: T) -> bool =>
+    match hex_value(value) {
+        .Found(_) => true,
+        .Missing => false,
+    };

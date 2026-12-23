@@ -1,0 +1,97 @@
+import .support using { JSONFailure, capture, require, sha256 }
+import runner.samples using fields;
+import std::fs using { FileError, join, status }
+import std::json using { JSONValue, JSONValueError }
+
+const dependencies: [str] = ["simdjson.h", "simdjson.cpp", "yyjson.h", "yyjson.c"];
+
+private fn build(
+    work: str,
+    name: str,
+    program: str,
+    args: [String],
+    &commands: JSONValue
+) throw JSONFailure + JSONValueError {
+    println(f"Building {name}");
+    capture(program, args, join(work, f"{name}.log"))?;
+    var receipts = JSONValue::array();
+    receipts.push(JSONValue::string(program))?;
+    for arg in args {
+        receipts.push(JSONValue::string(arg))?;
+    }
+    commands.set(name, &&receipts)?;
+}
+
+fn build_libraries(
+    work: str,
+    sources: str,
+    adapter: str,
+    cc: str,
+    cxx: str
+) -> (String, JSONValue) throw JSONFailure + FileError + JSONValueError {
+    var hashes = JSONValue::object();
+    let hash_log = join(work, "sha256.log");
+    for name in dependencies {
+        let input = join(sources, name);
+        require(status(input)? == .File, f"missing pinned library source {input}")?;
+        hashes.set(name, JSONValue::string(sha256(input, hash_log)?))?;
+    }
+
+    let yy = join(work, "yyjson.o");
+    let simd = join(work, "simdjson.o");
+    let binary = join(work, "libraries");
+    var commands = JSONValue::object();
+    build(
+        work,
+        "yyjson",
+        cc,
+        [
+            "-std=c11",
+            "-O3",
+            "-DNDEBUG",
+            "-fno-lto",
+            "-DYYJSON_READER_DEPTH_LIMIT=64",
+            "-DYYJSON_WRITER_DEPTH_LIMIT=64",
+            "-c",
+            join(sources, "yyjson.c"),
+            "-o",
+            yy
+        ],
+        &commands
+    )?;
+    let flags: Vector<String> = [
+        "-std=c++23",
+        "-O3",
+        "-DNDEBUG",
+        "-fno-lto",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-DSIMDJSON_EXCEPTIONS=0"
+    ];
+    var simd_args = flags;
+    simd_args.append(["-c", join(sources, "simdjson.cpp"), "-o", simd]);
+    build(work, "simdjson", cxx, simd_args, &commands)?;
+    var adapter_args = flags;
+    adapter_args.append(
+        ["-Wall", "-Wextra", "-Werror", "-isystem", sources, adapter, yy, simd, "-o", binary]
+    );
+    build(work, "adapters", cxx, adapter_args, &commands)?;
+    let versions = fields(capture(binary, ["versions"], join(work, "versions.log"))?);
+    require(
+        versions.length() == 3
+        && versions[0] == "4.6.4"
+        && (versions[1] == "3328" || versions[1] == "d00" || versions[1] == "000d00"),
+        "unexpected JSON library versions"
+    )?;
+    var pinned = JSONValue::object();
+    pinned.set("simdjson", JSONValue::string("4.6.4"))?;
+    pinned.set("yyjson", JSONValue::string("0.13.0"))?;
+    var receipt = JSONValue::object();
+    receipt.set("versions", &&pinned)?;
+    receipt.set("simdjson_implementation", JSONValue::string(versions[2]))?;
+    receipt.set("source_sha256", &&hashes)?;
+    receipt.set("adapter_sha256", JSONValue::string(sha256(adapter, hash_log)?))?;
+    receipt.set("binary_sha256", JSONValue::string(sha256(binary, hash_log)?))?;
+    receipt.set("commands", &&commands)?;
+    return (binary, receipt);
+}

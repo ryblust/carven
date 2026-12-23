@@ -1,0 +1,137 @@
+import .partition using DefinitionPlan;
+import backend.cpp.api using type_identity;
+import backend.target.layout using { LayoutPlan, no_api_consumer }
+import backend.target.plan using {
+    TargetPlanView,
+    field_spelling,
+    name_spelling,
+    type_ref,
+    type_spelling
+}
+import semantic.program.model using CheckedProgramView;
+import std::collections using HashMap;
+import std::compiler using NominalLayout;
+
+const fn record_layout(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    index: usize
+) -> NominalLayout {
+    let record = program.records[index];
+    if record.kind != .Struct => return {};
+    let declaration = program.declarations[record.declaration.index];
+    let source = match declaration.origin {
+        .Source(origin) => program.sources[origin.source].path,
+        .Provided => String {},
+    };
+    if source.is_empty() => return {};
+
+    // Scalar-only exported layouts also publish inline storage in the native result ABI.
+    var shape = f"inline:{name_spelling(plan, plan.names.records[index])}";
+    for position in 0..record.fields.length() {
+        let field = record.fields[position];
+        match program.types[field.value_type.index].kind {
+            .Builtin(.I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64 | .Usize | .Isize | .F32 | .F64 | .Bool) => {},
+            _ => return {},
+        }
+        shape.append_format(f"|{field.name}={field_spelling(plan, index, position)}");
+        shape.append_format(f":{type_spelling(plan, type_ref(field.value_type))}");
+    }
+    return {
+        identity: type_identity(program, record.declaration),
+        source: source,
+        shape: &&shape,
+        ...
+    };
+}
+
+struct LayoutError {
+    message: String,
+}
+
+const fn select_owners(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    owners: [NominalLayout],
+    &layout: LayoutPlan
+) throw LayoutError {
+    if owners.is_empty() => return;
+    var identities = HashMap<String, usize>::new();
+    for index in 0..owners.length() {
+        let identity = owners[index].identity;
+        let position = index;
+        if !identities.insert(&&identity, &&position) => throw LayoutError {
+            message: f"several archives claim layout for Carven type '{owners[index].identity}'",
+        };
+    }
+    for index in 0..program.records.length() {
+        layout.external_records.push(String {});
+        let identity = type_identity(program, program.records[index].declaration);
+        let owner = identities.find(identity);
+        if owner == nullptr => continue;
+        var required = false;
+        for row in layout.needed_records {
+            if row[index] => required = true;
+        }
+        if !required => continue;
+        let archived = owners[*owner];
+        let current = record_layout(program, plan, index);
+        if archived.header.is_empty()
+            || current.shape.is_empty()
+            || archived.source != current.source
+            || archived.shape != current.shape =>
+            throw LayoutError {
+                message: f"archive owns an incompatible layout for Carven type '{identity}'",
+            };
+        layout.external_records[index] = archived.header;
+        layout.shared_records[index] = true;
+        for source in 0..program.sources.length() {
+            layout.records[source][index] = false;
+        }
+    }
+    for index in 0..program.enums.length() {
+        let identity = type_identity(program, program.enums[index].declaration);
+        if !identities.contains(identity) => continue;
+        for row in layout.needed_enums {
+            if row[index] => throw LayoutError {
+                message: f"archive owns an unsupported layout for Carven type '{identity}'",
+            };
+        }
+    }
+}
+
+// Every definition in a reusable header must have an independently checked identity.
+const fn api_layouts(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    layout: LayoutPlan,
+    definitions: DefinitionPlan,
+    source: usize
+) -> Vector<NominalLayout> {
+    if layout.api_consumers.is_empty() => return [];
+    let consumer = layout.api_consumers[source];
+    if consumer == no_api_consumer => return [];
+    var result: Vector<NominalLayout> = [];
+    for index in definitions.consumers[consumer] {
+        let group = definitions.groups[index];
+        if group.external => continue;
+        var supported = true;
+        for selected in group.enums {
+            if selected => supported = false;
+        }
+        if !supported => continue;
+        var members: Vector<NominalLayout> = [];
+        for row in 0..group.records.length() {
+            if !group.records[row] => continue;
+            var owner = record_layout(program, plan, row);
+            if owner.shape.is_empty() {
+                supported = false;
+                break;
+            }
+            owner.header = group.path;
+            members.push(&&owner);
+        }
+        if supported => result.append(members);
+    }
+    return result;
+}

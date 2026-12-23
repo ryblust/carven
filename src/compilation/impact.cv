@@ -1,0 +1,304 @@
+import .closure using source_closure;
+import .modules using { StoredModule, artifacts_current, values_current }
+import .reuse using { SourceEvidence, digest }
+import backend.product.artifact using ArtifactRole;
+import backend.product.requirements using ModuleRequirements;
+import frontend.parsing.tree using { Expression, Function }
+import project.model using { Compilation, ParsedModule }
+import semantic.body.result using needs_result_inference;
+import semantic.product.archive.model using InterfaceReuse;
+import std::collections using { ByteDigest, HashMap, HashSet }
+
+private const fn ordinary(function: Function, expressions: [Expression]) -> bool {
+    if function.constant
+        || function.role != .Named
+        || function.cpp_export
+        || !function.generic_parameters.is_empty()
+        || needs_result_inference(function, expressions) =>
+        return false;
+    for parameter in function.parameters {
+        if parameter.stage == .Static => return false;
+    }
+    return match (function.owner, function.body) {
+        (.Module, .Source(_)) => true,
+        _ => false,
+    };
+}
+
+private const fn frame(&state: ByteDigest, bytes: [u8]) {
+    state.update(f"{bytes.length()}:".bytes);
+    state.update(bytes);
+}
+
+// Omit only ordinary function bodies. Keep the declaration, surrounding
+// source, module identity and resolved path in the comparison.
+private const fn surface(modules: [ParsedModule]) -> String {
+    var state = ByteDigest::new();
+    for module in modules {
+        frame(&state, module.name.bytes);
+        frame(&state, module.source.path.bytes);
+        var source = ByteDigest::new();
+        let bytes: [u8] = module.source.bytes;
+        var start = 0usize;
+        for function in module.syntax.functions {
+            if !ordinary(function, module.syntax.expressions) => continue;
+            let end = function.signature_span.end as usize;
+            if (function.span.start as usize) < start
+                || end < function.span.start as usize
+                || end > function.span.end as usize
+                || function.span.end as usize > bytes.length() =>
+                continue;
+            frame(&source, bytes.slice(start, end));
+            start = function.span.end as usize;
+        }
+        frame(&source, bytes.slice(start, bytes.length()));
+        let (first, second) = source.value();
+        state.update(f"{first:016x}{second:016x}".bytes);
+    }
+    let (first, second) = state.value();
+    return f"{first:016x}{second:016x}";
+}
+
+private struct ArtifactReader {
+    source: usize,
+    header: String,
+}
+
+private const fn index_reads(
+    &by_path: HashMap<String, Vector<usize>>,
+    paths: [String],
+    reader: usize
+) {
+    for path in paths {
+        let found = by_path.find_mut(path);
+        if found != nullptr {
+            (*found).push(reader);
+        } else {
+            let key = path;
+            let readers: Vector<usize> = [reader];
+            by_path.insert(&&key, &&readers);
+        }
+    }
+}
+
+class ModuleImpact {
+    sources: Vector<SourceEvidence>,
+    prior: Vector<usize>,
+    indices: HashMap<String, usize>,
+    unchanged: Vector<bool>,
+    closed_sources: Vector<bool>,
+    selected: Vector<bool>,
+    surface_identity: String,
+    topology_identity: String,
+
+    const fn scan(
+        project: Compilation,
+        previous: [StoredModule],
+        prior_topology: str
+    ) -> ModuleImpact {
+        let modules: [ParsedModule] = project.modules;
+        var old_indices = HashMap<String, usize>::with_capacity(previous.length());
+        for index in 0..previous.length() {
+            if previous[index].owner == "@support" => continue;
+            let name = previous[index].owner;
+            let slot = index;
+            old_indices.insert(&&name, &&slot);
+        }
+        var result = ModuleImpact {
+            sources: [],
+            prior: [],
+            indices: HashMap<String, usize>::with_capacity(modules.length()),
+            unchanged: [],
+            selected: [],
+            surface_identity: surface(modules),
+            ...
+        };
+        for module in modules {
+            let index = result.sources.length();
+            let stamp = digest(module.source.bytes);
+            let found = old_indices.find(module.name);
+            let old = if found != nullptr { *found } else { previous.length() };
+            result.unchanged.push(
+                old < previous.length()
+                && previous[old].source_path == module.source.path
+                && previous[old].source_digest == stamp
+            );
+            result.prior.push(old);
+            result.selected.push(previous.is_empty());
+            result.sources.push({
+                name: module.name,
+                path: module.source.path,
+                digest: &&stamp
+            });
+            let name = module.name;
+            let slot = index;
+            result.indices.insert(&&name, &&slot);
+        }
+        let closure = source_closure(project, result.indices, result.unchanged, prior_topology);
+        result.topology_identity = closure.topology;
+        result.closed_sources = closure.closed_sources;
+        return result;
+    }
+
+    const fn source(self, name: str) -> usize {
+        let found = self.indices.find(name);
+        return if found != nullptr { *found } else { self.sources.length() };
+    }
+
+    const fn snapshot(self) -> [SourceEvidence] => self.sources;
+    const fn surface_stamp(self) -> str => self.surface_identity.as_str();
+    const fn topology_stamp(self) -> str => self.topology_identity.as_str();
+
+    const fn interfaces(self, enabled: bool, prior_surface: str) -> InterfaceReuse => {
+        enabled: enabled,
+        same_surface: enabled && self.surface_identity == prior_surface,
+        unchanged: self.unchanged,
+        closed_sources: self.closed_sources,
+    };
+
+    private const fn changed_outputs(
+        self,
+        previous: [StoredModule],
+        requirements: [String]
+    ) -> HashSet<String> {
+        var outputs = HashSet<String>::new();
+        for module in previous {
+            // The shared forward-declaration unit follows native dependency
+            // tracking. It is emitted on every product publication.
+            if module.owner == "@support" => continue;
+            let index = self.source(module.owner);
+            if index < requirements.length() && requirements[index] == module.interface_stamp =>
+                continue;
+            for stored in module.artifacts {
+                let path = stored.artifact.path;
+                outputs.insert(&&path);
+            }
+        }
+        return outputs;
+    }
+
+    private const fn affected_readers(
+        self,
+        previous: [StoredModule],
+        requirements: [String]
+    ) -> Vector<bool> {
+        var affected: Vector<bool> = [];
+        for _ in self.sources {
+            affected.push(false);
+        }
+        var changed = self.changed_outputs(previous, requirements);
+        if changed.values().is_empty() => return affected;
+        var by_path = HashMap<String, Vector<usize>>::new();
+        var readers: Vector<ArtifactReader> = [];
+        for module in previous {
+            let source = self.source(module.owner);
+            if source >= affected.length() => continue;
+            for stored in module.artifacts {
+                let artifact = addressof(stored.artifact);
+                let index = readers.length();
+                index_reads(&by_path, artifact->inputs, index);
+                index_reads(&by_path, artifact->dependencies, index);
+                readers.push({
+                    source: source,
+                    header: if artifact->role == .GeneratedHeader { artifact->path } else {
+                        String {}
+                    },
+                });
+            }
+        }
+        var pending = Vector<String>::from_slice(changed.values());
+        while !pending.is_empty() {
+            let path = pending.pop();
+            let found = by_path.find(path);
+            if found == nullptr => continue;
+            for index in *found {
+                let reader = readers[index];
+                affected[reader.source] = true;
+                // A regenerated header may cover a different set of inputs.
+                // Its actual readers must replan even when their contracts agree.
+                if !reader.header.is_empty() {
+                    let key = reader.header;
+                    if changed.insert(&&key) => pending.push(reader.header);
+                }
+            }
+        }
+        return affected;
+    }
+
+    const fn select(
+        &self,
+        previous: [StoredModule],
+        eligible: [bool],
+        requirements: ModuleRequirements,
+        directory: str
+    ) -> Vector<usize> {
+        let affected = self.affected_readers(previous, requirements.interfaces);
+        var pending: Vector<usize> = [];
+        for index in 0..self.sources.length() {
+            if self.unchanged[index] && eligible[index] {
+                let old = addressof(previous[self.prior[index]]);
+                if old->requirements == requirements.modules[index]
+                    && !affected[index]
+                    && values_current(*old, requirements.values)
+                    && artifacts_current(*old, directory) =>
+                    continue;
+            }
+            self.selected[index] = true;
+            pending.push(index);
+        }
+        return pending;
+    }
+
+    const fn advance(
+        &self,
+        previous: [StoredModule],
+        before: [String],
+        current: ModuleRequirements
+    ) -> Vector<usize> {
+        var moved = false;
+        for index in 0..current.modules.length() {
+            if current.modules[index] != before[index] => moved = true;
+        }
+        if !moved => return [];
+        let affected = self.affected_readers(previous, current.interfaces);
+        var pending: Vector<usize> = [];
+        for index in 0..self.sources.length() {
+            if self.selected[index] {
+                if current.modules[index] != before[index] => pending.push(index);
+                continue;
+            }
+            let old = addressof(previous[self.prior[index]]);
+            if old->requirements == current.modules[index]
+                && !affected[index]
+                && values_current(*old, current.values) =>
+                continue;
+            self.selected[index] = true;
+            pending.push(index);
+        }
+        return pending;
+    }
+
+    const fn require_owner(&self, owner: usize, &pending: Vector<usize>) {
+        if self.selected[owner] => return;
+        self.selected[owner] = true;
+        pending.push(owner);
+    }
+
+    const fn is_selected(self, owner: usize) -> bool => self.selected[owner];
+
+    const fn generation_roots(self) -> Vector<usize> {
+        var sources: Vector<usize> = [];
+        for index in 0..self.sources.length() {
+            if self.selected[index] => sources.push(index);
+        }
+        return sources;
+    }
+
+    const fn retained(self, previous: [StoredModule]) -> Vector<StoredModule> {
+        var modules: Vector<StoredModule> = [];
+        for index in 0..self.sources.length() {
+            if !self.selected[index] => modules.push(previous[self.prior[index]]);
+        }
+        return modules;
+    }
+}

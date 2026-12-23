@@ -1,0 +1,315 @@
+import .admit using SourceBodyView;
+import .delivery using self_contained_transfer;
+import .prepare using scalar_snapshot;
+import .uses using { UseSite, value_consumers }
+import semantic.body.operand using OperandView;
+import semantic.program.model using {
+    CheckedExpression,
+    CheckedFor,
+    CheckedOptionalValue,
+    CheckedProgramView,
+    CheckedRegion,
+    CheckedStatement,
+    ValueID,
+    root_return_binding,
+}
+import semantic.type.canonical using TypeID;
+
+enum CollectionPlan {
+    Ordinary,
+    Owned(usize, usize),
+    Bounded(usize, TypeID, usize),
+    Fixed(usize, TypeID, usize, usize),
+}
+
+private const fn empty_vector(value: CheckedExpression<TypeID, Vector<TypeID>>) -> bool =>
+    match value.kind {
+        .VectorLiteral(elements) => elements.is_empty(),
+        .Intrinsic(.VectorNew, arguments) => arguments.is_empty(),
+        _ => false,
+    };
+
+private const fn operand_uses(
+    program: CheckedProgramView,
+    body: SourceBodyView
+) -> Vector<UseSite> {
+    var locals = Vector<UseSite>::with_capacity(body.bindings.length());
+    for _ in body.bindings {
+        locals.push(.Unused);
+    }
+    return value_consumers(program, body, &locals);
+}
+
+// The new binding cannot have escaped before this loop. Only the input
+// and the element producer can observe it before the last successful push.
+private const fn independent(
+    program: CheckedProgramView,
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    id: ValueID,
+    local: usize,
+    &budget: usize
+) -> bool {
+    if budget == 0 => return false;
+    budget -= 1;
+    let value = addressof(expressions[id.index]);
+    if !value->temporary_backings.is_empty() => return false;
+    match value->kind {
+        .Local(binding) => return binding != local,
+        .Cpp(_) | .Control(_) | .Report(_) | .Child(_) => return false,
+        // OperandView omits the conditional operand.
+        .Binary(.And | .Or, _, right) => {
+            if !independent(program, expressions, right, local, &budget) => return false;
+        },
+        _ => {},
+    }
+    let inputs = OperandView<TypeID>::of(
+        value->kind,
+        .Absent,
+        program.callables,
+        program.functions,
+        .Value
+    );
+    for i in 0..inputs.length() {
+        if !independent(program, expressions, inputs.at(i).value, local, &budget) => return false;
+    }
+    return true;
+}
+
+// Only the construction interval matters. Later reads, transfers and further
+// growth see precisely the capacity produced by ordinary single pushes.
+const fn loop_reservation(
+    program: CheckedProgramView,
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    prefix: [CheckedStatement],
+    form: CheckedFor,
+    iteration: CheckedRegion
+) -> CheckedOptionalValue {
+    if prefix.is_empty()
+        || iteration.statements.length() != 1
+        || iteration.exits.returned
+        || iteration.exits.broken
+        || iteration.exits.continued =>
+        return .Absent;
+    var call = ValueID {};
+    match (iteration.statements[0].kind, iteration.result) {
+        (.Expression(id), .Absent) => { call = id; },
+        _ => return .Absent,
+    }
+    var receiver = ValueID {};
+    var item = ValueID {};
+    match expressions[call.index].kind {
+        .Intrinsic(.VectorPush, arguments) => {
+            receiver = arguments[0];
+            item = arguments[1];
+        },
+        _ => return .Absent,
+    }
+    var owner = 0usize;
+    match expressions[receiver.index].kind {
+        .Local(local) => { owner = local; },
+        _ => return .Absent,
+    }
+    var i = prefix.length();
+    while i > 0 {
+        i -= 1;
+        match prefix[i].kind {
+            .Bind(target, value) if target.holder == owner => {
+                if !empty_vector(expressions[value.index]) => return .Absent;
+                break;
+            },
+            .Bind(_, value) if i > 0 => {
+                match (
+                    expressions[value.index].kind,
+                    program.types[expressions[value.index].value_type.index].kind
+                ) {
+                    (.Local(_), .Slice(_)) => {},
+                    _ => return .Absent,
+                }
+            },
+            _ => return .Absent,
+        }
+    }
+    match program.types[expressions[receiver.index].value_type.index].kind {
+        .Vector(element) if self_contained_transfer(program, element) => {},
+        _ => return .Absent,
+    }
+    let source = addressof(expressions[form.iterable.index]);
+    match program.types[source->value_type.index].kind {
+        .Slice(_) | .Array(_, _) | .Vector(_) => {},
+        .Range(index) => {
+            // A zero-based half-open usize range already carries the exact count.
+            match (program.types[index.index].kind, source->kind) {
+                (.Builtin(.Usize), .Range(first, _, false)) if !iteration.exits.failed => {
+                    match expressions[first.index].kind {
+                        .Integer(0) => {},
+                        _ => return .Absent,
+                    }
+                },
+                _ => return .Absent,
+            }
+        },
+        _ => return .Absent,
+    }
+    var budget = 64usize;
+    return if independent(program, expressions, form.iterable, owner, &budget)
+        && independent(program, expressions, item, owner, &budget)
+    {
+        .Present(receiver)
+    } else { .Absent };
+}
+
+// Only a scalar snapshot may move across a neighbouring push when collecting
+// the initializer of an exact array. Other inputs keep their original site.
+private const fixed_limit = 32usize;
+
+private const fn fixed_element(body: SourceBodyView, id: ValueID, element: TypeID) -> bool {
+    let value = addressof(body.expressions[id.index]);
+    return value->value_type.index == element.index
+        && match value->kind {
+            .Local(_) | .Integer(_) | .Boolean(_) | .Character(_) => true,
+            _ => false,
+        };
+}
+
+// A statement in an acyclic body runs at most once. Counting both arms
+// overestimates the bound, but never makes an unexecuted element readable.
+private const fn local_storage(
+    program: CheckedProgramView,
+    body: SourceBodyView,
+    first: usize,
+    local: usize,
+    element: TypeID,
+    initial: ValueID
+) -> CollectionPlan {
+    var literal = 0usize;
+    match body.expressions[initial.index].kind {
+        .VectorLiteral(values) => {
+            if values.length() > fixed_limit => return .Ordinary;
+            for value in values {
+                if !fixed_element(body, value, element) => return .Ordinary;
+            }
+            literal = values.length();
+        },
+        .Intrinsic(.VectorNew, _) => {},
+        .Intrinsic(.VectorWithCapacity, args) => {
+            match body.expressions[args[0].index].kind {
+                .Integer(n) if n <= (fixed_limit as u64) => {},
+                _ => return .Ordinary,
+            }
+        },
+        _ => return .Ordinary,
+    }
+    for region in body.regions {
+        for statement in region.statements {
+            match statement.kind {
+                .While(_, _, _)
+                    | .For(_)
+                    | .ExpandedLoop(_)
+                    | .RestoreOwner(_, _)
+                    | .Assign(_, _, _) =>
+                    return .Ordinary,
+                _ => {},
+            }
+        }
+    }
+
+    let returned = root_return_binding(
+        body.expressions,
+        body.regions[body.region.index]
+    ) == local + 1;
+    let uses = operand_uses(program, body);
+    var count = literal;
+    var end = first;
+    var reads = false;
+    var exact = body.regions.length() == 1;
+    var sliced = false;
+    for index in 0..body.expressions.length() {
+        match body.expressions[index].kind {
+            .Local(binding) if binding == local => {},
+            .Take(_) if scalar_snapshot(program.types, body.expressions[index].value_type)
+                || (returned && index + 1 == body.expressions.length()) =>
+                continue,
+            .Local(_)
+                | .Integer(_)
+                | .Boolean(_)
+                | .Character(_)
+                | .Binary(_, _, _)
+                | .Unary(_, _)
+                | .VectorLiteral(_)
+                | .Index(_, _)
+                | .Control(_)
+                | .Intrinsic(.VectorNew | .VectorWithCapacity
+                    | .VectorPush | .SequenceIsEmpty | .SequenceLength | .SequenceSlice, _) =>
+                continue,
+            _ => return .Ordinary,
+        }
+        var parent = ValueID {};
+        match uses[index] {
+            .Operand(id) => { parent = id; },
+            _ => return .Ordinary,
+        }
+        match body.expressions[parent.index].kind {
+            .Intrinsic(.VectorPush, args) if args[0].index == index => {
+                if literal != 0 || count == fixed_limit => return .Ordinary;
+                count += 1;
+                match uses[parent.index] {
+                    .Statement(region, step) if step < body.regions[region].statements.length() => {
+                        match body.regions[region].statements[step].kind {
+                            .Expression(call) if call.index == parent.index => {},
+                            _ => return .Ordinary,
+                        }
+                        if region != body.region.index
+                            || step <= first
+                            || !fixed_element(body, args[1], element) =>
+                            exact = false;
+                        if step > end => end = step;
+                    },
+                    _ => return .Ordinary,
+                }
+            },
+            .Index(base, _) if base.index == index => { reads = true; },
+            .Intrinsic(.SequenceIsEmpty | .SequenceLength, _) => { reads = true; },
+            .Intrinsic(.SequenceSlice, _) => {
+                sliced = true;
+                reads = true;
+            },
+            .Take(_) if returned && parent.index + 1 == body.expressions.length() => {},
+            _ => return .Ordinary,
+        }
+    }
+    if count == 0 => return .Ordinary;
+    exact = exact && (literal != 0 || end == first + count);
+    if returned {
+        // Preallocate the normal growth capacity, never the exact length,
+        // since the receiving caller can observe it.
+        if exact && count > 1 && empty_vector(body.expressions[initial.index]) =>
+            return .Owned(local, count);
+        return .Ordinary;
+    }
+    if !reads => return .Ordinary;
+    if exact => return .Fixed(local, element, first, count);
+    if sliced || literal != 0 => return .Ordinary;
+    return .Bounded(local, element, count);
+}
+
+const fn collection_plan(program: CheckedProgramView, body: SourceBodyView) -> CollectionPlan {
+    let statements: [CheckedStatement] = body.regions[body.region.index].statements;
+    if statements.length() < 2 => return .Ordinary;
+    for index in 0..statements.length() {
+        match statements[index].kind {
+            .Bind(target, value) => {
+                let type = body.bindings[target.holder].value_type;
+                match (program.types[type.index].kind, body.patterns[target.pattern.index].kind) {
+                    (.Vector(item), .Binding(local)) if local == target.holder
+                        && scalar_snapshot(program.types, item) => {
+                        // One candidate per frame bounds automatic storage and analysis cost.
+                        return local_storage(program, body, index, local, item, value);
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    return .Ordinary;
+}

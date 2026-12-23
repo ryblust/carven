@@ -1,0 +1,103 @@
+import std::async using yield_once;
+
+struct LoopFailure {}
+
+private const fn append(&trace: i32, digit: i32) {
+    trace = trace * 10 + digit;
+}
+
+private const fn initialize(&trace: i32) -> i32 {
+    append(&trace, 1);
+    return 0;
+}
+
+private const fn condition(index: i32, &trace: i32) -> bool {
+    append(&trace, 2);
+    return index < 3;
+}
+
+private const fn counted() -> i32 {
+    var trace = 0;
+    let index = 5;
+    for var index = initialize(&trace); condition(index, &trace); ++index, append(&trace, 4) {
+        append(&trace, 3);
+        if index == 0 => continue;
+        break;
+    }
+    assert(index == 5);
+    return trace;
+}
+
+private const fn exits(&trace: i32) -> i32 {
+    for append(&trace, 1); true; append(&trace, 3) {
+        append(&trace, 2);
+        return 42;
+    }
+    return 0;
+}
+
+private fn effect(&trace: i32, digit: i32, fails: bool) throw LoopFailure {
+    append(&trace, digit);
+    if fails => throw LoopFailure {};
+}
+
+private fn ready(&trace: i32, fails: bool) -> bool throw LoopFailure {
+    effect(&trace, 2, fails)?;
+    return true;
+}
+
+private fn path(initializer: bool, condition: bool) -> i32 {
+    var trace = 0;
+    try {
+        for effect(&trace, 1, initializer)?; ready(&trace, condition)?; effect(&trace, 4, true)? {
+            append(&trace, 3);
+            continue;
+        }
+    } catch {
+        LoopFailure(_) => append(&trace, 5),
+    }
+    return trace;
+}
+
+private fn borrowed() -> i32 {
+    var index: usize = 0;
+    var values = [7, 8];
+    for let size = values.length(); index < size; ++index {
+        for &value in values {
+            ++value;
+            continue;
+        }
+    }
+    for index = 2; index > 0; {
+        --index;
+    }
+    return values[0] * 10 + values[1];
+}
+
+private async fn step(&count: i32) {
+    await yield_once();
+    ++count;
+}
+
+private async fn asynchronous() -> i32 {
+    var count = 0;
+    for ; count < 2; await step(&count) {
+        continue;
+    }
+    return count;
+}
+
+const folded = counted();
+
+private async fn main() {
+    assert(folded == 123423);
+    assert(counted() == folded);
+    var trace = 0;
+    assert(exits(&trace) == 42 && trace == 12);
+    assert(path(true, false) == 15);
+    assert(path(false, true) == 125);
+    assert(path(false, false) == 12345);
+    assert(borrowed() == 100);
+    assert(await asynchronous() == 2);
+    println("three-clause loops verified");
+}

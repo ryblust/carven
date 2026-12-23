@@ -1,0 +1,76 @@
+import std::core using NumberParseError;
+import std::io.terminal using { columns, stderr_is_terminal, stderr_supports_ansi }
+import std::process using { ProcessError, environment }
+import <carven/std/process/current.hpp> using carven::standard::process;
+
+private const fn width(measured: usize) -> usize => if measured == 0 { 80usize } else { measured };
+
+const fn stdout_width() -> usize => width(columns(.Stdout));
+
+const fn stderr_width() -> usize => width(columns(.Stderr));
+
+struct Terminal {
+    columns: usize,
+    color: bool,
+    wrap: bool,
+}
+
+private const fn interactive() -> bool =>
+    try {
+        !(process::environment_set("CI") as bool) && environment("TERM")? != "dumb"
+    } catch {
+        ProcessError(_) => false,
+    };
+
+// A build captures child stderr in a file. Only the direct child can use
+// the physical sink of the process that will replay these diagnostics.
+const fn diagnostic_terminal() -> Terminal {
+    var measured = columns(.Stderr);
+    var ansi = stderr_supports_ansi();
+    try {
+        if !stderr_is_terminal() {
+            let owner = environment("CARVEN_DIAGNOSTIC_PARENT")?;
+            if !owner.is_empty() && owner == f"{process::parent_process_id() as u32}" {
+                measured = usize::parse(environment("CARVEN_DIAGNOSTIC_COLUMNS")?)?;
+                ansi = environment("CARVEN_DIAGNOSTIC_ANSI")? == "1";
+            }
+        }
+        let human = (measured != 0 || ansi) && interactive();
+        return {
+            columns: width(measured),
+            wrap: measured != 0 && human,
+            color: ansi && human && environment("NO_COLOR")?.is_empty(),
+        };
+    } catch {
+        ProcessError(_) | NumberParseError(_) => return {
+            columns: width(measured),
+            ...
+        },
+    }
+}
+
+const fn label(text: str, color: str, styled: bool) -> String =>
+    if styled { f"\u{1b}[{color}m{text}\u{1b}[0m" } else { text };
+
+private const fn single_line(path: str) -> bool {
+    for byte in path.bytes {
+        if byte < 0x20 || byte == 0x7f => return false;
+    }
+    return true;
+}
+
+// Loading owns stderr only until the script can start printing.
+const fn loading(path: str) -> bool {
+    if !stderr_is_terminal() || !interactive() => return false;
+    let title = label("Loading", "1;36", diagnostic_terminal().color);
+    let line = f"     {title}  {path}";
+    // A hard interrupt can skip cleanup. Leave the cursor on a fresh line.
+    eprintln(line);
+    return stderr_supports_ansi()
+        && columns(.Stderr) > 14 + path.byte_length()
+        && single_line(path);
+}
+
+const fn clear_loading(active: bool) {
+    if active => eprint("\u{1b}[1F\u{1b}[2K");
+}

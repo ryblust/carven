@@ -1,0 +1,2889 @@
+import .application using emit_call;
+import .binary using { ConditionObservation, observed_comparison, write_observation_sources }
+import .binding using { binding_attribute, product_bindings, selection_targets, write_bindings, }
+import .context using { BodyView, has_transport, needs_statements }
+import .delivery using { check_transport, materialize, return_prepared, return_with_children }
+import .exits using { ScopeExits, accepts_box }
+import .leaf using { LeafCapture, leaf_result, select_leaf }
+import .literal using { quote_text, text_view }
+import .metadata using { direct_ordinal, metadata_access, metadata_fields, metadata_lookup }
+import .output using BodyOutput;
+import .pattern using {
+    PatternView,
+    ProjectionRoot,
+    needs_condition,
+    open_match_branch,
+    write_condition,
+    write_match_state,
+    write_prepared_condition,
+    write_prepared_tag,
+    write_range_condition,
+}
+import .render using render_trap;
+import .spelling using {
+    binary_symbol,
+    carrier_type,
+    indent,
+    index_owns_elements,
+    integer_operation,
+    is_integer,
+    is_void,
+    list_element,
+    numbered,
+    owned_type,
+    return_keyword,
+    stage_break,
+    type_name,
+}
+import .value using { ValueEmitter, simd_runtime_input, write_snapshot }
+import backend.lowering.admit using source_view;
+import backend.lowering.call using enum_index;
+import backend.lowering.collection using loop_reservation;
+import backend.lowering.composition using batch_inputs;
+import backend.lowering.delivery using {
+    IterationElement,
+    ReturnPlan,
+    SourceReturn,
+    direct_branch_result,
+    direct_result,
+    inline_return_operand,
+    iteration_element,
+    iteration_input,
+    plan_return,
+    root_source_return,
+    scalar_data,
+    self_contained_transfer,
+    snapshot_data,
+    terminal_result,
+    trivial_discard_binding,
+    trivial_discard_result,
+}
+import backend.lowering.initialization using MaterializedValue;
+import backend.lowering.leaf using { BuiltinWait, await_operation, builtin_wait }
+import backend.lowering.operand using { immediate_literal, record_evaluation }
+import backend.lowering.pattern using {
+    MatchProjection,
+    PatternBinding,
+    has_selected_binding,
+    pattern_needs_preparation,
+    pattern_plan,
+}
+import backend.lowering.prepare using arguments_at;
+import backend.lowering.stored using stored_awaits;
+import backend.product.artifact using {
+    diagnostic_observe_header,
+    diagnostic_report_header,
+    execution_child_header,
+    testing_header,
+}
+import backend.target.plan using { TargetCarrier, TargetPlanView, name_spelling }
+import semantic.body.operand using {
+    OperandView,
+    closed_cpp_operands,
+    iteration_use,
+    match_subject_use
+}
+import semantic.program.model using {
+    CheckedBody,
+    CheckedIfBranch,
+    CheckedMatchArm,
+    CheckedOptionalRegion,
+    CheckedOptionalValue,
+    CheckedPatternID,
+    CheckedProgramView,
+    CheckedReport,
+    CheckedStatement,
+    CheckedTry,
+    FunctionID,
+    ControlID,
+    OperandUse,
+    RegionID,
+    ValueID,
+    terminal_assertion,
+}
+import semantic.type.canonical using {
+    AssignmentOperation,
+    BinaryOperation,
+    Intrinsic,
+    TypeID,
+    assignment_binary,
+    factory_operation,
+    is_comparison,
+    simd_contract,
+}
+import semantic.type.contents using { can_store_inline, has }
+import source.text using { Span, span_text }
+import std::collections using { HashMap, Lookup }
+
+private const fn declare_explanation(&text: String, details: ConditionObservation, depth: usize) {
+    indent(&text, depth);
+    text.append_format(f"::carven::runtime::DisplayWriter cv_explanation{details.writer};\n");
+}
+
+private enum RegionDestination {
+    Statement,
+    Result(str, TypeID),
+    Return,
+}
+
+private enum BranchJoin {
+    Match(usize),
+    Protected(usize),
+}
+
+// Source scopes own temporary materialization, local delivery, and nonlocal exits.
+class BodyEmitter {
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    next_temporary: usize,
+    values: ValueEmitter,
+    source_return: SourceReturn,
+    stored_awaits: Vector<CheckedOptionalValue>,
+    captures: HashMap<usize, LeafCapture>,
+    exits: ScopeExits,
+
+    const fn new(program: CheckedProgramView, plan: TargetPlanView) -> BodyEmitter => {
+        program: program,
+        plan: plan,
+        values: ValueEmitter::new(program, plan),
+        captures: HashMap<usize, LeafCapture>::new(),
+        exits: ScopeExits::new(),
+        ...
+    };
+
+    private const fn report(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        report: CheckedReport,
+        depth: usize
+    ) -> void {
+        let saved = self.values.checkpoint();
+        if report.kind == .Assert {
+            output.dependencies.runtime(diagnostic_report_header);
+        } else {
+            output.dependencies.runtime(testing_header);
+            indent(&output.text, depth);
+            output.text.append("(void)::carven::runtime::current_test(");
+            self.values.write_site(&output.text, context.source, report.operation);
+            output.text.append(");\n");
+        }
+        var observation: Lookup<ConditionObservation> = .Missing;
+        match report.condition {
+            .Present(value) if !terminal_assertion(report, context.expressions) => {
+                match (report.operands, context.expressions[value.index].kind) {
+                    (.Sources(left, right), .Binary(operation, first, second)) => {
+                        let details = ConditionObservation {
+                            writer: self.fresh(),
+                            left: span_text(report.condition_source.bytes, left),
+                            right: span_text(report.condition_source.bytes, right),
+                        };
+                        output.dependencies.runtime(diagnostic_observe_header);
+                        observation = .Found(details);
+                        if operation == .And || operation == .Or {
+                            let storage = self.prepare_logical(
+                                &output,
+                                context,
+                                (operation, first, second),
+                                depth,
+                                observation
+                            );
+                            self.values.record(value, storage);
+                        } else {
+                            if needs_statements(context, value)
+                                && !self.prepare_children(&output, context, value, depth, .Value)
+                            {
+                                self.values.restore(saved);
+                                return;
+                            }
+                            let temporary = self.fresh();
+                            declare_explanation(&output.text, details, depth);
+                            indent(&output.text, depth);
+                            observed_comparison(
+                                self.values,
+                                self.program,
+                                &output,
+                                context,
+                                operation,
+                                first,
+                                second,
+                                details,
+                                temporary,
+                                depth,
+                                context.native_sites || self.plan.fragment_contexts[context.source]
+                            );
+                            self.values.record(value, .Owned(temporary));
+                        }
+                    },
+                    _ => self.prepare(&output, context, value, depth, .Value),
+                }
+                if !context.expressions[value.index].exits.normal {
+                    self.values.restore(saved);
+                    return;
+                }
+                indent(&output.text, depth);
+                output.text.append("if (!(");
+                self.values.snapshot(&output, context, value);
+                output.text.append(")) {\n");
+            },
+            _ => {
+                indent(&output.text, depth);
+                output.text.append("{\n");
+            },
+        }
+        let normal = match report.message {
+            .Present(value) =>
+                immediate_literal(self.program.types, context.expressions[value.index])
+                || self.prepare_operand(&output, context, value, depth + 1, .Read),
+            .Absent => true,
+        };
+        if normal {
+            indent(&output.text, depth + 1);
+            output.text.append(
+                if report.kind == .Assert {
+                    "::carven::runtime::assertion_failed("
+                } else {
+                    "::carven::runtime::report_test_failure("
+                }
+            );
+            let arguments = depth + 2;
+            list_element(&output.text, arguments, 0);
+            self.values.write_site(&output.text, context.source, report.operation);
+            list_element(&output.text, arguments, 1);
+            quote_text(
+                &output.text,
+                match report.kind {
+                    .Assert => "assert",
+                    .Check => "check",
+                    .Require => "require",
+                    .Fail => "fail"
+                }
+            );
+            list_element(&output.text, arguments, 2);
+            if report.condition_source.is_empty() => output.text.append("::std::nullopt");
+            else => text_view(&output.text, report.condition_source);
+            list_element(&output.text, arguments, 3);
+            match report.message {
+                .Present(value) => self.values.text_operand(&output, context, value),
+                .Absent => output.text.append("::std::nullopt"),
+            }
+            list_element(&output.text, arguments, 4);
+            match observation {
+                .Found(details) =>
+                    output.text.append_format(f"cv_explanation{details.writer}.result()"),
+                .Missing => output.text.append("\"\""),
+            }
+            stage_break(&output.text, depth + 1);
+            output.text.append(");\n");
+            if report.kind == .Require || report.kind == .Fail =>
+                self.exits.stopped(&output.text, context.asynchronous, context.exit, depth + 1);
+        }
+        indent(&output.text, depth);
+        output.text.append("}\n");
+        self.values.restore(saved);
+    }
+
+    private const fn fresh(&self) -> usize {
+        let id = self.next_temporary;
+        self.next_temporary += 1;
+        return id;
+    }
+
+    private const fn pattern_view(self, context: BodyView) -> PatternView => {
+        plan: self.plan,
+        types: self.program.types,
+        enums: self.program.enums,
+        patterns: context.patterns,
+    };
+
+    private const fn pattern_bound(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        value: ValueID,
+        temporary: usize,
+        depth: usize
+    ) -> bool {
+        self.evaluate(&output, context, value, depth);
+        if !context.expressions[value.index].exits.normal => return false;
+        indent(&output.text, depth);
+        numbered(&output.text, "const auto cv_bound", temporary, " = ");
+        self.values.deliver(&output, context, value, .Value);
+        output.text.append(";\n");
+        return true;
+    }
+
+    private const fn prepare_range(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        lower: CheckedOptionalValue,
+        upper: CheckedOptionalValue,
+        inclusive: bool,
+        path: [MatchProjection],
+        result: usize,
+        depth: usize
+    ) {
+        let saved = self.values.checkpoint();
+        indent(&output.text, depth);
+        output.text.append("{\n");
+        var normal = true;
+        let first: Lookup<usize> = match lower {
+            .Present(value) => {
+                let temporary = self.fresh();
+                normal = self.pattern_bound(&output, context, value, temporary, depth + 1);
+                .Found(temporary)
+            },
+            .Absent => .Missing,
+        };
+        let last: Lookup<usize> = match upper {
+            .Present(value) if normal => {
+                let temporary = self.fresh();
+                normal = self.pattern_bound(&output, context, value, temporary, depth + 1);
+                .Found(temporary)
+            },
+            _ => .Missing,
+        };
+        if normal => write_range_condition(
+            self.pattern_view(context),
+            &output,
+            path,
+            first,
+            last,
+            inclusive,
+            result,
+            depth + 1
+        );
+        self.values.restore(saved);
+        indent(&output.text, depth);
+        output.text.append("}\n");
+    }
+
+    private const fn prepare_pattern(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: CheckedPatternID,
+        bindings: [PatternBinding],
+        &path: Vector<MatchProjection>,
+        result: usize,
+        depth: usize
+    ) -> void {
+        let view = self.pattern_view(context);
+        if !pattern_needs_preparation(view.patterns, id) =>
+            return write_prepared_condition(view, id, bindings, &path, &output, result, depth);
+        let value_type = view.patterns[id.index].value_type;
+        match view.patterns[id.index].kind {
+            .Range(lower, upper, inclusive) => self.prepare_range(
+                &output,
+                context,
+                lower,
+                upper,
+                inclusive,
+                path,
+                result,
+                depth
+            ),
+            .Product(fields) => {
+                write_match_state(&output, result, true, depth);
+                for field in fields {
+                    open_match_branch(&output, result, true, depth);
+                    path.push(.Product(value_type, field.index));
+                    self.prepare_pattern(
+                        &output,
+                        context,
+                        field.pattern,
+                        bindings,
+                        &path,
+                        result,
+                        depth + 1
+                    );
+                    path.pop();
+                    indent(&output.text, depth);
+                    output.text.append("}\n");
+                }
+            },
+            .EnumCase(item, children) => {
+                write_prepared_tag(view, value_type, item, path, &output, result, depth);
+                for index in 0..children.length() {
+                    open_match_branch(&output, result, true, depth);
+                    path.push(.Payload(value_type, item, index));
+                    self.prepare_pattern(
+                        &output,
+                        context,
+                        children[index],
+                        bindings,
+                        &path,
+                        result,
+                        depth + 1
+                    );
+                    path.pop();
+                    indent(&output.text, depth);
+                    output.text.append("}\n");
+                }
+            },
+            .Or(alternatives) => {
+                write_match_state(&output, result, false, depth);
+                for alternative in alternatives {
+                    open_match_branch(&output, result, false, depth);
+                    self.prepare_pattern(
+                        &output,
+                        context,
+                        alternative,
+                        bindings,
+                        &path,
+                        result,
+                        depth + 1
+                    );
+                    indent(&output.text, depth);
+                    output.text.append("}\n");
+                }
+            },
+            _ => assert(false, "prepared patterns contain endpoints or their enclosing patterns"),
+        }
+    }
+
+    private const fn complete_leaf(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        awaited: ValueID,
+        capture: LeafCapture,
+        depth: usize
+    ) {
+        let waits = match capture.leaf.wait {
+            .Found(wait) => {
+                self.emit_builtin_await(&output, context, wait, depth);
+                true
+            },
+            .Missing => false,
+        };
+        let temporary = self.fresh();
+        let value = leaf_result(
+            self.program,
+            ValueEmitter::new(self.program, self.plan),
+            &output,
+            capture,
+            context.source,
+            temporary,
+            depth
+        );
+        self.values.record(awaited, value);
+        // After a builtin wait, evaluating the selected result cannot request
+        // another stop. A ready leaf computes its result before observation.
+        if !waits => self.exits.observe_stop(&output.text, context.exit, depth);
+    }
+
+    private const fn prepare_leaf(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        awaited: ValueID,
+        call: ValueID,
+        depth: usize,
+        const stored: bool
+    ) -> bool {
+        var target = FunctionID {};
+        var arguments: [ValueID] = [];
+        match context.expressions[call.index].kind {
+            .Call(.Instance(id), values) => {
+                target = id;
+                arguments = values;
+            },
+            _ => return false,
+        }
+        var capture = LeafCapture {
+            first: self.next_temporary,
+            ...
+        };
+        match select_leaf(self.program, &output, context, target, arguments) {
+            .Found(leaf) => { capture.leaf = leaf; },
+            .Missing => return false,
+        }
+        self.next_temporary += arguments.length();
+        // Scalar snapshots outlive construction. Construction temporaries do not.
+        if stored {
+            for index in 0..arguments.length() {
+                indent(&output.text, depth);
+                output.text.append("[[maybe_unused]] ");
+                self.values.write_type(
+                    &output.text,
+                    context.expressions[arguments[index].index].value_type
+                );
+                output.text.append_format(f" t{capture.first + index};\n");
+            }
+            indent(&output.text, depth);
+            output.text.append("{\n");
+        }
+        let inner = if stored { depth + 1 } else { depth };
+        var normal = true;
+        for index in 0..arguments.length() {
+            let argument = arguments[index];
+            self.evaluate(&output, context, argument, inner);
+            normal = context.expressions[argument.index].exits.normal;
+            if !normal => break;
+            indent(&output.text, inner);
+            if !stored => output.text.append("[[maybe_unused]] const auto ");
+            output.text.append_format(f"t{capture.first + index} = ");
+            self.values.deliver(&output, context, argument, .Value);
+            output.text.append(";\n");
+        }
+        if stored {
+            indent(&output.text, depth);
+            output.text.append("}\n");
+            if normal {
+                // One checked catch arm may be emitted once per incoming failure.
+                let previous = self.captures.find_mut(awaited.index);
+                if previous != nullptr {
+                    *previous = capture;
+                }
+                else {
+                    let key = awaited.index;
+                    self.captures.insert(&&key, &&capture);
+                }
+            }
+        } else if normal {
+            self.complete_leaf(&output, context, awaited, capture, depth);
+        } else {
+            self.values.record(awaited, .Unit);
+        }
+        return true;
+    }
+
+    private const fn capture_binding(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        local: usize,
+        value: ValueID,
+        depth: usize
+    ) -> bool {
+        if self.stored_awaits.is_empty() => return false;
+        return match self.stored_awaits[local] {
+            .Present(awaited) => self.prepare_leaf(&output, context, awaited, value, depth, true),
+            .Absent => false,
+        };
+    }
+
+    private const fn emit_builtin_await(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        wait: BuiltinWait,
+        depth: usize
+    ) {
+        let (awaiter, accepts_cancel) = match wait.kind {
+            .YieldOnce => ("await_yield_once", false),
+            .Checkpoint => ("await_checkpoint", true),
+            .CancelPoint => ("await_cancel_point", true),
+        };
+        indent(&output.text, depth);
+        let temporary = if accepts_cancel { self.fresh() } else { 0usize };
+        if accepts_cancel => output.text.append_format(f"const auto t{temporary} = ");
+        output.dependencies.function(self.program, wait.target);
+        output.text.append_format(f"co_await ::carven::runtime::execution::{awaiter}();\n");
+        // A cold operation would check the shared task's stop before returning
+        // its completion. Preserve that precedence when awaiting directly.
+        self.exits.observe_stop(&output.text, context.exit, depth);
+        if accepts_cancel {
+            self.exits.observe_cancellation(&output.text, temporary, depth);
+        }
+    }
+
+    private const fn await_batch(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        awaited: ValueID,
+        operation: ValueID,
+        inputs: [ValueID],
+        depth: usize
+    ) -> MaterializedValue {
+        if !self.prepare_children(&output, context, operation, depth, .Take) => return .Unit;
+        let result = self.fresh();
+        let owner = self.fresh();
+        let completion = self.fresh();
+        // Only the admitted scalar product outlives this wait, including inside loops.
+        indent(&output.text, depth);
+        self.values.write_type(&output.text, context.expressions[awaited.index].value_type);
+        output.text.append_format(f" t{result};\n");
+        indent(&output.text, depth);
+        output.text.append("{\n");
+        indent(&output.text, depth + 1);
+        output.text.append_format(f"auto t{owner} = ");
+        self.values.join_activation(&output, context, operation, inputs, "");
+        output.text.append(";\n");
+        indent(&output.text, depth + 1);
+        output.text.append_format(f"co_await t{owner}.wait();\n");
+        indent(&output.text, depth + 1);
+        output.text.append_format(f"co_await t{owner}.close();\n");
+        indent(&output.text, depth + 1);
+        output.text.append_format(f"auto t{completion} = t{owner}.project_scalar(t{result});\n");
+        check_transport(
+            self.values,
+            &self.exits,
+            &output,
+            context,
+            .Completion([]),
+            completion,
+            depth + 1
+        );
+        indent(&output.text, depth);
+        output.text.append("}\n");
+        return .Owned(result);
+    }
+
+    private const fn prepare_logical(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        (operation, left, right): (BinaryOperation, ValueID, ValueID),
+        depth: usize,
+        observation: Lookup<ConditionObservation>
+    ) -> MaterializedValue {
+        self.evaluate(&output, context, left, depth);
+        if !context.expressions[left.index].exits.normal => return .Unit;
+        let temporary = self.fresh();
+        let read_only = match observation {
+            .Missing => self.values.immediate_predicate(context, right),
+            .Found(_) => false,
+        };
+        if read_only {
+            indent(&output.text, depth);
+            output.text.append_format(f"const bool cv_condition{temporary} = (");
+            self.values.snapshot(&output, context, left);
+            output.text.append(binary_symbol(operation));
+            self.values.snapshot(&output, context, right);
+            output.text.append(");\n");
+            return .Condition(temporary);
+        }
+        indent(&output.text, depth);
+        output.text.append_format(f"bool t{temporary} = ");
+        self.values.snapshot(&output, context, left);
+        output.text.append(";\n");
+        match observation {
+            .Found(_) => {
+                indent(&output.text, depth);
+                output.text.append_format(f"const bool cv_left{temporary} = t{temporary};\n");
+            },
+            .Missing => {},
+        }
+        indent(&output.text, depth);
+        output.text.append(if operation == .And { "if (" } else { "if (!" });
+        output.text.append_format(f"t{temporary}) {{\n");
+        let saved = self.values.checkpoint();
+        self.evaluate(&output, context, right, depth + 1);
+        if context.expressions[right.index].exits.normal {
+            indent(&output.text, depth + 1);
+            output.text.append_format(f"t{temporary} = ");
+            self.values.snapshot(&output, context, right);
+            output.text.append(";\n");
+        }
+        self.values.restore(saved);
+        indent(&output.text, depth);
+        output.text.append("}\n");
+        match observation {
+            .Found(details) => {
+                declare_explanation(&output.text, details, depth);
+                indent(&output.text, depth);
+                output.text.append_format(
+                    f"if (!t{temporary}) (void)::carven::runtime::observe_short_circuit("
+                );
+                let arguments = depth + 1;
+                list_element(&output.text, arguments, 0);
+                output.text.append_format(f"cv_explanation{details.writer}");
+                list_element(&output.text, arguments, 1);
+                output.text.append_format(f"cv_left{temporary}");
+                list_element(&output.text, arguments, 2);
+                if operation == .And {
+                    output.text.append_format(
+                        f"cv_left{temporary} ? ::std::optional<bool>(t{temporary}) : ::std::nullopt"
+                    );
+                } else => output.text.append_format(f"t{temporary}");
+                write_observation_sources(&output.text, details, arguments);
+                stage_break(&output.text, depth);
+                output.text.append(");\n");
+            },
+            .Missing => {},
+        }
+        return .Owned(temporary);
+    }
+
+    // The conversion owns its backing storage through the final use.
+    // A simple assignment already has a sequenced destination.
+    private const fn convert_native(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: ValueID,
+        depth: usize,
+        assign: bool
+    ) -> bool {
+        let expression = addressof(context.expressions[id.index]);
+        match expression->kind {
+            .Cast(source, kind) if kind != .FloatToInteger && !self.values.has_prepared(source) => {
+                let input = addressof(context.expressions[source.index]);
+                match input->kind {
+                    .Cpp(_) => {},
+                    _ => return false,
+                }
+                var owned = false;
+                match self.program.types[expression->value_type.index].kind {
+                    .CppNamed(_) => {},
+                    .CppQuery(_) if kind == .Contextual && !input->has_place => { owned = true; },
+                    _ if is_void(self.program.types, expression->value_type)
+                        || !snapshot_data(self.program, expression->value_type) =>
+                        return false,
+                    _ => {},
+                }
+                if needs_statements(context, source)
+                    && !self.prepare_children(&output, context, source, depth, .Value)
+                {
+                    self.values.record(id, .Unit);
+                    return true;
+                }
+                indent(&output.text, depth);
+                if assign => output.text.append("cv_dst = ");
+                else {
+                    let slot = self.fresh();
+                    output.text.append_format(f"[[maybe_unused]] auto&& t{slot} = ");
+                    self.values.record(id, .Owned(slot));
+                }
+                output.text.append("::carven::runtime::convert_native<");
+                type_name(self.plan, &output.text, expression->value_type);
+                if kind == .Contextual {
+                    output.text.append(if input->has_place { ", true" } else { ", false" });
+                    output.text.append(", /*braced=*/true");
+                    if owned => output.text.append(", /*owned=*/true");
+                } else if input->has_place => output.text.append(", true");
+                output.text.append(">([&]() -> decltype(auto) { return (");
+                self.values.raw_value(&output, context, source);
+                output.text.append("); }).value;\n");
+                return true;
+            },
+            _ => return false,
+        }
+    }
+
+    private const fn prepare(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: ValueID,
+        depth: usize,
+        use: OperandUse
+    ) -> void {
+        if self.values.has_prepared(id) => return;
+        let expression = addressof(context.expressions[id.index]);
+        if self.convert_native(&output, context, id, depth, false) => return;
+        match expression->kind {
+            .Field(base, field) if self.project_metadata(
+                &output,
+                context,
+                id,
+                base,
+                field,
+                depth
+            ) => return,
+            .Await(operand) => {
+                // Await consumes an operation through its checked Take.
+                let operation = await_operation(context.expressions, operand);
+                match context.expressions[operation.index].kind {
+                    .Call(.Instance(_), _) => {
+                        match builtin_wait(self.program, context.expressions, operation) {
+                            .Found(wait) => {
+                                self.emit_builtin_await(&output, context, wait, depth);
+                                self.values.record(id, .Unit);
+                                return;
+                            },
+                            .Missing => {},
+                        }
+                        if self.prepare_leaf(&output, context, id, operation, depth, false) =>
+                            return;
+                    },
+                    .Compose(.WhenAll, inputs) if batch_inputs(
+                        self.program,
+                        context.source,
+                        context.expressions,
+                        inputs
+                    ) => {
+                        let result = self.await_batch(
+                            &output,
+                            context,
+                            id,
+                            operation,
+                            inputs,
+                            depth
+                        );
+                        self.values.record(id, result);
+                        return;
+                    },
+                    .Local(_) => {
+                        let capture = self.captures.find(id.index);
+                        if capture != nullptr {
+                            self.complete_leaf(&output, context, id, *capture, depth);
+                            return;
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            .Control(control) => {
+                if needs_statements(context, id) {
+                    let temporary = self.fresh();
+                    let unit = is_void(self.program.types, expression->value_type)
+                        || !expression->exits.normal;
+                    let name = if unit { String {} } else { f"t{temporary}" };
+                    if !unit {
+                        indent(&output.text, depth);
+                        output.text.append("::carven::runtime::DeferredResult<");
+                        type_name(self.plan, &output.text, expression->value_type);
+                        output.text.append_format(f"> {name};\n");
+                    }
+                    indent(&output.text, depth);
+                    self.control(
+                        &output,
+                        context,
+                        control,
+                        depth,
+                        if unit { .Statement } else { .Result(name, expression->value_type) }
+                    );
+                    output.text.append("\n");
+                    self.values.record(id, if unit { .Unit } else { .Deferred(temporary) });
+                    return;
+                }
+            },
+            .Report(report) => {
+                self.report(&output, context, report, depth);
+                self.values.record(id, .Unit);
+                return;
+            },
+            .Take(operand) => {
+                self.prepare(&output, context, operand, depth, .Take);
+                let storage = self.values.require_prepared(operand);
+                self.values.record(id, storage);
+                return;
+            },
+            .Propagate(operand) => {
+                self.exits.propagate_to_current();
+                self.prepare(&output, context, operand, depth, use);
+                self.exits.leave_propagation();
+                let storage = self.values.require_prepared(operand);
+                self.values.record(id, storage);
+                return;
+            },
+            .Binary(operation, left, right) if operation == .And || operation == .Or => {
+                let storage = self.prepare_logical(
+                    &output,
+                    context,
+                    (operation, left, right),
+                    depth,
+                    .Missing
+                );
+                self.values.record(id, storage);
+                return;
+            },
+            _ => {},
+        }
+
+        if needs_statements(context, id)
+            && !self.prepare_children(&output, context, id, depth, use)
+        {
+            self.values.record(id, .Unit);
+            return;
+        }
+
+        let temporary = self.fresh();
+        let storage = materialize(
+            self.values,
+            &self.exits,
+            &output,
+            context,
+            {
+                value: id,
+                use: use,
+            },
+            temporary,
+            depth
+        );
+        self.values.record(id, storage);
+    }
+
+    private const fn prepare_operand(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: ValueID,
+        depth: usize,
+        use: OperandUse
+    ) -> bool {
+        if use == .Place => self.prepare_place(&output, context, id, depth);
+        else => self.prepare(&output, context, id, depth, use);
+        return context.expressions[id.index].exits.normal;
+    }
+
+    private const fn prepare_children(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: ValueID,
+        depth: usize,
+        use: OperandUse
+    ) -> bool {
+        match context.expressions[id.index].kind {
+            .Construct(inputs) => {
+                let completes = context.expressions[id.index].exits.normal;
+                let prefix = record_evaluation(context.expressions, inputs, completes);
+                for input in prefix {
+                    self.prepare(&output, context, input.value, depth, .Value);
+                }
+                return completes;
+            },
+            .CallableWiden(value) | .ClosureView(_, value, _) => {
+                let use: OperandUse = if context.expressions[value.index].has_place {
+                    .Place
+                } else {
+                    .Value
+                };
+                return self.prepare_operand(&output, context, value, depth, use);
+            },
+            .Call(_, _) => {
+                if self.values.call_construction(context, id) == .Direct => return true;
+                for argument in arguments_at(context.preparation, id) {
+                    if !self.prepare_operand(
+                        &output,
+                        context,
+                        argument.value,
+                        depth,
+                        argument.prepare_as
+                    ) =>
+                        return false;
+                }
+                return true;
+            },
+            .Binary(operation, left, right) => {
+                match self.values.binary_comparison(context, operation, left, right) {
+                    .Values => {},
+                    .Tag(subject, _) => return self.prepare_operand(
+                        &output,
+                        context,
+                        subject,
+                        depth,
+                        .Observe
+                    ),
+                }
+            },
+            _ => {},
+        }
+        let operands = OperandView<TypeID>::of(
+            context.expressions[id.index].kind,
+            closed_cpp_operands(
+                context.expressions[id.index].kind,
+                self.program.types,
+                context.expressions[id.index].value_type
+            ),
+            self.program.callables,
+            self.program.functions,
+            use
+        );
+        for index in 0..operands.length() {
+            let runtime = match context.expressions[id.index].kind {
+                .Intrinsic(.Simd(operation), _) => simd_runtime_input(
+                    simd_contract(operation).control,
+                    index
+                ),
+                _ => true,
+            };
+            if !runtime => continue;
+            let operand = operands.at(index);
+            let selected: OperandUse = match context.expressions[id.index].kind {
+                .Binary(operation, _, _) if is_comparison(operation)
+                    && self.values.native_comparison_operand(context, operand.value) =>
+                    .Read,
+                .Index(base, _) if index == 0
+                    && !index_owns_elements(
+                        self.program.types,
+                        context.expressions[base.index].value_type
+                    ) =>
+                    .Read,
+                _ => operand.use,
+            };
+            if !self.prepare_operand(&output, context, operand.value, depth, selected) =>
+                return false;
+        }
+        return true;
+    }
+
+    private const fn prepare_place(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: ValueID,
+        depth: usize
+    ) -> void {
+        if self.values.has_prepared(id) => return;
+        if !self.prepare_children(&output, context, id, depth, .Place) {
+            self.values.record(id, .Unit);
+            return;
+        }
+        let temporary = self.fresh();
+        indent(&output.text, depth);
+        output.text.append_format(f"[[maybe_unused]] auto& t{temporary} = ");
+        self.values.place(&output, context, id);
+        output.text.append(";\n");
+        self.values.record(id, .Borrowed(temporary));
+    }
+
+    private const fn evaluate(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        value: ValueID,
+        depth: usize
+    ) -> void {
+        if needs_statements(context, value) => self.prepare(&output, context, value, depth, .Value);
+    }
+
+    // A fresh indirect failure has one owner. Preserve argument staging and
+    // let all callers of the same source function share its boxing code.
+    private const fn deliver_failure_call(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        value: ValueID,
+        depth: usize
+    ) -> bool {
+        if context.asynchronous
+            || !self.exits.allows_direct_return()
+            || self.values.has_prepared(value)
+            || self.plan.fragment_contexts[context.source] =>
+            return false;
+        let expression = addressof(context.expressions[value.index]);
+        match expression->kind {
+            .Call(.Instance(target), _) if !expression->dispatch => {
+                let type = expression->value_type;
+                if can_store_inline(self.program.type_contents, type)
+                    || !direct_result(self.program, *expression, type, false) =>
+                    return false;
+                for input in arguments_at(context.preparation, value) {
+                    if input.storage != .ReadValue
+                        || !snapshot_data(self.program, input.parameter_type) =>
+                        return false;
+                }
+                if needs_statements(context, value)
+                    && !self.prepare_children(&output, context, value, depth, .Value) =>
+                    return true;
+                self.exits.begin_failure(&output.text, false, .Function, depth);
+                emit_call(self.values, &output, context, value, .Instance(target), .Failure);
+                self.exits.end_failure(&output.text, .Function, depth);
+                return true;
+            },
+            _ => return false,
+        }
+    }
+
+    private const fn native_factory(self, context: BodyView, value: ValueID) -> bool {
+        let expression = addressof(context.expressions[value.index]);
+        if expression->has_place || self.values.has_prepared(value) => return false;
+        return match expression->kind {
+            .Cpp(_) => match self.program.types[expression->value_type.index].kind {
+                .CppQuery(query) => factory_operation(query.operation),
+                _ => false,
+            },
+            _ => false,
+        };
+    }
+
+    private const fn discard(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        value: ValueID,
+        depth: usize,
+        ends_scope: bool
+    ) {
+        let expression = addressof(context.expressions[value.index]);
+        // A child join can still observe the owner of a region's final result.
+        if ends_scope && self.native_factory(context, value) {
+            if !self.prepare_children(&output, context, value, depth, .Value) => return;
+            if !expression->exits.normal => return;
+            indent(&output.text, depth);
+            output.text.append(
+                "::carven::runtime::discard_native([&]() -> decltype(auto) { return ("
+            );
+            self.values.raw_value(&output, context, value);
+            output.text.append("); });\n");
+            return;
+        }
+        if needs_statements(context, value)
+            && !self.values.has_prepared(value)
+            && trivial_discard_result(self.program, *expression, expression->value_type)
+        {
+            // Prepare arguments at their original points. The trivial result has
+            // no cleanup identity to retain after the call.
+            if !self.prepare_children(&output, context, value, depth, .Value) => return;
+        } else {
+            self.evaluate(&output, context, value, depth);
+        }
+        if expression->exits.normal => self.values.discard_result(&output, context, value, depth);
+    }
+
+    private const fn initialize_join(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        value: ValueID,
+        storage: str,
+        destination: TypeID,
+        depth: usize
+    ) -> bool {
+        let awaited = match context.expressions[value.index].kind {
+            .Propagate(inner) => inner,
+            _ => value,
+        };
+        match context.expressions[awaited.index].kind {
+            .Await(operand) => {
+                let operation = await_operation(context.expressions, operand);
+                match context.expressions[operation.index].kind {
+                    .Compose(.WhenAll, inputs) => {
+                        let type = context.expressions[awaited.index].value_type;
+                        if type.index != destination.index
+                            || self.values.has_prepared(value)
+                            || (awaited.index != value.index && self.values.has_prepared(awaited))
+                            || (operand.index != operation.index
+                                && self.values.has_prepared(operand))
+                            || self.values.has_prepared(operation)
+                            || !self.values.transferable_payload(type) =>
+                            return false;
+                        let propagates = awaited.index != value.index;
+                        if propagates => self.exits.propagate_to_current();
+                        if self.prepare_children(&output, context, operation, depth, .Take) {
+                            let status = self.fresh();
+                            indent(&output.text, depth);
+                            output.text.append_format(f"auto t{status} = co_await ");
+                            self.values.join_activation(
+                                &output,
+                                context,
+                                operation,
+                                inputs,
+                                storage
+                            );
+                            output.text.append(";\n");
+                            check_transport(
+                                self.values,
+                                &self.exits,
+                                &output,
+                                context,
+                                self.values.transport(context, awaited),
+                                status,
+                                depth
+                            );
+                        }
+                        if propagates => self.exits.leave_propagation();
+                        return true;
+                    },
+                    _ => return false,
+                }
+            },
+            _ => return false,
+        }
+    }
+
+    private const fn initialize(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        value: ValueID,
+        storage: str,
+        destination: TypeID,
+        depth: usize
+    ) -> void {
+        let expression = addressof(context.expressions[value.index]);
+        match expression->kind {
+            .Control(control) if needs_statements(context, value)
+                && !self.values.has_prepared(value) => {
+                // The selected branch can initialize the enclosing slot before
+                // its scope ends when transfer and destruction have no effects.
+                let trivial = match self.program.types[destination.index].kind {
+                    .Builtin(.Str) => terminal_result(*expression, destination),
+                    _ => direct_branch_result(self.program, *expression, destination),
+                };
+                // The selected region can finish a fresh owner directly in the
+                // enclosing slot. Nothing outside observes the intermediate move.
+                let direct = trivial
+                    || (!context.asynchronous
+                        && !context.native_sites
+                        && !self.plan.fragment_contexts[context.source]
+                        && terminal_result(*expression, destination)
+                        && !has(self.program.type_contents, destination, .NativeRead)
+                        && self_contained_transfer(self.program, destination));
+                if direct {
+                    indent(&output.text, depth);
+                    self.control(&output, context, control, depth, .Result(storage, destination));
+                    output.text.append("\n");
+                    return;
+                }
+            },
+            _ => {},
+        }
+        if self.initialize_join(&output, context, value, storage, destination, depth) => return;
+        if self.native_factory(context, value)
+            || (needs_statements(context, value)
+                && !self.values.has_prepared(value)
+                && direct_result(self.program, *expression, destination, false))
+        {
+            // Sequence the operands in the source scope, then construct in the destination.
+            if !self.prepare_children(&output, context, value, depth, .Value) => return;
+        } else {
+            self.evaluate(&output, context, value, depth);
+        }
+        if !expression->exits.normal => return;
+        indent(&output.text, depth);
+        output.text.append_format(
+            f"{storage}.initialize([&]() -> typename decltype({storage})::FactoryResult {{"
+        );
+        if !self.values.return_body(&output, context, value, destination, .Factory) {
+            output.text.append(" return ");
+            self.values.initialize_value(&output, context, value, destination);
+            output.text.append("; ");
+        }
+        output.text.append("});\n");
+    }
+
+    private const fn replace_value(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        value: ValueID,
+        depth: usize
+    ) -> bool {
+        var captured = false;
+        match self.values.initialization(context).construction_input(self.program, value) {
+            .Found(input) => {
+                if input.index == value.index => return false;
+                self.prepare(&output, context, input, depth, .Value);
+                match self.values.prepared(input) {
+                    .Found(.Owned(_)) => {},
+                    _ => return false,
+                }
+                captured = true;
+            },
+            .Missing => {},
+        }
+        indent(&output.text, depth);
+        output.text.append("::carven::runtime::replace_from(cv_dst, ");
+        self.values.write_factory(&output, context, value, captured);
+        output.text.append(");\n");
+        return true;
+    }
+
+    private const fn assign_value(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        value: ValueID,
+        destination: TypeID,
+        operation: AssignmentOperation,
+        span: Span,
+        depth: usize
+    ) {
+        let snapshot = self.values.copies_input(context, value, destination);
+        if operation == .Set && snapshot {
+            match self.values.prepared(value) {
+                .Found(.Borrowed(_)) | .Missing => {},
+                .Found(stored) => {
+                    output.text.append("cv_dst = ");
+                    write_snapshot(&output, stored);
+                    return;
+                },
+            }
+            if immediate_literal(self.program.types, context.expressions[value.index]) {
+                output.text.append("cv_dst = ");
+                self.values.value(&output, context, value);
+                return;
+            }
+        }
+        let copy = snapshot
+            || (destination.index == context.expressions[value.index].value_type.index
+                && scalar_data(self.program, destination));
+        output.text.append(if copy { "const auto cv_rhs = " } else { "auto cv_rhs = " });
+        if copy => self.values.snapshot(&output, context, value);
+        else => self.values.value(&output, context, value);
+        output.text.append(";\n");
+        indent(&output.text, depth);
+        output.text.append("cv_dst = ");
+        if operation == .Set {
+            output.text.append(if copy { "cv_rhs" } else { "::std::move(cv_rhs)" });
+            return;
+        }
+
+        let selected = assignment_binary(operation);
+        let helper = integer_operation(selected);
+        if is_integer(self.program.types, destination) && !helper.0.is_empty() {
+            output.text.append_format(f"::carven::runtime::{helper.0}(cv_prior, cv_rhs");
+            if helper.1 {
+                output.text.append(", ");
+                self.values.write_site(&output.text, context.source, span);
+            }
+            output.text.append(")");
+        } else {
+            output.text.append("cv_prior");
+            output.text.append(binary_symbol(selected));
+            output.text.append("cv_rhs");
+        }
+    }
+
+    private const fn region(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        region: RegionID,
+        depth: usize,
+        destination: RegionDestination
+    ) -> void {
+        let saved = self.values.checkpoint();
+        let retained_children = self.exits.child_depth();
+        var owns_children = false;
+        for statement in context.regions[region.index].statements {
+            match statement.kind {
+                .StartChild(_, _) => { owns_children = true; },
+                _ => {},
+            }
+        }
+        if owns_children {
+            output.dependencies.runtime(execution_child_header);
+            let scope = self.fresh();
+            indent(&output.text, depth);
+            output.text.append_format(
+                f"auto cv_children{scope} = ::carven::runtime::execution::ChildScope(co_await ::carven::runtime::execution::current_activation());\n"
+            );
+            self.exits.enter_children(scope);
+        }
+        if !self.block(&output, context, context.regions[region.index].statements, depth) {
+            self.exits.restore_child_scopes(retained_children);
+
+            self.values.restore(saved);
+            return;
+        }
+        match context.regions[region.index].result {
+            .Present(value) => {
+                match destination {
+                    .Statement => {
+                        self.discard(&output, context, value, depth, !owns_children);
+                    },
+                    .Result(storage, value_type) => self.initialize(
+                        &output,
+                        context,
+                        value,
+                        storage,
+                        value_type,
+                        depth
+                    ),
+                    .Return => self.returned(&output, context, value, depth),
+                }
+                if !context.expressions[value.index].exits.normal {
+                    self.exits.restore_child_scopes(retained_children);
+                    self.values.restore(saved);
+                    return;
+                }
+            },
+            .Absent => {},
+        }
+        self.exits.close_children(&output.text, retained_children, false, depth);
+        self.exits.restore_child_scopes(retained_children);
+        self.values.restore(saved);
+    }
+
+    private const fn conditional(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        branches: [CheckedIfBranch],
+        otherwise: CheckedOptionalRegion,
+        depth: usize,
+        destination: RegionDestination
+    ) -> void {
+        if branches.is_empty() {
+            match otherwise {
+                .Absent => {},
+                .Present(body) => self.region(&output, context, body, depth, destination),
+            }
+            return;
+        }
+        let saved = self.values.checkpoint();
+        self.evaluate(&output, context, branches[0].condition, depth);
+        if !context.expressions[branches[0].condition.index].exits.normal {
+            self.values.restore(saved);
+            return;
+        }
+        indent(&output.text, depth);
+        output.text.append("if (");
+        self.values.snapshot(&output, context, branches[0].condition);
+        output.text.append(") {\n");
+        self.region(&output, context, branches[0].body, depth + 1, destination);
+        indent(&output.text, depth);
+        output.text.append("}");
+        let has_else = match otherwise {
+            .Absent => false,
+            .Present(_) => true
+        };
+        if branches.length() > 1 || has_else {
+            output.text.append(" else {\n");
+            self.conditional(
+                &output,
+                context,
+                branches.slice(1, branches.length()),
+                otherwise,
+                depth + 1,
+                destination
+            );
+            indent(&output.text, depth);
+            output.text.append("}");
+        }
+        output.text.append("\n");
+        self.values.restore(saved);
+    }
+
+    private const fn open_pattern(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        pattern: Lookup<CheckedPatternID>,
+        bindings: [PatternBinding],
+        prepared: bool,
+        depth: usize
+    ) -> bool {
+        var conditional = true;
+        var path: Vector<MatchProjection> = [];
+        selection_targets(
+            self.program.type_contents,
+            self.plan,
+            &output.text,
+            context,
+            bindings,
+            depth
+        );
+        match pattern {
+            .Found(id) if prepared => {
+                let matched = self.fresh();
+                indent(&output.text, depth);
+                numbered(&output.text, "bool cv_matched", matched, " = false;\n");
+                self.prepare_pattern(&output, context, id, bindings, &path, matched, depth);
+                indent(&output.text, depth);
+                numbered(&output.text, "if (cv_matched", matched, ") ");
+            },
+            .Found(id) if needs_condition(self.pattern_view(context), id, bindings) => {
+                indent(&output.text, depth);
+                output.text.append("if (");
+                write_condition(self.pattern_view(context), id, bindings, &path, false, &output);
+                output.text.append(") ");
+            },
+            _ => {
+                conditional = false;
+                indent(&output.text, depth);
+            },
+        }
+        output.text.append("{\n");
+        write_bindings(
+            self.pattern_view(context),
+            self.program,
+            &output.text,
+            context,
+            bindings,
+            .Local("cv_subject"),
+            depth + 1
+        );
+        return conditional;
+    }
+
+    private const fn guarded_region(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        guard: CheckedOptionalValue,
+        body: RegionID,
+        depth: usize,
+        destination: RegionDestination,
+        join: BranchJoin
+    ) -> bool {
+        var inner = depth;
+        match guard {
+            .Absent => {},
+            .Present(value) => {
+                self.evaluate(&output, context, value, depth);
+                if !context.expressions[value.index].exits.normal => return false;
+                indent(&output.text, depth);
+                output.text.append("if (");
+                self.values.snapshot(&output, context, value);
+                output.text.append(") {\n");
+                inner += 1;
+            },
+        }
+        self.region(&output, context, body, inner, destination);
+        let joined = match destination {
+            .Return => false,
+            _ => context.regions[body.index].exits.normal,
+        };
+        if joined {
+            indent(&output.text, inner);
+            match join {
+                .Match(label) => output.text.append_format(f"goto cv_match_end_{label};\n"),
+                .Protected(label) => output.text.append_format(f"goto cv_try_end{label};\n"),
+            }
+        }
+        if inner != depth {
+            indent(&output.text, depth);
+            output.text.append("}\n");
+        }
+        return joined;
+    }
+
+    private const fn match_subject(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        subject: ValueID,
+        depth: usize
+    ) -> bool {
+        let use = match_subject_use(context.expressions[subject.index]);
+        match use {
+            .Place => self.prepare_place(&output, context, subject, depth),
+            .Read => self.evaluate(&output, context, subject, depth),
+            .Value | .Observe | .Take => assert(
+                false,
+                "match subjects select storage or retain a value"
+            ),
+        }
+        if !context.expressions[subject.index].exits.normal => return false;
+        indent(&output.text, depth);
+        output.text.append("[[maybe_unused]] ");
+        if use == .Place {
+            output.text.append("auto& cv_subject = ");
+            self.values.place(&output, context, subject);
+        } else {
+            let type = context.expressions[subject.index].value_type;
+            let borrows = has(self.program.type_contents, type, .Storage);
+            if borrows {
+                output.text.append("const auto& ");
+            } else => owned_type(self.plan, self.program.types, &output.text, type, true);
+            output.text.append("cv_subject = ");
+            if borrows {
+                self.values.read_reference(&output, context, subject, type);
+            } else if !self.values.write_prepared_snapshot(&output, context, subject, type) =>
+                self.values.value(&output, context, subject);
+        }
+        output.text.append(";\n");
+        return true;
+    }
+
+    private const fn project_metadata(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: ValueID,
+        base: ValueID,
+        field: usize,
+        depth: usize
+    ) -> bool {
+        var control = ControlID {};
+        match context.expressions[base.index].kind {
+            .Control(c) if context.controls[c.index].enumerates_cases => { control = c; },
+            _ => return false,
+        }
+        if self.values.has_prepared(base) => return false;
+        var subject = ValueID {};
+        match context.controls[control.index].kind {
+            .Match(value, _) => { subject = value; },
+            _ => return false,
+        }
+        let index = enum_index(self.program.types, context.expressions[subject.index].value_type);
+        let fields = metadata_fields(self.program, context.expressions[base.index].value_type);
+        if fields[0] == .Unknown || fields[field] == .PayloadCount => return false;
+        var limit = 0usize;
+        match self.program.enums[index].profile {
+            .Numeric(profile) => {
+                if fields[field] == .Index && direct_ordinal(self.program, profile) =>
+                    limit = profile.values.length();
+            },
+            .Payload => return false,
+        }
+        let name = name_spelling(self.plan, self.plan.names.enums[index]);
+        output.dependencies.nominal(name);
+        if limit == 0 {
+            output.dependencies.enum_metadata_policy();
+            if !output.dependencies.shares_enum_metadata() => return false;
+            output.dependencies.enum_metadata(name);
+        }
+        self.evaluate(&output, context, subject, depth);
+        if !context.expressions[subject.index].exits.normal {
+            self.values.record(id, .Unit);
+            return true;
+        }
+        let slot = self.fresh();
+        indent(&output.text, depth);
+        output.text.append_format(f"[[maybe_unused]] const auto t{slot} = ");
+        if limit != 0 {
+            output.text.append("static_cast<::std::size_t>(");
+            self.values.snapshot(&output, context, subject);
+            output.text.append(");\n");
+            indent(&output.text, depth);
+            output.text.append_format(f"if (t{slot} >= {limit}) {{\n");
+            render_trap(
+                self.plan,
+                .Match,
+                self.program.sources,
+                context.source,
+                context.controls[control.index].span,
+                depth + 1,
+                &output.text
+            );
+            indent(&output.text, depth);
+            output.text.append("}\n");
+        } else {
+            let lookup = metadata_lookup(name);
+            output.text.append_format(
+                f"{lookup}(static_cast<::std::make_unsigned_t<::std::underlying_type_t<{name}>>>("
+            );
+            self.values.snapshot(&output, context, subject);
+            output.text.append(if fields[field] == .Name { ")).first;\n" } else { ")).second;\n" });
+        }
+        self.values.record(id, .Owned(slot));
+        return true;
+    }
+
+    private const fn shared_enum_metadata(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        subject: ValueID,
+        arms: [CheckedMatchArm],
+        depth: usize,
+        destination: RegionDestination,
+        name: str
+    ) -> bool {
+        output.dependencies.enum_metadata_policy();
+        if !output.dependencies.shares_enum_metadata() || arms.is_empty() => return false;
+        var descriptor = TypeID {};
+        match context.regions[arms[0].body.index].result {
+            .Present(result) => { descriptor = context.expressions[result.index].value_type; },
+            .Absent => return false,
+        }
+        let fields = metadata_fields(self.program, descriptor);
+        if fields[0] == .Unknown => return false;
+        if !self.match_subject(&output, context, subject, depth) => return true;
+        output.dependencies.enum_metadata(name);
+        let lookup = metadata_lookup(name);
+        indent(&output.text, depth);
+        output.text.append_format(
+            f"const auto cv_case = {lookup}(static_cast<::std::make_unsigned_t<::std::underlying_type_t<{name}>>>(cv_subject));\n"
+        );
+        match destination {
+            .Statement => {
+                indent(&output.text, depth);
+                output.text.append("(void)cv_case;\n");
+            },
+            .Result(storage, _) => {
+                indent(&output.text, depth);
+                output.text.append_format(
+                    f"{storage}.initialize([&]() -> typename decltype({storage})::FactoryResult {{ return "
+                );
+                type_name(self.plan, &output.text, descriptor);
+                output.text.append_format(
+                    f"{{{metadata_access(fields[0])}, {metadata_access(fields[1])}, {metadata_access(fields[2])}}}; }});\n"
+                );
+            },
+            .Return => assert(false, "shared enum metadata returns a descriptor"),
+        }
+        return true;
+    }
+
+    private const fn match_body(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        subject: ValueID,
+        arms: [CheckedMatchArm],
+        span: Span,
+        depth: usize,
+        destination: RegionDestination
+    ) -> void {
+        let label = self.fresh();
+        var has_join = false;
+        if !self.match_subject(&output, context, subject, depth) => return;
+
+        var exhaustive = false;
+        for index in 0..arms.length() {
+            let arm = arms[index];
+            let saved = self.values.checkpoint();
+            let bindings = pattern_plan(context.patterns, arm.pattern);
+            let prepared = pattern_needs_preparation(context.patterns, arm.pattern);
+            let scoped = has_selected_binding(bindings) || prepared;
+            let arm_depth = if scoped { depth + 1 } else { depth };
+            if scoped {
+                indent(&output.text, depth);
+                output.text.append("{\n");
+            }
+            let conditional = self.open_pattern(
+                &output,
+                context,
+                .Found(arm.pattern),
+                bindings,
+                prepared,
+                arm_depth
+            );
+            // A final unconditional arm falls through to the join. Earlier
+            // jumps still need the arm scope to end before the label.
+            exhaustive = !conditional
+                && index + 1 == arms.length()
+                && match arm.guard {
+                    .Absent => true,
+                    .Present(_) => false,
+                };
+            if exhaustive {
+                self.region(&output, context, arm.body, arm_depth + 1, destination);
+            } else if self.guarded_region(
+                &output,
+                context,
+                arm.guard,
+                arm.body,
+                arm_depth + 1,
+                destination,
+                .Match(label)
+            ) =>
+                has_join = true;
+            indent(&output.text, arm_depth);
+            output.text.append("}\n");
+            if scoped {
+                indent(&output.text, depth);
+                output.text.append("}\n");
+            }
+            self.values.restore(saved);
+        }
+        if !exhaustive => render_trap(
+            self.plan,
+            .Match,
+            self.program.sources,
+            context.source,
+            span,
+            depth,
+            &output.text
+        );
+        if has_join {
+            indent(&output.text, depth);
+            output.text.append_format(f"cv_match_end_{label}: ;\n");
+        }
+    }
+
+    private const fn protected_body(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        form: CheckedTry<TypeID, Vector<TypeID>>,
+        span: Span,
+        depth: usize,
+        destination: RegionDestination
+    ) -> void {
+        if form.failures.is_empty() {
+            self.region(&output, context, form.body, depth, destination);
+            return;
+        }
+        let storage = self.fresh();
+        indent(&output.text, depth);
+        output.text.append_format(f"using cv_failure_type{storage} = ");
+        carrier_type(self.plan, &output.text, .Outcome, self.plan.unit, form.failures);
+        output.text.append(";\n");
+        indent(&output.text, depth);
+        output.text.append_format(
+            f"::carven::runtime::detail::FailureReceiver<cv_failure_type{storage}> cv_failure{storage};\n"
+        );
+        self.exits.enter_receiver(storage);
+        indent(&output.text, depth);
+        output.text.append("{\n");
+        self.region(&output, context, form.body, depth + 1, destination);
+        indent(&output.text, depth);
+        output.text.append("}\n");
+        let used = self.exits.leave_receiver();
+        if !used => return;
+
+        // Only failure transfers enter dispatch. A normal protected exit skips
+        // it, so an empty receiver cannot introduce a false continuation edge.
+        let normal = context.regions[form.body.index].exits.normal;
+        if normal {
+            indent(&output.text, depth);
+            output.text.append_format(f"goto cv_try_end{storage};\n");
+        }
+        indent(&output.text, depth);
+        output.text.append_format(f"cv_failure_at{storage}: ;\n");
+        indent(&output.text, depth);
+        output.text.append_format(f"if (!cv_failure{storage}) {{\n");
+        render_trap(
+            self.plan,
+            .MissingFailure,
+            self.program.sources,
+            context.source,
+            span,
+            depth + 1,
+            &output.text
+        );
+        indent(&output.text, depth);
+        output.text.append("}\n");
+        indent(&output.text, depth);
+        output.text.append("{\n");
+        var has_join = normal;
+        for arm in form.arms {
+            let arm_label = self.fresh();
+            var has_next = false;
+            for index in 0..arm.alternatives.length() {
+                let alternative = arm.alternatives[index];
+                let targets = match alternative.kind {
+                    .Wildcard => arm.accepted.length(),
+                    .Typed(type, _) => {
+                        var incoming = false;
+                        for failure in arm.accepted {
+                            if failure.index == type.index => incoming = true;
+                        }
+                        if incoming {
+                            1usize
+                        } else {
+                            0usize
+                        }
+                    },
+                };
+                for target in 0..targets {
+                    let saved = self.values.checkpoint();
+                    let failure_type = match alternative.kind {
+                        .Wildcard => arm.accepted[target],
+                        .Typed(type, _) => type,
+                    };
+                    let caught = self.fresh();
+                    indent(&output.text, depth + 1);
+                    output.text.append_format(
+                        f"if (const auto* cv_caught{caught} = cv_failure{storage}.failure_if<"
+                    );
+                    type_name(self.plan, &output.text, failure_type);
+                    output.text.append_format(f">(); cv_caught{caught} != nullptr) {{\n");
+                    let needs_subject = match alternative.kind {
+                        .Wildcard => false,
+                        .Typed(_, pattern) => match context.patterns[pattern.index].kind {
+                            .Wildcard => false,
+                            _ => true,
+                        },
+                    };
+                    if needs_subject {
+                        indent(&output.text, depth + 2);
+                        output.text.append_format(
+                            f"[[maybe_unused]] const auto& cv_subject = *cv_caught{caught};\n"
+                        );
+                    }
+                    let bindings: Vector<PatternBinding> = match alternative.kind {
+                        .Wildcard => [],
+                        .Typed(_, pattern) => pattern_plan(context.patterns, pattern),
+                    };
+                    let pattern: Lookup<CheckedPatternID> = match alternative.kind {
+                        .Wildcard => .Missing,
+                        .Typed(_, selected) => .Found(selected),
+                    };
+                    let prepared = match pattern {
+                        .Missing => false,
+                        .Found(selected) => pattern_needs_preparation(context.patterns, selected),
+                    };
+                    self.open_pattern(&output, context, pattern, bindings, prepared, depth + 2);
+                    self.exits.enter_catch(arm.id, caught);
+                    if self.guarded_region(
+                        &output,
+                        context,
+                        arm.guard,
+                        arm.body,
+                        depth + 3,
+                        destination,
+                        .Protected(storage)
+                    ) =>
+                        has_join = true;
+                    self.exits.leave_catch();
+                    if target + 1 < targets || index + 1 < arm.alternatives.length() {
+                        indent(&output.text, depth + 3);
+                        output.text.append_format(f"goto cv_catch_next{arm_label};\n");
+                        has_next = true;
+                    }
+                    indent(&output.text, depth + 2);
+                    output.text.append("}\n");
+                    indent(&output.text, depth + 1);
+                    output.text.append("}\n");
+                    self.values.restore(saved);
+                }
+            }
+            if has_next {
+                indent(&output.text, depth + 1);
+                output.text.append_format(f"cv_catch_next{arm_label}: ;\n");
+            }
+        }
+        for failure in form.remaining {
+            indent(&output.text, depth + 1);
+            let boxed = self.values.transferable_payload(failure)
+                && accepts_box(self.exits.failure_destination(), context.asynchronous);
+            output.text.append_format(f"if (auto* cv_unhandled = cv_failure{storage}.");
+            output.text.append(if boxed { "failure_box_if<" } else { "failure_if<" });
+            type_name(self.plan, &output.text, failure);
+            output.text.append(">()) {\n");
+            self.exits.failure(
+                &output.text,
+                context.asynchronous,
+                self.values.failure_operand(failure, "cv_unhandled", boxed),
+                depth + 2
+            );
+            indent(&output.text, depth + 1);
+            output.text.append("}\n");
+        }
+        render_trap(
+            self.plan,
+            .Catch,
+            self.program.sources,
+            context.source,
+            span,
+            depth + 1,
+            &output.text
+        );
+        indent(&output.text, depth);
+        output.text.append("}\n");
+        if has_join {
+            indent(&output.text, depth);
+            output.text.append_format(f"cv_try_end{storage}: ;\n");
+        }
+    }
+
+    private const fn control(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: ControlID,
+        depth: usize,
+        destination: RegionDestination
+    ) -> void {
+        let saved = self.values.checkpoint();
+        output.text.append("{\n");
+        assert(
+            !context.controls[id.index].needs_preparation,
+            "static controls are prepared before emission"
+        );
+        match context.controls[id.index].kind {
+            .Region(region) => self.region(&output, context, region, depth + 1, destination),
+            .If(branches, otherwise) => self.conditional(
+                &output,
+                context,
+                branches,
+                otherwise,
+                depth + 1,
+                destination
+            ),
+            .Match(subject, arms) => {
+                if context.controls[id.index].enumerates_cases {
+                    let index = enum_index(
+                        self.program.types,
+                        context.expressions[subject.index].value_type
+                    );
+                    let name = name_spelling(self.plan, self.plan.names.enums[index]);
+                    let shared = match self.program.enums[index].profile {
+                        .Numeric(_) => self.shared_enum_metadata(
+                            &output,
+                            context,
+                            subject,
+                            arms,
+                            depth + 1,
+                            destination,
+                            name
+                        ),
+                        .Payload => false,
+                    };
+                    if !shared {
+                        output.dependencies.nominal(name);
+                        self.match_body(
+                            &output,
+                            context,
+                            subject,
+                            arms,
+                            context.controls[id.index].span,
+                            depth + 1,
+                            destination
+                        );
+                    }
+                } else {
+                    self.match_body(
+                        &output,
+                        context,
+                        subject,
+                        arms,
+                        context.controls[id.index].span,
+                        depth + 1,
+                        destination
+                    );
+                }
+            },
+            .Try(form) => self.protected_body(
+                &output,
+                context,
+                form,
+                context.controls[id.index].span,
+                depth + 1,
+                destination
+            ),
+        }
+        indent(&output.text, depth);
+        output.text.append("}");
+        self.values.restore(saved);
+    }
+
+    private const fn return_plan(self, context: BodyView, value: ValueID) -> ReturnPlan {
+        if context.asynchronous
+            || self.values.has_prepared(value)
+            || !needs_statements(context, value) =>
+            return .Prepare;
+        return match plan_return(
+            self.program,
+            context.expressions,
+            value,
+            context.result,
+            context.exit,
+            context.failures,
+            context.native_sites || self.plan.fragment_contexts[context.source],
+            true
+        ) {
+            .Relay(operand) if !needs_statements(context, operand)
+                || self.values.has_prepared(operand) =>
+                .Prepare,
+            other => other,
+        };
+    }
+
+    // Abnormal exits already transfer through their own checked destination.
+    // Every remaining region must be able to hand off its carrier unchanged.
+    private const fn region_relays(self, context: BodyView, id: RegionID) -> bool {
+        let region = addressof(context.regions[id.index]);
+        if !region->exits.normal => return true;
+        return match region->result {
+            .Present(result) => match self.return_plan(context, result) {
+                .Relay(_) => true,
+                _ => false,
+            },
+            .Absent => false,
+        };
+    }
+
+    private const fn match_relays(self, context: BodyView, arms: [CheckedMatchArm]) -> bool {
+        for arm in arms {
+            if !self.region_relays(context, arm.body) => return false;
+        }
+        return true;
+    }
+
+    private const fn conditional_relays(
+        self,
+        context: BodyView,
+        branches: [CheckedIfBranch],
+        otherwise: RegionID
+    ) -> bool {
+        for branch in branches {
+            if !self.region_relays(context, branch.body) => return false;
+        }
+        return self.region_relays(context, otherwise);
+    }
+
+    private const fn return_branch(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        value: ValueID,
+        depth: usize
+    ) -> bool {
+        if !self.exits.allows_direct_return()
+            || self.values.has_prepared(value)
+            || !needs_statements(context, value) =>
+            return false;
+        return match context.expressions[value.index].kind {
+            .Control(control) => {
+                let form = addressof(context.controls[control.index]);
+                if form->needs_preparation {
+                    false
+                } else {
+                    let scalar = !has_transport(context)
+                        && direct_branch_result(
+                            self.program,
+                            context.expressions[value.index],
+                            context.result
+                        );
+                    let carrier = !context.failures.is_empty()
+                        && terminal_result(context.expressions[value.index], context.result);
+                    match form->kind {
+                        .If(branches, .Present(otherwise)) if scalar
+                            || (carrier
+                                && self.conditional_relays(context, branches, otherwise)) => {
+                            self.conditional(
+                                &output,
+                                context,
+                                branches,
+                                .Present(otherwise),
+                                depth,
+                                .Return
+                            );
+                            true
+                        },
+                        .Match(_, arms) if !form->enumerates_cases
+                            && (scalar || (carrier && self.match_relays(context, arms))) => {
+                            indent(&output.text, depth);
+                            self.control(&output, context, control, depth, .Return);
+                            output.text.append("\n");
+                            true
+                        },
+                        _ => false,
+                    }
+                }
+            },
+            _ => false,
+        };
+    }
+
+    private const fn returned(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        value: ValueID,
+        depth: usize
+    ) -> void {
+        let source = self.source_return;
+        if source.eligible
+            && source.value.index == value.index
+            && depth == 1
+            && !needs_statements(context, value)
+            && self.exits.allows_direct_return()
+        {
+            if !self.values.is_deferred(source.binding) {
+                indent(&output.text, depth);
+                output.text.append("return ");
+                output.text.append(context.binding_names[source.binding]);
+                output.text.append(";\n");
+                return;
+            }
+        }
+        if self.return_branch(&output, context, value, depth) => return;
+        if !has_transport(context)
+            && !context.asynchronous
+            && self.exits.allows_direct_return()
+            && !needs_statements(context, value)
+        {
+            match inline_return_operand(
+                self.program,
+                context.bindings,
+                context.expressions,
+                context.result,
+                value
+            ) {
+                .Present(operand) => {
+                    if !self.values.has_prepared(value) && !self.values.has_prepared(operand) {
+                        indent(&output.text, depth);
+                        output.text.append("return ");
+                        self.values.unprepared_delivery(&output, context, operand, .Copy);
+                        output.text.append(";\n");
+                        return;
+                    }
+                },
+                _ => {},
+            }
+        }
+        if self.exits.allows_direct_return() {
+            match self.return_plan(context, value) {
+                .Initialize if depth == 1
+                    || (!context.native_sites && !self.plan.fragment_contexts[context.source]) => {
+                    let first = self.next_temporary;
+                    if !self.prepare_children(&output, context, value, depth, .Value) => return;
+                    if has_transport(context) {
+                        return_prepared(
+                            self.values,
+                            &self.exits,
+                            &output,
+                            context,
+                            value,
+                            first,
+                            depth
+                        );
+                    } else {
+                        indent(&output.text, depth);
+                        output.text.append("return ");
+                        self.values.unprepared_delivery(&output, context, value, .Owned);
+                        output.text.append(";\n");
+                    }
+                    return;
+                },
+                .Relay(operand) => {
+                    self.exits.propagate_to_function();
+                    let ready = self.prepare_children(&output, context, operand, depth, .Value);
+                    self.exits.leave_propagation();
+                    if ready {
+                        indent(&output.text, depth);
+                        output.text.append("return ");
+                        self.values.raw_value(&output, context, operand);
+                        output.text.append(";\n");
+                    }
+                    return;
+                },
+                .Prepare | .Initialize => {},
+            }
+        }
+        let first_local = self.next_temporary;
+        self.evaluate(&output, context, value, depth);
+        if !context.expressions[value.index].exits.normal => return;
+        if context.asynchronous
+            && self.exits.child_depth() != 0
+            && !self.values.unit_type(context.result)
+        {
+            let result = self.fresh();
+            return_with_children(self.values, &self.exits, &output, context, value, result, depth);
+        } else {
+            return_prepared(self.values, &self.exits, &output, context, value, first_local, depth);
+        }
+    }
+
+    private const fn block(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        statements: [CheckedStatement],
+        depth: usize
+    ) -> bool {
+        match context.collection {
+            .Fixed(local, element, first, count) => {
+                if first != 0
+                    && !self.statements(&output, context, statements.slice(0, first), depth) =>
+                    return false;
+                indent(&output.text, depth);
+                output.text.append("const ::std::array<");
+                type_name(self.plan, &output.text, element);
+                output.text.append_format(f", {count}> {context.binding_names[local]}{{");
+                var next = first + 1;
+                let value = match statements[first].kind {
+                    .Bind(_, input) => input,
+                    _ => fail("a fixed vector starts at its binding"),
+                };
+                match context.expressions[value.index].kind {
+                    .VectorLiteral(inputs) if !inputs.is_empty() => {
+                        for i in 0..count {
+                            if i != 0 => output.text.append(", ");
+                            self.values.snapshot(&output, context, inputs[i]);
+                        }
+                    },
+                    _ => {
+                        for index in next..next + count {
+                            if index != next => output.text.append(", ");
+                            match statements[index].kind {
+                                .Expression(call) => match context.expressions[call.index].kind {
+                                    .Intrinsic(.VectorPush, args) =>
+                                        self.values.snapshot(&output, context, args[1]),
+                                    _ => fail("a fixed vector consumes consecutive pushes"),
+                                },
+                                _ => fail("a fixed vector consumes consecutive pushes"),
+                            }
+                        }
+                        next += count;
+                    },
+                }
+                output.text.append("};\n");
+                return self.statements(
+                    &output,
+                    context,
+                    statements.slice(next, statements.length()),
+                    depth
+                );
+            },
+            _ => return self.statements(&output, context, statements, depth),
+        }
+    }
+
+    private const fn statements(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        statements: [CheckedStatement],
+        depth: usize
+    ) -> bool {
+        let start = output.text.byte_length();
+        var after_block = false;
+        var step = 0usize;
+        for statement in statements {
+            step += 1;
+            let structured = match statement.kind {
+                .While(_, _, _) | .For(_) | .ExpandedLoop(_) | .Control(_) => true,
+                .Return(_) | .Throw(_) if depth == 1 => true,
+                _ => false,
+            };
+            if (structured || after_block) && output.text.byte_length() > start =>
+                output.text.push('\n');
+            after_block = structured;
+            let saved = self.values.checkpoint();
+            var normal = true;
+            match statement.kind {
+                .StartChild(local, value) => {
+                    self.evaluate(&output, context, value, depth);
+                    normal = context.expressions[value.index].exits.normal;
+                    if normal {
+                        let scope = self.exits.current_child_scope();
+                        indent(&output.text, depth);
+                        output.text.append("auto ");
+                        output.text.append(context.binding_names[local]);
+                        output.text.append_format(f" = cv_children{scope}.start(");
+                        self.values.value(&output, context, value);
+                        output.text.append(");\n");
+                    };
+                },
+                .Bind(target, value) if self.capture_binding(
+                    &output,
+                    context,
+                    target.holder,
+                    value,
+                    depth
+                ) => {
+                    normal = context.expressions[value.index].exits.normal;
+                },
+                .Bind(target, value) => {
+                    let local = target.holder;
+                    match context.collection {
+                        .Bounded(owner, element, count) if owner == local => {
+                            indent(&output.text, depth);
+                            output.text.append("::carven::runtime::LocalSequence<");
+                            type_name(self.plan, &output.text, element);
+                            output.text.append_format(
+                                f", {count}> {context.binding_names[local]};\n"
+                            );
+                            continue;
+                        },
+                        _ => {},
+                    }
+                    let direct = match context.patterns[target.pattern.index].kind {
+                        .Binding(binding) => {
+                            assert(binding == local, "a name target directly owns its holder");
+                            true
+                        },
+                        .Product(_) => false,
+                        _ => {
+                            assert(false, "binding targets contain names and tuple products");
+                        },
+                    };
+                    let immutable = direct
+                        && context.uses.immutable(local, context.bindings[local].origin);
+                    let projections = product_bindings(self.program, context, target.pattern);
+                    let discard = direct
+                        && trivial_discard_binding(
+                            self.program,
+                            context.bindings[local],
+                            !context.uses.unused(local)
+                        );
+                    indent(&output.text, depth);
+                    if !discard && projections.is_empty() =>
+                        output.text.append(binding_attribute(context, local));
+                    if discard {
+                        output.text.append("{\n");
+                        self.discard(&output, context, value, depth + 1, true);
+                        indent(&output.text, depth);
+                        output.text.append("}\n");
+                    } else if needs_statements(context, value) {
+                        output.text.append("::carven::runtime::DeferredResult<");
+                        if immutable => output.text.append("const ");
+                        type_name(
+                            self.plan,
+                            &output.text,
+                            context.expressions[value.index].value_type
+                        );
+                        output.text.append("> ");
+                        output.text.append(context.binding_names[local]);
+                        output.text.append(";\n");
+                        self.values.defer_local(local);
+                        indent(&output.text, depth);
+                        output.text.append("{\n");
+                        self.initialize(
+                            &output,
+                            context,
+                            value,
+                            context.binding_names[local],
+                            context.expressions[value.index].value_type,
+                            depth + 1
+                        );
+                        indent(&output.text, depth);
+                        output.text.append("}\n");
+                    } else {
+                        // Product locals are independent. The source can be const when
+                        // every field is a snapshot, even for a mutable destination.
+                        let type = context.expressions[value.index].value_type;
+                        let snapshot = !projections.is_empty()
+                            && !self.plan.fragment_contexts[context.source]
+                            && snapshot_data(self.program, type);
+                        owned_type(
+                            self.plan,
+                            self.program.types,
+                            &output.text,
+                            type,
+                            immutable || snapshot
+                        );
+                        output.text.append(context.binding_names[local]);
+                        output.text.append(" = ");
+                        self.values.value(&output, context, value);
+                        output.text.append(";\n");
+                    }
+                    match context.collection {
+                        .Owned(owner, count) if local == owner => {
+                            indent(&output.text, depth);
+                            output.text.append_format(
+                                f"{context.binding_names[local]}.reserve_for_pushes({count});\n"
+                            );
+                        },
+                        _ => {},
+                    }
+                    normal = context.expressions[value.index].exits.normal;
+                    if normal && !projections.is_empty() {
+                        let root = if needs_statements(context, value) {
+                            ProjectionRoot::Deferred(context.binding_names[local])
+                        } else {
+                            ProjectionRoot::Local(context.binding_names[local])
+                        };
+                        write_bindings(
+                            self.pattern_view(context),
+                            self.program,
+                            &output.text,
+                            context,
+                            projections,
+                            root,
+                            depth
+                        );
+                    }
+                },
+                .RestoreOwner(local, value) => {
+                    indent(&output.text, depth);
+                    output.text.append("{\n");
+                    self.evaluate(&output, context, value, depth + 1);
+                    normal = context.expressions[value.index].exits.normal;
+                    if normal {
+                        indent(&output.text, depth + 1);
+                        output.text.append("auto cv_rhs = ");
+                        self.values.deliver(&output, context, value, .Value);
+                        output.text.append(";\n");
+                        indent(&output.text, depth + 1);
+                        self.values.local(&output, context, local);
+                        output.text.append(" = ::std::move(cv_rhs);\n");
+                    }
+                    indent(&output.text, depth);
+                    output.text.append("}\n");
+                },
+                .Assign(place, operation, value) => {
+                    indent(&output.text, depth);
+                    output.text.append("{\n");
+                    if needs_statements(context, place) {
+                        self.prepare_place(&output, context, place, depth + 1);
+                    }
+                    normal = context.expressions[place.index].exits.normal
+                        && context.expressions[value.index].exits.normal;
+                    if context.expressions[place.index].exits.normal {
+                        indent(&output.text, depth + 1);
+                        output.text.append("auto& cv_dst = ");
+                        self.values.place(&output, context, place);
+                        output.text.append(";\n");
+                        if operation != .Set {
+                            indent(&output.text, depth + 1);
+                            output.text.append("const auto cv_prior = cv_dst;\n");
+                        }
+                        let assigned = operation == .Set
+                            && context.expressions[place.index].value_type.index == context.expressions[value.index].value_type.index
+                            && !self.values.has_prepared(value)
+                            && (self.convert_native(&output, context, value, depth + 1, true)
+                                || self.replace_value(&output, context, value, depth + 1));
+                        if !assigned => self.evaluate(&output, context, value, depth + 1);
+                        if normal && !assigned {
+                            indent(&output.text, depth + 1);
+                            self.assign_value(
+                                &output,
+                                context,
+                                value,
+                                context.expressions[place.index].value_type,
+                                operation,
+                                statement.span,
+                                depth + 1
+                            );
+                            output.text.append(";\n");
+                        }
+                    }
+                    indent(&output.text, depth);
+                    output.text.append("}\n");
+                },
+                .Return(value) => {
+                    self.returned(&output, context, value, depth);
+                    normal = false;
+                },
+                .ReturnVoid => {
+                    self.exits.close_children(&output.text, 0, false, depth);
+                    indent(&output.text, depth);
+                    if has_transport(context) {
+                        return_keyword(&output.text, context.asynchronous);
+                        self.exits.emit_result(&output.text, "cv_result::success();\n");
+                    } else {
+                        output.text.append("return;\n");
+                    }
+                    normal = false;
+                },
+                .Throw(value) if self.deliver_failure_call(
+                    &output,
+                    context,
+                    value,
+                    depth
+                ) => { normal = false; },
+                .Throw(value) => {
+                    self.prepare(&output, context, value, depth, .Value);
+                    if context.expressions[value.index].exits.normal {
+                        let destination = self.exits.failure_destination();
+                        self.exits.begin_failure(
+                            &output.text,
+                            context.asynchronous,
+                            destination,
+                            depth
+                        );
+                        self.values.snapshot(&output, context, value);
+                        self.exits.end_failure(&output.text, destination, depth);
+                    }
+                    normal = false;
+                },
+                .Rethrow(id) => {
+                    self.exits.write_rethrow(&output.text, context.asynchronous, id, depth);
+                    normal = false;
+                },
+                .Expression(value) => {
+                    // A C++ full expression already ends the lifetime of its
+                    // temporaries. Only separately prepared locals need a block.
+                    if needs_statements(context, value) {
+                        indent(&output.text, depth);
+                        output.text.append("{\n");
+                        self.discard(&output, context, value, depth + 1, true);
+                        indent(&output.text, depth);
+                        output.text.append("}\n");
+                    } else {
+                        self.discard(&output, context, value, depth, true);
+                    }
+                    normal = context.expressions[value.index].exits.normal;
+                },
+                .While(condition, body, steps) => {
+                    indent(&output.text, depth);
+                    output.text.append("while (");
+                    let prepared = match condition {
+                        .Absent => false,
+                        .Present(value) => needs_statements(context, value),
+                    };
+                    match condition {
+                        .Absent => output.text.append("true"),
+                        .Present(value) => {
+                            if prepared => output.text.append("true");
+                            else => self.values.snapshot(&output, context, value);
+                        },
+                    }
+                    output.text.append(") {\n");
+                    let condition_normal = match condition {
+                        .Absent => true,
+                        .Present(value) => context.expressions[value.index].exits.normal
+                    };
+                    if prepared {
+                        match condition {
+                            .Absent => {},
+                            .Present(value) => {
+                                let condition_storage = self.fresh();
+                                indent(&output.text, depth + 1);
+                                output.text.append_format(
+                                    f"bool cv_condition{condition_storage};\n"
+                                );
+                                indent(&output.text, depth + 1);
+                                output.text.append("{\n");
+                                self.evaluate(&output, context, value, depth + 2);
+                                if condition_normal {
+                                    indent(&output.text, depth + 2);
+                                    output.text.append_format(
+                                        f"cv_condition{condition_storage} = "
+                                    );
+                                    self.values.snapshot(&output, context, value);
+                                    output.text.append(";\n");
+                                }
+                                indent(&output.text, depth + 1);
+                                output.text.append("}\n");
+                                self.values.restore(saved);
+                                if condition_normal {
+                                    indent(&output.text, depth + 1);
+                                    output.text.append_format(
+                                        f"if (!cv_condition{condition_storage}) break;\n"
+                                    );
+                                }
+                            },
+                        }
+                    }
+                    if condition_normal {
+                        match steps {
+                            .Absent => {
+                                self.exits.enter_loop();
+                                self.region(&output, context, body, depth + 1, .Statement);
+                                self.exits.leave_loop();
+                            },
+                            .Present(id) => {
+                                let next = self.fresh();
+                                let exits = context.regions[body.index].exits;
+                                indent(&output.text, depth + 1);
+                                output.text.append("{\n");
+                                self.exits.enter_stepped_loop(next);
+                                self.region(&output, context, body, depth + 2, .Statement);
+                                self.exits.leave_loop();
+                                indent(&output.text, depth + 1);
+                                output.text.append("}\n");
+                                if exits.continued {
+                                    indent(&output.text, depth + 1);
+                                    output.text.append_format(f"cv_loop_next{next}: ;\n");
+                                }
+                                if exits.normal || exits.continued =>
+                                    self.region(&output, context, id, depth + 1, .Statement);
+                            },
+                        }
+                    }
+                    indent(&output.text, depth);
+                    output.text.append("}\n");
+                    match condition {
+                        .Absent => {
+                            normal = context.regions[body.index].exits.broken;
+                        },
+                        .Present(value) => {
+                            normal = context.expressions[value.index].exits.normal;
+                        },
+                    }
+                },
+                .For(form) => {
+                    assert(!form.needs_preparation, "static loops are expanded before emission");
+                    let local = form.target.holder;
+                    let iterable = form.iterable;
+                    let body = form.body;
+                    indent(&output.text, depth);
+                    output.text.append("{\n");
+                    let write = iteration_use(context.bindings[local].origin) == .Place;
+                    if write {
+                        self.prepare_place(&output, context, iterable, depth + 1);
+                    } else {
+                        self.evaluate(&output, context, iterable, depth + 1);
+                    }
+                    if context.expressions[iterable.index].exits.normal {
+                        let reservation = if write
+                            || context.asynchronous
+                            || self.plan.fragment_contexts[context.source]
+                        {
+                            CheckedOptionalValue::Absent
+                        } else {
+                            loop_reservation(
+                                self.program,
+                                context.expressions,
+                                statements.slice(0, step - 1),
+                                form,
+                                context.regions[body.index]
+                            )
+                        };
+                        let reserved = match reservation {
+                            .Present(receiver) => {
+                                indent(&output.text, depth + 1);
+                                output.text.append("auto&& cv_mapping_input = ");
+                                self.values.iteration_source(&output, context, iterable);
+                                output.text.append(";\n");
+                                indent(&output.text, depth + 1);
+                                self.values.place(&output, context, receiver);
+                                output.text.append(
+                                    match self.program.types[context.expressions[iterable.index].value_type.index].kind {
+                                        .Range(_) =>
+                                            ".reserve_for_pushes(cv_mapping_input.last);\n",
+                                        _ => ".reserve_for_pushes(cv_mapping_input.size());\n",
+                                    }
+                                );
+                                true
+                            },
+                            _ => false,
+                        };
+                        let element = if write {
+                            IterationElement::Reference
+                        } else {
+                            iteration_element(
+                                self.program,
+                                context.expressions[iterable.index].value_type,
+                                context.bindings[local].value_type
+                            )
+                        };
+                        let input = if element == .Snapshot { iteration_input(local) } else {
+                            String {}
+                        };
+                        indent(&output.text, depth + 1);
+                        let projections = product_bindings(
+                            self.program,
+                            context,
+                            form.target.pattern
+                        );
+                        let attribute = if projections.is_empty() { binding_attribute(
+                                context,
+                                local
+                            ) } else { "" };
+                        output.text.append("for (");
+                        if element != .Snapshot => output.text.append(attribute);
+                        output.text.append(
+                            match element {
+                                .Reference => if write { "auto& " } else { "const auto& " },
+                                .Value => "const auto ",
+                                .Snapshot => "auto& ",
+                            }
+                        );
+                        output.text.append(
+                            if element == .Snapshot { input } else { context.binding_names[local] }
+                        );
+                        output.text.append(" : ");
+                        if reserved {
+                            output.text.append("cv_mapping_input");
+                        } else if write {
+                            self.values.place(&output, context, iterable);
+                        } else {
+                            self.values.iteration_source(&output, context, iterable);
+                        }
+                        output.text.append(") {\n");
+                        if element == .Snapshot {
+                            indent(&output.text, depth + 2);
+                            output.text.append(attribute);
+                            output.text.append("const auto ");
+                            output.text.append(context.binding_names[local]);
+                            output.text.append(" = ");
+                            output.text.append(input);
+                            output.text.append(";\n");
+                        }
+                        if !projections.is_empty() {
+                            write_bindings(
+                                self.pattern_view(context),
+                                self.program,
+                                &output.text,
+                                context,
+                                projections,
+                                .Local(context.binding_names[local]),
+                                depth + 2
+                            );
+                        }
+                        self.exits.enter_loop();
+                        self.region(&output, context, body, depth + 2, .Statement);
+                        self.exits.leave_loop();
+                        indent(&output.text, depth + 1);
+                        output.text.append("}\n");
+                    }
+                    indent(&output.text, depth);
+                    output.text.append("}\n");
+                    normal = context.expressions[iterable.index].exits.normal;
+                },
+                .ExpandedLoop(regions) => {
+                    let end = self.fresh();
+                    var broken = false;
+                    indent(&output.text, depth);
+                    output.text.append("{\n");
+                    for region in regions {
+                        if !normal => break;
+                        let next = self.fresh();
+                        indent(&output.text, depth + 1);
+                        output.text.append("{\n");
+                        self.exits.enter_expanded_loop(end, next);
+                        self.region(&output, context, region, depth + 2, .Statement);
+                        self.exits.leave_loop();
+                        indent(&output.text, depth + 1);
+                        output.text.append("}\n");
+                        let exits = context.regions[region.index].exits;
+                        if exits.continued {
+                            indent(&output.text, depth + 1);
+                            output.text.append_format(f"cv_loop_next{next}: ;\n");
+                        }
+                        broken = broken || exits.broken;
+                        normal = exits.normal || exits.continued;
+                    }
+                    if broken {
+                        indent(&output.text, depth + 1);
+                        output.text.append_format(f"cv_loop_end{end}: ;\n");
+                    }
+                    indent(&output.text, depth);
+                    output.text.append("}\n");
+                    normal = normal || broken;
+                },
+                .Break | .Continue => {
+                    let continued = match statement.kind {
+                        .Continue => true,
+                        _ => false
+                    };
+                    self.exits.transfer_loop(&output.text, continued, depth);
+                    normal = false;
+                },
+                .Control(index) => {
+                    indent(&output.text, depth);
+                    self.control(&output, context, index, depth, .Statement);
+                    output.text.append("\n");
+                    normal = context.controls[index.index].exits.normal;
+                },
+            }
+            self.values.restore(saved);
+            if !normal => return false;
+        }
+        return true;
+    }
+
+    const fn emit(
+        &self,
+        &output: BodyOutput,
+        context: BodyView,
+        body: CheckedBody<TypeID, Vector<TypeID>>
+    ) {
+        let region = body.region;
+        let transported = has_transport(context);
+        self.next_temporary = 0;
+        self.values.reset();
+        if !self.captures.is_empty() => self.captures.clear();
+        self.stored_awaits = if context.asynchronous && context.uses.known() {
+            stored_awaits(self.program, source_view(body))
+        } else { [] };
+        self.source_return = if transported { SourceReturn {} } else {
+            root_source_return(self.program, context.uses, body, context.result)
+        };
+        self.exits.reset();
+        var alias_start = 0usize;
+        var alias_end = 0usize;
+        if transported {
+            alias_start = output.text.byte_length();
+            output.text.append("    using cv_result = ");
+            carrier_type(
+                self.plan,
+                &output.text,
+                if context.asynchronous {
+                    TargetCarrier::Completion
+                } else {
+                    TargetCarrier::Outcome
+                },
+                context.result,
+                context.failures
+            );
+            output.text.append(";\n");
+            alias_end = output.text.byte_length();
+        }
+        let domain_start = output.text.byte_length();
+        if context.asynchronous => output.text.append(
+            "    const auto cv_stop_domain = ::carven::runtime::execution::stop_domain();\n"
+        );
+        let domain_end = output.text.byte_length();
+        self.region(&output, context, region, 1, .Statement);
+        if context.regions[region.index].exits.normal && transported {
+            output.text.append("    ");
+            return_keyword(&output.text, context.asynchronous);
+            self.exits.emit_result(&output.text, "cv_result::success();\n");
+        }
+        // A nonterminating body still has a cold coroutine entry, even without
+        // any reachable await, return or failure statement.
+        if context.asynchronous && !context.regions[region.index].exits.normal {
+            output.text.append("    ");
+            return_keyword(&output.text, context.asynchronous);
+            self.exits.emit_result(&output.text, "cv_result::cancelled();\n");
+        }
+        if alias_start != alias_end && !self.exits.used_result() {
+            output.optional.omit(alias_start, alias_end);
+        }
+        if domain_start != domain_end && !self.exits.observed_stop() {
+            output.optional.omit(domain_start, domain_end);
+        }
+        output.slots.finish(&output.optional);
+    }
+}

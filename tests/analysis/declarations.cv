@@ -1,0 +1,504 @@
+import frontend.lexing.scan using lex;
+import frontend.parsing.parse using parse;
+import frontend.parsing.tree using BindingKind;
+import source.text using { CompileError, span_bytes }
+
+const test "Parser: enum cases retain full initializer expressions" {
+    let source = "enum Code: i16 { Zero, Negative = -(2 + 3), Later, }";
+    try {
+        let syntax = parse(source.bytes, lex(source.bytes)?)?;
+        let cases = syntax.enums[0].cases;
+        require(cases.length() == 3);
+        for index in [0usize, 2usize] {
+            match cases[index].initializer {
+                .None => {},
+                .Value(_) => fail("unexpected enum case initializer"),
+            }
+        }
+        match cases[1].initializer {
+            .None => fail("missing enum case initializer"),
+            .Value(value) => {
+                let span = syntax.expressions[value.index].span;
+                check(str::from_utf8_unchecked(span_bytes(source.bytes, span)) == "-(2 + 3)");
+                check(cases[1].span.end == span.end);
+            },
+        }
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Parser: parser preserves import origins, aliases and function visibility" {
+    let source = r"""
+        import math.values using answer as value;
+        import .syntax.const.match using { first, second as other, }
+        import example::helpers using *;
+        private fn helper() {}
+        export fn answer() -> i32 => 42;
+        fn main() {}
+        """;
+    try {
+        let syntax = parse(source.bytes, lex(source.bytes)?)?;
+        require(syntax.imports.length() == 3);
+        check(syntax.imports[0].reference.origin == .Root);
+        check(syntax.imports[0].selections[0].local_name == "value");
+        check(syntax.imports[1].reference.origin == .Relative);
+        check(syntax.imports[1].reference.components[1] == "const");
+        check(syntax.imports[1].reference.components[2] == "match");
+        check(syntax.imports[1].selections[1].local_name == "other");
+        check(syntax.imports[2].reference.origin == .Craft("example"));
+        check(syntax.imports[2].wildcard);
+        require(syntax.functions.length() == 3);
+        check(syntax.functions[0].visibility == .Private);
+        check(syntax.functions[1].visibility == .Export);
+        check(syntax.functions[2].visibility == .Craft);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Parser: parser preserves module constants, function capability and local binding kinds" {
+    let source = r"""
+        private const offset: i32 = 2;
+        const answer = twice(offset);
+        export const count: usize = 3;
+
+        private const fn twice(value: i32) -> i32 {
+            const scale = 2;
+            let unchanged = value;
+            var result = unchanged * scale;
+            return result;
+        }
+
+        const fn choose(flag: bool) -> i32 => if flag {
+            const value = 42;
+            value
+        } else { 0 };
+
+        fn answer_value() -> i32 => 42;
+        import(cpp) const fn native(value: i32) -> i32 = ::vendor::value;
+        """;
+    try {
+        let syntax = parse(source.bytes, lex(source.bytes)?)?;
+        require(syntax.constants.length() == 3);
+        check(syntax.constants[0].name == "offset");
+        check(syntax.constants[0].visibility == .Private);
+        check(syntax.constants[1].visibility == .Craft);
+        check(syntax.constants[2].visibility == .Export);
+        check(
+            match syntax.constants[0].value_type {
+                .Explicit(_) => true,
+                _ => false
+            }
+        );
+        check(
+            match syntax.constants[1].value_type {
+                .Inferred => true,
+                _ => false
+            }
+        );
+        check(
+            match syntax.expressions[syntax.constants[1].initializer.index].kind {
+                .Call(_, _) => true,
+                _ => false,
+            }
+        );
+
+        require(syntax.functions.length() == 4);
+        check(syntax.functions[0].constant && syntax.functions[0].visibility == .Private);
+        check(syntax.functions[1].constant);
+        check(!syntax.functions[2].constant);
+        check(syntax.functions[3].constant);
+        match syntax.functions[0].body {
+            .Source(body) => {
+                let kinds = [BindingKind::Const, .Let, .Var];
+                for index in 0..kinds.length() {
+                    check(
+                        match body[index].kind {
+                            .Bind(_, kind, _, _) => kind == kinds[index],
+                            _ => false,
+                        }
+                    );
+                }
+            },
+            _ => fail("a source function must retain its statements"),
+        }
+        match syntax.functions[1].body {
+            .Source(body) => {
+                require(body.length() == 1);
+                match body[0].kind {
+                    .Return(value) => match syntax.expressions[value.index].kind {
+                        .If(form) => check(
+                            match form.branches[0].body.statements[0].kind {
+                                .Bind(_, .Const, _, _) => true,
+                                _ => false,
+                            }
+                        ),
+                        _ => fail("the expression body must preserve its result expression"),
+                    },
+                    _ => fail("an expression body must return its result"),
+                }
+            },
+            _ => fail("an expression body must remain a source function"),
+        }
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Parser: parser preserves named and anonymous test declarations in source order" {
+    let source = r"""
+        import .test using helper;
+        test {}
+        test {}
+        test "" {}
+        test "named\u{20}case" {
+            let value = if true { 1 } else { 2 };
+            println(value);
+        }
+        const test r"static" { return; }
+        test "named case" {}
+        test "main" {}
+        fn after() {}
+        """;
+    try {
+        let syntax = parse(source.bytes, lex(source.bytes)?)?;
+        require(syntax.tests.length() == 7);
+        check(syntax.imports[0].reference.components[0] == "test");
+        check(syntax.tests[0].name == .Anonymous && syntax.tests[1].name == .Anonymous);
+        check(syntax.tests[2].name == .Named(String {}));
+        check(syntax.tests[3].name == .Named("named case"));
+        check(syntax.tests[3].stage == .Runtime && syntax.tests[3].body.length() == 2);
+        check(syntax.tests[4].name == .Named("static"));
+        check(syntax.tests[4].stage == .Static && syntax.tests[4].body.length() == 1);
+        check(syntax.tests[5].name == syntax.tests[3].name);
+        check(syntax.tests[6].name == .Named("main"));
+        check(syntax.tests[3].span.end < syntax.tests[4].span.start);
+        check(syntax.functions.length() == 1 && syntax.functions[0].name == "after");
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Parser: parser rejects unsupported test declaration forms" {
+    let cases = [
+        ("export const test {}", "test declarations cannot have visibility modifiers"),
+        ("fn nested() { test {} }", "test declarations are only allowed at module scope"),
+        ("fn nested() { async test {} }", "test declarations are only allowed at module scope"),
+        ("async async fn action() {}", "duplicate async modifier"),
+        ("const async const test {}", "duplicate const modifier"),
+    ];
+    for entry in cases {
+        try {
+            parse(entry.0.bytes, lex(entry.0.bytes)?)?;
+            fail("an invalid test declaration was accepted");
+        } catch {
+            CompileError(error) => check(error.message == entry.1),
+        }
+    }
+    for source in [
+        "test named {}",
+        "test(value: i32) {}",
+        "test { let value = ; }",
+        "test {} fn nested() { const test {} }",
+    ] {
+        let rejected = try {
+            parse(source.bytes, lex(source.bytes)?)?;
+            false
+        } catch {
+            CompileError(_) => true,
+        };
+        check(rejected);
+    }
+}
+
+const test "Parser: parser preserves native selections and neutral qualified paths" {
+    let source = r"""
+        import <vendor/api.hpp> using vendor::api as native;
+        import "provider.hpp" using vendor::{ Widget as Model, create, async as schedule, }
+        import <legacy.hpp> using { Point, run }
+        import <vector> using std::*;
+        import(cpp) fn implicit() -> i32;
+        import(cpp) const fn renamed() -> i32 = ::vendor::read;
+        fn inferred() -> Operation<Vector<u8>> {}
+        fn empty() -> Operation<void, throw ()> throw () {}
+        fn failed() -> Operation<ReadResult<Vector<u8>>, throw Failure + ::other::Error>
+            throw Failure + ::other::Error {}
+        fn main() {
+            let value = ::vendor::async(1);
+            let result = ::vendor::relay<i32, throw Failure + ::other::Error>(1);
+            let object: native::Widget = Model {};
+            let nested = Vector<Vector<u8>>::new();
+            let selected = .Ready;
+            object.select<i32, throw ()>();
+            let compared = 1 < 2;
+        }
+        """;
+    try {
+        let syntax = parse(source.bytes, lex(source.bytes)?)?;
+        check(
+            match syntax.headers[0].selection {
+                .Explicit(names) =>
+                    names.length() == 1
+                    && names[0].local_name == "native"
+                    && names[0].path.global
+                    && names[0].path.parts[0].name == "vendor"
+                    && names[0].path.parts[1].name == "api",
+                _ => false,
+            }
+        );
+        check(
+            match syntax.headers[1].selection {
+                .Explicit(names) =>
+                    names.length() == 3
+                    && names[0].local_name == "Model"
+                    && names[0].path.parts[1].name == "Widget"
+                    && names[2].path.parts[1].name == "async"
+                    && names[2].local_name == "schedule",
+                _ => false,
+            }
+        );
+        check(
+            match syntax.headers[2].selection {
+                .Explicit(names) => names.length() == 2 && names[0].path.parts[0].name == "Point",
+                _ => false,
+            }
+        );
+        check(
+            match syntax.headers[3].selection {
+                .Open(path) =>
+                    path.global && path.parts.length() == 1 && path.parts[0].name == "std",
+                _ => false,
+            }
+        );
+        check(
+            match syntax.functions[0].body {
+                .Native(native) =>
+                    native.implicit
+                    && native.target.global
+                    && native.target.parts[0].name == "implicit",
+                _ => false,
+            }
+        );
+        check(
+            match syntax.functions[1].body {
+                .Native(native) =>
+                    !native.implicit
+                    && native.target.global
+                    && native.target.parts[1].name == "read",
+                _ => false,
+            }
+        );
+        check(
+            match syntax.functions[2].failures {
+                .Inferred => true,
+                _ => false,
+            }
+        );
+        check(
+            match syntax.functions[3].failures {
+                .Explicit(members) => members.is_empty(),
+                _ => false,
+            }
+        );
+        check(
+            match syntax.functions[4].failures {
+                .Explicit(members) => members.length() == 2,
+                _ => false,
+            }
+        );
+        var empty_failure_argument = false;
+        var named_failure_argument = false;
+        for source_type in syntax.types {
+            match source_type.kind {
+                .Named(path) if path.parts[0].name == "Operation"
+                    && path.parts[0].arguments.length() == 2 => {
+                    check(
+                        match path.parts[0].arguments[0] {
+                            .Type(_) => true,
+                            _ => false,
+                        }
+                    );
+                    match path.parts[0].arguments[1] {
+                        .Failures(.Explicit(members)) => {
+                            if members.is_empty() => empty_failure_argument = true;
+                            if members.length() == 2 => named_failure_argument = true;
+                        },
+                        _ => fail("a throw argument preserves its explicit failure clause"),
+                    }
+                },
+                _ => {},
+            }
+        }
+        check(empty_failure_argument && named_failure_argument);
+        var global_call = false;
+        var applied_path = false;
+        var failure_call = false;
+        var contextual_case = false;
+        var comparison = false;
+        var member_arguments = false;
+        for value in syntax.expressions {
+            match value.kind {
+                .Path(path) => {
+                    if path.global
+                        && path.parts.length() == 2
+                        && path.parts[0].name == "vendor"
+                        && path.parts[1].name == "async"
+                    {
+                        global_call = true;
+                    }
+                    if path.global && path.parts.length() == 2 && path.parts[1].name == "relay" {
+                        failure_call = match path.parts[1].arguments[1] {
+                            .Failures(.Explicit(members)) => members.length() == 2,
+                            _ => false,
+                        };
+                    }
+                    if !path.global
+                        && path.parts.length() == 2
+                        && path.parts[0].name == "Vector"
+                        && path.parts[0].arguments.length() == 1
+                        && path.parts[1].name == "new"
+                    {
+                        applied_path = true;
+                    }
+                },
+                .Case(name) => {
+                    if name == "Ready" => contextual_case = true;
+                },
+                .Binary(.Less, _, _) => {
+                    comparison = true;
+                },
+                .Field(_, part) if part.name == "select" => {
+                    member_arguments = part.arguments.length() == 2
+                        && match part.arguments[1] {
+                            .Failures(.Explicit(members)) => members.is_empty(),
+                            _ => false,
+                        };
+                },
+                _ => {},
+            }
+        }
+        check(
+            global_call
+            && applied_path
+            && failure_call
+            && contextual_case
+            && comparison
+            && member_arguments
+        );
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Parser: parser preserves generic declaration parameters for semantic admission" {
+    let source = r"""
+        struct Envelope<T, U: valid_key + ordered, throw E,> {
+            value: T,
+            pending: Operation<U, throw E>
+        }
+        enum Result<T, throw E> { Data(T), End }
+        struct Deferred<T, T, throw E: unknown::Capability> { value: T, value: T }
+        class Plain {}
+        fn identity<T, throw E>(&&value: T) -> T throw E => value;
+        class Box<T> {
+            value: T,
+            fn new(&&value: T) -> Box<T> => { value: &&value };
+            fn tag<U>(self, &&value: U) -> U => value;
+        }
+        """;
+    try {
+        let syntax = parse(source.bytes, lex(source.bytes)?)?;
+        require(syntax.records.length() == 4 && syntax.enums.length() == 1);
+        require(syntax.records[0].generic_parameters.length() == 3);
+        check(syntax.records[0].generic_parameters[0].name == "T");
+        check(syntax.records[0].generic_parameters[0].kind == .Type);
+        check(syntax.records[0].generic_parameters[0].bounds.is_empty());
+        require(syntax.records[0].generic_parameters[1].bounds.length() == 2);
+        check(syntax.records[0].generic_parameters[1].bounds[0].name == "valid_key");
+        check(syntax.records[0].generic_parameters[1].bounds[1].name == "ordered");
+        check(syntax.records[0].generic_parameters[2].name == "E");
+        check(syntax.records[0].generic_parameters[2].kind == .Failures);
+        for parameter in syntax.records[0].generic_parameters {
+            let text = str::from_utf8_unchecked(span_bytes(source.bytes, parameter.span));
+            check(
+                text
+                == match parameter.name.as_str() {
+                    "T" => "T",
+                    "U" => "U: valid_key + ordered",
+                    _ => "throw E",
+                }
+            );
+        }
+        check(syntax.enums[0].generic_parameters[0].kind == .Type);
+        check(syntax.enums[0].generic_parameters[1].kind == .Failures);
+        check(
+            syntax.records[1].generic_parameters[0].name
+            == syntax.records[1].generic_parameters[1].name
+        );
+        require(syntax.records[1].generic_parameters[2].bounds.length() == 1);
+        let qualified = syntax.records[1].generic_parameters[2].bounds[0];
+        check(qualified.name == "unknown::Capability");
+        check(str::from_utf8_unchecked(span_bytes(source.bytes, qualified.span)) == qualified.name);
+        check(syntax.records[1].fields[0].name == syntax.records[1].fields[1].name);
+        check(syntax.records[2].generic_parameters.is_empty());
+        check(syntax.records[3].kind == .Class);
+        check(syntax.records[3].generic_parameters[0].name == "T");
+        require(syntax.functions.length() == 3);
+        check(syntax.functions[0].name == "identity");
+        require(syntax.functions[0].generic_parameters.length() == 2);
+        check(syntax.functions[0].generic_parameters[0].kind == .Type);
+        check(syntax.functions[0].generic_parameters[1].kind == .Failures);
+        check(syntax.functions[1].generic_parameters.is_empty());
+        check(syntax.functions[2].generic_parameters[0].name == "U");
+        check(
+            match syntax.functions[1].owner {
+                .Associated(_) => true,
+                _ => false,
+            }
+        );
+        check(
+            match syntax.functions[2].owner {
+                .Receiver(_) => true,
+                _ => false,
+            }
+        );
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Parser: module C++ fragments preserve payload bytes and source order" {
+    var source = String::from_str("#[cpp] ---\r\n  // first 我\r\n\t---\t\r\nfn value() {}\n");
+    source.append("#[cpp] -----\n---\n-----\n#[cpp] ---\rvalue();\r---\r#[cpp] ---\r---");
+    let expected = ["  // first 我\r\n", "---\n", "value();\r", ""];
+    try {
+        let syntax = parse(source.bytes, lex(source.bytes)?)?;
+        require(syntax.cpp_source_fragments.length() == expected.length());
+        check(syntax.functions.length() == 1);
+        for index in 0..expected.length() {
+            let span = syntax.cpp_source_fragments[index].payload_span;
+            check(
+                str::from_utf8_unchecked(span_bytes(source.bytes, span))
+                == expected[index]
+            );
+        }
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+    for source in [
+        "private #[cpp] ---\n---",
+        "export #[cpp] ---\n---",
+        "fn main() { #[cpp] ---\n---\n }",
+        "#[cpp] ---\n---\n;",
+        "#[cpp] ---\n---\nimport late using value;",
+    ] {
+        let rejected = try {
+            parse(source.bytes, lex(source.bytes)?)?;
+            false
+        } catch {
+            CompileError(_) => true,
+        };
+        check(rejected);
+    }
+}

@@ -1,0 +1,13 @@
+import .fragment_owner using native_value;
+
+fn next_value() -> i32 => native_value();
+
+fn plain_integer(unused: i32) -> i32 {
+    let result = 11;
+    return result;
+}
+
+fn plain_text(unused: i32) -> String {
+    let result = String::from_str("plain");
+    return result;
+}

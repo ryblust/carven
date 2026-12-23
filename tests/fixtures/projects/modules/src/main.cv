@@ -1,0 +1,8 @@
+import parity.even using { is_even as even }
+import values using answer;
+
+private fn main() {
+    println(answer());
+    println(even(8));
+    println(even(7));
+}

@@ -1,0 +1,838 @@
+import .contracts using {
+    contract_consumer,
+    contract_error,
+    contract_provider,
+    revision_dependency
+}
+import benchmarks.runner.samples using ordered;
+import benchmarks.runner.support using { digest, tree_digest }
+import tools.lsp.protocol using { ProtocolError, range }
+import tools.workspace.frame using { FrameDecoder, FrameError, encode }
+import tools.workspace.position using { anchor_limit, line_starts }
+import tools.workspace.uri using uri_from_path;
+import std::compiler.installation using { ToolchainLayoutError, compiler, root }
+import std::fs using {
+    FileError,
+    canonical,
+    copy_file_if_different,
+    create_directories,
+    filename,
+    files,
+    join,
+    parent,
+    read_text,
+    write_text,
+    write_text_atomic,
+}
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::meta using active_case;
+import std::process using { Process, ProcessError, executable, operating_system }
+import std::time using { Duration, TimePoint, TimeRangeError, Timeout, timeout }
+import std::utf using { UTF8Error, contains, find }
+
+private enum ReplayError {
+    Invalid(String),
+    Edit(String, ProtocolError),
+    Transport(String, ProcessError),
+    Frame(Expectation, FrameError),
+    Encoding(Expectation, UTF8Error),
+    Syntax(Expectation, JSONParseError),
+    Response(Expectation, JSONValueError),
+    Payload(String, JSONValueError),
+    Layout(ToolchainLayoutError),
+}
+
+private enum Expectation {
+    Reply(i64),
+    Ready,
+    Diagnostics(i64),
+    Closed,
+}
+
+private struct AnalysisEdit {
+    typing: bool,
+    original: String,
+    original_range: JSONValue,
+    broken_range: JSONValue,
+}
+
+private enum EditCase {
+    Chain,
+    Analysis(AnalysisEdit),
+    Dependency,
+    Contracts(bool),
+}
+
+private struct Replay {
+    root: String,
+    document: String,
+    scenario: EditCase,
+    warmup: usize,
+    measured: usize,
+    deadline: Duration,
+}
+
+private const warmup_edits = 4usize;
+private const measured_edits = 30usize;
+private const session_deadline = 120s;
+private const analysis_identifier = "diagnostic_probe_missing_value";
+
+// Keep the replacement width fixed so all edits exercise the same UTF-16 range.
+private const fn identifier(typing: bool, edit: usize) -> String =>
+    if typing { f"diagnostic_probe_missing_{edit:05}" } else { analysis_identifier };
+
+private fn analysis_edit(typing: bool, path: str) -> AnalysisEdit throw FileError + ReplayError {
+    const previous = "result";
+    const prefix = "let result = analyze_project(project, input, .Production)?;\n    return (&&";
+    const site = f"{prefix}{previous}).output;";
+    let original = read_text(path)?;
+    let location = match find(original, site) {
+        .Found(offset) => offset,
+        .Missing => throw ReplayError::Invalid(f"missing diagnostic edit site in {path}"),
+    };
+    let remainder = str::from_utf8_unchecked(
+        original.bytes.slice(location + site.byte_length(), original.byte_length())
+    );
+    if contains(remainder, site) || contains(original, analysis_identifier) =>
+        throw ReplayError::Invalid(f"ambiguous diagnostic edit site in {path}");
+    let start = location + prefix.byte_length();
+    let end = start + previous.byte_length();
+    let before = str::from_utf8_unchecked(original.bytes.slice(0, start));
+    let after = str::from_utf8_unchecked(original.bytes.slice(end, original.byte_length()));
+    let broken = f"{before}{analysis_identifier}{after}";
+    try {
+        let original_range = range(original, line_starts(original, anchor_limit), start, end)?;
+        let broken_range = range(
+            broken,
+            line_starts(broken, anchor_limit),
+            start,
+            start + analysis_identifier.byte_length()
+        )?;
+        return {
+            typing: typing,
+            original: original,
+            original_range: original_range,
+            broken_range: broken_range
+        };
+    } catch {
+        ProtocolError(error) => throw ReplayError::Edit(path, error),
+        JSONValueError(error) => throw ReplayError::Payload(path, error),
+    }
+}
+
+private fn source(edit: usize) -> String {
+    let value = if edit % 2 == 0 { "12345" } else { "\"bad\"" };
+    var text: String = "import unit_19 using advance;\r\n";
+    for _ in 0..(edit % 3) {
+        text.append("\r\n");
+    }
+    text.append_format(
+        f"fn main() {{\r\n    let label = \"😀\"; let result: i32 = {value}; println(advance(result));\r\n}}\r\n"
+    );
+    return text;
+}
+
+private const consumer = "import provider using make;\r\nprivate fn answer() -> i32 { let label = \"😀\"; let box = make(); return box.value; }\r\nfn main() { println(answer()); }\r\n";
+
+private fn provider(broken: bool) -> String {
+    let field = if broken { "str" } else { "T" };
+    let value = if broken { "\"changed\"" } else { "42" };
+    return f"export struct Parcel<T> {{ value: {field} }}\nexport fn make() -> Parcel<i32> => {{ value: {value} }};\n";
+}
+
+private fn prepare(root: str, scenario: EditCase) throw FileError {
+    create_directories(root)?;
+    write_text(
+        join(root, "build.cv"),
+        "import std::build using project;\nproject({ targets: [{ name: \"sample\", sources: [\"main.cv\"], ... }], ... })?;\n"
+    )?;
+    match scenario {
+        .Contracts(advancing) => {
+            if advancing => write_text(join(root, "stable.cv"), revision_dependency)?;
+            write_text(join(root, "main.cv"), contract_consumer)?;
+            write_text(join(root, "provider.cv"), contract_provider(0, advancing))?;
+            return;
+        },
+        .Dependency => {
+            write_text(join(root, "main.cv"), consumer)?;
+            write_text(join(root, "provider.cv"), provider(false))?;
+            return;
+        },
+        _ => {},
+    }
+    write_text(join(root, "main.cv"), source(0))?;
+    for index in 0usize..20 {
+        var text: String = "fn advance(value: i32) -> i32 => value + 1;\n";
+        if index != 0 {
+            text = f"import unit_{index - 1:02} using advance as previous;\nfn advance(value: i32) -> i32 => previous(value) + 1;\n";
+            for item in 0usize..34 {
+                text.append_format(
+                    f"private fn transform_{item}(value: i32) -> i32 {{ let next = value + {item}; return next * 2; }}\n"
+                );
+            }
+        }
+        write_text(join(root, f"unit_{index:02}.cv"), text)?;
+    }
+}
+
+private fn packet(method: str, &&params: JSONValue, id: i64) -> Vector<u8> throw JSONValueError {
+    var message = JSONValue::object();
+    message.set("jsonrpc", JSONValue::string("2.0"))?;
+    message.set("method", JSONValue::string(method))?;
+    message.set("params", &&params)?;
+    if id != 0 => message.set("id", JSONValue::integer(id))?;
+    let frame = encode(message.to_json()?);
+    return Vector<u8>::from_slice(frame.bytes);
+}
+
+private fn open_packet(uri: str, text: str) -> Vector<u8> throw JSONValueError {
+    var document = JSONValue::object();
+    document.set("uri", JSONValue::string(uri))?;
+    document.set("version", JSONValue::integer(1))?;
+    document.set("languageId", JSONValue::string("carven"))?;
+    document.set("text", JSONValue::string(text))?;
+    var params = JSONValue::object();
+    params.set("textDocument", &&document)?;
+    return packet("textDocument/didOpen", &&params, 0)?;
+}
+
+private fn edit_packet(
+    uri: str,
+    edit: usize,
+    scenario: EditCase
+) -> Vector<u8> throw JSONValueError {
+    if edit == 0 => return match scenario {
+        .Analysis(input) => open_packet(uri, input.original)?,
+        .Dependency => open_packet(uri, consumer)?,
+        .Contracts(_) => open_packet(uri, contract_consumer)?,
+        .Chain => open_packet(uri, source(0))?,
+    };
+    let broken = edit % 2 != 0;
+    var change = JSONValue::object();
+    match scenario {
+        .Analysis(input) => {
+            let target = if broken { input.original_range } else { input.broken_range };
+            change.set("range", &&target)?;
+            let replacement: String = if broken { identifier(
+                    input.typing,
+                    edit
+                ) } else { "result" };
+            change.set("text", JSONValue::string(replacement))?;
+        },
+        .Dependency => change.set("text", JSONValue::string(provider(broken)))?,
+        .Contracts(advancing) => change.set(
+            "text",
+            JSONValue::string(contract_provider(edit, advancing))
+        )?,
+        .Chain => change.set("text", JSONValue::string(source(edit)))?,
+    }
+    var changes = JSONValue::array();
+    changes.push(&&change)?;
+    var document = JSONValue::object();
+    document.set("uri", JSONValue::string(uri))?;
+    document.set("version", JSONValue::unsigned_integer((edit + 1) as u64))?;
+    var params = JSONValue::object();
+    params.set("contentChanges", &&changes)?;
+    params.set("textDocument", &&document)?;
+    return packet("textDocument/didChange", &&params, 0)?;
+}
+
+// One operation is outstanding. Unsolicited messages cannot complete it.
+private async fn receive(
+    process: Process,
+    &&framing: FrameDecoder,
+    &&uri: String,
+    expected: Expectation
+) -> (FrameDecoder, JSONValue) throw ReplayError {
+    try {
+        var decoder = &&framing;
+        while {
+            match await process.read(65536)? {
+                .End => {
+                    decoder.finish()?;
+                    throw .Invalid("language server closed before the expected response");
+                },
+                .Data(bytes) => {
+                    for frame in decoder.feed(bytes)? {
+                        let message = JSONValue::parse(frame)?;
+                        match expected {
+                            .Reply(id) => {
+                                if message.has("id")? {
+                                    let identity = message.get("id")?;
+                                    if identity.kind() == .Number && identity.as_i64()? == id {
+                                        if message.has("error")? => throw .Invalid(
+                                            f"language server rejected request {id}: {message.get("error")?.to_json()?}"
+                                        );
+                                        return (&&decoder, message.get("result")?);
+                                    }
+                                }
+                            },
+                            .Ready => {
+                                if !message.has("method")?
+                                    || message.get_str("method")? != "carven/projectStatus" =>
+                                    continue;
+                                let params = message.get("params")?;
+                                let state = params.get_str("state")?;
+                                if state == "ready" => return (&&decoder, JSONValue::null());
+                                if state == "error" => throw .Invalid(
+                                    f"language server could not load the fixture: {params.to_json()?}"
+                                );
+                            },
+                            .Diagnostics(_) | .Closed => {
+                                if !message.has("method")?
+                                    || message.get_str(
+                                        "method"
+                                    )? != "textDocument/publishDiagnostics" =>
+                                    continue;
+                                let params = message.get("params")?;
+                                if params.get_str("uri")? != uri => continue;
+                                let versioned = params.has("version")?;
+                                let matches = match expected {
+                                    .Diagnostics(version) =>
+                                        versioned && params.get_i64("version")? == version,
+                                    _ => !versioned,
+                                };
+                                if matches => return (&&decoder, params.get("diagnostics")?);
+                            },
+                        }
+                    }
+                },
+            }
+        }
+    } catch {
+        ProcessError(error) => throw .Transport("reading language server output", error),
+        FrameError(error) => throw .Frame(expected, error),
+        UTF8Error(error) => throw .Encoding(expected, error),
+        JSONParseError(error) => throw .Syntax(expected, error),
+        JSONValueError(error) => throw .Response(expected, error),
+    }
+}
+
+private async fn wait_for(
+    process: Process,
+    &&decoder: FrameDecoder,
+    &&uri: String,
+    expected: Expectation,
+    deadline: Duration
+) -> (FrameDecoder, JSONValue) throw ReplayError + Timeout + TimeRangeError {
+    if deadline.nanoseconds == 0 => return await receive(process, &&decoder, &&uri, expected)?;
+    return await timeout(receive(process, &&decoder, &&uri, expected), deadline)?;
+}
+
+private fn same_point(actual: JSONValue, expected: JSONValue) -> bool throw JSONValueError =>
+    actual.get_u64("line")? == expected.get_u64("line")?
+    && actual.get_u64("character")? == expected.get_u64("character")?;
+
+private fn validate(
+    issues: JSONValue,
+    edit: usize,
+    scenario: EditCase
+) throw JSONValueError + ReplayError {
+    if edit % 2 == 0 && issues.length()? == 0 => return;
+    if edit % 2 != 0 && issues.length()? == 1 {
+        let item = issues.at(0)?;
+        let range = item.get("range")?;
+        let start = range.get("start")?;
+        let end = range.get("end")?;
+        if item.get_str("source")? == "carven" && item.get_i64("severity")? == 1 {
+            let message = item.get_str("message")?;
+            match scenario {
+                .Analysis(input) => {
+                    if message == f"unknown value name '{identifier(input.typing, edit)}'"
+                        && same_point(start, input.broken_range.get("start")?)?
+                        && same_point(end, input.broken_range.get("end")?)? =>
+                        return;
+                },
+                .Chain | .Dependency | .Contracts(_) => {
+                    let (expected, line, first, last) = match scenario {
+                        .Contracts(_) => contract_error(edit),
+                        .Dependency => ("expected 'i32', found 'str'", 1u64, 72u64, 81u64),
+                        _ => ("expected 'i32', found 'str'", (edit % 3 + 2) as u64, 40u64, 45u64),
+                    };
+                    if message == expected
+                        && start.get_u64("line")? == line
+                        && end.get_u64("line")? == line
+                        && start.get_u64("character")? == first
+                        && end.get_u64("character")? == last =>
+                        return;
+                },
+            }
+        }
+    }
+    throw ReplayError::Invalid(f"wrong diagnostics for edit {edit}: {issues.to_json()?}");
+}
+
+private struct SessionTimes {
+    open_ms: f64,
+    first_diagnostics_ms: f64,
+    first_error_ms: f64,
+    first_restore_ms: f64,
+    through_last_edit_ms: f64,
+    edits: Vector<f64>,
+}
+
+private async fn session(
+    process: Process,
+    &&replay: Replay
+) -> SessionTimes throw ReplayError + TimeRangeError + Timeout {
+    try {
+        var times = SessionTimes { ... };
+        let uri = uri_from_path(replay.document);
+        let workspace = uri_from_path(replay.root);
+        let analysis = match replay.scenario {
+            .Analysis(_) => true,
+            _ => false
+        };
+        let dependency = match replay.scenario {
+            .Dependency | .Contracts(_) => true,
+            _ => false
+        };
+        let edited_uri = if dependency { uri_from_path(
+                join(replay.root, "provider.cv")
+            ) } else { uri };
+        let ready_deadline = if analysis { 45s } else { 0s };
+        let edit_deadline = if analysis { 40s } else { 0s };
+        let close_deadline = if analysis { 8s } else { 0s };
+        var decoder = FrameDecoder::new(16 * 1024 * 1024);
+        var init = JSONValue::parse(
+            r#"{"capabilities":{"textDocument":{"publishDiagnostics":{"versionSupport":true}}},"initializationOptions":{"projectStatus":true}}"#
+        )?;
+        init.set("rootUri", JSONValue::string(workspace))?;
+        if analysis {
+            var folders = JSONValue::array();
+            var folder = JSONValue::object();
+            folder.set("uri", JSONValue::string(workspace))?;
+            folder.set("name", JSONValue::string(filename(replay.root)))?;
+            folders.push(&&folder)?;
+            init.set("workspaceFolders", &&folders)?;
+        }
+        await process.write_all(packet("initialize", &&init, 1)?)?;
+        let (initialized, capabilities) = await wait_for(
+            process,
+            &&decoder,
+            "",
+            .Reply(1),
+            ready_deadline
+        )?;
+        if capabilities.kind() != .Object => throw ReplayError::Invalid(
+            "language server returned an invalid initialization response"
+        );
+        await process.write_all(packet("initialized", JSONValue::object(), 0)?)?;
+        let (ready, _) = await wait_for(process, &&initialized, "", .Ready, ready_deadline)?;
+        decoder = &&ready;
+        let first_open = TimePoint::now();
+        if dependency {
+            let text = match replay.scenario {
+                .Contracts(advancing) => contract_provider(0, advancing),
+                _ => provider(false),
+            };
+            await process.write_all(open_packet(edited_uri, text)?)?;
+            let initial_uri = edited_uri;
+            let (next, issues) = await wait_for(
+                process,
+                &&decoder,
+                &&initial_uri,
+                .Diagnostics(1),
+                8s
+            )?;
+            validate(issues, 0, replay.scenario)?;
+            decoder = &&next;
+        }
+
+        for edit in 0..=replay.warmup + replay.measured {
+            let version = if dependency { 1usize } else { edit + 1 };
+            let message = edit_packet(
+                if edit == 0 { uri } else { edited_uri },
+                edit,
+                replay.scenario
+            )?;
+            let started = TimePoint::now();
+            await process.write_all(&&message)?;
+            let current_uri = uri;
+            let (next, issues) = await wait_for(
+                process,
+                &&decoder,
+                &&current_uri,
+                .Diagnostics(version as i64),
+                edit_deadline
+            )?;
+            decoder = &&next;
+            let delivered = TimePoint::now();
+            let elapsed = delivered.duration_since(started)?.nanoseconds;
+            validate(issues, edit, replay.scenario)?;
+            let ms = (elapsed as f64) / 1000000;
+            // Repeating a broken buffer can hit the diagnostic cache after this first pair.
+            if edit == 0 {
+                times.open_ms = ms;
+                times.first_diagnostics_ms = (delivered.duration_since(
+                        first_open
+                    )?.nanoseconds as f64) / 1000000;
+            } else if edit == 1 {
+                times.first_error_ms = ms;
+            } else if edit == 2 {
+                times.first_restore_ms = ms;
+            }
+            if edit > replay.warmup => times.edits.push(ms);
+        }
+
+        let through_last_edit = first_open.elapsed()?.nanoseconds;
+        var close = JSONValue::object();
+        var document = JSONValue::object();
+        document.set("uri", JSONValue::string(uri))?;
+        close.set("textDocument", &&document)?;
+        await process.write_all(packet("textDocument/didClose", &&close, 0)?)?;
+        let (closed, issues) = await wait_for(process, &&decoder, &&uri, .Closed, close_deadline)?;
+        if issues.length()? != 0 => throw ReplayError::Invalid(
+            "language server retained diagnostics for a closed document"
+        );
+        await process.write_all(packet("shutdown", JSONValue::null(), 2)?)?;
+        let (shutdown, result) = await wait_for(process, &&closed, "", .Reply(2), close_deadline)?;
+        if result.kind() != .Null =>
+            throw ReplayError::Invalid("language server returned an invalid shutdown response");
+        decoder = &&shutdown;
+        await process.write_all(packet("exit", JSONValue::null(), 0)?)?;
+        process.close_input()?;
+        while {
+            match await process.read(65536)? {
+                .End => break,
+                .Data(bytes) => decoder.feed(bytes)?,
+            }
+        }
+        decoder.finish()?;
+        if await process.wait()? != 0 =>
+            throw ReplayError::Invalid("language server exited unsuccessfully");
+        times.through_last_edit_ms = (through_last_edit as f64) / 1000000;
+        return times;
+    } catch {
+        ProcessError(error) => throw ReplayError::Transport(replay.document, error),
+        FrameError(error) => throw ReplayError::Frame(.Closed, error),
+        UTF8Error(error) => throw ReplayError::Encoding(.Closed, error),
+        JSONParseError(error) => throw ReplayError::Syntax(.Reply(1), error),
+        JSONValueError(error) => throw ReplayError::Payload(replay.document, error),
+    }
+}
+
+private async fn stop(process: Process) {
+    try {
+        process.close_input()?;
+        await timeout(process.wait(), 2s)?;
+        return;
+    } catch {
+        _ => {},
+    }
+    // A process that exits between termination and reaping still needs wait.
+    try {
+        process.terminate()?;
+    } catch {
+        ProcessError(_) => {},
+    }
+    try {
+        await process.wait()?;
+    } catch {
+        ProcessError(_) => {},
+    }
+}
+
+private fn identify(
+    lsp_path: str,
+    analysis: bool
+) -> JSONValue throw FileError + ToolchainLayoutError + JSONValueError {
+    let lsp = canonical(lsp_path)?;
+    let bin = parent(lsp);
+    let suffix = if operating_system() == .Windows { ".exe" } else { "" };
+    let analyzer = canonical(join(bin, f"carven-analyzer{suffix}"))?;
+    let controller = canonical(join(bin, f"carven{suffix}"))?;
+    let sdk = root(lsp)?;
+    var identity = JSONValue::object();
+    for (name, path) in [("lsp", lsp), ("analyzer", analyzer), ("compiler", controller)] {
+        identity.set(name, JSONValue::string(path))?;
+        identity.set(f"{name}_digest", JSONValue::string(digest(path)?))?;
+    }
+    identity.set("sdk", JSONValue::string(sdk))?;
+    let crafts = join(sdk, if analysis { "crafts" } else { "crafts/carven" });
+    identity.set("sdk_digest", JSONValue::string(tree_digest(crafts, "")?))?;
+    return identity;
+}
+
+private fn stage(
+    output: str,
+    products: [JSONValue]
+) -> String throw FileError + JSONValueError + ReplayError {
+    let base = products[0];
+    for product in products.slice(1, products.length()) {
+        for key in ["lsp_digest", "compiler_digest", "sdk_digest"] {
+            // Different companion products measure the complete distributions in place.
+            if product.get_str(key)? != base.get_str(key)? => return "";
+        }
+    }
+    // Copy the companion products and ordinary Craft files into one physical kit.
+    // Each finished segment releases this slot before the analyzer is replaced.
+    let kit = join(output, "kit");
+    let bin = join(kit, "bin");
+    create_directories(bin)?;
+    let suffix = if operating_system() == .Windows { ".exe" } else { "" };
+    for (product, name) in [("compiler", "carven"), ("lsp", "carven-lsp")] {
+        let source = base.get_str(product)?;
+        copy_file_if_different(source, join(bin, f"{name}{suffix}"))?;
+    }
+    let sources = join(base.get_str("sdk")?, "crafts");
+    let destination = join(kit, "crafts");
+    for path in files({
+        root: sources,
+        recursive: true,
+        ...
+    })? {
+        let relative = str::from_utf8_unchecked(
+            path.bytes.slice(sources.byte_length() + 1, path.byte_length())
+        );
+        let target = join(destination, relative);
+        create_directories(parent(target))?;
+        copy_file_if_different(path, target)?;
+    }
+    if tree_digest(destination, "")? != base.get_str("sdk_digest")? =>
+        throw ReplayError::Invalid("staged Crafts differ from the selected SDK");
+    return kit;
+}
+
+private fn series(samples: [f64]) -> JSONValue throw JSONValueError {
+    var raw = JSONValue::array();
+    for ms in samples {
+        raw.push(JSONValue::real(ms)?)?;
+    }
+    return raw;
+}
+
+private fn percentiles(samples: [f64], median: bool) -> (f64, f64) {
+    let sorted = ordered(samples);
+    let lower = sorted[(samples.length() - 1) / 2];
+    let p50 = if median { (lower + sorted[samples.length() / 2]) / 2 } else { lower };
+    let p95 = sorted[(samples.length() * 95 + 99) / 100 - 1];
+    return (p50, p95);
+}
+
+private fn edit_summary(
+    samples: [f64],
+    offset: usize,
+    period: usize
+) -> JSONValue throw JSONValueError {
+    var selected: Vector<f64> = [];
+    for index in 0..samples.length() {
+        if index % period == offset => selected.push(samples[index]);
+    }
+    let (p50, p95) = percentiles(selected, true);
+    var summary = JSONValue::object();
+    summary.set("samples_ms", series(selected)?)?;
+    summary.set("p50_ms", JSONValue::real(p50)?)?;
+    summary.set("p95_ms", JSONValue::real(p95)?)?;
+    return summary;
+}
+
+private async fn main(args) throw FileError + ReplayError + TimeRangeError + Timeout {
+    let typing = args.length() > 1 && args[1] == "typing";
+    let analysis = typing || (args.length() > 1 && args[1] == "analysis");
+    let dependency = args.length() > 1 && args[1] == "dependency";
+    let advancing = args.length() > 1 && args[1] == "revisions";
+    let contracts = advancing || (args.length() > 1 && args[1] == "contracts");
+    let fixture: EditCase = if contracts { .Contracts(
+            advancing
+        ) } else if dependency { .Dependency } else { .Chain };
+    let detailed = analysis || dependency || contracts;
+    let first_program = if detailed { 2usize } else { 1usize };
+    if args.length() < first_program + 1 || args.length() > first_program + 2 =>
+        throw ReplayError::Invalid(
+            "expected REPORT [analysis|typing|dependency|contracts|revisions] LSP [OTHER_LSP]"
+        );
+    let root = if analysis { canonical(".")? } else {
+        let input = join(args[0], "project");
+        prepare(input, fixture)?;
+        canonical(input)?
+    };
+    let document = join(root, if analysis { "src/compilation/analysis.cv" } else { "main.cv" });
+    let input = if analysis { join(root, "src") } else { root };
+    let source_digest = tree_digest(input, "")?;
+    let document_digest = digest(document)?;
+    let plan_digest = digest(join(root, "build.cv"))?;
+    let replay = Replay {
+        root: root,
+        document: document,
+        scenario: if analysis { .Analysis(analysis_edit(typing, document)?) } else { fixture },
+        warmup: if analysis { 2 } else if contracts { 8 } else { warmup_edits },
+        measured: if analysis { 10 } else if contracts { 32 } else { measured_edits },
+        deadline: if analysis { 600s } else { session_deadline },
+    };
+    try {
+        var products: Vector<JSONValue> = [];
+        for program in args.slice(first_program, args.length()) {
+            products.push(identify(program, detailed)?);
+        }
+        let kit = if detailed && products.length() == 2 { stage(args[0], products)? } else { "" };
+        let suffix = if operating_system() == .Windows { ".exe" } else { "" };
+        var first: Vector<f64> = [];
+        var second: Vector<f64> = [];
+        var openings: [Vector<f64>; 2] = [[], []];
+        var first_errors: [Vector<f64>; 2] = [[], []];
+        var first_restores: [Vector<f64>; 2] = [[], []];
+        var order = JSONValue::array();
+        var segments = JSONValue::array();
+        for arm in [1usize, 2, 2, 1] {
+            if arm > products.length() => continue;
+            let product = addressof(products[arm - 1]);
+            let program = if !kit.is_empty() {
+                let active = join(kit, f"bin/carven-analyzer{suffix}");
+                copy_file_if_different(product->get_str("analyzer")?, active)?;
+                if digest(active)? != product->get_str("analyzer_digest")? =>
+                    throw ReplayError::Invalid(f"staged analyzer differs from arm {arm}");
+                join(kit, f"bin/carven-lsp{suffix}")
+            } else { product->get_string("lsp")? };
+            let process = try {
+                Process::spawn_in(program, [], root)?
+            } catch {
+                ProcessError(error) => throw ReplayError::Transport(program, error),
+            };
+            try {
+                let plan = replay;
+                let times = await timeout(session(process, &&plan), replay.deadline)?;
+                let samples: [f64] = times.edits;
+                if arm == 1 => first.append(samples);
+                else => second.append(samples);
+                if detailed {
+                    openings[arm - 1].push(times.first_diagnostics_ms);
+                    first_errors[arm - 1].push(times.first_error_ms);
+                    first_restores[arm - 1].push(times.first_restore_ms);
+                    var segment = JSONValue::object();
+                    segment.set("arm", JSONValue::unsigned_integer(arm as u64))?;
+                    segment.set("analyzer_digest", product->get("analyzer_digest")?)?;
+                    segment.set("open_ms", JSONValue::real(times.open_ms)?)?;
+                    segment.set(
+                        "first_diagnostics_ms",
+                        JSONValue::real(times.first_diagnostics_ms)?
+                    )?;
+                    segment.set("first_error_ms", JSONValue::real(times.first_error_ms)?)?;
+                    segment.set("first_restore_ms", JSONValue::real(times.first_restore_ms)?)?;
+                    segment.set(
+                        "through_last_edit_ms",
+                        JSONValue::real(times.through_last_edit_ms)?
+                    )?;
+                    segment.set("samples_ms", series(samples)?)?;
+                    segments.push(&&segment)?;
+                    write_text_atomic(join(args[0], "segments.json"), segments.to_json()?)?;
+                    println(f"editor arm {arm}  {samples.length()} verified edits");
+                }
+            } catch {
+                _ => {
+                    await stop(process);
+                    rethrow;
+                }
+            }
+            order.push(JSONValue::unsigned_integer(arm as u64))?;
+        }
+
+        if tree_digest(input, "")? != source_digest
+            || digest(document)? != document_digest
+            || digest(join(root, "build.cv"))? != plan_digest =>
+            throw ReplayError::Invalid("the benchmark fixture changed during replay");
+        var reports = JSONValue::array();
+        for arm in 1..=products.length() {
+            let samples: [f64] = if arm == 1 { first } else { second };
+            let (p50, p95) = percentiles(samples, detailed);
+            let original_path = args[first_program + arm - 1];
+            var report = products[arm - 1];
+            if identify(original_path, detailed)?.to_json()? != report.to_json()? =>
+                throw ReplayError::Invalid(f"toolchain changed during replay: {original_path}");
+            report.set("samples_ms", series(samples)?)?;
+            report.set("p50_ms", JSONValue::real(p50)?)?;
+            report.set("p95_ms", JSONValue::real(p95)?)?;
+            if detailed {
+                report.set("first_diagnostics", edit_summary(openings[arm - 1], 0, 1)?)?;
+                report.set("first_error", edit_summary(first_errors[arm - 1], 0, 1)?)?;
+                report.set("first_restore", edit_summary(first_restores[arm - 1], 0, 1)?)?;
+                report.set("broken", edit_summary(samples, 0, 2)?)?;
+                report.set("restored", edit_summary(samples, 1, 2)?)?;
+            }
+            if contracts {
+                const names = ["body", "callee", "generic", "static"];
+                var by_change = JSONValue::object();
+                for index in 0..names.length() {
+                    var times = JSONValue::object();
+                    times.set("broken", edit_summary(samples, 2 * index, 8)?)?;
+                    times.set("restored", edit_summary(samples, 2 * index + 1, 8)?)?;
+                    by_change.set(names[index], &&times)?;
+                }
+                report.set("changes", &&by_change)?;
+            }
+            if typing {
+                let error_ms = report.get("broken")?.get("p50_ms")?.as_f64()?;
+                let restore_ms = report.get("restored")?.get("p50_ms")?.as_f64()?;
+                println(
+                    f"{original_path}  new error p50 {error_ms} ms  restore p50 {restore_ms} ms"
+                );
+            } else =>
+                println(f"{original_path}  {samples.length()} edits  p50 {p50} ms  p95 {p95} ms");
+            reports.push(&&report)?;
+        }
+
+        let driver = canonical(executable()?)?;
+        let controller = compiler()?;
+        var identity = JSONValue::object();
+        let suite: String = if detailed { f"editor-{args[1]}" } else { "editor" };
+        identity.set("suite", JSONValue::string(suite))?;
+        identity.set("digest_algorithm", JSONValue::string("Carven ByteDigest"))?;
+        identity.set("workspace", JSONValue::string(root))?;
+        identity.set("source_digest", JSONValue::string(source_digest))?;
+        match replay.scenario {
+            .Analysis(edit) => {
+                identity.set("document", JSONValue::string(document))?;
+                identity.set("document_digest", JSONValue::string(document_digest))?;
+                identity.set("build_plan_digest", JSONValue::string(plan_digest))?;
+                let original_range = edit.original_range;
+                let broken_range = edit.broken_range;
+                identity.set("original_range", &&original_range)?;
+                identity.set("broken_range", &&broken_range)?;
+                if typing {
+                    var identifiers = JSONValue::array();
+                    for edit in 1..(replay.warmup + replay.measured + 1) {
+                        if edit % 2 != 0 =>
+                            identifiers.push(JSONValue::string(identifier(true, edit)))?;
+                    }
+                    identity.set("overlay_identifiers", &&identifiers)?;
+                } else =>
+                    identity.set("overlay_identifier", JSONValue::string(analysis_identifier))?;
+
+            },
+            .Chain => identity.set("fixture_modules", JSONValue::integer(21))?,
+            .Contracts(_) | .Dependency => {
+                identity.set("edited_document", JSONValue::string(join(root, "provider.cv")))?;
+                identity.set("document", JSONValue::string(document))?;
+                identity.set("consumer_version", JSONValue::integer(1))?;
+                identity.set("fixture_modules", JSONValue::integer(if advancing { 3 } else { 2 }))?;
+            },
+        }
+        if !kit.is_empty() => identity.set("active_kit", JSONValue::string(kit))?;
+        identity.set(
+            "warmup_edits_per_session",
+            JSONValue::unsigned_integer(replay.warmup as u64)
+        )?;
+        identity.set(
+            "measured_edits_per_session",
+            JSONValue::unsigned_integer(replay.measured as u64)
+        )?;
+        identity.set(
+            "session_timeout_ms",
+            JSONValue::integer(replay.deadline.nanoseconds / 1000000)
+        )?;
+        identity.set("arm_order", &&order)?;
+        identity.set("os", JSONValue::string(active_case(operating_system()).name))?;
+        identity.set("driver", JSONValue::string(driver))?;
+        identity.set("driver_digest", JSONValue::string(digest(driver)?))?;
+        identity.set("controller", JSONValue::string(controller))?;
+        identity.set("controller_digest", JSONValue::string(digest(controller)?))?;
+        write_text(join(args[0], "identity.json"), identity.to_json()?)?;
+        let path = join(args[0], "comparison.json");
+        write_text(path, reports.to_json()?)?;
+        println(f"Results: {path}");
+    } catch {
+        ProcessError(error) => throw ReplayError::Transport("identifying replay controller", error),
+        ToolchainLayoutError(error) => throw ReplayError::Layout(error),
+        JSONValueError(error) => throw ReplayError::Payload(args[0], error),
+    }
+}

@@ -1,0 +1,65 @@
+import std::build using { BuildOptions, project }
+import std::fs using { canonical, status }
+
+let native_source = canonical("handwritten.cpp")?;
+let carven_source = canonical("main.cv")?;
+var options = BuildOptions {
+    settings: [.CppStandard(.Cpp23), .LTO(.Off)],
+    native: {
+        include_dirs: ["."],
+        ...
+    },
+    ...
+};
+if status("custom-flags")? == .File {
+    options.native.compile_flags.push("-fno-omit-frame-pointer");
+}
+
+project({
+    profile: .Release,
+    targets: [
+        {
+            name: "path-primary",
+            kind: .StaticLibrary,
+            sources: [carven_source, native_source],
+            options: options,
+            ...
+        },
+        {
+            name: "path-secondary",
+            kind: .StaticLibrary,
+            sources: [carven_source, native_source],
+            disabled: true,
+            options: options,
+            ...
+        },
+        {
+            name: "ordinary-consumer",
+            sources: ["consumer.cpp"],
+            dependencies: ["path-primary"],
+            disabled: true,
+            options: options,
+            ...
+        }
+    ],
+    tests: [
+        {
+            name: "primary-consumer",
+            sources: ["consumer.cpp"],
+            dependencies: ["path-primary"],
+            arguments: [.ArtifactPath("path-primary")],
+            options: options,
+            ...
+        },
+        {
+            name: "secondary-consumer",
+            sources: ["consumer.cpp"],
+            dependencies: ["path-secondary"],
+            arguments: [.ArtifactPath("path-secondary")],
+            disabled: true,
+            options: options,
+            ...
+        }
+    ],
+    ...
+})?;

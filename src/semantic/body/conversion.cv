@@ -1,0 +1,213 @@
+import .reference using adapt_closure;
+import .context using { BodyInput, BodyState, ValueFact, append_value, local_id_index }
+import semantic.program.model using { CheckedExpressionKind, ConstructionRequest, ValueID }
+import semantic.type.display using type_mismatch;
+import semantic.type.forms using TypeRef;
+import semantic.type.proof using contains_callable_view;
+import semantic.type.query using {
+    ExpectedType,
+    TypeModel,
+    body_type_model,
+    callable_adaptation,
+    callable_destination,
+    is_builtin,
+    is_cpp,
+    prove_same_type,
+    shape
+}
+import source.text using { CompileError, Span, compile_error }
+
+// The instance key already witnesses every discriminant inside a static
+// argument. Converting a field of that argument consumes the same evidence.
+const fn observe_discriminant(input: BodyInput, state: BodyState, value: ValueID) {
+    let port = input.catalog.inputs;
+    if !port.active() => return;
+    let type = state.output.expressions[value.index].value_type;
+    var base = value;
+    while {
+        match state.output.expressions[base.index].kind {
+            .EnumCase(item, _) if base.index == value.index => {
+                port.read(.Type(type, .CaseAt(item)), .Observe);
+                return;
+            },
+            .Field(parent, _) => { base = parent; },
+            .Local(binding) => {
+                let index = local_id_index(state, binding);
+                if index < state.locals.length() && state.locals[index].stage == .Static {
+                    match state.output.bindings[binding].origin {
+                        .Parameter(_) => return,
+                        _ => {},
+                    }
+                }
+                break;
+            },
+            .Constant(reference) => {
+                match input.environment {
+                    .Instance(instance) => {
+                        for root in input.catalog.instances.arguments[instance.index] {
+                            if root.index == reference.root.index => return;
+                        }
+                    },
+                    _ => {},
+                }
+                break;
+            },
+            _ => break,
+        }
+    }
+    port.read(.Type(type, .Members), .Observe);
+}
+
+const fn explicit_type(expected: ExpectedType, span: Span) -> TypeRef throw CompileError =>
+    match expected {
+        .Type(value) => value,
+        .Infer => throw compile_error(span, "this expression requires an expected type"),
+    };
+
+const fn pointer_conversion(
+    model: TypeModel,
+    source: TypeRef,
+    target: TypeRef,
+    explicit: bool
+) -> bool =>
+    match shape(model, source) {
+        .Pointer(from, from_access) => match shape(model, target) {
+            .Pointer(to, to_access) =>
+                (from_access == to_access || to_access == .Read)
+                && (prove_same_type(model, from, to) == .Yes
+                    || (explicit
+                        && (is_builtin(model, from, .Void) || is_builtin(model, to, .Void)))),
+            _ => false,
+        },
+        _ => false,
+    };
+
+enum ValueConversionKind {
+    Unavailable,
+    Pending,
+    Identity,
+    Native,
+    NativeCallableBorrow,
+    StringFromStr,
+    StringAsStr,
+    PointerRead,
+    SequenceView,
+}
+
+const fn value_conversion(
+    model: TypeModel,
+    actual: TypeRef,
+    expected: TypeRef
+) -> ValueConversionKind {
+    let equality = prove_same_type(model, actual, expected);
+    if equality == .Yes => return .Identity;
+    if is_cpp(model, actual) || is_cpp(model, expected) => return if contains_callable_view(
+        model,
+        expected
+    ) {
+        .NativeCallableBorrow
+    } else {
+        .Native
+    };
+    if is_builtin(model, expected, .String) && is_builtin(model, actual, .Str) =>
+        return .StringFromStr;
+    if is_builtin(model, expected, .Str) && is_builtin(model, actual, .String) =>
+        return .StringAsStr;
+    if pointer_conversion(model, actual, expected, false) => return .PointerRead;
+    match shape(model, expected) {
+        .Slice(element) => {
+            match shape(model, actual) {
+                .Vector(source) | .Array(source, _) => {
+                    if prove_same_type(model, source, element) == .Yes => return .SequenceView;
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return if equality == .Pending { .Pending } else { .Unavailable };
+}
+
+const fn coerce(
+    input: BodyInput,
+    &state: BodyState,
+    value: ValueID,
+    context: ExpectedType,
+    span: Span
+) -> ValueID throw CompileError + ConstructionRequest {
+    match context {
+        .Infer => return value,
+        .Type(_) => {}
+    }
+    let expected = explicit_type(context, span)?;
+    let model = body_type_model(input);
+    let actual = state.output.expressions[value.index].value_type;
+    let conversion = value_conversion(model, actual, expected);
+    if (conversion == .Unavailable || conversion == .Pending)
+        && callable_destination(model, expected)
+    {
+        match callable_adaptation(model, actual, expected)? {
+            .Exact => return value,
+            .Widening | .Pending => {
+                let kind = match state.output.expressions[value.index].kind {
+                    .FunctionValue(target) => CheckedExpressionKind::FunctionValue(target),
+                    _ => CheckedExpressionKind::CallableWiden(value),
+                };
+                return append_value(&state, kind, expected, span, {});
+            },
+            .Incompatible => {
+                let converted = adapt_closure(input, value, expected, span, &state)?;
+                match converted {
+                    .Present(view) => return view,
+                    .Absent => {},
+                }
+            },
+        }
+    }
+
+    return match conversion {
+        .Identity => value,
+        .Native | .PointerRead => append_value(
+            &state,
+            .Cast(value, .Contextual),
+            expected,
+            span,
+            ValueFact {}
+        ),
+        .StringFromStr => append_value(
+            &state,
+            .Intrinsic(.StringFromStr, [value]),
+            expected,
+            span,
+            ValueFact {}
+        ),
+        .StringAsStr => append_value(
+            &state,
+            .Intrinsic(.StringAsStr, [value]),
+            expected,
+            span,
+            ValueFact {}
+        ),
+        .SequenceView => append_value(
+            &state,
+            .Intrinsic(.SequenceSlice, [value]),
+            expected,
+            span,
+            ValueFact {}
+        ),
+        .Pending => {
+            state.output.constraints.push({
+                site: .Expression(value),
+                expected: expected,
+                span: span,
+                inherited: false,
+            });
+            value
+        },
+        .NativeCallableBorrow => throw compile_error(
+            span,
+            "an undeclared C++ contract cannot establish a Carven callable borrow"
+        ),
+        .Unavailable => throw type_mismatch(span, model, expected, actual),
+    };
+}

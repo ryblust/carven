@@ -1,0 +1,31 @@
+import .interface using { NativeView, ReplyFailure, first, reply, text }
+import .message using { Reply, ReplyTag, ReplyTag_text }
+import "lifetime.hpp" using codegen_fixture as probe;
+
+const frozen: Reply = .Text({ text: "frozen" });
+
+private fn main() throw ReplyFailure {
+    assert(ReplyTag::text_code() == 1 && ReplyTag_text::code() == 2);
+    let values: [probe::Tracked; 1] = [probe::make(53)];
+    let view = NativeView { values: values };
+    probe::remember(values[0]);
+    let (selected, borrowed) = first(view);
+    var code = 0;
+    try {
+        reply(false)?;
+    } catch {
+        ReplyFailure(failure) => { code = failure.code; },
+    }
+    println("interface", text(reply(true)?), selected, code, borrowed);
+    var current = reply(true)?;
+    let copied = current;
+    current = .Empty;
+    current = copied;
+    println("enum", text(current), text(copied), text(frozen));
+    let initial: [Reply; 1] = {};
+    let default_text = match initial[0] {
+        .Text(message) => message.text.is_empty(),
+        .Empty => false,
+    };
+    println("default", default_text);
+}

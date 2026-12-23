@@ -1,0 +1,613 @@
+import .name using { TargetNamePlanView, stored_name_spelling }
+import .plan using TargetTypeRef;
+import semantic.callable.contracts using function_contract;
+import semantic.program.model using { CheckedProgramView, ParameterContract }
+import semantic.type.canonical using {
+    BuiltinType,
+    CppName,
+    CppOperation,
+    CppQuery,
+    TypeID,
+    is_cpp,
+}
+import semantic.type.contents using has;
+
+// The checked field index survives lowering. Only the physical type chooses
+// whether the index names a record member or a path through positional storage.
+enum ProductLayout {
+    Flat,
+    Record(usize),
+    Nested,
+}
+
+struct TargetTypePlanView {
+    layouts: [ProductLayout],
+    spellings: [String],
+    adaptive_read: [bool],
+    native_values: [bool],
+    tagged_enums: [bool],
+    owned_enums: [bool],
+    outlined_enums: [bool],
+}
+
+const fn read_reference_parameter(
+    program: CheckedProgramView,
+    types: TargetTypePlanView,
+    parameter: ParameterContract<TypeID>,
+    stable: bool
+) -> bool =>
+    parameter.access == .Read
+    && (stable
+        || (!types.adaptive_read[parameter.value_type.index]
+            && has(program.type_contents, parameter.value_type, .Storage)));
+
+const fn stored_type_spelling(plan: TargetTypePlanView, type: TargetTypeRef) -> str =>
+    plan.spellings[type.index].as_str();
+
+const fn builtin_spelling(kind: BuiltinType) -> str =>
+    match kind {
+        .I8 => "::std::int8_t",
+        .I16 => "::std::int16_t",
+        .I32 => "::std::int32_t",
+        .I64 => "::std::int64_t",
+        .U8 => "::std::uint8_t",
+        .U16 => "::std::uint16_t",
+        .U32 => "::std::uint32_t",
+        .U64 => "::std::uint64_t",
+        .Usize => "::std::size_t",
+        .Isize => "::std::ptrdiff_t",
+        .F32 => "float",
+        .F64 => "double",
+        .Bool => "bool",
+        .Char => "char32_t",
+        .Void => "::carven::runtime::Void",
+        .Str => "::std::string_view",
+        .StrCharsView => "::carven::runtime::StrCharsView",
+        .String => "::carven::runtime::String",
+        .F32x4 => "::carven::runtime::simd::F32x4",
+        .F32x8 => "::carven::runtime::simd::F32x8",
+        .Mask4 => "::carven::runtime::simd::Mask4",
+        .Mask8 => "::carven::runtime::simd::Mask8",
+        .U8x16 => "::carven::runtime::simd::U8x16",
+        .U8x32 => "::carven::runtime::simd::U8x32",
+        .Mask16 => "::carven::runtime::simd::Mask16",
+        .Mask32 => "::carven::runtime::simd::Mask32",
+    };
+
+enum NativeHead {
+    Name(CppName<TypeID>),
+    Receiver,
+    Member(String),
+}
+
+enum NativeArguments {
+    None,
+    Call,
+    Construct,
+    Subscript,
+}
+
+const fn delimiters(arguments: NativeArguments) -> (str, str) =>
+    match arguments {
+        .None => ("", ""),
+        .Call => ("(", ")"),
+        .Construct => ("{", "}"),
+        .Subscript => ("[", "]"),
+    };
+
+struct NativeSyntax {
+    head: NativeHead,
+    first: usize,
+    arguments: NativeArguments,
+}
+
+// Hypothetical type queries and actual delegated operations share this syntax choice.
+const fn native_syntax(operation: CppOperation<CppName<TypeID>>) -> NativeSyntax =>
+    match operation {
+        .Name(name) => {
+            head: .Name(name),
+            first: 0,
+            arguments: .None
+        },
+        .Call(name) => {
+            head: .Name(name),
+            first: 0,
+            arguments: .Call
+        },
+        .Construct(name) => {
+            head: .Name(name),
+            first: 0,
+            arguments: .Construct
+        },
+        .Invoke => {
+            head: .Receiver,
+            first: 1,
+            arguments: .Call
+        },
+        .Index => {
+            head: .Receiver,
+            first: 1,
+            arguments: .Subscript
+        },
+        .Member(name) => {
+            head: .Member(name),
+            first: 1,
+            arguments: .None
+        },
+        .Method(name) => {
+            head: .Member(name),
+            first: 1,
+            arguments: .Call
+        },
+    };
+
+private class TypeWriter {
+    program: CheckedProgramView,
+    names: TargetNamePlanView,
+    adaptive_read: [bool],
+    text: String,
+
+    const fn new(
+        program: CheckedProgramView,
+        names: TargetNamePlanView,
+        adaptive_read: [bool]
+    ) -> TypeWriter => {
+        program: program,
+        names: names,
+        adaptive_read: adaptive_read,
+        ...
+    };
+
+    private const fn is_void(self, type: TypeID) -> bool =>
+        match self.program.types[type.index].kind {
+            .Builtin(.Void) => true,
+            _ => false,
+        };
+
+    private const fn result(&self, type: TypeID) -> void {
+        if self.is_void(type) => self.text.append("void");
+        else => self.type(type);
+    }
+
+    private const fn carrier(&self, name: str, result: TypeID, failures: [TypeID]) -> void {
+        self.text.append(name);
+        self.text.append("<");
+        self.result(result);
+        for failure in failures {
+            self.text.append(", ");
+            self.type(failure);
+        }
+        self.text.append(">");
+    }
+
+    private const fn parameter(&self, parameter: ParameterContract<TypeID>) -> void {
+        let type = parameter.value_type;
+        if parameter.access == .Read && self.adaptive_read[type.index] {
+            self.text.append("::carven::runtime::ReadArg<");
+            self.type(type);
+            self.text.append(">");
+            return;
+        }
+        if parameter.access == .Read && has(self.program.type_contents, type, .Storage) {
+            self.text.append("const ");
+            self.type(type);
+            self.text.append("&");
+            return;
+        }
+        self.type(type);
+        if parameter.access == .Write => self.text.append("&");
+    }
+
+    private const fn native_name(&self, name: CppName<TypeID>) -> void {
+        match name.scope {
+            .Global => self.text.append("::"),
+            .Module(module) => {
+                self.text.append(
+                    stored_name_spelling(self.names, self.names.native_scopes[module])
+                );
+                self.text.append("::");
+            },
+        }
+        for index in 0..name.parts.length() {
+            if index != 0 => self.text.append("::");
+            let part = name.parts[index];
+            self.text.append(part.name);
+            if !part.arguments.is_empty() {
+                self.text.append("<");
+                for argument in 0..part.arguments.length() {
+                    if argument != 0 => self.text.append(", ");
+                    self.type(part.arguments[argument]);
+                }
+                self.text.append(">");
+            }
+        }
+    }
+
+    private const fn operand(&self, query: CppQuery<TypeID>, index: usize) -> void {
+        let operand = query.operands[index];
+        self.text.append("::std::declval<");
+        if operand.access == .Read => self.text.append("const ");
+        self.type(operand.value_type);
+        self.text.append(if operand.access == .Take { "&&>()" } else { "&>()" });
+    }
+
+    private const fn query(&self, query: CppQuery<TypeID>) -> void {
+        let syntax = native_syntax(query.operation);
+        match syntax.head {
+            .Name(name) => self.native_name(name),
+            .Receiver => {
+                self.text.append("(");
+                self.operand(query, 0);
+                self.text.append(")");
+            },
+            .Member(name) => {
+                self.text.append("(");
+                self.operand(query, 0);
+                self.text.append(").");
+                self.text.append(name);
+            },
+        }
+        if syntax.arguments != .None {
+            let (open, close) = delimiters(syntax.arguments);
+            self.text.append(open);
+            for index in syntax.first..query.operands.length() {
+                if index != syntax.first => self.text.append(", ");
+                self.operand(query, index);
+            }
+            self.text.append(close);
+        }
+    }
+
+    private const fn type(&self, id: TypeID) -> void {
+        match self.program.types[id.index].kind {
+            .Builtin(kind) => self.text.append(builtin_spelling(kind)),
+            .Pointer(target, access) => {
+                self.text.append("::std::add_pointer_t<");
+                if access == .Read => self.text.append("::std::add_const_t<");
+                self.result(target);
+                if access == .Read => self.text.append(">");
+                self.text.append(">");
+            },
+            .Vector(element) | .Slice(element) | .Range(element) => {
+                self.text.append(
+                    match self.program.types[id.index].kind {
+                        .Vector(_) => "::carven::runtime::Vector<",
+                        .Slice(_) => "::carven::runtime::Slice<",
+                        _ => "::carven::runtime::Range<",
+                    }
+                );
+                self.type(element);
+                self.text.append(">");
+            },
+            .Array(element, extent) => {
+                self.text.append("::std::array<");
+                self.type(element);
+                self.text.append_format(f", {extent}>");
+            },
+            .Tuple(elements) => {
+                self.text.append("::carven::runtime::Tuple<");
+                for index in 0..elements.length() {
+                    if index != 0 => self.text.append(", ");
+                    self.type(elements[index]);
+                }
+                self.text.append(">");
+            },
+            .Callable(signature) => {
+                self.text.append("::carven::runtime::FunctionRef<");
+                self.carrier("::carven::runtime::Outcome", signature.result, signature.failures);
+                self.text.append("(");
+                for index in 0..signature.parameters.length() {
+                    if index != 0 => self.text.append(", ");
+                    self.parameter(signature.parameters[index]);
+                }
+                self.text.append(") noexcept>");
+            },
+            .Operation(result, failures) => self.carrier(
+                "::carven::runtime::execution::AsyncOperation",
+                result,
+                failures
+            ),
+            .Record(index) => self.text.append(
+                stored_name_spelling(self.names, self.names.records[index])
+            ),
+            .Enum(index) => self.text.append(
+                stored_name_spelling(self.names, self.names.enums[index])
+            ),
+            .CppNamed(name) => self.native_name(name),
+            .CppQuery(query) => {
+                self.text.append("::carven::runtime::NativeValue<::std::remove_cvref_t<decltype(");
+                self.query(query);
+                self.text.append(")>>");
+            },
+        }
+    }
+
+    const fn native_spelling(
+        program: CheckedProgramView,
+        names: TargetNamePlanView,
+        adaptive_read: [bool],
+        name: CppName<TypeID>
+    ) -> String {
+        var writer = TypeWriter::new(program, names, adaptive_read);
+        writer.native_name(name);
+        return (&&writer).text;
+    }
+
+    const fn spelling(
+        program: CheckedProgramView,
+        names: TargetNamePlanView,
+        adaptive_read: [bool],
+        type: TypeID
+    ) -> String {
+        var writer = TypeWriter::new(program, names, adaptive_read);
+        writer.type(type);
+        return (&&writer).text;
+    }
+}
+
+private struct CppReadContents {
+    native: bool,
+    storage: bool,
+}
+
+struct CppTypePolicies {
+    adaptive_read: Vector<bool>,
+    native_values: Vector<bool>,
+    tagged_enums: Vector<bool>,
+    owned_enums: Vector<bool>,
+    outlined_enums: Vector<bool>,
+}
+
+private const fn cpp_contents(program: CheckedProgramView) -> Vector<CppReadContents> {
+    var contents: Vector<CppReadContents> = [];
+    for value in program.types {
+        contents.push({
+            native: is_cpp(value.kind)
+                || match value.kind {
+                    .Operation(_, _) => true,
+                    _ => false,
+                },
+            storage: match value.kind {
+                .Builtin(.String) | .Vector(_) | .Array(_, _) | .Operation(_, _) => true,
+                _ => false,
+            },
+        });
+    }
+    var changed = true;
+    while changed {
+        changed = false;
+        for index in 0..program.types.length() {
+            var native = contents[index].native;
+            var storage = contents[index].storage;
+            match program.types[index].kind {
+                .Vector(element) | .Array(element, _) | .Range(element) => {
+                    native = native || contents[element.index].native;
+                },
+                // A slice stores a pointer and length, independent of the
+                // element's native copy/destruction behavior.
+                .Slice(_) => {},
+                .Tuple(elements) => {
+                    for element in elements {
+                        native = native || contents[element.index].native;
+                        storage = storage || contents[element.index].storage;
+                    }
+                },
+                .Record(record) => {
+                    for field in program.records[record].fields {
+                        native = native || contents[field.value_type.index].native;
+                        storage = storage || contents[field.value_type.index].storage;
+                    }
+                },
+                .Enum(enumeration) => {
+                    for item in program.enums[enumeration].cases {
+                        for element in item.payload {
+                            native = native || contents[element.index].native;
+                            storage = storage || contents[element.index].storage;
+                        }
+                    }
+                },
+                _ => {},
+            }
+            if native != contents[index].native || storage != contents[index].storage {
+                contents[index] = {
+                    native: native,
+                    storage: storage
+                };
+                changed = true;
+            }
+        }
+    }
+    return contents;
+}
+
+private const fn name_arguments(name: CppName<TypeID>, &pending: Vector<TypeID>) {
+    for part in name.parts {
+        pending.append(part.arguments);
+    }
+}
+
+// Native definitions can directly observe a nominal's storage and lifecycle.
+// Follow concrete signature and template arguments through their exposed types.
+private const fn native_enums(program: CheckedProgramView) -> Vector<bool> {
+    var pending: Vector<TypeID> = [];
+    for function in program.functions {
+        match function.body {
+            .Native(native) => name_arguments(native.target, &pending),
+            _ => continue,
+        }
+        let contract = function_contract(program.callables, function);
+        pending.push(contract.result);
+        pending.append(contract.failures);
+        for parameter in contract.parameters {
+            pending.push(parameter.value_type);
+        }
+    }
+    var seen: Vector<bool> = [];
+    for type in program.types {
+        seen.push(false);
+        match type.kind {
+            .CppNamed(name) => name_arguments(name, &pending),
+            .CppQuery(query) => {
+                for operand in query.operands {
+                    pending.push(operand.value_type);
+                }
+                match query.operation {
+                    .Name(name) | .Call(name) | .Construct(name) => name_arguments(name, &pending),
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+
+    var visible: Vector<bool> = [];
+    for _ in program.enums {
+        visible.push(false);
+    }
+    while !pending.is_empty() {
+        let type = pending.pop();
+        if seen[type.index] => continue;
+        seen[type.index] = true;
+        match program.types[type.index].kind {
+            .Enum(index) => {
+                visible[index] = true;
+                for item in program.enums[index].cases {
+                    pending.append(item.payload);
+                }
+            },
+            .Record(index) => {
+                for field in program.records[index].fields {
+                    pending.push(field.value_type);
+                }
+            },
+            .Pointer(element, _)
+                | .Slice(element)
+                | .Array(element, _)
+                | .Vector(element)
+                | .Range(element) => pending.push(element),
+            .Tuple(elements) => pending.append(elements),
+            .Operation(result, failures) => {
+                pending.push(result);
+                pending.append(failures);
+            },
+            .Callable(signature) => {
+                pending.push(signature.result);
+                pending.append(signature.failures);
+                for parameter in signature.parameters {
+                    pending.push(parameter.value_type);
+                }
+            },
+            _ => {},
+        }
+    }
+    return visible;
+}
+
+// This private representation query supplements the published Carven Read mode.
+const fn cpp_type_policies(program: CheckedProgramView, hosted_enums: [bool]) -> CppTypePolicies {
+    let contents = cpp_contents(program);
+    let visible = native_enums(program);
+    var policies: Vector<bool> = [];
+    var native: Vector<bool> = [];
+    for value in contents {
+        policies.push(value.native && !value.storage);
+        native.push(value.native);
+    }
+    var tagged: Vector<bool> = [];
+    var owned: Vector<bool> = [];
+    var outlined: Vector<bool> = [];
+    for _ in program.enums {
+        tagged.push(false);
+        owned.push(false);
+        outlined.push(false);
+    }
+    for index in 0..program.types.length() {
+        match program.types[index].kind {
+            .Enum(enumeration) => {
+                let type = program.enums[enumeration];
+                if contents[index].native
+                    || (!hosted_enums.is_empty() && hosted_enums[enumeration]) =>
+                    continue;
+                match (type.profile, program.declarations[type.declaration.index].origin) {
+                    (.Payload, .Source(_)) => {},
+                    _ => continue,
+                }
+                // The generated union's special members use the language-owned contracts.
+                // Function references require a selected constructor and have no default.
+                let id = TypeID { index };
+                let storage = has(program.type_contents, id, .Storage);
+                outlined[enumeration] = storage;
+                if !visible[enumeration] && !has(program.type_contents, id, .CallableView) {
+                    tagged[enumeration] = true;
+                    owned[enumeration] = storage;
+                }
+            },
+            _ => {},
+        }
+    }
+    return {
+        adaptive_read: &&policies,
+        native_values: &&native,
+        tagged_enums: &&tagged,
+        owned_enums: &&owned,
+        outlined_enums: &&outlined
+    };
+}
+
+class TargetTypePlan {
+    layouts: Vector<ProductLayout>,
+    spellings: Vector<String>,
+    policies: CppTypePolicies,
+
+    const fn build(
+        program: CheckedProgramView,
+        names: TargetNamePlanView,
+        hosted_enums: [bool]
+    ) -> TargetTypePlan {
+        let policies = cpp_type_policies(program, hosted_enums);
+        var layouts = Vector<ProductLayout>::with_capacity(program.types.length());
+        var spellings: Vector<String> = [];
+        for index in 0..program.types.length() {
+            layouts.push(
+                match program.types[index].kind {
+                    .Tuple(_) => .Nested,
+                    .Record(record) => .Record(record),
+                    _ => .Flat,
+                }
+            );
+            spellings.push(
+                TypeWriter::spelling(program, names, policies.adaptive_read, { index: index })
+            );
+        }
+        return {
+            layouts: &&layouts,
+            spellings: &&spellings,
+            policies: &&policies,
+        };
+    }
+
+    // Source TypeID indices occupy the prefix; derived spellings only need a stable reference.
+    const fn add(&self, &&spelling: String) -> TargetTypeRef {
+        let reference = TargetTypeRef { index: self.spellings.length() };
+        self.layouts.push(.Flat);
+        self.spellings.push(&&spelling);
+        return reference;
+    }
+
+    const fn view(self) -> TargetTypePlanView => {
+        layouts: self.layouts,
+        spellings: self.spellings,
+        adaptive_read: self.policies.adaptive_read,
+        native_values: self.policies.native_values,
+        tagged_enums: self.policies.tagged_enums,
+        owned_enums: self.policies.owned_enums,
+        outlined_enums: self.policies.outlined_enums,
+    };
+}
+
+const fn native_type_name(
+    program: CheckedProgramView,
+    names: TargetNamePlanView,
+    adaptive_read: [bool],
+    name: CppName<TypeID>
+) -> String => TypeWriter::native_spelling(program, names, adaptive_read, name);

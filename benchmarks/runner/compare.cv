@@ -1,0 +1,10 @@
+import .products using run_products;
+import .support using BenchmarkError;
+import std::fs using { FileError, canonical, join, status }
+
+private fn main(args) throw FileError + BenchmarkError {
+    let project = canonical(".")?;
+    if status(join(project, "runner/compare.cv"))? != .File =>
+        throw BenchmarkError::Failed("run the product comparison from the benchmarks directory");
+    run_products(project, args, "runtime")?;
+}

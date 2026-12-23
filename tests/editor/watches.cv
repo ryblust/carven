@@ -1,0 +1,99 @@
+import std::json using { JSONValue, JSONValueError }
+
+enum WatchAnswer {
+    Accept,
+    Reject,
+    Hold,
+}
+
+struct WatchProof {
+    parent: String,
+    scan: String,
+    configuration: bool,
+    membership: bool,
+    missing: bool,
+    ancestor: bool,
+    answer: WatchAnswer,
+    active: String,
+    previous: String,
+    rejected: String,
+    pending: String,
+    retired: Vector<String>,
+}
+
+const fn watch_ack(id: JSONValue, success: bool) -> JSONValue throw JSONValueError {
+    var response = JSONValue::object();
+    response.set("jsonrpc", JSONValue::string("2.0"))?;
+    let correlation = id;
+    response.set("id", &&correlation)?;
+    if success {
+        response.set("result", JSONValue::null())?;
+    } else {
+        var error = JSONValue::object();
+        error.set("code", JSONValue::integer(-32603))?;
+        error.set("message", JSONValue::string("Registration rejected by test client"))?;
+        response.set("error", &&error)?;
+    }
+    return response;
+}
+
+const fn watch_answer(value: JSONValue, &proof: WatchProof) -> JSONValue throw JSONValueError {
+    let id = value.get("id")?;
+    match value.get_str("method")? {
+        "client/registerCapability" => {
+            var first = String {};
+            var missing = false;
+            for entry in value.get("params")?.elements_at("registrations")? {
+                if entry.get_str("method")? != "workspace/didChangeWatchedFiles" => continue;
+                for watcher in entry.get("registerOptions")?.elements_at("watchers")? {
+                    let glob = watcher.get("globPattern")?;
+                    if glob.kind() != .Object => continue;
+                    let base = glob.get_str("baseUri")?;
+                    let pattern = glob.get_str("pattern")?;
+                    let kind = watcher.get_i64("kind")?;
+                    if base == proof.scan && pattern == "*" && kind == 5 => proof.membership = true;
+                    if base != proof.parent => continue;
+                    if pattern == "first.settings" && kind == 7 => first = entry.get_str("id")?;
+                    if pattern == "optional/pending.txt" && kind == 7 => missing = true;
+                    if pattern == "optional" && kind == 5 => proof.ancestor = true;
+                }
+            }
+            proof.configuration = proof.configuration || !first.is_empty();
+            proof.missing = proof.missing || missing;
+            if !first.is_empty() {
+                if missing {
+                    match proof.answer {
+                        .Reject => {
+                            proof.previous = proof.active;
+                            proof.rejected = id.as_str()?;
+                            proof.answer = .Accept;
+                            return watch_ack(id, false)?;
+                        },
+                        .Hold => {
+                            proof.pending = id.as_str()?;
+                            proof.answer = .Accept;
+                            return JSONValue::null();
+                        },
+                        .Accept => {},
+                    }
+                }
+                proof.active = first;
+            }
+        },
+        "client/unregisterCapability" => {
+            for entry in value.get("params")?.elements_at("unregisterations")? {
+                proof.retired.push(entry.get_string("id")?);
+            }
+        },
+        _ => {},
+    }
+    return watch_ack(id, true)?;
+}
+
+const fn retirement_count(proof: WatchProof) -> usize {
+    var count = 0usize;
+    for registration in proof.retired {
+        if registration == proof.previous => count += 1;
+    }
+    return count;
+}

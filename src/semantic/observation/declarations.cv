@@ -1,0 +1,84 @@
+import project.model using ParsedModule;
+import semantic.program.catalog using CatalogView;
+import semantic.program.model using { DeclID, DeclarationSource }
+import semantic.type.forms using NominalInput;
+import std::collections using Lookup;
+
+const fn declared_nominal(catalog: CatalogView, declaration: DeclID) -> Lookup<NominalInput> {
+    if declaration.index >= catalog.declarations.length() => return .Missing;
+    return match catalog.declarations[declaration.index].kind {
+        .Nominal(index) => match catalog.type_forms.definitions[index].body {
+            .Unbound(owner) => .Found(owner),
+            _ => .Missing,
+        },
+        _ => .Missing,
+    };
+}
+
+const fn declared_operation(catalog: CatalogView, operation: DeclID) -> Lookup<DeclarationSource> =>
+    match catalog.declarations[operation.index].origin {
+        .Source(source) => .Found(source),
+        .Provided => .Missing,
+    };
+
+const fn declared_source_owner(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    owner: DeclID,
+    record: bool
+) -> Lookup<NominalInput> {
+    match catalog.declarations[owner.index].origin {
+        .Provided => {},
+        .Source(source) => {
+            let module = source.source;
+            if record {
+                let records = modules[module].syntax.records;
+                for index in 0..records.length() {
+                    let name = records[index].name_span;
+                    if name.start == source.name_span.start && name.end == source.name_span.end =>
+                        return .Found(.Record(module, index));
+                }
+            } else {
+                let enums = modules[module].syntax.enums;
+                for index in 0..enums.length() {
+                    let name = enums[index].name_span;
+                    if name.start == source.name_span.start && name.end == source.name_span.end =>
+                        return .Found(.Enum(module, index));
+                }
+            }
+        },
+    }
+    return .Missing;
+}
+
+const fn declared_member_count(modules: [ParsedModule], owner: NominalInput) -> usize =>
+    match owner {
+        .Record(module, index) => modules[module].syntax.records[index].fields.length(),
+        .Enum(module, index) => modules[module].syntax.enums[index].cases.length(),
+    };
+
+const fn declared_member(
+    modules: [ParsedModule],
+    owner: NominalInput,
+    index: usize
+) -> DeclarationSource =>
+    match owner {
+        .Record(module, record) => {
+            let field = modules[module].syntax.records[record].fields[index];
+            DeclarationSource {
+                source: module,
+                name_span: field.span,
+                signature_span: field.signature_span,
+                span: field.signature_span,
+            }
+        },
+        .Enum(module, definition) => {
+            let item = modules[module].syntax.enums[definition].cases[index];
+            DeclarationSource {
+                source: module,
+                name_span: item.name_span,
+                signature_span: item.span,
+                span: item.span,
+            }
+        },
+    };

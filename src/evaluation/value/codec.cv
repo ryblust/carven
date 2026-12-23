@@ -1,0 +1,318 @@
+import .storage using {
+    Memory,
+    ObjectID,
+    ChildIDs,
+    ValueKind,
+    store,
+    value_children,
+    value_view,
+    has_object,
+    object_row,
+    object_type
+}
+import .tape using {
+    Atom,
+    ValueBudget,
+    ValueError,
+    ValueView,
+    atom_type,
+    export_atom,
+    import_atom,
+    require_depth
+}
+import semantic.type.canonical using TypeID;
+import std::collections using { HashSet, Lookup }
+
+private const fn record_type(view: ValueView, index: usize) -> bool {
+    let record = view.records[index];
+    return record.kind == .Struct && view.parameters[record.declaration.index].is_empty();
+}
+
+private const fn enum_type(view: ValueView, index: usize) -> bool =>
+    view.parameters[view.enums[index].declaration.index].is_empty();
+
+const fn admitted(view: ValueView, type: TypeID, unit: bool) -> bool {
+    if atom_type(view, type, unit) => return true;
+    var pending: Vector<TypeID> = [type];
+    var visited = HashSet<usize>::new();
+    while !pending.is_empty() {
+        let selected = pending.pop();
+        let key = selected.index;
+        if !visited.insert(&&key) || atom_type(view, selected, false) => continue;
+        match view.types[selected.index].kind {
+            .Record(index) if record_type(view, index) => {
+                for field in view.records[index].fields {
+                    pending.push(field.value_type);
+                }
+            },
+            .Enum(index) if enum_type(view, index) => {
+                for member in view.enums[index].cases {
+                    pending.append(member.payload);
+                }
+            },
+            .Vector(element) => pending.push(element),
+            _ => return false,
+        }
+    }
+    return true;
+}
+
+private enum ImportWork {
+    Value(TypeID),
+    Build(TypeID, usize, usize),
+}
+
+// The private transport is a preorder tape. A constructor consumes its ordered
+// descendants from the result stack. The expected TypeIDs always come from
+// the checked program, so a host-provided nominal spelling cannot select one.
+const fn import_value(
+    view: ValueView,
+    type: TypeID,
+    values: [Atom],
+    &position: usize,
+    &memory: Memory
+) -> Lookup<ObjectID> {
+    var pending: Vector<ImportWork> = [.Value(type)];
+    var roots: Vector<ObjectID> = [];
+    while !pending.is_empty() {
+        match pending.pop() {
+            .Value(expected) => {
+                if position >= values.length() => return .Missing;
+                let current = position;
+                position += 1;
+                match values[current] {
+                    .Record(header) => {
+                        match view.types[expected.index].kind {
+                            .Record(index) if record_type(view, index) => {
+                                let record = view.records[index];
+                                let declaration = view.declarations[record.declaration.index];
+                                let count = record.fields.length();
+                                if header.module != declaration.module
+                                    || header.name != declaration.name
+                                    || header.fields.length() != count
+                                    || count > values.length() - position =>
+                                    return .Missing;
+                                pending.push(.Build(expected, count, 0));
+                                var field = count;
+                                while field > 0 {
+                                    field -= 1;
+                                    if header.fields[field] != record.fields[field].name =>
+                                        return .Missing;
+                                    pending.push(.Value(record.fields[field].value_type));
+                                }
+                            },
+                            _ => return .Missing,
+                        }
+                    },
+                    .Enum(header) => {
+                        match view.types[expected.index].kind {
+                            .Enum(index) if enum_type(view, index) => {
+                                let enumeration = view.enums[index];
+                                let declaration = view.declarations[enumeration.declaration.index];
+                                if header.module != declaration.module
+                                    || header.name != declaration.name =>
+                                    return .Missing;
+                                var selected = 0usize;
+                                while selected < enumeration.cases.length()
+                                    && enumeration.cases[selected].name != header.member
+                                {
+                                    selected += 1;
+                                }
+                                if selected == enumeration.cases.length() => return .Missing;
+                                let payload = enumeration.cases[selected].payload;
+                                let count = payload.length();
+                                if header.count != count || count > values.length() - position =>
+                                    return .Missing;
+                                pending.push(.Build(expected, count, selected));
+                                var field = count;
+                                while field > 0 {
+                                    field -= 1;
+                                    pending.push(.Value(payload[field]));
+                                }
+                            },
+                            _ => return .Missing,
+                        }
+                    },
+                    .Sequence(count) => {
+                        match view.types[expected.index].kind {
+                            .Vector(element) if !atom_type(view, expected, false) => {
+                                if count > values.length() - position => return .Missing;
+                                pending.push(.Build(expected, count, 0));
+                                for _ in 0..count {
+                                    pending.push(.Value(element));
+                                }
+                            },
+                            _ => return .Missing,
+                        }
+                    },
+                    _ => {
+                        match import_atom(view, expected, values[current], &memory) {
+                            .Found(value) => roots.push(value),
+                            .Missing => return .Missing,
+                        }
+                    },
+                }
+            },
+            .Build(expected, count, selected) => {
+                let start = roots.length() - count;
+                var children = Vector<ObjectID>::with_capacity(count);
+                for index in start..roots.length() {
+                    children.push(roots[index]);
+                }
+                roots.truncate(start);
+                var kind = match view.types[expected.index].kind {
+                    .Record(_) => ValueKind::Elements(ChildIDs::listed(&&children)),
+                    .Enum(_) => ValueKind::Enum(selected, ChildIDs::listed(&&children)),
+                    .Vector(_) => ValueKind::Vector({
+                        elements: &&children,
+                        capacity: count
+                    }),
+                    _ => {
+                        assert(false, "aggregate import frames keep their checked type");
+                    },
+                };
+                roots.push(
+                    store(
+                        &memory,
+                        {
+                            value_type: expected,
+                            kind: &&kind
+                        }
+                    )
+                );
+            },
+        }
+    }
+    assert(roots.length() == 1, "a hosted value consumes one transport root");
+    return .Found(roots[0]);
+}
+
+private struct ExportWork {
+    object: ObjectID,
+    expected: TypeID,
+    depth: usize,
+}
+
+const fn export_value(
+    view: ValueView,
+    memory: Memory,
+    root: ObjectID,
+    type: TypeID,
+    &budget: ValueBudget
+) -> Lookup<Vector<Atom>> throw ValueError {
+    var output: Vector<Atom> = [];
+    var pending: Vector<ExportWork> = [
+        {
+            object: root,
+            expected: type,
+            depth: 0
+        }
+    ];
+    while !pending.is_empty() {
+        let item = pending.pop();
+        require_depth(budget, item.depth)?;
+        if !has_object(memory.values, item.object)
+            || object_type(memory, item.object.index).index != item.expected.index =>
+            return .Missing;
+        if atom_type(view, item.expected, true) {
+            match export_atom(view, memory, item.object, item.expected, &budget, item.depth)? {
+                .Found(value) => output.push(value),
+                .Missing => return .Missing,
+            }
+            continue;
+        }
+        let matches = match view.types[item.expected.index].kind {
+            .Record(_) => match object_row(memory, item.object.index)[0].kind {
+                .Elements(_) => true,
+                _ => false,
+            },
+            .Enum(_) => match object_row(memory, item.object.index)[0].kind {
+                .Enum(_, _) => true,
+                _ => false,
+            },
+            .Vector(_) => match object_row(memory, item.object.index)[0].kind {
+                .Vector(_) => true,
+                _ => false,
+            },
+            _ => false,
+        };
+        if !matches => return .Missing;
+        let children = value_children(value_view(memory.values), item.object);
+        let count = children.length();
+        if count > budget.elements =>
+            throw ValueError { message: "host value exceeds its aggregate limit", };
+        budget.elements -= count;
+        if count != 0 && item.depth == budget.depth =>
+            throw ValueError { message: "hosted result exceeds its nesting limit", };
+        match view.types[item.expected.index].kind {
+            .Record(index) if record_type(view, index) => {
+                let record = view.records[index];
+                if count != record.fields.length() => return .Missing;
+                let declaration = view.declarations[record.declaration.index];
+                var names = Vector<String>::with_capacity(count);
+                for field in record.fields {
+                    names.push(field.name);
+                }
+                output.push(
+                    .Record({
+                        module: declaration.module,
+                        name: declaration.name,
+                        fields: &&names,
+                    })
+                );
+                var field = count;
+                while field > 0 {
+                    field -= 1;
+                    pending.push({
+                        object: children.at(field),
+                        expected: record.fields[field].value_type,
+                        depth: item.depth + 1,
+                    });
+                }
+            },
+            .Enum(index) if enum_type(view, index) => {
+                match object_row(memory, item.object.index)[0].kind {
+                    .Enum(selected, _) => {
+                        let enumeration = view.enums[index];
+                        if selected >= enumeration.cases.length() => return .Missing;
+                        let member = enumeration.cases[selected];
+                        if count != member.payload.length() => return .Missing;
+                        let declaration = view.declarations[enumeration.declaration.index];
+                        output.push(
+                            .Enum({
+                                module: declaration.module,
+                                name: declaration.name,
+                                member: member.name,
+                                count: count,
+                            })
+                        );
+                        var field = count;
+                        while field > 0 {
+                            field -= 1;
+                            pending.push({
+                                object: children.at(field),
+                                expected: member.payload[field],
+                                depth: item.depth + 1,
+                            });
+                        }
+                    },
+                    _ => return .Missing,
+                }
+            },
+            .Vector(element) => {
+                output.push(.Sequence(count));
+                var index = count;
+                while index > 0 {
+                    index -= 1;
+                    pending.push({
+                        object: children.at(index),
+                        expected: element,
+                        depth: item.depth + 1,
+                    });
+                }
+            },
+            _ => return .Missing,
+        }
+    }
+    return .Found(&&output);
+}

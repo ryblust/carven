@@ -1,0 +1,427 @@
+import .lanes using { active_floats, float_method, load_floats }
+import evaluation.execution.model using {
+    Input,
+    ProgramView,
+    State,
+    Transfer,
+    admit_construction,
+    transfer_error
+}
+import evaluation.value.storage using {
+    ChildIDs,
+    Arguments,
+    Memory,
+    ObjectID,
+    ValueKind,
+    bits,
+    byte_at,
+    byte_backing,
+    byte_range,
+    bytes,
+    length,
+    floats,
+    value_real32,
+    mask,
+    store,
+    value_view,
+    object_row,
+    object_type,
+}
+import semantic.type.canonical using {
+    BinaryOperation,
+    SimdLayout,
+    SimdOperation,
+    TypeID,
+    simd_contract,
+    simd_control_limit,
+    simd_layout,
+}
+import source.text using Span;
+import std::simd using { f32x8, mask32, mask8, u8x32 }
+
+private const fn active_bytes(value: u8x32, lanes: usize) -> u8x32 =>
+    mask32::prefix(lanes).select(value, u8x32 {});
+
+private const fn active_mask(value: mask32, lanes: usize) -> mask32 =>
+    value & mask32::prefix(lanes);
+
+private const fn load_carrier(
+    memory: Memory,
+    source: ObjectID,
+    offset: usize,
+    count: usize,
+    fill: u8
+) -> u8x32 {
+    if byte_backing(memory, source) {
+        let backing = byte_range(memory, source);
+        return u8x32::load_partial(backing.slice(offset, offset + count), 0, fill);
+    }
+    var output = u8x32::splat(fill).to_array();
+    for index in 0..count {
+        output[index] = byte_at(memory, source, offset + index);
+    }
+    return u8x32::from_array(output);
+}
+
+private const lane_indices = u8x32::from_array(const for i in 0u8..32 => i);
+
+const fn binary_bytes(
+    operation: BinaryOperation,
+    left: u8x32,
+    right: u8x32,
+    lanes: usize
+) -> ValueKind {
+    let result: ValueKind = match operation {
+        .Add => .Bytes(left + right),
+        .Subtract => .Bytes(left - right),
+        .BitAnd => .Bytes(left & right),
+        .BitOr => .Bytes(left | right),
+        .BitXor => .Bytes(left ^ right),
+        .Equal => .Mask(left == right),
+        .NotEqual => .Mask(left != right),
+        .Less => .Mask(left < right),
+        .LessEqual => .Mask(left <= right),
+        .Greater => .Mask(left > right),
+        .GreaterEqual => .Mask(left >= right),
+        _ => {
+            assert(false, "checked byte SIMD operation is unsupported");
+        },
+    };
+    return match result {
+        .Bytes(value) => .Bytes(active_bytes(value, lanes)),
+        .Mask(value) => .Mask(active_mask(value, lanes)),
+        _ => {
+            assert(false, "a byte operation produces lanes or their comparison mask");
+        },
+    };
+}
+
+const fn binary_mask(
+    operation: BinaryOperation,
+    left: mask32,
+    right: mask32,
+    lanes: usize
+) -> mask32 {
+    let result = match operation {
+        .BitAnd => left & right,
+        .BitOr => left | right,
+        .BitXor => left ^ right,
+        _ => {
+            assert(false, "checked mask operation is unsupported");
+        },
+    };
+    return active_mask(result, lanes);
+}
+
+const fn invert_bytes(value: u8x32, lanes: usize) -> u8x32 => active_bytes(~value, lanes);
+
+const fn invert_mask(value: mask32, lanes: usize) -> mask32 => active_mask(~value, lanes);
+
+private const fn layout(program: ProgramView, value_type: TypeID) -> SimdLayout {
+    match program.types[value_type.index].kind {
+        .Builtin(kind) => {
+            match simd_layout(kind) {
+                .Present(found) => return found,
+                .Absent => {},
+            }
+        },
+        _ => {},
+    }
+    assert(false, "a checked SIMD operation has a vector or mask owner");
+}
+
+private const fn bounds_error(input: Input, span: Span) -> Transfer =>
+    transfer_error(input.source, span, "SIMD index or memory range is out of bounds");
+
+// Every operand has already been delivered in source order. Static controls are
+// ordinary checked values here; the source contract owns their stage requirement.
+const fn simd(
+    input: Input,
+    operation: SimdOperation,
+    result_type: TypeID,
+    args: Arguments,
+    span: Span,
+    &state: State
+) -> ObjectID throw Transfer {
+    let contract = simd_contract(operation);
+    let owner = if contract.factory {
+        result_type
+    } else {
+        object_type(state.result.memory, args.at(0).index)
+    };
+    let shape = layout(input.program, owner);
+    let lanes = shape.lanes;
+    var controls = u8x32 {};
+    match contract.control {
+        .Static(index) => {
+            let limit = simd_control_limit(contract, shape);
+            if contract.inputs[index] == .Indices {
+                controls = load_carrier(state.result.memory, args.at(index), 0, lanes, 0);
+                if (controls >= u8x32::splat(limit as u8)).any() => throw bounds_error(input, span);
+            } else if bits(state.result.memory, args.at(index)) >= limit as u64 {
+                throw bounds_error(input, span);
+            }
+        },
+        .Runtime => {},
+    }
+
+    let kind: ValueKind = match operation {
+        .Splat => if shape.element == .F32 {
+            .Floats(
+                active_floats(
+                    f32x8::splat(value_real32(value_view(state.result.memory.values), args.at(0))),
+                    lanes
+                )
+            )
+        } else {
+            .Bytes(active_bytes(u8x32::splat(bits(state.result.memory, args.at(0)) as u8), lanes))
+        },
+        .FromArray | .Load | .LoadPartial => {
+            let source = args.at(0);
+            let count = length(state.result.memory, source);
+            let offset = if operation == .FromArray {
+                0usize
+            } else {
+                bits(state.result.memory, args.at(1)) as usize
+            };
+            if offset > count || (operation != .LoadPartial && lanes > count - offset) =>
+                throw bounds_error(input, span);
+            let available = if count - offset < lanes { count - offset } else { lanes };
+            if shape.element == .F32 {
+                let fill = if operation == .LoadPartial {
+                    value_real32(value_view(state.result.memory.values), args.at(2))
+                } else { 0 };
+                .Floats(load_floats(state.result.memory, source, offset, available, fill, lanes))
+            } else {
+                let fill = if operation == .LoadPartial {
+                    bits(state.result.memory, args.at(2)) as u8
+                } else { 0u8 };
+                .Bytes(
+                    active_bytes(
+                        load_carrier(state.result.memory, source, offset, available, fill),
+                        lanes
+                    )
+                )
+            }
+        },
+        .ToArray => {
+            admit_construction(input.source, span, lanes, state)?;
+            let source = args.at(0);
+            let element = match input.program.types[result_type.index].kind {
+                .Array(element, _) => element,
+                _ => {
+                    assert(false, "SIMD to_array has a fixed array result");
+                },
+            };
+            var children = Vector<ObjectID>::with_capacity(lanes);
+            for index in 0..lanes {
+                let lane: ValueKind = match object_row(state.result.memory, source.index)[0].kind {
+                    .Bytes(value) => .Integer(value.lane(index) as u64),
+                    .Floats(value) => .Real32(value.lane(index)),
+                    _ => {
+                        assert(false, "to_array requires SIMD lanes");
+                    },
+                };
+                children.push(
+                    store(
+                        &state.result.memory,
+                        {
+                            value_type: element,
+                            kind: &&lane
+                        }
+                    )
+                );
+            }
+            .Elements(ChildIDs::listed(&&children))
+        },
+        .Lane | .WithLane => {
+            let index = bits(state.result.memory, args.at(1));
+            if index >= lanes as u64 => throw bounds_error(input, span);
+            if shape.element == .F32 {
+                let result = floats(state.result.memory, args.at(0));
+                if operation == .Lane {
+                    .Real32(result.lane(index as usize))
+                } else {
+                    .Floats(
+                        result.with_lane(
+                            index as usize,
+                            value_real32(value_view(state.result.memory.values), args.at(2))
+                        )
+                    )
+                }
+            } else if operation == .Lane {
+                .Integer(bytes(state.result.memory, args.at(0)).lane(index as usize) as u64)
+            } else {
+                .Bytes(
+                    active_bytes(
+                        bytes(state.result.memory, args.at(0)).with_lane(
+                            index as usize,
+                            bits(state.result.memory, args.at(2)) as u8
+                        ),
+                        lanes
+                    )
+                )
+            }
+        },
+        .Swizzle if shape.element == .F32 => {
+            let source = floats(state.result.memory, args.at(0));
+            var result = f32x8 {}.to_array();
+            for index in 0..lanes {
+                result[index] = source.lane(controls.lane(index) as usize);
+            }
+            .Floats(f32x8::from_array(result))
+        },
+        .Swizzle => {
+            .Bytes(active_bytes(bytes(state.result.memory, args.at(0)).lookup(controls), lanes))
+        },
+        .Lookup => {
+            let count = layout(input.program, result_type).lanes;
+            .Bytes(
+                active_bytes(
+                    bytes(state.result.memory, args.at(0)).lookup(
+                        bytes(state.result.memory, args.at(1))
+                    ),
+                    count
+                )
+            )
+        },
+        .Extract if shape.element == .F32 => {
+            let left = floats(state.result.memory, args.at(0));
+            let right = floats(state.result.memory, args.at(1));
+            let offset = bits(state.result.memory, args.at(2)) as usize;
+            var result = f32x8 {}.to_array();
+            for index in 0..lanes {
+                let position = index + offset;
+                result[index] = if position < lanes { left.lane(position) } else { right.lane(
+                        position - lanes
+                    ) };
+            }
+            .Floats(f32x8::from_array(result))
+        },
+        .Extract => {
+            let positions = lane_indices
+            + u8x32::splat(bits(state.result.memory, args.at(2)) as u8);
+            let first = bytes(state.result.memory, args.at(0)).lookup(positions);
+            let second = bytes(state.result.memory, args.at(1)).lookup(
+                positions - u8x32::splat(lanes as u8)
+            );
+            .Bytes(active_bytes(first | second, lanes))
+        },
+        .ShiftLeft | .ShiftRight => {
+            let count = bits(state.result.memory, args.at(1));
+            var result = bytes(state.result.memory, args.at(0));
+            for _ in 0..(count as usize) {
+                result = if operation == .ShiftLeft {
+                    result + result
+                } else {
+                    result.shift_right(1)
+                };
+            }
+            .Bytes(active_bytes(result, lanes))
+        },
+        .FromBits => .Mask(
+            active_mask(mask32::from_bits(bits(state.result.memory, args.at(0)) as u32), lanes)
+        ),
+        .Prefix => {
+            let count = bits(state.result.memory, args.at(0));
+            if count > lanes as u64 => throw bounds_error(input, span);
+            .Mask(mask32::prefix(count as usize))
+        },
+        .Bits | .Any | .All | .Count | .FirstOr => {
+            let source = active_mask(mask(state.result.memory, args.at(0)), lanes);
+            match operation {
+                .Bits => .Integer(source.bits() as u64),
+                .Any => .Boolean(source.any()),
+                .All => .Boolean(source.bits() == mask32::prefix(lanes).bits()),
+                .Count => .Integer(source.count() as u64),
+                .FirstOr => .Integer(
+                    source.first_or(bits(state.result.memory, args.at(1)) as usize) as u64
+                ),
+                _ => {
+                    assert(false, "a mask reduction keeps its checked operation");
+                },
+            }
+        },
+        .IsFinite | .Abs | .Sqrt | .Min | .Max | .Clamp =>
+            float_method(input, operation, state.result.memory, args, lanes, span)?,
+        .Select if shape.element == .F32 => .Floats(
+            mask8::from_bits(mask(state.result.memory, args.at(0)).bits() as u8).select(
+                floats(state.result.memory, args.at(1)),
+                floats(state.result.memory, args.at(2))
+            )
+        ),
+        .Select => .Bytes(
+            active_bytes(
+                mask(state.result.memory, args.at(0)).select(
+                    bytes(state.result.memory, args.at(1)),
+                    bytes(state.result.memory, args.at(2))
+                ),
+                lanes
+            )
+        ),
+        .Sum => .Integer(active_bytes(bytes(state.result.memory, args.at(0)), lanes).sum() as u64),
+    };
+    return store(
+        &state.result.memory,
+        {
+            value_type: result_type,
+            kind: &&kind
+        }
+    );
+}
+
+private const fn expect_bytes(value: ValueKind, expected: u8x32) {
+    match value {
+        .Bytes(actual) => check((actual == expected).all()),
+        _ => fail("byte arithmetic must produce byte lanes"),
+    }
+}
+
+private const fn expect_mask(value: ValueKind, expected: u32) {
+    match value {
+        .Mask(actual) => check(actual.bits() == expected),
+        _ => fail("byte comparison must produce a mask"),
+    }
+}
+
+private const fn check_simd() {
+    expect_bytes(binary_bytes(.Add, u8x32::splat(255), u8x32::splat(2), 32), u8x32::splat(1));
+    expect_bytes(binary_bytes(.Subtract, u8x32 {}, u8x32::splat(1), 32), u8x32::splat(255));
+    expect_bytes(
+        binary_bytes(.BitAnd, u8x32::splat(0xaa), u8x32::splat(0xcc), 32),
+        u8x32::splat(0x88)
+    );
+    expect_bytes(
+        binary_bytes(.BitOr, u8x32::splat(0xaa), u8x32::splat(0xcc), 32),
+        u8x32::splat(0xee)
+    );
+    expect_bytes(
+        binary_bytes(.BitXor, u8x32::splat(0xaa), u8x32::splat(0xcc), 32),
+        u8x32::splat(0x66)
+    );
+    check((invert_bytes(u8x32::splat(0xaa), 32) == 0x55).all());
+
+    let left = u8x32::splat(0x80).with_lane(0, 0).with_lane(31, 255);
+    let right = u8x32::splat(0x80);
+    expect_mask(binary_bytes(.Equal, left, right, 32), 0x7ffffffe);
+    expect_mask(binary_bytes(.NotEqual, left, right, 32), 0x80000001);
+    expect_mask(binary_bytes(.Less, left, right, 32), 0x00000001);
+    expect_mask(binary_bytes(.LessEqual, left, right, 32), 0x7fffffff);
+    expect_mask(binary_bytes(.Greater, left, right, 32), 0x80000000);
+    expect_mask(binary_bytes(.GreaterEqual, left, right, 32), 0xfffffffe);
+
+    let first = mask32::from_bits(0x80000001);
+    let second = mask32::from_bits(0x80000002);
+    check(binary_mask(.BitAnd, first, second, 32).bits() == 0x80000000);
+    check(binary_mask(.BitOr, first, second, 32).bits() == 0x80000003);
+    check(binary_mask(.BitXor, first, second, 32).bits() == 0x00000003);
+    check(invert_mask(first, 32).bits() == 0x7ffffffe);
+}
+
+const test "SIMD: SIMD execution kernels preserve byte wrapping and packed comparison masks" {
+    check_simd();
+}
+
+test "SIMD: SIMD execution kernels use native lanes for runtime inputs" {
+    check_simd();
+}

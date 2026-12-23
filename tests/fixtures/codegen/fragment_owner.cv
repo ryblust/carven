@@ -1,0 +1,27 @@
+import <cstdint>;
+
+#[cpp] ---
+namespace fragment_fixture {
+std::int32_t counter = 40;
+}
+---
+
+#[cpp] ---
+namespace fragment_fixture {
+auto value() noexcept -> std::int32_t { return ++counter; }
+}
+---
+
+private import(cpp) fn value() -> i32 = ::fragment_fixture::value;
+
+fn native_value() -> i32 => value();
+
+fn owner_integer(unused: i32) -> i32 {
+    let (_, result, _) = (false, 7, true);
+    return result;
+}
+
+fn owner_text(unused: i32) -> String {
+    let result = String::from_str("owner");
+    return result;
+}

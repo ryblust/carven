@@ -1,0 +1,154 @@
+import .context using BodyView;
+import .native using native_owner;
+import backend.lowering.admit using { SourceBodyView, source_view }
+import backend.lowering.delivery using self_contained_transfer;
+import backend.target.plan using {
+    TargetPlanView,
+    function_declaration,
+    function_namespace,
+    name_spelling,
+}
+import semantic.callable.contracts using function_contract;
+import semantic.program.model using {
+    CheckedOptionalValue,
+    CheckedProgramView,
+    FunctionID,
+    RegionID,
+    ValueID,
+}
+import semantic.type.canonical using { TypeID, integer_info }
+import semantic.type.contents using { can_store_inline, has }
+
+const fn success_name(plan: TargetPlanView, id: FunctionID) -> str =>
+    name_spelling(plan, function_declaration(plan, id));
+
+// Keep the complete original namespace and declaration identity.
+const fn write_success_namespace(plan: TargetPlanView, &text: String, id: FunctionID) {
+    text.append("carven::generated::direct_success::");
+    text.append(name_spelling(plan, function_namespace(plan, id)));
+}
+
+private const fn primitive_value(program: CheckedProgramView, type: TypeID) -> bool =>
+    match program.types[type.index].kind {
+        .Builtin(.Bool | .Char | .F32 | .F64 | .Str | .String) => true,
+        .Builtin(kind) => integer_info(kind).width != 0,
+        _ => false,
+    };
+
+// The intermediate operands cannot invoke an authored C++ copy or destructor.
+private const fn delivery_type(program: CheckedProgramView, type: TypeID) -> bool =>
+    !has(program.type_contents, type, .NativeRead)
+    && (primitive_value(program, type) || self_contained_transfer(program, type));
+
+private const fn sole_return(body: SourceBodyView, region: RegionID) -> CheckedOptionalValue {
+    let statements = body.regions[region.index].statements;
+    if statements.length() != 1 => return .Absent;
+    return match statements[0].kind {
+        .Return(value) => .Present(value),
+        .Control(control) => match body.controls[control.index].kind {
+            .Region(nested) => sole_return(body, nested),
+            _ => .Absent,
+        },
+        _ => .Absent,
+    };
+}
+
+// The companion still invokes this exact ordinary source symbol. This function
+// body runs once at its original C++ site and is never copied by the proof.
+private const fn ordinary_source_call(program: CheckedProgramView, id: FunctionID) -> bool {
+    let function = addressof(program.functions[id.index]);
+    match function->body {
+        .Source(_) => {},
+        _ => return false,
+    }
+    let contract = function_contract(program.callables, *function);
+    if contract.asynchronous || contract.stops_test || !contract.failures.is_empty() =>
+        return false;
+    for parameter in contract.parameters {
+        if parameter.access != .Read || !primitive_value(program, parameter.value_type) =>
+            return false;
+    }
+    return true;
+}
+
+private const fn delivery_values(
+    program: CheckedProgramView,
+    body: SourceBodyView,
+    values: [ValueID]
+) -> bool {
+    for value in values {
+        if !delivery_value(program, body, value) => return false;
+    }
+    return true;
+}
+
+// The copied return expression cannot observe a C++ call site or publish an
+// address. Keep literal backing, opaque access and indirect calls out of it.
+private const fn delivery_value(
+    program: CheckedProgramView,
+    body: SourceBodyView,
+    value: ValueID
+) -> bool {
+    let expression = addressof(body.expressions[value.index]);
+    if !expression->pending.is_empty()
+        || !expression->temporary_backings.is_empty()
+        || !delivery_type(program, expression->value_type) =>
+        return false;
+    return match expression->kind {
+        .Integer(_) | .Floating(_) | .Boolean(_) | .Character(_) => true,
+        .Local(local) => match body.bindings[local].origin {
+            .Parameter(_) => true,
+            _ => false,
+        },
+        .Cast(operand, _) if primitive_value(program, expression->value_type) =>
+            delivery_value(program, body, operand),
+        .Construct(fields) => {
+            var safe = true;
+            for field in fields {
+                if !delivery_value(program, body, field.value) => safe = false;
+            }
+            safe
+        },
+        .EnumCase(_, values) | .Intrinsic(.StringAsStr | .StringFromStr, values) =>
+            delivery_values(program, body, values),
+        .Call(.Instance(called), args) =>
+            ordinary_source_call(program, called) && delivery_values(program, body, args),
+        _ => false,
+    };
+}
+
+const fn plain_success(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    context: BodyView,
+    target: FunctionID
+) -> bool {
+    if context.asynchronous
+        || plan.fragment_contexts[context.source]
+        || (!plan.archive_scopes.is_empty() && plan.archive_scopes[context.source])
+        || native_owner(program, target) != context.source =>
+        return false;
+    let function = addressof(program.functions[target.index]);
+    let contract = function_contract(program.callables, *function);
+    if contract.asynchronous
+        || contract.stops_test
+        || contract.failures.is_empty()
+        || can_store_inline(program.type_contents, contract.result)
+        || !self_contained_transfer(program, contract.result)
+        || !delivery_type(program, contract.result) =>
+        return false;
+    for parameter in contract.parameters {
+        if parameter.access != .Read || !primitive_value(program, parameter.value_type) =>
+            return false;
+    }
+    return match function->body {
+        .Source(body) if !body.regions[body.region.index].exits.failed => {
+            let selected = source_view(body);
+            match sole_return(selected, selected.region) {
+                .Present(value) => delivery_value(program, selected, value),
+                .Absent => false,
+            }
+        },
+        _ => false,
+    };
+}

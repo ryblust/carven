@@ -1,0 +1,723 @@
+import .expression using expression;
+import .imports using native_path;
+import .state using {
+    ParserState,
+    accept,
+    component,
+    current,
+    expect,
+    reject_const_construct,
+    source_stage,
+    spelling,
+    starts_test
+}
+import .statement using { binding_target, block, starts_const_block }
+import .tree using {
+    PredicateName,
+    Constant,
+    Enum,
+    EnumCase,
+    Function,
+    FunctionBody,
+    FunctionOwner,
+    GenericParameter,
+    GenericParameterKind,
+    OptionalExpr,
+    Parameter,
+    ParameterAccess,
+    Record,
+    RecordField,
+    RecordKind,
+    SourcePath,
+    SyntaxRecordID,
+    SyntaxTypeID,
+    Test,
+    TestName,
+    TypeAnnotation,
+    Visibility,
+}
+import .type using { failure_clause, read_type }
+import frontend.lexing.text using decode_text;
+import frontend.lexing.token using Token;
+import source.text using { CompileError, Span, byte_span, compile_error }
+
+private enum Implementation {
+    Source,
+    Import,
+    Export
+}
+
+// A second marker belongs to the rejected signature. Do not recover its fn as a new item.
+private const fn prefix_error(tokens: [Token], &state: ParserState, message: str) -> CompileError {
+    let span = current(tokens, state).span;
+    if state.recovering {
+        var i = state.position;
+        while {
+            match tokens[i].kind {
+                .Import | .Export => {
+                    if tokens[i + 1].kind != .LeftParen
+                        || tokens[i + 2].kind != .Identifier
+                        || tokens[i + 3].kind != .RightParen =>
+                        break;
+                    i += 4;
+                },
+                .Const | .Async => { i += 1; },
+                _ => break,
+            }
+        }
+        if tokens[i].kind == .Fn => state.position = i + 1;
+    }
+    return compile_error(span, message);
+}
+
+private struct FunctionModifiers {
+    constant: bool,
+    asynchronous: bool,
+}
+
+private const fn function_modifiers(
+    tokens: [Token],
+    &state: ParserState
+) -> FunctionModifiers throw CompileError {
+    var modifiers = FunctionModifiers {};
+    while {
+        let token = current(tokens, state);
+        match token.kind {
+            .Const => {
+                if modifiers.constant =>
+                    throw prefix_error(tokens, &state, "duplicate const modifier");
+                modifiers.constant = true;
+            },
+            .Async => {
+                if modifiers.asynchronous =>
+                    throw prefix_error(tokens, &state, "duplicate async modifier");
+                modifiers.asynchronous = true;
+            },
+            _ => break,
+        }
+        state.position += 1;
+    }
+    return modifiers;
+}
+
+private const fn function_prefix(
+    tokens: [Token],
+    &state: ParserState,
+    implementation: Implementation
+) -> FunctionModifiers throw CompileError {
+    let modifiers = function_modifiers(tokens, &state)?;
+    let next = current(tokens, state);
+    if (next.kind == .Import || next.kind == .Export)
+        && tokens[state.position + 1].kind == .LeftParen
+    {
+        if implementation != .Source => throw prefix_error(
+            tokens,
+            &state,
+            "a function can have only one import(cpp) or export(cpp) marker"
+        );
+        throw prefix_error(
+            tokens,
+            &state,
+            if next.kind == .Import {
+                "place import(cpp) before const or async"
+            } else {
+                "place export(cpp) before const or async"
+            }
+        );
+    }
+    return modifiers;
+}
+
+private const fn generic_parameters(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> Vector<GenericParameter> throw CompileError {
+    var parameters: Vector<GenericParameter> = [];
+    if !accept(tokens, &state, .Less) => return parameters;
+    while {
+        let start = current(tokens, state).span.start as usize;
+        let kind = if accept(tokens, &state, .Throw) {
+            GenericParameterKind::Failures
+        } else {
+            GenericParameterKind::Type
+        };
+        let name = expect(tokens, &state, .Identifier, "expected a generic parameter name")?;
+        var bounds: Vector<PredicateName> = [];
+        if accept(tokens, &state, .Colon) {
+            while {
+                let first = expect(tokens, &state, .Identifier, "expected a predicate name")?;
+                var bound = spelling(bytes, first.span);
+                while accept(tokens, &state, .ColonColon) {
+                    bound.append("::");
+                    bound.append(component(bytes, tokens, &state)?);
+                }
+                bounds.push({
+                    name: &&bound,
+                    span: byte_span(
+                        first.span.start as usize,
+                        tokens[state.position - 1].span.end as usize
+                    ),
+                });
+                if !accept(tokens, &state, .Plus) => break;
+            }
+        }
+        parameters.push({
+            name: spelling(bytes, name.span),
+            name_span: name.span,
+            kind: kind,
+            bounds: &&bounds,
+            span: byte_span(start, tokens[state.position - 1].span.end as usize),
+        });
+        if !accept(tokens, &state, .Comma) || current(tokens, state).kind == .Greater => break;
+    }
+    expect(tokens, &state, .Greater, "expected '>' after generic parameters")?;
+    return parameters;
+}
+
+private const fn function(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    visibility: Visibility,
+    owner: FunctionOwner,
+    start: usize,
+    implementation: Implementation
+) -> Function throw CompileError {
+    let modifiers = function_prefix(tokens, &state, implementation)?;
+    expect(tokens, &state, .Fn, "expected a function declaration")?;
+    let name_token = expect(tokens, &state, .Identifier, "expected a function name")?;
+    let name = spelling(bytes, name_token.span);
+    let generics = generic_parameters(bytes, tokens, &state)?;
+    expect(tokens, &state, .LeftParen, "expected '(' after function name")?;
+    let module_function = match owner {
+        .Module => true,
+        .Associated(_) | .Receiver(_) => false,
+    };
+    var parsed_owner = owner;
+    var parameters: Vector<Parameter> = [];
+    while current(tokens, state).kind != .RightParen {
+        let start = current(tokens, state).span.start as usize;
+        let stage = source_stage(tokens, &state);
+        if stage == .Static
+            && (current(tokens, state).kind == .Ampersand
+                || current(tokens, state).kind == .AndAnd) =>
+            throw compile_error(
+                current(tokens, state).span,
+                "static parameters require Read access"
+            );
+        var access = ParameterAccess::Read;
+        if accept(tokens, &state, .AndAnd) {
+            access = .Take;
+        } else if accept(tokens, &state, .Ampersand) {
+            access = .Write;
+        }
+        let first = current(tokens, state);
+        let target = binding_target(bytes, tokens, &state)?;
+        let parameter = state.output.binding_targets[target.index];
+        let is_self = match parameter.kind {
+            .Name(name) => name == "self",
+            .Tuple(_) => false,
+        };
+        var value_type = TypeAnnotation::Inferred;
+        if !module_function && is_self {
+            if first.kind != .Identifier => throw compile_error(
+                parameter.span,
+                "class receivers must be written as self, &self, or &&self"
+            );
+            if !parameters.is_empty() => throw compile_error(
+                parameter.span,
+                "self must be the first class operation parameter"
+            );
+            if stage == .Static =>
+                throw compile_error(parameter.span, "class receivers cannot be static");
+            if current(tokens, state).kind == .Colon => throw compile_error(
+                current(tokens, state).span,
+                "class receivers require an untyped self parameter"
+            );
+            parsed_owner = match owner {
+                .Associated(record) | .Receiver(record) => .Receiver(record),
+                .Module => owner,
+            };
+        } else if accept(tokens, &state, .Colon) {
+            value_type = .Explicit(read_type(bytes, tokens, &state)?);
+        }
+        parameters.push({
+            stage: stage,
+            access: access,
+            target: target,
+            value_type: value_type,
+            span: parameter.span,
+            signature_span: byte_span(start, tokens[state.position - 1].span.end as usize),
+        });
+        if !accept(tokens, &state, .Comma) => break;
+    }
+    expect(tokens, &state, .RightParen, "expected ')' after parameters")?;
+
+    let first = state.output.expressions.length();
+    var result = TypeAnnotation::Inferred;
+    if accept(tokens, &state, .Arrow) => result = .Explicit(read_type(bytes, tokens, &state)?);
+    let result_has_values = first != state.output.expressions.length();
+    let failures = failure_clause(bytes, tokens, &state)?;
+
+    let signature_span = byte_span(start, current(tokens, state).span.start as usize);
+    var body = FunctionBody::Source([]);
+    if implementation == .Import {
+        if current(tokens, state).kind == .LeftBrace || current(tokens, state).kind == .FatArrow =>
+            throw compile_error(
+                current(tokens, state).span,
+                "import(cpp) functions are implemented in C++ and cannot have a Carven body"
+            );
+        let explicit = accept(tokens, &state, .Equal);
+        let target = if explicit {
+            if current(tokens, state).kind != .ColonColon => throw compile_error(
+                current(tokens, state).span,
+                "native function names must be fully qualified with '::'"
+            );
+            native_path(bytes, tokens, &state)?
+        } else {
+            SourcePath {
+                global: true,
+                parts: [
+                    {
+                        name: name,
+                        span: name_token.span,
+                        arguments: []
+                    }
+                ]
+            }
+        };
+        expect(tokens, &state, .Semicolon, "expected ';' after native declaration")?;
+        body = .Native({
+            target: &&target,
+            implicit: !explicit
+        });
+    } else if accept(tokens, &state, .FatArrow) {
+        let start = tokens[state.position - 1].span.start as usize;
+        let value = expression(bytes, tokens, &state, true)?;
+        let end = expect(tokens, &state, .Semicolon, "expected ';' after function expression")?;
+        body = .Source(
+            [
+                {
+                    kind: .Return(value),
+                    span: byte_span(start, end.span.end as usize)
+                }
+            ]
+        );
+    } else {
+        if implementation == .Export && current(tokens, state).kind == .Semicolon =>
+            throw compile_error(
+                current(tokens, state).span,
+                "export(cpp) functions require a Carven body"
+            );
+        body = .Source(block(bytes, tokens, &state)?);
+    }
+    return {
+        name: name,
+        name_span: name_token.span,
+        signature_span: signature_span,
+        owner: parsed_owner,
+        result_has_values: result_has_values,
+        role: .Named,
+        cpp_export: implementation == .Export,
+        visibility: visibility,
+        constant: modifiers.constant,
+        asynchronous: modifiers.asynchronous,
+        generic_parameters: &&generics,
+        parameters: &&parameters,
+        result: result,
+        failures: &&failures,
+        body: body,
+        span: byte_span(start, tokens[state.position - 1].span.end as usize),
+    };
+}
+
+private const fn constant(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    visibility: Visibility,
+    start: usize
+) -> Constant throw CompileError {
+    expect(tokens, &state, .Const, "expected 'const'")?;
+    let name = expect(tokens, &state, .Identifier, "expected a module constant name")?;
+    if spelling(bytes, name.span) == "_" =>
+        throw compile_error(name.span, "a module constant requires a name");
+    var value_type = TypeAnnotation::Inferred;
+    if accept(tokens, &state, .Colon) => value_type = .Explicit(read_type(bytes, tokens, &state)?);
+    let signature_span = byte_span(start, current(tokens, state).span.start as usize);
+    expect(tokens, &state, .Equal, "expected '=' before constant initializer")?;
+    let initializer = expression(bytes, tokens, &state, true)?;
+    let end = expect(tokens, &state, .Semicolon, "expected ';' after module constant")?;
+    return {
+        name: spelling(bytes, name.span),
+        name_span: name.span,
+        signature_span: signature_span,
+        visibility: visibility,
+        value_type: value_type,
+        initializer: initializer,
+        span: byte_span(start, end.span.end as usize)
+    };
+}
+
+private const fn record(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    visibility: Visibility,
+    start: usize
+) -> Record throw CompileError {
+    let kind = if accept(tokens, &state, .Class) {
+        RecordKind::Class
+    } else {
+        expect(tokens, &state, .Struct, "expected 'struct' or 'class'")?;
+        RecordKind::Struct
+    };
+    let name = expect(tokens, &state, .Identifier, "expected a record name")?;
+    let parameters = generic_parameters(bytes, tokens, &state)?;
+    let signature_span = byte_span(start, current(tokens, state).span.start as usize);
+    expect(tokens, &state, .LeftBrace, "expected '{' before record members")?;
+    let identity = SyntaxRecordID { index: state.output.records.length() };
+    var fields: Vector<RecordField> = [];
+    var blocks = 0usize;
+    while current(tokens, state).kind != .RightBrace {
+        if starts_const_block(tokens, state) {
+            let site = current(tokens, state).span;
+            expect(tokens, &state, .Const, "expected a static condition")?;
+            let statements = block(bytes, tokens, &state)?;
+            state.output.functions.push({
+                name: f"const#{blocks}",
+                name_span: site,
+                signature_span: site,
+                owner: .Associated(identity),
+                role: .TypeBlock,
+                result_has_values: false,
+                cpp_export: false,
+                visibility: .Private,
+                constant: true,
+                asynchronous: false,
+                generic_parameters: [],
+                parameters: [],
+                result: .Inferred,
+                failures: .Inferred,
+                body: .Source(&&statements),
+                span: byte_span(site.start as usize, tokens[state.position - 1].span.end as usize),
+            });
+            blocks += 1;
+            continue;
+        }
+        if kind == .Class {
+            let member_start = current(tokens, state).span.start as usize;
+            var member_visibility = Visibility::Craft;
+            if accept(tokens, &state, .Private) => member_visibility = .Private;
+            match current(tokens, state).kind {
+                .Class => throw compile_error(
+                    current(tokens, state).span,
+                    "nested class declarations are not supported"
+                ),
+                .Import | .Export => throw compile_error(
+                    current(tokens, state).span,
+                    "class operations do not support C++ interoperation or export modifiers"
+                ),
+                .Fn | .Const | .Async => {
+                    let declared = function(
+                        bytes,
+                        tokens,
+                        &state,
+                        member_visibility,
+                        .Associated(identity),
+                        member_start,
+                        .Source
+                    )?;
+                    state.output.functions.push(&&declared);
+                    continue;
+                },
+                _ => {
+                    if member_visibility == .Private => throw compile_error(
+                        current(tokens, state).span,
+                        "private in a class body must introduce an operation"
+                    );
+                },
+            }
+        }
+        let field = expect(tokens, &state, .Identifier, "expected a record field name")?;
+        expect(tokens, &state, .Colon, "expected ':' before field type")?;
+        let type_id = read_type(bytes, tokens, &state)?;
+        fields.push({
+            name: spelling(bytes, field.span),
+            value_type: .Explicit(type_id),
+            span: field.span,
+            signature_span: {
+                start: field.span.start,
+                end: state.output.types[type_id.index].span.end
+            },
+        });
+        if !accept(tokens, &state, .Comma) => break;
+    }
+    let end = expect(tokens, &state, .RightBrace, "expected '}' after record members")?;
+    return {
+        name: spelling(bytes, name.span),
+        name_span: name.span,
+        signature_span: signature_span,
+        kind: kind,
+        visibility: visibility,
+        generic_parameters: &&parameters,
+        fields: &&fields,
+        span: byte_span(start, end.span.end as usize)
+    };
+}
+
+private const fn enum_declaration(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    visibility: Visibility,
+    start: usize
+) -> Enum throw CompileError {
+    expect(tokens, &state, .Enum, "expected 'enum'")?;
+    let name = expect(tokens, &state, .Identifier, "expected an enum name")?;
+    let parameters = generic_parameters(bytes, tokens, &state)?;
+    let underlying: TypeAnnotation = if accept(tokens, &state, .Colon) {
+        .Explicit(read_type(bytes, tokens, &state)?)
+    } else {
+        .Inferred
+    };
+    let signature_span = byte_span(start, current(tokens, state).span.start as usize);
+    expect(tokens, &state, .LeftBrace, "expected '{' before enum cases")?;
+    var cases: Vector<EnumCase> = [];
+    while current(tokens, state).kind != .RightBrace {
+        let item = expect(tokens, &state, .Identifier, "expected an enum case name")?;
+        var payload: Vector<SyntaxTypeID> = [];
+        if accept(tokens, &state, .LeftParen) {
+            if current(tokens, state).kind == .RightParen => throw compile_error(
+                current(tokens, state).span,
+                "an enum payload list must contain at least one type"
+            );
+            while current(tokens, state).kind != .RightParen {
+                payload.push(read_type(bytes, tokens, &state)?);
+                if !accept(tokens, &state, .Comma) => break;
+            }
+            expect(tokens, &state, .RightParen, "expected ')' after enum payload types")?;
+        }
+        let initializer = if accept(tokens, &state, .Equal) {
+            OptionalExpr::Value(expression(bytes, tokens, &state, true)?)
+        } else {
+            OptionalExpr::None
+        };
+        cases.push({
+            name: spelling(bytes, item.span),
+            name_span: item.span,
+            payload: &&payload,
+            initializer: initializer,
+            span: {
+                start: item.span.start,
+                end: tokens[state.position - 1].span.end
+            },
+        });
+        if !accept(tokens, &state, .Comma) => break;
+    }
+    let end = expect(tokens, &state, .RightBrace, "expected '}' after enum cases")?;
+    return {
+        underlying: underlying,
+        name: spelling(bytes, name.span),
+        name_span: name.span,
+        signature_span: signature_span,
+        visibility: visibility,
+        generic_parameters: &&parameters,
+        cases: &&cases,
+        span: byte_span(start, end.span.end as usize)
+    };
+}
+
+private const fn test_declaration(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    start: usize
+) -> Test throw CompileError {
+    let modifiers = function_modifiers(tokens, &state)?;
+    expect(tokens, &state, .Test, "expected 'test' before test body")?;
+    var name = TestName::Anonymous;
+    if current(tokens, state).kind == .Text {
+        let token = current(tokens, state);
+        state.position += 1;
+        let label = decode_text(bytes, token.span)?;
+        name = .Named(&&label);
+    }
+    let before = state.const_block_count;
+    let body = block(bytes, tokens, &state)?;
+    return {
+        name: &&name,
+        stage: if modifiers.constant { .Static } else { .Runtime },
+        asynchronous: modifiers.asynchronous,
+        contains_const_block: state.const_block_count != before,
+        body: &&body,
+        span: byte_span(start, tokens[state.position - 1].span.end as usize)
+    };
+}
+
+// Declarations stay module-owned even when interleaved with entry statements.
+const fn starts_declaration(tokens: [Token], state: ParserState) -> bool =>
+    match current(tokens, state).kind {
+        .Private | .Export | .Import | .Enum | .Struct | .Class | .Async | .Fn | .Test => true,
+        .Const => match tokens[state.position + 1].kind {
+            .If | .Match | .For => false,
+            _ => true,
+        },
+        _ => false,
+    };
+
+private const fn declaration_prefix(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> (Visibility, Implementation) throw CompileError {
+    var visibility = Visibility::Craft;
+    if accept(tokens, &state, .Private) {
+        visibility = .Private;
+    } else if current(tokens, state).kind == .Export
+        && tokens[state.position + 1].kind != .LeftParen
+    {
+        state.position += 1;
+        visibility = .Export;
+    }
+
+    let marker = current(tokens, state);
+    if marker.kind == .Import || marker.kind == .Export {
+        if tokens[state.position + 1].kind != .LeftParen {
+            if marker.kind == .Import && visibility == .Export {
+                state.position += 1;
+                throw compile_error(
+                    marker.span,
+                    "modules cannot be re-exported. Import the original declaration directly"
+                );
+            }
+            throw compile_error(
+                marker.span,
+                if marker.kind == .Import {
+                    "imports must precede declarations"
+                } else {
+                    "a declaration can have only one visibility modifier"
+                }
+            );
+        }
+        if marker.kind == .Export && visibility == .Export =>
+            throw prefix_error(tokens, &state, "declare the Carven and C++ exports separately");
+        state.position += 2;
+        let language = expect(tokens, &state, .Identifier, "expected 'cpp' in native declaration")?;
+        if spelling(bytes, language.span) != "cpp" =>
+            throw compile_error(language.span, "only import(cpp) and export(cpp) are supported");
+        expect(tokens, &state, .RightParen, "expected ')' after 'cpp'")?;
+        let implementation = if marker.kind == .Import { Implementation::Import } else { .Export };
+        return (visibility, implementation);
+    }
+    return (visibility, .Source);
+}
+
+enum DeclarationSlot {
+    Other,
+    Invalid,
+    Declaration(Visibility),
+    Language,
+    Function(bool, bool),
+}
+
+// Parse at most a visibility marker, a native marker and two modifiers.
+// Never treat a nested statement, class member or module path as a module prefix.
+const fn declaration_slot(bytes: [u8], tokens: [Token], end: usize) -> DeclarationSlot {
+    if end == 0 => return .Other;
+    match tokens[end-1].kind {
+        .Private | .Export | .LeftParen | .RightParen | .Const | .Async => {},
+        _ => return .Other,
+    }
+    var start = end;
+    while start > 0 {
+        match tokens[start-1].kind {
+            .Semicolon | .RightBrace | .CppSourceFragment => break,
+            _ if end-start == 7 => return .Other,
+            _ => { start -= 1; },
+        }
+    }
+    let first = tokens[start].kind;
+    if first != .Import && first != .Export && first != .Private => return .Other;
+    if first == .Import && tokens[start+1].kind != .LeftParen => return .Other;
+    var depth = 0usize;
+    for token in tokens.slice(0, start) {
+        if token.kind == .LeftBrace => depth += 1;
+        else if token.kind == .RightBrace && depth != 0 => depth -= 1;
+    }
+    if depth != 0 => return .Other;
+    let language = tokens[end-1].kind == .LeftParen;
+    var prefix = Vector<Token>::from_slice(tokens.slice(start, end));
+    prefix.push({
+        kind: .End,
+        span: tokens[end].span
+    });
+    var state = ParserState {};
+    try {
+        let (visibility, implementation) = declaration_prefix(bytes, prefix, &state)?;
+        if implementation == .Source && current(prefix, state).kind == .End =>
+            return .Declaration(visibility);
+        let modifiers = function_prefix(prefix, &state, implementation)?;
+        if implementation == .Source => return .Other;
+        if current(prefix, state).kind != .End => return .Other;
+        return .Function(modifiers.constant, modifiers.asynchronous);
+    } catch {
+        CompileError(_) => {
+            if language && state.position + 1 == prefix.length() => return .Language;
+            return .Invalid;
+        },
+    }
+}
+
+const fn parse_declaration(bytes: [u8], tokens: [Token], &state: ParserState) throw CompileError {
+    let start = current(tokens, state).span.start as usize;
+    let (visibility, implementation) = declaration_prefix(bytes, tokens, &state)?;
+    let marker = current(tokens, state);
+    if implementation != .Source {
+        let declared = function(bytes, tokens, &state, visibility, .Module, start, implementation)?;
+        state.output.functions.push(&&declared);
+        return;
+    }
+    if starts_test(tokens, state) {
+        if visibility != .Craft => throw compile_error(
+            byte_span(start, current(tokens, state).span.end as usize),
+            "test declarations cannot have visibility modifiers"
+        );
+        let declared = test_declaration(bytes, tokens, &state, start)?;
+        state.output.tests.push(&&declared);
+        return;
+    }
+    if current(tokens, state).kind == .Const => reject_const_construct(tokens, state)?;
+    match current(tokens, state).kind {
+        .Struct | .Class => {
+            let declared = record(bytes, tokens, &state, visibility, start)?;
+            state.output.records.push(&&declared);
+        },
+        .Enum => {
+            let declared = enum_declaration(bytes, tokens, &state, visibility, start)?;
+            state.output.enums.push(&&declared);
+        },
+        .Fn | .Async | .Const => {
+            if marker.kind == .Const && tokens[state.position + 1].kind == .Identifier {
+                let declared = constant(bytes, tokens, &state, visibility, start)?;
+                state.output.constants.push(&&declared);
+            } else {
+                let declared = function(
+                    bytes,
+                    tokens,
+                    &state,
+                    visibility,
+                    .Module,
+                    start,
+                    .Source
+                )?;
+                state.output.functions.push(&&declared);
+            }
+        },
+        _ => throw compile_error(
+            current(tokens, state).span,
+            "expected a function, constant, test, struct, class, enum, or C++ source fragment"
+        ),
+    }
+}

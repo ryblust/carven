@@ -1,0 +1,281 @@
+import std::build.command using CommandMode;
+import std::collections using { Lookup, StaticIndex }
+import std::meta using { active_case, meta }
+
+enum CommandID {
+    Check,
+    Lint,
+    Fix,
+    Compile,
+    Interpret,
+    Test,
+    Dump,
+}
+
+enum DumpKind {
+    All,
+    Tokens,
+    AST,
+}
+
+enum OptionID {
+    Help,
+    Timings,
+    Trace,
+    MaxSteps,
+    Output,
+    Tests,
+    Stdout,
+    NoEntry,
+    Reachability,
+    DryRun,
+    JSON,
+}
+
+enum OptionForm {
+    Flag,
+    Optional(str),
+    Value(str),
+}
+
+struct OptionSpec {
+    id: OptionID,
+    spellings: [str],
+    form: OptionForm,
+    description: str,
+}
+
+struct CommandSpec {
+    id: CommandID,
+    name: str,
+    description: str,
+    options: [OptionID],
+}
+
+const options: [OptionSpec] = [
+    {
+        id: .Help,
+        spellings: ["-h", "--help"],
+        form: .Flag,
+        description: "Show help for this command.",
+    },
+    {
+        id: .Timings,
+        spellings: ["--timings"],
+        form: .Flag,
+        description: "Show total and stage wall-clock timings on stderr.",
+    },
+    {
+        id: .Trace,
+        spellings: ["--trace"],
+        form: .Flag,
+        description: "Show executed statements, calls, and returns on stderr.",
+    },
+    {
+        id: .MaxSteps,
+        spellings: ["--max-steps"],
+        form: .Value("n"),
+        description: "Set a nonnegative execution step budget.",
+    },
+    {
+        id: .Output,
+        spellings: ["-o", "--output"],
+        form: .Value("directory"),
+        description: "Write C++ and manifest.json here (default: build/generated).",
+    },
+    {
+        id: .Tests,
+        spellings: ["--tests"],
+        form: .Flag,
+        description: "Generate a test runner instead of a program.",
+    },
+    {
+        id: .Stdout,
+        spellings: ["--stdout"],
+        form: .Optional("all"),
+        description: "Preview the requested modules, or all generated C++ with =all.",
+    },
+    {
+        id: .NoEntry,
+        spellings: ["--no-entry"],
+        form: .Flag,
+        description: "Omit the program entry point. Cannot be combined with --tests.",
+    },
+    {
+        id: .Reachability,
+        spellings: ["--reachability"],
+        form: .Flag,
+        description: "Write carven/reachability.json and bypass product reuse. Requires -o.",
+    },
+    {
+        id: .JSON,
+        spellings: ["--json"],
+        form: .Flag,
+        description: "Write the report as JSON.",
+    },
+    {
+        id: .DryRun,
+        spellings: ["--dry-run"],
+        form: .Flag,
+        description: "Print the verified source without writing it.",
+    },
+];
+
+const commands: [CommandSpec] = [
+    {
+        id: .Check,
+        name: "check",
+        description: "Check a source file and its imports.",
+        options: [.Help, .Timings, .JSON],
+    },
+    {
+        id: .Lint,
+        name: "lint",
+        description: "Check a source file and suggest source simplifications.",
+        options: [.Help, .Timings, .JSON],
+    },
+    {
+        id: .Fix,
+        name: "fix",
+        description: "Apply verified simplifications to a source file.",
+        options: [.Help, .Timings, .DryRun],
+    },
+    {
+        id: .Compile,
+        name: "compile",
+        description: "Generate C++ from Carven source.",
+        options: [.Help, .Timings, .Output, .Tests, .Stdout, .NoEntry, .Reachability,],
+    },
+    {
+        id: .Interpret,
+        name: "interpret",
+        description: "Execute a source file in the interpreter.",
+        options: [.Help, .Timings, .Trace, .MaxSteps],
+    },
+    {
+        id: .Test,
+        name: "test",
+        description: "Run the tests in a source file.",
+        options: [.Help, .Timings, .Trace, .MaxSteps],
+    },
+    {
+        id: .Dump,
+        name: "dump",
+        description: "Inspect the tokens and syntax tree of a source file.",
+        options: [.Help, .Timings],
+    },
+];
+
+private const fn spelling_count() -> usize {
+    var count = 0usize;
+    for option in options {
+        count += option.spellings.length();
+    }
+    return count;
+}
+
+private const spellings_count = spelling_count();
+
+private struct OptionSpellings {
+    names: [str; spellings_count],
+    rows: [usize; spellings_count],
+}
+
+private const fn option_spellings() -> OptionSpellings {
+    var result = OptionSpellings {};
+    var index = 0usize;
+    for row in 0..options.length() {
+        for spelling in options[row].spellings {
+            result.names[index] = spelling;
+            result.rows[index] = row;
+            index += 1;
+        }
+    }
+    return result;
+}
+
+private const spellings = option_spellings();
+private const option_index = StaticIndex<str>::new(spellings.names);
+
+const fn source_option(name: str) -> Lookup<OptionSpec> =>
+    match option_index.find(name) {
+        .Found(index) => .Found(options[spellings.rows[index]]),
+        .Missing => .Missing,
+    };
+
+private const command_index = StaticIndex<str>::new(const for command in commands => command.name);
+
+const fn source_command(name: str) -> Lookup<CommandSpec> =>
+    match command_index.find(name) {
+        .Found(index) => .Found(commands[index]),
+        .Missing => .Missing,
+    };
+
+private const command_count = meta<CommandID>().cases.length();
+
+private const fn option_bit(option: OptionID) -> u64 =>
+    1u64 << (active_case(option).index as u64);
+
+private const fn command_options() -> [u64; command_count] {
+    assert(meta<OptionID>().cases.length() <= 64, "CLI options must fit their permission mask");
+    var declared = 0u64;
+    for option in options {
+        let bit = option_bit(option.id);
+        assert((declared & bit) == 0, "CLI option IDs must be unique");
+        declared |= bit;
+    }
+
+    var permissions: [u64; command_count] = {};
+    var seen: [bool; command_count] = {};
+    for command in commands {
+        let index = active_case(command.id).index;
+        assert(!seen[index], "CLI command IDs must be unique");
+        seen[index] = true;
+        var accepted = 0u64;
+        for option in command.options {
+            let bit = option_bit(option);
+            assert((declared & bit) != 0, "CLI commands must reference declared options");
+            accepted |= bit;
+        }
+        permissions[index] = accepted;
+    }
+    for present in seen {
+        assert(present, "every CLI command ID must be declared");
+    }
+    return permissions;
+}
+
+private const permissions = command_options();
+
+const fn accepts(command: CommandSpec, option: OptionID) -> bool =>
+    (permissions[active_case(command.id).index] & option_bit(option)) != 0;
+
+const fn project_options(mode: CommandMode) -> Vector<(String, String)> {
+    var result: Vector<(String, String)> = [
+        ("--debug", "Use the Debug build profile."),
+        ("--release", "Use the Release build profile."),
+    ];
+    for option in options {
+        if option.id == .Timings => result.push((option.spellings[0], option.description));
+    }
+    if mode == .Build || mode == .Test {
+        let description: str = if mode == .Build { "Build the products in a project group." }
+        else { "Run the members of a project test group." };
+        result.push(("-g, --group <name>", description));
+    }
+    if mode == .Query {
+        result.push(("--sources", "Include project-owned sources and imports."));
+        result.push(
+            ("--dependencies", "Include observed filesystem dependencies, even on failure.")
+        );
+    } else if mode != .Clean {
+        result.push(
+            (
+                "-j, --jobs <n>",
+                "Limit parallel project jobs to a positive number. Defaults to available CPU parallelism."
+            )
+        );
+    }
+    result.push(("-h, --help", "Show help for this command."));
+    return result;
+}

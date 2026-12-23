@@ -1,0 +1,311 @@
+import .expression using { expression, call_arguments }
+import .recovery using { checkpoint, rewind }
+import .state using {
+    ParserState,
+    accept,
+    append_expression,
+    append_type,
+    component,
+    current,
+    expect,
+    spelling
+}
+import .tree using {
+    ExprID,
+    CallableTypeParameter,
+    FailureClause,
+    ParameterAccess,
+    PathPart,
+    SourcePath,
+    SyntaxArgument,
+    SyntaxTypeID,
+    SyntaxTypeKind,
+}
+import frontend.lexing.token using Token;
+import source.text using { CompileError, byte_span, span_text, compile_error }
+
+private const fn generic_argument(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> SyntaxArgument throw CompileError =>
+    if current(tokens, state).kind == .Throw {
+        .Failures(failure_clause(bytes, tokens, &state)?)
+    } else {
+        let type = read_type(bytes, tokens, &state)?;
+        if accept(tokens, &state, .LeftParen) {
+            let callee = state.output.types.pop();
+            let path = match callee.kind {
+                .Named(name) => name,
+                _ => throw compile_error(callee.span, "expected a type projection"),
+            };
+            let base = append_expression(&state, .Path(path), callee.span);
+            var args: Vector<ExprID> = [];
+            let end = call_arguments(bytes, tokens, &state, &args)?;
+            .Projection(
+                append_expression(
+                    &state,
+                    .Call(base, &&args),
+                    byte_span(callee.span.start as usize, end.span.end as usize)
+                )
+            )
+        } else { .Type(type) }
+    };
+
+private const fn type_arguments(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> Vector<SyntaxArgument> throw CompileError {
+    expect(tokens, &state, .Less, "expected '<' before type arguments")?;
+    var arguments: Vector<SyntaxArgument> = [generic_argument(bytes, tokens, &state)?];
+    while accept(tokens, &state, .Comma) {
+        if current(tokens, state).kind == .Greater => break;
+        arguments.push(generic_argument(bytes, tokens, &state)?);
+    }
+    expect(tokens, &state, .Greater, "expected '>' after type arguments")?;
+    return arguments;
+}
+
+enum PathContext {
+    Type,
+    Value(bool),
+    Constraint,
+}
+
+const fn source_path(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    context: PathContext
+) -> SourcePath throw CompileError {
+    let global = accept(tokens, &state, .ColonColon);
+    var parts: Vector<PathPart> = [];
+    var first = true;
+    while {
+        let name_span = current(tokens, state).span;
+        let name = if first && !global {
+            let token = expect(tokens, &state, .Identifier, "expected a name")?;
+            spelling(bytes, token.span)
+        } else {
+            component(bytes, tokens, &state)?
+        };
+        let arguments: Vector<SyntaxArgument> = match context {
+            .Type if current(tokens, state).kind == .Less => type_arguments(bytes, tokens, &state)?,
+            .Type | .Constraint => [],
+            .Value(allow_construct) => value_arguments(bytes, tokens, &state, allow_construct),
+        };
+        parts.push({
+            name: &&name,
+            span: name_span,
+            arguments: &&arguments
+        });
+        first = false;
+        if current(tokens, state).kind != .ColonColon => break;
+        state.position += 1;
+    }
+    return {
+        global: global,
+        parts: &&parts
+    };
+}
+
+const fn constraint_type(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> SyntaxTypeID throw CompileError {
+    let token = current(tokens, state);
+    match token.kind {
+        .Identifier => {
+            let path = source_path(bytes, tokens, &state, .Constraint)?;
+            return append_type(
+                &state,
+                .Named(&&path),
+                {
+                    start: token.span.start,
+                    end: tokens[state.position - 1].span.end
+                }
+            );
+        },
+        .LeftBracket => {
+            let id = read_type(bytes, tokens, &state)?;
+            match state.output.types[id.index].kind {
+                .Array(_, _) => return id,
+                _ => throw compile_error(
+                    state.output.types[id.index].span,
+                    "expected a fixed array type after 'is'"
+                ),
+            }
+        },
+        _ => throw compile_error(token.span, "expected qualified name or array type after 'is'"),
+    }
+}
+
+private const fn callable_type(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    start: usize
+) -> SyntaxTypeID throw CompileError {
+    expect(tokens, &state, .LeftParen, "expected '(' after 'fn' in callable type")?;
+    var parameters: Vector<CallableTypeParameter> = [];
+    while current(tokens, state).kind != .RightParen {
+        let start = current(tokens, state).span.start as usize;
+        let access = if accept(tokens, &state, .AndAnd) {
+            ParameterAccess::Take
+        } else if accept(tokens, &state, .Ampersand) {
+            ParameterAccess::Write
+        } else {
+            ParameterAccess::Read
+        };
+        let value_type = read_type(bytes, tokens, &state)?;
+        parameters.push({
+            value_type: value_type,
+            access: access,
+            span: byte_span(start, tokens[state.position - 1].span.end as usize),
+        });
+        if !accept(tokens, &state, .Comma) => break;
+    }
+    expect(tokens, &state, .RightParen, "expected ')' after callable type parameters")?;
+    expect(tokens, &state, .Arrow, "expected '->' in callable type")?;
+    let result = read_type(bytes, tokens, &state)?;
+    let failures = failure_clause(bytes, tokens, &state)?;
+    return append_type(
+        &state,
+        .Callable({
+            parameters: &&parameters,
+            result: result,
+            failures: &&failures,
+        }),
+        byte_span(start, tokens[state.position - 1].span.end as usize)
+    );
+}
+
+const fn read_type(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> SyntaxTypeID throw CompileError {
+    let first = current(tokens, state);
+    let start = first.span.start as usize;
+    if state.depth >= 128 => throw compile_error(
+        current(tokens, state).span,
+        "type nesting exceeds the initial compiler limit"
+    );
+    state.depth += 1;
+    var id = SyntaxTypeID {};
+
+    if accept(tokens, &state, .Fn) {
+        id = callable_type(bytes, tokens, &state, start)?;
+    } else if first.kind == .Identifier && span_text(bytes, first.span) == "ptr" {
+        state.position += 1;
+        expect(tokens, &state, .Less, "expected '<' before pointer target")?;
+        if current(tokens, state).kind == .AndAnd => throw compile_error(
+            current(tokens, state).span,
+            "pointer target access cannot be Take"
+        );
+        let access = if accept(tokens, &state, .Ampersand) {
+            ParameterAccess::Write
+        } else {
+            ParameterAccess::Read
+        };
+        if current(tokens, state).kind == .Throw => throw compile_error(
+            current(tokens, state).span,
+            "pointer target requires a type argument, not a failure set"
+        );
+        let target = read_type(bytes, tokens, &state)?;
+        let end = expect(tokens, &state, .Greater, "expected '>' after pointer target")?;
+        id = append_type(&state, .Pointer(target, access), byte_span(start, end.span.end as usize));
+    } else if accept(tokens, &state, .LeftBracket) {
+        let element = read_type(bytes, tokens, &state)?;
+        let kind = if accept(tokens, &state, .Semicolon) {
+            SyntaxTypeKind::Array(element, expression(bytes, tokens, &state, false)?)
+        } else {
+            SyntaxTypeKind::Slice(element)
+        };
+        let end = expect(tokens, &state, .RightBracket, "expected ']' after sequence type")?;
+        id = append_type(&state, kind, byte_span(start, end.span.end as usize));
+    } else if accept(tokens, &state, .LeftParen) {
+        var elements: Vector<SyntaxTypeID> = [];
+        var tuple = false;
+        if current(tokens, state).kind != .RightParen {
+            elements.push(read_type(bytes, tokens, &state)?);
+            while accept(tokens, &state, .Comma) {
+                tuple = true;
+                if current(tokens, state).kind == .RightParen => break;
+                elements.push(read_type(bytes, tokens, &state)?);
+            }
+        }
+        let end = expect(tokens, &state, .RightParen, "expected ')' after tuple type")?;
+        id = if elements.length() == 1 && !tuple {
+            elements[0]
+        } else {
+            append_type(&state, .Tuple(&&elements), byte_span(start, end.span.end as usize))
+        };
+    } else {
+        let path = source_path(bytes, tokens, &state, .Type)?;
+        id = append_type(
+            &state,
+            .Named(&&path),
+            byte_span(start, tokens[state.position - 1].span.end as usize)
+        );
+    }
+
+    state.depth -= 1;
+    return id;
+}
+
+// A value path may end before a comparison. Commit the ordinary type grammar
+// only when the parsed list has a call, qualified name, or construction after it.
+const fn value_arguments(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    allow_construct: bool
+) -> Vector<SyntaxArgument> {
+    if current(tokens, state).kind != .Less => return [];
+    match tokens[state.position + 1].kind {
+        .Identifier | .ColonColon | .LeftBracket | .LeftParen | .Throw | .Fn => {},
+        _ => return [],
+    }
+    let saved = checkpoint(state);
+    let recovering = state.recovering;
+    state.recovering = false;
+    let arguments = try {
+        type_arguments(bytes, tokens, &state)?
+    } catch {
+        CompileError(_) => Vector<SyntaxArgument> {},
+    };
+    state.recovering = recovering;
+    let next = current(tokens, state).kind;
+    if !arguments.is_empty()
+        && (next == .ColonColon || next == .LeftParen || (next == .LeftBrace && allow_construct)) =>
+        return arguments;
+    rewind(&state, saved);
+    return [];
+}
+
+const fn failure_clause(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> FailureClause throw CompileError {
+    if !accept(tokens, &state, .Throw) => return .Inferred;
+    var failures: Vector<SyntaxTypeID> = [];
+    if accept(tokens, &state, .LeftParen) {
+        expect(tokens, &state, .RightParen, "expected ')' in the empty failure contract")?;
+        return .Explicit(&&failures);
+    }
+    while {
+        if current(tokens, state).kind != .Identifier
+            && current(tokens, state).kind != .ColonColon =>
+            throw compile_error(
+                current(tokens, state).span,
+                "expected a named failure type after 'throw' or '+'"
+            );
+        failures.push(read_type(bytes, tokens, &state)?);
+        if !accept(tokens, &state, .Plus) => break;
+    }
+    return .Explicit(&&failures);
+}

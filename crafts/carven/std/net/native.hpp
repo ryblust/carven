@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -16,6 +17,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
+#include <poll.h>
 #include <sys/socket.h>
 #endif
 
@@ -98,9 +100,14 @@ public:
     auto wait(std::optional<std::int64_t> deadline) noexcept -> bool override;
 
 private:
+#if defined(_WIN32)
+    using Descriptor = WSAPOLLFD;
+#else
+    using Descriptor = pollfd;
+#endif
+    std::vector<Descriptor> descriptors;
     Awaiter* first = nullptr;
     int initialization_error = 0;
-    auto wait_ready(std::optional<std::int64_t> deadline) noexcept -> void;
 };
 
 // Host-owned, address-stable resource. Finish all operations before destruction.
@@ -129,6 +136,8 @@ public:
     auto write_all(std::span<const std::byte> buffer) const noexcept -> Network::Awaiter;
 };
 
+// Coroutine frames copy this handle before the caller's temporary expires.
+// The host still owns the connection until all its operations have drained.
 struct View final {
     const Connection* connection;
 };
@@ -149,12 +158,12 @@ struct WriteResult final {
     auto take_bytes() noexcept -> runtime::Vector<std::uint8_t>;
 };
 
-auto read(const View& view, std::size_t limit) noexcept -> async::AsyncOperation<ReadResult>;
+auto read(View view, std::size_t limit) noexcept -> async::AsyncOperation<ReadResult>;
 
-auto write(const View& view, runtime::Vector<std::uint8_t> bytes, std::size_t offset) noexcept
+auto write(View view, runtime::Vector<std::uint8_t> bytes, std::size_t offset) noexcept
     -> async::AsyncOperation<WriteResult>;
 
-auto write_all(const View& view, runtime::Vector<std::uint8_t> bytes) noexcept
+auto write_all(View view, runtime::Vector<std::uint8_t> bytes) noexcept
     -> async::AsyncOperation<WriteResult>;
 
 } // namespace carven::standard::net

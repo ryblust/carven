@@ -40,6 +40,7 @@ struct SourceSite final {
         };
     }
 
+    // Value initialization denotes a compiler guard without a source location.
     const char* file;
     std::uint32_t line;
     std::uint32_t column;
@@ -90,7 +91,11 @@ inline auto write_test_context() noexcept -> void {
 // Opens a report with its location, description, and active test.
 CARVEN_RUNTIME_COLD inline auto begin_report(std::string_view reason, SourceSite site) noexcept
     -> void {
-    std::fprintf(stderr, "%s:%" PRIu32 ":%" PRIu32 ": error: ", site.file, site.line, site.column);
+    if (site.file == nullptr) {
+        std::fputs("internal error: ", stderr);
+    } else {
+        std::fprintf(stderr, "%s:%" PRIu32 ":%" PRIu32 ": error: ", site.file, site.line, site.column);
+    }
     std::fwrite(reason.data(), 1, reason.size(), stderr);
     std::fputc('\n', stderr);
     write_test_context();

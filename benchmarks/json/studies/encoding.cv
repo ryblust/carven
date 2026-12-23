@@ -1,0 +1,248 @@
+import .measurement using { probe_binary, stats }
+import .support using {
+    JSONFailure,
+    arguments,
+    capture,
+    native_plan,
+    number,
+    option,
+    require,
+    save,
+    sha256,
+    study_driver,
+    study_workspace,
+    tool
+}
+import runner.order using CaseOrder;
+import runner.process using { Digests, command }
+import runner.support using BenchmarkError;
+import std::compiler.installation using { ToolchainLayoutError, compiler, root }
+import std::fs using {
+    FileError,
+    canonical,
+    copy_file_if_different,
+    create_directories,
+    join,
+    read_bytes,
+    write_text
+}
+import std::json using { JSONValue, JSONValueError }
+import std::process using ProcessError;
+
+private const plan = r"""
+    import std::build using project;
+    project({ targets: [{ name: "encoding", sources: ["encoding.cv"], ... }], ... })?;
+    """;
+private const labels: [str] = ["manual", "reflected", "manual-repeat"];
+private const providers: [str] = ["manual", "reflected", "manual"];
+private const records = 32u64;
+private const seed = 20261126u32;
+
+private fn timing(
+    work: str,
+    binary: str,
+    input: str,
+    phase: str,
+    expected: u64,
+    rounds: usize,
+    minimum: u64
+) -> JSONValue throw JSONFailure + JSONValueError {
+    var count = 32u64;
+    while probe_binary(work, binary, phase, input, expected, count, 1, "manual", false)?.elapsed
+    < minimum {
+        require(count <= (1u64 << 25), "encoding calibration exceeded its iteration limit")?;
+        count *= 2;
+    }
+
+    var order = CaseOrder::seeded(seed);
+    var elapsed: Vector<[u64; 3]> = [];
+    var raw = JSONValue::array();
+    for round in 0..(rounds + 2) {
+        var samples: [u64; 3] = {};
+        var row = JSONValue::object();
+        for index in order.shuffled(labels.length()) {
+            let observed = probe_binary(
+                work,
+                binary,
+                phase,
+                input,
+                expected,
+                count,
+                1,
+                providers[index],
+                false
+            )?.elapsed;
+            require(observed > 0, f"encoding {phase}: zero duration for {labels[index]}")?;
+            samples[index] = observed;
+            row.set(labels[index], JSONValue::unsigned_integer(observed))?;
+        }
+        if round >= 2 {
+            elapsed.push(samples);
+            raw.push(&&row)?;
+        }
+    }
+
+    var summary = JSONValue::object();
+    for index in 0..labels.length() {
+        var per_record: Vector<f64> = [];
+        var ratios: Vector<f64> = [];
+        for row in elapsed {
+            per_record.push((row[index] as f64) / ((count * records) as f64));
+            ratios.push((row[index] as f64) / (row[0] as f64));
+        }
+        summary.set(labels[index], stats(per_record, ratios)?)?;
+    }
+    var result = JSONValue::object();
+    result.set("batches_per_sample", JSONValue::unsigned_integer(count))?;
+    result.set("checksum_per_batch", JSONValue::unsigned_integer(expected))?;
+    result.set("raw_ns", &&raw)?;
+    let manual = summary.get("manual")?.get("median_ns")?.as_f64()?;
+    let reflected = summary.get("reflected")?;
+    let derived = reflected.get("median_ns")?.as_f64()?;
+    let ratio = reflected.get("paired")?.as_f64()?;
+    println(
+        f"{phase}  manual {manual:.1f} ns/record, reflected {derived:.1f} ns/record ({ratio:.3f}x)"
+    );
+    result.set("per_record", &&summary)?;
+    return result;
+}
+
+private fn run(args: [String]) throw JSONFailure + FileError + BenchmarkError {
+    let options = arguments(
+        args,
+        ["--compiler", "--cxx", "--output", "--rounds", "--minimum-ms"],
+        ["--help", "-h"]
+    )?;
+    try {
+        if options.has("--help")? || options.has("-h")? {
+            println(
+                "Usage: carven interpret run.cv -- json encoding [--compiler PATH] [--cxx PATH]"
+            );
+            println("       [--output FILE] [--rounds N] [--minimum-ms N]");
+            return;
+        }
+    } catch {
+        JSONValueError(error) => throw BenchmarkError::Evidence("encoding options", error),
+    }
+    let output = option(options, "--output", "")?;
+    require(!output.is_empty(), "--output is required")?;
+    let rounds = number(option(options, "--rounds", "9")?)?;
+    let milliseconds = number(option(options, "--minimum-ms", "30")?)?;
+    require(rounds > 0 && rounds <= (~0usize - 2) as u64, "invalid round count")?;
+    require(milliseconds > 0 && milliseconds <= ~0u64 / 1000000, "invalid minimum duration")?;
+
+    let project_root = canonical(".")?;
+    let producer = try {
+        tool(option(options, "--compiler", compiler()?)?)?
+    } catch {
+        ProcessError(error) => throw BenchmarkError::Process("locating Carven", error),
+    };
+    let cxx = study_driver(producer, option(options, "--cxx", "")?)?;
+    let work = study_workspace(output)?;
+    println(work);
+    let project = join(work, "project");
+    create_directories(join(project, "runner"))?;
+    for name in ["encoding.cv", "events.cv"] {
+        copy_file_if_different(join(project_root, f"json/carven/{name}"), join(project, name))?;
+    }
+    copy_file_if_different(
+        join(project_root, "runner/arguments.cv"),
+        join(project, "runner/arguments.cv")
+    )?;
+    let input = join(work, "events_32.json");
+    copy_file_if_different(join(project_root, "json/events_32.json"), input)?;
+    write_text(join(project, "build.cv"), native_plan(plan, producer, cxx)?)?;
+
+    let log = join(work, "build.log");
+    command(producer, ["build", "--release", "encoding"], project, log)?;
+
+    let release = join(project, "build/release");
+    let binary = join(release, "bin/encoding");
+    let manual = join(work, "manual.ndjson");
+    let reflected = join(work, "reflected.ndjson");
+    capture(binary, ["verify", "1", input, "1", "manual"], manual)?;
+    capture(binary, ["verify", "1", input, "1", "reflected"], reflected)?;
+    let left = read_bytes(manual)?;
+    let right = read_bytes(reflected)?;
+    require(left.length() == right.length(), f"encoder output lengths differ; see {work}")?;
+    var lines = 0u64;
+    for index in 0..left.length() {
+        require(
+            left[index] == right[index],
+            f"encoder output differs at byte {index}; see {work}"
+        )?;
+        if left[index] == 0x0a => lines += 1;
+    }
+    require(lines == records, f"expected {records} complete JSON records; see {work}")?;
+
+    let digests = Digests::new(work)?;
+    let sdk = try {
+        root(producer)?
+    } catch {
+        ToolchainLayoutError(error) => throw BenchmarkError::SDK(error),
+    };
+    try {
+        var report = JSONValue::object();
+        report.set("work_directory", JSONValue::string(work))?;
+        report.set(
+            "compiler",
+            digests.identity(producer, ["--version"], join(work, "compiler.log"))?
+        )?;
+        report.set("C++", digests.identity(cxx, ["--version"], join(work, "cxx.log"))?)?;
+        report.set("sdk_root", JSONValue::string(sdk))?;
+        report.set("rounds", JSONValue::unsigned_integer(rounds))?;
+        report.set("minimum_ms", JSONValue::unsigned_integer(milliseconds))?;
+        report.set("records_per_batch", JSONValue::unsigned_integer(records))?;
+        report.set("shuffle_seed", JSONValue::unsigned_integer(seed as u64))?;
+        report.set("output_bytes", JSONValue::unsigned_integer(left.length() as u64))?;
+        let hash = join(work, "hash.log");
+        report.set("byte_contract_sha256", JSONValue::string(sha256(manual, hash)?))?;
+        var inputs = JSONValue::object();
+        for file in [
+            input,
+            join(project, "encoding.cv"),
+            join(project, "events.cv"),
+            join(project, "runner/arguments.cv"),
+            join(project, "build.cv"),
+            join(sdk, "crafts/carven/std/json.cv"),
+            binary
+        ] {
+            inputs.set(file, JSONValue::string(sha256(file, hash)?))?;
+        }
+        report.set("input_and_binary_sha256", &&inputs)?;
+        let generated = join(release, "generated/encoding/modules");
+        var cpp = JSONValue::object();
+        for relative in ["encoding.cpp", "events.cpp", "crafts/carven/std/json.cpp"] {
+            let path = join(generated, relative);
+            cpp.set(path, JSONValue::string(sha256(path, hash)?))?;
+        }
+        report.set("generated_cpp_sha256", &&cpp)?;
+        var phases = JSONValue::object();
+        let minimum = milliseconds * 1000000;
+        phases.set(
+            "construct",
+            timing(work, binary, input, "construct", records * 6, rounds as usize, minimum)?
+        )?;
+        let bytes = left.length() as u64 - records;
+        phases.set(
+            "serialize",
+            timing(work, binary, input, "serialize", bytes, rounds as usize, minimum)?
+        )?;
+        report.set("phases", &&phases)?;
+        save(output, report)?;
+    } catch {
+        JSONValueError(error) => throw BenchmarkError::Evidence(output, error),
+    }
+    println(output);
+}
+
+private fn main(args) throw JSONFailure + FileError + BenchmarkError {
+    try {
+        run(args)?;
+    } catch {
+        JSONFailure(error) => {
+            eprintln(error.message);
+            rethrow;
+        },
+    }
+}

@@ -1,0 +1,72 @@
+import .freeze using { FreezeError, Frozen }
+import .storage using { ObjectID, store }
+import evaluation.execution.model using { State, execution_state, publish_constant }
+import evaluation.native.model using limited_input;
+import semantic.program.model using loaded_constant;
+
+// The coordinator separately completes every runtime root under Value purpose.
+// Unreferenced type-only slots retain their real data without promoting the
+// execution-cache entry or replaying its initializer for publication.
+const fn freeze_values(state: State, count: usize) -> Frozen throw FreezeError {
+    assert(count <= state.loaded.length(), "all published roots have slots");
+    var roots = Vector<ObjectID>::with_capacity(count);
+    for index in 0..count {
+        match state.loaded[index] {
+            .Value(value) | .TypeDependency(value, _) => roots.push(value),
+            .Missing => assert(false, "each published root retains a completed value"),
+        }
+    }
+    return Frozen::freeze(state.result.memory, roots)?;
+}
+
+const test "Initializers: frozen slots prefer the earliest Value over type-only completions" {
+    var state = execution_state(limited_input(10000, .Empty), .Static);
+    let first = store(
+        &state.result.memory,
+        {
+            kind: .Integer(11),
+            ...
+        }
+    );
+    let second = store(
+        &state.result.memory,
+        {
+            kind: .Integer(22),
+            ...
+        }
+    );
+    let third = store(
+        &state.result.memory,
+        {
+            kind: .Integer(33),
+            ...
+        }
+    );
+    publish_constant(&state, { index: 1 }, first, .TypeDependency);
+    publish_constant(&state, { index: 0 }, second, .TypeDependency);
+    publish_constant(&state, { index: 1 }, third, .Value);
+    publish_constant(&state, { index: 0 }, first, .TypeDependency);
+    publish_constant(&state, { index: 1 }, second, .Value);
+    match loaded_constant(state.loaded, { index: 0 }, .TypeDependency) {
+        .Found(value) => check(value.index == first.index),
+        .Missing => fail("live reads use the latest type dependency"),
+    }
+    match loaded_constant(state.loaded, { index: 0 }, .Value) {
+        .Missing => {},
+        .Found(_) => fail("a type dependency cannot satisfy a value request"),
+    }
+    try {
+        let frozen = freeze_values(state, 2)?;
+        check(frozen.roots().length() == 2);
+        match frozen.values()[frozen.roots()[0].index].kind {
+            .Integer(bits) => check(bits == 22),
+            _ => fail("slot zero retains its first type dependency"),
+        }
+        match frozen.values()[frozen.roots()[1].index].kind {
+            .Integer(bits) => check(bits == 33),
+            _ => fail("slot one retains its first Value"),
+        }
+    } catch {
+        _ => fail("the selected roots have valid frozen values"),
+    }
+}

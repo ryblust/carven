@@ -1,0 +1,613 @@
+import .literal using { floating_literal, source_site, write_quoted, write_text_view }
+import .spelling using {
+    begin_fields,
+    continuation_depth,
+    end_fields,
+    end_list,
+    list_depth,
+    list_element,
+    next_field,
+    parameter_separator,
+    product_field
+}
+import backend.lowering.delivery using iteration_input;
+import backend.target.name using write_declarator;
+import backend.target.plan using {
+    TargetPlanView,
+    TargetTypeRef,
+    name_spelling,
+    symbol_name,
+    type_spelling
+}
+import backend.target.tree using {
+    TargetExprID,
+    TargetFunctionView,
+    TargetOptionalStmt,
+    TargetLocal,
+    TargetSequenceID,
+    TargetStmtID,
+    TargetTrap,
+}
+import source.text using { SourceInfo, Span }
+import std::simd.scan using { byte_range, one_of, set_union }
+
+private const quoted_events = set_union(byte_range(0, 31), one_of([0x7fu8, 0x22u8, 0x5cu8]));
+
+private const fn indent(&output: String, depth: usize) {
+    for _ in 0..depth {
+        output.append("    ");
+    }
+}
+
+const fn quote_cpp_literal(&output: String, value: str) =>
+    write_quoted(&output, value, quoted_events);
+
+const fn cpp_text_view(&output: String, value: str) =>
+    write_text_view(&output, value, quoted_events);
+
+// Both target statements and compatibility bodies serialize the same terminal
+// call. Keep the qualified callable names protected from function-like macros.
+const fn render_trap(
+    plan: TargetPlanView,
+    reason: TargetTrap,
+    sources: [SourceInfo],
+    source: usize,
+    span: Span,
+    depth: usize,
+    &output: String
+) {
+    indent(&output, depth);
+    output.push('(');
+    output.append(name_spelling(plan, symbol_name(plan, .Trap)));
+    output.append(")(");
+    quote_cpp_literal(
+        &output,
+        match reason {
+            .MissingFailure => "a failure transfer requires a stored payload",
+            .Catch => "a checked catch did not select a handler",
+            .Match => "an exhaustive match did not select an arm",
+        }
+    );
+    output.append(", ");
+    if sources.is_empty() => output.append("::carven::runtime::SourceSite{}");
+    else => source_site(&output, sources[source], span);
+    output.append(");\n");
+}
+
+private const result_alias_length = 64usize;
+
+// Refer to a long result type by its local alias only inside its own body.
+// A protected handler can return a different carrier than the function.
+private const fn static_owner(
+    plan: TargetPlanView,
+    body: TargetFunctionView,
+    type: TargetTypeRef
+) -> str {
+    let name = type_spelling(plan, type);
+    return if type.index == body.result.index
+        && name.byte_length() >= result_alias_length
+    { "cv_result" } else { name };
+}
+
+private const fn arguments(
+    plan: TargetPlanView,
+    body: TargetFunctionView,
+    values: [TargetExprID],
+    &output: String
+) -> void {
+    for index in 0..values.length() {
+        if index != 0 => output.append(", ");
+        expression(plan, body, values[index], &output);
+    }
+}
+
+// Every result can be used directly as a postfix receiver. Unary and binary
+// forms supply their own grouping; a bare member call still needs a macro barrier.
+private const fn expression(
+    plan: TargetPlanView,
+    body: TargetFunctionView,
+    id: TargetExprID,
+    &output: String
+) -> void {
+    expression_contents(plan, body, id, &output, true);
+}
+
+private const fn expression_contents(
+    plan: TargetPlanView,
+    body: TargetFunctionView,
+    id: TargetExprID,
+    &output: String,
+    group_infix: bool
+) -> void {
+    match body.expressions[id.index].kind {
+        .Boolean(value) => output.append(if value { "true" } else { "false" }),
+        .Integer(value) => output.append_format(f"{value}ULL"),
+        .Floating(single, bits) => floating_literal(&output, single, bits),
+        .TextView(value) => cpp_text_view(&output, value),
+        .SourceSite(span) => source_site(&output, body.source[0], span),
+        .Null => output.append("nullptr"),
+        .Local(local) => output.append(body.locals[local.index].name),
+        .Name(name) => output.append(name_spelling(plan, name)),
+        .Construct(type, values) => {
+            output.append(type_spelling(plan, type));
+            let layout = plan.types.layouts[type.index];
+            let depth = if layout == .Nested { 0usize } else {
+                list_depth(output.as_str(), values.length())
+            };
+            begin_fields(&output, layout);
+            for index in 0..values.length() {
+                if depth == 0 => next_field(&output, layout, index);
+                else => list_element(&output, depth, index);
+                expression(plan, body, values[index], &output);
+            }
+            if depth == 0 => end_fields(&output, layout, values.length());
+            else => end_list(&output, depth);
+        },
+        .FloatToInteger(type, value, span) => {
+            output.append("::carven::runtime::integer_from_float<");
+            output.append(type_spelling(plan, type));
+            output.append(">(");
+            expression(plan, body, value, &output);
+            output.append(", ");
+            source_site(&output, body.source[0], span);
+            output.push(')');
+        },
+        .Cast(type, value) => {
+            output.append("static_cast<");
+            output.append(type_spelling(plan, type));
+            output.append(">(");
+            expression(plan, body, value, &output);
+            output.push(')');
+        },
+        .Call(callee, values) => {
+            output.push('(');
+            expression(plan, body, callee, &output);
+            output.append(")(");
+            arguments(plan, body, values, &output);
+            output.push(')');
+        },
+        .StaticCall(type, member, values) => {
+            output.push('(');
+            output.append(static_owner(plan, body, type));
+            output.append("::");
+            output.append(member);
+            output.append(")(");
+            arguments(plan, body, values, &output);
+            output.push(')');
+        },
+        .Factory(factory) => {
+            // A braced record spells its type at construction. The lambda
+            // returns that prvalue directly, with no conversion or reference.
+            match body.expressions[factory.value.index].kind {
+                .Construct(type, _) if type.index == factory.result.index => {
+                    output.append(
+                        match factory.use {
+                            .Empty => "[]() noexcept {",
+                            .Capture => "[&]() noexcept {",
+                            .Success => "[&] {",
+                        }
+                    );
+                    let depth = continuation_depth(output.as_str());
+                    output.push('\n');
+                    indent(&output, depth);
+                    output.append("return ");
+                    expression(plan, body, factory.value, &output);
+                    output.append(";\n");
+                    indent(&output, depth - 1);
+                    output.push('}');
+                    return;
+                },
+                _ => {},
+            }
+            output.append(if factory.use == .Success { "[&]() -> " } else { "[&]() noexcept -> " });
+            output.append(type_spelling(plan, factory.result));
+            output.append(" { return ");
+            expression(plan, body, factory.value, &output);
+            output.append("; }");
+        },
+        .Method(base, member, values) => {
+            output.push('(');
+            expression(plan, body, base, &output);
+            output.push('.');
+            output.append(member);
+            output.append(")(");
+            arguments(plan, body, values, &output);
+            output.push(')');
+        },
+        .Field(base, type, field) => {
+            output.push('(');
+            expression(plan, body, base, &output);
+            output.push(')');
+            product_field(&output, plan, type, field);
+        },
+        .Copy(type, value) => {
+            output.append("static_cast<const ");
+            output.append(type_spelling(plan, type));
+            output.append("&>(");
+            expression(plan, body, value, &output);
+            output.push(')');
+        },
+        .Move(value) => {
+            output.append("::std::move<>(");
+            expression(plan, body, value, &output);
+            output.push(')');
+        },
+        .Dereference(value) => {
+            if group_infix => output.push('(');
+            output.push('*');
+            expression(plan, body, value, &output);
+            if group_infix => output.push(')');
+        },
+        .AddressOf(value) => {
+            output.append("::std::addressof<>(");
+            expression(plan, body, value, &output);
+            output.push(')');
+        },
+        .Not(value) => {
+            output.append("(!(");
+            expression(plan, body, value, &output);
+            output.append("))");
+        },
+        .BitNot(value) => {
+            output.append("(~(");
+            expression(plan, body, value, &output);
+            output.append("))");
+        },
+        .Equal(left, right) => {
+            if group_infix => output.push('(');
+            expression(plan, body, left, &output);
+            output.append(" == ");
+            expression(plan, body, right, &output);
+            if group_infix => output.push(')');
+        },
+        .Binary(operation, left, right) => {
+            if group_infix => output.push('(');
+            expression(plan, body, left, &output);
+            output.append(
+                match operation {
+                    .And => " && ",
+                    .Or => " || ",
+                    .Less => " < ",
+                    .LessEqual => " <= ",
+                    .Greater => " > ",
+                    .GreaterEqual => " >= ",
+                    .BitAnd => " & ",
+                    .BitOr => " | ",
+                    .BitXor => " ^ ",
+                }
+            );
+            expression(plan, body, right, &output);
+            if group_infix => output.push(')');
+        },
+        .FailureIf(value, type, boxed) => {
+            expression(plan, body, value, &output);
+            output.append(if boxed { ".failure_box_if<" } else { ".failure_if<" });
+            output.append(type_spelling(plan, type));
+            output.append(">()");
+        },
+        .SuccessValue(value) => {
+            output.push('(');
+            expression(plan, body, value, &output);
+            output.append(".success_if)()->value");
+        },
+        .OutcomeFailure(type, value) => {
+            output.push('(');
+            output.append(static_owner(plan, body, type));
+            output.append("::failure)(");
+            expression_contents(plan, body, value, &output, false);
+            output.push(')');
+        },
+    }
+}
+
+private const fn local_type(plan: TargetPlanView, local: TargetLocal, &output: String) {
+    if local.maybe_unused => output.append("[[maybe_unused]] ");
+    match local.storage {
+        .Auto => output.append("auto"),
+        .ConstAuto => output.append("const auto"),
+        .Reference => output.append("auto&"),
+        .ConstReference => output.append("const auto&"),
+        .Pointer => output.append("auto*"),
+        .ConstPointer => output.append("const auto*"),
+        .Planned(type) => output.append(type_spelling(plan, type)),
+        .Deferred(type) => output.append(type_spelling(plan, type.storage)),
+        .Receiver(type) => {
+            output.append("::carven::runtime::detail::FailureReceiver<");
+            output.append(type_spelling(plan, type));
+            output.push('>');
+        },
+    }
+}
+
+private const fn sequence(
+    plan: TargetPlanView,
+    body: TargetFunctionView,
+    id: TargetSequenceID,
+    depth: usize,
+    &output: String
+) -> void {
+    let start = output.byte_length();
+    var after_block = false;
+    for statement_id in body.sequences[id.index].statements {
+        let (before, after) = match body.statements[statement_id.index].kind {
+            .Return(_) if depth == 1 => (true, false),
+            // A failure check belongs with the preceding producer.
+            .IfPointer(_, _, _) => (false, true),
+            .If(_, _, _) | .Loop(_) | .For(_, _, _, _) | .Block(_) => (true, true),
+            _ => (false, false),
+        };
+        if (before || after_block) && output.byte_length() > start => output.push('\n');
+        after_block = after;
+        statement(plan, body, statement_id, depth, &output);
+    }
+}
+
+// A block whose only child is a block owns no declarations or cleanup.
+// Keep the innermost braces, including the scope of any prepared operands.
+private const fn block_contents(body: TargetFunctionView, id: TargetStmtID) -> TargetSequenceID {
+    var current = id;
+    while {
+        let block = match body.statements[current.index].kind {
+            .Block(inner) => inner,
+            _ => assert(false, "a validated branch has a block"),
+        };
+        let children: [TargetStmtID] = body.sequences[block.index].statements;
+        if children.length() != 1 => return block;
+        match body.statements[children[0].index].kind {
+            .Block(_) => { current = children[0]; },
+            _ => return block,
+        }
+    }
+}
+
+private const fn braced(
+    plan: TargetPlanView,
+    body: TargetFunctionView,
+    block: TargetSequenceID,
+    depth: usize,
+    &output: String
+) -> void {
+    output.append("{\n");
+    sequence(plan, body, block, depth + 1, &output);
+    indent(&output, depth);
+    output.push('}');
+}
+
+private const fn conditional(
+    plan: TargetPlanView,
+    body: TargetFunctionView,
+    condition: TargetExprID,
+    then: TargetStmtID,
+    otherwise: TargetOptionalStmt,
+    depth: usize,
+    &output: String
+) -> void {
+    output.append("if (");
+    expression_contents(plan, body, condition, &output, false);
+    output.append(") ");
+    braced(plan, body, block_contents(body, then), depth, &output);
+    var tail: TargetSequenceID = {};
+    match otherwise {
+        .Absent => return,
+        .Present(id) => { tail = block_contents(body, id); },
+    }
+    output.append(" else ");
+    // A prepared condition has preceding statements. Keep all of them inside
+    // the else scope and only join a single, self-contained conditional.
+    let children: [TargetStmtID] = body.sequences[tail.index].statements;
+    if children.length() == 1 {
+        match body.statements[children[0].index].kind {
+            .If(next, yes, no) => {
+                conditional(plan, body, next, yes, no, depth, &output);
+                return;
+            },
+            _ => {},
+        }
+    }
+    braced(plan, body, tail, depth, &output);
+}
+
+private const fn statement(
+    plan: TargetPlanView,
+    body: TargetFunctionView,
+    id: TargetStmtID,
+    depth: usize,
+    &output: String
+) -> void {
+    match body.statements[id.index].kind {
+        .Sequence(id) => sequence(plan, body, id, depth, &output),
+        .Block(_) => {
+            let block = block_contents(body, id);
+            let children: [TargetStmtID] = body.sequences[block.index].statements;
+            if children.length() == 1 {
+                let only = children[0];
+                match body.statements[only.index].kind {
+                    .If(_, _, _)
+                        | .IfPointer(_, _, _)
+                        | .For(_, _, _, _)
+                        | .Loop(_)
+                        | .Assign(_, _)
+                        | .DiscardResult(_) => {
+                        statement(plan, body, only, depth, &output);
+                        return;
+                    },
+                    _ => {},
+                }
+            }
+            indent(&output, depth);
+            braced(plan, body, block, depth, &output);
+            output.push('\n');
+        },
+        .Declare(local, initial) => {
+            indent(&output, depth);
+            local_type(plan, body.locals[local.index], &output);
+            output.push(' ');
+            output.append(body.locals[local.index].name);
+            match initial {
+                .Absent => {},
+                .Present(value) => {
+                    output.append(" = ");
+                    expression(plan, body, value, &output);
+                },
+            }
+            output.append(";\n");
+        },
+        .Initialize(local, value) => {
+            match body.locals[local.index].storage {
+                .Deferred(type) => {
+                    indent(&output, depth);
+                    output.push('(');
+                    output.append(body.locals[local.index].name);
+                    output.append(".initialize)([&]() -> ");
+                    output.append(type_spelling(plan, type.result));
+                    output.append(" { return ");
+                    expression(plan, body, value, &output);
+                    output.append("; });\n");
+                },
+                _ => assert(false, "initialization requires planned deferred storage"),
+            }
+        },
+        .DiscardResult(value) => {
+            indent(&output, depth);
+            output.append("static_cast<void>(");
+            expression(plan, body, value, &output);
+            output.append(");\n");
+        },
+        .Assign(target, value) => {
+            indent(&output, depth);
+            expression(plan, body, target, &output);
+            output.append(" = ");
+            expression(plan, body, value, &output);
+            output.append(";\n");
+        },
+        .Emplace(local, value) => {
+            indent(&output, depth);
+            output.append(body.locals[local.index].name);
+            output.append(".emplace(");
+            expression(plan, body, value, &output);
+            output.append(");\n");
+        },
+        .IfPointer(local, initial, body_sequence) => {
+            indent(&output, depth);
+            output.append("if (");
+            local_type(plan, body.locals[local.index], &output);
+            output.push(' ');
+            output.append(body.locals[local.index].name);
+            output.append(" = ");
+            expression(plan, body, initial, &output);
+            output.append(") {\n");
+            sequence(plan, body, body_sequence, depth + 1, &output);
+            indent(&output, depth);
+            output.append("}\n");
+        },
+        .If(condition, then, otherwise) => {
+            indent(&output, depth);
+            conditional(plan, body, condition, then, otherwise, depth, &output);
+            output.push('\n');
+        },
+        .Loop(body_sequence) => {
+            indent(&output, depth);
+            output.append("while (true) {\n");
+            sequence(plan, body, body_sequence, depth + 1, &output);
+            indent(&output, depth);
+            output.append("}\n");
+        },
+        .For(local, iterable, body_sequence, snapshot) => {
+            let name = body.locals[local.index].name;
+            let input = if snapshot { iteration_input(local.index) } else { String {} };
+            indent(&output, depth);
+            output.append("for (");
+            if snapshot {
+                output.append("auto& ");
+                output.append(input);
+            } else {
+                local_type(plan, body.locals[local.index], &output);
+                output.push(' ');
+                output.append(name);
+            }
+            output.append(" : ");
+            expression(plan, body, iterable, &output);
+            output.append(") {\n");
+            if snapshot {
+                indent(&output, depth + 1);
+                local_type(plan, body.locals[local.index], &output);
+                output.append_format(f" {name} = {input};\n");
+            }
+            sequence(plan, body, body_sequence, depth + 1, &output);
+            indent(&output, depth);
+            output.append("}\n");
+        },
+        .Break => {
+            indent(&output, depth);
+            output.append("break;\n");
+        },
+        .Continue => {
+            indent(&output, depth);
+            output.append("continue;\n");
+        },
+        .Trap(reason, span) => render_trap(plan, reason, body.source, 0, span, depth, &output),
+        .Return(value) => {
+            indent(&output, depth);
+            output.append("return");
+            match value {
+                .Absent => {},
+                .Present(value) => {
+                    output.push(' ');
+                    expression(plan, body, value, &output);
+                },
+            }
+            output.append(";\n");
+        },
+        .ReturnLocal(local) => {
+            indent(&output, depth);
+            output.append("return ");
+            output.append(body.locals[local.index].name);
+            output.append(";\n");
+        },
+        .Goto(label) => {
+            indent(&output, depth);
+            output.append("goto ");
+            output.append(body.labels[label.index].name);
+            output.append(";\n");
+        },
+        .Label(label) => {
+            indent(&output, depth);
+            output.append(body.labels[label.index].name);
+            output.append(": ;\n");
+        },
+    }
+}
+
+const fn render_function(plan: TargetPlanView, body: TargetFunctionView, &output: String) {
+    output.append(type_spelling(plan, body.result));
+    output.push(' ');
+    write_declarator(&output, name_spelling(plan, body.name));
+    output.push('(');
+    for index in 0..body.parameters.length() {
+        parameter_separator(&output, index, body.parameters.length());
+        let parameter = body.parameters[index];
+        local_type(plan, body.locals[parameter.local.index], &output);
+        if !parameter.unnamed {
+            output.push(' ');
+            output.append(body.locals[parameter.local.index].name);
+        }
+    }
+    output.append(") noexcept {\n");
+    let result = type_spelling(plan, body.result);
+    if result.byte_length() >= result_alias_length {
+        for item in body.expressions {
+            match item.kind {
+                .StaticCall(type, _, _)
+                    | .OutcomeFailure(type, _) if type.index == body.result.index => {
+                    output.append("    using cv_result = ");
+                    output.append(result);
+                    output.append(";\n\n");
+                    break;
+                },
+                _ => {},
+            }
+        }
+    }
+    sequence(plan, body, body.entry, 1, &output);
+    output.append("}\n");
+}

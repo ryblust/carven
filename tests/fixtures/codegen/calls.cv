@@ -1,0 +1,77 @@
+struct Counter {
+    value: i32,
+}
+
+fn alias(snapshot: i32, &left: i32, &right: i32) -> i32 {
+    left += 10;
+    right += 1;
+    return snapshot;
+}
+
+fn bump(&value: i32) -> i32 {
+    value += 5;
+    return value;
+}
+
+fn pair(first: i32, second: i32) -> (i32, i32) => (first, second);
+
+fn text(owner: String) -> str => owner.as_str();
+
+struct Box<T> {
+    value: T
+}
+
+fn identity<T>(&&value: T) -> T => value;
+fn phantom<T>(value: i32) -> i32 => value;
+
+// The branch owns any ordered operands. Source names must remain distinct
+// from temporaries, including in a nested arm.
+private fn selected(&a0: i32, cv_l: i32) -> i32 =>
+    if cv_l == 0 {
+        let before = a0;
+        bump(&a0) - bump(&a0) + before
+    } else {
+        match cv_l {
+            1 => {
+                let saved = a0;
+                alias(saved + bump(&a0), &a0, &a0)
+            },
+            _ => a0 - bump(&a0),
+        }
+    };
+
+private fn collected(&value: i32) -> Vector<i32> {
+    if value > 0 => return [value, bump(&value)];
+    return [];
+}
+
+private fn main() {
+    var n = 3;
+    assert(selected(&n, 0) == -2 && n == 13);
+    assert(selected(&n, 1) == 31 && n == 29);
+    assert(selected(&n, 2) == -5 && n == 34);
+    let items = collected(&n);
+    assert(items[0] == 34 && items[1] == 39 && n == 39);
+
+    var counter = Counter { value: 2 };
+    let snapshot = alias(counter.value, &counter.value, &counter.value);
+    let ordered = pair(counter.value, bump(&counter.value));
+    let owner = String::from_str("borrowed");
+    let borrowed = text(owner);
+    println(f"{snapshot} {ordered.0} {ordered.1} {counter.value} {borrowed}");
+    assert(identity(borrowed as String) == borrowed);
+    assert(identity(1 + 2 * 3) == 7);
+    let difference = counter.value - bump(&counter.value);
+    assert(difference == -5, "the left operand is read before the write on the right");
+    let ordered_literal = pair(7, bump(&counter.value));
+    assert(ordered_literal == (7, counter.value));
+    let high = 0x80u8;
+    let low = 0x01u8;
+    assert((high | low) + 0x7fu8 == 0, "bitwise results retain their narrow integer type");
+
+    let first: Box<Box<i32>> = { value: { value: 7 } };
+    let second: Box<Box<i32>> = { value: { value: 9 } };
+    let inferred = identity(&&first);
+    let explicit = identity<Box<Box<i32>>>(&&second);
+    println(inferred.value.value, explicit.value.value, phantom<i32>(11), phantom<bool>(13));
+}

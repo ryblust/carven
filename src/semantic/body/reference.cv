@@ -1,0 +1,312 @@
+import .call using {
+    bind_function,
+    call_target,
+    check_source_argument,
+    deliver_argument,
+    source_argument
+}
+import .context using {
+    BodyInput,
+    BodyState,
+    ValueFact,
+    append_value,
+    require_resolved,
+    single_flow,
+}
+import .cpp using cpp_invoke;
+import .draft using attempt;
+import .operand using parameter_use;
+import .result using selected_result;
+import frontend.parsing.tree using ExprID;
+import semantic.callable.contracts using { failure_stable, require_signature }
+import semantic.failure.graph using {
+    callable_failures,
+    read_terms,
+    require_failures,
+    union_failures
+}
+import semantic.program.catalog using { function_target, require_callable, result_binding }
+import semantic.program.closures using { closure_stateless, closure_target }
+import semantic.program.model using {
+    CallableApplication,
+    CallableID,
+    CheckedOptionalValue,
+    CheckedOperand,
+    ConstructionRequest,
+    ParameterContract,
+    ValueID,
+}
+import semantic.type.canonical using CallableShape;
+import semantic.type.deduction using {
+    complete_deduction,
+    deduce_type,
+    deduced_arguments,
+    validate_call_arguments
+}
+import semantic.type.forms using { FailureRef, TypeRef }
+import semantic.type.identity using require_bound;
+import semantic.type.query using {
+    ExpectedType,
+    body_type_model,
+    callable_adaptation,
+    callable_shape,
+    extent_value,
+    is_cpp,
+    shape
+}
+import source.text using { CompileError, Span, compile_error }
+
+const fn view_type(
+    input: BodyInput,
+    callable: CallableID,
+    hidden: usize,
+    span: Span
+) -> TypeRef throw CompileError + ConstructionRequest {
+    input.catalog.inputs.read(.Callable(callable, .Signature), .Require);
+    let head = require_signature(input.catalog.callables, callable)?;
+    if head.asynchronous => throw CompileError {
+        code: .DirectCallRequired,
+        span: span,
+        message: "an async function requires a direct call",
+        ...
+    };
+    let parameters = head.parameters.slice(hidden, head.parameters.length());
+    for parameter in parameters {
+        if parameter.stage == .Static => throw CompileError {
+            code: .DirectCallRequired,
+            span: span,
+            message: "a function with static parameters requires a direct call",
+            ...
+        };
+    }
+    let failures = if head.failure_explicit {
+        union_failures(input.catalog.type_forms, head.declared_failures)?
+    } else {
+        if !failure_stable(input.catalog.callables, callable) =>
+            throw ConstructionRequest::Contract(callable, .Failures);
+        require_failures(
+            input.catalog.type_forms,
+            {
+                terms: read_terms(
+                    input.catalog.type_forms,
+                    input.catalog.callables,
+                    [callable_failures(callable)],
+                    .Closed,
+                    input.catalog.inputs
+                )
+            }
+        )?
+    };
+    return require_bound(
+        input.catalog.type_forms,
+        .Callable({
+            parameters: Vector<ParameterContract<TypeRef>>::from_slice(parameters),
+            result: if result_binding(input.catalog, callable) != .Shared { selected_result(
+                    input,
+                    callable,
+                    []
+                )? } else { head.result },
+            failures: failures,
+        })
+    )?;
+}
+
+const fn named_reference(
+    input: BodyInput,
+    callable: CallableID,
+    expected: ExpectedType,
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let (selected, type) = named_signature(input, callable, expected, span, state)?;
+    return append_value(&state, .FunctionValue(.Source(selected)), type, span, {});
+}
+
+// Resolve the callable without materializing a function value for a type test.
+const fn named_signature(
+    input: BodyInput,
+    callable: CallableID,
+    expected: ExpectedType,
+    span: Span,
+    state: BodyState
+) -> (CallableID, TypeRef) throw CompileError + ConstructionRequest {
+    let definition = input.catalog.callables[callable.index].definition;
+    match input.catalog.declarations[definition.index].origin {
+        .Provided => match function_target(input.catalog, callable) {
+            .Instance(id) => match input.catalog.functions[id.index].body {
+                .Provided(.CancelRequested | .CancelPoint | .YieldOnce | .Checkpoint) =>
+                    throw CompileError {
+                        code: .DirectCallRequired,
+                        span: span,
+                        message: "async intrinsics require a direct call",
+                        ...
+                    },
+                _ => {},
+            },
+            .Source(_) => {},
+        },
+        .Source(_) => {},
+    }
+    let application = input.catalog.callable_applications[callable.index];
+    var selected = callable;
+    if !application.arguments.is_empty() {
+        let target = match expected {
+            .Type(type) => type,
+            .Infer => throw compile_error(
+                span,
+                "a generic function value requires a concrete signature"
+            ),
+        };
+        var arguments = deduced_arguments(application.arguments.length());
+        let formal = view_type(input, callable, 0, span)?;
+        deduce_type(input, definition, formal, target, &arguments, span)?;
+        let key = CallableApplication {
+            definition: definition,
+            owner: application.owner,
+            arguments: complete_deduction(arguments, span)?,
+        };
+        if !validate_call_arguments(body_type_model(input), key, span, state.conditional)? =>
+            throw ConstructionRequest::StaticBinding(input.module, span, []);
+        selected = require_callable(input.catalog, key, .Signature(input.module, span))?;
+    }
+    return (selected, view_type(input, selected, 0, span)?);
+}
+
+private const fn invoke_view(
+    input: BodyInput,
+    target: ValueID,
+    arguments: [ExprID],
+    signature: CallableShape<TypeRef, FailureRef>,
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    if signature.parameters.length() != arguments.length() =>
+        throw compile_error(span, "callable argument count does not match its signature");
+    require_resolved(&state, target, span);
+    var complete = state.output.expressions[target.index].exits.normal;
+    var operands = Vector<CheckedOperand>::with_capacity(arguments.length());
+    for index in 0..arguments.length() {
+        let argument = source_argument(input, arguments[index])?;
+        let parameter = signature.parameters[index];
+        let site = input.syntax.expressions[argument.expression.index].span;
+        var value = ValueID {};
+        match attempt(
+            input,
+            (argument, parameter),
+            &state,
+            .Type(parameter.value_type),
+            check_source_argument
+        )? {
+            .Missing(_) => continue,
+            .Found(id) => { value = id; },
+        }
+        require_resolved(&state, value, site);
+        let delivered = deliver_argument(input, parameter, value, &state)?;
+        complete = complete && state.output.expressions[delivered.index].exits.normal;
+        operands.push({
+            value: delivered,
+            use: parameter_use(parameter)
+        });
+    }
+    if operands.length() != arguments.length() =>
+        throw ConstructionRequest::StaticBinding(input.module, span, []);
+    state.direct_stop = true;
+    var fact: ValueFact = {};
+    if complete => fact.pending = single_flow(.Failure(signature.failures, span));
+    return append_value(&state, .Invoke(target, &&operands), signature.result, span, fact);
+}
+
+const fn indirect_call(
+    input: BodyInput,
+    callee: ExprID,
+    arguments: [ExprID],
+    expected: ExpectedType,
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let target = call_target(
+        input,
+        {
+            expression: callee,
+            access: .Read,
+            ...
+        },
+        arguments,
+        &state
+    )?;
+    let type = state.output.expressions[target.index].value_type;
+    let model = body_type_model(input);
+    if is_cpp(model, type) => return cpp_invoke(input, target, arguments, span, &state)?;
+    match callable_shape(model, type)? {
+        .Found(signature) => return invoke_view(input, target, arguments, signature, span, &state)?,
+        .Missing => {},
+    }
+    match closure_target(input.catalog, type)? {
+        .Found(callable) => return bind_function(
+            input,
+            {
+                callable: callable,
+                owner: .Type(type),
+                arguments: arguments,
+                receiver: .Value(target),
+                expected: expected,
+                span: span,
+                ...
+            },
+            &state
+        )?,
+        .Missing => throw compile_error(span, "the selected value is not callable"),
+    }
+}
+
+const fn adapt_closure(
+    input: BodyInput,
+    source: ValueID,
+    destination: TypeRef,
+    span: Span,
+    &state: BodyState
+) -> CheckedOptionalValue throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    var actual = state.output.expressions[source.index].value_type;
+    var expected = destination;
+    while true {
+        match (shape(model, actual), shape(model, expected)) {
+            (.Array(element, extent), .Array(target, length)) => {
+                match (extent_value(model, extent), extent_value(model, length)) {
+                    (.Known(a), .Known(b)) if a == b => {},
+                    _ => return .Absent,
+                }
+                actual = element;
+                expected = target;
+            },
+            (_, .Callable) => break,
+            _ => return .Absent,
+        }
+    }
+    match closure_target(input.catalog, actual)? {
+        .Found(callable) => {
+            let type = view_type(input, callable, 1, span)?;
+            match callable_adaptation(model, type, expected)? {
+                .Exact | .Widening => {},
+                _ => throw compile_error(
+                    span,
+                    "closure parameters, result, or failure contract do not match the expected view"
+                ),
+            }
+            return .Present(
+                append_value(
+                    &state,
+                    .ClosureView(
+                        .Source(callable),
+                        source,
+                        closure_stateless(input.catalog, actual)
+                    ),
+                    destination,
+                    span,
+                    {}
+                )
+            );
+        },
+        .Missing => return .Absent,
+    }
+}

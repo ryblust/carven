@@ -1,0 +1,623 @@
+import .index using { Binding, Catalog, Coverage, Entry, Summary, include_site }
+import .observation using {
+    PreparedObservation,
+    current_sources,
+    inspect_operations,
+    prepare_references
+}
+import .operations using OperationReport;
+import .references using { reference_label, source_complete }
+import .search using { Filter, matches, module_label, qualified, rank }
+import .symbols using { category, visibility }
+import compilation.observation using { observe_references, reference_state }
+import compilation.reuse using digest;
+import semantic.observation.description using provided_description;
+import semantic.observation.factories using { BuiltinMember, factory_completions }
+import semantic.observation.receivers using receiver_completions;
+import semantic.program.standard using standard_exports;
+import source.text using { SourceInfo, SourceSnapshot, Span, position_in, span_text }
+import tools.workspace.project using document_sdk;
+import std::collections using HashSet;
+import std::core using NumberParseError;
+import std::fs using join;
+import std::json using JSONValueError;
+import std::utf using { split_char, starts_with }
+
+struct Location {
+    path: String,
+    line: usize,
+    column: usize,
+    start: u32,
+    end: u32,
+}
+
+struct Item {
+    name: String,
+    qualified: String,
+    kind: String,
+    visibility: String,
+    signature: String,
+    declared_failures: i32,
+    location: Location,
+    targets: Vector<String>,
+}
+
+struct Module {
+    module: String,
+    path: String,
+    digest: String,
+    imports: Vector<String>,
+    targets: Vector<String>,
+    declarations: usize,
+}
+
+struct Result {
+    version: u32,
+    root: String,
+    sdk: String,
+    profile: String,
+    target: String,
+    state: String,
+    error: String,
+    issues: Vector<String>,
+    modules: Vector<Module>,
+    targets: Vector<Entry>,
+    native_inputs: usize,
+    target_native_inputs: i64,
+    items: Vector<Item>,
+    references: Vector<Location>,
+    source_complete: bool,
+    native_callers_excluded: bool,
+}
+
+const fn inventory(
+    &result: Result,
+    catalog: Catalog,
+    owners: Coverage,
+    filter: Filter,
+    summary: bool
+) {
+    if summary => result.targets = owners.entries;
+    if summary || filter.refs || !filter.target.is_empty() => result.native_inputs = owners.native;
+    // A browse request needs the inventory. A focused answer only needs
+    // the revisions that give meaning to the input and output locations.
+    let all = summary || (!filter.inspect && filter.name.is_empty());
+    var paths = HashSet<String>::new();
+    if !all {
+        if !filter.file.is_empty() {
+            let path = filter.file;
+            paths.insert(&&path);
+        }
+        for item in result.items {
+            if item.location.path.is_empty() => continue;
+            let path = item.location.path;
+            paths.insert(&&path);
+        }
+        for site in result.references {
+            let path = site.path;
+            paths.insert(&&path);
+        }
+    }
+    for i in 0..catalog.files.length() {
+        let file = addressof(catalog.files[i]);
+        if !all
+            && !paths.contains(file->info.path)
+            && (filter.module.is_empty() || filter.module != module_label(file->info.module)) =>
+            continue;
+        var imports: Vector<String> = [];
+        for site in file->imports {
+            imports.push(module_label(site.module));
+        }
+        result.modules.push(
+            {
+                module_label(file->info.module),
+                file->info.path,
+                digest(file->bytes),
+                &&imports,
+                owners.membership[i].targets,
+                file->items.length()
+            }
+        );
+    }
+}
+
+private const fn location(info: SourceInfo, bytes: [u8], span: Span) -> Location {
+    let start = span.start as usize;
+    let point = position_in(info, start);
+    let prefix = str::from_utf8_unchecked(bytes.slice(info.line_starts[point.line - 1], start));
+    var column = 1usize;
+    for _ in prefix.chars {
+        column += 1;
+    }
+    return { info.path, point.line, column, span.start, span.end };
+}
+
+const fn selection_offset(info:SourceInfo, bytes:[u8], at: str) -> usize {
+    let parts = split_char(at, ':');
+    let invalid = bytes.length();
+    if parts.length() != 2 => return invalid;
+    try {
+        let line = usize::parse(parts[0])?;
+        var column = usize::parse(parts[1])?;
+        if line == 0 || line > info.line_starts.length() || column == 0 => return invalid;
+        for i in info.line_starts[line-1]..invalid {
+            let byte = bytes[i];
+            if byte == 10 || byte == 13 => break;
+            if (byte & 0xc0) != 0x80 {
+                column -= 1;
+                if column == 0 => return i;
+            }
+        }
+    } catch {
+        NumberParseError(_) => return invalid,
+    }
+    return invalid;
+}
+
+const fn source_contract(file: Summary, index: usize) -> (String, i32) {
+    let decl = addressof(file.items[index]);
+    var signature = decl->signature;
+    while signature.end > signature.start && file.bytes[signature.end as usize-1] <= 32 {
+        signature.end -= 1;
+    }
+    let failures: i32 = match decl->failures {
+        .Found(types) => types.length() as i32,
+        .Missing => -1,
+    };
+    return (span_text(file.bytes, signature), failures);
+}
+
+private const fn describe(file: Summary, index: usize, owners: [String]) -> Item {
+    let label = module_label(file.info.module);
+    if index == file.items.length() => return {
+        name: label,
+        qualified: label,
+        kind: "module",
+        location: location(file.info, file.bytes, {}),
+        targets: Vector<String>::from_slice(owners),
+        declared_failures: -1,
+        ...
+    };
+    let decl = addressof(file.items[index]);
+    let (signature, failures) = source_contract(file, index);
+    return {
+        name: decl->name,
+        qualified: qualified(if label.is_empty() {file.info.path} else {label}, *decl),
+        kind: category(decl->kind),
+        visibility: visibility(*decl),
+        signature: &&signature,
+        declared_failures: failures,
+        location: location(file.info, file.bytes, decl->selection),
+        targets: Vector<String>::from_slice(owners),
+    };
+}
+
+// A location is meaningful only in the exact source revision that supplied it.
+private const fn bind(
+    &binding: Binding,
+    &result: Result,
+    &catalog: Catalog,
+    &owners: Coverage,
+    file: usize,
+    at: usize,
+    refs: bool,
+    work: usize,
+    operations: ptr<&OperationReport>
+) throw JSONValueError {
+    let focus = addressof(catalog.files[file]);
+    if at >= focus->bytes.length() {
+        result.error = "invalid_position";
+        return;
+    }
+    var prepared = prepare_positions(&binding, &result, catalog, owners, file, refs, work, [])?;
+    if !result.error.is_empty() => return;
+    bind_position(&result, &catalog, &owners, &prepared, file, at, refs, work, operations);
+}
+
+// One entry and one reference scope have one source closure, regardless
+// of how many positions the caller wants to resolve within that file.
+const fn prepare_positions(
+    &binding: Binding,
+    &result: Result,
+    catalog: Catalog,
+    owners: Coverage,
+    file: usize,
+    refs: bool,
+    work: usize,
+    overlays: [SourceSnapshot]
+) -> PreparedObservation throw JSONValueError {
+    let focus = addressof(catalog.files[file]);
+    var roots: Vector<String> = [];
+    if refs {
+        // A use in target A can name a declaration shared with target B.
+        // Only an explicit target filter restricts the incoming edges.
+        for i in 0..catalog.files.length() {
+            let owner = addressof(owners.membership[i]);
+            if !owner->entry_targets.is_empty()
+                && (result.target.is_empty() || owner->targets.contains(result.target)) =>
+                roots.push(catalog.files[i].info.path);
+        }
+        if roots.is_empty() =>
+            result.issues.push("no target roots, references cover the entry and its imports only");
+    }
+
+    let path = focus->info.path.as_str();
+    result.sdk = document_sdk(result.root, result.sdk, path);
+    let prepared = prepare_references(
+        &binding,
+        {
+            files: {
+                root: result.root,
+                sdk: result.sdk,
+                overlays: overlays,
+            },
+            path: path,
+            work: work,
+            limit: 64*1024*1024,
+            roots: roots,
+        }
+    )?;
+    if prepared.limited {
+        result.state = "limited";
+        result.error = "budget";
+        return prepared;
+    }
+    for issue in prepared.issues {
+        result.issues.push(f"{issue.path}: {issue.message}");
+    }
+    if !current_sources(prepared, catalog, owners, nullptr) {
+        result.error = "stale_source";
+    }
+    return prepared;
+}
+
+const fn bind_position(
+    &result: Result,
+    &catalog: Catalog,
+    &owners: Coverage,
+    &prepared: PreparedObservation,
+    file: usize,
+    at: usize,
+    refs: bool,
+    work: usize,
+    operations: ptr<&OperationReport>
+) {
+    let focus = addressof(catalog.files[file]);
+    let path = focus->info.path.as_str();
+    let found = observe_references(
+        prepared.project,
+        focus->info.path,
+        at,
+        if refs { .All } else { .Definition },
+        work
+    );
+    let complete = result.issues.is_empty();
+    let state = reference_state(found, complete);
+    result.native_callers_excluded = found.native_callers_excluded;
+    result.state = reference_label(state);
+    if found.native_callers_excluded =>
+        result.issues.push("references cover Carven sources only, excluding native callers");
+    if found.shared_binding =>
+        result.issues.push("a field label also declares a local variable in a record pattern");
+    if found.source_state == .Partial => result.issues.push("incomplete source bindings");
+    if found.sites.is_empty() {
+        result.error = if state == .Limited { "budget" } else { "unresolved" };
+        return;
+    }
+    result.source_complete = refs && source_complete(found, complete);
+    for i in 0..found.sites.length() {
+        let site = found.sites[i];
+        let source = addressof(prepared.project.modules[site.module]);
+        if result.sdk != result.root => include_site(&catalog, &owners, result.sdk, *source);
+        let id = owners.paths.find(source->source.path);
+        if id == nullptr {
+            result.source_complete = false;
+            result.issues.push(f"outside the selected sources: {source->source.path}");
+            if i == 0 => result.error = "outside_scope";
+            continue;
+        }
+        let current = addressof(catalog.files[*id]);
+        if i != 0 {
+            result.references.push(location(current->info, current->bytes, site.span));
+            continue;
+        }
+        for j in 0..current->items.length() {
+            let name = current->items[j].selection;
+            if site.span.start == name.start && site.span.end == name.end {
+                result.items.push(describe(*current, j, owners.membership[*id].targets));
+                break;
+            }
+        }
+        if result.items.is_empty() {
+            let name = span_text(current->bytes, site.span);
+            result.items.push({
+                name:name,
+                qualified:name,
+                kind:"binding",
+                declared_failures:-1,
+                location:location(current->info, current->bytes, site.span),
+                ...
+            });
+        }
+    }
+    if operations != nullptr && result.error.is_empty() {
+        let loc = addressof(result.items[0].location);
+        *operations = inspect_operations(
+            &prepared,
+            path,
+            at,
+            loc->path,
+            { loc->start, loc->end },
+            work
+        );
+        if operations->state == "limited" {
+            result.state = "limited";
+            result.error = "budget";
+        } else if operations->state == "partial" {
+            result.issues.push("some calls have no direct source body to inspect");
+        } else if operations->state == "unavailable" {
+            result.issues.push("checked operations unavailable for this source");
+            for issue in prepared.issues {
+                result.issues.push(f"{issue.path}: {issue.message}");
+            }
+        }
+    }
+}
+
+// Provided declarations have no source location. Restrict this view to SDK
+// queries and keep source membership and reference binding separate.
+const fn standard_query(filter: Filter) -> bool =>
+    filter.file.is_empty()
+    && (filter.standard
+        || starts_with(filter.name, "std::")
+        || starts_with(filter.module, "std::"));
+
+struct PublicDeclaration {
+    documentation: String,
+    module: String,
+    container: String,
+    name: String,
+    kind: String,
+    signature: String,
+    declared_failures: i32,
+    default_available: bool,
+    ordinal: i32,
+    path: String,
+    selection: Span,
+}
+
+private const fn include_item<T>(
+    &items: Vector<T>,
+    filter: Filter,
+    module: str,
+    owner: str,
+    name: str,
+    kind: str,
+    signature: str,
+    failures: i32,
+    default_available: bool,
+    note: str
+) {
+    if !filter.kind.is_empty()
+        && filter.kind != kind
+        && !(filter.kind == "fn" && kind == "method") =>
+        return;
+    if !filter.name.is_empty() {
+        let local: String = if owner.is_empty() { name } else { f"{owner}::{name}" };
+        let full = f"{module}::{local}";
+        if filter.inspect {
+            if filter.name != name && filter.name != local && filter.name != full => return;
+        } else if rank(name, filter.name, filter.exact) >= 6 && full != filter.name => return;
+    }
+    const if T is Item {
+        items.push({
+            name: name,
+            qualified: if owner.is_empty() { f"{module}::{name}" } else { f"{module}::{owner}::{name}" },
+            kind: kind,
+            visibility: "export",
+            signature: signature,
+            declared_failures: failures,
+            ...
+        });
+    } else if T is PublicDeclaration {
+        items.push({
+            name: name,
+            module: module,
+            container: owner,
+            kind: kind,
+            default_available: default_available,
+            documentation: note,
+            ordinal: -1,
+            signature: signature,
+            declared_failures: failures,
+            ...
+        });
+    }
+}
+
+private const fn include_members<T>(
+    &items: Vector<T>,
+    filter: Filter,
+    module: str,
+    owner: str,
+    members: [BuiltinMember],
+    operation: str
+) {
+    for member in members {
+        // CLI search keeps its broad method filter. The SDK also records the call form.
+        let callable = const if T is PublicDeclaration { operation } else { "method" };
+        let kind = if member.property { "field" } else { callable };
+        include_item(
+            &items,
+            filter,
+            module,
+            owner,
+            member.name,
+            kind,
+            member.detail,
+            if member.property { -1 } else { member.declared_failures },
+            false,
+            member.documentation
+        );
+    }
+}
+
+const fn provided<T>(&items: Vector<T>, filter: Filter) {
+    if filter.kind == "module"
+        || !standard_query(filter)
+        || (!filter.visibility.is_empty() && filter.visibility != "export") =>
+        return;
+    for entry in standard_exports() {
+        if entry.visibility != .Export => continue;
+        let label = module_label(entry.module.name);
+        if !filter.module.is_empty() && filter.module != label => continue;
+        let kind: str = match entry.kind {
+            .Type(_) | .Vector | .Range | .Operation => "type",
+            _ => "fn",
+        };
+        if !filter.inspect
+            || filter.name.is_empty()
+            || entry.name == filter.name
+            || f"{label}::{entry.name}" == filter.name
+        {
+            match provided_description(entry.module.name, entry.name) {
+                .Present(info) => include_item(
+                    &items,
+                    filter,
+                    label,
+                    "",
+                    entry.name,
+                    kind,
+                    info.declaration,
+                    -1,
+                    entry.default_available,
+                    info.documentation
+                ),
+                .Missing => {},
+            }
+        }
+        const if T is Item {
+            if filter.name.is_empty()
+                && filter.kind != "method"
+                && filter.kind != "field"
+                && filter.kind != "fn" =>
+                continue;
+        }
+        let prefix = f"{entry.name}::";
+        if filter.inspect
+            && !starts_with(filter.name, prefix)
+            && !starts_with(filter.name, f"{label}::{prefix}") =>
+            continue;
+        let name = entry.name;
+        let (methods, factories): (Vector<BuiltinMember>, Vector<BuiltinMember>) = match entry.kind {
+            .Vector => (
+                receiver_completions(.Vector, "Vector<T>", "T", true, ""),
+                factory_completions(.Vector, name, "T", "")
+            ),
+            .Type(t) => (
+                receiver_completions(.Builtin(t), name, "", true, ""),
+                factory_completions(.Builtin(t), name, "", "")
+            ),
+            _ => ([], []),
+        };
+        include_members(&items, filter, label, name, methods, "method");
+        include_members(&items, filter, label, name, factories, "associated");
+    }
+}
+
+const fn select(
+    &binding: Binding,
+    &result: Result,
+    &catalog: Catalog,
+    &owners: Coverage,
+    &filter: Filter,
+    &operations: OperationReport
+) throw JSONValueError {
+    if !filter.file.is_empty() {
+        let index = owners.paths.find(filter.file);
+        if index == nullptr
+            || (!filter.target.is_empty()
+                && !owners.membership[*index].targets.contains(filter.target))
+        {
+            result.error = "not_found";
+            return;
+        }
+        if !filter.at.is_empty() {
+            let file = *index;
+            let at = selection_offset(
+                catalog.files[file].info,
+                catalog.files[file].bytes,
+                filter.at
+            );
+            bind(
+                &binding,
+                &result,
+                &catalog,
+                &owners,
+                file,
+                at,
+                filter.refs,
+                16000000,
+                if filter.operations { addressof(&operations) } else { nullptr }
+            )?;
+            return;
+        }
+    }
+    // The target chooses an SDK. SDK declarations are searchable without
+    // assigning the entire library to the target.
+    let standard = if !filter.target.is_empty() && standard_query(filter) {
+        join(result.sdk, "crafts/carven/std")
+    } else { String {} };
+    let hits = matches(catalog, owners.membership, filter, standard);
+    let exact = filter.inspect && !filter.name.is_empty();
+    provided(&result.items, filter);
+    let total = hits.length() + result.items.length();
+    if exact && total != 1 => result.error = if total == 0 { "not_found" } else { "ambiguous" };
+    if exact && total == 1 && !result.items.is_empty() && filter.refs =>
+        result.issues.push("compiler declarations have no source reference inventory");
+    let one_source = exact && total == 1 && !hits.is_empty();
+    if one_source && hits[0].member == catalog.files[hits[0].file].items.length() {
+        if filter.refs {
+            result.error = "expected_declaration";
+            return;
+        }
+        let index = hits[0].file;
+        filter.module = module_label(catalog.files[index].info.module);
+        filter.name = "";
+        let file = addressof(catalog.files[index]);
+        for j in 0..file->items.length() {
+            if filter.visibility.is_empty() || filter.visibility == visibility(file->items[j]) =>
+                result.items.push(describe(*file, j, owners.membership[index].targets));
+        }
+        return;
+    }
+    if filter.refs && one_source {
+        let hit = hits[0];
+        let span = catalog.files[hit.file].items[hit.member].selection;
+        bind(
+            &binding,
+            &result,
+            &catalog,
+            &owners,
+            hit.file,
+            span.start as usize,
+            true,
+            16000000,
+            nullptr
+        )?;
+        return;
+    }
+    for hit in hits {
+        let file = addressof(catalog.files[hit.file]);
+        let targets = owners.membership[hit.file].targets;
+        result.items.push(describe(*file, hit.member, targets));
+        if one_source && file->items[hit.member].container.is_empty() {
+            for i in hit.member+1..file->items.length() {
+                if file->items[i].container.is_empty() => break;
+                if filter.visibility.is_empty()
+                    || filter.visibility == visibility(file->items[i]) =>
+                    result.items.push(describe(*file, i, targets));
+            }
+        }
+    }
+}

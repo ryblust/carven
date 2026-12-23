@@ -1,0 +1,6 @@
+#pragma once
+namespace json_probe {
+auto begin() noexcept -> void;
+auto end() noexcept -> void;
+auto show() noexcept -> void;
+}

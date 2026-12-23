@@ -1,0 +1,578 @@
+import .context using { Decoder, ReferenceDomain, ReferenceUse, domain_index, finish_decoding }
+import .identity using Identities;
+import project.model using ParsedModule;
+import semantic.callable.contracts using definition_source;
+import semantic.constant.roots using lookup_root;
+import semantic.failure.graph using { intern_failures, require_failures }
+import semantic.product.archive.model using {
+    CandidateHeader,
+    ArchiveView,
+    ProductDependency,
+    RootHeader
+}
+import semantic.product.codec.atoms using read_bound_type_id;
+import semantic.product.codec.binary using { ArchiveRange, ProductError, Reader, read_source_span }
+import semantic.product.codec.frames using { Frame, ReferenceReader, read_frame }
+import semantic.product.codec.roots using read_source_occurrence;
+import semantic.product.codec.types using {
+    read_bound_kind,
+    read_callable_application,
+    read_failure_set,
+    read_type_kind
+}
+import semantic.program.catalog using {
+    Catalog,
+    CatalogView,
+    catalog_view,
+    complete_type_contents,
+    intern,
+    require_callable,
+    require_type,
+    reserve_callable
+}
+import semantic.program.model using { CallableApplication, ConstructionRequest, SourceOccurrence }
+import semantic.type.canonical using TypeKind;
+import semantic.type.forms using {
+    ArgumentRef,
+    BoundKind,
+    BoundTypeID,
+    FailureSet,
+    application_row,
+    type_form_view
+}
+import semantic.type.identity using { intern_bound, require_bound }
+import semantic.type.members using prepare_application_closure;
+import source.text using Span;
+import std::core using swap;
+
+private struct ReferenceFrames {
+    groups: [Vector<Frame>; 5],
+}
+
+// Source relocation and static roots belong to the consuming definition.
+// Failed or suspended consumers never leave their obligations in the graph.
+struct Binding {
+    records: [Vector<Frame>; 2],
+    mapping: [Vector<usize>; 2],
+    active: [Vector<bool>; 2],
+    pending: Vector<ArgumentRef>,
+    source: usize,
+    origin: Span,
+    previous_origin: Span,
+}
+
+const fn bytes_at(archive: ArchiveView, span: ArchiveRange) -> [u8] throw ProductError {
+    if span.start > span.end || span.end > archive.bytes.length() =>
+        throw ProductError { message: "checked definition frame is outside its archive", };
+    return archive.bytes.slice(span.start, span.end);
+}
+
+private const fn read_references(
+    archive: ArchiveView,
+    span: ArchiveRange
+) -> ReferenceFrames throw ProductError {
+    var reader = Reader::archive(bytes_at(archive, span)?);
+    var result = ReferenceFrames {};
+    for group in 0usize..5 {
+        let count = reader.sequence()?;
+        for _ in 0..count {
+            result.groups[group].push(read_frame(&reader, span.start, .Shared)?);
+        }
+    }
+    reader.finish()?;
+    return result;
+}
+
+const fn binding_origin(
+    owner: str,
+    origin: Span,
+    catalog: CatalogView,
+    identities: Identities
+) -> Binding throw ProductError {
+    let declaration = match identities.declaration(owner) {
+        .Found(id) => id,
+        .Missing => { throw ProductError { message: "checked definition owner is unavailable" }; },
+    };
+    let source = definition_source(catalog.declarations, declaration);
+    return {
+        records: [[], []],
+        mapping: [[], []],
+        active: [[], []],
+        pending: [],
+        source: source.source,
+        origin: source.span,
+        previous_origin: origin,
+    };
+}
+
+const fn local_references(
+    archive: ArchiveView,
+    span: ArchiveRange
+) -> [Vector<Frame>; 2] throw ProductError {
+    var reader = Reader::archive(bytes_at(archive, span)?);
+    var records: [Vector<Frame>; 2] = [[], []];
+    for group in 0usize..2 {
+        let count = reader.sequence()?;
+        for _ in 0..count {
+            records[group].push(read_frame(&reader, span.start, .Local)?);
+        }
+    }
+    reader.finish()?;
+    return records;
+}
+
+const fn binding(
+    archive: ArchiveView,
+    header: CandidateHeader,
+    catalog: CatalogView,
+    identities: Identities
+) -> Binding throw ProductError {
+    var state = binding_origin(header.owner, header.origin, catalog, identities)?;
+    state.records = local_references(archive, header.local_references)?;
+    for group in 0usize..2 {
+        for _ in state.records[group] {
+            state.mapping[group].push(~0usize);
+            state.active[group].push(false);
+        }
+    }
+    return state;
+}
+
+const fn root_record(
+    archive: ArchiveView,
+    frame: Frame,
+    slot: usize,
+    require_recipe: bool
+) -> RootHeader throw ProductError {
+    var reader = Reader::archive(bytes_at(archive, frame.payload)?);
+    let available = reader.boolean()?;
+    if require_recipe && !available => throw ProductError {
+        message: "an external static root is unavailable in the current compilation",
+    };
+    let owner = reader.text()?;
+    let source = reader.text()?;
+    let digest = (reader.integer()?, reader.integer()?);
+    let constant = reader.text()?;
+    let origin = read_source_span(&reader)?;
+    let key_start = reader.position();
+    read_frame(&reader, frame.payload.start, .Local)?;
+    let key_end = reader.position();
+    let inputs_length = reader.count()?;
+    let inputs_start = reader.position();
+    reader.take(inputs_length)?;
+    let payload_start = reader.position();
+    read_frame(&reader, frame.payload.start, .Local)?;
+    let payload_end = reader.position();
+    reader.finish()?;
+    return {
+        slot: slot,
+        owner: owner,
+        source: source,
+        source_digest: digest,
+        constant: constant,
+        origin: origin,
+        key: {
+            start: frame.payload.start + key_start,
+            end: frame.payload.start + key_end
+        },
+        inputs: {
+            start: frame.payload.start + inputs_start,
+            end: frame.payload.start + inputs_start + inputs_length
+        },
+        payload: {
+            start: frame.payload.start + payload_start,
+            end: frame.payload.start + payload_end
+        },
+    };
+}
+
+const fn frame_at(archive: ArchiveView, span: ArchiveRange) -> Frame throw ProductError {
+    var reader = Reader::archive(bytes_at(archive, span)?);
+    let frame = read_frame(&reader, span.start, .Local)?;
+    reader.finish()?;
+    return frame;
+}
+
+private enum ReferenceValue {
+    Identity(usize),
+    Type(TypeKind),
+    Nominal(BoundTypeID),
+    Bound(BoundKind),
+    Failure(FailureSet),
+    Callable(CallableApplication),
+    Root(SourceOccurrence),
+}
+
+private const fn canonical_reference_kind(kind: TypeKind) -> TypeKind {
+    var selected = kind;
+    match selected {
+        .Operation(_, &failures) => {
+            for index in 1..failures.length() {
+                var at = index;
+                while at != 0 && failures[at].index < failures[at - 1].index {
+                    swap(&failures[at - 1], &failures[at]);
+                    at -= 1;
+                }
+            }
+        },
+        _ => {},
+    }
+    return selected;
+}
+
+private const fn existing_reference(
+    &&value: ReferenceValue,
+    catalog: CatalogView,
+    state: Binding,
+    use: ReferenceUse
+) -> usize throw ProductError + ProductDependency + ConstructionRequest =>
+    match value {
+        .Identity(index) => index,
+        .Callable(application) => require_callable(catalog, application, .Identity)?.index,
+        .Type(kind) => require_type(catalog, canonical_reference_kind(kind))?.index,
+        .Bound(kind) => {
+            let candidate = kind;
+            match require_bound(catalog.type_forms, &&candidate)? {
+                .Bound(id) => id.index,
+                .Concrete(_) => { throw ProductError {
+                        message: "a bound recipe lost its domain"
+                    }; },
+            }
+        },
+        .Failure(set) => {
+            let candidate = set;
+            match require_failures(catalog.type_forms, &&candidate)? {
+                .Recipe(id) => id.index,
+                .Callable(_) => { throw ProductError {
+                        message: "a stored recipe has a direct callable identity"
+                    }; },
+            }
+        },
+        .Nominal(application) => {
+            let forms = catalog.type_forms;
+            let row = application_row(forms, application);
+            if row == forms.instances.length() || forms.instances[row].state != .Ready =>
+                throw ConstructionRequest::Nominal({
+                    application: application,
+                    module: state.source,
+                    span: state.origin,
+                });
+            forms.instances[row].value_type.index
+        },
+        .Root(key) => match lookup_root(catalog.roots, key) {
+            .Found(id) => id.index,
+            .Missing => { throw ProductDependency { root: use.slot }; },
+        },
+    };
+
+private const fn member_root(&state: Binding, domain: ReferenceDomain, value: usize) {
+    match domain {
+        .Bound => state.pending.push(.Type(.Bound({ index: value }))),
+        .Failure => state.pending.push(.Failures(.Recipe({ index: value }))),
+        _ => {},
+    }
+}
+
+// One pack's recipes relocate structural identities into the current catalog.
+class ReferenceGraph {
+    records: ReferenceFrames,
+    mapping: [Vector<usize>; 5],
+    active: [Vector<bool>; 5],
+    existing_only: bool,
+
+    const fn read(
+        archive: ArchiveView,
+        references: ArchiveRange
+    ) -> ReferenceGraph throw ProductError {
+        let records = read_references(archive, references)?;
+        var mapping: [Vector<usize>; 5] = [[], [], [], [], []];
+        var active: [Vector<bool>; 5] = [[], [], [], [], []];
+        for group in 0usize..5 {
+            for _ in records.groups[group] {
+                mapping[group].push(~0usize);
+                active[group].push(false);
+            }
+        }
+        return {
+            records: records,
+            mapping: &&mapping,
+            active: &&active,
+            ...
+        };
+    }
+
+    const fn use_existing_identities(&self) {
+        self.existing_only = true;
+    }
+
+    const fn has_callables(self) -> bool => !self.records.groups[1].is_empty();
+
+    const fn decoder(
+        self,
+        archive: ArchiveView,
+        frame: Frame,
+        state: Binding,
+        modules: [ParsedModule],
+        catalog: Catalog,
+        identities: ptr<&Identities>
+    ) -> Decoder throw ProductError => {
+        input: Reader::archive(bytes_at(archive, frame.payload)?),
+        uses: ReferenceReader::new(archive.bytes, frame)?,
+        references: {
+            slots: [
+                self.mapping[0],
+                self.mapping[1],
+                self.mapping[2],
+                self.mapping[3],
+                self.mapping[4],
+                state.mapping[0],
+                state.mapping[1]
+            ],
+        },
+        modules: modules,
+        module_indices: addressof(catalog.modules),
+        identities: identities,
+        declarations: catalog.output.declarations,
+        source: state.source,
+        previous_origin: state.previous_origin,
+        origin: state.origin,
+    };
+
+    const fn bind_frame(
+        &self,
+        archive: ArchiveView,
+        &state: Binding,
+        frame: Frame,
+        modules: [ParsedModule],
+        &catalog: Catalog,
+        &identities: Identities
+    ) throw ProductError + ProductDependency + ConstructionRequest {
+        var references = ReferenceReader::new(archive.bytes, frame)?;
+        while references.has_next() {
+            let use = references.read()?;
+            self.bind_reference(archive, &state, use, modules, &catalog, &identities)?;
+        }
+    }
+
+    private const fn bind_reference(
+        &self,
+        archive: ArchiveView,
+        &state: Binding,
+        use: ReferenceUse,
+        modules: [ParsedModule],
+        &catalog: Catalog,
+        &identities: Identities
+    ) throw ProductError + ProductDependency + ConstructionRequest {
+        let group = domain_index(use.domain);
+        let local = group >= 5;
+        let index = if local { group - 5 } else { group };
+        let count = if local { state.mapping[index].length() } else { self.mapping[index].length() };
+        if use.slot >= count =>
+            throw ProductError { message: "invalid checked definition reference slot", };
+        let mapped = if local { state.mapping[index][use.slot] } else { self.mapping[index][use.slot] };
+        if mapped != ~0usize {
+            if !self.existing_only => member_root(&state, use.domain, mapped);
+            return;
+        }
+        if use.domain == .Root {
+            let root = root_record(archive, state.records[0][use.slot], use.slot, false)?;
+            if !root.constant.is_empty() {
+                match identities.declaration(root.constant) {
+                    .Found(id) => {
+                        match catalog.output.declarations[id.index].kind {
+                            .Constant(current) => {
+                                state.mapping[0][use.slot] = current.index;
+                                return;
+                            },
+                            _ => {},
+                        }
+                    },
+                    .Missing => {},
+                }
+                throw ProductError { message: "a module constant is no longer declared" };
+            }
+        }
+        let active = if local { state.active[index][use.slot] } else { self.active[index][use.slot] };
+        if active => throw ProductError { message: "cyclic checked identity construction" };
+        if local {
+            state.active[index][use.slot] = true;
+        }
+        else {
+            self.active[index][use.slot] = true;
+        }
+        try {
+            let resolved = self.bind_pending_reference(
+                archive,
+                &state,
+                use,
+                modules,
+                &catalog,
+                &identities
+            )?;
+            if local {
+                state.mapping[index][use.slot] = resolved;
+            }
+            else {
+                self.mapping[index][use.slot] = resolved;
+            }
+            if !self.existing_only => member_root(&state, use.domain, resolved);
+        } catch {
+            ProductError(_) | ProductDependency(_) | ConstructionRequest(_) => {
+                if local {
+                    state.active[index][use.slot] = false;
+                }
+                else {
+                    self.active[index][use.slot] = false;
+                }
+                rethrow;
+            },
+        }
+        if local {
+            state.active[index][use.slot] = false;
+        }
+        else {
+            self.active[index][use.slot] = false;
+        }
+    }
+
+    private const fn read_reference_value(
+        self,
+        archive: ArchiveView,
+        frame: Frame,
+        state: Binding,
+        use: ReferenceUse,
+        modules: [ParsedModule],
+        catalog: Catalog,
+        &identities: Identities
+    ) -> ReferenceValue throw ProductError {
+        var input = self.decoder(archive, frame, state, modules, catalog, addressof(&identities))?;
+        let result: ReferenceValue = match use.domain {
+            .Declaration => {
+                let key = input.input.text()?;
+                match identities.declaration(key) {
+                    .Found(id) => .Identity(id.index),
+                    .Missing => { throw ProductError {
+                            message: "a checked declaration is unavailable"
+                        }; },
+                }
+            },
+            .Callable => .Callable(read_callable_application(&input)?),
+            .Type => if input.input.boolean()? {
+                .Nominal(read_bound_type_id(&input)?)
+            } else { .Type(read_type_kind(&input)?) },
+            .Bound => .Bound(read_bound_kind(&input)?),
+            .Failure => .Failure(read_failure_set(&input)?),
+            .Root => .Root(read_source_occurrence(&input)?),
+            .Function => { throw ProductError {
+                    message: "an executable instance is not a source definition"
+                }; },
+        };
+        finish_decoding(input)?;
+        return result;
+    }
+
+    private const fn bind_pending_reference(
+        &self,
+        archive: ArchiveView,
+        &state: Binding,
+        use: ReferenceUse,
+        modules: [ParsedModule],
+        &catalog: Catalog,
+        &identities: Identities
+    ) -> usize throw ProductError + ProductDependency + ConstructionRequest {
+        let group = domain_index(use.domain);
+        let frame = if use.domain == .Root {
+            let root = root_record(archive, state.records[0][use.slot], use.slot, false)?;
+            frame_at(archive, root.key)?
+        } else if group >= 5 { state.records[group - 5][use.slot] }
+        else { self.records.groups[group][use.slot] };
+        var references = ReferenceReader::new(archive.bytes, frame)?;
+        while references.has_next() {
+            let needed = references.read()?;
+            self.bind_reference(archive, &state, needed, modules, &catalog, &identities)?;
+        }
+
+        let value = self.read_reference_value(
+            archive,
+            frame,
+            state,
+            use,
+            modules,
+            catalog,
+            &identities
+        )?;
+
+        if self.existing_only =>
+            return existing_reference(&&value, catalog_view(catalog), state, use)?;
+        let resolved: usize = match value {
+            .Identity(index) => index,
+            .Callable(application) => {
+                // Callable interning compares semantic type arguments, so these
+                // actual operands need their members before registration.
+                var roots = application.arguments;
+                match application.owner {
+                    .Type(type) => roots.push(.Type(type)),
+                    .Module => {},
+                }
+                prepare_application_closure(&catalog.output.type_forms, roots)?;
+                reserve_callable(&catalog, application).index
+            },
+            .Type(kind) => {
+                let selected = canonical_reference_kind(kind);
+                let count = catalog.output.types.length();
+                let id = intern(&catalog, selected);
+                if id.index == count => complete_type_contents(&catalog, [id]);
+                id.index
+            },
+            .Bound(kind) => {
+                let owned = kind;
+                match intern_bound(&catalog.output.type_forms, &&owned) {
+                    .Bound(id) => id.index,
+                    .Concrete(_) => { throw ProductError {
+                            message: "a bound recipe lost its domain"
+                        }; },
+                }
+            },
+            .Failure(set) => {
+                let owned = set;
+                match intern_failures(&catalog.output.type_forms, &&owned) {
+                    .Recipe(id) => id.index,
+                    .Callable(_) => { throw ProductError {
+                            message: "a stored recipe has a direct callable identity"
+                        }; },
+                }
+            },
+            .Nominal(application) => {
+                let row = application_row(type_form_view(catalog.output.type_forms), application);
+                if row == catalog.output.type_forms.instances.length()
+                    || catalog.output.type_forms.instances[row].state != .Ready
+                {
+                    prepare_application_closure(
+                        &catalog.output.type_forms,
+                        [.Type(.Bound(application))]
+                    )?;
+                    throw ConstructionRequest::Nominal({
+                        application: application,
+                        module: state.source,
+                        span: state.origin,
+                    });
+                }
+                catalog.output.type_forms.instances[row].value_type.index
+            },
+            .Root(key) => match lookup_root(catalog.roots.view(), key) {
+                .Found(id) => id.index,
+                .Missing => { throw ProductDependency { root: use.slot }; },
+            },
+        };
+        return resolved;
+    }
+
+}
+
+// Each new bound identity contributes a member-formation obligation. Keep the
+// obligations through suspension and discharge them before delivering a view.
+const fn complete_binding(&state: Binding, &catalog: Catalog) throw ConstructionRequest {
+    if state.pending.is_empty() => return;
+    prepare_application_closure(&catalog.output.type_forms, state.pending)?;
+    state.pending.clear();
+}

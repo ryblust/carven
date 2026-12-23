@@ -1,0 +1,136 @@
+import semantic.program.model using { CheckedPattern, CheckedPatternID }
+import semantic.type.canonical using TypeID;
+
+enum MatchProjection {
+    Product(TypeID, usize),
+    Payload(TypeID, usize, usize),
+}
+
+enum BindingProjection {
+    Direct(Vector<MatchProjection>),
+    Selected,
+}
+
+struct PatternBinding {
+    local: usize,
+    projection: BindingProjection,
+}
+
+private const fn same_projection(left: [MatchProjection], right: [MatchProjection]) -> bool {
+    if left.length() != right.length() => return false;
+    for index in 0..left.length() {
+        let same = match left[index] {
+            .Product(owner, field) => match right[index] {
+                .Product(other, selected) => owner.index == other.index && field == selected,
+                _ => false,
+            },
+            .Payload(owner, item, field) => match right[index] {
+                .Payload(other, selected, other_field) =>
+                    owner.index == other.index && item == selected && field == other_field,
+                _ => false,
+            },
+        };
+        if !same => return false;
+    }
+    return true;
+}
+
+const fn pattern_binding(bindings: [PatternBinding], local: usize) -> usize {
+    for index in 0..bindings.length() {
+        if bindings[index].local == local => return index;
+    }
+    assert(false, "a checked pattern binding has a projection plan");
+}
+
+private const fn plan_pattern_bindings(
+    patterns: [CheckedPattern<TypeID>],
+    id: CheckedPatternID,
+    &path: Vector<MatchProjection>,
+    &bindings: Vector<PatternBinding>
+) -> void {
+    match patterns[id.index].kind {
+        .Binding(local) => {
+            var index = 0usize;
+            while index < bindings.length() {
+                if bindings[index].local == local => break;
+                index += 1;
+            }
+            if index == bindings.length() {
+                bindings.push({
+                    local: local,
+                    projection: .Direct(path)
+                });
+            } else {
+                let same = match bindings[index].projection {
+                    .Direct(previous) => same_projection(previous, path),
+                    .Selected => true,
+                };
+                if !same => bindings[index].projection = .Selected;
+            }
+        },
+        .Product(fields) => {
+            for field in fields {
+                path.push(.Product(patterns[id.index].value_type, field.index));
+                plan_pattern_bindings(patterns, field.pattern, &path, &bindings);
+                path.pop();
+            }
+        },
+        .EnumCase(item, children) => {
+            for index in 0..children.length() {
+                path.push(.Payload(patterns[id.index].value_type, item, index));
+                plan_pattern_bindings(patterns, children[index], &path, &bindings);
+                path.pop();
+            }
+        },
+        .Or(alternatives) => {
+            for alternative in alternatives {
+                plan_pattern_bindings(patterns, alternative, &path, &bindings);
+            }
+        },
+        _ => {},
+    }
+}
+
+// One arm owns this derived plan; only bindings with distinct physical paths need selection.
+const fn pattern_plan(
+    patterns: [CheckedPattern<TypeID>],
+    id: CheckedPatternID
+) -> Vector<PatternBinding> {
+    var path: Vector<MatchProjection> = [];
+    var bindings: Vector<PatternBinding> = [];
+    plan_pattern_bindings(patterns, id, &path, &bindings);
+    return bindings;
+}
+
+const fn has_selected_binding(bindings: [PatternBinding]) -> bool {
+    for binding in bindings {
+        match binding.projection {
+            .Selected => return true,
+            .Direct(_) => {},
+        }
+    }
+    return false;
+}
+
+const fn pattern_needs_preparation(
+    patterns: [CheckedPattern<TypeID>],
+    id: CheckedPatternID
+) -> bool =>
+    match patterns[id.index].kind {
+        .Range(_, _, _) => true,
+        .Product(fields) => {
+            var needed = false;
+            for field in fields {
+                if pattern_needs_preparation(patterns, field.pattern) => needed = true;
+            }
+            needed
+        },
+        .EnumCase(_, children) | .Or(children) => {
+            var needed = false;
+            for child in children {
+                if pattern_needs_preparation(patterns, child) => needed = true;
+            }
+            needed
+        },
+        _ => false,
+    };

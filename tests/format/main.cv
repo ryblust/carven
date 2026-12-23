@@ -1,0 +1,224 @@
+import tests.support.native using { ProcessFailure, test_workspace }
+import std::fs using {
+    FileError,
+    canonical,
+    create_directories,
+    join,
+    parent,
+    read_text,
+    resolve,
+    write_text
+}
+import std::process using { Process, ProcessError, run, run_with }
+import std::utf using contains;
+
+private struct VerificationError {
+    message: String
+}
+
+private fn expect(condition: bool, message: str) throw VerificationError {
+    if !condition => throw VerificationError { message: message };
+}
+
+private fn put(root: str, relative: str, source: str) throw FileError {
+    let path = join(root, relative);
+    create_directories(parent(path))?;
+    write_text(path, source)?;
+}
+
+private fn command(
+    program: str,
+    args: [String],
+    root: str,
+    output: str,
+    expected: i32
+) throw FileError + ProcessError + VerificationError {
+    let result = run_with(
+        program,
+        args,
+        {
+            directory: root,
+            stdout: output,
+            ...
+        }
+    )?;
+    expect(result == expected, f"command exited {result}, expected {expected}; see {output}")?;
+}
+
+// Run from the repository root after building carven-format. The optional argument
+// selects another formatter binary. Direct runs use build/tests/format for fixture writes.
+private async fn main(args) throw FileError + ProcessError + VerificationError {
+    let formatter = canonical(
+        if args.is_empty() { "build/release/bin/carven-format" } else { args[0].as_str() }
+    )?;
+    let workspace = try {
+        test_workspace("build/tests")?
+    } catch {
+        ProcessFailure(error) => throw VerificationError { message: error.message },
+    };
+    let work = resolve(join(workspace, "format"))?;
+    expect(run("/bin/rm", ["-rf", work])? == 0, "cannot clear formatter fixture")?;
+    let root = join(work, ".hidden-parent/workspace");
+    create_directories(root)?;
+    let original = "fn value()->i32=>42;\n";
+    let selected: Vector<String> = [
+        "bootstrap.cv",
+        "install.cv",
+        "crafts/carven/std/build.cv",
+        "crafts/carven/std/build/core.cv",
+        "src/main.cv",
+        "keep.skip.cv",
+        "generated/keep.cv",
+        "nested/root-only.cv",
+        "nested/local.skip.cv",
+        "directory-only.cv",
+        "nested/deep/file.cv",
+    ];
+    let excluded: Vector<String> = [
+        "build/output.cv",
+        "src/no.skip.cv",
+        "cache/restore.cv",
+        "generated/drop.cv",
+        "root-only.cv",
+        "nested/local.cv",
+        "#note.cv",
+        "!alert.cv",
+        ".hidden/hidden.cv",
+    ];
+    for path in selected {
+        put(root, path, original)?;
+    }
+    for path in excluded {
+        put(root, path, original)?;
+    }
+    put(root, "build.cv", "fn main(){missing_build_function();}\n")?;
+    put(
+        root,
+        ".gitignore",
+        "/build/\n*.skip.cv\n!keep.skip.cv\ncache/\n!cache/restore.cv\ngenerated/*\n!generated/keep.cv\n/root-only.cv\ndirectory-only.cv/\n\\#note.cv\n\\!alert.cv\n"
+    )?;
+    put(root, "nested/.gitignore", "!local.skip.cv\n/local.cv\n")?;
+    put(root, "build/broken.cv", "this is deliberately invalid syntax !!!")?;
+    // A symlink outside the scan and a loop must not expand the selected tree.
+    let outside = join(work, "outside");
+    put(outside, "untouched.cv", original)?;
+    expect(
+        run("/bin/ln", ["-s", outside, join(root, "alias")])? == 0,
+        "cannot create directory alias"
+    )?;
+    expect(run("/bin/ln", ["-s", root, join(root, "loop")])? == 0, "cannot create directory loop")?;
+
+    let report = join(work, "check.log");
+    command(formatter, ["check"], root, report, 1)?;
+    let paths = f"\n{read_text(report)?}";
+    for path in selected {
+        expect(contains(paths, f"\n{path}\n"), f"check did not select {path}")?;
+    }
+    expect(contains(paths, "\nbuild.cv\n"), "root build script missing")?;
+    for path in excluded {
+        expect(!contains(paths, f"\n{path}\n"), f"check selected ignored {path}")?;
+    }
+
+    command(formatter, [], root, join(work, "write.log"), 0)?;
+    for path in selected {
+        expect(read_text(join(root, path))? != original, f"no-argument write skipped {path}")?;
+    }
+    for path in excluded {
+        expect(read_text(join(root, path))? == original, f"write touched ignored {path}")?;
+    }
+    expect(
+        read_text(join(outside, "untouched.cv"))? == original,
+        "write followed directory alias"
+    )?;
+    command(formatter, ["check", "-j1"], root, report, 0)?;
+    command(
+        formatter,
+        ["write", "--jobs", "2", "build/output.cv"],
+        root,
+        join(work, "explicit.log"),
+        0
+    )?;
+    expect(
+        read_text(join(root, "build/output.cv"))? != original,
+        "explicit file must bypass ignore"
+    )?;
+    command(formatter, ["build/output.cv"], root, join(work, "stdout.log"), 0)?;
+    expect(
+        read_text(join(work, "stdout.log"))? == read_text(join(root, "build/output.cv"))?,
+        "single file must write stdout"
+    )?;
+
+    // Explicit directory roots bypass the parent's hidden/ignore selection policy.
+    command(formatter, [".hidden"], root, join(work, "directory.log"), 0)?;
+    expect(
+        read_text(join(root, ".hidden/hidden.cv"))? != original,
+        "explicit hidden root was suppressed"
+    )?;
+    let stdin_process = Process::spawn(formatter, ["check", "-"])?;
+    var input: Vector<u8> = [];
+    input.append(original.bytes);
+    await stdin_process.write_all(&&input)?;
+    stdin_process.close_input()?;
+    var stdout: Vector<u8> = [];
+    while {
+        match await stdin_process.read(65536)? {
+            .End => break,
+            .Data(bytes) => stdout.append(bytes),
+        }
+    }
+    expect(await stdin_process.wait()? == 1, "stdin check must report differences")?;
+    expect(str::from_utf8_unchecked(stdout) == "stdin\n", "stdin report changed")?;
+    let diagnostic = join(work, "format.err");
+    put(root, "malformed.cv", "fn main( {\n")?;
+    let code = run_with(
+        formatter,
+        ["malformed.cv"],
+        {
+            directory: root,
+            stdout: report,
+            stderr: diagnostic,
+        }
+    )?;
+    let issue = read_text(diagnostic)?;
+    expect(code == 2 && read_text(report)?.is_empty(), "invalid source must fail on stderr")?;
+    expect(
+        contains(issue, "malformed.cv:1:") && contains(issue, ": error: "),
+        "formatter must locate its source diagnostic"
+    )?;
+    put(root, "pending.cv", original)?;
+    put(root, "later.cv", "fn later( {\n")?;
+    for jobs in ["1", "2"] {
+        let failed = run_with(
+            formatter,
+            ["write", "-j", jobs, "pending.cv", "malformed.cv", "later.cv"],
+            {
+                directory: root,
+                stdout: report,
+                stderr: diagnostic
+            }
+        )?;
+        expect(
+            failed == 2 && contains(read_text(diagnostic)?, "malformed.cv:1:"),
+            "batch must report its first source error"
+        )?;
+        expect(
+            read_text(join(root, "pending.cv"))? == original,
+            "a later syntax error must prevent earlier writes"
+        )?;
+    }
+    let missing = run_with(
+        formatter,
+        ["check", "src/main.cv", "missing.cv"],
+        {
+            directory: root,
+            stdout: report,
+            stderr: diagnostic,
+        }
+    )?;
+    expect(
+        missing == 2
+        && contains(read_text(diagnostic)?, "missing.cv: error: file or directory not found"),
+        "formatter must name the missing input"
+    )?;
+    println("formatter: passed");
+}

@@ -1,0 +1,224 @@
+enum Failure {
+    Empty,
+    Invalid(i32),
+}
+
+struct Other {
+    code: i32,
+}
+
+struct ViewFailure {
+    text: str,
+}
+
+fn source(value: i32) -> i32 throw Failure {
+    if value == 0 => throw .Empty;
+    if value < 0 => throw .Invalid(-value);
+    return value;
+}
+
+fn step(label: str, value: i32) -> i32 throw Failure {
+    println(label);
+    return source(value)?;
+}
+
+fn declared() -> i32 throw Failure => 9;
+
+fn declared_other() throw Other {
+    println("lexical source");
+}
+
+fn harmless() -> i32 throw () => 1;
+
+fn accept(code: i32) -> bool {
+    println("guard", code);
+    return code < 5;
+}
+
+fn partial(value: i32) -> i32 throw Failure =>
+    try {
+        source(value)?
+    } catch {
+        Failure(.Empty) => 10,
+        Failure(.Invalid(code)) if accept(code) => code + 100,
+    };
+
+fn recovered(value: i32) -> i32 =>
+    try {
+        partial(value)?
+    } catch {
+        Failure(.Invalid(code)) => code,
+        Failure(.Empty) => -1,
+    };
+
+fn signal(code: i32) -> i32 throw Other {
+    throw Other { code: code };
+}
+
+fn outward(in_guard: bool) -> i32 throw Other =>
+    try {
+        source(-5)?
+    } catch {
+        Failure(_) if in_guard && signal(17)? == 0 => 0,
+        Failure(_) => signal(19)?,
+        Other(_) => 99,
+    };
+
+fn recovered_outward(in_guard: bool) -> i32 =>
+    try {
+        outward(in_guard)?
+    } catch {
+        Other(error) => error.code,
+    };
+
+// The wildcard receives only Other. Its rethrow must never instantiate a
+// delivery of the already handled Failure into this function's result.
+fn narrowed(value: i32) -> i32 throw Other =>
+    try {
+        source(value)?;
+        signal(value)?
+    } catch {
+        Failure(_) => 10,
+        _ => rethrow,
+    };
+
+fn recovered_other(value: i32) -> i32 =>
+    try {
+        narrowed(value)?
+    } catch {
+        Other(error) => error.code,
+    };
+
+fn forwarded() -> i32 throw Failure =>
+    try {
+        source(-11)?
+    } catch {
+        Failure(_) => {
+            try {
+                source(0)?;
+            } catch {
+                Failure(_) => {},
+            }
+            rethrow;
+        },
+    };
+
+private fn left(value: i32) -> i32 {
+    if value == 0 => throw Failure::Invalid(13);
+    return right(value - 1)?;
+}
+
+private fn right(value: i32) -> i32 => left(value)?;
+
+fn maybe_view(text: String, fail: bool) -> str throw Failure {
+    if fail => throw .Empty;
+    return text.as_str();
+}
+
+fn fail_view(text: String) throw ViewFailure {
+    throw ViewFailure { text: text.as_str() };
+}
+
+private fn show_view_failure() {
+    var owner: String = "payload";
+    try {
+        fail_view(owner)?;
+    } catch {
+        ViewFailure(error) => println("view", error.text),
+    }
+    owner.append("!");
+    println(owner);
+}
+
+fn stopped() -> i32 =>
+    try {
+        let never: i32 = if true {
+            throw Other { code: 41 };
+        } else {
+            throw Other { code: 42 };
+        };
+        source(never)?
+    } catch {
+        Other(error) => error.code,
+    };
+
+private async fn main() {
+    assert(recovered_other(0) == 10 && recovered_other(23) == 23);
+    let combined = try {
+        (step("first", -7) + step("skipped", 1))?
+    } catch {
+        Failure(.Invalid(code)) => code,
+        Failure(.Empty) => 0,
+    };
+    println("combined", combined);
+
+    let formatted = try {
+        f"{step("format", -4)} {step("skipped format", 1)}"?
+    } catch {
+        Failure(.Invalid(code)) => f"caught format {code}",
+        Failure(.Empty) => f"empty format",
+    };
+    println(formatted);
+    println("stopped", stopped());
+
+    try {
+        step("statement", -2)?;
+        println("unreachable");
+    } catch {
+        Failure(.Invalid(code)) => println("caught", code),
+        Failure(.Empty) => println("empty"),
+    }
+    let declared_value = try {
+        declared()?
+    } catch {
+        Failure(_) => 0,
+    };
+    println("declared", declared_value, harmless());
+
+    let lexical = try {
+        (try {
+            declared_other()?;
+            signal(31)
+        } catch {
+            Other(error) => {
+                println("wrong lexical catch");
+                error.code
+            },
+        })?
+    } catch {
+        Other(error) => error.code,
+    };
+    println("lexical", lexical);
+
+    println("partial", recovered(0), recovered(-3), recovered(-7));
+    println("outward", recovered_outward(true), recovered_outward(false));
+
+    let original = try {
+        forwarded()?
+    } catch {
+        Failure(.Invalid(code)) => code,
+        Failure(.Empty) => 0,
+    };
+    println("rethrow", original);
+    let recursive = try {
+        left(1)?
+    } catch {
+        Failure(.Invalid(code)) => code,
+        Failure(.Empty) => 0,
+    };
+    println("recursive", recursive);
+
+    show_view_failure();
+
+    let first: String = "first";
+    var second: String = "second";
+    var selected = first.as_str();
+    try {
+        selected = maybe_view(second, true)?;
+    } catch {
+        Failure(_) => {
+            second.append("!");
+            println(selected, second);
+        },
+    }
+}

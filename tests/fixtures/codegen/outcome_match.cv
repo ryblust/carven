@@ -1,0 +1,73 @@
+private struct Rejected {
+    stage: i32,
+}
+
+private const fn step(&trace: i32, stage: i32, result: i32, fail_at: i32) -> i32 throw Rejected {
+    trace = trace * 10 + stage;
+    if stage == fail_at => throw Rejected { stage };
+    return result;
+}
+
+private const fn routed(input: i32, fail_at: i32, &trace: i32) -> i32 throw Rejected =>
+    match step(&trace, 1, input, fail_at)? {
+        10 => { throw Rejected { 9 }; },
+        (step(&trace, 2, 0, fail_at)?)..=(step(&trace, 3, 5, fail_at)?)
+        if step(&trace, 4, input, fail_at)? == 5 => {
+            let selected = try {
+                step(&trace, 5, 10, fail_at)?
+            } catch {
+                Rejected(error) => error.stage + 15,
+            };
+            step(&trace, 6, selected, fail_at)?
+        },
+        _ => step(&trace, 7, 30, fail_at)?,
+    };
+
+private const fn recovered(fail_at: i32, &trace: i32) -> i32 throw Rejected {
+    try {
+        return match 5 {
+            5 => step(&trace, 8, 10, fail_at)?,
+            _ => step(&trace, 9, 30, fail_at)?,
+        };
+    } catch {
+        Rejected(error) => { return error.stage + 100; },
+    }
+}
+
+private const fn mixed(input: i32, &trace: i32) -> i32 throw Rejected =>
+    match input {
+        5 => step(&trace, 8, 70, 0)?,
+        _ => 60,
+    };
+
+private fn main() {
+    for (input, fail_at) in [
+        (5, 0),
+        (4, 0),
+        (-1, 0),
+        (10, 0),
+        (5, 1),
+        (5, 2),
+        (5, 3),
+        (5, 4),
+        (5, 5),
+        (5, 6)
+    ] {
+        var trace = 0;
+        try {
+            let value = routed(input, fail_at, &trace)?;
+            println(value, trace);
+        } catch {
+            Rejected(error) => println(f"failure {error.stage} {trace}"),
+        }
+    }
+    var trace = 0;
+    try {
+        let caught = recovered(8, &trace)?;
+        let fallback = mixed(0, &trace)?;
+        let relaying = mixed(5, &trace)?;
+        println(caught, fallback, relaying, trace);
+    } catch {
+        Rejected(_) => println("unexpected failure"),
+    }
+}

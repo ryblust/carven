@@ -1,0 +1,4 @@
+import "bridge.hpp" using arithmetic;
+
+import(cpp) fn twice(n: i32) -> i32 = ::arithmetic::twice;
+export fn answer() -> i32 => twice(21);

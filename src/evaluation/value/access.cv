@@ -1,0 +1,302 @@
+import .freeze using FrozenView;
+import .storage using {
+    ChildIDs,
+    Memory,
+    ObjectID,
+    Value,
+    ValueKind,
+    bits,
+    attach_byte,
+    byte_at,
+    byte_backing,
+    byte_range,
+    element,
+    length,
+    sequence_alive,
+    store,
+    value_work,
+    object_type,
+}
+import evaluation.execution.model using {
+    unavailable_error,
+    Input,
+    ProgramView,
+    State,
+    Transfer,
+    admit_construction,
+    check_construction,
+    execution_state,
+    transfer_error
+}
+import evaluation.native.model using limited_input;
+import evaluation.operation.integer using convert;
+import semantic.type.canonical using {
+    BuiltinType,
+    IntegerInfo,
+    Type,
+    TypeID,
+    integer_info,
+    simd_layout,
+}
+import source.text using Span;
+import std::simd using { f32x8, mask32, u8x32 }
+
+// A contiguous view is borrowed only while copying into owned output.
+const fn copy_bytes(memory: Memory, object: ObjectID, reserved: usize) -> Vector<u8> {
+    var result = Vector<u8>::with_capacity(reserved);
+    if byte_backing(memory, object) {
+        result.append(byte_range(memory, object));
+        return result;
+    }
+    let count = length(memory, object);
+    for index in 0..count {
+        result.push(byte_at(memory, object, index));
+    }
+    return result;
+}
+
+const fn atom_type(program: ProgramView, kind: BuiltinType) -> TypeID {
+    for index in 0..program.types.length() {
+        match program.types[index].kind {
+            .Builtin(selected) => {
+                if selected == kind => return { index: index };
+            },
+            _ => {},
+        }
+    }
+    assert(false, "execution requires the checked builtin type");
+}
+
+const fn unit(program: ProgramView, &state: State) -> ObjectID =>
+    store(
+        &state.result.memory,
+        {
+            value_type: atom_type(program, .Void),
+            kind: .Unit
+        }
+    );
+
+const fn integer_type(program: ProgramView, id: TypeID) -> IntegerInfo =>
+    match program.types[id.index].kind {
+        .Builtin(kind) => integer_info(kind),
+        _ => integer_info(.Void),
+    };
+
+const fn default_value(
+    program: ProgramView,
+    value_type: TypeID,
+    &state: State,
+    source: usize,
+    span: Span
+) -> ObjectID throw Transfer {
+    let kind: ValueKind = match program.types[value_type.index].kind {
+        .Builtin(.Bool) => .Boolean(false),
+        .Builtin(.F64) => .Real(0),
+        .Builtin(.F32) => .Real32(0),
+        .Builtin(.Char) => .Character('\0'),
+        .Builtin(.Void) => .Unit,
+        .Builtin(.String) => .Text(String {}),
+        .Builtin(.StrCharsView) => throw transfer_error(
+            source,
+            span,
+            "character views have no default value"
+        ),
+        .Builtin(.Str) => {
+            let backing = store(
+                &state.result.memory,
+                {
+                    value_type: value_type,
+                    kind: .Text(String {})
+                }
+            );
+            .TextView({
+                source: backing,
+                start: 0,
+                length: 0,
+                ...
+            })
+        },
+        .Builtin(kind) => match simd_layout(kind) {
+            .Present(layout) => if kind == layout.mask {
+                .Mask(mask32 {})
+            } else if layout.element == .F32 {
+                .Floats(f32x8 {})
+            } else {
+                .Bytes(u8x32 {})
+            },
+            .Absent => .Integer(0),
+        },
+        .Vector(_) => .Vector({}),
+        .Slice(_) => .EmptySlice,
+        .Array(element, count) => {
+            admit_construction(source, span, count, state)?;
+            var elements: Vector<ObjectID> = [];
+            for _ in 0..count {
+                elements.push(default_value(program, element, &state, source, span)?);
+            }
+            .Elements(ChildIDs::listed(&&elements))
+        },
+        .Tuple(types) => {
+            var elements: Vector<ObjectID> = [];
+            for element in types {
+                elements.push(default_value(program, element, &state, source, span)?);
+            }
+            .Elements(ChildIDs::listed(&&elements))
+        },
+        .Record(index) => {
+            assert(program.records[index].kind == .Struct, "checked Default excludes class types");
+            var elements: Vector<ObjectID> = [];
+            for field in program.records[index].fields {
+                elements.push(default_value(program, field.value_type, &state, source, span)?);
+            }
+            .Elements(ChildIDs::listed(&&elements))
+        },
+        .Range(element) => {
+            let first = default_value(program, element, &state, source, span)?;
+            let last = default_value(program, element, &state, source, span)?;
+            .Range(first, last, false)
+        },
+        .Enum(index) => {
+            var elements: Vector<ObjectID> = [];
+            for field in program.enums[index].cases[0].payload {
+                elements.push(default_value(program, field, &state, source, span)?);
+            }
+            .Enum(0, ChildIDs::listed(&&elements))
+        },
+        .Pointer(_, _) => .Pointer(.Null),
+        .Callable(_) => throw .Error({
+            module: source,
+            error: {
+                span: span,
+                message: "callable views cannot be default constructed",
+                ...
+            }
+        }),
+        .Operation(_, _) => throw .Error({
+            module: source,
+            error: {
+                span: span,
+                message: "operations cannot be default constructed",
+                ...
+            }
+        }),
+        .CppNamed(_) | .CppQuery(_) => throw unavailable_error(
+            source,
+            span,
+            "native default construction has no registered execution contract"
+        ),
+    };
+    let result = store(
+        &state.result.memory,
+        {
+            value_type: value_type,
+            kind: &&kind
+        }
+    );
+    check_construction(source, span, state)?;
+    return result;
+}
+
+const fn sequence_index(
+    program: ProgramView,
+    memory: Memory,
+    index: ObjectID,
+    count: usize,
+    source: usize,
+    span: Span
+) -> usize throw Transfer {
+    let info = integer_type(program, object_type(memory, index.index));
+    return sequence_offset(bits(memory, index), info, count, source, span)?;
+}
+
+const fn sequence_offset(
+    index: u64,
+    info: IntegerInfo,
+    count: usize,
+    source: usize,
+    span: Span
+) -> usize throw Transfer {
+    let offset = convert(index, info, integer_info(.U64));
+    if offset >= count as u64 =>
+        throw transfer_error(source, span, "sequence index is out of bounds");
+    return offset as usize;
+}
+
+const fn require_sequence(
+    memory: Memory,
+    value: ObjectID,
+    source: usize,
+    span: Span
+) -> void throw Transfer {
+    if !sequence_alive(memory, value) =>
+        throw transfer_error(source, span, "sequence backing is no longer alive");
+}
+
+const fn sequence_element(
+    input: Input,
+    value: ObjectID,
+    index: usize,
+    span: Span,
+    &state: State
+) -> ObjectID throw Transfer {
+    require_sequence(state.result.memory, value, input.source, span)?;
+    if byte_backing(state.result.memory, value) {
+        let byte = byte_at(state.result.memory, value, index);
+        let projected = Value {
+            value_type: atom_type(input.program, .U8),
+            kind: .Integer(byte as u64)
+        };
+        admit_construction(input.source, span, value_work(projected), state)?;
+        let selected = store(&state.result.memory, &&projected);
+        attach_byte(&state.result.memory, value, index, selected);
+        return selected;
+    }
+    return element(state.result.memory, value, index);
+}
+
+test "Access: empty products do not request native construction" {
+    let types: Vector<Type> = [
+        {
+            kind: .CppNamed({
+                scope: .Global,
+                parts: [
+                    {
+                        name: "External",
+                        arguments: []
+                    }
+                ]
+            })
+        },
+        { kind: .Array({ index: 0 }, 0) },
+    ];
+    let program = ProgramView {
+        types: types,
+        constants: .Completed(FrozenView::empty()),
+        ...
+    };
+    var state = execution_state(limited_input(100, .Empty), .Interpreted);
+    let site = Span {
+        start: 7,
+        end: 12
+    };
+    try {
+        let empty = default_value(program, { index: 1 }, &state, 2, site)?;
+        check(length(state.result.memory, empty) == 0);
+    } catch {
+        Transfer(_) => fail("an empty array does not construct its native element type"),
+    }
+    var rejected = false;
+    try {
+        default_value(program, { index: 0 }, &state, 2, site)?;
+    } catch {
+        Transfer(exit) => match exit {
+            .Unavailable(issue) => {
+                rejected = issue.source == 2
+                    && issue.span.start == site.start
+                    && issue.span.end == site.end;
+            },
+            _ => {},
+        },
+    }
+    check(rejected);
+}

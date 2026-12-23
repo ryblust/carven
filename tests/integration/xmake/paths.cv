@@ -1,0 +1,5 @@
+import std::fs using { filename, join }
+
+private fn main() {
+    println(filename(join("input", "result.cv")));
+}

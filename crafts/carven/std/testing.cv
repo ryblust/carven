@@ -1,0 +1,35 @@
+import std::fs using { FileError, write_text_new }
+import std::process using { ProcessError, environment, parent_process_id }
+import std::utf using contains;
+
+const case_report_file = "cases";
+const case_report_variable = "CARVEN_TEST_CASE_REPORT";
+const case_owner_variable = "CARVEN_TEST_CASE_OWNER";
+const case_report_version = "carven-test-cases-v1";
+
+export struct CaseReportError {
+    message: String,
+}
+
+// On `true`, the case list has been sent. Exit without running tests.
+// On `false`, process the arguments and run the selected cases.
+export const fn run_cases(
+    cases: [String]
+) -> bool throw FileError + ProcessError + CaseReportError {
+    let path = environment(case_report_variable)?;
+    if path.is_empty() => return false;
+    let parent = parent_process_id();
+    if parent == 0 =>
+        throw CaseReportError { message: "cannot determine the parent process for case discovery" };
+    if environment(case_owner_variable)? != f"{parent}" => return false;
+    var report: String = case_report_version;
+    for name in cases {
+        if contains(name, "\0") =>
+            throw CaseReportError { message: "test case names cannot contain NUL" };
+        report.append("\0");
+        report.append(name);
+    }
+    if !write_text_new(path, report)? =>
+        throw CaseReportError { message: f"test case report already exists: '{path}'" };
+    return true;
+}

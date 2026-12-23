@@ -1,0 +1,45 @@
+import std::fs using { FileError, join, read_text }
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::meta using active_case;
+
+enum ProductCause {
+    Syntax(JSONParseError),
+    Shape(JSONValueError),
+}
+
+struct ProductError {
+    message: String,
+    path: String,
+    cause: ProductCause,
+}
+
+const fn product_shape(path: str, error: JSONValueError) -> ProductError => {
+    message: f"invalid JSON structure in '{path}' ({active_case(error).name})",
+    path: path,
+    cause: .Shape(error),
+};
+
+const fn read_product(path: str) -> JSONValue throw FileError + ProductError =>
+    try {
+        JSONValue::parse(read_text(path)?)?
+    } catch {
+        JSONParseError(error) => throw ProductError {
+            message: f"invalid JSON in '{path}' at byte {error.offset} ({active_case(error.kind).name})",
+            path: path,
+            cause: .Syntax(error),
+        },
+    };
+
+// The published manifest owns the list of translation units, including the entry point.
+fn append_product(&arguments: Vector<String>, directory: str) throw FileError + ProductError {
+    arguments.push(f"-I{directory}");
+    let path = join(directory, "manifest.json");
+    let product = read_product(path)?;
+    try {
+        for unit in product.elements_at("native_units")? {
+            arguments.push(join(directory, unit.get_str("path")?));
+        }
+    } catch {
+        JSONValueError(error) => throw product_shape(path, error),
+    }
+}

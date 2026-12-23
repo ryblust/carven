@@ -1,0 +1,11 @@
+import .plan using plan;
+import std::build using project;
+
+var selected = plan();
+selected.tests.push({
+    name: "failure",
+    sources: ["main.cpp"],
+    arguments: [.Text("fail")],
+    ...
+});
+project(selected)?;

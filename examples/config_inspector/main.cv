@@ -1,0 +1,48 @@
+import .options using { OptionError, apply, usage }
+import std::json using { encode, JSONValueError }
+
+private struct Graphics {
+    width: u32,
+    height: u32,
+    fullscreen: bool,
+    title: String,
+}
+
+private const defaults = Graphics {
+    width: 1280,
+    height: 720,
+    fullscreen: false,
+    title: "Carven",
+};
+
+private const help = usage(defaults);
+
+private fn main(args) throw OptionError + JSONValueError {
+    if args.length() == 1 && args[0] == "--help" => return print(help);
+    var config = defaults;
+    for arg in args {
+        try {
+            apply(&config, arg)?;
+        } catch {
+            OptionError(_) => {
+                eprintln(f"Invalid option '{arg}'. Use --help to see supported settings.");
+                rethrow;
+            },
+        }
+    }
+    println(encode(config)?.to_json()?);
+}
+
+test "Config inspector: the same parser updates different field types" {
+    var config = defaults;
+    try {
+        apply(&config, "width=1920")?;
+        apply(&config, "fullscreen=true")?;
+        apply(&config, "title=Level=2")?;
+        check(config.width == 1920 && config.height == defaults.height);
+        check(config.fullscreen && config.title == "Level=2");
+        check(defaults.width == 1280);
+    } catch {
+        _ => fail("expected valid graphics settings"),
+    }
+}

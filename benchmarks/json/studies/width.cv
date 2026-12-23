@@ -1,0 +1,343 @@
+import .contracts using { contract_gate, fixture_gate }
+import .measurement using { fixtures, repeat, truncate }
+import .pairing using { Arm, allocation_samples, batch, paired_stages, verify_paired_release }
+import .product using build_product;
+import .support using {
+    Fixture,
+    JSONFailure,
+    arguments,
+    number,
+    option,
+    replay_paths,
+    require,
+    save,
+    sha256,
+    study_driver,
+    study_workspace,
+    tool
+}
+import .width_deferred using {
+    after_deferred_width,
+    before_deferred_width,
+    deferred_width_witnesses
+}
+import .width_replay using replay_width;
+import runner.order using CaseOrder;
+import std::fs using { FileError, create_directories, join, read_bytes, write_text }
+import std::json using { JSONValue, JSONValueError }
+import std::utf using ends_with;
+
+private const original = "if index == 2 && stable_object_width >= 5 && stable_object_width <= 8";
+private const early = "if index == 1 && stable_object_width >= 5 && stable_object_width <= 8";
+private const width_input_sha = "d1e99649a62c977e565d24bd3fb4ab9ffc021dc73a3497a367ce6e2cc211ef32";
+private const width_output_sha = "ba4c0c8ff85fd4ce84336e2f02976d533d429ce7282d14fc8cc8de5b4588d326";
+private const deferred_input_sha = "16e8131e654f787e5ae4ff196165157a9b89182d8c199ad588ecd3d030f92ad6";
+private const deferred_output_sha = "9471d87a9939624a97d6a43de408d9cee502c592c41920cf0e2a7fa6c7860a99";
+private const order_seed = 20261124u32;
+private const tree_stages: [str] = ["build", "drop", "parse"];
+private const reject_stages: [str] = ["reject"];
+
+private fn write_fixture(directory: str, name: str, text: str) -> Fixture throw FileError {
+    let path = join(directory, f"{name}.json");
+    write_text(path, text)?;
+    return {
+        name: name,
+        path: path
+    };
+}
+
+private fn width_fixtures(
+    work: str,
+    reference: str
+) -> Vector<Fixture> throw JSONFailure + FileError {
+    let directory = join(work, "inputs");
+    create_directories(directory)?;
+    let wide = "{\"a\":0,\"b\":1,\"c\":2,\"d\":3,\"e\":4,\"f\":5}";
+    let narrow = "{\"a\":0,\"b\":1}";
+    let cycle = f"{wide},{wide},{narrow}";
+    var result: Vector<Fixture> = [
+        write_fixture(
+            directory,
+            "partial_field_after_wide",
+            f"{{\"records\":[{wide},{wide},{{\"a\":0,\"b\":\"unterminated"
+        )?,
+        write_fixture(
+            directory,
+            "duplicate_after_wide",
+            f"{{\"records\":[{wide},{wide},{{\"duplicate\":-0,\"duplic\\u0061te\":-1.020E+999}}]}}"
+        )?,
+        write_fixture(
+            directory,
+            "abrupt_narrow",
+            f"{{\"records\":[{repeat(f"{cycle},", 127)}{cycle}]}}"
+        )?
+    ];
+    let common = fixtures(reference)?;
+    for name in ["empty_objects", "events256", "events32", "small_objects"] {
+        for item in common {
+            if item.name != name => continue;
+            result.push(item);
+            if name == "events32" => result.push(truncate(item, directory)?);
+            break;
+        }
+    }
+    return result;
+}
+
+private fn verify_receipts(
+    baseline: JSONValue,
+    candidate: JSONValue
+) throw JSONValueError + JSONFailure {
+    for key in [
+        "compiler_sha256",
+        "sdk_identity",
+        "json_sources_sha256",
+        "allocation_hook_sha256",
+        "C++_version",
+        "C++_binaries_sha256"
+    ] {
+        require(
+            baseline.get(key)?.to_json()? == candidate.get(key)?.to_json()?,
+            f"JSON width comparison changed a shared build input: {key}"
+        )?;
+    }
+    require(
+        baseline.get_str("json_under_test_sha256")? == baseline.get("json_sources_sha256")?.get_str(
+            "json.cv"
+        )?
+        && baseline.get_str("json_under_test_sha256")? != candidate.get_str(
+            "json_under_test_sha256"
+        )?,
+        "expected identical JSON source before applying only the candidate edit"
+    )?;
+}
+
+private fn generated_product(
+    work: str
+) -> JSONValue throw JSONFailure + JSONValueError + FileError {
+    let root = join(work, "carven/build/release");
+    let cpp = join(root, "generated/stages/modules/crafts/carven/std/json.cpp");
+    let binary = join(root, "bin/stages");
+    let hash_log = join(work, "generated-sha256.log");
+    var result = JSONValue::object();
+    result.set("cpp", JSONValue::string(cpp))?;
+    result.set("cpp_sha256", JSONValue::string(sha256(cpp, hash_log)?))?;
+    result.set("cpp_bytes", JSONValue::unsigned_integer(read_bytes(cpp)?.length() as u64))?;
+    result.set("binary", JSONValue::string(binary))?;
+    result.set("binary_sha256", JSONValue::string(sha256(binary, hash_log)?))?;
+    result.set("binary_bytes", JSONValue::unsigned_integer(read_bytes(binary)?.length() as u64))?;
+    return result;
+}
+
+private fn run_width(args: [String]) throw JSONFailure + JSONValueError + FileError {
+    let options = arguments(
+        args,
+        ["--compiler", "--cxx", "--output", "--rounds", "--minimum-ms", "--variant", "--prepared"],
+        ["--allocations-only", "--help", "-h"]
+    )?;
+    if options.has("--help")? || options.has("-h")? {
+        println("Usage: carven interpret run.cv -- json width [--compiler PATH] [--cxx PATH]");
+        println("       [--output FILE] [--rounds N] [--minimum-ms N] [--variant early|deferred]");
+        println("       [--allocations-only] [--prepared DEFERRED_REPORT]");
+        return;
+    }
+    let output = option(options, "--output", "")?;
+    require(!output.is_empty(), "--output is required")?;
+    let variant = option(options, "--variant", "early")?;
+    require(variant == "early" || variant == "deferred", "--variant must be early or deferred")?;
+    let deferred = variant == "deferred";
+    let counts_only = options.has("--allocations-only")?;
+    let rounds = number(option(options, "--rounds", "11")?)?;
+    let milliseconds = number(option(options, "--minimum-ms", "8")?)?;
+    require(
+        rounds > 0
+        && rounds <= (~0usize - 2) as u64
+        && milliseconds > 0
+        && milliseconds <= ~0u64 / 1000000,
+        "rounds and minimum-ms must be positive and representable"
+    )?;
+
+    let minimum_ns = milliseconds * 1000000;
+    let prepared = option(options, "--prepared", "")?;
+    if !prepared.is_empty() {
+        require(
+            deferred && !counts_only && !options.has("--compiler")? && !options.has("--cxx")?,
+            "--prepared requires --variant deferred and uses its recorded producers"
+        )?;
+        replay_width(prepared, output, rounds, minimum_ns, order_seed)?;
+        return;
+    }
+    let paths = replay_paths()?;
+    let compiler = tool(option(options, "--compiler", "carven")?)?;
+    let cxx = study_driver(compiler, option(options, "--cxx", "")?)?;
+    let work = study_workspace(output)?;
+    println(work);
+    let reference = join(work, "baseline");
+    let trial = join(work, "candidate");
+
+    let jobs = if deferred { 1u64 } else { 0u64 };
+    let before: String = if deferred { before_deferred_width } else { original };
+    let after: String = if deferred { after_deferred_width } else { early };
+    let baseline = build_product(
+        reference,
+        compiler,
+        cxx,
+        paths,
+        {
+            jobs: jobs,
+            ...
+        }
+    )?;
+    let candidate = build_product(
+        trial,
+        compiler,
+        cxx,
+        paths,
+        {
+            cpp_reference: reference,
+            json_before: before,
+            json_after: after,
+            jobs: jobs,
+            ...
+        }
+    )?;
+    verify_receipts(baseline, candidate)?;
+    let inputs = width_fixtures(work, reference)?;
+    let corpus = join(paths.replay, "corpus");
+    var contracts = contract_gate(reference, paths.baseline, corpus, inputs)?;
+    let timed = contracts.get("timed-workloads")?;
+    require(
+        timed.get_u64("cases")? == 8
+        && timed.get_str("input_sha256")? == width_input_sha
+        && timed.get_str("output_sha256")? == width_output_sha,
+        "the eight fixed JSON width frames differ from their reference"
+    )?;
+    require(
+        contract_gate(trial, paths.baseline, corpus, inputs)?.to_json()? == contracts.to_json()?,
+        "candidate contract differs from baseline"
+    )?;
+
+    if deferred {
+        let directory = join(work, "inputs");
+        var witnesses: Vector<Fixture> = [];
+        for (name, text) in deferred_width_witnesses() {
+            witnesses.push(write_fixture(directory, name, text)?);
+        }
+        let contract = "deferred-width-witnesses";
+        let reference_check = fixture_gate(reference, contract, witnesses)?;
+        require(
+            reference_check.get_u64("cases")? == 6
+            && reference_check.get_str("input_sha256")? == deferred_input_sha
+            && reference_check.get_str("output_sha256")? == deferred_output_sha,
+            "the six deferred width witnesses differ from their reference"
+        )?;
+        require(
+            fixture_gate(trial, contract, witnesses)?.to_json()? == reference_check.to_json()?,
+            "deferred width witnesses differ from baseline"
+        )?;
+        contracts.set(contract, &&reference_check)?;
+    }
+
+    var arms: Vector<Arm> = [
+        {
+            label: "baseline",
+            work: reference,
+            provider: "carven"
+        },
+        {
+            label: "candidate",
+            work: trial,
+            provider: "carven"
+        }
+    ];
+    if deferred => arms.push({
+        label: "cpp",
+        work: reference,
+        provider: "cpp"
+    });
+    let allocation_arms = arms.length();
+    arms.push({
+        label: "repeat",
+        work: reference,
+        provider: "carven"
+    });
+    var receipt = JSONValue::object();
+    receipt.set("baseline", &&baseline)?;
+    receipt.set("candidate", &&candidate)?;
+    var policy = JSONValue::object();
+    policy.set("baseline", JSONValue::string(before))?;
+    policy.set("candidate", JSONValue::string(after))?;
+    var report = JSONValue::object();
+    report.set("work_directory", JSONValue::string(work))?;
+    report.set("variant", JSONValue::string(variant))?;
+    report.set("rounds", JSONValue::unsigned_integer(if counts_only { 0u64 } else { rounds }))?;
+    report.set(
+        "minimum_ns",
+        JSONValue::unsigned_integer(if counts_only { 0u64 } else { minimum_ns })
+    )?;
+    report.set("batch", JSONValue::unsigned_integer(batch))?;
+    report.set("order_seed", JSONValue::unsigned_integer(order_seed as u64))?;
+    report.set("policy", &&policy)?;
+    report.set("receipt", &&receipt)?;
+    if deferred {
+        var generated = JSONValue::object();
+        generated.set("baseline", generated_product(reference)?)?;
+        generated.set("candidate", generated_product(trial)?)?;
+        report.set("generated", &&generated)?;
+    }
+    report.set("contracts", &&contracts)?;
+    report.set("cases", JSONValue::object())?;
+    save(output, report)?;
+
+    let hash_log = join(work, "sha256.log");
+    var order = CaseOrder::seeded(order_seed);
+    for index in 2..inputs.length() {
+        let input = inputs[index];
+        println(f"Measuring {input.name}");
+        let failed = ends_with(input.name, "_missing_close");
+        let stages: [str] = if failed { reject_stages } else { tree_stages };
+        var measured = JSONValue::object();
+        for phase in stages {
+            let row = if counts_only {
+                allocation_samples(arms.slice(0, allocation_arms), input, phase, 1)?
+            } else {
+                paired_stages(arms, input, phase, 1, rounds as usize, minimum_ns, &order)?
+            };
+            measured.set(phase, &&row)?;
+        }
+        if !failed {
+            for arm in arms.slice(0, allocation_arms) {
+                verify_paired_release(measured, input.name, arm.label)?;
+            }
+        }
+        var entry = JSONValue::object();
+        entry.set("sha256", JSONValue::string(sha256(input.path, hash_log)?))?;
+        entry.set("bytes", JSONValue::unsigned_integer(read_bytes(input.path)?.length() as u64))?;
+        entry.set("phases", &&measured)?;
+        var cases = report.get("cases")?;
+        cases.set(input.name, &&entry)?;
+        report.set("cases", &&cases)?;
+        save(output, report)?;
+    }
+    println(output);
+}
+
+private fn main(args) throw JSONFailure {
+    try {
+        run_width(args)?;
+    } catch {
+        JSONFailure(error) => {
+            eprintln(error.message);
+            rethrow;
+        },
+        FileError(error) => {
+            eprintln(error.message);
+            throw JSONFailure { message: error.message };
+        },
+        JSONValueError(_) => {
+            let message = "cannot prepare or record the JSON width comparison";
+            eprintln(message);
+            throw JSONFailure { message: message };
+        },
+    }
+}

@@ -1,0 +1,18 @@
+import .cstring_shared using shared_literal;
+import "cstring_native.hpp" using cstring_fixture::{ exact_value, remember, retained }
+
+fn remember_local() {
+    let text = c"你好\u{a}";
+    remember(text);
+}
+
+private fn main() {
+    remember_local();
+    let text = shared_literal();
+    let empty = c"";
+    let direct: bool = exact_value(c"");
+    let local: bool = exact_value(empty);
+    let native_retained: bool = retained(text);
+    println(direct, local, native_retained, text == c"你好\n");
+    println(f"{text as ptr<void>:p}" != "");
+}

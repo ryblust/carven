@@ -1,0 +1,239 @@
+import .support using {
+    JSONFailure,
+    ReplayPaths,
+    capture,
+    native_plan,
+    number,
+    replace_once,
+    require,
+    sha256,
+    share_xclang
+}
+import runner.samples using fields;
+import std::compiler.installation using installation_identity;
+import std::fs using {
+    FileError,
+    canonical,
+    copy_file_if_different,
+    create_directories,
+    join,
+    parent,
+    read_text,
+    status,
+    write_text
+}
+import std::json using { JSONValue, JSONValueError }
+import std::process using { ProcessError, run_with }
+import std::utf using lines;
+
+private const plan = r"""
+import std::build using project;
+
+project({
+    targets: [
+        {
+            name: "stages",
+            sources: ["main.cv", "memory.cpp"],
+            options: { settings: [.LTO(.Off), .PCH(false)], ... },
+            ...
+        },
+        {
+            name: "allocations",
+            sources: ["main.cv", "memory.cpp"],
+            options: {
+                settings: [.LTO(.Off), .PCH(false)],
+                native: { defines: ["DOM_ALLOCATIONS"], ... },
+                ...
+            },
+            ...
+        },
+        {
+            name: "corpus",
+            sources: ["contract.cv"],
+            options: { settings: [.LTO(.Off), .PCH(false)], ... },
+            ...
+        },
+    ],
+    ...
+})?;
+""";
+
+private const fn source(replay: str, name: str) -> String throw FileError {
+    let fixture = join(replay, f"{name}.fixture");
+    return if status(fixture)? == .File { fixture } else { join(replay, name) };
+}
+
+private fn command(
+    work: str,
+    directory: str,
+    label: str,
+    argv: [String],
+    &commands: JSONValue
+) throw JSONFailure + JSONValueError + ProcessError {
+    var list = JSONValue::array();
+    for arg in argv {
+        list.push(JSONValue::string(arg))?;
+    }
+    commands.set(label, &&list)?;
+    let log = join(work, f"{label}.log");
+    let code = run_with(
+        argv[0],
+        argv.slice(1, argv.length()),
+        {
+            directory: directory,
+            stdout: log,
+            stderr: log
+        }
+    )?;
+    require(code == 0, f"{label} exited with status {code}; see {log}")?;
+}
+
+struct ProductRecipe {
+    cpp_reference: String,
+    stage_source: String,
+    json_before: String,
+    json_after: String,
+    jobs: u64,
+}
+
+fn build_product(
+    work: str,
+    compiler: str,
+    cxx: str,
+    paths: ReplayPaths,
+    recipe: ProductRecipe
+) -> JSONValue throw JSONFailure {
+    try {
+        let executable = canonical(compiler)?;
+        let installed = parent(parent(executable));
+        let identity = lines(installation_identity(installed)?);
+        require(identity.length() == 2, f"expected a paired toolchain at {installed}")?;
+        let (kit, producer) = if recipe.json_before.is_empty() && !recipe.stage_source.is_empty() {
+            (installed, executable)
+        } else {
+            let kit = join(work, "kit");
+            create_directories(join(kit, "bin"))?;
+            let producer = join(kit, "bin/carven");
+            capture("/bin/cp", [compiler, producer], join(work, "copy-tool.log"))?;
+            capture(
+                "/bin/cp",
+                ["-R", join(installed, "crafts"), join(kit, "crafts")],
+                join(work, "copy-crafts.log")
+            )?;
+            share_xclang(installed, kit)?;
+            (kit, producer)
+        };
+
+        let product = join(work, "carven");
+        let workloads = join(product, "workloads");
+        create_directories(join(workloads, "json"))?;
+        copy_file_if_different(paths.events, join(workloads, "json/events_32.json"))?;
+        copy_file_if_different(paths.arguments, join(workloads, "arguments.cv"))?;
+        for name in ["memory.cpp", "memory.hpp"] {
+            copy_file_if_different(source(paths.replay, name)?, join(product, name))?;
+        }
+        write_text(join(product, "build.cv"), native_plan(plan, compiler, cxx)?)?;
+        let json_source = join(kit, "crafts/carven/std/json.cv");
+        if !recipe.json_before.is_empty() {
+            let revised = replace_once(
+                read_text(json_source)?,
+                recipe.json_before,
+                recipe.json_after
+            )?;
+            write_text(json_source, revised)?;
+        }
+        let json_under_test = sha256(json_source, join(work, "source-sha256.log"))?;
+        let stages = if recipe.stage_source.is_empty() {
+            let original = read_text(json_source)?;
+            let decode = read_text(source(paths.replay, "decode.cv")?)?;
+            write_text(json_source, f"{original}{decode}")?;
+            read_text(source(paths.replay, "main.cv")?)?
+        } else {
+            read_text(recipe.stage_source)?
+        };
+        write_text(join(product, "main.cv"), stages)?;
+        copy_file_if_different(source(paths.replay, "contract.cv")?, join(product, "contract.cv"))?;
+        var commands = JSONValue::object();
+        for name in ["stages", "allocations", "corpus"] {
+            eprintln(f"Building Carven {name}");
+            var args: Vector<String> = [producer, "build", "--release"];
+            if recipe.jobs != 0 => args.append(["--jobs", f"{recipe.jobs}"]);
+            args.push(name);
+            command(work, product, f"carven-{name}", args, &commands)?;
+        }
+        let cpp = join(work, "cpp/build/release/bin");
+        create_directories(cpp)?;
+        let hash_log = join(work, "sha256.log");
+        var binaries = JSONValue::object();
+        for name in ["stages", "allocations"] {
+            let binary = join(cpp, name);
+            if recipe.cpp_reference.is_empty() {
+                eprintln(f"Building C++ {name}");
+                var args: Vector<String> = [
+                    cxx,
+                    "-std=c++23",
+                    "-O3",
+                    "-DNDEBUG",
+                    "-fno-lto",
+                    "-fno-exceptions",
+                    "-fno-rtti"
+                ];
+                if name == "allocations" => args.push("-DDOM_ALLOCATIONS");
+                args.append(["-I", product, paths.cpp, join(product, "memory.cpp"), "-o", binary]);
+                command(work, work, f"cpp-{name}", args, &commands)?;
+            } else {
+                let reference = join(recipe.cpp_reference, f"cpp/build/release/bin/{name}");
+                capture("/bin/cp", [reference, binary], join(work, "copy-cpp.log"))?;
+                require(
+                    sha256(binary, hash_log)? == sha256(reference, hash_log)?,
+                    f"{name}: copied C++ reference differs"
+                )?;
+            }
+            binaries.set(name, JSONValue::string(sha256(binary, hash_log)?))?;
+        }
+        let layout = fields(capture(join(cpp, "stages"), ["layout"], join(work, "layout.log"))?);
+        require(layout.length() == 3, "invalid C++ layout report")?;
+        var layout_bytes = JSONValue::object();
+        for index in 0..layout.length() {
+            let labels = ["value", "member", "string"];
+            layout_bytes.set(labels[index], JSONValue::unsigned_integer(number(layout[index])?))?;
+        }
+        var json_shas = JSONValue::object();
+        for name in ["json.cv", "json/syntax.cv", "json/string.cv"] {
+            json_shas.set(
+                name,
+                JSONValue::string(sha256(join(installed, f"crafts/carven/std/{name}"), hash_log)?)
+            )?;
+        }
+        let version = lines(capture(cxx, ["--version"], join(work, "cxx.log"))?);
+        var receipt = JSONValue::object();
+        receipt.set("compiler", JSONValue::string(compiler))?;
+        receipt.set("compiler_sha256", JSONValue::string(sha256(compiler, hash_log)?))?;
+        receipt.set("sdk_identity", JSONValue::string(identity[1]))?;
+        receipt.set("json_sources_sha256", &&json_shas)?;
+        receipt.set("json_under_test_sha256", JSONValue::string(json_under_test))?;
+        receipt.set("C++", JSONValue::string(cxx))?;
+        receipt.set("driver_sha256", JSONValue::string(sha256(paths.cpp, hash_log)?))?;
+        receipt.set(
+            "allocation_hook_sha256",
+            JSONValue::string(sha256(join(product, "memory.cpp"), hash_log)?)
+        )?;
+        receipt.set("C++_version", JSONValue::string(version[0]))?;
+        receipt.set(
+            "C++_reference",
+            if recipe.cpp_reference.is_empty() { JSONValue::null() } else {
+                JSONValue::string(recipe.cpp_reference)
+            }
+        )?;
+        receipt.set("C++_binaries_sha256", &&binaries)?;
+        receipt.set("C++_layout_bytes", &&layout_bytes)?;
+        receipt.set("commands", &&commands)?;
+        return receipt;
+    } catch {
+        FileError(error) => throw JSONFailure { message: error.message },
+        JSONValueError(_) => throw JSONFailure { message: "cannot record JSON build receipt" },
+        ProcessError(.System(code)) => throw JSONFailure {
+            message: f"cannot build JSON products: system error {code}"
+        },
+    }
+}

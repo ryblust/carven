@@ -1,0 +1,5 @@
+export struct SystemLibraries {
+    // Use `all`, `windows`, `linux` or `macos`.
+    platform: String,
+    libraries: Vector<String>,
+}

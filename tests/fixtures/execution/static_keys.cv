@@ -1,0 +1,92 @@
+enum CommandID {
+    Check,
+    Compile
+}
+
+enum OptionID {
+    Help,
+    Output
+}
+
+enum OptionForm {
+    Flag,
+    Value(str)
+}
+
+struct OptionSpec {
+    id: OptionID,
+    spellings: [str],
+    form: OptionForm,
+}
+
+struct CommandSpec {
+    id: CommandID,
+    name: str,
+    options: [OptionSpec],
+}
+
+private const option_table: [OptionSpec] = [
+    {
+        id: .Help,
+        spellings: ["-h"],
+        form: .Flag
+    },
+    {
+        id: .Output,
+        spellings: ["-o", "--output"],
+        form: .Value("out\0é.cpp")
+    },
+];
+
+private const compile_command = CommandSpec {
+    id: .Compile,
+    name: "compile",
+    options: option_table.slice(1, 2),
+};
+
+private const equivalent_command = CommandSpec {
+    options: [
+        {
+            form: .Value("out\0é.cpp"),
+            spellings: ["-o", "--output"],
+            id: .Output
+        }
+    ],
+    name: "compile",
+    id: .Compile,
+};
+
+private const check_command = CommandSpec {
+    id: .Check,
+    name: "check",
+    options: []
+};
+
+fn option_value_size(const command: CommandSpec, spelling: str) -> usize {
+    for option in command.options {
+        for accepted in option.spellings {
+            if accepted == spelling {
+                return match option.form {
+                    .Flag => 0usize,
+                    .Value(name) => name.byte_length(),
+                };
+            }
+        }
+    }
+    return 999;
+}
+
+const fn compile_id(const command: CommandSpec) -> usize =>
+    match command.id {
+        .Check => 1usize,
+        .Compile => 2usize,
+    };
+
+const compile_number = compile_id(equivalent_command);
+
+private fn main() {
+    println(compile_number);
+    println(option_value_size(compile_command, "--output"));
+    println(option_value_size(equivalent_command, "-o"));
+    println(option_value_size(check_command, "-o"));
+}

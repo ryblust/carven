@@ -1,0 +1,22 @@
+import .model using CheckedEnum;
+import semantic.type.canonical using { Type, TypeID }
+
+struct LookupCases {
+    enumeration: usize,
+    missing: usize,
+    found: usize,
+}
+
+// The SDK owns case order. After checking Lookup<usize>, only Found has a payload.
+const fn lookup_cases(types: [Type], enums: [CheckedEnum], result: TypeID) -> LookupCases {
+    let enumeration = match types[result.index].kind {
+        .Enum(index) => index,
+        _ => { assert(false, "index_of requires a checked Lookup<usize>"); },
+    };
+    let missing = if enums[enumeration].cases[0].payload.is_empty() { 0usize } else { 1usize };
+    return {
+        enumeration: enumeration,
+        missing: missing,
+        found: 1 - missing,
+    };
+}

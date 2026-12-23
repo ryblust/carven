@@ -1,0 +1,222 @@
+import .context using {
+    BodyInput,
+    BodyState,
+    ValueFact,
+    append_value,
+    take_value,
+    local_index,
+    merge_flow,
+    require_resolved,
+    require_child_stage,
+    single_flow
+}
+import .expr using { check_expression, source_builtin, ungrouped }
+import .name using local_name;
+import frontend.parsing.tree using ExprID;
+import semantic.callable.async using require_async_result;
+import semantic.program.catalog using builtin;
+import semantic.program.model using { ConstructionRequest, ValueID }
+import semantic.program.resolution using lookup;
+import semantic.type.identity using { require_bound }
+import semantic.type.query using { body_type_model, shape, operation_failures }
+import source.text using { CompileError, Span, compile_error }
+
+private const fn child_binding(input: BodyInput, source: ExprID, state: BodyState) -> usize {
+    match input.syntax.expressions[source.index].kind {
+        .Path(path) if !path.global
+            && path.parts.length() == 1
+            && path.parts[0].arguments.is_empty() => {
+            let local = local_index(state, path.parts[0].name);
+            if local < state.locals.length() {
+                let id = state.locals[local].id;
+                match state.output.bindings[id].origin {
+                    .Child => return id,
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    return state.output.bindings.length();
+}
+
+const fn check_cancel(
+    input: BodyInput,
+    arguments: [ExprID],
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError {
+    if arguments.length() != 1 => throw CompileError {
+        code: .ChildArity,
+        span: span,
+        message: "cancel requires one lexical child",
+        ...
+    };
+    let argument = ungrouped(input, arguments[0]);
+    let child = child_binding(input, argument, state);
+    let site = input.syntax.expressions[argument.index].span;
+    if child == state.output.bindings.length() => throw CompileError {
+        code: .InvalidChild,
+        span: site,
+        message: "cancel requires a named lexical child",
+        ...
+    };
+    require_child_stage(input, state, child, site)?;
+    return append_value(
+        &state,
+        .Child(.Cancel(child)),
+        source_builtin(input.catalog, .Void),
+        span,
+        {}
+    );
+}
+
+const fn check_await(
+    input: BodyInput,
+    source: ExprID,
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    if !input.await_allowed =>
+        throw compile_error(span, "await requires an async body or static execution");
+    let model = body_type_model(input);
+    let operand = ungrouped(input, source);
+    let child = child_binding(input, operand, state);
+    if child < state.output.bindings.length() {
+        require_child_stage(input, state, child, span)?;
+        let operation = state.output.bindings[child].value_type;
+        let result = match shape(model, operation) {
+            .Operation(result) => result,
+            _ => {
+                assert(false, "a child retains its operation contract");
+            },
+        };
+        let failures = operation_failures(model, operation)?;
+        state.direct_stop = true;
+        return append_value(
+            &state,
+            .Child(.Await(child)),
+            result,
+            span,
+            {
+                pending: single_flow(.Failure(failures, span)),
+                ...
+            }
+        );
+    }
+
+    match input.syntax.expressions[operand.index].kind {
+        .Call(callee, arguments) | .Pipeline(callee, arguments) => {
+            match input.syntax.expressions[ungrouped(input, callee).index].kind {
+                .Path(path) if !path.global
+                    && path.parts.length() == 1
+                    && !local_name(input, state, path.parts[0].name) => {
+                    let selected = lookup(input.catalog, input.module, path.parts[0].name, span)?;
+                    if selected.index < input.catalog.declarations.length() {
+                        match input.catalog.declarations[selected.index].kind {
+                            .Async(builtin) if builtin == .WaitReady || builtin == .Close => {
+                                if !path.parts[0].arguments.is_empty() => throw CompileError {
+                                    code: .UnexpectedTypeArguments,
+                                    span: span,
+                                    message: "async controls do not accept type arguments",
+                                    ...
+                                };
+                                var children: Vector<usize> = [];
+                                for argument in arguments {
+                                    let id = child_binding(input, argument, state);
+                                    if id == state.output.bindings.length() => throw CompileError {
+                                        code: .InvalidChild,
+                                        span: span,
+                                        message: "async controls require named children of the current activation",
+                                        ...
+                                    };
+                                    require_child_stage(input, state, id, span)?;
+                                    for prior in children {
+                                        if prior == id => throw CompileError {
+                                            code: .DuplicateChild,
+                                            span: span,
+                                            message: "an async control cannot select the same child twice",
+                                            ...
+                                        };
+                                    }
+                                    children.push(id);
+                                }
+                                match builtin {
+                                    .WaitReady => {
+                                        if children.is_empty() => throw CompileError {
+                                            code: .ChildArity,
+                                            span: span,
+                                            message: "wait_ready requires at least one child",
+                                            ...
+                                        };
+                                        let result = require_bound(
+                                            input.catalog.type_forms,
+                                            .Tuple(
+                                                [
+                                                    source_builtin(input.catalog, .Usize),
+                                                    source_builtin(input.catalog, .Bool),
+                                                ]
+                                            )
+                                        )?;
+                                        return append_value(
+                                            &state,
+                                            .Child(.Wait(&&children)),
+                                            result,
+                                            span,
+                                            {}
+                                        );
+                                    },
+                                    .Close => {
+                                        if children.length() != 1 => throw CompileError {
+                                            code: .ChildArity,
+                                            span: span,
+                                            message: "close requires one child",
+                                            ...
+                                        };
+                                        return append_value(
+                                            &state,
+                                            .Child(.Close(children[0])),
+                                            source_builtin(input.catalog, .Void),
+                                            span,
+                                            {}
+                                        );
+                                    },
+                                    _ => assert(false, "child controls require named children"),
+                                };
+                            },
+                            _ => {},
+                        };
+                    };
+                },
+                _ => {},
+            };
+        },
+        _ => {},
+    }
+
+    let value = check_expression(input, source, &state, .Infer)?;
+    require_resolved(&state, value, span);
+    let operation = state.output.expressions[value.index].value_type;
+    let result = match shape(model, operation) {
+        .Operation(result) => {
+            require_async_result(input.catalog, result, span)?;
+            result
+        },
+        _ => throw CompileError {
+            code: .OperationRequired,
+            span: span,
+            message: "await requires an Operation value",
+            ...
+        },
+    };
+    let failures = operation_failures(model, operation)?;
+    var fact = ValueFact {};
+    if state.output.expressions[value.index].exits.normal =>
+        merge_flow(&fact.pending, single_flow(.Failure(failures, span)));
+    state.direct_stop = true;
+    let consumed = match state.output.expressions[value.index].kind {
+        .Take(_) => value,
+        _ => take_value(&state, value, span)?,
+    };
+    return append_value(&state, .Await(consumed), result, span, fact);
+}

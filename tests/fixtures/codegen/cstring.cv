@@ -1,0 +1,50 @@
+import .cstring_shared using { shared_address, shared_literal }
+
+const fn copy_literal() {
+    var current = c"old";
+    let snapshot = current;
+    current = c"new";
+    let _ = &&current;
+    current = snapshot;
+    return current;
+}
+
+fn set_literal<T>(&slot: T, &&replacement: T) -> i32 {
+    slot = &&replacement;
+    return 1;
+}
+
+const copied = copy_literal();
+const frozen = [c"", c"你好\n"];
+
+const fn restore<T>(address: ptr<void>, _: ptr<T>) -> ptr<T> => address as ptr<T>;
+
+const fn retains_literal() -> bool {
+    let text = c"你好\u{a}";
+    let address = text as ptr<void>;
+    let slot = addressof(text);
+    let restored = restore(slot as ptr<void>, slot);
+    if restored == nullptr {
+        return false;
+    }
+    return address != nullptr
+        && address == shared_address()
+        && address == (*restored as ptr<void>)
+        && address != (c"好\n" as ptr<void>);
+}
+
+const retained = retains_literal();
+const address_text = f"{c"x" as ptr<void>:p}/{nullptr as ptr<void>}";
+const formatted = f"<{c"abc":>5.2}>/{c""}/{c"我😀"}";
+
+private fn main() {
+    let c = "ordinary identifier";
+    println(c, copied, retained);
+    var text = c"before";
+    println(text, set_literal(&text, c"after"), text);
+    println(address_text);
+    println(formatted);
+    println([c"a\n", c"\"\\", c""]);
+    println(frozen[1] as ptr<void> == shared_literal() as ptr<void>);
+    println(frozen[0]);
+}

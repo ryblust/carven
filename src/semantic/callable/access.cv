@@ -1,0 +1,684 @@
+import .contracts using { callable_state, definition_source, has_static_parameters }
+import .equations using { EquationScope, EquationView, equation }
+import .parallel using join;
+import .product using { SourceContracts, SourceProduct, stable_flow }
+import .selection using CallableSelection;
+import project.model using ParsedModule;
+import semantic.flow.access.inspect using summarize_access;
+import semantic.flow.access.path using { ProjectionType, observe_payload_ordinals }
+import semantic.flow.access.replay using { AccessReplay, ReplayPass, notify }
+import semantic.flow.access.state using { AccessDelivery, AccessProof }
+import semantic.flow.access.summary using AccessSummary;
+import semantic.program.access using { ConflictSet, InputRef, MutationEffect }
+import semantic.program.catalog using {
+    Catalog,
+    CatalogView,
+    catalog_view,
+    prepare_contract_head,
+    prove_returned_storage,
+    publish_access,
+    tracked_catalog,
+    update_stops_test,
+}
+import semantic.program.closures using closure_source;
+import semantic.program.inputs using { Inputs, ReadPort, tracked_values }
+import semantic.program.model using { AnalysisError, CallableID, StaticValues }
+import semantic.type.forms using { FailureRef, TypeRef }
+import semantic.type.proof using may;
+import semantic.type.query using { TypeModel, TypeQueries, type_model }
+import source.text using CompileError;
+import std::collections using Lookup;
+import std::core using swap;
+
+// Reads and the optional executable result belong to the same visit.
+// Only the owner of a stable component can publish them.
+private struct Evidence {
+    reads: Inputs,
+    delivery: Lookup<AccessProof>,
+}
+
+private const fn empty_evidence() -> Evidence => {
+    reads: Inputs::new(),
+    delivery: .Missing
+};
+
+private const fn publish(&product: SourceProduct, evidence: Evidence) {
+    product.inputs.merge(evidence.reads);
+    product.delivery = evidence.delivery;
+}
+
+private const fn prove_delivery(
+    observed: Inputs,
+    callable: CallableID,
+    &&result: AccessDelivery
+) -> Lookup<AccessProof> {
+    if !observed.complete() => return .Missing;
+    var proof = AccessProof {
+        result: &&result,
+        properties: []
+    };
+    for input in observed.view() {
+        match input.read.subject {
+            .Callable(_, _) => {},
+            .Property(type, property, context) if context.expansion.is_empty() => {
+                match context.environment {
+                    .Callable(id) if id.index == callable.index => {},
+                    _ => return .Missing,
+                }
+                match input.expected {
+                    .Known(_, _) => proof.properties.push({
+                        value_type: type,
+                        property: property,
+                        expected: input.expected
+                    }),
+                    .Missing => return .Missing,
+                }
+            },
+            _ => return .Missing,
+        }
+    }
+    return .Found(&&proof);
+}
+
+private const fn source_access(
+    modules: [ParsedModule],
+    snapshot: CatalogView,
+    callable: CallableID,
+    values: StaticValues,
+    product: SourceProduct,
+    &evidence: Evidence,
+    admission: bool,
+    replay: ReplayPass,
+    equations: EquationScope
+) -> AccessSummary throw AnalysisError {
+    let signature = equation(snapshot.callables, callable);
+    let reads = if admission { evidence.reads.port(
+            modules,
+            addressof(snapshot),
+            addressof(values)
+        ) } else {
+        ReadPort::none()
+    };
+    let tracked = tracked_catalog(snapshot, reads);
+    var model = type_model(tracked, tracked_values(values, reads));
+    model.environment = .Callable(callable);
+    let collect = admission
+        && !product.demands.preparation
+        && !product.deferred_type_branch
+        && !has_static_parameters(signature.parameters);
+    var delivery = AccessDelivery {};
+    var summary = AccessSummary {
+        conflicts: ConflictSet::empty(),
+        ...
+    };
+    try {
+        summary = match product.implementation {
+            .Source(body) => {
+                let result = summarize_access(
+                    {
+                        catalog: tracked,
+                        equations: equations,
+                        parameters: signature.parameters,
+                        model: model,
+                        role: .Function,
+                    },
+                    body,
+                    admission,
+                    replay,
+                    if collect { addressof(&delivery) } else { nullptr }
+                )?;
+                &&result
+            },
+            .Native(_) => {
+                var mutations: Vector<MutationEffect> = [];
+                for index in 0..signature.parameters.length() {
+                    if signature.parameters[index].access == .Write {
+                        mutations.push({
+                            target: {
+                                parameter: index,
+                                kind: .Storage,
+                                path: []
+                            },
+                            kind: .Structural,
+                        });
+                    }
+                }
+                AccessSummary {
+                    conflicts: ConflictSet::empty(),
+                    mutations: &&mutations,
+                    ...
+                }
+            },
+            .Provided(_) | .Reserved => {
+                assert(false, "source construction completes before access analysis");
+            },
+        };
+    } catch {
+        CompileError(error) => throw AnalysisError {
+            module: definition_source(
+                snapshot.declarations,
+                snapshot.callables[callable.index].definition
+            ).source,
+            error: error,
+        },
+    }
+
+    match closure_source(snapshot, snapshot.callables[callable.index].definition) {
+        .Found(source) if !snapshot.closures[source].capture_access.is_empty() => {
+            if summary.stable_reads.is_empty() => summary.stable_reads.push(true);
+            else => summary.stable_reads[0] = true;
+        },
+        _ => {},
+    }
+    if signature.asynchronous {
+        for index in 0..signature.parameters.length() {
+            let parameter = signature.parameters[index];
+            if parameter.stage == .Runtime
+                && parameter.access == .Read
+                && may(model, parameter.value_type, .NativeRead)
+            {
+                while summary.stable_reads.length() <= index {
+                    summary.stable_reads.push(false);
+                }
+                summary.stable_reads[index] = true;
+            }
+        }
+    }
+
+    if collect => evidence.delivery = prove_delivery(evidence.reads, callable, &&delivery);
+    return summary;
+}
+
+// After convergence, all members read the same frozen contracts. Keep the
+// observation port and its effects local to the member that produced them.
+private struct Admission {
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    callables: [CallableID],
+    products: [SourceProduct],
+    values: StaticValues,
+    equations: EquationScope,
+}
+
+private struct Lane {
+    results: Vector<Evidence>,
+    failure: Lookup<AnalysisError>,
+}
+
+private const fn collect(
+    batch: Admission,
+    members: [usize],
+    start: usize,
+    &queries: TypeQueries,
+    &lane: Lane
+) {
+    let snapshot = with_queries(batch.catalog, addressof(&queries));
+    var index = start;
+    while index < members.length() {
+        let callable = batch.callables[members[index]];
+        var evidence = empty_evidence();
+        try {
+            source_access(
+                batch.modules,
+                snapshot,
+                callable,
+                batch.values,
+                batch.products[callable.index],
+                &evidence,
+                true,
+                {},
+                batch.equations
+            )?;
+        } catch {
+            AnalysisError(error) => {
+                lane.failure = .Found(error);
+                return;
+            },
+        }
+        lane.results.push(&&evidence);
+        index += 2;
+    }
+}
+
+private const fn paired(
+    batch: Admission,
+    members: [usize],
+    &queries: TypeQueries,
+    &helper: TypeQueries
+) -> (Lane, Lane) throw AnalysisError {
+    var even = Lane {
+        results: Vector<Evidence>::with_capacity((members.length() + 1) / 2),
+        failure: .Missing
+    };
+    var odd = Lane {
+        results: Vector<Evidence>::with_capacity(members.length() / 2),
+        failure: .Missing
+    };
+    join(
+        [batch, members, &queries, &even]() {
+            collect(batch, members, 0, &queries, &even);
+        },
+        [batch, members, &helper, &odd]() {
+            collect(batch, members, 1, &helper, &odd);
+        },
+    );
+    // The shorter prefix failed first. Equal prefixes put the even member first.
+    match even.failure {
+        .Found(error) if even.results.length() <= odd.results.length() => throw error,
+        _ => {},
+    }
+    match odd.failure {
+        .Found(error) => throw error,
+        .Missing => {},
+    }
+    return (&&even, &&odd);
+}
+
+private const fn with_queries(catalog: CatalogView, queries: ptr<&TypeQueries>) -> CatalogView {
+    var snapshot = catalog;
+    snapshot.queries = queries;
+    return snapshot;
+}
+
+private const fn observe_input_ordinals(
+    model: TypeModel,
+    contract: EquationView<TypeRef, FailureRef>,
+    input: InputRef
+) -> bool {
+    let root: ProjectionType = if input.parameter < contract.parameters.length() {
+        .Known(contract.parameters[input.parameter].value_type)
+    } else {
+        .Unknown
+    };
+    return observe_payload_ordinals(model, root, input.path);
+}
+
+private const fn observe_access_ordinals(
+    model: TypeModel,
+    contract: EquationView<TypeRef, FailureRef>
+) -> bool {
+    for effect in contract.mutations {
+        if !observe_input_ordinals(model, contract, effect.target) => return false;
+    }
+    for effect in contract.writes {
+        if !observe_input_ordinals(model, contract, effect.target)
+            || !observe_input_ordinals(model, contract, effect.source) =>
+            return false;
+    }
+    for borrow in contract.returned_borrows {
+        if !observe_payload_ordinals(model, .Known(contract.result), borrow.destination)
+            || !observe_input_ordinals(model, contract, borrow.source) =>
+            return false;
+    }
+    for input in contract.conflicts.inputs {
+        if !observe_input_ordinals(model, contract, input) => return false;
+    }
+    return true;
+}
+
+// Published paths can survive an earlier inference pass whose reads were
+// discarded. Prove the retained ordinals against the final contract roots.
+const fn prove_access_ordinals(
+    modules: [ParsedModule],
+    catalog: Catalog,
+    callable: CallableID,
+    values: StaticValues,
+    &inputs: Inputs
+) {
+    if catalog.local_evidence => return;
+    let contract = equation(catalog.callables, callable);
+    if contract.mutations.is_empty()
+        && contract.writes.is_empty()
+        && contract.returned_borrows.is_empty()
+        && contract.conflicts.inputs.is_empty() =>
+        return;
+    let snapshot = catalog_view(catalog);
+    var observed = Inputs::new();
+    var model = type_model(snapshot, values);
+    model.inputs = observed.port(modules, addressof(snapshot), addressof(values));
+    if !observe_access_ordinals(model, contract) {
+        inputs.invalidate_proof();
+        return;
+    }
+    inputs.merge(observed);
+}
+
+private const fn adds_stop(
+    catalog: CatalogView,
+    callable: CallableID,
+    product: SourceProduct
+) -> bool {
+    if equation(catalog.callables, callable).stops_test => return false;
+    if product.summary.direct_stop => return true;
+    for callee in product.summary.callees {
+        let signature = equation(catalog.callables, callee);
+        if !signature.asynchronous && signature.stops_test => return true;
+    }
+    return false;
+}
+
+// A successful admission adds checks and reads without changing the access
+// transfer. If every current transfer is already covered, the worklist would
+// publish nothing. Commit no observations until the entire component passes.
+private const fn admit_serial(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    &contracts: SourceContracts,
+    members: [usize],
+    callables: [CallableID],
+    values: StaticValues,
+    equations: EquationScope,
+    const probe: bool
+) -> bool throw AnalysisError {
+    var pending = Vector<Evidence>::with_capacity(members.length());
+    for index in members {
+        let callable = callables[index];
+        let product = addressof(contracts.products[callable.index]);
+        const if probe {
+            if adds_stop(catalog_view(catalog), callable, *product) => return false;
+        }
+        var evidence = empty_evidence();
+        try {
+            let summary = source_access(
+                modules,
+                catalog_view(catalog),
+                callable,
+                values,
+                *product,
+                &evidence,
+                true,
+                {},
+                equations
+            )?;
+            const if probe {
+                if publish_access(&catalog, callable, &&summary, false) != .None => return false;
+            }
+        } catch {
+            AnalysisError(_) => {
+                const if probe {
+                    return false;
+                } else {
+                    rethrow;
+                }
+            },
+        }
+        pending.push(&&evidence);
+    }
+    for index in 0..members.length() {
+        publish(&contracts.products[callables[members[index]].index], pending[index]);
+    }
+    return true;
+}
+
+// Without an input root, no body can export a mutation, loan or alias
+// obligation. Stops are closed separately. Async and capture contracts
+// can also retain reads directly from the signature.
+private const fn needs_transfer(
+    catalog: CatalogView,
+    values: StaticValues,
+    callable: CallableID
+) -> bool {
+    let signature = equation(catalog.callables, callable);
+    if signature.asynchronous => return true;
+    var model = type_model(catalog, values);
+    model.environment = .Callable(callable);
+    for parameter in signature.parameters {
+        if parameter.access == .Write
+            || (parameter.access == .Read && may(model, parameter.value_type, .Storage))
+            || may(model, parameter.value_type, .View)
+            || may(model, parameter.value_type, .Operation)
+            || may(model, parameter.value_type, .CallableView) =>
+            return true;
+    }
+    return match closure_source(catalog, catalog.callables[callable.index].definition) {
+        .Found(source) => !catalog.closures[source].capture_access.is_empty(),
+        .Missing => false,
+    };
+}
+
+const fn solve_access(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    &contracts: SourceContracts,
+    selection: CallableSelection,
+    values: StaticValues,
+    admission: bool,
+    selected: [bool]
+) throw AnalysisError {
+    let components = selection.components();
+    let callers = selection.dependents();
+    let callables = selection.members();
+    let equations = selection.equations();
+    // Recursive calls consume the growing Source summaries from their first
+    // visit. Do not seed those summaries with opaque-call capture assumptions.
+    for index in 0..callables.length() {
+        if !selected.is_empty() && !selected[index] => continue;
+        let callable = callables[index];
+        if callable_state(catalog.callables, callable) == .Closed => continue;
+        let precise = match contracts.products[callable.index].implementation {
+            .Source(_) => {
+                let signature = equation(catalog.callables, callable);
+                !signature.asynchronous
+                && !signature.precise_returned_storage
+                && may(type_model(catalog_view(catalog), values), signature.result, .Operation)
+            },
+            _ => false,
+        };
+        if precise => prove_returned_storage(&catalog, callable);
+    }
+
+    // Independent visits can share answers within one serial lane, never
+    // write into the session's property cache. An installed extent reader
+    // still belongs to its serial caller.
+    var queries = TypeQueries {};
+    var helper = TypeQueries {};
+    if catalog.queries != nullptr => queries.extent_reader = catalog.queries->extent_reader;
+    var active: Vector<bool> = [];
+    var component = components.members.length();
+    while component > 0 {
+        component -= 1;
+        let members: [usize] = components.members[component];
+        if !selected.is_empty() && !selected[members[0]] => continue;
+        var recursive = members.length() > 1;
+        for caller in callers[members[0]] {
+            if caller == members[0] => recursive = true;
+        }
+        // A provisional equation may still shrink when a static input arrives.
+        // The existing component order has already visited all its callees.
+        if !admission {
+            for member in members {
+                let id = callables[member];
+                let product = addressof(contracts.products[id.index]);
+                var stable = !recursive
+                    && !product->demands.preparation
+                    && !product->deferred_type_branch
+                    && stable_flow(product->inputs);
+                if stable {
+                    for callee in selection.dependencies(id) {
+                        if callable_state(catalog.callables, callee) != .Closed
+                            && !contracts.products[callee.index].stable_access
+                        {
+                            stable = false;
+                            break;
+                        }
+                    }
+                }
+                contracts.products[id.index].stable_access = stable;
+            }
+        }
+        if !recursive {
+            let callable = callables[members[0]];
+            var evidence = empty_evidence();
+            let summary = source_access(
+                modules,
+                with_queries(catalog_view(catalog), addressof(&queries)),
+                callable,
+                values,
+                contracts.products[callable.index],
+                &evidence,
+                admission,
+                {},
+                equations
+            )?;
+            if adds_stop(catalog_view(catalog), callable, contracts.products[callable.index]) =>
+                update_stops_test(&catalog, callable, true);
+            publish_access(&catalog, callable, &&summary, true);
+            if admission {
+                publish(&contracts.products[callable.index], evidence);
+                prepare_contract_head(&catalog, callable);
+            }
+            continue;
+        }
+        var prepared = true;
+        if admission {
+            for index in members {
+                if callable_state(catalog.callables, callables[index]) == .FailuresOnly =>
+                    prepared = false;
+            }
+        }
+        if admission
+            && prepared
+            && admit_serial(
+                modules,
+                &catalog,
+                &contracts,
+                members,
+                callables,
+                values,
+                equations,
+                true
+            )? =>
+            continue;
+        // Iteration state belongs only to the active component. Its external
+        // callees are already stable and cannot be scheduled by this solve.
+        if active.is_empty() {
+            active = Vector<bool>::with_capacity(catalog.callables.length());
+            for _ in 0..catalog.callables.length() {
+                active.push(false);
+            }
+        }
+        // Stop depends only on direct stops and synchronous callees. Close it
+        // before visiting bodies so later call effects can use their recordings.
+        // The dependency graph also includes non-call edges. Recheck the
+        // actual callees before propagating a notification.
+        var pending: Vector<usize> = [];
+        for member in members {
+            let callable = callables[member];
+            if adds_stop(catalog_view(catalog), callable, contracts.products[callable.index]) {
+                update_stops_test(&catalog, callable, true);
+                pending.push(member);
+            }
+        }
+        while !pending.is_empty() {
+            let member = pending.pop();
+            if equation(catalog.callables, callables[member]).asynchronous => continue;
+            for caller in callers[member] {
+                if components.positions[caller] != component => continue;
+                let callable = callables[caller];
+                if adds_stop(catalog_view(catalog), callable, contracts.products[callable.index]) {
+                    update_stops_test(&catalog, callable, true);
+                    pending.push(caller);
+                }
+            }
+        }
+        var work = Vector<AccessReplay>::with_capacity(members.length());
+        for index in 0..members.length() {
+            let callable = callables[members[index]];
+            // Preparation can execute before admission and must validate
+            // the intrinsics it visits. Admission always checks every body.
+            let solve = !admission || needs_transfer(catalog_view(catalog), values, callable);
+            active[callable.index] = solve;
+            work.push({
+                calls: [],
+                queued: solve,
+            });
+            if solve => pending.push(index);
+        }
+        // Drain the current callers before revisiting members notified during this batch.
+        var batch: Vector<usize> = [];
+        while !pending.is_empty() || !batch.is_empty() {
+            if batch.is_empty() {
+                swap(&batch, &pending);
+            }
+            let index = batch.pop();
+            work[index].queued = false;
+            let selected = members[index];
+            let callable = callables[selected];
+            var evidence = empty_evidence();
+            let summary = source_access(
+                modules,
+                catalog_view(catalog),
+                callable,
+                values,
+                contracts.products[callable.index],
+                &evidence,
+                false,
+                {
+                    record: addressof(&work[index]),
+                    members: active,
+                },
+                equations
+            )?;
+            let changed = publish_access(&catalog, callable, &&summary, true);
+            if changed != .None {
+                for caller in callers[selected] {
+                    assert(
+                        components.positions[caller] <= component,
+                        "a source component follows its callee components"
+                    );
+                    if components.positions[caller] != component => continue;
+                    let dependent = components.member_positions[caller];
+                    if notify(&work[dependent], callable, changed) => pending.push(dependent);
+                }
+            }
+        }
+
+        for member in members {
+            active[callables[member].index] = false;
+        }
+        // Stabilize every member before admitting the recursive component.
+        if admission {
+            for index in members {
+                prepare_contract_head(&catalog, callables[index]);
+            }
+            // Small groups stay local. Bound the number of retained observations
+            // and keep a live extent reader on the thread that owns it.
+            if contracts.native_workers
+                && members.length() >= 4
+                && members.length() <= 256
+                && (catalog.queries == nullptr || catalog.queries->extent_reader == nullptr)
+            {
+                let (even, odd) = paired(
+                    {
+                        modules: modules,
+                        catalog: with_queries(catalog_view(catalog), nullptr),
+                        callables: callables,
+                        products: contracts.products,
+                        values: values,
+                        equations: equations,
+                    },
+                    members,
+                    &queries,
+                    &helper
+                )?;
+                for index in 0..members.length() {
+                    let callable = callables[members[index]];
+                    if index % 2 == 0 =>
+                        publish(&contracts.products[callable.index], even.results[index / 2]);
+                    else => publish(&contracts.products[callable.index], odd.results[index / 2]);
+                }
+                continue;
+            }
+            admit_serial(
+                modules,
+                &catalog,
+                &contracts,
+                members,
+                callables,
+                values,
+                equations,
+                false
+            )?;
+        }
+    }
+}

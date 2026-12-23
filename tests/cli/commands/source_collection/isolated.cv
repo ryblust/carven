@@ -1,3 +1,0 @@
-import demo::value using answer;
-
-println(answer());

@@ -1,0 +1,221 @@
+import .fingerprint using { Signatures, signature_key }
+import .generated using { emitted, generated_stamp }
+import .lookup_batch using { LookupProbe, scan_dependencies }
+import .native using Preparation;
+import .objects using { DependencyHead, ObjectFile, object_file }
+import .platform using resolve;
+import std::build using BuildError;
+import std::collections using { HashMap, HashSet, Lookup }
+import std::fs using {
+    FileError,
+    copy_file_if_different,
+    parent,
+    read_text,
+    single_link_path,
+    status,
+    write_text
+}
+import std::utf using { contains, ends_with, starts_with }
+
+private struct Donor {
+    action: ObjectFile,
+    identity: String,
+    root: String,
+    relative: String,
+    stamp: String,
+}
+
+const fn unpublished(action: ObjectFile) -> bool =>
+    try {
+        status(action.state_file)? == .Missing
+    } catch {
+        FileError(_) => false,
+    };
+
+// A target pays for scanning only after an actual miss has a compiled peer.
+// The scanner supplies the consumer's search result, including earlier shadows.
+struct PeerInputs {
+    root: String,
+    relative: String,
+    scanned: bool,
+    rows: HashMap<String, Vector<String>>,
+}
+
+private const fn prepare(
+    &batch: PeerInputs,
+    action: ObjectFile,
+    native: Preparation,
+    closed: HashMap<String, HashSet<String>>,
+    selected: HashSet<String>
+) {
+    if batch.scanned => return;
+    batch.scanned = true;
+    var probes: Vector<LookupProbe> = [];
+    let state = parent(action.state_file);
+    var watched: Vector<String> = [action.prefix];
+    let options = action.command.slice(0, action.argument_count);
+    let flag = action.command[action.option_count];
+    match native.pch {
+        .Missing => return,
+        .Found(hint) => {
+            for entry in closed.entries() {
+                if !selected.contains(entry.key) || !hint.units.contains(entry.key) => continue;
+                let input = entry.key;
+                let candidate = object_file(
+                    &&input,
+                    options,
+                    parent(action.path),
+                    state,
+                    flag,
+                    action.prefix,
+                    []
+                );
+                if !unpublished(candidate) => continue;
+                probes.push({
+                    source: entry.key,
+                    command: candidate.command,
+                    ...
+                });
+                watched.push(entry.key);
+            }
+        },
+    }
+    var rows = scan_dependencies(probes, state, watched, native.jobs);
+    for i in 0..rows.length() {
+        let source = probes[i].source;
+        let inputs = rows[i];
+        batch.rows.insert(&&source, &&inputs);
+    }
+}
+
+private const fn suffix(path: str, root: str) -> str =>
+    str::from_utf8_unchecked(path.bytes.slice(root.byte_length(), path.byte_length()));
+
+// Donors live only until this build invocation ends. Their objects never
+// become permanent link inputs of a different target.
+class Peers {
+    owners: HashMap<String, Donor>,
+    head: DependencyHead,
+    observed: Signatures,
+    equal: HashSet<String>,
+    macros: HashSet<String>,
+
+    const fn new() -> Peers => {
+        owners: HashMap<String, Donor>::new(),
+        head: DependencyHead::new(),
+        observed: Signatures::new(),
+        equal: HashSet<String>::new(),
+        macros: HashSet<String>::new(),
+    };
+
+    const fn remember(&self, key: String, action: ObjectFile, identity: String, batch: PeerInputs) {
+        if self.owners.contains(key) => return;
+        let stamp = generated_stamp(action);
+        if stamp.is_empty() => return;
+        let name = key;
+        self.owners.insert(
+            &&name,
+            {
+                action: action,
+                identity: identity,
+                root: f"{batch.root}/",
+                relative: f"{batch.relative}/",
+                stamp: stamp,
+            }
+        );
+    }
+
+    private const fn identical(&self, left: String, right: String) -> bool throw FileError {
+        let stamp = signature_key([left, right], []);
+        if stamp.is_empty() => return false;
+        if self.equal.contains(stamp) => return true;
+        if single_link_path(left) != left || single_link_path(right) != right => return false;
+        let text = read_text(left)?;
+        if text != read_text(right)?
+            || (left != right
+                && (contains(text, "source_location") || contains(text, "SourceSite::native(")))
+            || !emitted(text, self.macros, left == right)
+            || signature_key([left, right], []) != stamp =>
+            return false;
+        self.equal.insert(&&stamp);
+        return true;
+    }
+
+    const fn borrow(
+        &self,
+        key: String,
+        action: ObjectFile,
+        &batch: PeerInputs,
+        native: Preparation,
+        closed: HashMap<String, HashSet<String>>,
+        selected: HashSet<String>,
+        &dependencies: Vector<String>
+    ) -> bool {
+        let owner = self.owners.find(key);
+        if owner == nullptr => return false;
+        prepare(&batch, action, native, closed, selected);
+        let local = batch.rows.find(action.source);
+        let inputs = closed.find(action.source);
+        if local == nullptr || inputs == nullptr => return false;
+        let donor = *owner;
+        if action.path == donor.action.path || donor.stamp != generated_stamp(donor.action) =>
+            return false;
+        try {
+            var shared = 0usize;
+            var paths: Vector<String> = [];
+            let count = self.head.validate(
+                donor.action,
+                donor.identity,
+                &self.observed,
+                &paths,
+                &shared
+            );
+            let size = local->length();
+            // The Darwin scanner reports SDKSettings first and the PCH last.
+            // The driver's depfile expands the PCH before the main source.
+            if size < 3
+                || count < size - 1
+                || !ends_with(paths[0], "/SDKSettings.json")
+                || (*local)[0] != paths[0]
+                || (*local)[size - 1] != resolve(action.prefix)? =>
+                return false;
+            let start = count - (size - 2);
+            if start != shared
+                || paths[start] != donor.action.source
+                || (*local)[1] != action.source =>
+                return false;
+            let root = f"{batch.root}/";
+            var remaining = *inputs;
+            for index in start..count {
+                let old = paths[index];
+                let input = (*local)[index - start + 1];
+                let absolute = starts_with(old, donor.root);
+                if !absolute && !starts_with(old, donor.relative) {
+                    if old != input
+                        || !starts_with(input, f"{native.sdk}/carven/runtime/")
+                        || !self.identical(old, input)? =>
+                        return false;
+                    continue;
+                }
+                let name = suffix(old, if absolute { donor.root } else { donor.relative });
+                if input != f"{root}{name}" || !self.identical(f"{donor.root}{name}", input)? =>
+                    return false;
+                if index != start {
+                    match remaining.remove(input) {
+                        .Missing => return false,
+                        .Found(_) => {},
+                    }
+                }
+                paths[index] = if absolute { input } else { f"{batch.relative}/{name}" };
+            }
+            if !remaining.is_empty() || donor.stamp != generated_stamp(donor.action) =>
+                return false;
+            write_text(action.state_file, "")?;
+            copy_file_if_different(donor.action.path, action.path)?;
+            dependencies = Vector<String>::from_slice(paths.slice(0, count));
+            return donor.stamp == generated_stamp(donor.action);
+        } catch {
+            FileError(_) | BuildError(_) => return false,
+        }
+    }
+}

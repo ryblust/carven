@@ -1,7 +1,0 @@
-target("carven-analyzer")
-    set_group("toolchain")
-    set_default(false)
-    set_kind("binary")
-    add_deps("carven-workspace-modules")
-    add_files("src/*.cpp", "src/*.cppm")
-target_end()

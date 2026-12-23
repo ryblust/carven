@@ -1,0 +1,860 @@
+import .closed_prefix using prefix_macros;
+import .fingerprint using { Signatures, file_fingerprint, fingerprint, metadata_key, signature_key }
+import .objects using { DependencyPackages, ObjectFile, compile_options, current_dependencies }
+import .prefix using sdk_spelling;
+import std::ascii using { is_alpha, is_alphanumeric, is_digit }
+import std::build using BuildError;
+import std::collections using { HashMap, HashSet, Lookup }
+import std::fs using {
+    FileError,
+    canonical,
+    copy_file_if_different,
+    join,
+    link_status,
+    parent,
+    read_text,
+    write_text
+}
+import std::utf using { contains, ends_with, LineCursor, starts_with }
+
+struct GeneratedWitness {
+    entered: Vector<String>,
+    dependencies: Vector<String>,
+    files: Vector<String>,
+    external: Vector<String>,
+}
+
+struct GeneratedExternal {
+    headers: Vector<String>,
+    inputs: Vector<String>,
+    before: String,
+    directories: Vector<String>,
+    namespace_before: String,
+}
+
+struct GeneratedOwner {
+    object: ObjectFile,
+    identity: String,
+    root: String,
+    witness: GeneratedWitness,
+    external: GeneratedExternal,
+    stamp: String,
+}
+
+struct PrefixInputs {
+    metadata: String,
+    dependencies: HashSet<String>,
+    macros: HashSet<String>,
+}
+
+struct GeneratedReuse {
+    owners: HashMap<String, GeneratedOwner>,
+    prefixes: HashMap<String, PrefixInputs>,
+    files: HashMap<String, bool>,
+    contents: HashMap<String, String>,
+}
+
+const fn new_generated_reuse() -> GeneratedReuse => {
+    owners: HashMap<String, GeneratedOwner>::new(),
+    prefixes: HashMap<String, PrefixInputs>::new(),
+    files: HashMap<String, bool>::new(),
+    contents: HashMap<String, String>::new(),
+};
+
+const fn generated_contents(&reuse: GeneratedReuse, root: str, files: [String]) -> String {
+    var values: Vector<String> = [];
+    for name in files {
+        let path = join(root, name);
+        let stamp = signature_key([path], []);
+        if stamp.is_empty() => return "";
+        let saved = reuse.contents.find(stamp);
+        if saved != nullptr {
+            values.append([name, *saved]);
+        } else {
+            let content = file_fingerprint(path);
+            if content.is_empty() || signature_key([path], []) != stamp => return "";
+            values.append([name, content]);
+            let key = stamp;
+            let value = content;
+            reuse.contents.insert(&&key, &&value);
+        }
+    }
+    return if values.is_empty() { "" } else { fingerprint([], values) };
+}
+
+private const fn tail(text: str, offset: usize) -> str =>
+    str::from_utf8_unchecked(text.bytes.slice(offset, text.byte_length()));
+
+const fn generated_stamp(object: ObjectFile) -> String =>
+    signature_key([object.path, object.state_file, object.prefix], []);
+
+// Only the generated root and its exact logical mapping may vary. Preserve
+// every position in the include search list and all remaining compiler options.
+const fn generated_key(
+    object: ObjectFile,
+    group: str,
+    relative: str,
+    physical: str,
+    logical: str,
+    compiler: str,
+    flag: str
+) -> String {
+    if group.is_empty()
+        || object.prefix.is_empty()
+        || !starts_with(object.source, f"{physical}/") =>
+        return "";
+    var args: Vector<String> = [
+        "closed generated unit",
+        group,
+        compiler,
+        flag,
+        object.prefix,
+        logical,
+        tail(object.source, physical.byte_length() + 1)
+    ];
+    var mapped = false;
+    for item in compile_options(object) {
+        if item == f"-I{relative}" || item == f"-I{physical}" => args.push("-I<generated>");
+        else if item == f"-ffile-prefix-map={physical}/={logical}/"
+            || item == f"-ffile-prefix-map={relative}/={logical}/"
+        {
+            args.push("-ffile-prefix-map=<generated>/");
+            mapped = true;
+        }
+        else => args.push(item);
+    }
+    if !mapped && !logical.is_empty() => return "";
+    args.append(object.package_headers);
+    return metadata_key(args);
+}
+
+private const fn identifier(byte: u8) -> bool =>
+    byte == 0x5f || is_alpha(byte);
+
+private const fn identifier_continue(byte: u8) -> bool =>
+    identifier(byte) || is_digit(byte);
+
+// Recognize only a closed, unprefixed ordinary literal with no suffix. The
+// caller retains the stricter scan when a token could span multiple lines.
+private const fn quoted_word(line: str, word: usize) -> bool {
+    if contains(line, "'") => return false;
+    let bytes = line.bytes;
+    let end = bytes.length();
+    var opening = end;
+    var index = 0usize;
+    var found = false;
+    while index < end {
+        let byte = bytes[index];
+        if byte == 0x5c {
+            if opening == end => return false;
+            index += 2;
+            continue;
+        }
+        if byte == 0x22 {
+            if opening == end {
+                opening = index;
+            } else {
+                if opening < word && word < index {
+                    if (opening != 0 && identifier_continue(bytes[opening - 1]))
+                        || (index + 1 != end && identifier_continue(bytes[index + 1])) =>
+                        return false;
+                    found = true;
+                }
+                opening = end;
+            }
+        } else if opening == end && byte == 0x2f && index + 1 < end && bytes[index + 1] == 0x2f {
+            break;
+        }
+        index += 1;
+    }
+    return found && opening == end;
+}
+
+const fn emitted(text: str, macros: HashSet<String>, sdk_header: bool) -> bool {
+    if text.is_empty()
+        || contains(text, "\\\n")
+        || contains(text, "\\\r")
+        || contains(text, "%:")
+        || contains(text, "??")
+        || contains(text, "_Pragma")
+        || contains(text, "__has_")
+        || contains(text, "asm") =>
+        return false;
+    let ordinary_quotes = !contains(text, "R\"") && !contains(text, "/*");
+    var quoted_macro = false;
+    var module_token = false;
+    var cursor = LineCursor::new(text);
+    while {
+        var line: str = "";
+        match cursor.next() {
+            .Missing => break,
+            .Found(value) => { line = value; },
+        }
+
+        // C++ translation can splice a backslash even before trailing spaces.
+        var end = line.byte_length();
+        while end != 0 && line.bytes[end - 1] <= 0x20 {
+            end -= 1;
+        }
+        if end != 0 && line.bytes[end - 1] == 0x5c => return false;
+        if !contains(line, "#") {
+            var start = 0usize;
+            while start < line.byte_length() {
+                let byte = line.bytes[start];
+                if byte == 0x24 => return false;
+                // Escape sequences and UTF-8 in ordinary string literals
+                // cannot introduce a preprocessing identifier.
+                let unicode = byte == 0x5c
+                    && start + 1 < line.byte_length()
+                    && (line.bytes[start + 1] == 0x75
+                        || line.bytes[start + 1] == 0x55
+                        || line.bytes[start + 1] == 0x4e);
+                if (byte >= 0x80 || unicode) && (!ordinary_quotes || !quoted_word(line, start)) =>
+                    return false;
+                if !identifier(byte) {
+                    start += 1;
+                    continue;
+                }
+                var stop = start + 1;
+                while stop < line.byte_length() && identifier_continue(line.bytes[stop]) {
+                    stop += 1;
+                }
+                let name = str::from_utf8_unchecked(line.bytes.slice(start, stop));
+                if starts_with(name, "__") => return false;
+                let macro = macros.contains(name);
+                let module = name == "import" || name == "module" || name == "export";
+                if macro || module {
+                    let quoted = ordinary_quotes && quoted_word(line, start);
+                    if macro {
+                        if !quoted => return false;
+                        quoted_macro = true;
+                    }
+                    if module && !quoted => module_token = true;
+                }
+                start = stop;
+            }
+            continue;
+        }
+        if line == "#pragma once"
+            || (!sdk_header
+                && (line == "#endif"
+                    || line == "#define CARVEN_DETAIL_EXPLICIT_NATIVE_HEADERS"
+                    || line == "#undef CARVEN_DETAIL_EXPLICIT_NATIVE_HEADERS"
+                    || line == "#ifndef CARVEN_DETAIL_EXPLICIT_NATIVE_HEADERS")) =>
+            continue;
+        let quoted = starts_with(line, "#include \"") && ends_with(line, "\"");
+        let angled = starts_with(line, "#include <") && ends_with(line, ">");
+        if !angled && (!quoted || sdk_header) => return false;
+        for byte in line.bytes.slice(10, line.byte_length() - 1) {
+            if !is_alphanumeric(byte)
+                && byte != 0x5f
+                && byte != 0x2f
+                && byte != 0x2e
+                && byte != 0x2d =>
+                return false;
+        }
+    }
+    // An import can name a header on a different line. The witness does not
+    // describe C++ modules, so keep the original rule when one is possible.
+    return (!quoted_macro && !sdk_header) || !module_token;
+}
+
+private const fn prefix_inputs(&reuse: GeneratedReuse, prefix: String) -> ptr<PrefixInputs> {
+    let root = parent(prefix);
+    let dependencies = join(root, "runtime-prefix.d");
+    let version = signature_key(
+        [
+            prefix,
+            dependencies,
+            join(root, "runtime-prefix.state"),
+            join(root, "prefix-macros.state")
+        ],
+        []
+    );
+    if version.is_empty() => return nullptr;
+    let found = reuse.prefixes.find(version);
+    if found != nullptr => return found;
+    var signatures = HashSet<String>::new();
+    var reader = DependencyPackages::new([]);
+    let paths = reader.read(dependencies);
+    let metadata = if !paths.is_empty()
+        && ends_with(paths[0], "/SDKSettings.json")
+    { paths[0] } else { String {} };
+    for path in paths {
+        let key = path;
+        signatures.insert(&&key);
+    }
+    let names = prefix_macros(prefix);
+    let key = version;
+    reuse.prefixes.insert(
+        &&key,
+        {
+            metadata: metadata,
+            dependencies: &&signatures,
+            macros: &&names
+        }
+    );
+    return reuse.prefixes.find(version);
+}
+
+const fn generated_snapshot(
+    &reuse: GeneratedReuse,
+    role: ObjectFile,
+    inputs: [String],
+    main: str
+) -> String {
+    let prefix = prefix_inputs(&reuse, role.prefix);
+    if prefix == nullptr || prefix->dependencies.is_empty() => return "";
+    let state = parent(role.prefix);
+    var paths: Vector<String> = [
+        role.source,
+        role.prefix,
+        join(state, "runtime-prefix.d"),
+        join(state, "runtime-prefix.state"),
+        join(state, "prefix-macros.state"),
+    ];
+    if !main.is_empty() => paths.push(main);
+    paths.append(inputs);
+    paths.append(prefix->dependencies.values());
+    let stamp = signature_key(paths, []);
+    return if stamp.is_empty() { "" } else { fingerprint([], [stamp]) };
+}
+
+private const fn observe_include_directories(
+    path: str,
+    &directories: HashSet<String>,
+    verify: bool
+) -> bool throw FileError {
+    var directory = parent(path);
+    while !directory.is_empty() {
+        match link_status(directory)? {
+            .Directory => {
+                if verify && !directories.contains(directory) => return false;
+                if !verify && !directories.contains(directory) {
+                    let entry = directory;
+                    directories.insert(&&entry);
+                }
+            },
+            .Missing => {
+                if directories.contains(directory) => return false;
+            },
+            _ => return false,
+        }
+        let next = parent(directory);
+        if next == directory => break;
+        directory = next;
+    }
+    return true;
+}
+
+// Explicit angle searches before the SDK must have no competing file. The
+// namespace stamps are only compared around the action, never stored in keys.
+private const fn observe_external_search(
+    object: ObjectFile,
+    sdk: str,
+    names: [String],
+    &directories: HashSet<String>,
+    verify: bool
+) -> bool throw FileError {
+    let cwd = canonical(".")?;
+    for argument in object.command {
+        if !starts_with(argument, "-I") => continue;
+        let search = tail(argument, 2);
+        if search.is_empty() => return false;
+        let root = join(cwd, search);
+        for name in names {
+            let path = join(root, name);
+            if !observe_include_directories(path, &directories, verify)? => return false;
+            if root == sdk {
+                if link_status(path)? != .File || canonical(path)? != path => return false;
+            } else if link_status(path)? != .Missing => return false;
+        }
+        if root == sdk => return true;
+    }
+    return false;
+}
+
+// Snapshot the declared files and both positive and negative search slots.
+// The actual include trace and full depfile still decide what was consumed.
+const fn generated_external(
+    &reuse: GeneratedReuse,
+    object: ObjectFile,
+    sdk: str,
+    headers: [String],
+    inputs: HashSet<String>
+) -> GeneratedExternal {
+    if sdk.is_empty() || headers.is_empty() => return {};
+    let prefix = prefix_inputs(&reuse, object.prefix);
+    if prefix == nullptr || prefix->macros.is_empty() => return {};
+    try {
+        var external: Vector<String> = [];
+        var names: Vector<String> = [];
+        for name in headers {
+            if !starts_with(name, "carven/runtime/") || !sdk_spelling(name) => continue;
+            let path = join(sdk, name);
+            if prefix->dependencies.contains(path) => continue;
+            names.push(name);
+            external.push(path);
+        }
+        if external.is_empty() => return {};
+        var directories = HashSet<String>::new();
+        if !observe_external_search(object, sdk, names, &directories, false)? => return {};
+        let namespace_before = signature_key(directories.values(), []);
+        if namespace_before.is_empty() => return {};
+        var paths = Vector<String>::from_slice(inputs.values());
+        paths.append(external);
+        let before = generated_snapshot(&reuse, object, paths, "");
+        if before.is_empty()
+            || !observe_external_search(object, sdk, names, &directories, true)?
+            || signature_key(directories.values(), []) != namespace_before =>
+            return {};
+        return {
+            headers: &&external,
+            inputs: &&paths,
+            before: before,
+            directories: directories.into_values(),
+            namespace_before: namespace_before
+        };
+    } catch {
+        FileError(_) => { return {}; },
+    }
+}
+
+const fn generated_external_current(
+    &reuse: GeneratedReuse,
+    object: ObjectFile,
+    external: GeneratedExternal
+) -> bool =>
+    external.before.is_empty()
+    || generated_snapshot(&reuse, object, external.inputs, "") == external.before;
+
+// Only the producer's actual action or the consumer's own lookup witness
+// needs a stable search namespace. Later checks still seal the exact files.
+const fn generated_external_action_current(
+    &reuse: GeneratedReuse,
+    object: ObjectFile,
+    external: GeneratedExternal
+) -> bool =>
+    generated_external_current(&reuse, object, external)
+    && (external.namespace_before.is_empty()
+        || signature_key(external.directories, []) == external.namespace_before);
+
+// Both forms appear in native records. Keep the spelling class as well as
+// the relative name so an unrelated search path cannot become a donor.
+private struct Coordinates {
+    root: String,
+    absolute: String,
+    relative: String,
+}
+
+private const fn coordinates(root: str, object: ObjectFile) -> Coordinates throw FileError {
+    let absolute = f"{root}/";
+    let cwd = f"{canonical(".")?}/";
+    if starts_with(absolute, cwd) {
+        let relative = tail(absolute, cwd.byte_length());
+        for argument in object.command {
+            if starts_with(argument, f"-ffile-prefix-map={relative}=") => return {
+                root: root,
+                absolute: absolute,
+                relative: relative
+            };
+        }
+    }
+    return {
+        root: root,
+        absolute: absolute,
+        ...
+    };
+}
+
+private const fn local_name(path: str, space: Coordinates) -> str {
+    if starts_with(path, space.absolute) => return tail(path, space.absolute.byte_length());
+    if !space.relative.is_empty() && starts_with(path, space.relative) =>
+        return tail(path, space.relative.byte_length());
+    return "";
+}
+
+private const fn normalize(
+    path: String,
+    space: Coordinates,
+    object: ObjectFile,
+    inputs: HashSet<String>,
+    prefix: PrefixInputs,
+    allow_metadata: bool,
+    entered: bool,
+    main: str,
+    external_headers: [String],
+    &files: HashSet<String>,
+    &external: HashSet<String>
+) -> String throw FileError {
+    if !main.is_empty() && path == main {
+        let name: String = local_name(object.source, space);
+        if name.is_empty() => return "";
+        let file = name;
+        files.insert(&&file);
+        return f"absolute:{name}";
+    }
+    let name = local_name(path, space);
+    if name.is_empty() {
+        if external_headers.contains(path)
+            && link_status(path)? == .File
+            && canonical(path)? == path
+        {
+            let file = path;
+            external.insert(&&file);
+            return f"external:{path}";
+        }
+        // The Darwin frontend can also report its SDKSettings metadata.
+        if !prefix.dependencies.contains(path)
+            || (entered && (!allow_metadata || path != prefix.metadata)) =>
+            return "";
+        return f"external:{path}";
+    }
+    let physical = join(space.root, name);
+    if (physical != object.source && !inputs.contains(physical)) || canonical(path)? != physical =>
+        return "";
+    let file: String = name;
+    files.insert(&&file);
+    return if starts_with(path, space.absolute) { f"absolute:{name}" } else { f"relative:{name}" };
+}
+
+private const fn evidence(
+    object: ObjectFile,
+    root: str,
+    inputs: HashSet<String>,
+    prefix: PrefixInputs,
+    trace: str,
+    depfile: str,
+    consumer: bool,
+    main: str,
+    external_headers: [String]
+) -> Lookup<GeneratedWitness> throw FileError {
+    let space = coordinates(root, object)?;
+    var files = HashSet<String>::new();
+    var external = HashSet<String>::new();
+    var entered: Vector<String> = [];
+    var dependencies: Vector<String> = [];
+    let trace_text = read_text(trace)?;
+    var cursor = LineCursor::new(trace_text);
+    while {
+        var line: str = "";
+        match cursor.next() {
+            .Missing => break,
+            .Found(value) => { line = value; },
+        }
+        if line.is_empty() => continue;
+        var offset = 0usize;
+        if consumer {
+            while offset < line.byte_length() && line.bytes[offset] == 0x2e {
+                offset += 1;
+            }
+            if offset == 0 || offset >= line.byte_length() || line.bytes[offset] != 0x20 =>
+                return .Missing;
+            offset += 1;
+        }
+        let name = normalize(
+            tail(line, offset),
+            space,
+            object,
+            inputs,
+            prefix,
+            entered.is_empty(),
+            true,
+            main,
+            external_headers,
+            &files,
+            &external
+        )?;
+        if name.is_empty() => return .Missing;
+        entered.push(&&name);
+    }
+    var reader = DependencyPackages::new([]);
+    for path in reader.read(depfile) {
+        let name = normalize(
+            path,
+            space,
+            object,
+            inputs,
+            prefix,
+            false,
+            false,
+            main,
+            external_headers,
+            &files,
+            &external
+        )?;
+        if name.is_empty() => return .Missing;
+        dependencies.push(&&name);
+    }
+    if entered.is_empty() || !files.contains(local_name(object.source, space)) => return .Missing;
+    return .Found({
+        entered: &&entered,
+        dependencies: &&dependencies,
+        files: files.into_values(),
+        external: external.into_values()
+    });
+}
+
+private const fn eligible(
+    &reuse: GeneratedReuse,
+    file: String,
+    prefix: String,
+    macros: HashSet<String>,
+    sdk_header: bool
+) -> bool throw FileError {
+    let tag = if sdk_header { signature_key([file, prefix], ["external sdk header"]) }
+    else { signature_key([file, prefix], []) };
+    if tag.is_empty() => return false;
+    let existing = reuse.files.find(tag);
+    if existing != nullptr => return *existing;
+    let result = emitted(read_text(file)?, macros, sdk_header);
+    let value = result;
+    reuse.files.insert(&&tag, &&value);
+    return result;
+}
+
+// Collect the include trace and complete depfile from the successful real -c
+// before its role-local receipt compacts signed system headers.
+const fn capture_generated(
+    &reuse: GeneratedReuse,
+    object: ObjectFile,
+    root: str,
+    inputs: HashSet<String>,
+    trace: str,
+    external: GeneratedExternal
+) -> Lookup<GeneratedWitness> =>
+    scoped_witness(
+        &reuse,
+        object,
+        root,
+        inputs,
+        trace,
+        object.dependency_file,
+        false,
+        "",
+        external.headers
+    );
+
+const fn generated_witness(
+    &reuse: GeneratedReuse,
+    object: ObjectFile,
+    root: str,
+    inputs: HashSet<String>,
+    trace: str,
+    depfile: str,
+    consumer: bool,
+    main: str
+) -> Lookup<GeneratedWitness> =>
+    scoped_witness(&reuse, object, root, inputs, trace, depfile, consumer, main, []);
+
+private const fn scoped_witness(
+    &reuse: GeneratedReuse,
+    object: ObjectFile,
+    root: str,
+    inputs: HashSet<String>,
+    trace: str,
+    depfile: str,
+    consumer: bool,
+    main: str,
+    external: [String]
+) -> Lookup<GeneratedWitness> {
+    let prefix = prefix_inputs(&reuse, object.prefix);
+    if prefix == nullptr || prefix->macros.is_empty() => return .Missing;
+    try {
+        match evidence(object, root, inputs, *prefix, trace, depfile, consumer, main, external)? {
+            .Missing => return .Missing,
+            .Found(witness) => {
+                for name in witness.files {
+                    if !eligible(&reuse, join(root, name), object.prefix, prefix->macros, false)? =>
+                        return .Missing;
+                }
+                for path in witness.external {
+                    if !eligible(&reuse, path, object.prefix, prefix->macros, true)? =>
+                        return .Missing;
+                }
+                return .Found(witness);
+            },
+        }
+    } catch {
+        FileError(_) => { return .Missing; },
+    }
+}
+
+// Moving a closed main file retains its role's include arguments. Its old
+// and new parent directories must supply no quoted include of their own.
+const fn can_place_generated_main(
+    &reuse: GeneratedReuse,
+    object: ObjectFile,
+    destination: str,
+    sdk: str
+) -> bool {
+    let prefix = prefix_inputs(&reuse, object.prefix);
+    if prefix == nullptr || prefix->macros.is_empty() => return false;
+    try {
+        let text = read_text(object.source)?;
+        if !emitted(text, prefix->macros, false) => return false;
+        var cursor = LineCursor::new(text);
+        while {
+            var line: str = "";
+            match cursor.next() {
+                .Missing => break,
+                .Found(value) => { line = value; },
+            }
+            if !sdk.is_empty() && starts_with(line, "#include <carven/runtime/") {
+                let name = str::from_utf8_unchecked(line.bytes.slice(10, line.byte_length() - 1));
+                let header = canonical(join(sdk, name))?;
+                if !prefix->dependencies.contains(header) => return false;
+            }
+            if !starts_with(line, "#include \"") => continue;
+            let name = str::from_utf8_unchecked(line.bytes.slice(10, line.byte_length() - 1));
+            if starts_with(name, "/")
+                || contains(name, "..")
+                || link_status(join(parent(object.source), name))? != .Missing
+                || link_status(join(parent(destination), name))? != .Missing =>
+                return false;
+        }
+        return true;
+    } catch {
+        FileError(_) => { return false; },
+    }
+}
+
+const fn remember_generated(
+    &reuse: GeneratedReuse,
+    key: str,
+    object: ObjectFile,
+    root: str,
+    identity: str,
+    inputs: HashSet<String>,
+    witness: GeneratedWitness,
+    external: GeneratedExternal
+) {
+    if key.is_empty() || inputs.is_empty() || reuse.owners.contains(key) => return;
+    let version = generated_stamp(object);
+    if version.is_empty() => return;
+    let name: String = key;
+    reuse.owners.insert(
+        &&name,
+        {
+            object: object,
+            identity: identity,
+            root: root,
+            witness: witness,
+            external: if witness.external.is_empty() { GeneratedExternal {} } else {
+                {
+                    inputs: external.inputs,
+                    before: external.before,
+                    ...
+                }
+            },
+            stamp: version
+        }
+    );
+}
+
+private const fn current(&reuse: GeneratedReuse, owner: GeneratedOwner) -> bool {
+    var signatures = Signatures::new();
+    var dependencies: Vector<String> = [];
+    return generated_stamp(owner.object) == owner.stamp
+        && generated_external_current(&reuse, owner.object, owner.external)
+        && current_dependencies(owner.object, owner.identity, &signatures, &dependencies) != 0;
+}
+
+private const fn equal_file(
+    &reuse: GeneratedReuse,
+    first: String,
+    next: String
+) -> bool throw FileError {
+    let tag = signature_key([first, next], []);
+    if tag.is_empty() => return false;
+    let existing = reuse.files.find(tag);
+    if existing != nullptr => return *existing;
+    let equal = read_text(first)? == read_text(next)?;
+    let value = equal;
+    reuse.files.insert(&&tag, &&value);
+    return equal;
+}
+
+private const fn ticket(owner: GeneratedOwner, object: ObjectFile, root: str) -> String {
+    var paths: Vector<String> = [object.prefix];
+    for name in owner.witness.files {
+        paths.push(join(root, name));
+    }
+    return signature_key(paths, []);
+}
+
+const fn generated_candidate(
+    &reuse: GeneratedReuse,
+    key: str,
+    object: ObjectFile,
+    root: str,
+    inputs: HashSet<String>,
+    external: GeneratedExternal
+) -> (String, bool) {
+    let owner = reuse.owners.find(key);
+    if owner == nullptr || owner->object.path == object.path || !current(&reuse, *owner) =>
+        return ("", false);
+    for path in owner->witness.external {
+        if !external.headers.contains(path) => return ("", false);
+    }
+    let snapshot = ticket(*owner, object, root);
+    if snapshot.is_empty() => return ("", false);
+    try {
+        for name in owner->witness.files {
+            let local = join(root, name);
+            if (local != object.source && !inputs.contains(local))
+                || !equal_file(&reuse, join(owner->root, name), local)? =>
+                return ("", false);
+        }
+    } catch {
+        FileError(_) => { return ("", false); },
+    }
+    return (snapshot, !owner->witness.external.is_empty());
+}
+
+const fn same(left: [String], right: [String]) -> bool {
+    if left.length() != right.length() => return false;
+    for index in 0..left.length() {
+        if left[index] != right[index] => return false;
+    }
+    return true;
+}
+
+const fn complete_generated(
+    &reuse: GeneratedReuse,
+    key: str,
+    object: ObjectFile,
+    root: str,
+    inputs: HashSet<String>,
+    trace: str,
+    depfile: str,
+    snapshot: str,
+    external: GeneratedExternal
+) -> bool {
+    let owner = reuse.owners.find(key);
+    if owner == nullptr || snapshot.is_empty() || !current(&reuse, *owner) => return false;
+    let prefix = prefix_inputs(&reuse, object.prefix);
+    if prefix == nullptr || prefix->macros.is_empty() => return false;
+    try {
+        match evidence(object, root, inputs, *prefix, trace, depfile, true, "", external.headers)? {
+            .Missing => return false,
+            .Found(local) => {
+                if !same(owner->witness.entered, local.entered)
+                    || !same(owner->witness.dependencies, local.dependencies)
+                    || ticket(*owner, object, root) != snapshot
+                    || (!local.external.is_empty()
+                        && !generated_external_action_current(&reuse, object, external)) =>
+                    return false;
+                write_text(object.state_file, "")?;
+                copy_file_if_different(owner->object.path, object.path)?;
+                copy_file_if_different(depfile, object.dependency_file)?;
+                return current(&reuse, *owner)
+                    && ticket(*owner, object, root) == snapshot
+                    && (local.external.is_empty()
+                        || generated_external_current(&reuse, object, external));
+            },
+        }
+    } catch {
+        FileError(_) => { return false; },
+    }
+}

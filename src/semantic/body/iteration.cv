@@ -1,0 +1,307 @@
+import .branches using generic_selection;
+import .control using expression_dependencies;
+import .context using { BodyInput, BodyState, check_write_access, expanded_input, require_resolved }
+import .draft using attempt;
+import .expr using { component, construct_static_expression }
+import .scope using ElementSource;
+import .preparation using { iteration_path, loop_work }
+import evaluation.operation.integer using { compare, evaluate_binary }
+import evaluation.operation.text using character_at;
+import evaluation.value.storage using { ObjectID, value_length, value_row }
+import frontend.parsing.tree using { ExprID, ForForm }
+import semantic.constant.initialization using check_annotation;
+import semantic.constant.request using request_root;
+import semantic.program.inputs using read_value;
+import semantic.program.model using {
+    BindingStorage,
+    ConstructionRequest,
+    ExpansionStep,
+    StaticPurpose,
+    ValueID
+}
+import semantic.reflection.metadata using open_fields;
+import semantic.type.canonical using { BuiltinType, integer_info }
+import semantic.type.forms using TypeRef;
+import semantic.type.identity using require_bound;
+import semantic.type.query using {
+    ExpectedType,
+    body_type_model,
+    builtin_type,
+    integer,
+    is_builtin,
+    prove_same_type,
+    provided_type,
+    shape
+}
+import source.text using { CompileError, Span, compile_error }
+import std::collections using Lookup;
+import std::utf using UTF8Error;
+
+struct IterationHeader {
+    iterable: ValueID,
+    element: TypeRef,
+    expectation: ExpectedType,
+}
+
+private const fn range_source(input: BodyInput, source: ExprID) -> bool {
+    var id = source;
+    while {
+        match input.syntax.expressions[id.index].kind {
+            .Group(inner) => { id = inner; },
+            .Range(_, _, _) => return true,
+            _ => return false,
+        }
+    }
+}
+
+const fn check_iterable(
+    input: BodyInput,
+    form: ForForm,
+    span: Span,
+    &state: BodyState
+) -> Lookup<IterationHeader> throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    let needs_preparation = form.stage == .Static;
+    if needs_preparation && form.access == .Write =>
+        throw compile_error(span, "staged for expansion requires Read iteration");
+    let declared = check_annotation(input, form.value_type, &state)?;
+    var expected = ExpectedType::Infer;
+    match declared {
+        .Type(type) if integer(model, type) && range_source(input, form.iterable) => {
+            expected = .Type(provided_type(model, .Range, [.Type(type)])?);
+        },
+        _ => {},
+    }
+    let source = if needs_preparation {
+        attempt(input, form.iterable, &state, expected, construct_static_expression)?
+    } else {
+        component(input, form.iterable, &state, expected)?
+    };
+    var iterable = ValueID {};
+    match source {
+        .Found(value) => { iterable = value; },
+        .Missing(_) => return .Missing,
+    }
+    require_resolved(&state, iterable, span);
+
+    let source_type = state.output.expressions[iterable.index].value_type;
+    let source_kind = shape(model, source_type);
+    if form.access == .Write {
+        match source_kind {
+            .Array(_, _) | .Vector(_) =>
+                check_write_access(state, iterable, span)?,
+            _ => throw compile_error(span, "Write iteration requires an array or Vector"),
+        }
+    }
+    let element = match source_kind {
+        .Range(value) | .Array(value, _) | .Vector(value) | .Slice(value) => value,
+        .Builtin(.StrCharsView) => builtin_type(model, .Char),
+        _ => throw compile_error(
+            span,
+            "for requires a range, array, Vector, slice, or character view"
+        ),
+    };
+    match declared {
+        .Type(type) => match prove_same_type(model, type, element) {
+            .No => throw compile_error(
+                span,
+                "for binding annotation differs from its element type"
+            ),
+            .Pending => {
+                if is_builtin(model, source_type, .StrCharsView) => throw compile_error(
+                    span,
+                    "for binding annotation must prove the character element type"
+                );
+                let expected = match source_kind {
+                    .Range(_) => provided_type(model, .Range, [.Type(type)])?,
+                    .Array(_, extent) => require_bound(
+                        input.catalog.type_forms,
+                        .Array(type, extent)
+                    )?,
+                    .Vector(_) => provided_type(model, .Vector, [.Type(type)])?,
+                    .Slice(_) => require_bound(input.catalog.type_forms, .Slice(type))?,
+                    _ => {
+                        assert(false, "a loop iterable retains its sequence shape");
+                    },
+                };
+                state.output.constraints.push({
+                    site: .Expression(iterable),
+                    expected: expected,
+                    span: span,
+                    inherited: false,
+                });
+            },
+            .Yes => {},
+        },
+        .Infer => {},
+    }
+
+    return .Found({
+        iterable: iterable,
+        element: element,
+        expectation: expected
+    });
+}
+
+enum IterationSource {
+    Elements(ElementSource),
+    Range(BuiltinType, u64),
+    Text(ObjectID),
+}
+
+struct Expansion {
+    source: IterationSource,
+    // Text advances by encoded bytes. Other sources advance by element.
+    limit: usize,
+    storage: BindingStorage,
+}
+
+const fn expansion(
+    input: BodyInput,
+    header: IterationHeader,
+    source: ExprID,
+    span: Span,
+    &state: BodyState
+) -> Lookup<Expansion> throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    if state.construction == .CheckOnly
+        || state.demand == .Checking
+        || state.demand == .Incomplete
+        || state.waiting_local =>
+        return .Missing;
+    match open_fields(input, state, header.iterable) {
+        .Found(view) => return .Found({
+            source: .Elements(.Position(view.index_slot)),
+            limit: view.count,
+            storage: .Runtime
+        }),
+        .Missing => {},
+    }
+    // Even a concrete range may come from an open call or metadata query.
+    if generic_selection(input)
+        && expression_dependencies(input, state, [header.iterable]).has_parameters() =>
+        return .Missing;
+    let purpose: StaticPurpose = match input.environment {
+        .Module => .TypeDependency,
+        _ => input.purpose,
+    };
+    let root = request_root(
+        input,
+        {
+            expression: source,
+            expected: header.expectation
+        },
+        purpose,
+        &state
+    )?;
+    let object = match read_value(input.values, root, purpose, .Require) {
+        .Found(value) => value,
+        _ => throw ConstructionRequest::StaticBinding(input.module, span, []),
+    };
+    let storage = BindingStorage::Constant({
+        root: root,
+        projection: []
+    });
+    match value_row(input.values.objects, object.index)[0].kind {
+        .Range(first, last, inclusive) => {
+            let info = match shape(model, header.element) {
+                .Builtin(k) => integer_info(k),
+                _ => throw ConstructionRequest::StaticBinding(input.module, span, []),
+            };
+            let start = match value_row(input.values.objects, first.index)[0].kind {
+                .Integer(bits) => bits,
+                _ => throw compile_error(span, "expected integer range"),
+            };
+            let end = match value_row(input.values.objects, last.index)[0].kind {
+                .Integer(bits) => bits,
+                _ => throw compile_error(span, "expected integer range"),
+            };
+            var count = 0usize;
+            if compare(.LessEqual, info, start, end) {
+                let distance = evaluate_binary(.Subtract, info, end, start, span)?;
+                count = distance as usize;
+                if count as u64 != distance =>
+                    throw compile_error(span, "range exceeds the target size");
+                if inclusive {
+                    if count == ~0usize =>
+                        throw compile_error(span, "range exceeds the target size");
+                    count += 1;
+                }
+            }
+            return .Found({
+                source: .Range(info.kind, start),
+                limit: count,
+                storage: storage
+            });
+        },
+        .Text(_) | .TextView(_) => return .Found({
+            source: .Text(object),
+            limit: value_length(input.values.objects, object),
+            storage: storage
+        }),
+        .Elements(_) | .Slice(_) | .Vector(_) | .EmptySlice => return .Found({
+            source: .Elements(.Frozen),
+            limit: value_length(input.values.objects, object),
+            storage: storage
+        }),
+        _ => throw compile_error(span, "this static source requires sequential iteration"),
+    }
+}
+
+// The expansion path identifies the occurrence. Only the checked source
+// determines the selected binding, including the start of a nonzero range.
+struct IterationCursor {
+    path: Vector<ExpansionStep>,
+    offset: usize,
+}
+
+const fn iteration_cursor(input: BodyInput, site: ExprID) -> IterationCursor => {
+    path: iteration_path(
+        input.expansion,
+        {
+            site: site,
+            ordinal: 0
+        }
+    ),
+    offset: 0
+};
+
+const fn enter_step(
+    input: BodyInput,
+    &state: BodyState,
+    local: usize,
+    source: IterationSource,
+    &cursor: IterationCursor,
+    ordinal: usize,
+    units: usize,
+    span: Span
+) throw ConstructionRequest + CompileError {
+    cursor.path.last().ordinal = ordinal;
+    loop_work(expanded_input(input, cursor.path), state.locals[local].id, units)?;
+    match source {
+        .Text(object) => {
+            let step = try {
+                character_at(input.values.objects, object, cursor.offset)?
+            } catch {
+                UTF8Error(_) => throw compile_error(
+                    span,
+                    "character iteration requires valid UTF-8"
+                ),
+            };
+            state.locals[local].source = .ExpandedCharacter(step.0);
+            cursor.offset += step.1;
+            return;
+        },
+        .Range(info, start) => {
+            state.locals[local].source = .ExpandedInteger(
+                evaluate_binary(.Add, integer_info(info), start, ordinal as u64, span)?
+            );
+        },
+        .Elements(source) => {
+            for i in local..state.locals.length() {
+                state.locals[i].source = .ExpandedElement(source, ordinal);
+            }
+        },
+    }
+    cursor.offset += 1;
+}

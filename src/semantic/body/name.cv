@@ -1,0 +1,989 @@
+import .builtin using output_reference;
+import .closure using { capture_index, capture_value }
+import .context using {
+    BodyInput,
+    BodyState,
+    ValueFact,
+    append_value,
+    local_id_index,
+    local_index,
+    local_stage,
+    observe_source_member,
+    require_type_dependency_binding,
+}
+import .expr using source_builtin;
+import .conversion using explicit_type;
+import .reference using named_reference;
+import .scope using {
+    EnclosingScope,
+    Local,
+    LocalParameter,
+    PendingLocal,
+    awaits_value,
+    enclosing_index,
+    local_spelling
+}
+import evaluation.value.storage using value_row;
+import frontend.parsing.tree using { ExprID, GenericParameterKind, SourcePath, SyntaxArgument }
+import semantic.constant.initialization using check_annotation;
+import semantic.constant.request using require_dependency_root;
+import semantic.failure.graph using { require_failures, type_failures, union_failures }
+import semantic.program.catalog using { ImportBinding, require_callable }
+import semantic.program.inputs using { read_value, read_root_type }
+import semantic.program.model using {
+    CheckedOptionalValue,
+    ConstructionRequest,
+    DeclID,
+    StaticReference,
+    StaticRootID,
+    ValueID,
+}
+import semantic.program.resolution using { lookup, lookup_operation }
+import semantic.reflection.metadata using projection_type;
+import semantic.type.canonical using TypeID;
+import semantic.type.codes using require_enum_codes;
+import semantic.type.enumeration using { payload_count, selected_case }
+import semantic.type.formation using { check_type_arguments, check_refined, prepare_failures }
+import semantic.type.forms using { ArgumentRef, FailureRef, TypeRef }
+import semantic.type.graph using RecipeWalk;
+import semantic.type.identity using require_application;
+import semantic.type.proof using require_failure_payload;
+import semantic.type.query using {
+    ExpectedType,
+    query_model,
+    body_type_model,
+    callable_shape,
+    field_type,
+    record_definition,
+    shape
+}
+import source.spelling using closest_spelling;
+import source.text using { CompileError, Span, position, trailing_name_span, compile_error }
+import std::collections using { HashSet, Lookup }
+
+const fn metadata_subject(
+    input: BodyInput,
+    parameters: [SyntaxArgument],
+    count: usize,
+    span: Span,
+    &state: BodyState
+) -> TypeRef throw CompileError + ConstructionRequest {
+    if parameters.length() != 1 || count > 2 => throw compile_error(
+        span,
+        "meta<T> requires one type argument and at most two static indices"
+    );
+    let selected = source_arguments(input, parameters, span, &state)?;
+    return match selected[0] {
+        .Type(type) => type,
+        .Failures(_) => throw compile_error(span, "meta<T>() requires an ordinary type"),
+    };
+}
+
+private const fn projection_argument(
+    input: BodyInput,
+    id: ExprID,
+    &state: BodyState
+) -> TypeRef throw CompileError + ConstructionRequest {
+    let site = input.syntax.expressions[id.index].span;
+    let reason = "a type projection requires meta<T>(index) or meta<E>(case, payload)";
+    match input.syntax.expressions[id.index].kind {
+        .Call(callee, args) => {
+            match input.syntax.expressions[callee.index].kind {
+                .Path(path) if !path.global && path.parts.length() == 1 => {
+                    let part = path.parts[0];
+                    if local_name(input, state, part.name) => throw compile_error(site, reason);
+                    let owner = lookup(input.catalog, input.module, part.name, part.span)?;
+                    if owner.index == input.catalog.declarations.length() =>
+                        throw compile_error(part.span, reason);
+                    match input.catalog.declarations[owner.index].kind {
+                        .Meta => {},
+                        _ => throw compile_error(part.span, reason),
+                    }
+                    let subject = metadata_subject(
+                        input,
+                        part.arguments,
+                        args.length(),
+                        site,
+                        &state
+                    )?;
+                    if args.is_empty() => throw compile_error(
+                        {
+                            start: site.end - 1,
+                            end: site.end
+                        },
+                        "expected a static index in a type projection"
+                    );
+                    return projection_type(input, subject, args, site, &state)?;
+                },
+                _ => throw compile_error(site, reason),
+            }
+        },
+        _ => throw compile_error(site, reason),
+    }
+}
+
+const fn source_arguments(
+    input: BodyInput,
+    arguments: [SyntaxArgument],
+    span: Span,
+    &state: BodyState
+) -> Vector<ArgumentRef> throw CompileError + ConstructionRequest {
+    var result: Vector<ArgumentRef> = [];
+    for argument in arguments {
+        match argument {
+            .Projection(id) => result.push(.Type(projection_argument(input, id, &state)?)),
+            .Type(type) => result.push(
+                .Type(explicit_type(check_annotation(input, .Explicit(type), &state)?, span)?)
+            ),
+            .Failures(clause) => {
+                var failures: Vector<FailureRef> = [];
+                match clause {
+                    .Inferred => throw compile_error(
+                        span,
+                        "a generic failure argument must be explicit"
+                    ),
+                    .Explicit(members) => {
+                        for member in members {
+                            input.catalog.inputs.read(
+                                .TypeSyntax(input.module, member, .Source),
+                                .Require
+                            );
+                            match input.catalog.scopes[input.module].type_expressions[
+                                member.index
+                            ] {
+                                .FailureParameter(parameter) => failures.push(
+                                    prepare_failures(
+                                        input,
+                                        require_failures(
+                                            input.catalog.type_forms,
+                                            {
+                                                terms: [
+                                                    {
+                                                        atom: .Parameter(parameter),
+                                                        ...
+                                                    }
+                                                ]
+                                            }
+                                        )?,
+                                        .Missing,
+                                        &state
+                                    )?
+                                ),
+                                .Bound(_) => {
+                                    let value = explicit_type(
+                                        check_annotation(input, .Explicit(member), &state)?,
+                                        span
+                                    )?;
+                                    require_failure_payload(body_type_model(input), value, span)?;
+                                    failures.push(type_failures(input.catalog.type_forms, value)?);
+                                },
+                                .Unbound | .RecordQualifier(_) => assert(
+                                    false,
+                                    "generic arguments are bound before construction"
+                                ),
+                            }
+                        }
+                    },
+                }
+                result.push(.Failures(union_failures(input.catalog.type_forms, failures)?));
+            },
+        }
+    }
+    return result;
+}
+
+const fn local_name(input: BodyInput, state: BodyState, name: str) -> bool {
+    if local_index(state, name) != state.locals.length() => return true;
+    for item in state.unresolved {
+        if item.name == name => return true;
+    }
+    if capture_index(state, name) != state.captures.length() => return true;
+    return enclosing_index(input.enclosing, name) != input.enclosing.locals.length();
+}
+
+const fn spelling_error(span: Span, kind: str, name: str, candidates: [String]) -> CompileError {
+    let suggestion = closest_spelling(name, candidates);
+    return CompileError {
+        span: span,
+        message: f"unknown {kind} '{name}'",
+        help: if suggestion.is_empty() { String {} } else { f"did you mean '{suggestion}'?" },
+        ...
+    };
+}
+
+private const fn value_candidates(
+    input: BodyInput,
+    scope: EnclosingScope,
+    enclosing: bool,
+    &seen: HashSet<String>,
+    &candidates: Vector<String>
+) {
+    var index = scope.locals.length();
+    while index != 0 {
+        index -= 1;
+        let local = scope.locals[index];
+        let binding = scope.bindings[local.id];
+        let name = local_spelling(scope, index);
+        let key: String = name;
+        if !seen.insert(&&key) || binding.origin == .Child => continue;
+        if input.purpose == .TypeDependency
+            && local.stage == .Static
+            && local.parameter != LocalParameter::None =>
+            continue;
+        if enclosing {
+            let captured = match binding.storage {
+                .Constant(_) => true,
+                .Runtime =>
+                    input.purpose == .TypeDependency
+                    && match local.source {
+                        .Constant(_) => true,
+                        _ => false,
+                    },
+            };
+            if !captured => continue;
+        } else if local_stage(input) == .Static && local.stage == .Runtime => continue;
+        candidates.push(name);
+    }
+}
+
+private const fn reject_value_name(
+    input: BodyInput,
+    state: BodyState,
+    span: Span,
+    name: str
+) throw CompileError {
+    var seen = HashSet<String>::new();
+    var candidates: Vector<String> = [];
+    value_candidates(
+        input,
+        {
+            bindings: state.output.bindings,
+            pending: state.unresolved,
+            locals: state.locals
+        },
+        false,
+        &seen,
+        &candidates
+    );
+    value_candidates(input, input.enclosing, true, &seen, &candidates);
+    throw spelling_error(span, "value name", name, candidates);
+}
+
+private const fn callable_candidate(
+    input: BodyInput,
+    state: BodyState,
+    span: Span,
+    name: String,
+    declaration: DeclID,
+    &candidates: Vector<String>
+) {
+    match input.catalog.declarations[declaration.index].kind {
+        .Function(_) | .Print(_) => {},
+        _ => return,
+    }
+    if local_name(input, state, name) => return;
+    try {
+        let selected = lookup(input.catalog, input.module, name, span)?;
+        if selected.index == declaration.index => candidates.push(name);
+    } catch {
+        CompileError(_) => {},
+    }
+}
+
+const fn reject_function_name(
+    input: BodyInput,
+    state: BodyState,
+    span: Span,
+    name: str
+) throw CompileError {
+    let scope = input.catalog.scopes[input.module];
+    var candidates: Vector<String> = [];
+    for entry in scope.explicit_names.entries() {
+        match entry.value.state {
+            .Resolved(declaration) => callable_candidate(
+                input,
+                state,
+                span,
+                entry.key,
+                declaration,
+                &candidates
+            ),
+            ImportBinding::Unavailable => {},
+        }
+    }
+    for entry in scope.declarations.entries() {
+        callable_candidate(input, state, span, entry.key, entry.value, &candidates);
+    }
+    if scope.wildcards_complete {
+        for entry in scope.wildcard_names.entries() {
+            if !entry.value.ambiguous =>
+                callable_candidate(input, state, span, entry.key, entry.value.symbol, &candidates);
+        }
+    }
+    for declaration in input.catalog.defaults {
+        let candidate = input.catalog.declarations[declaration.index].name;
+        callable_candidate(input, state, span, candidate, declaration, &candidates);
+    }
+    throw spelling_error(span, "function name", name, candidates);
+}
+
+const fn associated_owner(
+    input: BodyInput,
+    path: SourcePath,
+    span: Span,
+    &state: BodyState
+) -> TypeRef throw CompileError + ConstructionRequest {
+    if path.global || path.parts.length() != 2 =>
+        throw compile_error(span, "a Carven associated name requires one type owner");
+    let definition = lookup(input.catalog, input.module, path.parts[0].name, span)?;
+    if definition.index == input.catalog.declarations.length() =>
+        throw compile_error(span, "unknown type name");
+    return match input.catalog.declarations[definition.index].kind {
+        .Type(type) => {
+            if !path.parts[0].arguments.is_empty() =>
+                throw compile_error(span, "this type does not accept arguments");
+            .Concrete(type)
+        },
+        .Nominal(_) | .Vector | .Range | .Operation => {
+            let arguments = source_arguments(input, path.parts[0].arguments, span, &state)?;
+            var kinds: Vector<GenericParameterKind> = [];
+            for argument in arguments {
+                kinds.push(
+                    match argument {
+                        .Type(_) => .Type,
+                        .Failures(_) => .Failures
+                    }
+                );
+            }
+            check_type_arguments(input.catalog, definition, kinds, span)?;
+            let receiver = TypeRef::Bound(
+                require_application(input.catalog.type_forms, definition, arguments)?
+            );
+            check_refined(input, receiver, span, &state)?;
+            receiver
+        },
+        _ => throw compile_error(span, "the selected declaration is not a type"),
+    };
+}
+
+private const fn module_constant(
+    input: BodyInput,
+    root:StaticRootID,
+    type:TypeID,
+    span:Span,
+    &state:BodyState
+) -> ValueID throw ConstructionRequest {
+    match input.catalog.types[type.index].kind {
+        .Callable(_) => {},
+        _ => return constant_value(root, .Concrete(type), span, &state),
+    }
+    let object = match read_value(input.values, root, .TypeDependency, .Require) {
+        .Missing => throw .Value({
+            source: .Registered(input.catalog.roots.sources[root.index].key),
+            purpose: .TypeDependency,
+        }),
+        .Found(value) => value,
+    };
+    return match value_row(input.values.objects, object.index)[0].kind {
+        .Callable(.Function(target)) => append_value(
+            &state,
+            .FunctionValue(target),
+            .Concrete(type),
+            span,
+            {}
+        ),
+        _ => constant_value(root, .Concrete(type), span, &state),
+    };
+}
+
+private const fn constant_value(
+    root: StaticRootID,
+    value_type: TypeRef,
+    span: Span,
+    &state: BodyState
+) -> ValueID =>
+    append_value(
+        &state,
+        .Constant({
+            root: root,
+            ...
+        }),
+        value_type,
+        span,
+        ValueFact {
+            has_place: true,
+            ...
+        }
+    );
+
+// A projected constant is one reference into its canonical frozen root.
+private const fn constant_reference(
+    input: BodyInput,
+    reference: StaticReference,
+    span: Span,
+    &state: BodyState
+) -> ValueID {
+    let model = body_type_model(input);
+    let root_type = match read_root_type(input.catalog, reference.root) {
+        .Resolved(value_type) => TypeRef::Concrete(value_type),
+        _ => {
+            assert(false, "constant bindings refer to typed roots");
+        },
+    };
+    var value_type = root_type;
+    for field in reference.projection {
+        value_type = field_type(model, value_type, field);
+    }
+    return append_value(
+        &state,
+        .Constant(reference),
+        value_type,
+        span,
+        {
+            has_place: true,
+            ...
+        }
+    );
+}
+
+private const fn projected_constant(
+    input: BodyInput,
+    local: Local,
+    reference: StaticReference,
+    span: Span,
+    &state: BodyState
+) -> ValueID {
+    match local.source {
+        .ExpandedCharacter(c) => return append_value(
+            &state,
+            .Character(c),
+            local.value_type,
+            span,
+            {}
+        ),
+        .ExpandedInteger(bits) => return append_value(
+            &state,
+            .Integer(bits),
+            local.value_type,
+            span,
+            {}
+        ),
+        .ExpandedElement(.Frozen,n) => {
+            // Destructuring is relative to the selected element, not to
+            // the sequence root. Apply the checked binding path after indexing.
+            let source = constant_reference(
+                input,
+                {
+                    root:reference.root,
+                    ...
+                },
+                span,
+                &state
+            );
+            let model = body_type_model(input);
+            var type = match shape(model, state.output.expressions[source.index].value_type) {
+                .Slice(t) | .Array(t,_) | .Vector(t) => t,
+                _ => assert(false, "a selected element has an indexable source"),
+            };
+            let id = append_value(
+                &state,
+                .Integer(n as u64),
+                source_builtin(input.catalog, .Usize),
+                span,
+                {}
+            );
+            var result = append_value(
+                &state,
+                .Index(source, .At(id)),
+                type,
+                span,
+                {
+                    has_place:true,
+                    ...
+                }
+            );
+            for i in reference.projection {
+                type = field_type(model, type, i);
+                result = append_value(
+                    &state,
+                    .Field(result, i),
+                    type,
+                    span,
+                    {
+                        has_place:true,
+                        ...
+                    }
+                );
+            }
+            return result;
+        },
+        .Projection(projection) => {
+            var selected = reference;
+            selected.projection.append(projection.fields);
+            return constant_reference(input, selected, span, &state);
+        },
+        _ => return constant_reference(input, reference, span, &state),
+    }
+}
+
+private const fn local_value(
+    input: BodyInput,
+    local: Local,
+    span: Span,
+    &state: BodyState
+) -> ValueID {
+    var type = state.output.bindings[local.id].value_type;
+    let fact = ValueFact {
+        has_place: true,
+        writable: local.mutable,
+        ...
+    };
+    var value = append_value(&state, .Local(local.id), type, span, fact);
+    match local.source {
+        .Projection(projection) => {
+            for index in projection.fields {
+                type = field_type(body_type_model(input), type, index);
+                value = append_value(&state, .Field(value, index), type, span, fact);
+            }
+        },
+        _ => {},
+    }
+    return value;
+}
+
+private const fn constant_dependency(
+    input: BodyInput,
+    local: Local,
+    enclosing: EnclosingScope,
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let source = match local.source {
+        .Constant(value) => value,
+        _ => {
+            assert(false, "a local constant retains its source initializer");
+        },
+    };
+    let root = require_dependency_root(
+        input,
+        {
+            expression: source.expression,
+            expected: .Type(source.whole_type)
+        },
+        enclosing,
+    )?;
+    return constant_reference(
+        input,
+        {
+            root: root,
+            projection: source.projection
+        },
+        span,
+        &state
+    );
+}
+
+private const fn constant_group_start(scope: EnclosingScope, selected: usize) -> usize {
+    let expression = match scope.locals[selected].source {
+        .Constant(source) => source.expression,
+        _ => {
+            assert(false, "a constant group has a source initializer");
+        },
+    };
+    var first = selected;
+    while first != 0 {
+        let same = match scope.locals[first - 1].source {
+            .Constant(source) => source.expression.index == expression.index,
+            _ => false,
+        };
+        if !same => break;
+        first -= 1;
+    }
+    return first;
+}
+
+// Follow immutable aliases only when a static use needs the identity.
+private const fn static_target(state: BodyState, local: usize) -> CheckedOptionalValue {
+    var selected = local;
+    while selected < state.locals.length() {
+        match state.locals[selected].source {
+            .Initializer(value) => { match state.output.expressions[value.index].kind {
+                    .FunctionValue(.Source(_)) => return .Present(value),
+                    .Local(previous) => {
+                        selected = local_id_index(state, previous);
+                        if selected == state.locals.length() => break;
+                        if state.locals[selected].stage == .Static {
+                            if state.locals[selected].parameter != .None => return .Present(value);
+                            break;
+                        }
+                    },
+                    _ => break,
+                } },
+            _ => break,
+        }
+    }
+    return .Absent;
+}
+
+private const fn require_available(
+    input: BodyInput,
+    pending: [PendingLocal],
+    name: str,
+    found: usize,
+    count: usize,
+    span: Span
+) throw ConstructionRequest {
+    for item in pending {
+        if found != count && found >= item.before => continue;
+        if item.name == name => throw .StaticBinding(input.module, span, []);
+    }
+}
+
+// A partially known record may supply one field without constructing the rest.
+struct KnownRecord {
+    type: TypeRef,
+    slot: usize,
+    value: usize,
+}
+
+const fn known_record(
+    input: BodyInput,
+    state: BodyState,
+    name: str,
+    span: Span
+) -> Lookup<KnownRecord> throw ConstructionRequest {
+    let index = local_index(state, name);
+    require_available(input, state.unresolved, name, index, state.locals.length(), span)?;
+    if index < state.locals.length() => return projection(state.locals[index]);
+    let outer = enclosing_index(input.enclosing, name);
+    let count = input.enclosing.locals.length();
+    require_available(input, input.enclosing.pending, name, outer, count, span)?;
+    if outer == count => return .Missing;
+    return projection(input.enclosing.locals[outer]);
+}
+
+const fn projection(local: Local) -> Lookup<KnownRecord> =>
+    match local.source {
+        .ExpandedElement(.Position(slot),value) => .Found({
+            type: local.value_type,
+            slot: slot,
+            value: value
+        }),
+        _ => .Missing,
+    };
+
+const fn named_value(
+    input: BodyInput,
+    site: ExprID,
+    name: String,
+    span: Span,
+    expected: ExpectedType,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let local = local_index(state, name);
+    if !state.unresolved.is_empty() =>
+        require_available(input, state.unresolved, name, local, state.locals.length(), span)?;
+    if !state.conditional.is_empty()
+        && local != state.locals.length()
+        && RecipeWalk::depends_on(
+            input.catalog.type_forms,
+            state.locals[local].value_type,
+            state.conditional
+        ) =>
+        throw ConstructionRequest::StaticBinding(input.module, span, []);
+    if local == state.locals.length() {
+        let capture = capture_index(state, name);
+        if capture != state.captures.length() {
+            if local_stage(input) == .Static =>
+                throw compile_error(span, "a static initializer cannot use a lambda capture");
+            state.captures[capture].used = true;
+            return capture_value(input, state.captures[capture], span, &state);
+        }
+    }
+    if local != state.locals.length()
+        && local_stage(input) == .Static
+        && state.locals[local].stage == .Runtime
+    {
+        let binding = state.locals[local];
+        match callable_shape(body_type_model(input), binding.value_type)? {
+            .Found(_) => {
+                match static_target(state, local) {
+                    .Present(id) => {
+                        let kind = state.output.expressions[id.index].kind;
+                        return append_value(&state, kind, binding.value_type, span, {});
+                    },
+                    _ => {},
+                }
+                throw compile_error(
+                    span,
+                    "a static function argument requires a bound source function known before runtime"
+                );
+            },
+            _ => {},
+        }
+    }
+    // A selector cannot read a slot owned by the enclosing execution.
+    // A checked constant can share the original freeze and its occurrence.
+    if local < state.static_boundary
+        && local < state.locals.length()
+        && state.locals[local].stage == .Static
+    {
+        let selected = state.locals[local];
+        let binding_id = selected.id;
+        match selected.source {
+            .Constant(item) => { match item.checked {
+                    .Present(id) => return id,
+                    _ => {},
+                } },
+            _ => {},
+        }
+        match (state.output.bindings[binding_id].origin, selected.source) {
+            (.Local(_), _) | (.Selection(_), .None) =>
+                throw compile_error(span, "static selection requires a constant input"),
+            _ => {},
+        }
+    }
+    return if local != state.locals.length() {
+        // An ordinal alone cannot be used as the complete descriptor.
+        if !state.probing { match state.locals[local].source {
+                .ExpandedElement(.Position(_),_) => throw ConstructionRequest::StaticBinding(
+                    input.module,
+                    span,
+                    []
+                ),
+                _ => {},
+            }}
+        require_type_dependency_binding(input, state.locals[local], span)?;
+        let binding_id = state.locals[local].id;
+        match state.output.bindings[binding_id].origin {
+            .Child => throw CompileError {
+                code: .InvalidChildUse,
+                span: span,
+                message: "a lexical child may only be awaited, waited, cancelled, or closed",
+                ...
+            },
+            _ => {},
+        }
+        let selected = state.locals[local];
+        if local_stage(input) == .Static && selected.stage == .Runtime => throw compile_error(
+            span,
+            "a static initializer cannot capture an enclosing runtime binding"
+        );
+        match state.output.bindings[binding_id].storage {
+            .Runtime => local_value(input, selected, span, &state),
+            .Constant(reference) => {
+                let direct = match state.output.bindings[binding_id].origin {
+                    .Parameter(_) if local_stage(input) == .Runtime => match callable_shape(
+                        body_type_model(input),
+                        selected.value_type
+                    )? {
+                        .Found(_) => true,
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if direct { local_value(input, selected, span, &state) }
+                else { projected_constant(input, selected, reference, span, &state) }
+            },
+        }
+    } else {
+        let enclosing = enclosing_index(input.enclosing, name);
+        if !input.enclosing.pending.is_empty() => require_available(
+            input,
+            input.enclosing.pending,
+            name,
+            enclosing,
+            input.enclosing.locals.length(),
+            span
+        )?;
+        let captured = enclosing != input.enclosing.locals.length();
+        if captured {
+
+            let binding_id = input.enclosing.locals[enclosing].id;
+            match input.enclosing.bindings[binding_id].storage {
+                .Constant(reference) => projected_constant(
+                    input,
+                    input.enclosing.locals[enclosing],
+                    reference,
+                    span,
+                    &state
+                ),
+                .Runtime if !state.closure_body
+                    && awaits_value(
+                        input.enclosing.locals[enclosing],
+                        input.enclosing.bindings[binding_id]
+                    ) => {
+                    let binding = input.enclosing.bindings[binding_id];
+                    match (binding.origin, input.enclosing.locals[enclosing].source) {
+                        // Within the checked projection probe a captured element
+                        // has the same source as an immediate local. The probe
+                        // restores both tables before a value can escape.
+                        (_, .ExpandedElement(.Position(_), _)) if state.probing => {
+                            var selected = input.enclosing.locals[enclosing];
+                            selected.id = state.output.bindings.length();
+                            state.output.bindings.push(binding);
+                            state.locals.push(selected);
+                            local_value(input, selected, span, &state)
+                        },
+                        (.Parameter(_), _) if input.purpose == .TypeDependency => {
+                            var selected = input.enclosing.locals[enclosing];
+                            selected.id = state.output.bindings.length();
+                            state.output.bindings.push(binding);
+                            state.demand = .Incomplete;
+                            local_value(input, selected, span, &state)
+                        },
+                        _ => throw ConstructionRequest::StaticBinding(
+                            input.module,
+                            binding.span,
+                            []
+                        ),
+                    }
+                },
+                .Runtime => {
+                    let dependency = (input.purpose == .TypeDependency || state.closure_body)
+                        && match input.enclosing.locals[enclosing].source {
+                            .Constant(_) => true,
+                            _ => false,
+                        };
+                    if dependency {
+                        let first = constant_group_start(input.enclosing, enclosing);
+                        constant_dependency(
+                            input,
+                            input.enclosing.locals[enclosing],
+                            {
+                                bindings: input.enclosing.bindings,
+                                pending: input.enclosing.pending,
+                                locals: input.enclosing.locals.slice(0, first)
+                            },
+                            span,
+                            &state
+                        )?
+                    } else {
+                        match input.enclosing.bindings[binding_id].origin {
+                            .Parameter(_) if input.purpose == .TypeDependency
+                                && !state.closure_body => {
+                                let at = position(
+                                    input.syntax.bytes,
+                                    input.enclosing.bindings[binding_id].span.start as usize
+                                );
+                                throw CompileError {
+                                    span: span,
+                                    message: f"type dependency requires a static value, but '{name}' is a runtime parameter",
+                                    help: f"parameter '{name}' is declared at {at.line}:{at.column}",
+                                    ...
+                                };
+                            },
+                            _ => {},
+                        }
+                        throw compile_error(
+                            span,
+                            if state.closure_body {
+                                "an enclosing runtime binding requires an explicit lambda capture"
+                            } else {
+                                "a static initializer cannot capture an enclosing runtime binding"
+                            }
+                        );
+                        ValueID {}
+                    }
+                },
+            }
+        } else {
+            let selected = lookup(input.catalog, input.module, name, span)?;
+            if selected.index == input.catalog.declarations.length() =>
+                reject_value_name(input, state, span, name)?;
+            match input.catalog.declarations[selected.index].kind {
+                .Function(callable) => named_reference(input, callable, expected, span, &state)?,
+                .Constant(root) => match read_root_type(input.catalog, root) {
+                    .Resolved(value_type) => module_constant(
+                        input,
+                        root,
+                        value_type,
+                        span,
+                        &state
+                    )?,
+                    .Unresolved | .Resolving => {
+                        let annotation = match state.query {
+                            .Requested(.Completion(_, types), _)
+                                | .Recording(.Completion(_, types), _, _) if types != nullptr =>
+                                types->find(root.index),
+                            _ => nullptr,
+                        };
+                        if annotation == nullptr => throw ConstructionRequest::RootType(root);
+                        module_constant(input, root, *annotation, span, &state)?
+                    },
+                },
+                .Async(_) => throw CompileError {
+                    code: .DirectCallRequired,
+                    span: span,
+                    message: "async builtins require a direct call",
+                    ...
+                },
+                .Print(mode) => output_reference(
+                    input,
+                    site,
+                    .Print(mode),
+                    expected,
+                    span,
+                    &state
+                )?,
+                .Report(kind) => output_reference(
+                    input,
+                    site,
+                    .Report(kind),
+                    expected,
+                    span,
+                    &state
+                )?,
+                _ => throw compile_error(span, "the selected declaration is not a value"),
+            }
+        }
+    };
+}
+
+const fn associated_value(
+    input: BodyInput,
+    value_type: TypeRef,
+    name: str,
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    var case_index = 0usize;
+    match shape(model, value_type) {
+        .Enum(owner) => {
+            require_enum_codes(input.catalog, value_type, input.module, span)?;
+            case_index = selected_case(model, value_type, name, span)?;
+            if payload_count(query_model(model), value_type, case_index) != 0 =>
+                throw compile_error(span, "a payload enum case requires constructor arguments");
+            observe_source_member(
+                &state,
+                trailing_name_span(span, name),
+                .EnumCase(owner, case_index)
+            )?;
+        },
+        .Record(_, _, _) => {
+            let operation = lookup_operation(
+                input.catalog,
+                input.module,
+                input.lexical,
+                .Associated(record_definition(model, value_type)),
+                name,
+                span
+            )?;
+            if operation.index == input.catalog.declarations.length() =>
+                throw compile_error(span, "this type has no associated operation with that name");
+            let selected = require_callable(
+                input.catalog,
+                {
+                    definition: operation,
+                    owner: .Type(value_type),
+                    arguments: [],
+                },
+                .Identity
+            )?;
+            return named_reference(input, selected, .Infer, span, &state)?;
+        },
+        _ => throw compile_error(span, "an associated function requires a call"),
+    }
+    return append_value(&state, .EnumCase(case_index, []), value_type, span, ValueFact {});
+}

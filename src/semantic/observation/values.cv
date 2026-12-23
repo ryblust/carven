@@ -1,0 +1,167 @@
+import .observe using ConstantTargets;
+import evaluation.operation.integer using convert;
+import evaluation.value.freeze using FrozenView;
+import evaluation.value.storage using {
+    ObjectID,
+    dense_values,
+    value_element,
+    value_length,
+    value_text
+}
+import semantic.program.model using { Declaration, StaticRootID }
+import semantic.type.canonical using integer_info;
+import semantic.type.query using TypeModel;
+import source.order using later_first;
+import source.text using Span;
+import std::collections using HashSet;
+
+struct ConstantSite {
+    source: usize,
+    span: Span,
+    root: StaticRootID,
+}
+
+// Prefer the document's declarations, then use the same binding for every
+// reference to a module constant. Local names never enter this selection.
+const fn constant_sites(
+    targets: ConstantTargets,
+    declarations: [Declaration]
+) -> Vector<ConstantSite> {
+    var ordered = targets.declarations;
+    var keys: Vector<u64> = [];
+    for (span, _) in targets.references {
+        keys.push(((span.start as u64) << 32) | (span.end as u64));
+    }
+    for index in later_first(keys) {
+        ordered.push(targets.references[index].1);
+    }
+    var result: Vector<ConstantSite> = [];
+    var seen = HashSet<usize>::new();
+    for id in ordered {
+        let index = id.index;
+        if !seen.insert(&&index) => continue;
+        let declaration = addressof(declarations[id.index]);
+        match (declaration->scope, declaration->kind, declaration->origin) {
+            (.Module, .Constant(root), .Source(site)) =>
+                result.push({
+                    source: site.source,
+                    span: site.name_span,
+                    root: root
+                }),
+            _ => {},
+        }
+    }
+    return result;
+}
+
+const review_byte_limit = 128usize * 1024;
+
+struct ConstantReview {
+    work: usize,
+    limit: usize,
+    partial: bool,
+    limited: bool,
+    rows: Vector<(usize, Span, String)>,
+}
+
+// Only inspect the frozen graph. A preview never asks for a new evaluation.
+private const preview_bytes = 192usize;
+private const preview_items = 6usize;
+
+const fn constant_preview(model: TypeModel, frozen: FrozenView, root: usize) -> String =>
+    preview(model, frozen, frozen.roots()[root], 0);
+
+private const fn preview(
+    model: TypeModel,
+    frozen: FrozenView,
+    object: ObjectID,
+    depth: usize
+) -> String {
+    let values = dense_values(frozen.values());
+    let value = addressof(frozen.values()[object.index]);
+    match value->kind {
+        .Vector(_) => {},
+        .Elements(_) => { match model.types[value->value_type.index].kind {
+                .Array(_, _) => {},
+                _ => return "",
+            } },
+        .Text(_) | .TextView(_) => {
+            // Bound the read before collecting bytes from a view.
+            if value_length(values, object) > preview_bytes => return "";
+            var text: String = "\"";
+            for ch in value_text(values, object).chars {
+                match ch {
+                    '\n' => text.append("\\n"),
+                    '\r' => text.append("\\r"),
+                    '\t' => text.append("\\t"),
+                    '\\' => text.append("\\\\"),
+                    '"' => text.append("\\\""),
+                    '`' => text.append("\\u{60}"),
+                    _ if (ch as u32) < 32 || (ch as u32) == 127 =>
+                        text.append_format(f"\\u{{{ch as u32:x}}}"),
+                    _ => text.push(ch),
+                }
+                if text.byte_length() >= preview_bytes => return "";
+            }
+            text.push('"');
+            return text;
+        },
+        _ => return scalar_text(model, frozen, object),
+    }
+    let count = value_length(values, object);
+    if count == 0 => return "[]";
+    let omitted = f"…] (length {count})";
+    var text: String = "[";
+    if depth < 2 {
+        for index in 0..count {
+            if index == preview_items => break;
+            let item = preview(model, frozen, value_element(values, object, index), depth + 1);
+            if item.is_empty() => return "";
+            let last = index + 1 == count;
+            let tail = if last { 1usize } else { 2 + omitted.byte_length() };
+            if text.byte_length() + item.byte_length() + tail > preview_bytes => break;
+            text.append(item);
+            if last {
+                text.push(']');
+                return text;
+            }
+            text.append(", ");
+        }
+    }
+    text.append(omitted);
+    return text;
+}
+
+const fn scalar_text(model: TypeModel, frozen: FrozenView, object: ObjectID) -> String {
+    let value = addressof(frozen.values()[object.index]);
+    match value->kind {
+        .Boolean(selected) => return if selected { "true" } else { "false" },
+        .Integer(bits) => {
+            match model.types[value->value_type.index].kind {
+                .Builtin(kind) => {
+                    let info = integer_info(kind);
+                    if info.width == 0 => return "";
+                    if info.signed => return f"{convert(bits, info, integer_info(.I64)) as i64}";
+                    return f"{bits}";
+                },
+                _ => {},
+            }
+        },
+        .Enum(which, values) if values.length() == 0 => {
+            match model.types[value->value_type.index].kind {
+                .Enum(index) => {
+                    let enumeration = addressof(model.enums[index]);
+                    let name = model.declarations[enumeration->declaration.index].name;
+                    if !enumeration->cases[which].payload.is_empty() => return "";
+                    if name.byte_length() + enumeration->cases[which].name.byte_length() + 2 > preview_bytes =>
+                        return "";
+                    return f"{name}::{enumeration->cases[which].name}";
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return "";
+}
+

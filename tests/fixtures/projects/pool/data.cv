@@ -1,0 +1,2 @@
+private const values: Vector<i32> = [7, 11, 13];
+const window: [i32] = values.slice(0, 2);

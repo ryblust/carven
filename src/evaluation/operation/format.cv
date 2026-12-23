@@ -1,0 +1,593 @@
+import evaluation.execution.model using {
+    ExecutionStage,
+    Input,
+    State,
+    Transfer,
+    check_construction,
+    construction_allowance,
+    transfer_error,
+    unavailable_error
+}
+import evaluation.native.model using limit_value;
+import evaluation.value.access using { integer_type, unit }
+import evaluation.value.address using address_key;
+import evaluation.value.real using { format_real, real32_bits, real_bits }
+import evaluation.value.storage using {
+    Arguments,
+    Memory,
+    ObjectID,
+    PointerValue,
+    ValueKind,
+    account_construction,
+    bits,
+    byte_backing,
+    byte_range,
+    invalidate_text,
+    length,
+    sequence_alive,
+    store,
+    text,
+    object_row,
+    object_slot,
+    object_type,
+}
+import semantic.body.format using {
+    FormatMeasure,
+    FormatPart,
+    FormatSpecification,
+    default_specification,
+    integer_format,
+}
+import semantic.program.model using CheckedFormat;
+import semantic.type.canonical using { IntegerInfo, TypeID }
+import source.text using Span;
+import std::utf using encode_utf8;
+
+private enum FormatFailure {
+    Unsupported,
+    Measure,
+    PointerAddress,
+    Limit,
+}
+
+private struct FormatBudget {
+    limit: usize,
+    used: usize,
+}
+
+private struct IntegerValue {
+    negative: bool,
+    magnitude: u64,
+}
+
+private struct ResolvedMeasure {
+    present: bool,
+    value: usize,
+}
+
+private struct ResolvedSpecification {
+    specification: FormatSpecification,
+    width: usize,
+    precision: ResolvedMeasure,
+}
+
+private const fn room(budget: FormatBudget, amount: usize) -> void throw FormatFailure {
+    if amount > budget.limit - budget.used => throw .Limit;
+}
+
+private const fn charge(&budget: FormatBudget, amount: usize) -> void throw FormatFailure {
+    room(budget, amount)?;
+    budget.used += amount;
+}
+
+private const fn scalar(&output: String, value: char, &budget: FormatBudget) throw FormatFailure {
+    let width = encode_utf8(value).width;
+    room(budget, width)?;
+    output.push(value);
+    budget.used += width;
+}
+
+private const fn append(&output: String, value: str, &budget: FormatBudget) throw FormatFailure {
+    let width = value.byte_length();
+    room(budget, width)?;
+    output.append(value);
+    budget.used += width;
+}
+
+private const fn integer(info: IntegerInfo, source: u64) -> IntegerValue {
+    let mask = if info.width == 64 { ~0u64 } else { (1u64 << (info.width as u64)) - 1 };
+    let value = source & mask;
+    let negative = info.signed && (value & (1u64 << ((info.width - 1) as u64))) != 0;
+    return {
+        negative: negative,
+        magnitude: if negative { (0u64 - value) & mask } else { value },
+    };
+}
+
+private const fn measure(
+    input: Input,
+    memory: Memory,
+    arguments: Arguments,
+    offset: usize,
+    source: FormatMeasure,
+    budget: FormatBudget
+) -> ResolvedMeasure throw FormatFailure {
+    let result = match source {
+        .Absent => ResolvedMeasure {},
+        .Literal(value) => {
+            present: true,
+            value: value
+        },
+        .Argument(index) => {
+            let object = arguments.at(offset + index);
+            let info = integer_type(input.program, object_type(memory, object.index));
+            assert(info.width != 0, "format measures have checked integer operands");
+            let value = integer(info, bits(memory, object));
+            if value.negative || value.magnitude > ~0usize as u64 => throw .Measure;
+            ResolvedMeasure {
+                present: true,
+                value: value.magnitude as usize
+            }
+        },
+    };
+    if result.value > budget.limit - budget.used => throw .Limit;
+    return result;
+}
+
+private const fn repeat(
+    &output: String,
+    value: char,
+    count: usize,
+    &budget: FormatBudget
+) throw FormatFailure {
+    let width = encode_utf8(value).width;
+    if count > (budget.limit - budget.used) / width => throw .Limit;
+    for _ in 0..count {
+        scalar(&output, value, &budget)?;
+    }
+}
+
+private const fn append_integer(
+    &output: String,
+    value: IntegerValue,
+    resolved: ResolvedSpecification,
+    &budget: FormatBudget
+) throw FormatFailure {
+    let width = resolved.width;
+    let format = match integer_format(resolved.specification) {
+        .Found(format) => format,
+        .Missing => { throw .Unsupported; },
+    };
+    let lowercase: [char; 16] = [
+        '0',
+        '1',
+        '2',
+        '3',
+        '4',
+        '5',
+        '6',
+        '7',
+        '8',
+        '9',
+        'a',
+        'b',
+        'c',
+        'd',
+        'e',
+        'f'
+    ];
+    let uppercase: [char; 16] = [
+        '0',
+        '1',
+        '2',
+        '3',
+        '4',
+        '5',
+        '6',
+        '7',
+        '8',
+        '9',
+        'A',
+        'B',
+        'C',
+        'D',
+        'E',
+        'F'
+    ];
+    var reversed: [char; 64] = {};
+    var count = 0usize;
+    var remaining = value.magnitude;
+    while {
+        let digit = (remaining % format.base) as usize;
+        charge(&budget, 1)?;
+        reversed[count] = if format.uppercase { uppercase[digit] } else { lowercase[digit] };
+        count += 1;
+        remaining /= format.base;
+        if remaining == 0 => break;
+    }
+    let size = count + if value.negative { 1usize } else { 0usize };
+    let padding = if width > size { width - size } else { 0usize };
+    room(budget, size)?;
+    if padding > budget.limit - budget.used - size => throw .Limit;
+    if !format.zero_pad => repeat(&output, ' ', padding, &budget)?;
+    if value.negative => scalar(&output, '-', &budget)?;
+    if format.zero_pad => repeat(&output, '0', padding, &budget)?;
+    var index = count;
+    while index != 0 {
+        index -= 1;
+        scalar(&output, reversed[index], &budget)?;
+    }
+}
+
+// A borrowed prefix bounds the host formatter's allocation without inventing a
+// Unicode grapheme reader. A result ending at a truncated prefix is uncertain.
+private const fn clipped_text(
+    source: str,
+    precision: usize,
+    &budget: FormatBudget
+) -> String throw FormatFailure {
+    if precision == 0 => return String {};
+    let available = budget.limit - budget.used;
+    var end = if source.byte_length() < available { source.byte_length() } else { available };
+    while end != 0 && end < source.byte_length() && (source.bytes[end] & 0xc0) == 0x80 {
+        end -= 1;
+    }
+    if end == 0 && !source.is_empty() => throw .Limit;
+    let prefix = str::from_utf8_unchecked(source.bytes.slice(0, end));
+    room(budget, prefix.byte_length())?;
+    var result = String {};
+    result.append_format(f"{prefix:.{precision}s}");
+    charge(&budget, result.byte_length())?;
+    if end < source.byte_length() && result.byte_length() == end => throw .Limit;
+    return result;
+}
+
+private const fn aligned_text(
+    &output: String,
+    source: str,
+    resolved: ResolvedSpecification,
+    &budget: FormatBudget
+) throw FormatFailure {
+    let specification = resolved.specification;
+    let width = resolved.width;
+    let bytes = source.byte_length();
+    if width == 0 {
+        append(&output, source, &budget)?;
+        return;
+    }
+    let remaining = budget.limit - budget.used;
+    if bytes > remaining || width > remaining - bytes => throw .Limit;
+    let alignment = if specification.alignment == '\0' { '<' } else { specification.alignment };
+    if specification.fill == ' ' {
+        let previous = output.byte_length();
+        if alignment == '<' => output.append_format(f"{source:<{width}s}");
+        else if alignment == '>' => output.append_format(f"{source:>{width}s}");
+        else => output.append_format(f"{source:^{width}s}");
+        charge(&budget, output.byte_length() - previous)?;
+        return;
+    }
+    // The standard primitive supplies the column count; only fill emission is
+    // performed here, so combining characters retain standard width semantics.
+    var padded = String {};
+    padded.append_format(f"{source:>{width}s}");
+    charge(&budget, padded.byte_length())?;
+    let padding = padded.byte_length() - bytes;
+    let fill_width = encode_utf8(specification.fill).width;
+    if bytes > budget.limit - budget.used
+        || padding
+        > (budget.limit - budget.used - bytes) / fill_width =>
+        throw .Limit;
+    let left = if alignment == '>' {
+        padding
+    } else if alignment == '^' {
+        padding / 2
+    } else {
+        0usize
+    };
+    repeat(&output, specification.fill, left, &budget)?;
+    append(&output, source, &budget)?;
+    repeat(&output, specification.fill, padding - left, &budget)?;
+}
+
+private const fn append_text(
+    &output: String,
+    source: str,
+    resolved: ResolvedSpecification,
+    &budget: FormatBudget
+) throw FormatFailure {
+    let specification = resolved.specification;
+    let precision = resolved.precision;
+    if specification.sign != '\0'
+        || specification.alternate
+        || specification.zero_pad
+        || specification.locale
+        || (specification.presentation != '\0' && specification.presentation != 's') =>
+        throw .Unsupported;
+    if precision.present {
+        let clipped = clipped_text(source, precision.value, &budget)?;
+        aligned_text(&output, clipped, resolved, &budget)?;
+    } else {
+        aligned_text(&output, source, resolved, &budget)?;
+    }
+}
+
+private const fn append_floating(
+    &output: String,
+    value: ValueKind,
+    resolved: ResolvedSpecification,
+    &budget: FormatBudget
+) throw FormatFailure {
+    if resolved.width > 0x7fffffff || resolved.precision.value > 0x7fffffff => throw .Measure;
+    let spec = resolved.specification;
+    let (single, raw, finite) = match value {
+        .Real32(number) => (true, real32_bits(number) as u64, number.is_finite()),
+        .Real(number) => (false, real_bits(number), number.is_finite()),
+        _ => { assert(false, "floating formatting requires a scalar"); },
+    };
+    let content = format_real(
+        single,
+        raw,
+        spec.sign as u32,
+        spec.alternate,
+        if resolved.precision.present { resolved.precision.value as i32 } else { -1 },
+        spec.presentation as u32,
+        budget.limit - budget.used
+    );
+    if content.is_empty() => throw .Limit;
+    let bytes = content.byte_length();
+    charge(&budget, bytes)?;
+    if resolved.width <= bytes {
+        append(&output, content, &budget)?;
+        return;
+    }
+    // Floating digits and signs are ASCII. Explicit alignment overrides zero padding.
+    let padding = resolved.width - bytes;
+    let zero = spec.zero_pad && finite && spec.alignment == '\0';
+    let fill = if zero { '0' } else { spec.fill };
+    let remaining = budget.limit - budget.used;
+    let width = encode_utf8(fill).width;
+    // Include both the padded rendering cost and the bytes appended to the suffix.
+    if bytes > remaining || padding > (remaining - bytes) / (2 * width) => throw .Limit;
+    charge(&budget, padding * width)?;
+    let left = if spec.alignment == '<' { 0usize } else if spec.alignment == '^' {
+        padding / 2
+    } else { padding };
+    let prefix = if zero && (content.bytes[0] < 0x30) { 1usize } else { 0usize };
+    if prefix != 0 =>
+        append(&output, str::from_utf8_unchecked(content.bytes.slice(0, prefix)), &budget)?;
+    repeat(&output, fill, left, &budget)?;
+    append(&output, str::from_utf8_unchecked(content.bytes.slice(prefix, bytes)), &budget)?;
+    repeat(&output, fill, padding - left, &budget)?;
+}
+
+private const fn pointer_text(
+    input: Input,
+    memory: Memory,
+    stage: ExecutionStage,
+    value: PointerValue
+) -> String throw FormatFailure {
+    if stage == .Static {
+        return match value {
+            .Null => "const@null",
+            _ => "const@nonnull",
+        };
+    }
+    return match value {
+        .Null => "interp@null",
+        .Address(address, _) => match address_key(
+            input.program.types,
+            input.program.records,
+            memory,
+            address
+        ) {
+            .Missing => throw .PointerAddress,
+            .Found(key) => {
+                var label = f"interp@object#{key.root.index + 1}";
+                for index in key.path {
+                    label.append_format(f".{index}");
+                }
+                &&label
+            },
+        },
+    };
+}
+
+private const fn append_value(
+    input: Input,
+    memory: Memory,
+    object: ObjectID,
+    stage: ExecutionStage,
+    resolved: ResolvedSpecification,
+    &output: String,
+    &budget: FormatBudget
+) throw FormatFailure {
+    match object_row(memory, object.index)[0].kind {
+        .Real32(_) | .Real(_) => {
+            append_floating(&output, object_row(memory, object.index)[0].kind, resolved, &budget)?;
+        },
+        .Integer(value) => append_integer(
+            &output,
+            integer(integer_type(input.program, object_type(memory, object.index)), value),
+            resolved,
+            &budget
+        )?,
+        .Boolean(value) => {
+            if !default_specification(resolved.specification) => throw .Unsupported;
+            append(&output, if value { "true" } else { "false" }, &budget)?;
+        },
+        .Character(value) => {
+            var content = String {};
+            scalar(&content, value, &budget)?;
+            append_text(&output, content, resolved, &budget)?;
+        },
+        .Unit => append_text(&output, "()", resolved, &budget)?,
+        .Pointer(pointer) => {
+            var specification = resolved.specification;
+            if specification.presentation == 'p' => specification.presentation = '\0';
+            if !default_specification(specification) => throw .Unsupported;
+            append(&output, pointer_text(input, memory, stage, pointer)?, &budget)?;
+        },
+        .Text(_) | .TextView(_) => {
+            if byte_backing(memory, object) {
+                append_text(
+                    &output,
+                    str::from_utf8_unchecked(byte_range(memory, object)),
+                    resolved,
+                    &budget
+                )?;
+            } else if resolved.precision.present && resolved.precision.value == 0 {
+                append_text(&output, "", resolved, &budget)?;
+            } else {
+                let size = length(memory, object);
+                room(budget, size)?;
+                let content = text(memory, object);
+                charge(&budget, size)?;
+                append_text(&output, content, resolved, &budget)?;
+            }
+        },
+        _ => {
+            throw .Unsupported;
+        },
+    }
+}
+
+private const fn append_parts(
+    input: Input,
+    memory: Memory,
+    parts: [FormatPart],
+    arguments: Arguments,
+    offset: usize,
+    stage: ExecutionStage,
+    &output: String,
+    &budget: FormatBudget
+) throw FormatFailure {
+    for part in parts {
+        match part {
+            .Text(content) => append(&output, content, &budget)?,
+            .Field(index, specification) => {
+                let width = measure(input, memory, arguments, offset, specification.width, budget)?;
+                let precision = measure(
+                    input,
+                    memory,
+                    arguments,
+                    offset,
+                    specification.precision,
+                    budget
+                )?;
+                append_value(
+                    input,
+                    memory,
+                    arguments.at(offset + index),
+                    stage,
+                    {
+                        specification: specification,
+                        width: width.value,
+                        precision: precision
+                    },
+                    &output,
+                    &budget
+                )?;
+            },
+        }
+    }
+}
+
+const fn format(
+    input: Input,
+    source: CheckedFormat,
+    result_type: TypeID,
+    arguments: Arguments,
+    span: Span,
+    &state: State
+) -> ObjectID throw Transfer {
+    for argument in arguments.held() {
+        if !sequence_alive(state.result.memory, argument.object) =>
+            throw transfer_error(input.source, span, "text backing is no longer alive");
+        match object_row(state.result.memory, argument.object.index)[0].kind {
+            .Native(_) => throw unavailable_error(
+                input.source,
+                span,
+                "native formatting needs a registered source conversion"
+            ),
+            _ => {},
+        }
+    }
+    // Formatting accounts for its owning suffix and rendering scratch. Appending
+    // also copies the suffix to the destination owner.
+    check_construction(input.source, span, state)?;
+    var budget = FormatBudget {
+        limit: limit_value(construction_allowance(state)),
+        ...
+    };
+    let offset = match source.receiver {
+        .Absent => 0usize,
+        .Present(_) => 1usize
+    };
+    var output = String {};
+    try {
+        append_parts(
+            input,
+            state.result.memory,
+            source.parts,
+            arguments,
+            offset,
+            state.stage,
+            &output,
+            &budget
+        )?;
+    } catch {
+        FormatFailure(failure) => {
+            account_construction(&state.result.memory, budget.used);
+            match failure {
+                .Limit => throw .Interrupted({
+                    source: input.source,
+                    span: span,
+                    limit: .Construction
+                }),
+                .PointerAddress => throw transfer_error(
+                    input.source,
+                    span,
+                    "pointer address representation is not known during execution"
+                ),
+                .Measure => throw transfer_error(
+                    input.source,
+                    span,
+                    "format width and precision require nonnegative integers"
+                ),
+                .Unsupported => throw transfer_error(
+                    input.source,
+                    span,
+                    "formatting requires a supported builtin format specification"
+                ),
+            }
+        },
+    }
+    let bytes = output.byte_length();
+    if offset != 0 {
+        if bytes > budget.limit - budget.used {
+            account_construction(&state.result.memory, budget.used);
+            throw .Interrupted({
+                source: input.source,
+                span: span,
+                limit: .Construction
+            });
+        }
+        invalidate_text(&state.result.memory, arguments.at(0));
+        let slot = object_slot(state.result.memory, arguments.at(0).index);
+        match state.result.memory.values.payloads[slot].kind {
+            .Text(&contents) => contents.append(output),
+            _ => assert(false, "formatted append requires an owning String destination"),
+        }
+        account_construction(&state.result.memory, budget.used + bytes);
+        return unit(input.program, &state);
+    }
+    // store charges the suffix payload; only rendering scratch is accounted here.
+    account_construction(&state.result.memory, budget.used - bytes);
+    return store(
+        &state.result.memory,
+        {
+            value_type: result_type,
+            kind: .Text(&&output)
+        }
+    );
+}

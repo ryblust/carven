@@ -1,0 +1,1321 @@
+import .authored using { authored_key, borrow_authored, remember_authored }
+import .cache using { SDKClaim, checkout_sdk, observe_sdk, save_sdk, sdk_cache_key }
+import .closed_prefix using closed_prefix;
+import .delivery using { Delivery, DeliveredUnit, UnitProbe, accept_delivery, delivered }
+import .fingerprint using { Signatures, metadata_key, signature_key }
+import .generated using {
+    GeneratedExternal,
+    GeneratedReuse,
+    capture_generated,
+    complete_generated,
+    generated_candidate,
+    generated_external,
+    generated_external_action_current,
+    generated_external_current,
+    generated_key,
+    remember_generated
+}
+import .graph using { HeaderInputs, InputGraph }
+import .library using { Reuse, library_key, remember, reuse_library_object }
+import .lookup_batch using { LookupProbe, lookup_recipe, replay_lookup, replay_lookup_probes }
+import .native using Preparation;
+import .objects using {
+    DependencyPackages,
+    ObjectFile,
+    DependencyHead,
+    compile_options,
+    current_dependencies,
+    dependency_flag,
+    object_file,
+    prefix_file,
+    publish_object,
+    tracked_dependencies,
+}
+import .peers using { PeerInputs, unpublished }
+import .plan using { ResolvedTarget, append_paths }
+import .platform using { cached_text, directory, file_error, write_text }
+import .prefix using { current_prefix_bytes, ensure_prefix, share_prefix }
+import .production using {
+    ProductionChoice,
+    ProductionJob,
+    current_production,
+    finish_production,
+    matching_production,
+    prepare_production,
+    production_choice
+}
+import .progress using Progress;
+import .receipt using Receipt;
+import std::build using BuildError;
+import std::collections using { HashMap, HashSet, Lookup }
+import std::compiler.timing using { begin_phase, end_phase }
+import std::fs using { FileError, create_directory_new, join, parent, read_bytes, remove, status }
+
+struct CompileGroup {
+    peers: PeerInputs,
+    delivery: Lookup<Delivery>,
+    native: Preparation,
+    graph: InputGraph,
+    generated_sources: HashSet<String>,
+    authored_sources: HashSet<String>,
+    authored_group: String,
+    direct_authored: bool,
+    scheduled: HashSet<String>,
+    prefix: String,
+    closed_inputs: HashMap<String, HashSet<String>>,
+    closed_runtime_headers: HashMap<String, Vector<String>>,
+    closed_root: String,
+    closed_prefix: Lookup<String>,
+    production: String,
+}
+
+private const fn enqueue(
+    sources: [String],
+    &ready: Vector<String>,
+    &scheduled: HashSet<String>,
+    archived_sources: HashSet<String>
+) {
+    // Pop from the end so a newly ready provider uses the next available slot.
+    var next = sources.length();
+    while next > 0 {
+        next -= 1;
+        let source = sources[next];
+        if archived_sources.contains(source) => continue;
+        let key = source;
+        if scheduled.insert(&&key) => ready.push(&&source);
+    }
+}
+
+private const fn discover(
+    object: ObjectFile,
+    paths: [String],
+    shared: [String],
+    &group: CompileGroup,
+    observed: Signatures,
+    &headers: HeaderInputs,
+    &ready: Vector<String>,
+    archived_sources: HashSet<String>
+) throw BuildError {
+    if paths.is_empty() => throw BuildError {
+        message: f"missing native dependencies for '{object.source}'",
+        ...
+    };
+    let sources = group.graph.record_dependencies(
+        object.source,
+        paths,
+        shared,
+        observed,
+        &headers
+    )?;
+    enqueue(sources, &ready, &group.scheduled, archived_sources);
+}
+
+struct Units {
+    group: CompileGroup,
+    roots: [usize; 1],
+    archived_sources: HashSet<String>,
+    ready: Vector<String>,
+    flag: String,
+    compile_input_stamp: String,
+    delivered_prefix: bool,
+    production_objects: HashMap<String, String>,
+    lookup_reuse: HashSet<String>,
+    lookup_delivery: HashSet<String>,
+    before: Signatures,
+    after: Signatures,
+    rebuilt_inputs: HashSet<String>,
+    packages: DependencyPackages,
+    dependency_head: DependencyHead,
+    headers: HeaderInputs,
+    running: usize,
+    complete: bool,
+}
+
+private const fn compile_input_stamp(inputs: [String]) -> String throw BuildError {
+    if inputs.is_empty() => return "";
+    for path in inputs {
+        let kind = try {
+            status(path)?
+        } catch {
+            FileError(error) => throw file_error(error),
+        };
+        if kind != .File => throw BuildError {
+            message: f"native compile input '{path}' is not a regular file",
+            ...
+        };
+    }
+    let stamp = signature_key(inputs, []);
+    if stamp.is_empty() => throw BuildError {
+        message: "cannot record native compile inputs",
+        ...
+    };
+    return stamp;
+}
+
+private const fn retain_action(
+    object: ObjectFile,
+    native: Preparation,
+    &before: Signatures,
+    &after: Signatures,
+    &paths: Vector<String>
+) -> usize {
+    let count = current_dependencies(object, native.search_delta.previous, &before, &paths);
+    if count == 0 => return 0;
+    return try {
+        var dependencies = Vector<String>::from_slice(paths.slice(0, count));
+        publish_object(object, native.identity, &after, &dependencies)?;
+        count
+    } catch {
+        BuildError(_) => 0,
+    };
+}
+
+private const fn select_shared_prefix(
+    &units: Units,
+    progress: Progress
+) -> String throw BuildError {
+    let native = addressof(units.group.native);
+    var signed = String {};
+    units.group.prefix = share_prefix(
+        native->shared,
+        native->arguments,
+        native->identity,
+        native->native_root,
+        units.flag,
+        progress,
+        &signed
+    )?;
+    units.delivered_prefix = !units.group.prefix.is_empty();
+    return signed;
+}
+
+private const fn prepare_delivery_lookup(
+    &delivery: Delivery,
+    native: Preparation,
+    actions: [ObjectFile],
+    prefix: str,
+    signed: String,
+    flag: str
+) -> HashSet<String> {
+    var observed = Signatures::with_paths(true);
+    var paths: Vector<String> = [];
+    let pch = prefix_file(native.shared.header, native.shared.arguments, parent(signed), flag);
+    if pch.path != signed
+        || (prefix != signed && current_prefix_bytes(native.shared, signed, &observed) != prefix)
+        || current_dependencies(pch, native.shared.identity, &observed, &paths) == 0
+        || !delivery.disjoint(paths)
+        || observed.frames([pch.state_file]).is_empty() =>
+        return HashSet<String>::new();
+
+    var probes: Vector<LookupProbe> = [];
+    for action in actions {
+        let node_file = f"{action.state_file}.node";
+        if observed.frames([node_file]).is_empty() => continue;
+        let node = cached_text(node_file);
+        let physical = delivery.object(node);
+        if physical.is_empty() => continue;
+        var shared = action;
+        shared.path = physical;
+        let count = current_dependencies(shared, native.search_delta.previous, &observed, &paths);
+        if count == 0 => continue;
+        var known = HashSet<String>::with_capacity(count);
+        for path in paths.slice(0, count) {
+            let name = observed.canonical_path(path);
+            if !name.is_empty() => known.insert(&&name);
+        }
+        match delivery.lookup(action, native.compiler_identity, node, &&known, &observed) {
+            .Missing => {},
+            .Found(probe) => probes.push(probe),
+        }
+    }
+    if probes.is_empty() => return HashSet<String>::new();
+    var watched: Vector<String> = [];
+    for file in observed.entries() {
+        // Failed candidate rows are not required inputs of the accepted batch.
+        if !file.value.framed.is_empty() => watched.push(file.key);
+    }
+    let expected = observed.key(watched, []);
+    if expected.is_empty() || signature_key(watched, []) != expected =>
+        return HashSet<String>::new();
+    let matched = replay_lookup_probes(
+        probes,
+        native.native_root,
+        native.search_delta.added,
+        watched,
+        native.jobs
+    );
+    return if !matched.is_empty()
+        && signature_key(watched, []) == expected
+    { &&matched } else { HashSet<String>::new() };
+}
+
+private const fn prepare_lookup(
+    &units: Units,
+    target: ResolvedTarget,
+    sources: [String],
+    progress: Progress
+) -> HashSet<String> throw BuildError {
+    let native = addressof(units.group.native);
+    if native->search_delta.previous.is_empty()
+        || !native->reusable
+        || units.flag != "-MD"
+        || !target.compile_inputs.is_empty() =>
+        return HashSet<String>::new();
+    var before = Signatures::new();
+    var after = Signatures::new();
+    var paths: Vector<String> = [];
+    var actions: Vector<ObjectFile> = [];
+    var deliveries: Vector<ObjectFile> = [];
+    let hint = native->pch;
+    var prefix_path = String {};
+    var signed = String {};
+    var replay_prefix = false;
+    match hint {
+        .Found(value) => {
+            signed = select_shared_prefix(&units, progress)?;
+            prefix_path = units.group.prefix;
+            if prefix_path.is_empty() {
+                let action = prefix_file(
+                    value.header,
+                    native->arguments,
+                    native->native_root,
+                    units.flag
+                );
+                if current_dependencies(
+                    action,
+                    native->search_delta.previous,
+                    &before,
+                    &paths
+                ) != 0 {
+                    prefix_path = action.path;
+                    replay_prefix = true;
+                    actions.push(&&action);
+                }
+            }
+        },
+        .Missing => {},
+    }
+    let object_root = target.layout.objects;
+    let state_root = join(target.layout.state, "objects");
+    for candidate in sources {
+        let source = candidate;
+        if units.archived_sources.contains(source) || native->libraries.contains(source) =>
+            continue;
+        let uses_prefix = match hint {
+            .Found(value) => value.units.contains(source),
+            .Missing => false,
+        };
+        if uses_prefix && prefix_path.is_empty() => continue;
+        let arguments: [String] = if units.group.generated_sources.contains(source) {
+            native->generated_arguments
+        } else { native->arguments };
+        let action = object_file(
+            &&source,
+            arguments,
+            object_root,
+            state_root,
+            units.flag,
+            if uses_prefix { prefix_path } else { "" },
+            native->package_headers
+        );
+        // Deletions need no scanner. Validate the selected physical object at dispatch.
+        if !native->search_delta.added.is_empty()
+            && current_dependencies(action, native->search_delta.previous, &before, &paths) == 0
+        {
+            if units.delivered_prefix && uses_prefix {
+                match units.group.delivery {
+                    .Found(delivery) if delivery.eligible(action.source) =>
+                        deliveries.push(&&action),
+                    _ => {},
+                }
+            }
+            continue;
+        }
+        actions.push(&&action);
+    }
+    if !deliveries.is_empty() {
+        match units.group.delivery {
+            .Found(delivery) => {
+                // Probe observations cannot seed a later native fallback.
+                var witness = delivery;
+                begin_phase("Validate generated views");
+                let retained = prepare_delivery_lookup(
+                    &witness,
+                    *native,
+                    deliveries,
+                    prefix_path,
+                    signed,
+                    units.flag
+                );
+                end_phase("Validate generated views");
+                units.lookup_delivery = &&retained;
+            },
+            .Missing => {},
+        }
+    }
+    if actions.is_empty() => return HashSet<String>::new();
+    let matched = replay_lookup(
+        actions,
+        native->native_root,
+        native->search_delta.added,
+        native->jobs
+    );
+    before = Signatures::new();
+    if replay_prefix {
+        let prefix = addressof(actions[0]);
+        if !matched.contains(lookup_recipe(*prefix))
+            || retain_action(*prefix, *native, &before, &after, &paths) == 0 =>
+            return HashSet<String>::new();
+        units.group.prefix = prefix->path;
+    }
+    return matched;
+}
+
+const fn prepare_units(
+    &&group: CompileGroup,
+    target: ResolvedTarget,
+    roots: [usize; 1],
+    &&archived_sources: HashSet<String>,
+    receipt: Receipt,
+    progress: Progress
+) -> Units throw BuildError {
+    var group = &&group;
+    let required = group.graph.compile_order(roots)?;
+    var ready: Vector<String> = [];
+    enqueue(required, &ready, &group.scheduled, archived_sources);
+    let complete = ready.is_empty();
+    if !complete {
+        directory(target.layout.objects)?;
+        directory(join(target.layout.state, "objects"))?;
+    }
+    let flag = if complete { String {} } else { dependency_flag(
+            group.native.reusable && target.compile_flags.is_empty(),
+            group.native.full_depfile
+        )? };
+    let packages = DependencyPackages::new(group.native.package_headers);
+    var units = Units {
+        group: &&group,
+        roots: roots,
+        archived_sources: &&archived_sources,
+        ready: &&ready,
+        flag: &&flag,
+        compile_input_stamp: compile_input_stamp(target.compile_inputs)?,
+        production_objects: HashMap<String, String>::new(),
+        lookup_reuse: HashSet<String>::new(),
+        lookup_delivery: HashSet<String>::new(),
+        before: Signatures::with_paths(receipt.active()),
+        after: Signatures::with_paths(receipt.active()),
+        rebuilt_inputs: HashSet<String>::new(),
+        packages: &&packages,
+        dependency_head: DependencyHead::new(),
+        headers: {
+            resolved: HashMap<String, Vector<usize>>::new(),
+            owners: HashSet<usize>::new(),
+            ...
+        },
+        complete: complete,
+        ...
+    };
+    if !units.group.native.search_delta.previous.is_empty() {
+        begin_phase("Replay header lookups");
+        let retained = prepare_lookup(&units, target, required, progress)?;
+        end_phase("Replay header lookups");
+        units.lookup_reuse = &&retained;
+    }
+    return units;
+}
+
+struct GeneratedJob {
+    command: Vector<String>,
+    directory: String,
+    trace: String,
+    dependencies: String,
+    ticket: String,
+    stderr: String,
+    donor_diagnostics: String,
+    external: GeneratedExternal,
+    production: Lookup<ProductionJob>,
+}
+
+enum UnitDelivery {
+    Local,
+    Checking(UnitProbe),
+    Selected(DeliveredUnit, bool)
+}
+
+struct PendingUnit {
+    delivery: UnitDelivery,
+    peer: bool,
+    object: ObjectFile,
+    share: String,
+    sdk_claim: Lookup<SDKClaim>,
+    generated: Lookup<GeneratedJob>,
+    fallback: Lookup<ObjectFile>,
+}
+
+private const fn generated_job(
+    &reuse: GeneratedReuse,
+    key: str,
+    object: ObjectFile,
+    root: str,
+    inputs: HashSet<String>,
+    choice: Lookup<ProductionChoice>,
+    logical: str,
+    cache: str,
+    sdk: str,
+    runtime_headers: [String]
+) -> Lookup<GeneratedJob> {
+    if key.is_empty() => return .Missing;
+    let dir = f"{object.state_file}.closed";
+    let created = try {
+        create_directory_new(dir)?
+    } catch {
+        FileError(_) => false,
+    };
+    if !created => return .Missing;
+    let trace = join(dir, "headers");
+    let dependencies = join(dir, "consumer.d");
+    let production = match choice {
+        .Found(node) => prepare_production(
+            &reuse,
+            node,
+            object,
+            root,
+            inputs,
+            logical,
+            trace,
+            cache,
+            sdk
+        ),
+        .Missing => .Missing,
+    };
+    let external = if cache.is_empty() {
+        generated_external(&reuse, object, sdk, runtime_headers, inputs)
+    } else { GeneratedExternal {} };
+    let (ticket, full_syntax) = if cache.is_empty() {
+        generated_candidate(&reuse, key, object, root, inputs, external)
+    } else { (String {}, false) };
+    var command = Vector<String>::from_slice(compile_options(object));
+    let consume = match production {
+        .Found(job) => match job.proof {
+            .Found(_) => true,
+            .Missing => false,
+        },
+        .Missing => {
+            if !cache.is_empty() {
+                try {
+                    remove(dir)?;
+                } catch {
+                    FileError(_) => {},
+                }
+            }
+            !ticket.is_empty()
+        },
+    };
+    if !cache.is_empty() && production_missing(production) => return .Missing;
+    let donor_diagnostics = if !consume && cache.is_empty() && !external.before.is_empty() {
+        join(dir, "clang.stderr")
+    } else { String {} };
+    let stderr: String = if consume { trace } else if cache.is_empty() { donor_diagnostics } else { join(
+            dir,
+            "clang.stderr"
+        ) };
+    if consume {
+        command.push("-fsyntax-only");
+        if !full_syntax => command.append(["-Xclang", "-skip-function-bodies"]);
+        command.append(["-H", "-MD", "-MF", dependencies, "-MT", "object", object.source,]);
+    } else if cache.is_empty() {
+        command.append(["-Xclang", "-header-include-file", "-Xclang", trace]);
+        command.append(object.command.slice(object.option_count, object.command.length()));
+    } else {
+        match production {
+            .Found(job) => { command = job.action.command; },
+            .Missing => assert(false, "a production action has its native command"),
+        }
+    }
+    return .Found({
+        command: &&command,
+        directory: dir,
+        trace: trace,
+        dependencies: dependencies,
+        ticket: ticket,
+        stderr: stderr,
+        donor_diagnostics: donor_diagnostics,
+        external: &&external,
+        production: &&production,
+    });
+}
+
+private const fn production_missing(job: Lookup<ProductionJob>) -> bool =>
+    match job {
+        .Missing => true,
+        .Found(_) => false,
+    };
+
+const fn has_production(job: GeneratedJob) -> bool => !production_missing(job.production);
+
+const fn use_role_object(&pending: PendingUnit) {
+    match pending.fallback {
+        .Found(action) => { pending.object = action; },
+        .Missing => {},
+    }
+}
+
+const fn discard_generated(&pending: PendingUnit) {
+    match pending.generated {
+        .Found(job) => {
+            for path in [
+                job.trace,
+                job.dependencies,
+                join(job.directory, "clang.stderr"),
+                job.directory
+            ] {
+                try {
+                    remove(path)?;
+                } catch {
+                    FileError(_) => {},
+                }
+            }
+        },
+        .Missing => {},
+    }
+    pending.generated = .Missing;
+}
+
+const fn complete_generated_job(
+    &units: Units,
+    pending: PendingUnit,
+    job: GeneratedJob,
+    &reuse: Reuse
+) -> bool {
+    let inputs = units.group.closed_inputs.find(pending.object.source);
+    if inputs == nullptr => return false;
+    let hit = complete_generated(
+        &reuse.generated,
+        pending.share,
+        pending.object,
+        units.group.closed_root,
+        *inputs,
+        job.trace,
+        job.dependencies,
+        job.ticket,
+        job.external
+    );
+    if hit => reuse.hits += 1;
+    return hit;
+}
+
+const fn complete_production_job(
+    &units: Units,
+    &pending: PendingUnit,
+    job: GeneratedJob,
+    &reuse: Reuse
+) -> bool {
+    let inputs = units.group.closed_inputs.find(pending.object.source);
+    if inputs == nullptr => return false;
+    match job.production {
+        .Found(action) => {
+            let candidate = action;
+            let trace = job.trace;
+            let dependencies = job.dependencies;
+            let diagnostics = join(job.directory, "clang.stderr");
+            if !cached_text(diagnostics).is_empty() => return false;
+            let accepted = finish_production(
+                &reuse.generated,
+                candidate,
+                &pending.object,
+                units.group.closed_root,
+                *inputs,
+                trace,
+                dependencies
+            );
+            if accepted {
+                let source = pending.object.source;
+                let object = pending.object.path;
+                units.production_objects.insert(&&source, &&object);
+                match candidate.proof {
+                    .Found(_) => { reuse.hits += 1; },
+                    .Missing => {},
+                }
+            }
+            return accepted;
+        },
+        .Missing => return false,
+    }
+}
+
+private const fn current_production_object(
+    &units: Units,
+    &object: ObjectFile,
+    identity: str,
+    &paths: Vector<String>,
+    choice: Lookup<ProductionChoice>
+) -> usize {
+    match choice {
+        .Missing => return 0,
+        .Found(node) => {
+            var shared = object;
+            shared.path = node.object;
+            let count = current_dependencies(shared, identity, &units.before, &paths);
+            if count == 0 => return 0;
+            match current_production(node, object) {
+                .Missing => return 0,
+                .Found(_) => {
+                    let source = object.source;
+                    let path = shared.path;
+                    units.production_objects.insert(&&source, &&path);
+                    object = &&shared;
+                    return count;
+                },
+            }
+        },
+    }
+}
+
+// Discover ready work from validated receipts and newly completed depfiles.
+// Only one object with an eligible donor key goes to Clang at a time.
+const fn next_unit(
+    &units: Units,
+    target: ResolvedTarget,
+    &reuse: Reuse,
+    &receipt: Receipt,
+    &progress: Progress,
+    active: HashSet<String>,
+    &blocked_sdk: String
+) -> Lookup<PendingUnit> throw BuildError {
+    if units.complete => return .Missing;
+    let object_root = target.layout.objects;
+    let state_root = join(target.layout.state, "objects");
+    let reusable = units.group.native.reusable;
+    var deferred: Vector<String> = [];
+    while {
+
+        if units.ready.is_empty() {
+            if !deferred.is_empty() {
+                units.ready.append(deferred);
+                return .Missing;
+            }
+            if units.running != 0 => return .Missing;
+            let sources = units.group.graph.implementations(
+                units.group.graph.closure(units.headers.owners.values())?
+            )?;
+            enqueue(sources, &units.ready, &units.group.scheduled, units.archived_sources);
+            if units.ready.is_empty() {
+                receipt.select(units.before, units.rebuilt_inputs.values(), false);
+                receipt.absorb(units.after);
+                units.complete = true;
+                return .Missing;
+            }
+        }
+
+        let source = units.ready.pop();
+        let library = units.group.native.libraries.find(source);
+        let arguments: [String] = if library != nullptr {
+            (*library).arguments
+        } else if units.group.generated_sources.contains(source) {
+            units.group.native.generated_arguments
+        } else { units.group.native.arguments };
+        let identity = if library == nullptr { units.group.native.identity } else { (*library).identity };
+        let closed: ptr<HashSet<String>> = if units.group.closed_root.is_empty()
+            || !target.compile_inputs.is_empty()
+            || (units.group.production.is_empty()
+                && units.group.native.generated_arguments.is_empty())
+        { nullptr } else { units.group.closed_inputs.find(source) };
+        let prefix = match units.group.native.pch {
+            .Found(hint) if reusable
+                && library == nullptr
+                && target.settings.pch
+                && hint.units.contains(source) => {
+                let native = addressof(units.group.native);
+                let root = native->native_root;
+                if closed != nullptr {
+                    match units.group.closed_prefix {
+                        .Missing => {
+                            units.group.closed_prefix = .Found(
+                                closed_prefix(
+                                    hint,
+                                    native->arguments,
+                                    native->compiler_identity,
+                                    root,
+                                    join(
+                                        target.layout.scope,
+                                        f"state/.carven-closed-prefix/{target.name}"
+                                    ),
+                                    units.flag,
+                                    progress
+                                )?
+                            );
+                        },
+                        .Found(_) => {},
+                    }
+                }
+                let shared: String = if closed != nullptr {
+                    match units.group.closed_prefix {
+                        .Found(value) => value,
+                        .Missing => "",
+                    }
+                } else { "" };
+                if shared.is_empty() && units.group.prefix.is_empty() {
+                    select_shared_prefix(&units, progress)?;
+                    if units.group.prefix.is_empty() {
+                        units.group.prefix = ensure_prefix(
+                            hint.header,
+                            units.group.native.arguments,
+                            units.group.native.identity,
+                            root,
+                            units.flag,
+                            false,
+                            progress
+                        )?;
+                    }
+                }
+                if shared.is_empty() { units.group.prefix } else { shared }
+            },
+            _ => "",
+        };
+        let production = units.group.production;
+        let logical = if production.is_empty() { target.generated_source_root } else {
+            f"carven-generated/{target.name}"
+        };
+        let shared_prefix = match units.group.closed_prefix {
+            .Found(path) => !path.is_empty() && path == prefix,
+            .Missing => false,
+        };
+        let regular = object_file(
+            &&source,
+            arguments,
+            object_root,
+            state_root,
+            units.flag,
+            prefix,
+            units.group.native.package_headers
+        );
+        let fallback: Lookup<ObjectFile> = if !production.is_empty()
+            && closed != nullptr
+            && shared_prefix
+        {
+            .Found(regular)
+        } else { .Missing };
+        var object = regular;
+        match fallback {
+            .Found(_) => {
+                var mapped = Vector<String>::from_slice(arguments);
+                mapped.push(f"-ffile-prefix-map={units.group.closed_root}/={logical}/");
+                if target.layout.generated != units.group.closed_root =>
+                    mapped.push(f"-ffile-prefix-map={target.layout.generated}/={logical}/");
+                let source = object.source;
+                object = object_file(
+                    &&source,
+                    mapped,
+                    object_root,
+                    state_root,
+                    units.flag,
+                    prefix,
+                    units.group.native.package_headers
+                );
+            },
+            .Missing => {},
+        }
+        if library == nullptr => object.compile_inputs = target.compile_inputs;
+        // A native proof based only on preprocessing cannot vouch for a file
+        // that may first be opened by code generation or the assembler.
+        let closed_action = object.compile_inputs.is_empty();
+        let persistent = library != nullptr && (*library).persistent;
+        let library_share = library_key(
+            reuse.enabled || persistent,
+            object.source,
+            library,
+            units.flag,
+            object.package_headers
+        );
+        let direct = units.group.direct_authored;
+        let authored = if library == nullptr
+            && reusable
+            && closed_action
+            && object.prefix.is_empty()
+            && units.group.authored_sources.contains(object.source)
+        {
+            if direct {
+                authored_key(object, units.group.native.compiler_identity, units.flag)
+            } else {
+                metadata_key([units.group.authored_group, object.source])
+            }
+        } else { "" };
+        let generated = if closed_action
+            && closed != nullptr
+            && uses_closed_prefix(units.group, object)
+        {
+            generated_key(
+                object,
+                if production.is_empty() { units.group.authored_group } else { production },
+                target.layout.generated,
+                units.group.closed_root,
+                logical,
+                units.group.native.compiler_identity,
+                units.flag
+            )
+        } else { "" };
+        var choice: Lookup<ProductionChoice> = if production.is_empty() { .Missing } else {
+            production_choice(object, production, generated)
+        };
+        var share = if !generated.is_empty() {
+            generated
+        } else if authored.is_empty() { library_share } else { authored };
+        let sdk_key: String = if persistent {
+            sdk_cache_key(reuse.sdk_cache, units.group.native.sdk, object, arguments, units.flag)
+        } else { "" };
+        let delivery_claim: String = match units.group.delivery {
+            .Found(inputs) if units.delivered_prefix
+                && !prefix.is_empty()
+                && inputs.eligible(object.source) =>
+                f"production/{target.name}/{inputs.logical(object.source)}",
+            _ => "",
+        };
+        if (!share.is_empty() && active.contains(share))
+            || (!delivery_claim.is_empty() && active.contains(delivery_claim))
+        {
+            deferred.push(object.source);
+            continue;
+        }
+        var peer = false;
+        var sdk_claim: Lookup<SDKClaim> = .Missing;
+        if reusable {
+            var paths: Vector<String> = [];
+            var shared_paths = 0usize;
+            let delivered = match units.group.delivery {
+                .Found(inputs) if !delivery_claim.is_empty() =>
+                    inputs.object(cached_text(f"{object.state_file}.node")),
+                _ => String {},
+            };
+            // A node suggests the physical output. Only its signed dependency
+            // record can select it. A stale node can coexist with a local object.
+            var candidate = object;
+            if !delivered.is_empty() => candidate.path = delivered;
+            var count = units.dependency_head.validate(
+                candidate,
+                identity,
+                &units.before,
+                &paths,
+                &shared_paths
+            );
+            if !delivered.is_empty() {
+                var selected = count != 0;
+                if count == 0 {
+                    count = units.dependency_head.validate(
+                        object,
+                        identity,
+                        &units.before,
+                        &paths,
+                        &shared_paths
+                    );
+                }
+                if count == 0
+                    && (units.lookup_delivery.contains(
+                            metadata_key([lookup_recipe(object), delivered])
+                        )
+                        || (units.group.native.search_delta.added.is_empty()
+                            && units.lookup_reuse.contains(lookup_recipe(object))))
+                {
+                    count = retain_action(
+                        candidate,
+                        units.group.native,
+                        &units.before,
+                        &units.after,
+                        &paths
+                    );
+                    selected = count != 0;
+                }
+                if selected {
+                    let source = object.source;
+                    units.production_objects.insert(&&source, &&delivered);
+                }
+            }
+            if count == 0
+                && library == nullptr
+                && !units.lookup_reuse.is_empty()
+                && units.lookup_reuse.contains(lookup_recipe(object)) =>
+                count = retain_action(
+                    object,
+                    units.group.native,
+                    &units.before,
+                    &units.after,
+                    &paths
+                );
+            if count == 0 {
+                match fallback {
+                    .Found(ordinary) => {
+                        count = current_dependencies(ordinary, identity, &units.before, &paths);
+                        if count != 0 => object = ordinary;
+                    },
+                    .Missing => {},
+                }
+            }
+            if count == 0 =>
+                count = current_production_object(&units, &object, identity, &paths, choice);
+            if count == 0 && closed != nullptr {
+                let matched: Lookup<ProductionChoice> = match choice {
+                    .Found(node) => matching_production(
+                        &reuse.generated,
+                        node,
+                        object,
+                        units.group.closed_root,
+                        *closed
+                    ),
+                    .Missing => .Missing,
+                };
+                choice = matched;
+                count = current_production_object(&units, &object, identity, &paths, choice);
+            }
+            if count != 0 && receipt.active() {
+                receipt.select(units.before, units.dependency_head.prefix(shared_paths), true);
+                receipt.select(units.before, paths, true);
+            }
+            var matched = false;
+            if count == 0
+                && share.is_empty()
+                && !units.group.peers.root.is_empty()
+                && units.delivered_prefix
+                && !object.prefix.is_empty()
+                && object.prefix == units.group.prefix
+                && units.group.closed_inputs.contains(object.source)
+                && unpublished(object)
+            {
+                share = generated_key(
+                    object,
+                    "peer",
+                    target.layout.generated,
+                    units.group.peers.root,
+                    "",
+                    units.group.native.compiler_identity,
+                    units.flag
+                );
+                peer = !share.is_empty();
+                if peer && active.contains(share) {
+                    deferred.push(object.source);
+                    continue;
+                }
+                if peer => matched = reuse.peers.borrow(
+                    share,
+                    object,
+                    &units.group.peers,
+                    units.group.native,
+                    units.group.closed_inputs,
+                    units.group.scheduled,
+                    &paths
+                );
+            }
+            let borrowed = matched
+                || count == 0
+                    && borrow_authored(
+                        &reuse.authored,
+                        authored,
+                        object,
+                        units.group.native.compiler_identity,
+                        units.group.native.sdk,
+                        direct
+                    );
+            let local = count == 0
+                && !borrowed
+                && reuse_library_object(&reuse, library_share, object, identity)?;
+            var shared = false;
+            if count == 0 && !borrowed && !local {
+                match checkout_sdk(
+                    &reuse.sdk_cache,
+                    sdk_key,
+                    object,
+                    arguments,
+                    units.flag,
+                    identity,
+                    units.group.native.sdk_directories
+                ) {
+                    .Hit => { shared = true; },
+                    .Compile(claim) => { sdk_claim = claim; },
+                    .Busy(path) => {
+                        blocked_sdk = path;
+                        deferred.push(object.source);
+                        continue;
+                    },
+                }
+            }
+            if borrowed || local || shared {
+                if !matched => paths = tracked_dependencies(object, &units.packages);
+                count = paths.length();
+                publish_object(object, identity, &units.after, &paths)?;
+                if receipt.active() => append_paths(&units.rebuilt_inputs, paths.slice(0, count));
+                if borrowed || local => reuse.hits += 1;
+            }
+            if count != 0 {
+                if direct && !authored.is_empty() && !borrowed {
+                    remember_authored(
+                        &reuse.authored,
+                        reuse.output,
+                        authored,
+                        object,
+                        identity,
+                        units.group.native.compiler_identity,
+                        paths.slice(0, count)
+                    );
+                }
+                remember(&reuse, library_share, object);
+                discover(
+                    object,
+                    paths.slice(0, count),
+                    units.dependency_head.prefix(shared_paths),
+                    &units.group,
+                    units.before,
+                    &units.headers,
+                    &units.ready,
+                    units.archived_sources
+                )?;
+                continue;
+            }
+        }
+        match sdk_claim {
+            .Found(_) => {
+                observe_sdk(
+                    &reuse.sdk_cache,
+                    units.group.native.sdk,
+                    units.group.native.sdk_inputs,
+                    units.group.native.sdk_directories
+                );
+                if !reuse.sdk_cache.observed => sdk_claim = .Missing;
+            },
+            .Missing => {},
+        }
+
+        if !delivery_claim.is_empty() {
+            let probe = match units.group.delivery {
+                .Found(&inputs) => inputs.probe(object, units.group.native.compiler_identity),
+                .Missing => .Missing,
+            };
+            match probe {
+                .Found(value) => {
+                    write_text(object.state_file, "")?;
+                    units.ready.append(deferred);
+                    return .Found({
+                        object: &&object,
+                        share: delivery_claim,
+                        delivery: .Checking(value),
+                        ...
+                    });
+                },
+                .Missing => {},
+            }
+        }
+        write_text(object.state_file, "")?;
+        let declared = units.group.closed_runtime_headers.find(object.source);
+        let runtime: [String] = if declared == nullptr { [] } else { *declared };
+        let proof: Lookup<GeneratedJob> = if closed == nullptr { .Missing } else {
+            generated_job(
+                &reuse.generated,
+                generated,
+                object,
+                units.group.closed_root,
+                *closed,
+                choice,
+                logical,
+                production,
+                units.group.native.sdk,
+                runtime
+            )
+        };
+        units.ready.append(deferred);
+        return .Found({
+            object: &&object,
+            peer: peer,
+            share: &&share,
+            sdk_claim: &&sdk_claim,
+            generated: &&proof,
+            delivery: .Local,
+            fallback: &&fallback,
+        });
+    }
+}
+
+private const fn uses_closed_prefix(group: CompileGroup, object: ObjectFile) -> bool =>
+    match group.closed_prefix {
+        .Found(path) => !path.is_empty() && object.prefix == path,
+        .Missing => false,
+    };
+
+const fn current_generated_donor(&reuse: Reuse, object: ObjectFile, job: GeneratedJob) -> bool =>
+    generated_external_action_current(&reuse.generated, object, job.external);
+
+private const fn silent_donor(job: GeneratedJob) -> bool =>
+    job.donor_diagnostics.is_empty()
+    || try {
+        read_bytes(job.donor_diagnostics)?.is_empty()
+    } catch {
+        FileError(_) => false,
+    };
+
+// A retry keeps its scheduler slot and uses the same submission path.
+const fn advance_delivery(&units: Units, &pending: PendingUnit, status: i32) -> bool {
+    var next: UnitDelivery = .Local;
+    match pending.delivery {
+        .Checking(&probe) => {
+            let selected = match units.group.delivery {
+                .Found(&inputs) if status == 0
+                    && cached_text(f"{pending.object.state_file}.stderr").is_empty() =>
+                    inputs.select(pending.object, probe),
+                _ => .Missing,
+            };
+            match selected {
+                .Found(node) => {
+                    let hit = !probe.lookup.is_empty();
+                    if hit && !delivered(node) {
+                        probe.lookup.clear();
+                        return true;
+                    }
+                    next = .Selected(node, hit);
+                },
+                .Missing => {},
+            }
+        },
+        _ => return false,
+    }
+    pending.delivery = &&next;
+    match pending.delivery {
+        .Selected(_, _) => return false,
+        _ => {},
+    }
+    for suffix in [".includes", ".inputs", ".pending.o"] {
+        try {
+            remove(f"{pending.object.state_file}{suffix}")?;
+        } catch {
+            FileError(_) => {},
+        }
+    }
+    return true;
+}
+
+const fn finish_unit(
+    &units: Units,
+    &pending: PendingUnit,
+    &reuse: Reuse,
+    &receipt: Receipt
+) throw BuildError {
+    var paths: Vector<String> = [];
+    match pending.delivery {
+        .Selected(&node, hit) => {
+            pending.share = "";
+            pending.object.path = node.path;
+            accept_delivery(&node, pending.object, !hit)?;
+            for input in node.inputs {
+                if !units.packages.packaged(input) => paths.push(input);
+            }
+            if hit => reuse.hits += 1;
+            let source = pending.object.source;
+            let path = node.path;
+            units.production_objects.insert(&&source, &&path);
+        },
+        .Local => { paths = tracked_dependencies(pending.object, &units.packages); },
+        .Checking(_) => assert(false, "a pending lookup cannot complete an object"),
+    }
+    let object = pending.object;
+    if !object.compile_inputs.is_empty()
+        && compile_input_stamp(object.compile_inputs)? != units.compile_input_stamp =>
+        throw BuildError {
+            message: f"native compile input changed while compiling '{object.source}'",
+            ...
+        };
+    let share = pending.share;
+    let sdk_claim = pending.sdk_claim;
+    let inputs = units.group.closed_inputs.find(object.source);
+    let witness = match pending.generated {
+        .Found(job) if job.ticket.is_empty() && inputs != nullptr && silent_donor(job) =>
+            capture_generated(
+                &reuse.generated,
+                object,
+                units.group.closed_root,
+                *inputs,
+                job.trace,
+                job.external
+            ),
+        _ => .Missing,
+    };
+    let external = match pending.generated {
+        .Found(job) => job.external,
+        .Missing => GeneratedExternal {},
+    };
+    discard_generated(&pending);
+    let count = paths.length();
+
+    if units.group.native.reusable {
+        let library = units.group.native.libraries.find(object.source);
+        let identity = if library == nullptr { units.group.native.identity } else { (*library).identity };
+        publish_object(object, identity, &units.after, &paths)?;
+        match sdk_claim {
+            .Found(claim) => {
+                assert(library != nullptr, "an SDK claim belongs to a scoped library object");
+                save_sdk(
+                    reuse.sdk_cache,
+                    claim,
+                    object,
+                    (*library).arguments,
+                    units.flag,
+                    identity,
+                    paths.slice(0, count)
+                );
+            },
+            .Missing => {},
+        }
+        if receipt.active() {
+            append_paths(&units.rebuilt_inputs, paths.slice(0, count));
+            if !object.prefix.is_empty() {
+                let prefix = object.prefix;
+                units.rebuilt_inputs.insert(&&prefix);
+            }
+        }
+        remember(
+            &reuse,
+            library_key(reuse.enabled, object.source, library, units.flag, object.package_headers),
+            object
+        );
+        if pending.peer {
+            reuse.peers.remember(share, object, identity, units.group.peers);
+        }
+        match witness {
+            .Found(value) if value.external.is_empty()
+                || generated_external_current(&reuse.generated, object, external) => {
+                assert(inputs != nullptr, "a generated witness has a closed input graph");
+                remember_generated(
+                    &reuse.generated,
+                    share,
+                    object,
+                    units.group.closed_root,
+                    identity,
+                    *inputs,
+                    value,
+                    external
+                );
+            },
+            .Missing if !pending.peer
+                && library == nullptr
+                && !share.is_empty()
+                && !uses_closed_prefix(units.group, object) => {
+                remember_authored(
+                    &reuse.authored,
+                    reuse.output,
+                    share,
+                    object,
+                    identity,
+                    units.group.native.compiler_identity,
+                    paths.slice(0, count)
+                );
+            },
+            .Found(_) | .Missing => {},
+        }
+    }
+
+    discover(
+        object,
+        paths.slice(0, count),
+        [],
+        &units.group,
+        units.after,
+        &units.headers,
+        &units.ready,
+        units.archived_sources
+    )?;
+}

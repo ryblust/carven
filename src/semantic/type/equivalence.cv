@@ -1,0 +1,553 @@
+import .canonical using {
+    CallableShape,
+    CppName,
+    CppOperation,
+    CppQuery,
+    CppScope,
+    TypeID,
+    same_type,
+}
+import .extent using completed_extent;
+import .forms using {
+    ArgumentRef,
+    ArrayExtent,
+    BoundTypeID,
+    FailureAtom,
+    FailureRef,
+    FailureTerm,
+    Proof,
+    TypeRef
+}
+import .identity using { same_parameter, same_ref }
+import semantic.failure.graph using read_terms;
+import semantic.program.catalog using CatalogView;
+import semantic.program.model using StaticValues;
+
+private const fn same_extent(
+    view: CatalogView,
+    values: StaticValues,
+    left: ArrayExtent,
+    right: ArrayExtent
+) -> bool =>
+    match completed_extent(view.roots, values, left) {
+        .Known(first) => match completed_extent(view.roots, values, right) {
+            .Known(second) => first == second,
+            .Unknown => false,
+        },
+        .Unknown => match completed_extent(view.roots, values, right) {
+            .Known(_) => false,
+            .Unknown => match left {
+                .Known(_) => false,
+                .Source(first) => match right {
+                    .Known(_) => false,
+                    .Source(second) =>
+                        first.module == second.module
+                        && first.expression.index == second.expression.index,
+                },
+            },
+        },
+    };
+
+private const fn same_scope(left: CppScope, right: CppScope) -> bool =>
+    match left {
+        .Global => match right {
+            .Global => true,
+            _ => false
+        },
+        .Module(index) => match right {
+            .Module(other) => index == other,
+            _ => false
+        },
+    };
+
+private const fn ref_equality(
+    view: CatalogView,
+    values: StaticValues,
+    left: TypeRef,
+    right: TypeRef
+) -> Proof {
+    if equivalent_ref(view, values, left, right) => return .Yes;
+    return match left {
+        .Concrete(_) => match right {
+            .Concrete(_) => .No,
+            _ => .Pending
+        },
+        .Bound(_) => .Pending,
+    };
+}
+
+private const fn exclusions_cover(
+    view: CatalogView,
+    values: StaticValues,
+    left: [TypeRef],
+    right: [TypeRef]
+) -> Proof {
+    var pending = false;
+    for type in left {
+        var found = false;
+        var unknown = false;
+        for other in right {
+            match ref_equality(view, values, type, other) {
+                .Yes => { found = true; },
+                .Pending => { unknown = true; },
+                .No => {},
+            }
+        }
+        if !found {
+            if !unknown => return .No;
+            pending = true;
+        }
+    }
+    return if pending { .Pending } else { .Yes };
+}
+
+private const fn equivalent_atom(
+    view: CatalogView,
+    values: StaticValues,
+    left: FailureAtom,
+    right: FailureAtom
+) -> Proof =>
+    match left {
+        .Type(type) => match right {
+            .Type(other) => ref_equality(view, values, type, other),
+            _ => .Pending,
+        },
+        .Parameter(parameter) => match right {
+            .Parameter(other) => if same_parameter(parameter, other) { .Yes } else { .Pending },
+            _ => .Pending,
+        },
+        .Callable(_) => .Pending,
+    };
+
+private const fn equivalent_term(
+    view: CatalogView,
+    values: StaticValues,
+    left: FailureTerm,
+    right: FailureTerm
+) -> Proof {
+    let atom = equivalent_atom(view, values, left.atom, right.atom);
+    if atom != .Yes => return atom;
+    let first = exclusions_cover(view, values, left.excluded, right.excluded);
+    let second = exclusions_cover(view, values, right.excluded, left.excluded);
+    if first == .No || second == .No => return .No;
+    return if first == .Pending || second == .Pending { .Pending } else { .Yes };
+}
+
+private struct FailureTerms {
+    terms: Vector<FailureTerm>,
+    pending: bool,
+}
+
+private const fn append_normalized_term(
+    view: CatalogView,
+    values: StaticValues,
+    &terms: Vector<FailureTerm>,
+    term: FailureTerm
+) {
+    var excluded: Vector<TypeRef> = [];
+    match term.atom {
+        .Type(type) => {
+            for other in term.excluded {
+                match ref_equality(view, values, type, other) {
+                    .Yes => { return; },
+                    .Pending => excluded.push(other),
+                    .No => {},
+                }
+            }
+        },
+        _ => {
+            excluded = term.excluded;
+        },
+    }
+    let normalized = FailureTerm {
+        atom: term.atom,
+        excluded: &&excluded
+    };
+    for previous in terms {
+        if equivalent_term(view, values, previous, normalized) == .Yes => return;
+    }
+    terms.push(normalized);
+}
+
+private const fn expanded_failures(
+    view: CatalogView,
+    values: StaticValues,
+    reference: FailureRef
+) -> FailureTerms {
+    var result = FailureTerms {};
+    for term in read_terms(view.type_forms, view.callables, [reference], .Closed, view.inputs) {
+        match term.atom {
+            .Callable(_) => { result.pending = true; },
+            _ => append_normalized_term(view, values, &result.terms, term),
+        }
+    }
+    return result;
+}
+
+private const fn terms_cover(
+    view: CatalogView,
+    values: StaticValues,
+    left: [FailureTerm],
+    right: [FailureTerm]
+) -> Proof {
+    var pending = false;
+    for term in left {
+        var found = false;
+        var unknown = false;
+        for other in right {
+            match equivalent_term(view, values, term, other) {
+                .Yes => { found = true; },
+                .Pending => { unknown = true; },
+                .No => {},
+            }
+        }
+        if !found {
+            if !unknown => return .No;
+            pending = true;
+        }
+    }
+    return if pending { .Pending } else { .Yes };
+}
+
+private const fn canonical_terms(terms: [FailureTerm]) -> bool {
+    for term in terms {
+        if !term.excluded.is_empty() => return false;
+        match term.atom {
+            .Type(.Concrete(_)) => {},
+            _ => return false,
+        }
+    }
+    return true;
+}
+
+private const fn equivalent_parts(
+    view: CatalogView,
+    values: StaticValues,
+    left: FailureRef,
+    right: FailureRef
+) -> Proof {
+    let first = expanded_failures(view, values, left);
+    let second = expanded_failures(view, values, right);
+    if first.pending || second.pending => return .Pending;
+    let forward = terms_cover(view, values, first.terms, second.terms);
+    let backward = terms_cover(view, values, second.terms, first.terms);
+    if forward == .Yes && backward == .Yes => return .Yes;
+    return if canonical_terms(first.terms) && canonical_terms(second.terms) {
+        .No
+    } else {
+        .Pending
+    };
+}
+
+private const fn equivalent_arguments(
+    view: CatalogView,
+    values: StaticValues,
+    left: [ArgumentRef],
+    right: [ArgumentRef]
+) -> bool {
+    if left.length() != right.length() => return false;
+    for index in 0..left.length() {
+        let equal = match left[index] {
+            .Type(type) => match right[index] {
+                .Type(other) => equivalent_ref(view, values, type, other),
+                _ => false,
+            },
+            .Failures(parts) => match right[index] {
+                .Failures(others) => equivalent_parts(view, values, parts, others) == .Yes,
+                _ => false,
+            },
+        };
+        if !equal => return false;
+    }
+    return true;
+}
+
+private const fn equivalent_refs(
+    view: CatalogView,
+    values: StaticValues,
+    left: [TypeRef],
+    right: [TypeRef]
+) -> bool {
+    if left.length() != right.length() => return false;
+    for index in 0..left.length() {
+        if !equivalent_ref(view, values, left[index], right[index]) => return false;
+    }
+    return true;
+}
+
+private const fn equivalent_cpp(
+    view: CatalogView,
+    values: StaticValues,
+    left: CppName<TypeRef>,
+    right: CppName<TypeRef>
+) -> bool {
+    if !same_scope(left.scope, right.scope) || left.parts.length() != right.parts.length() {
+        return false;
+    }
+    for index in 0..left.parts.length() {
+        if left.parts[index].name != right.parts[index].name
+            || !equivalent_refs(
+                view,
+                values,
+                left.parts[index].arguments,
+                right.parts[index].arguments
+            )
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+private const fn equivalent_cpp_operation(
+    view: CatalogView,
+    values: StaticValues,
+    left: CppOperation<CppName<TypeRef>>,
+    right: CppOperation<CppName<TypeRef>>
+) -> bool =>
+    match left {
+        .Name(name) => match right {
+            .Name(other) => equivalent_cpp(view, values, name, other),
+            _ => false,
+        },
+        .Call(name) => match right {
+            .Call(other) => equivalent_cpp(view, values, name, other),
+            _ => false,
+        },
+        .Construct(name) => match right {
+            .Construct(other) => equivalent_cpp(view, values, name, other),
+            _ => false,
+        },
+        .Index => match right {
+            .Index => true,
+            _ => false,
+        },
+        .Invoke => match right {
+            .Invoke => true,
+            _ => false,
+        },
+        .Member(name) => match right {
+            .Member(other) => name == other,
+            _ => false,
+        },
+        .Method(name) => match right {
+            .Method(other) => name == other,
+            _ => false,
+        },
+    };
+
+private const fn equivalent_cpp_query(
+    view: CatalogView,
+    values: StaticValues,
+    left: CppQuery<TypeRef>,
+    right: CppQuery<TypeRef>
+) -> bool {
+    if !equivalent_cpp_operation(view, values, left.operation, right.operation)
+        || left.operands.length() != right.operands.length() =>
+        return false;
+    for index in 0..left.operands.length() {
+        if left.operands[index].access != right.operands[index].access
+            || !equivalent_ref(
+                view,
+                values,
+                left.operands[index].value_type,
+                right.operands[index].value_type
+            ) =>
+            return false;
+    }
+    return true;
+}
+
+// Recipe identity preserves extent occurrences. Layout and duplicate-failure
+// proofs additionally compare completed extents without changing those keys.
+private const fn equivalent_ref(
+    view: CatalogView,
+    values: StaticValues,
+    left: TypeRef,
+    right: TypeRef
+) -> bool {
+    if same_ref(left, right) => return true;
+    return match left {
+        .Concrete(type) => match right {
+            .Concrete(other) => same_type(type, other),
+            .Bound(id) => concrete_equivalent(view, values, type, id),
+        },
+        .Bound(id) => match right {
+            .Concrete(type) => concrete_equivalent(view, values, type, id),
+            .Bound(other) => match view.type_forms.nodes[id.index].kind {
+                .Parameter(parameter) => match view.type_forms.nodes[other.index].kind {
+                    .Parameter(value) => same_parameter(parameter, value),
+                    _ => false,
+                },
+                .Apply(first) => match view.type_forms.nodes[other.index].kind {
+                    .Apply(second) =>
+                        first.definition.index == second.definition.index
+                        && equivalent_arguments(view, values, first.arguments, second.arguments),
+                    _ => false,
+                },
+                .Pointer(child, access) => match view.type_forms.nodes[other.index].kind {
+                    .Pointer(value, mode) =>
+                        access == mode && equivalent_ref(view, values, child, value),
+                    _ => false,
+                },
+                .Slice(child) => match view.type_forms.nodes[other.index].kind {
+                    .Slice(value) => equivalent_ref(view, values, child, value),
+                    _ => false,
+                },
+                .Array(child, extent) => match view.type_forms.nodes[other.index].kind {
+                    .Array(value, count) =>
+                        same_extent(view, values, extent, count)
+                        && equivalent_ref(view, values, child, value),
+                    _ => false,
+                },
+                .Tuple(children) => match view.type_forms.nodes[other.index].kind {
+                    .Tuple(others) => equivalent_refs(view, values, children, others),
+                    _ => false,
+                },
+                .Callable(signature) => match view.type_forms.nodes[other.index].kind {
+                    .Callable(other) => equivalent_callable(view, values, signature, other),
+                    _ => false,
+                },
+                .Cpp(name) => match view.type_forms.nodes[other.index].kind {
+                    .Cpp(other_name) => equivalent_cpp(view, values, name, other_name),
+                    _ => false,
+                },
+                .CppQuery(query) => match view.type_forms.nodes[other.index].kind {
+                    .CppQuery(other_query) => equivalent_cpp_query(
+                        view,
+                        values,
+                        query,
+                        other_query
+                    ),
+                    _ => false,
+                },
+            },
+        },
+    };
+}
+
+private const fn equivalent_callable(
+    view: CatalogView,
+    values: StaticValues,
+    left: CallableShape<TypeRef, FailureRef>,
+    right: CallableShape<TypeRef, FailureRef>
+) -> bool {
+    if left.parameters.length() != right.parameters.length()
+        || !equivalent_ref(view, values, left.result, right.result)
+        || equivalent_parts(view, values, left.failures, right.failures) != .Yes =>
+        return false;
+    for index in 0..left.parameters.length() {
+        let first = left.parameters[index];
+        let second = right.parameters[index];
+        if first.stage != second.stage
+            || first.access != second.access
+            || !equivalent_ref(view, values, first.value_type, second.value_type) =>
+            return false;
+    }
+    return true;
+}
+
+private const fn equivalent_closed_callable(
+    view: CatalogView,
+    values: StaticValues,
+    left: CallableShape<TypeRef, FailureRef>,
+    right: CallableShape<TypeID, Vector<TypeID>>
+) -> bool {
+    if left.parameters.length() != right.parameters.length()
+        || !equivalent_ref(view, values, left.result, .Concrete(right.result)) =>
+        return false;
+    for index in 0..left.parameters.length() {
+        let first = left.parameters[index];
+        let second = right.parameters[index];
+        if first.stage != second.stage
+            || first.access != second.access
+            || !equivalent_ref(view, values, first.value_type, .Concrete(second.value_type)) =>
+            return false;
+    }
+    let source = expanded_failures(view, values, left.failures);
+    if source.pending => return false;
+    var target: Vector<FailureTerm> = [];
+    for failure in right.failures {
+        target.push({
+            atom: .Type(.Concrete(failure)),
+            ...
+        });
+    }
+    return terms_cover(view, values, source.terms, target) == .Yes
+        && terms_cover(view, values, target, source.terms) == .Yes;
+}
+
+private const fn concrete_equivalent(
+    view: CatalogView,
+    values: StaticValues,
+    concrete: TypeID,
+    bound: BoundTypeID
+) -> bool =>
+    match view.type_forms.nodes[bound.index].kind {
+        .Apply(_) => {
+            var equal = false;
+            for instance in view.type_forms.instances {
+                if same_type(instance.value_type, concrete)
+                    && equivalent_ref(view, values, .Bound(instance.application), .Bound(bound))
+                {
+                    equal = true;
+                    break;
+                }
+            }
+            equal
+        },
+        .Pointer(child, access) => match view.types[concrete.index].kind {
+            .Pointer(value, mode) =>
+                access == mode && equivalent_ref(view, values, child, .Concrete(value)),
+            _ => false,
+        },
+        .Slice(child) => match view.types[concrete.index].kind {
+            .Slice(value) => equivalent_ref(view, values, child, .Concrete(value)),
+            _ => false,
+        },
+        .Array(child, extent) => match view.types[concrete.index].kind {
+            .Array(value, count) => match completed_extent(view.roots, values, extent) {
+                .Known(length) =>
+                    count == length && equivalent_ref(view, values, child, .Concrete(value)),
+                .Unknown => false,
+            },
+            _ => false,
+        },
+        .Tuple(children) => match view.types[concrete.index].kind {
+            .Tuple(elements) => {
+                var equal = children.length() == elements.length();
+                if equal {
+                    for index in 0..children.length() {
+                        if !equivalent_ref(
+                            view,
+                            values,
+                            children[index],
+                            .Concrete(elements[index])
+                        ) {
+                            equal = false;
+                            break;
+                        }
+                    }
+                }
+                equal
+            },
+            _ => false,
+        },
+        .Callable(signature) => match view.types[concrete.index].kind {
+            .Callable(other) => equivalent_closed_callable(view, values, signature, other),
+            _ => false,
+        },
+        .Parameter(_) | .Cpp(_) | .CppQuery(_) => false,
+    };
+
+const fn contains_equivalent(
+    view: CatalogView,
+    values: StaticValues,
+    types: [TypeRef],
+    value: TypeRef
+) -> bool {
+    for previous in types {
+        if equivalent_ref(view, values, previous, value) => return true;
+    }
+    return false;
+}

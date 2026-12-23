@@ -1,0 +1,180 @@
+import compilation.analysis using { analyze_project, check_source, source_project }
+import compilation.execution using interpret_project;
+import compilation.report using CompilationFailure;
+import evaluation.execution.entry using execute_function;
+import evaluation.execution.model using ExecutionStage;
+import evaluation.native.model using limited_input;
+import evaluation.value.freeze using FrozenView;
+import project.model using ModuleError;
+import project.prepare using prepare_sources;
+import semantic.program.model using { AnalysisError, AnalysisFailure }
+import source.text using { SourceSnapshot, span_bytes }
+import tests.support.analysis using { expect_program_rejection, source_diagnostic }
+import tests.support.execution using { execute_test, named_test_function }
+
+test "Interop: class operations preserve opaque values across Craft boundaries" {
+    try {
+        let project = prepare_sources(
+            [
+                SourceSnapshot {
+                    path: "src/main.cv",
+                    bytes: Vector<u8>::from_slice(
+                        r"""
+                    import vault::api using Vault;
+                    private const saved: Vault = Vault::new("frozen");
+                    fn main() {
+                        var value = Vault::new("private");
+                        let independent = value;
+                        value.append("!");
+                        println(value.read());
+                        println(independent.read());
+                        println(saved.read());
+                        println(value);
+                    }
+                    """.bytes
+                    )
+                },
+                SourceSnapshot {
+                    path: "crafts/vault/api.cv",
+                    bytes: Vector<u8>::from_slice(
+                        r"""
+                    private struct Stored { text: String }
+                    export class Vault {
+                        value: Stored,
+
+                        const fn new(text: str) -> Vault => { value: { text: text } };
+                        const fn read(self) -> str => self.view();
+
+                        const fn append(&self, text: str) {
+                            self.value.text.append(text);
+                        }
+
+                        private const fn view(self) -> str => self.value.text.as_str();
+                    }
+                    """.bytes
+                    )
+                },
+            ],
+            "src/main.cv"
+        )?;
+        check(
+            interpret_project(project, [], limited_input(10000, .Empty))?.text(
+                .Standard
+            ) == "private!\nprivate\nfrozen\nVault\n"
+        );
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Interop: native names are admitted without inspecting headers or installed providers" {
+    try {
+        assert(
+            check_source(
+                r"""
+            import <unavailable.hpp> using vendor::api as native;
+            fn bump(&value: i32) { value += 1; }
+            fn main() {
+                var packet: native::Packet = ::vendor::api::make();
+                let value = packet.code as i32;
+                bump(&packet.code);
+                native::touch(&packet.code);
+                native::use(value);
+                native::async(value);
+            }
+            """.bytes,
+                limited_input(1000000, .Empty)
+            )?.is_empty(),
+            "this test helper expects no static output"
+        );
+        assert(
+            check_source(
+                "fn main() { let value = ::vendor::number() as i32; }".bytes,
+                limited_input(1000000, .Empty)
+            )?.is_empty(),
+            "this test helper expects no static output"
+        );
+        let checked = analyze_project(
+            source_project(
+                r"""
+            import <unavailable.hpp> using vendor::api as native;
+            const fn main() {
+                if false { native::read(7); }
+                println(7);
+            }
+            """.bytes
+            )?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        check(execute_test(program, .Static, 10000)?.output.text(.Standard) == "7\n");
+        check(execute_test(program, .Interpreted, 10000)?.output.text(.Standard) == "7\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+    for source in [
+        "import <vendor.hpp> using vendor::api as native; struct native {} fn main() {}",
+        "import <vendor.hpp> using vendor::class; fn main() {}",
+        "fn main() { ::vendor::class(); }",
+        "import <vendor.hpp>; fn main() { unavailable(); }",
+        "import <vendor.hpp> using vendor::api as native; fn main() { var packet: native::Packet = native::make(); native::use(packet.code, native::reset(&packet)); }",
+    ] {
+        expect_program_rejection(source);
+    }
+}
+
+test "Interop: reached native operations still require a provider when C++ fragments are present" {
+    let source = r"""
+        import <unavailable.hpp> using vendor::api as native;
+        #[cpp] ---
+        namespace vendor::api { int read(int value) noexcept { return value; } }
+        ---
+        const fn main() { let value = native::read(7) as i32; }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let function = named_test_function(program, "main");
+        const for stage in [ExecutionStage::Static, .Interpreted] {
+            try {
+                execute_function(
+                    program,
+                    {
+                        function: function,
+                        arguments: FrozenView::empty()
+                    },
+                    stage,
+                    limited_input(10000, .Empty)
+                )?;
+                fail("a reached native operation requires its execution provider");
+            } catch {
+                AnalysisFailure(failure) => {
+                    check(failure.output.is_empty());
+                    require(failure.issues.length() == 1);
+                    match failure.issues[0] {
+                        .Unavailable(issue) => check(
+                            str::from_utf8_unchecked(
+                                span_bytes(source.bytes, issue.span)
+                            ) == "native::read(7)"
+                        ),
+                        .Source(error) => fail(error.error.message),
+                        .Interrupted(_) | .Report(_) | .Diagnostic(_) | .Uncaught(_) => fail(
+                            "the native call must report its unavailable execution capability"
+                        ),
+                    }
+                },
+            }
+        }
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}

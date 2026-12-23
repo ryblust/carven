@@ -19,8 +19,11 @@ auto wait_ready(Children&... children) noexcept -> WaitReadyAwaiter<sizeof...(Ch
 
 namespace detail {
 
-template<typename... Inputs>
+template<bool Place, typename... Inputs>
 struct CompositionSlots;
+
+template<typename... Inputs>
+struct BatchCompositionSlots;
 
 struct ChildSlot final {
     ChildSlot* next;
@@ -81,7 +84,7 @@ public:
         auto await_ready() const noexcept -> bool;
 
         template<typename Promise>
-        auto await_suspend(std::coroutine_handle<Promise> handle) noexcept -> void;
+        auto await_suspend(std::coroutine_handle<Promise> handle) noexcept -> bool;
 
         auto await_resume() const noexcept -> void;
     };
@@ -143,7 +146,7 @@ inline auto ChildScope::CloseAwaiter::await_ready() const noexcept -> bool {
 
 template<typename Promise>
 inline auto ChildScope::CloseAwaiter::await_suspend(std::coroutine_handle<Promise> handle) noexcept
-    -> void {
+    -> bool {
     auto& activation = handle.promise().state;
     detail::require_protocol(&activation == scope->owner && scope->phase == Phase::Open);
     scope->phase = Phase::Closing;
@@ -154,9 +157,24 @@ inline auto ChildScope::CloseAwaiter::await_suspend(std::coroutine_handle<Promis
             }
         }
     }
+    auto consumed = true;
+    for (const auto* child = scope->children; child != nullptr; child = child->next) {
+        consumed &= child->frame == nullptr;
+    }
+    if (consumed) {
+        while (scope->children != nullptr) {
+            auto* child = scope->children;
+            scope->children = child->next;
+            child->scope = nullptr;
+            child->next = nullptr;
+        }
+        scope->phase = Phase::Closed;
+        return false;
+    }
     wake = detail::resume_node(handle, *activation.task);
     scope->continuation = &wake;
     scope->owner->task->driver->enqueue(scope->pump);
+    return true;
 }
 
 inline auto ChildScope::CloseAwaiter::await_resume() const noexcept -> void {
@@ -173,8 +191,11 @@ class Child final {
 
     friend class ChildScope;
 
-    template<typename... Inputs>
+    template<bool Place, typename... Inputs>
     friend struct detail::CompositionSlots;
+
+    template<typename... Inputs>
+    friend struct detail::BatchCompositionSlots;
 
     template<typename T, typename... E>
     friend auto cancel(Child<T, E...>&) noexcept -> void;
@@ -455,6 +476,125 @@ template<typename... Children>
 inline auto wait_ready(Children&... children) noexcept -> WaitReadyAwaiter<sizeof...(Children)> {
     return WaitReadyAwaiter<sizeof...(Children)>({(&children.slot)...}, nullptr, false);
 }
+
+// The generated composition path proves that retaining a successful frame until
+// every sibling completes has no observable cleanup or borrowing consequences.
+template<std::size_t Count>
+class WhenAllAwaiter final {
+    static_assert(Count != 0);
+    std::array<detail::ChildSlot*, Count> children;
+    std::array<detail::CompletionRegistration, Count> registrations {};
+    detail::WorkNode
+        wake {.next = nullptr, .task = nullptr, .argument = nullptr, .invoke = nullptr};
+    std::size_t remaining = Count;
+    bool committed = false;
+    bool successful = false;
+    detail::CancellationRegistration cancellation_registration {
+        .previous = nullptr,
+        .next = nullptr,
+        .driver = nullptr,
+        .task = nullptr,
+        .receiver = this,
+        .notify = [](detail::CancellationRegistration& registration) noexcept {
+            auto& selection = *static_cast<WhenAllAwaiter*>(registration.receiver);
+            selection.commit(false);
+            selection.wake.task->driver->enqueue(selection.wake);
+        }
+    };
+
+    auto detach() noexcept -> void {
+        for (auto& registration : registrations) {
+            registration.detach();
+        }
+        cancellation_registration.detach();
+    }
+
+    auto commit(bool success) noexcept -> void {
+        detail::require_protocol(!committed);
+        committed = true;
+        successful = success;
+        detach();
+    }
+
+    auto observe(std::size_t index) noexcept -> void {
+        const auto* child = children[index];
+        detail::require_protocol(child->frame.done() && remaining != 0);
+        if (child->cancelled(child->child) || child->operation->task->stop_requested()) {
+            commit(false);
+        } else if (--remaining == 0) {
+            commit(true);
+        }
+    }
+
+public:
+    explicit WhenAllAwaiter(std::array<detail::ChildSlot*, Count> values) noexcept
+        : children(values) {
+        for (std::size_t index = 0; index < Count; ++index) {
+            registrations[index] = {
+                .operation = nullptr,
+                .receiver = this,
+                .index = index,
+                .notify = [](detail::CompletionRegistration& registration) noexcept {
+                    auto& selection = *static_cast<WhenAllAwaiter*>(registration.receiver);
+                    selection.observe(registration.index);
+                    if (selection.committed) {
+                        selection.wake.task->driver->enqueue(selection.wake);
+                    }
+                }
+            };
+        }
+    }
+
+    WhenAllAwaiter(const WhenAllAwaiter&) = delete;
+    WhenAllAwaiter(WhenAllAwaiter&&) = delete;
+    auto operator=(const WhenAllAwaiter&) -> WhenAllAwaiter& = delete;
+    auto operator=(WhenAllAwaiter&&) -> WhenAllAwaiter& = delete;
+
+    ~WhenAllAwaiter() noexcept {
+        detail::require_protocol(cancellation_registration.driver == nullptr);
+        for (const auto& registration : registrations) {
+            detail::require_protocol(registration.operation == nullptr);
+        }
+    }
+
+    auto await_ready() const noexcept -> bool { return false; }
+
+    template<typename Promise>
+    auto await_suspend(std::coroutine_handle<Promise> handle) noexcept -> bool {
+        auto& caller = handle.promise().state;
+        wake = detail::resume_node(handle, *caller.task);
+        if (caller.task->cancel_requested()) {
+            commit(false);
+            return false;
+        }
+        for (std::size_t index = 0; index < Count; ++index) {
+            const auto* child = children[index];
+            detail::require_protocol(
+                child->frame != nullptr
+                && child->operation != nullptr
+                && child->operation->task->parent == caller.task
+                && std::holds_alternative<std::monostate>(child->operation->waiter)
+            );
+            child->operation->wait(registrations[index]);
+        }
+        for (std::size_t index = 0; index < Count; ++index) {
+            if (children[index]->frame.done()) {
+                observe(index);
+                if (committed) {
+                    return false;
+                }
+            }
+        }
+        cancellation_registration.task = caller.task;
+        caller.task->driver->subscribe(cancellation_registration);
+        return true;
+    }
+
+    auto await_resume() const noexcept -> bool {
+        detail::require_protocol(committed);
+        return successful;
+    }
+};
 
 template<typename Result, typename... Failures>
 inline auto cancel(Child<Result, Failures...>& child) noexcept -> void {

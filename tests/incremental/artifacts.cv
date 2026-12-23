@@ -1,0 +1,303 @@
+import .project using {
+    VerificationError,
+    build,
+    compare_cold,
+    execute,
+    expect,
+    fixture_project,
+    module_object
+}
+import std::fs using {
+    FileError,
+    join,
+    read_text,
+    remove,
+    signature,
+    write_bytes,
+    write_text,
+    write_text_atomic,
+}
+import std::process using ProcessError;
+
+// Moving an instance between callers must also work when the provider's
+// other functions are available only through archived interfaces.
+private fn verify_retained_calls(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "retained-calls")?;
+    let leaf = join(work, "leaf.cv");
+    let provider = r"""
+        private const step = 1;
+        private fn advance(x: i32) -> i32 => x + step;
+        private fn next(x: i32) -> i32 => advance(x);
+        private const owned = "ok" as String;
+        private const text = owned.as_str();
+        struct Invalid {}
+        fn value() -> String throw Invalid => String::from_str(text);
+        fn offset<T>(n: T) -> i32 =>
+        """;
+    write_text(leaf, f"{provider} next(0);\n")?;
+    write_text(
+        join(work, "pair.cv"),
+        r"""
+        import leaf using { Invalid, value }
+        import std::collections using HashMap;
+
+        struct Pair { a: String, b: String }
+        fn pair() -> Pair throw Invalid {
+            let map = HashMap<usize, i32>::new();
+            assert(map.is_empty());
+            return Pair { a: value()?, b: value()? };
+        }
+        """
+    )?;
+    let main = join(work, "main.cv");
+    write_text(
+        join(work, "middle.cv"),
+        "import leaf using offset;\nfn forward<T>(n: T) -> i32 => offset(n);\n"
+    )?;
+    let other = join(work, "other.cv");
+    write_text(other, "import leaf using offset;\nfn other() -> i32 => 0;\n")?;
+    let entry = r"""
+        import leaf using Invalid;
+        import middle using forward;
+        import other using other;
+        import pair using pair;
+        import std::collections using HashMap;
+
+        fn main() throw Invalid {
+            let both = pair()?;
+            println(both.a, both.b);
+        """;
+    write_text(main, f"{entry}\n}}\n")?;
+    build(compiler, work, "initial", true)?;
+    let object = module_object(work, "pair")?;
+    let before = signature(object)?;
+    let extra = "assert(HashMap<usize, i16>::new().is_empty());";
+    write_text(main, f"{entry}\n{extra}\nprintln(forward(1), other());\n}}\n")?;
+    build(compiler, work, "specialization", true)?;
+    execute(work, "ok ok\n1 0\n")?;
+    expect(signature(object)? == before, "an unrelated specialization rebuilt the pair module")?;
+
+    // Replace the local scalar call chain with a read of private string storage.
+    write_text(leaf, f"{provider} text.byte_length() as i32;\n")?;
+    build(compiler, work, "provider-body", true)?;
+    execute(work, "ok ok\n2 0\n")?;
+
+    // Only the sibling changes. The unchanged main must stop linking
+    // through the forwarding module when the instance becomes shared.
+    write_text(
+        other,
+        f"import leaf using offset;\nimport std::collections using HashMap;\nfn other() -> i32 {{ {extra} return offset(2); }}\n"
+    )?;
+    build(compiler, work, "second-reader", true)?;
+    execute(work, "ok ok\n2 2\n")?;
+    compare_cold(compiler, work, "shared-layout", "ok ok\n2 2\n")?;
+}
+
+// A retained caller must still see Leaf when Box stops exposing it.
+private fn verify_transitive_layout(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "transitive-layout")?;
+    write_text(join(work, "leaf.cv"), "export struct Leaf { x: i32 }\n")?;
+    write_text(
+        join(work, "main.cv"),
+        r"""
+        import leaf using Leaf;
+        import middle using { Box, make }
+        fn score(a: Leaf, b: Box) -> i32 => a.x + b.value;
+        fn main() => println(score(Leaf { x: 2 }, make()));
+        """
+    )?;
+    let middle = join(work, "middle.cv");
+    let linked = r"""
+        import leaf using Leaf;
+        export struct Box { child: Leaf, value: i32 }
+        export fn make() -> Box => Box { child: Leaf { x: 1 }, value: 40 };
+        """;
+    write_text(middle, linked)?;
+    build(compiler, work, "through", true)?;
+    execute(work, "42\n")?;
+    write_text(
+        middle,
+        r"""
+        export struct Box { child: i32, value: i32 }
+        export fn make() -> Box => Box { child: 1, value: 41 };
+        """
+    )?;
+    build(compiler, work, "direct", true)?;
+    execute(work, "43\n")?;
+    write_text(middle, linked)?;
+    build(compiler, work, "restored", true)?;
+    execute(work, "42\n")?;
+}
+
+fn verify_artifacts(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    verify_retained_calls(compiler, directory)?;
+    verify_transitive_layout(compiler, directory)?;
+    let work = fixture_project(directory, "artifacts")?;
+    let main = join(work, "main.cv");
+    let unit = join(work, "unit.cv");
+    write_text(main, "import unit using answer;\nfn main() => println(answer());\n")?;
+    let implementation = r"""
+        fn answer() -> i32 {
+            let values: [usize; 2] = [1, 41];
+            match values.index_of(41) {
+                .Found(1) => {},
+                _ => assert(false),
+            }
+            return 41;
+        }
+        """;
+    write_text(unit, f"{implementation}\nconst test \"first\" {{ check(true); }}\n")?;
+    build(compiler, work, "original", true)?;
+
+    write_text(unit, f"{implementation}\nconst test \"second\" {{ check(true); }}\n")?;
+    build(compiler, work, "test-only-edit", true)?;
+    execute(work, "41\n")?;
+
+    let generated = join(work, "build/debug/generated/app/modules");
+    let source = join(generated, "unit.cpp");
+    // The retained unit still needs the SDK's Lookup layout after header repair.
+    let header = join(generated, "crafts/carven/std/collections.hpp");
+    let original = read_text(source)?;
+    let declaration = read_text(header)?;
+    var corrupted = Vector<u8>::from_slice(original.bytes);
+    corrupted[0] = 0xff;
+    write_bytes(source, corrupted)?;
+    build(compiler, work, "rewritten", true)?;
+    expect(read_text(source)? == original, "an in-place output edit survived the build")?;
+    execute(work, "41\n")?;
+
+    remove(header)?;
+    write_text(main, "import unit using answer;\nfn main() => println(answer() + 1);\n")?;
+    build(compiler, work, "missing-header", true)?;
+    expect(read_text(header)? == declaration, "a retained module lost its generated header")?;
+    execute(work, "42\n")?;
+
+    write_text_atomic(source, "/* replaced output */")?;
+    build(compiler, work, "replaced", true)?;
+    expect(read_text(source)? == original, "a replacement file survived output validation")?;
+    execute(work, "42\n")?;
+
+    // A private failure layout belongs to the module and its process adapter.
+    // Moving the reporting site alone must not change the implementation.
+    let failing = r"""
+        import unit using answer;
+        private struct Detail { count: usize }
+        private enum Problem { Invalid(Detail) }
+        private async fn main(args) throw Problem {
+            if !args.is_empty() => throw .Invalid({ count: args.length() });
+            println(answer() + 2);
+        }
+        """;
+    write_text(main, failing)?;
+    build(compiler, work, "async-entry", true)?;
+    execute(work, "43\n")?;
+    let module_path = join(generated, "main.cpp");
+    let adapter_path = join(work, "build/debug/generated/app/carven/program-entry.cpp");
+    let body = read_text(module_path)?;
+    let adapter = read_text(adapter_path)?;
+    // Restoring the entry must keep the private layouts of both readers.
+    write_text(unit, "fn answer() -> i32 => 42;\n")?;
+    build(compiler, work, "retained-entry", true)?;
+    execute(work, "44\n")?;
+    write_text(unit, f"{implementation}\nconst test \"second\" {{ check(true); }}\n")?;
+    build(compiler, work, "retained-entry-restored", true)?;
+    execute(work, "43\n")?;
+    write_text(main, f"\n{failing}")?;
+    build(compiler, work, "moved-entry", true)?;
+    expect(
+        read_text(adapter_path)? != adapter && read_text(module_path)? == body,
+        "moving the escaped failure location must change only the adapter"
+    )?;
+    execute(work, "43\n")?;
+
+    write_text(main, "fn main(args) => println(args.length());\n")?;
+    build(compiler, work, "separate-entry-restored", true)?;
+    execute(work, "0\n")?;
+}
+
+private const fn linked_records(name: str) -> String {
+    let record = f"private struct Node {{ next: ptr<{name}> }}";
+    let state = f"private enum {name}State {{ Empty, Linked }}";
+    let link = f"private struct {name} {{ previous: ptr<Node>, state: {name}State }}";
+    let body = r"""
+        fn answer() -> i32 {
+            let node = Node {};
+            return if node.next == nullptr { 42 } else { 0 };
+        }
+        """;
+    return f"{state}\n{record}\n{link}\n{body}\n";
+}
+
+fn verify_private_records(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "private-records")?;
+    let main = join(work, "main.cv");
+    let unit = join(work, "unit.cv");
+    let entry = "fn main() => println(answer());";
+    let fragment = "#[cpp] ---\nstatic_assert(true);\n---";
+    write_text(main, f"import unit using answer;\n{fragment}\n{entry}\n")?;
+    write_text(unit, linked_records("Link"))?;
+    build(compiler, work, "opaque", true)?;
+
+    // The retained unit still needs both names after the fragment disappears.
+    write_text(main, f"import unit using answer;\n{entry}\n")?;
+    build(compiler, work, "clear", true)?;
+    execute(work, "42\n")?;
+
+    let reader = module_object(work, "main")?;
+    let before = signature(reader)?;
+    write_text(unit, linked_records("Edge"))?;
+    build(compiler, work, "rename", true)?;
+    expect(
+        signature(reader)? == before,
+        "renaming private records and their enum rebuilt the caller"
+    )?;
+    execute(work, "42\n")?;
+
+    // The declaration owner stays untouched when a different module first needs the layout.
+    // A new, unrelated function changes the public module header, but the
+    // existing caller only needs the declaration of answer.
+    let source = f"{linked_records("Edge")}\nfn other() -> i32 => 17;";
+    let tag = join(work, "tag.cv");
+    let narrow = "enum Tag: u8 { Ready = 1 }\nfn step() -> Tag => .Ready;\n";
+    write_text(tag, narrow)?;
+    write_text(
+        unit,
+        f"import tag using Tag;\n{source}\nstruct Extra {{ value: i32, link: ptr<Tag> }}\n"
+    )?;
+    build(compiler, work, "unused", true)?;
+    expect(signature(reader)? == before, "unrelated module declarations rebuilt the caller")?;
+    let consumer = r"""
+        import tag using step;
+        import unit using { answer, Extra }
+        fn main() {
+            let extra = Extra { value: 1, ... };
+            println(answer() + extra.value, step() as u32);
+        }
+        """;
+    write_text(main, consumer)?;
+    build(compiler, work, "first-use", true)?;
+    execute(work, "43 1\n")?;
+    // A name-only field and a callable must agree on the enum ABI even
+    // when the layout was first materialized for a retained owner.
+    write_text(tag, "enum Tag: u16 { Ready = 300 }\nfn step() -> Tag => .Ready;\n")?;
+    build(compiler, work, "wider", true)?;
+    execute(work, "43 300\n")?;
+    write_text(tag, narrow)?;
+    build(compiler, work, "narrow-again", true)?;
+    execute(work, "43 1\n")?;
+    write_text(main, f"import unit using answer;\n{entry}\n")?;
+    build(compiler, work, "last-use-removed", true)?;
+    execute(work, "42\n")?;
+}

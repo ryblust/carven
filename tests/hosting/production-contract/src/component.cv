@@ -1,0 +1,25 @@
+import .storage using { independent, shared, stored_flag, stored_integer }
+
+struct Report {
+    code: i32,
+    first: i32,
+    last: i32,
+    shares_backing: bool,
+    independent_backing: bool,
+    boolean_payload: bool,
+}
+
+private export(cpp) fn original() -> Report {
+    let values = shared();
+    let integer = stored_integer();
+    let flag = stored_flag();
+    let other = independent();
+    return {
+        code: integer.code,
+        first: integer.witness[0],
+        last: integer.witness[2],
+        shares_backing: addressof(integer.witness[0]) == addressof(flag.witness[0]),
+        independent_backing: addressof(other[0]) != addressof(values[0]),
+        boolean_payload: flag.code,
+    };
+}

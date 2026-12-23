@@ -1,199 +1,307 @@
 import .fingerprint using fingerprint;
-
-import .platform using {
-    files,
-    cached_text,
-    write_text,
-    canonical,
-    resolve,
-    directory,
-    process_error,
-}
-
+import .platform using { canonical, directory, file_error, resolve }
 import std::build using BuildError;
-
+import std::collections using { HashMap, HashSet }
 import std::compiler using {
     Compilation,
+    CompilationCraft,
+    CompilationUnit,
     CompilerError,
-    run_compiler,
-    compilation_record,
-    read_manifest,
-    query_compilation,
+    NominalLayout,
     compilation,
+    compilation_craft,
+    compiler_path,
+    declared_crafts,
+    query_compilation,
+    read_manifest,
+}
+import std::compiler.installation using { ToolchainLayoutError, layout_message, root }
+import std::compiler.timing using { begin_phase, end_phase }
+import std::fs using { FileError, join, parent, status }
+import std::json using { JSONValue, JSONValueError }
+import std::utf using ends_with;
+import <carven/api/driver/project.hpp>;
+
+private const fn compiler_failure(error: CompilerError) -> BuildError => {
+    message: error.message,
+    diagnostics: error.diagnostics,
+};
+
+private const fn invalid_manifest(generated: str) -> BuildError => {
+    message: f"invalid compilation manifest in '{generated}'",
+    ...
+};
+
+// Keep the declared order while running every third-party query before decoding.
+private const fn load_crafts(
+    roots: [String],
+    standard: str,
+    query_directory: str,
+    compiler: str,
+    generated: str
+) -> Vector<CompilationCraft> throw BuildError {
+    try {
+        var declarations: Vector<JSONValue> = [];
+        for root in roots {
+            if resolve(root)? == standard => continue;
+            let source = join(root, "build.cv");
+            if status(source)? != .File => continue;
+            let key = fingerprint([], [compiler, root]);
+            let query_root = join(query_directory, key);
+            directory(query_root)?;
+            let query = query_compilation(source, root, join(query_root, "query.json"))?;
+            declarations.push(&&query);
+        }
+        var crafts: Vector<CompilationCraft> = [];
+        for declaration in declarations {
+            crafts.push(compilation_craft(declaration)?);
+        }
+        return crafts;
+    } catch {
+        CompilerError(error) => throw compiler_failure(error),
+        FileError(error) => throw file_error(error),
+        JSONValueError(_) => throw invalid_manifest(generated),
+    }
 }
 
-import std::fs using { FileError, PathKind, status, join, parent }
-import std::json using { JSONValue, JSONValueError }
-import std::process using { find_executable, ProcessError }
-import std::utf using ends_with;
-
-// Only loaded semantic inputs are content dependencies. Available module names
-// affect lookup, so additions and removals invalidate without hashing every Craft.
-private const fn checked_identity(
-    sources: [String],
-    checked: str,
-    compiler_identity: str,
-    working_directory: str
-) -> String throw BuildError {
-    if compiler_identity.is_empty() => return "";
+private const fn sdk_crafts() -> String throw BuildError =>
     try {
-        let record = compilation_record(checked)?;
-        if !record.cacheable => return "";
-        var paths = record.inputs;
-        paths.append(record.artifacts);
-        paths.push(join(checked, "carven/manifest.json"));
-        var values = Vector<String>::from_slice(sources);
-        values.append(["checked-v2", working_directory as String, compiler_identity as String]);
-        for root in record.library_roots {
-            values.push(root);
-            for path in files({
-                root: root,
-                recursive: true,
-                excluded_root: ""
-            })? {
-                if ends_with(path, ".cv") => values.push(path);
+        join(root(compiler_path()?)?, "crafts")
+    } catch {
+        CompilerError(error) => throw compiler_failure(error),
+        FileError(error) => throw file_error(error),
+        ToolchainLayoutError(error) => throw BuildError {
+            message: layout_message(error),
+            ...
+        },
+    };
+
+// Native source declarations already identify their translation units. They do
+// not require Carven analysis or a producer artifact protocol.
+private const fn native_compilation(
+    sources: [String],
+    working_directory: str
+) -> Compilation throw BuildError {
+    let sdk = sdk_crafts()?;
+    var units: Vector<CompilationUnit> = [];
+    var roots: Vector<String> = [];
+    for source in sources {
+        let path = canonical(source)?;
+        roots.push(path);
+        if ends_with(path, ".cpp")
+            || ends_with(path, ".cc")
+            || ends_with(path, ".cxx")
+            || ends_with(path, ".c")
+        {
+            units.push({
+                path: path,
+                source: .Found(path),
+                roots: [path],
+                dependencies: [],
+                headers: [],
+                provided_headers: [],
+                provided_types: [],
+                nominal_layouts: [],
+            });
+        } else if !ends_with(path, ".h") && !ends_with(path, ".hpp") {
+            throw BuildError {
+                message: f"unsupported native input '{source}'",
+                ...
+            };
+        }
+    }
+    return {
+        cacheable: false,
+        roots: &&roots,
+        inputs: [],
+        artifacts: [],
+        native_units: &&units,
+        closed_native_inputs: HashMap<String, HashSet<String>>::new(),
+        closed_runtime_headers: HashMap<String, Vector<String>>::new(),
+        crafts: [],
+        include_dirs: [sdk, resolve("crafts")?, working_directory],
+        runtime_test_count: 0,
+        test_runner: false,
+        pch: .Missing,
+    };
+}
+
+enum Production {
+    Native(Compilation),
+    Generated(String),
+}
+
+struct ImplementationManifest {
+    manifest: String,
+    digest: String,
+}
+
+struct OwnedImplementation {
+    source: String,
+    unit: String,
+    abi: String,
+}
+
+struct ProvidedImplementation {
+    archive: ImplementationManifest,
+    member: OwnedImplementation,
+}
+
+private const fn implementation(value: JSONValue) -> OwnedImplementation throw JSONValueError => {
+    source: value.get_string("source")?,
+    unit: value.get_string("unit")?,
+    abi: value.get_string("abi")?,
+};
+
+private import(cpp) const fn compile_product(
+    root: String,
+    &&sources: Vector<String>,
+    directory: String,
+    no_entry: bool,
+    needs_entry: bool,
+    state: String,
+    testing: bool,
+    &&roots: Vector<String>,
+    &&excluded: Vector<String>,
+    &&checked: Vector<String>,
+    independent: bool,
+    &&layouts: Vector<NominalLayout>,
+    archive: bool,
+    &&manifests: Vector<String>,
+    &&digests: Vector<String>
+) throw CompilerError = ::carven::api::driver::project::compile;
+
+// A successful generation has completed the producer's effects. Its
+// manifest remains the sole description of the generated product.
+const fn produce(
+    working_directory: String,
+    sources: [String],
+    generated: str,
+    testing: bool,
+    &&tests: (Vector<String>, Vector<String>, Vector<String>),
+    independent: bool,
+    no_entry: bool,
+    needs_entry: bool,
+    state_root: str,
+    &&owners: Vector<NominalLayout>,
+    archive: bool,
+    &&offers: (Vector<String>, Vector<String>)
+) -> Production throw BuildError {
+    try {
+        var has_carven = false;
+        for source in sources {
+            if ends_with(source, ".cv") {
+                has_carven = true;
+                break;
             }
         }
-        return fingerprint(paths, values);
-    } catch {
-        CompilerError(_) => return "",
-    }
-}
+        if !has_carven => return .Native(native_compilation(sources, working_directory)?);
 
-private const fn ensure_checked(
-    sources: [String],
-    checked: str,
-    compiler_identity: str,
-    working_directory: str
-) throw BuildError + CompilerError {
-    let state = f"{checked}.state";
-    let identity = checked_identity(sources, checked, compiler_identity, working_directory)?;
-    if !identity.is_empty() && identity == cached_text(state) => return;
-
-    directory(parent(checked))?;
-    write_text(state, "")?;
-    run_compiler("check", sources, checked, [], working_directory)?;
-    write_text(state, checked_identity(sources, checked, compiler_identity, working_directory)?)?;
-}
-
-private const fn generated_identity(
-    sources: [String],
-    checked: str,
-    generated: str,
-    compiler_identity: str,
-    working_directory: str,
-    tests: bool
-) -> String {
-    if compiler_identity.is_empty() => return "";
-    try {
-        let output = compilation_record(generated)?;
-        var paths = output.artifacts;
-        if !sources.is_empty() {
-            let input = compilation_record(checked)?;
-            paths.append(input.artifacts);
-            paths.push(join(checked, "carven/manifest.json"));
-        }
-        // Craft queries mutate the generated manifest, independently of codegen.
-        var values = Vector<String>::from_slice(sources);
-        values.append([
-            "generated-v1",
-            working_directory as String,
-            generated as String,
-            compiler_identity as String,
-            if tests { "tests" } else { "application" }
-        ]);
-        return fingerprint(paths, values);
-    } catch {
-        CompilerError(_) => return "",
-    }
-}
-
-private const fn query_crafts(
-    generated: str,
-    query_directory: str,
-    compiler: String,
-    compiler_identity: str
-) -> Compilation throw BuildError + CompilerError + FileError + JSONValueError {
-    var manifest = read_manifest(generated)?;
-    let roots = manifest.get("craft_roots")?;
-    var queries = JSONValue::array();
-    for root in roots.elements()? {
-        let working_directory = root.as_str()?;
-        let source = join(working_directory, "build.cv");
-        if status(source)? != PathKind::File => continue;
-        let key = fingerprint([], [compiler, working_directory as String]);
-        let query_root = join(query_directory, key);
-        let query_checked = join(query_root, "checked");
-        ensure_checked([source], query_checked, compiler_identity, working_directory)?;
-        queries.push(
-            &&query_compilation(query_checked, working_directory, join(query_root, "query.json"))?
-        )?;
-    }
-    manifest.set("crafts", &&queries)?;
-    let text = manifest.to_json()?;
-    let path = join(generated, "carven/manifest.json");
-    if text != cached_text(path) => write_text(path, text)?;
-    return compilation(manifest, generated)?;
-}
-
-const fn compile_plan(
-    sources: [String],
-    generated: str,
-    checked: str,
-    query_directory: str,
-    tests: bool
-) -> Compilation throw BuildError {
-    try {
-        let compiler = find_executable("carven")?;
-        let compiler_identity = fingerprint([compiler], []);
-        let working_directory = canonical(".")?;
         let generated_root = resolve(generated)?;
-        let checked_root = resolve(checked)?;
-        if !sources.is_empty() {
-            ensure_checked(sources, checked_root, compiler_identity, working_directory)?;
-        }
-        let state = f"{generated_root}.state";
-        let identity = generated_identity(
-            sources,
-            checked_root,
-            generated_root,
-            compiler_identity,
+        directory(parent(generated_root))?;
+        let state = if testing { String {} } else { resolve(join(state_root, "semantic"))? };
+        let (roots, excluded, checked) = &&tests;
+        let (manifests, digests) = &&offers;
+        begin_phase("Prepare Carven product");
+        compile_product(
             working_directory,
-            tests
-        );
-        if identity.is_empty() || identity != cached_text(state) {
-            directory(parent(generated_root))?;
-            write_text(state, "")?;
-            var options: Vector<String> = ["--no-query"];
-            if tests => options.push("--tests");
-            let inputs: Vector<String> = if sources.is_empty() { [] } else { [checked_root] };
-            run_compiler("compile", inputs, generated_root, options, working_directory)?;
-            write_text(
-                state,
-                generated_identity(
-                    sources,
-                    checked_root,
-                    generated_root,
-                    compiler_identity,
-                    working_directory,
-                    tests
-                )
-            )?;
-        }
-        return query_crafts(generated_root, query_directory, compiler, compiler_identity)?;
+            Vector<String>::from_slice(sources),
+            generated_root,
+            no_entry,
+            needs_entry,
+            state,
+            testing,
+            &&roots,
+            &&excluded,
+            &&checked,
+            independent,
+            &&owners,
+            archive,
+            &&manifests,
+            &&digests
+        )?;
+        end_phase("Prepare Carven product");
+        return .Generated(generated_root);
     } catch {
-        CompilerError(error) => throw BuildError { message: error.message },
-        ProcessError(error) => throw process_error("cannot find carven", error),
-        FileError(error) => match error {
-            .System(code) => throw BuildError {
-                message: f"cannot inspect Craft build declarations: system error {code}"
-            },
-            .InvalidUTF8(error) => throw BuildError {
-                message: f"invalid UTF-8 in Craft paths at byte {error.offset}"
-            },
+        CompilerError(error) => {
+            end_phase("Prepare Carven product");
+            throw compiler_failure(error);
         },
-        JSONValueError(_) => throw BuildError {
-            message: f"invalid compilation manifest in '{generated}'"
+        FileError(error) => throw file_error(error),
+    }
+}
+
+struct Decoded {
+    product: Compilation,
+    builtin: bool,
+    test_owners: Vector<String>,
+    digest: String,
+    owned: Vector<OwnedImplementation>,
+    provided: Vector<ProvidedImplementation>,
+}
+
+const fn decode(
+    production: Production,
+    generated: str,
+    query_directory: str
+) -> Decoded throw BuildError {
+    var generated_root = String {};
+    match production {
+        .Native(product) => return {
+            product: product,
+            ...
         },
+        .Generated(root) => { generated_root = root; },
+    }
+    try {
+        let manifest = read_manifest(generated_root)?;
+        let craft_roots = declared_crafts(manifest)?;
+        var product = compilation(manifest, generated_root)?;
+        let builtin = join(product.include_dirs[0], "carven");
+        let standard = resolve(builtin)?;
+        product.crafts = load_crafts(
+            craft_roots,
+            standard,
+            query_directory,
+            compiler_path()?,
+            generated
+        )?;
+        var owners: Vector<String> = [];
+        if manifest.has("test_owners")? {
+            for path in manifest.elements_at("test_owners")? {
+                owners.push(path.as_string()?);
+            }
+        }
+        var owned: Vector<OwnedImplementation> = [];
+        if manifest.has("owned_implementations")? {
+            for value in manifest.elements_at("owned_implementations")? {
+                owned.push(implementation(value)?);
+            }
+        }
+        var provided: Vector<ProvidedImplementation> = [];
+        if manifest.has("provided_implementations")? {
+            for value in manifest.elements_at("provided_implementations")? {
+                provided.push({
+                    archive: {
+                        manifest: value.get_string("manifest")?,
+                        digest: value.get_string("digest")?,
+                    },
+                    member: implementation(value)?,
+                });
+            }
+        }
+        return {
+            product: &&product,
+            owned: &&owned,
+            provided: &&provided,
+            builtin: craft_roots.length() == 1 && craft_roots[0] == builtin,
+            test_owners: &&owners,
+            digest: if manifest.has("reuse_digest")? { manifest.get_string(
+                    "reuse_digest"
+                )? } else { "" },
+        };
+    } catch {
+        CompilerError(error) => throw compiler_failure(error),
+        JSONValueError(_) => throw invalid_manifest(generated),
     }
 }

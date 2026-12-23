@@ -1,0 +1,38 @@
+import std::build using { BuildTarget, project }
+
+private const numbers = BuildTarget {
+    name: "numbers",
+    kind: .StaticLibrary,
+    sources: ["numbers.cv"],
+    ...
+};
+
+const library = BuildTarget {
+    name: "authored",
+    dependencies: [numbers.name],
+    kind: .StaticLibrary,
+    sources: [
+        "library.cv",
+        "a.cpp",
+        "b.cpp",
+        "registrar.cpp",
+        "query.cpp",
+        "alias.cpp",
+        "assembler.cpp"
+    ],
+    ...
+};
+
+project({
+    profile: .Release,
+    targets: [numbers, library],
+    tests: [
+        {
+            name: "abi",
+            sources: ["consumer.cpp"],
+            dependencies: [library.name],
+            ...
+        }
+    ],
+    ...
+})?;

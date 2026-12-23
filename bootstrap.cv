@@ -1,0 +1,225 @@
+import tools.setup.xclang using { XclangError, stage_development_bundle }
+import std::compiler.installation using { ToolchainLayoutError, root }
+import std::fs using {
+    FileError,
+    canonical,
+    copy_file_if_different,
+    create_directories,
+    entries,
+    filename,
+    files,
+    join,
+    link_status,
+    parent,
+    remove,
+    resolve,
+    signature,
+    status,
+}
+import std::process using { ProcessError, executable, operating_system, run_with }
+import std::utf using starts_with;
+
+private struct BootstrapError {
+    message: String,
+}
+
+private const directories = ["src", "crafts", "tools", "tests"];
+private const programs = ["carven", "carven-format", "carven-analyzer", "carven-lsp"];
+
+private const fn sources() -> Vector<String> throw FileError {
+    var result: Vector<String> = ["build.cv"];
+    for directory in directories {
+        result.append(
+            files({
+                root: directory,
+                recursive: true,
+                ...
+            })?
+        );
+    }
+    return result;
+}
+
+private const fn inputs(paths: [String]) -> String throw FileError {
+    var result = String {};
+    for path in paths {
+        let stamp = signature(path)?;
+        result.append_format(f"{path.byte_length()}:{path}{stamp.byte_length()}:{stamp}");
+    }
+    return result;
+}
+
+private const fn prune(directory: str, source: str) throw FileError {
+    let present = !source.is_empty() && link_status(source)? == .Directory;
+    for path in entries(directory)? {
+        let name = filename(path);
+        let original: String = if present { join(source, name) } else { "" };
+        if link_status(path)? == .Directory {
+            prune(path, original)?;
+            if entries(path)?.is_empty() => remove(path)?;
+        } else if !present || status(original)? != .File {
+            remove(path)?;
+        }
+    }
+}
+
+private const fn snapshot(workspace: str, selected: [String]) throw FileError {
+    // Only source directories belong to snapshot synchronization. The native
+    // outputs and validated build state remain owned by the builder.
+    for directory in directories {
+        let path = join(workspace, directory);
+        match link_status(path)? {
+            .Directory => prune(path, directory)?,
+            .Missing => {},
+            _ => { remove(path)?; },
+        }
+    }
+    for path in selected {
+        let destination = join(workspace, path);
+        create_directories(parent(destination))?;
+        copy_file_if_different(path, destination)?;
+    }
+}
+
+private const fn invoke(
+    program: str,
+    arguments: [String],
+    directory: str
+) throw ProcessError + BootstrapError {
+    let code = run_with(
+        program,
+        arguments,
+        {
+            directory: directory,
+            ...
+        }
+    )?;
+    if code != 0 => throw BootstrapError { message: f"{program} exited with status {code}" };
+}
+
+private const fn stage_compiler(
+    checkout: str,
+    source: str,
+    destination: str
+) -> String throw FileError + BootstrapError {
+    let directory = parent(destination);
+    create_directories(directory)?;
+    if canonical(directory)? != directory => throw BootstrapError {
+        message: "bootstrap compiler directory must remain inside the repository without directory aliases"
+    };
+    copy_file_if_different(source, destination)?;
+    let actual = canonical(destination)?;
+    // Resolve the SDK before loading any code from a possible shadow installation.
+    let sdk = try {
+        root(actual)?
+    } catch {
+        ToolchainLayoutError(_) => throw BootstrapError {
+            message: f"cannot locate SDK for staged compiler '{actual}'"
+        },
+    };
+    if sdk != checkout => throw BootstrapError {
+        message: f"staged compiler selected SDK '{sdk}' instead of project SDK '{checkout}'"
+    };
+    return actual;
+}
+
+private const fn main(args) throw FileError + ProcessError + BootstrapError {
+    if args.length() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        println("Usage: carven interpret bootstrap.cv -- [--xclang-archive PATH.tar.xz]");
+        println(
+            "Run at the checkout root with an installed seed that supports the current sources."
+        );
+        return;
+    }
+    let xclang_archive: String = match args.length() {
+        0 => "",
+        2 if args[0] == "--xclang-archive" && !args[1].is_empty() => args[1],
+        _ => throw BootstrapError { message: "usage: bootstrap.cv [--xclang-archive PATH.tar.xz]" },
+    };
+    try {
+        let checkout = canonical(".")?;
+        if status(join(checkout, "src/carven.cv"))? != .File =>
+            throw BootstrapError { message: "run bootstrap.cv from the repository root" };
+        let workspace = join(checkout, "build/bootstrap/workspace");
+        create_directories(workspace)?;
+        if canonical(workspace)? != workspace => throw BootstrapError {
+            message: "bootstrap workspace must remain inside the repository without directory aliases"
+        };
+        // Capture the compiler while it evaluates the script, including under carven run.
+        const producer = canonical(executable()?)?;
+        if starts_with(producer, f"{workspace}/") {
+            throw BootstrapError {
+                message: "run bootstrap with an installed compiler outside its workspace"
+            };
+        }
+        let suffix = if operating_system() == .Windows { ".exe" } else { "" };
+        let staged = resolve(join(checkout, f"build/bootstrap/bin/carven{suffix}"))?;
+        if producer == staged => throw BootstrapError {
+            message: "run bootstrap with an installed compiler outside its staged compiler path"
+        };
+        let destination = join(checkout, "build/release/bin");
+        if producer == resolve(join(destination, f"carven{suffix}"))? => throw BootstrapError {
+            message: "interpret bootstrap.cv with the installed compiler, not the compiler being replaced"
+        };
+
+        let sdk = try {
+            root(producer)?
+        } catch {
+            ToolchainLayoutError(_) => throw BootstrapError {
+                message: f"cannot locate SDK for '{producer}'"
+            },
+        };
+        let package = if status(join(sdk, "src/carven.cv"))? == .File {
+            join(sdk, "build/native-toolchain")
+        } else { sdk };
+        stage_development_bundle(checkout, xclang_archive, package)?;
+        stage_development_bundle(workspace, "", join(checkout, "build/native-toolchain"))?;
+        let selected = sources()?;
+        let original = inputs(selected)?;
+        snapshot(workspace, selected)?;
+        if inputs(sources()?)? != original => throw BootstrapError {
+            message: "source changed while preparing the bootstrap workspace"
+        };
+
+        // The seed owns the build invocation. The snapshot SDK may already
+        // target the next compiler's command syntax.
+        let seed = stage_compiler(
+            workspace,
+            producer,
+            resolve(join(workspace, f"build/bootstrap-seed/bin/carven{suffix}"))?
+        )?;
+        println("Building the bootstrap compiler with", seed);
+        invoke(seed, ["build", "--release", "carven"], workspace)?;
+        let stage1 = canonical(join(workspace, f"build/release/bin/carven{suffix}"))?;
+        invoke(stage1, ["--version"], workspace)?;
+        if inputs(sources()?)? != original => throw BootstrapError {
+            message: "source changed during bootstrap; restart with a stable checkout"
+        };
+
+        // A real copy keeps Stage 2 and its later consumers on the project SDK path.
+        // The snapshot output remains independent of both the copy and final tools.
+        let compiler = stage_compiler(checkout, stage1, staged)?;
+        println("Building the complete toolchain with", compiler);
+        invoke(compiler, ["build", "--release", "-g", "distribution"], checkout)?;
+        if inputs(sources()?)? != original => throw BootstrapError {
+            message: "source changed during the toolchain build; restart with a stable checkout"
+        };
+        for program in programs {
+            let path = join(destination, f"{program}{suffix}");
+            if status(path)? != .File => throw BootstrapError { message: f"missing tool: {path}" };
+        }
+        let hosting = if operating_system() == .Windows {
+            "build/release/lib/carven-hosting.lib"
+        } else {
+            "build/release/lib/libcarven-hosting.a"
+        };
+        if status(join(checkout, hosting))? != .File =>
+            throw BootstrapError { message: f"missing Stage 2 Hosting library: {hosting}" };
+        invoke(join(destination, f"carven{suffix}"), ["--version"], checkout)?;
+        println("Built the complete toolchain in", parent(destination));
+    } catch {
+        XclangError(error) => {
+            throw BootstrapError { message: f"staging xclang: {error.message}" };
+        },
+    }
+}

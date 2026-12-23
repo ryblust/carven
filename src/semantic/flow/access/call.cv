@@ -1,0 +1,875 @@
+import .borrow using {
+    check_alias,
+    check_mutation,
+    check_write_access,
+    conflict_input,
+    current_storage_borrows,
+    current_storage_holds,
+    input_reference,
+    mutate_origin,
+    normalize_origins,
+    record_store,
+}
+import .exit using { FlowExit, Local }
+import .local using source_delivery;
+import .path using captured_element;
+import .place using {
+    ContainedReference,
+    PlaceOrigin,
+    merge_mapped_references,
+    merge_reference_sources,
+    merge_references,
+    projected_sources,
+    references_at,
+    references_from_sources,
+    same_root,
+    store_references,
+}
+import .pointer using { expose_null_value, forget_exposed_nulls, forget_null_value }
+import .replay using { AccessReplay, CallArgument, CallTypeFacts }
+import .state using {
+    AccessState,
+    ValueFact,
+    may_contain,
+    may_write_pointer,
+    origin_local_index,
+    snapshot,
+}
+import .terminal using finish_path;
+import .value using { cpp_operands, failure_paths }
+import frontend.parsing.tree using ParameterAccess;
+import semantic.callable.async using require_async_input;
+import semantic.callable.contracts using { callable_state, signature }
+import semantic.callable.equations using selected_effects;
+import semantic.failure.graph using read_terms;
+import semantic.program.access using {
+    ConflictView,
+    AliasRelation,
+    BorrowSourceKind,
+    InputID,
+    InputRef,
+    InputView,
+    PlaceProjection,
+    MutationEffect,
+    WriteBorrowEffect,
+    ReturnedBorrow,
+}
+import semantic.program.model using { CallTarget, CheckedOperand, ParameterContract, ValueID }
+import semantic.type.canonical using CallableShape;
+import semantic.type.forms using { FailureTerm, TypeRef }
+import semantic.type.query using { callable_view, cpp_factory, shape }
+import source.text using { CompileError, Span, compile_error }
+
+private const fn call_snapshot(&state: AccessState, &facts: CallTypeFacts) -> bool {
+    match facts.snapshot {
+        .Known(value) => return value,
+        .Unknown => {},
+    }
+    let value = snapshot(&state, facts.value_type);
+    facts.snapshot = .Known(value);
+    return value;
+}
+
+private const fn call_view(&state: AccessState, &facts: CallTypeFacts) -> bool {
+    match facts.view {
+        .Known(value) => return value,
+        .Unknown => {},
+    }
+    let value = may_contain(&state, facts.value_type, .View);
+    facts.view = .Known(value);
+    return value;
+}
+
+private const fn call_argument(&state: AccessState, value: ValueID) -> CallArgument {
+    let has_place = state.facts[value.index].has_place;
+    let places: Vector<PlaceOrigin> = if !has_place
+        && !snapshot(&state, state.output.expressions[value.index].value_type)
+    {
+        [
+            {
+                root: .Temporary(value),
+                path: []
+            }
+        ]
+    } else {
+        state.facts[value.index].places
+    };
+    return {
+        places: &&places,
+        borrows: state.facts[value.index].borrows,
+        holds: state.facts[value.index].holds,
+    };
+}
+
+private const fn current_argument_borrows(
+    &state: AccessState,
+    parameter: ParameterContract<TypeRef>,
+    &type_facts: CallTypeFacts,
+    argument: CallArgument,
+    &current: Vector<ContainedReference>
+) -> [ContainedReference] {
+    if parameter.access == .Write || !call_snapshot(&state, &type_facts) {
+        current = current_storage_borrows(state, argument.places, argument.borrows);
+        return current;
+    }
+    return argument.borrows;
+}
+
+private const fn current_argument_holds(
+    state: AccessState,
+    access: ParameterAccess,
+    argument: CallArgument
+) -> Vector<ContainedReference> =>
+    if access == .Take {
+        argument.holds
+    } else {
+        current_storage_holds(state, argument.places, argument.holds)
+    };
+
+// By-value Read keeps its earlier snapshot. References observe the same selected
+// holder after later argument effects and after writes through another alias.
+private const fn call_borrows(
+    &state: AccessState,
+    parameters: [ParameterContract<TypeRef>],
+    &type_facts: Vector<CallTypeFacts>,
+    arguments: [CallArgument]
+) -> Vector<ContainedReference> {
+    var origins: Vector<ContainedReference> = [];
+    for index in 0..arguments.length() {
+        if parameters[index].access != .Take && !call_snapshot(&state, &type_facts[index]) =>
+            merge_reference_sources(&origins, arguments[index].places);
+        if call_view(&state, &type_facts[index]) {
+            var current: Vector<ContainedReference> = [];
+            let contents = current_argument_borrows(
+                &state,
+                parameters[index],
+                &type_facts[index],
+                arguments[index],
+                &current
+            );
+            merge_mapped_references(&origins, contents, [], .Whole);
+        }
+    }
+    return origins;
+}
+
+private const fn capture_input(
+    &state: AccessState,
+    &fact: ValueFact,
+    access: ParameterAccess,
+    &type_facts: CallTypeFacts,
+    argument: CallArgument,
+    span: Span
+) -> void throw CompileError {
+    let snapshot = access == .Read && call_snapshot(&state, &type_facts);
+    if snapshot {
+        if call_view(&state, &type_facts) =>
+            merge_mapped_references(&fact.borrows, argument.borrows, [], .Whole);
+        return;
+    }
+    let holds = current_argument_holds(state, access, argument);
+    merge_mapped_references(&fact.holds, holds, [], .Whole);
+    if access == .Take {
+        merge_mapped_references(&fact.borrows, argument.borrows, [], .Whole);
+        return;
+    }
+    if access == .Write {
+        merge_reference_sources(&fact.holds, argument.places);
+        return;
+    }
+    if may_contain(&state, type_facts.value_type, .NativeRead) {
+        if argument.places.is_empty() =>
+            throw compile_error(span, "a cold native Read holder requires tracked source storage");
+        for place in argument.places {
+            match place.root {
+                .Temporary(_) => throw compile_error(
+                    span,
+                    "a cold native Read holder requires tracked source storage"
+                ),
+                _ => {},
+            }
+        }
+        merge_reference_sources(&fact.holds, argument.places);
+    } else {
+        if !snapshot => merge_reference_sources(&fact.borrows, argument.places);
+        if call_view(&state, &type_facts) =>
+            merge_mapped_references(&fact.borrows, argument.borrows, [], .Whole);
+    }
+}
+
+const fn native_factory(
+    &state: AccessState,
+    value: ValueID,
+    target: TypeRef,
+    span: Span
+) -> ValueFact throw CompileError {
+    var fact = ValueFact {};
+    let cold = match shape(state.model, target) {
+        .Operation(_) => true,
+        _ => false
+    };
+    if !cpp_factory(state.model, state.output.expressions[value.index].value_type) =>
+        throw compile_error(span, "an Operation requires a native factory call");
+    match state.output.expressions[value.index].kind {
+        .Cpp(values) => match cpp_operands(state, value) {
+            .Query(_, operands) => {
+                for index in 0..values.length() {
+                    if cold => require_async_input(
+                        state.catalog,
+                        operands[index].value_type,
+                        operands[index].access,
+                        state.output.expressions[values[index].index].span
+                    )?;
+                    var type_facts = CallTypeFacts {
+                        value_type: operands[index].value_type,
+                        snapshot: .Unknown,
+                        view: .Unknown,
+                    };
+                    let argument = call_argument(&state, values[index]);
+                    capture_input(
+                        &state,
+                        &fact,
+                        operands[index].access,
+                        &type_facts,
+                        argument,
+                        span
+                    )?;
+                }
+            },
+            .Absent => assert(false, "a native factory retains its query operands"),
+        },
+        _ => throw compile_error(span, "an Operation requires a native factory call"),
+    }
+    return fact;
+}
+
+private const fn extend_origin_paths(&origins: Vector<PlaceOrigin>, suffix: [PlaceProjection]) {
+    if suffix.is_empty() => return;
+    for &origin in origins {
+        origin.path.append(suffix);
+    }
+}
+
+private const fn argument_origins(
+    &state: AccessState,
+    parameters: [ParameterContract<TypeRef>],
+    &type_facts: Vector<CallTypeFacts>,
+    arguments: [CallArgument],
+    source: InputRef
+) -> Vector<PlaceOrigin> =>
+    match source.kind {
+        .Storage => {
+            var origins: Vector<PlaceOrigin> = [];
+            if parameters[source.parameter].access != .Read
+                || !call_snapshot(&state, &type_facts[source.parameter])
+            {
+                origins = arguments[source.parameter].places;
+            }
+            extend_origin_paths(&origins, source.path);
+            &&origins
+        },
+        .Contents => {
+            var current: Vector<ContainedReference> = [];
+            let borrows = current_argument_borrows(
+                &state,
+                parameters[source.parameter],
+                &type_facts[source.parameter],
+                arguments[source.parameter],
+                &current
+            );
+            let boundary = if borrows.is_empty() { source.path.length() } else {
+                captured_element(state.model, parameters[source.parameter].value_type, source.path)
+            };
+            var origins = projected_sources(borrows, source.path.slice(0, boundary));
+            if boundary < source.path.length() {
+                extend_origin_paths(
+                    &origins,
+                    source.path.slice(boundary + 1, source.path.length())
+                );
+            }
+            &&origins
+        },
+        .Holds => projected_sources(
+            current_argument_holds(
+                state,
+                parameters[source.parameter].access,
+                arguments[source.parameter]
+            ),
+            source.path
+        ),
+    };
+
+private const fn apply_returned_references(
+    &state: AccessState,
+    parameters: [ParameterContract<TypeRef>],
+    &type_facts: Vector<CallTypeFacts>,
+    arguments: [CallArgument],
+    borrows: [ReturnedBorrow],
+    &fact: ValueFact
+) {
+    for borrow in borrows {
+        let source = borrow.source;
+        let selected = match source.kind {
+            .Storage => references_from_sources(
+                argument_origins(&state, parameters, &type_facts, arguments, source)
+            ),
+            .Contents => {
+                var current: Vector<ContainedReference> = [];
+                let contents = current_argument_borrows(
+                    &state,
+                    parameters[source.parameter],
+                    &type_facts[source.parameter],
+                    arguments[source.parameter],
+                    &current
+                );
+                references_at(contents, source.path)
+            },
+            .Holds => references_at(
+                current_argument_holds(
+                    state,
+                    parameters[source.parameter].access,
+                    arguments[source.parameter]
+                ),
+                source.path
+            ),
+        };
+        match borrow.retention {
+            .Contents => merge_mapped_references(
+                &fact.borrows,
+                selected,
+                borrow.destination,
+                borrow.mapping
+            ),
+            .Storage => merge_mapped_references(
+                &fact.holds,
+                selected,
+                borrow.destination,
+                borrow.mapping
+            ),
+        }
+    }
+}
+
+private const fn apply_mutation_effects(
+    &state: AccessState,
+    parameters: [ParameterContract<TypeRef>],
+    &type_facts: Vector<CallTypeFacts>,
+    arguments: [CallArgument],
+    effects: [MutationEffect],
+    span: Span
+) -> void throw CompileError {
+    for effect in effects {
+        let targets = argument_origins(&state, parameters, &type_facts, arguments, effect.target);
+        for target in targets {
+            mutate_origin(&state, target, effect.kind, span)?;
+        }
+    }
+}
+
+private const fn apply_write_effects(
+    &state: AccessState,
+    parameters: [ParameterContract<TypeRef>],
+    &type_facts: Vector<CallTypeFacts>,
+    arguments: [CallArgument],
+    effects: [WriteBorrowEffect],
+    span: Span
+) -> void throw CompileError {
+    var changed = true;
+    while changed {
+        changed = false;
+        for effect in effects {
+            let sources = normalize_origins(
+                state,
+                argument_origins(&state, parameters, &type_facts, arguments, effect.source)
+            );
+            let references = references_from_sources(sources);
+            let targets = argument_origins(
+                &state,
+                parameters,
+                &type_facts,
+                arguments,
+                effect.target
+            );
+            for target in targets {
+                let local = origin_local_index(state, target);
+                record_store(&state, target, references, effect.retention, span)?;
+                if local == state.locals.length() => continue;
+                match effect.retention {
+                    .Contents => {
+                        let count = state.locals[local].borrows.length();
+                        store_references(
+                            &state.locals[local].borrows,
+                            target.path,
+                            references,
+                            false
+                        );
+                        if state.locals[local].borrows.length() != count => changed = true;
+                    },
+                    .Storage => {
+                        let count = state.locals[local].holds.length();
+                        store_references(
+                            &state.locals[local].holds,
+                            target.path,
+                            references,
+                            false
+                        );
+                        if state.locals[local].holds.length() != count => changed = true;
+                    },
+                }
+            }
+        }
+    }
+}
+
+// One call substitutes each selected origin into the caller's ConflictSet.
+// Resolve only inputs reached by a distinct-root obligation; local pairs keep
+// their precise alias check and do not create outward selectors.
+private enum ConflictInput {
+    Unread,
+    Absent,
+    Source(usize, BorrowSourceKind),
+    Ready(InputID, bool),
+}
+
+private const fn resolve_conflict_input(
+    &state: AccessState,
+    &input: ConflictInput,
+    origin: PlaceOrigin
+) -> bool {
+    match input {
+        .Unread => {
+            input = match input_reference(&state, state.locals, origin) {
+                .Absent => ConflictInput::Absent,
+                .Present(source) => ConflictInput::Source(source.parameter, source.kind),
+            };
+        },
+        _ => {},
+    }
+    return match input {
+        .Source(_, _) | .Ready(_, _) => true,
+        .Unread | .Absent => false,
+    };
+}
+
+private const fn intern_conflict_input(
+    &state: AccessState,
+    &input: ConflictInput,
+    origin: PlaceOrigin
+) -> (InputID, bool) {
+    match input {
+        .Ready(id, widened) => return (id, widened),
+        .Source(parameter, kind) => {
+            let selected = InputView {
+                parameter: parameter,
+                kind: kind,
+                path: origin.path,
+            };
+            let (id, widened) = conflict_input(&state, selected, origin.path, false);
+            input = .Ready(id, widened);
+            return (id, widened);
+        },
+        .Unread | .Absent => assert(false, "only resolved external inputs are interned"),
+    }
+}
+
+private const fn apply_conflict(
+    &state: AccessState,
+    &inputs: Vector<ConflictInput>,
+    target_input: usize,
+    borrow_input: usize,
+    target: PlaceOrigin,
+    borrowed: PlaceOrigin,
+    relation: AliasRelation,
+    span: Span
+) throw CompileError {
+    if same_root(target.root, borrowed.root) {
+        check_alias(&state, target, borrowed, relation, span)?;
+        return;
+    }
+    if !resolve_conflict_input(&state, &inputs[target_input], target) => return;
+    if !resolve_conflict_input(&state, &inputs[borrow_input], borrowed) => return;
+    let (first, a) = intern_conflict_input(&state, &inputs[target_input], target);
+    let (second, b) = intern_conflict_input(&state, &inputs[borrow_input], borrowed);
+    state.products.summary.conflicts.join(first, second, if a || b { .Overlap } else { relation });
+}
+
+private struct Projection {
+    origins: Vector<PlaceOrigin>,
+    offset: usize,
+}
+
+private const fn apply_input_conflicts(
+    &state: AccessState,
+    parameters: [ParameterContract<TypeRef>],
+    &type_facts: Vector<CallTypeFacts>,
+    arguments: [CallArgument],
+    conflicts: ConflictView,
+    span: Span
+) -> void throw CompileError {
+    if conflicts.checks.is_empty() || (!state.summarize && !state.admission) => return;
+    // A replay may refer to just a few selectors in a large contract.
+    // Resolve the actual places only on the first use of each selector.
+    var selected = Vector<Projection>::with_capacity(conflicts.inputs.length());
+    for _ in conflicts.inputs {
+        selected.push({
+            origins: [],
+            offset: ~0usize
+        });
+    }
+    var inputs: Vector<ConflictInput> = [];
+    for conflict in conflicts.checks {
+        for id in [conflict.target, conflict.borrow] {
+            if selected[id.index].offset != ~0usize => continue;
+            let origins = argument_origins(
+                &state,
+                parameters,
+                &type_facts,
+                arguments,
+                conflicts.inputs[id.index]
+            );
+            selected[id.index].offset = inputs.length();
+            if state.summarize {
+                for _ in origins {
+                    inputs.push(.Unread);
+                }
+            }
+            selected[id.index].origins = &&origins;
+        }
+        var target_input = selected[conflict.target.index].offset;
+        for target in selected[conflict.target.index].origins {
+            var borrow_input = selected[conflict.borrow.index].offset;
+            for borrowed in selected[conflict.borrow.index].origins {
+                if state.summarize {
+                    apply_conflict(
+                        &state,
+                        &inputs,
+                        target_input,
+                        borrow_input,
+                        target,
+                        borrowed,
+                        conflict.relation,
+                        span
+                    )?;
+                } else {
+                    check_alias(&state, target, borrowed, conflict.relation, span)?;
+                }
+                borrow_input += 1;
+            }
+            target_input += 1;
+        }
+    }
+}
+
+const fn finish_call(
+    &state: AccessState,
+    id: ValueID,
+    target: CallTarget,
+    values: [ValueID],
+    &fact: ValueFact,
+    &flow: Vector<FlowExit>,
+    &pending: Vector<FlowExit>
+) throw CompileError {
+    let callable = match target {
+        .Source(callable) => callable,
+        .Instance(function) => state.catalog.functions[function.index].callable,
+    };
+    state.catalog.inputs.read(.Callable(callable, .Signature), .Require);
+    state.catalog.inputs.read(.Callable(callable, .Access), .Require);
+    let signature = signature(state.catalog.callables, callable);
+    let effects = selected_effects(state.equations, state.catalog.callables, callable);
+    if state.immediate
+        && !state.admission
+        && callable_state(state.catalog.callables, callable) != .Closed
+        && (callable.index >= state.catalog.preparing.length()
+            || !state.catalog.preparing[callable.index].stable_access) =>
+        state.immediate = false;
+    let recorder = if callable.index < state.replay.members.length()
+        && state.replay.members[callable.index]
+    { state.replay.record } else { nullptr };
+    let failures: Vector<FailureTerm> = if signature.asynchronous { [] } else {
+        state.catalog.inputs.read(.Callable(callable, .Failures), .Require);
+        if effects.failures.is_empty() { [] } else { read_terms(
+                state.catalog.type_forms,
+                state.catalog.callables,
+                [.Callable(callable)],
+                .Current,
+                state.catalog.inputs
+            ) }
+    };
+    let returns_borrows = !effects.returned_borrows.is_empty();
+    let returns_operation = !signature.asynchronous
+        && (!effects.precise_returned_storage || returns_borrows)
+        && may_contain(&state, signature.result, .Operation);
+    // Only consumers of input provenance need snapshots. A recursive replay
+    // may acquire new effects after this visit, even when none are visible yet.
+    let needs_inputs = recorder != nullptr
+        || signature.asynchronous
+        || (returns_operation && !effects.precise_returned_storage)
+        || returns_borrows
+        || !effects.mutations.is_empty()
+        || !effects.writes.is_empty()
+        || !effects.conflicts.checks.is_empty()
+        || !failures.is_empty();
+    var arguments: Vector<CallArgument> = [];
+    var type_facts: Vector<CallTypeFacts> = [];
+    if needs_inputs {
+        arguments.reserve(signature.parameters.length());
+        type_facts.reserve(signature.parameters.length());
+        for parameter in signature.parameters {
+            arguments.push({});
+            type_facts.push({
+                value_type: parameter.value_type,
+                snapshot: .Unknown,
+                view: .Unknown
+            });
+        }
+    }
+    for index in 0..values.length() {
+        let value = values[index];
+        let source_index = match target {
+            .Source(_) => index,
+            .Instance(function) =>
+                state.catalog.functions[function.index].parameters[
+                    index
+                ].source_index,
+        };
+        let parameter = signature.parameters[source_index];
+        if parameter.access == .Write =>
+            check_write_access(&state, value, state.output.expressions[value.index].span)?;
+        if !signature.asynchronous && parameter.access == .Write {
+            expose_null_value(&state, value);
+            forget_null_value(&state, value);
+        }
+        if !signature.asynchronous && may_write_pointer(&state, parameter.value_type) =>
+            forget_exposed_nulls(&state);
+        if !needs_inputs => continue;
+        if source_index < effects.stable_reads.length() && effects.stable_reads[source_index] =>
+            type_facts[source_index].snapshot = .Known(false);
+        arguments[source_index] = call_argument(&state, value);
+    }
+    if !needs_inputs {
+        forget_exposed_nulls(&state);
+        if effects.stops_test => finish_path(state, &flow, state.locals);
+        return;
+    }
+    match target {
+        .Instance(function) => {
+            var index = 0usize;
+            for source in 0..signature.parameters.length() {
+                if signature.parameters[source].stage == .Static {
+                    let root = state.catalog.instances.arguments[function.index][index];
+                    arguments[source].places.push({
+                        root: .Constant(root),
+                        path: []
+                    });
+                    if call_view(&state, &type_facts[source]) {
+                        arguments[source].borrows = references_from_sources(
+                            arguments[source].places
+                        );
+                    }
+                    index += 1;
+                }
+            }
+        },
+        .Source(_) => {},
+    }
+    let span = state.output.expressions[id.index].span;
+    if recorder != nullptr {
+        // A synchronous store needs only the dependency, never a frame.
+        if !signature.asynchronous && !effects.writes.is_empty() => recorder->calls.push({
+            callee: callable,
+            prefix: ~0usize,
+            ...
+        });
+        else => recorder->calls.push({
+            callee: callable,
+            arguments: arguments,
+            types: type_facts,
+            locals: state.locals,
+            protections: state.protections,
+            span: span,
+            prefix: ~0usize,
+            mutations: false,
+        });
+    }
+    if signature.asynchronous {
+        apply_input_conflicts(
+            &state,
+            signature.parameters,
+            &type_facts,
+            arguments,
+            effects.conflicts,
+            span
+        )?;
+        for index in 0..signature.parameters.length() {
+            if signature.parameters[index].stage == .Static => continue;
+            capture_input(
+                &state,
+                &fact,
+                signature.parameters[index].access,
+                &type_facts[index],
+                arguments[index],
+                span
+            )?;
+        }
+        return;
+    }
+    forget_exposed_nulls(&state);
+    apply_mutation_effects(
+        &state,
+        signature.parameters,
+        &type_facts,
+        arguments,
+        effects.mutations,
+        span
+    )?;
+    apply_write_effects(
+        &state,
+        signature.parameters,
+        &type_facts,
+        arguments,
+        effects.writes,
+        span
+    )?;
+    apply_input_conflicts(
+        &state,
+        signature.parameters,
+        &type_facts,
+        arguments,
+        effects.conflicts,
+        span
+    )?;
+    if returns_operation && !effects.precise_returned_storage {
+        for index in 0..signature.parameters.length() {
+            capture_input(
+                &state,
+                &fact,
+                signature.parameters[index].access,
+                &type_facts[index],
+                arguments[index],
+                span
+            )?;
+        }
+    }
+    if effects.stops_test => finish_path(state, &flow, state.locals);
+    if returns_borrows && (returns_operation || may_contain(&state, signature.result, .View)) =>
+        apply_returned_references(
+            &state,
+            signature.parameters,
+            &type_facts,
+            arguments,
+            effects.returned_borrows,
+            &fact
+        );
+    if !failures.is_empty() {
+        let borrows = call_borrows(&state, signature.parameters, &type_facts, arguments);
+        failure_paths(&state, &pending, failures, borrows, span);
+    }
+}
+
+const fn finish_indirect_call(
+    &state: AccessState,
+    id: ValueID,
+    target: ValueID,
+    arguments: [CheckedOperand],
+    &fact: ValueFact,
+    &flow: Vector<FlowExit>,
+    &pending: Vector<FlowExit>
+) throw CompileError {
+    let span = state.output.expressions[id.index].span;
+    let signature: CallableShape<TypeRef, Vector<FailureTerm>> = match callable_view(
+        state.model,
+        state.output.expressions[target.index].value_type
+    ) {
+        .Found(value) => value,
+        .Missing => {
+            assert(false, "an indirect call has a checked callable signature");
+        },
+    };
+    forget_exposed_nulls(&state);
+    let returns_view = may_contain(&state, signature.result, .View);
+    let retains = returns_view || !signature.failures.is_empty();
+    let cold = may_contain(&state, signature.result, .Operation);
+    var retained: Vector<ContainedReference> = [];
+    if retains {
+        merge_references(&retained, state.facts[target.index].borrows);
+        merge_mapped_references(&retained, state.facts[target.index].holds, [], .Whole);
+    }
+
+    if cold {
+        merge_mapped_references(&fact.borrows, state.facts[target.index].borrows, [], .Whole);
+        merge_mapped_references(&fact.holds, state.facts[target.index].holds, [], .Whole);
+    }
+    for index in 0..arguments.length() {
+        let argument = arguments[index];
+        let value = argument.value;
+        if argument.use == .Place {
+            check_mutation(&state, value, .Structural, span)?;
+            forget_null_value(&state, value);
+        }
+        if cold {
+            let parameter = signature.parameters[index];
+            var facts = CallTypeFacts {
+                value_type: parameter.value_type,
+                ...
+            };
+            capture_input(
+                &state,
+                &fact,
+                parameter.access,
+                &facts,
+                call_argument(&state, value),
+                span
+            )?;
+        }
+        if !retains => continue;
+        let selected = state.facts[value.index];
+        merge_references(&retained, selected.borrows);
+        merge_mapped_references(&retained, selected.holds, [], .Whole);
+        if (argument.use == .Read && source_delivery(&state, value.index, .Read) == .Read)
+            || argument.use == .Place
+        {
+            merge_reference_sources(&retained, selected.places);
+        }
+    }
+
+    if returns_view => merge_references(&fact.borrows, retained);
+    failure_paths(&state, &pending, signature.failures, retained, span);
+    finish_path(state, &flow, state.locals);
+}
+
+const fn replay_calls(&state: AccessState, &replay: AccessReplay) throw CompileError {
+    for &site in replay.calls {
+        if site.prefix == ~0usize => continue;
+        let effects = selected_effects(state.equations, state.catalog.callables, site.callee);
+        let signature = signature(state.catalog.callables, site.callee);
+        state.locals = site.locals;
+        if site.mutations && !signature.asynchronous {
+            state.protections = site.protections;
+            apply_mutation_effects(
+                &state,
+                signature.parameters,
+                &site.types,
+                site.arguments,
+                effects.mutations,
+                site.span
+            )?;
+        }
+        apply_input_conflicts(
+            &state,
+            signature.parameters,
+            &site.types,
+            site.arguments,
+            {
+                inputs: effects.conflicts.inputs,
+                checks: effects.conflicts.checks.slice(
+                    site.prefix,
+                    effects.conflicts.checks.length()
+                ),
+            },
+            site.span
+        )?;
+        site.prefix = ~0usize;
+        site.mutations = false;
+    }
+}

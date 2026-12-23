@@ -1,0 +1,144 @@
+import .plan using { ResolvedPlan, ResolvedTarget, append_target, empty_selection, program_plan }
+import .platform using resolve;
+import std::build using BuildError;
+import std::collections using { HashMap, Lookup }
+
+struct ProductRequest {
+    tests: bool,
+    coverage: usize,
+    predecessor: Lookup<usize>,
+    authored_group: String,
+}
+
+struct TestRequest {
+    runner: usize,
+    inputs: Vector<usize>,
+    arguments: Vector<String>,
+    cases: Vector<String>,
+}
+
+struct Work {
+    plan: ResolvedPlan,
+    products: Vector<ProductRequest>,
+    tests: Vector<TestRequest>,
+    positions: HashMap<String, usize>,
+    owners: HashMap<String, usize>,
+}
+
+const fn empty_work(plan: ResolvedPlan) -> Work => {
+    plan: empty_selection(plan),
+    positions: HashMap<String, usize>::new(),
+    owners: HashMap<String, usize>::new(),
+    ...
+};
+
+// Each selected graph is already topological. Merge by state identity so every
+// output has one producer, even when requested by several suites.
+private const fn include(&work: Work, plan: ResolvedPlan) -> usize {
+    var mapped = Vector<usize>::with_capacity(plan.targets.length());
+    for _ in plan.targets {
+        mapped.push(~0usize);
+    }
+    for index in plan.order {
+        let found = work.positions.find(plan.targets[index].layout.state);
+        if found != nullptr {
+            mapped[index] = *found;
+            continue;
+        }
+        let position = append_target(&work.plan, plan.targets[index], mapped, false);
+        mapped[index] = position;
+        let identity = plan.targets[index].layout.state;
+        work.positions.insert(&&identity, &&position);
+        work.products.push({ ... });
+    }
+    return mapped[plan.order.last()];
+}
+
+const fn include_test(
+    &work: Work,
+    plan: ResolvedPlan,
+    suite: ResolvedPlan,
+    configuration: String,
+    program: str
+) throw BuildError {
+    let selected = suite.order.last();
+    var request = TestRequest { ... };
+    match suite.targets[selected].role {
+        .Product => {},
+        .TestTarget(run) => {
+            request.cases = run.cases;
+            for argument in run.arguments {
+                match argument {
+                    .Text(value) => request.arguments.push(value),
+                    .ExecutablePath(name) | .ArtifactPath(name) => {
+                        for index in plan.order {
+                            let input = addressof(plan.targets[index]);
+                            if input->name != name => continue;
+                            if input->output_identity != program {
+                                request.inputs.push(include(&work, program_plan(plan, index)));
+                            }
+                            request.arguments.push(resolve(input->output)?);
+                            break;
+                        }
+                    },
+                }
+            }
+        },
+    }
+    let first_new = work.products.length();
+    request.runner = include(&work, suite);
+    if request.runner < first_new {
+        work.tests.push(&&request);
+        return;
+    }
+    work.products[request.runner].tests = true;
+    // Inline coverage is handed off in selection order, independently of linking.
+    // Explicit suites have no shared coverage and never wait for another owner.
+    if !configuration.is_empty() {
+        let last = work.owners.find_mut(configuration);
+        if last == nullptr {
+            let key = configuration;
+            let runner = request.runner;
+            work.owners.insert(&&key, &&runner);
+            work.products[request.runner].coverage = work.owners.length();
+        } else {
+            let group = work.products[*last].coverage;
+            work.products[request.runner].coverage = group;
+            work.products[request.runner].predecessor = .Found(*last);
+            *last = request.runner;
+        }
+    }
+    work.tests.push(&&request);
+}
+
+// Pair already-selected products for authored object reuse. Their link graphs
+// remain independent.
+const fn pair_authored_products(&work: Work, plan: ResolvedPlan) {
+    for suite in work.tests {
+        let runner = addressof(work.plan.targets[suite.runner]);
+        if runner->generated_source_root.is_empty()
+            || runner->settings.lto != .Off
+            || !runner->compile_flags.is_empty() =>
+            continue;
+        match runner->role {
+            .TestTarget(_) => continue,
+            .Product => {},
+        }
+        for target in plan.targets {
+            if target.name != runner->name || target.kind != .StaticLibrary => continue;
+            let found = work.positions.find(target.layout.state);
+            if found != nullptr && target.defines.is_empty() && runner->defines.is_empty() {
+                work.products[*found].authored_group = target.layout.state;
+                work.products[suite.runner].authored_group = target.layout.state;
+            }
+            break;
+        }
+    }
+}
+
+// Link flags are applied independently after object selection.
+const fn uses_shared_authored_source(target: ResolvedTarget) -> bool =>
+    target.kind == .Executable
+    && target.settings.lto == .Thin
+    && target.settings.warnings_as_errors
+    && target.compile_flags.is_empty();

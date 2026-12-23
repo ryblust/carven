@@ -1,0 +1,975 @@
+import .context using {
+    missing_return,
+    BodyInput,
+    BodyState,
+    SuspendedRegion,
+    FunctionResult,
+    body_state,
+    expanded_input,
+    publish_region
+}
+import .operand using OperandView;
+import .projection using {
+    HeaderProjection,
+    RegionTemplate,
+    append_region,
+    header_body,
+    region_body,
+    project_runtime,
+}
+import .realization using {
+    PreparedCall,
+    discharge_inherited,
+    prepare_constant_binding,
+    prepare_expression,
+    static_parameters,
+}
+import .result using record_return_type;
+import .resume using { resume, suspension }
+import semantic.callable.contracts using definition_source;
+import semantic.flow.control.reflow using {
+    FlowHandler,
+    catch_context,
+    refresh_actual,
+    target_flow,
+}
+import semantic.program.catalog using result_binding;
+import semantic.program.model using {
+    CheckedBinding,
+    CheckedRegion,
+    CheckedBody,
+    CoveredArm,
+    CheckedFor,
+    CheckedOptionalRegion,
+    CheckedOptionalValue,
+    CheckedPatternID,
+    ConstructionRequest,
+    ControlID,
+    ExpansionStep,
+    PreparationID,
+    RegionID,
+    StaticReference,
+    StaticRootID,
+    ValueID,
+}
+import semantic.program.work using require_work;
+import semantic.type.canonical using intrinsic_failure;
+import semantic.type.forms using { FailureRef, TypeRef }
+import semantic.type.query using { body_type_model, builtin_type, is_builtin, source_cpp_operands }
+import source.text using { CompileError, compile_error }
+import std::collections using Lookup;
+
+struct BindingValue {
+    binding: usize,
+    reference: StaticReference,
+}
+
+enum PreparationDecision {
+    Finish,
+    Next,
+    Stop,
+}
+
+enum PreparationResponse {
+    Selected(CheckedOptionalRegion, Vector<BindingValue>),
+    Item(usize, RegionID, Vector<BindingValue>),
+    Prepared,
+}
+
+enum PreparationStep {
+    Complete,
+    Header(HeaderProjection, Vector<ExpansionStep>),
+    Resume(PreparationID, PreparationDecision),
+}
+
+enum HeaderTarget {
+    Control(ControlID),
+    Loop(usize),
+}
+
+enum PreparationCursor {
+    Static(usize),
+    Region(RegionID, usize),
+    StatementDone(RegionID, usize, bool),
+    Value(ValueID),
+    ValueDone(ValueID),
+    Pattern(CheckedPatternID),
+    Control(ControlID),
+    CatchEnter(ControlID, usize),
+    CatchLeave(usize),
+    AwaitHeader(HeaderTarget),
+    Selected(ControlID, PreparationID, CheckedOptionalRegion, Vector<BindingValue>),
+    SelectionDone(PreparationID),
+    Item(usize, PreparationID, usize, RegionID, Vector<BindingValue>),
+    IterationDone(usize, PreparationID, RegionID, usize),
+    AwaitLoop(usize, PreparationID),
+    AwaitSelection(PreparationID),
+    LoopDone(usize),
+}
+
+struct LoopPreparation {
+    owner: RegionID,
+    statement: usize,
+    source: CheckedFor,
+    template: RegionTemplate,
+    regions: Vector<RegionID>,
+}
+
+// A job owns its one working product. Header products and execution addresses
+// belong to the coordinator; this cursor retains only stable continuations.
+struct BodyPreparation {
+    result: FunctionResult,
+    state: BodyState,
+    expansion: Vector<ExpansionStep>,
+    cursor: Vector<PreparationCursor>,
+    loops: Vector<LoopPreparation>,
+    prepared: Vector<bool>,
+    handlers: Vector<FlowHandler>,
+    call: Lookup<PreparedCall>,
+    runtime: bool,
+    refreshable_coverage: bool,
+    // Only a job started from an admitted source can retain its access proof.
+    preserves_access: bool,
+}
+
+// Instantiation substitutes types and failure references, never statement
+// or expression kinds. Record these facts once on the checked source recipe.
+struct BodyDemands {
+    constant_reads: Vector<StaticRootID>,
+    preparation: bool,
+    failure_flow: bool,
+    completion: bool,
+}
+
+const fn body_demands(body: CheckedBody<TypeRef, Vector<FailureRef>>) -> BodyDemands {
+    var demands = BodyDemands {
+        preparation: !body.initializers.is_empty(),
+        ...
+    };
+    for expression in body.expressions {
+        match expression.kind {
+            .Constant(reference) => demands.constant_reads.push(reference.root),
+            .Freeze(_)
+                | .Metadata(_)
+                | .FunctionValue(_)
+                | .ClosureView(_, _, _) => { demands.preparation = true; },
+            // In addition to outward failures, preserve the first replay for
+            // operations which can request types or inspect late static values.
+            .Propagate(_) | .Invoke(_, _) | .Report(_) => { demands.failure_flow = true; },
+            .Await(_) | .Child(.Await(_)) => {
+                demands.failure_flow = true;
+                demands.completion = true;
+            },
+            .Intrinsic(operation, _) => match intrinsic_failure(operation) {
+                .Operand(_) => { demands.failure_flow = true; },
+                .None => {},
+            },
+            _ => {},
+        }
+    }
+    for control in body.controls {
+        if control.needs_preparation => demands.preparation = true;
+        // Coverage and handler selection can themselves diagnose or suspend.
+        match control.kind {
+            .Try(_) | .Match(_, _) => { demands.failure_flow = true; },
+            _ => {},
+        }
+    }
+    for region in body.regions {
+        for statement in region.statements {
+            match statement.kind {
+                .For(form) if form.needs_preparation => { demands.preparation = true; },
+                .Throw(_) | .Rethrow(_) => { demands.failure_flow = true; },
+                _ => {},
+            }
+        }
+    }
+    return demands;
+}
+
+const fn begin(
+    input: BodyInput,
+    source: CheckedBody<TypeRef, Vector<FailureRef>>,
+    suspended: [SuspendedRegion]
+) -> BodyPreparation {
+    var state = body_state(false);
+    state.output = source;
+    state.suspended = Vector<SuspendedRegion>::from_slice(suspended);
+    var result = FunctionResult::Declared;
+    match input.environment {
+        .Instance(id) if result_binding(
+            input.catalog,
+            input.catalog.functions[id.index].callable
+        ) == .Inferred => {
+            state.function_result = .Instance;
+            result = .Inferred(.Infer);
+        },
+        _ => {},
+    }
+    static_parameters(input, &state.output.bindings);
+    let runtime = match input.return_target {
+        .Static | .Test(.Static) => false,
+        _ => true,
+    };
+    let entry = state.output.region;
+    return {
+        state: &&state,
+        result: result,
+        expansion: Vector<ExpansionStep>::from_slice(input.expansion),
+        cursor: [.Region(entry, 0)],
+        runtime: runtime,
+        ...
+    };
+}
+
+// A projected selector contains its own control. Evaluate it without
+// requesting another selection of the same header.
+const fn begin_header(
+    input: BodyInput,
+    source: CheckedBody<TypeRef, Vector<FailureRef>>
+) -> BodyPreparation {
+    var job = begin(input, source, []);
+    job.cursor[0] = .Static(0);
+    return job;
+}
+
+// A structural rewrite affects only the continuations enclosing this cursor.
+// Other source statements keep the exit facts published by construction/flow.
+private const fn changed_structure(&job: BodyPreparation) {
+    for index in 0..job.cursor.length() {
+        match job.cursor[index] {
+            .StatementDone(region, statement, _) => {
+                job.cursor[index] = .StatementDone(region, statement, true);
+            },
+            _ => {},
+        }
+    }
+}
+
+// Selections and ordered type reads both resume a suffix in its original
+// lexical block. Keep the enclosing cursor and the already prepared prefix.
+private const fn replace_suffix(&job: BodyPreparation, body: CheckedRegion) {
+    let parent = job.cursor.length() - 2;
+    match job.cursor[parent] {
+        .StatementDone(owner, index, _) => {
+            job.state.output.regions[owner.index].statements.remove(index);
+            job.state.output.regions[owner.index].statements.append(body.statements);
+            job.cursor[parent] = .Region(owner, index);
+            changed_structure(&job);
+        },
+        _ => assert(false, "a suspended suffix belongs to a statement"),
+    }
+}
+
+private const fn optional(&job: BodyPreparation, value: CheckedOptionalValue) {
+    match value {
+        .Present(id) => job.cursor.push(.Value(id)),
+        .Absent => {},
+    }
+}
+
+private const fn apply_update(
+    input: BodyInput,
+    &job: BodyPreparation,
+    index: usize,
+    &state: BodyState
+) throw CompileError + ConstructionRequest {
+    let update = prepare_expression(
+        input,
+        &job.state.output,
+        job.state.suspended,
+        index,
+        job.runtime,
+        &job.call,
+        &state
+    )?;
+    match update {
+        .Keep => {},
+        .Replace(kind) => {
+            job.preserves_access = false;
+            job.state.output.expressions[index].kind = kind;
+        },
+    }
+}
+
+private const fn value_children(input: BodyInput, &job: BodyPreparation, id: ValueID) {
+    match job.state.output.expressions[id.index].kind {
+        // Nested blocks still execute at their statement in a static body.
+        // Prepare their selections here without publishing the block as a root.
+        .Freeze(frozen) => {
+            if !job.runtime => job.cursor.push(.Value(frozen.value));
+        },
+        .Control(control) => job.cursor.push(.Control(control)),
+        .Binary(_, first, second) => {
+            job.cursor.push(.Value(second));
+            job.cursor.push(.Value(first));
+        },
+        .Report(report) => {
+            optional(&job, report.message);
+            optional(&job, report.condition);
+        },
+        _ => {
+            let operands = OperandView<TypeRef>::of(
+                job.state.output.expressions[id.index].kind,
+                source_cpp_operands(
+                    job.state.output.expressions[id.index].kind,
+                    body_type_model(input),
+                    job.state.output.expressions[id.index].value_type
+                ),
+                input.catalog.callables,
+                input.catalog.functions,
+                .Read
+            );
+            var index = operands.length();
+            while index != 0 {
+                index -= 1;
+                job.cursor.push(.Value(operands.at(index).value));
+            }
+        },
+    }
+}
+
+private const fn pattern_children(&job: BodyPreparation, id: CheckedPatternID) {
+    match job.state.output.patterns[id.index].kind {
+        .Range(lower, upper, _) => {
+            optional(&job, upper);
+            optional(&job, lower);
+        },
+        .Product(fields) => {
+            var index = fields.length();
+            while index != 0 {
+                index -= 1;
+                job.cursor.push(.Pattern(fields[index].pattern));
+            }
+        },
+        .EnumCase(_, fields) | .Or(fields) => {
+            var index = fields.length();
+            while index != 0 {
+                index -= 1;
+                job.cursor.push(.Pattern(fields[index]));
+            }
+        },
+        _ => {},
+    }
+}
+
+private const fn control_children(&job: BodyPreparation, id: ControlID) {
+    match job.state.output.controls[id.index].kind {
+        .Region(region) => job.cursor.push(.Region(region, 0)),
+        .If(branches, otherwise) => {
+            match otherwise {
+                .Present(region) => job.cursor.push(.Region(region, 0)),
+                .Absent => {},
+            }
+            var index = branches.length();
+            while index != 0 {
+                index -= 1;
+                job.cursor.push(.Region(branches[index].body, 0));
+                job.cursor.push(.Value(branches[index].condition));
+            }
+        },
+        .Match(subject, arms) => {
+            var index = arms.length();
+            while index != 0 {
+                index -= 1;
+                job.cursor.push(.Region(arms[index].body, 0));
+                optional(&job, arms[index].guard);
+                job.cursor.push(.Pattern(arms[index].pattern));
+            }
+            job.cursor.push(.Value(subject));
+        },
+        .Try(attempt) => {
+            var index = attempt.arms.length();
+            while index != 0 {
+                index -= 1;
+                job.cursor.push(.CatchEnter(id, index));
+                var alternative = attempt.arms[index].alternatives.length();
+                while alternative != 0 {
+                    alternative -= 1;
+                    match attempt.arms[index].alternatives[alternative].kind {
+                        .Typed(_, pattern) => job.cursor.push(.Pattern(pattern)),
+                        .Wildcard => {},
+                    }
+                }
+            }
+            job.cursor.push(.Region(attempt.body, 0));
+        },
+    }
+}
+
+private const fn statement_children(&job: BodyPreparation, owner: RegionID, index: usize) {
+    match job.state.output.regions[owner.index].statements[index].kind {
+        .StartChild(_, value)
+            | .Bind(_, value)
+            | .Expression(value)
+            | .RestoreOwner(_, value)
+            | .Return(value)
+            | .Throw(value) => {
+            job.cursor.push(.Value(value));
+        },
+        .Assign(target, _, value) => {
+            job.cursor.push(.Value(value));
+            job.cursor.push(.Value(target));
+        },
+        .Control(control) => job.cursor.push(.Control(control)),
+        .While(condition, body, steps) => {
+            match steps {
+                .Present(id) => job.cursor.push(.Region(id, 0)),
+                .Absent => {},
+            }
+            job.cursor.push(.Region(body, 0));
+            optional(&job, condition);
+        },
+        .For(form) => {
+            job.cursor.push(.Region(form.body, 0));
+            job.cursor.push(.Value(form.iterable));
+        },
+        .ExpandedLoop(regions) => {
+            var next = regions.length();
+            while next != 0 {
+                next -= 1;
+                job.cursor.push(.Region(regions[next], 0));
+            }
+        },
+        .ReturnVoid | .Rethrow(_) | .Break | .Continue => {},
+    }
+}
+
+private const fn template_work(template: RegionTemplate) -> usize {
+    let counts = [
+        template.body.bindings.length(),
+        template.body.expressions.length(),
+        template.body.patterns.length(),
+        template.body.controls.length(),
+        template.body.regions.length(),
+        template.body.coverage.length(),
+        template.body.constraints.length(),
+        template.body.failure_constraints.length()
+    ];
+    var result = 1usize;
+    for count in counts {
+        if count > ~0usize - result => return ~0usize;
+        result += count;
+    }
+    return result;
+}
+
+const fn loop_work(input: BodyInput, binding: usize, units: usize) throw ConstructionRequest {
+    require_work(
+        input.catalog.work,
+        {
+            key: {
+                environment: match input.environment {
+                    .Module => .Module,
+                    .Callable(id) => .Callable(id),
+                    .Instance(id) => .Instance(id),
+                    .Test(id) => .Test(id),
+                },
+                site: .Binding(binding),
+                expansion: Vector<ExpansionStep>::from_slice(input.expansion),
+            },
+            units: units,
+        }
+    )?;
+}
+
+private const fn iteration_bindings(
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    template: RegionTemplate,
+    values: [BindingValue]
+) -> Vector<CheckedBinding<TypeRef>> {
+    var bindings = template.body.bindings;
+    for index in 0..bindings.length() {
+        let original = template.bindings[index];
+        bindings[index].storage = body.bindings[original].storage;
+        for value in values {
+            if value.binding == original => bindings[index].storage = .Constant(value.reference);
+        }
+    }
+    return bindings;
+}
+
+private const fn append_iteration(
+    input: BodyInput,
+    &body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    template: RegionTemplate,
+    bindings: [BindingValue],
+    step: ExpansionStep,
+    binding: usize
+) -> RegionID throw ConstructionRequest {
+    loop_work(input, binding, template_work(template))?;
+    let overlay = iteration_bindings(body, template, bindings);
+    return append_region(template, overlay, [step], &body);
+}
+
+const fn iteration_path(prefix: [ExpansionStep], step: ExpansionStep) -> Vector<ExpansionStep> {
+    var path = Vector<ExpansionStep>::from_slice(prefix);
+    path.push(step);
+    return path;
+}
+
+// Capture materialization happens before the coordinator replies with an item.
+// Its source binding ID repeats, while this occurrence path is unique.
+const fn iteration_expansion(job: BodyPreparation, ordinal: usize) -> Vector<ExpansionStep> {
+    assert(!job.cursor.is_empty(), "an item belongs to a waiting preparation");
+    let loop = match job.cursor.last() {
+        .AwaitHeader(.Loop(index)) | .AwaitLoop(index, _) => index,
+        _ => {
+            assert(false, "an iteration capture belongs to the innermost loop header");
+        },
+    };
+    return iteration_path(
+        job.expansion,
+        {
+            site: job.loops[loop].source.site,
+            ordinal: ordinal
+        }
+    );
+}
+
+private const fn finish(&job: BodyPreparation) {
+    if !job.runtime => return;
+    for region in 0..job.state.output.regions.length() {
+        var index = 0usize;
+        while index < job.state.output.regions[region].statements.length() {
+            let constant = match job.state.output.regions[region].statements[index].kind {
+                .Bind(target, _) => match job.state.output.bindings[target.holder].storage {
+                    .Constant(_) => true,
+                    .Runtime => false,
+                },
+                _ => false,
+            };
+            if constant {
+                job.preserves_access = false;
+                job.state.output.regions[region].statements.remove(index);
+            }
+            else => index += 1;
+        }
+    }
+    if !project_runtime(&job.state.output) => job.preserves_access = false;
+}
+
+// Final source admission may prove provisional arms covered once module
+// values exist. Reproject the completed body without repeating static work.
+const fn refresh_covered_arms(
+    input: BodyInput,
+    &job: BodyPreparation,
+    source: CheckedBody<TypeRef, Vector<FailureRef>>
+) throw CompileError + ConstructionRequest {
+    var changes: Vector<(usize, Vector<CoveredArm>)> = [];
+    for control in source.controls {
+        if control.covered_arms.is_empty() => continue;
+        // Each expanded occurrence retains its lexical span and arm order.
+        for index in 0..job.state.output.controls.length() {
+            let prepared = job.state.output.controls[index];
+            if prepared.span.start == control.span.start
+                && prepared.span.end == control.span.end
+                && prepared.covered_arms.length() < control.covered_arms.length() =>
+                changes.push((index, control.covered_arms));
+        }
+    }
+    if changes.is_empty() => return;
+    job.preserves_access = false;
+    var body = job.state.output;
+    for (index, covered) in changes {
+        let previous = body.controls[index].covered_arms;
+        var confirmed = 0usize;
+        for arm in covered {
+            if confirmed < previous.length() && previous[confirmed].ordinal == arm.ordinal =>
+                confirmed += 1;
+        }
+        assert(confirmed == previous.length(), "completed values preserve previously covered arms");
+        var remaining = covered.length();
+        while remaining != 0 {
+            remaining -= 1;
+            let arm = covered[remaining];
+            var removed = 0usize;
+            while removed < previous.length() && previous[removed].ordinal < arm.ordinal {
+                removed += 1;
+            }
+            if removed < previous.length() && previous[removed].ordinal == arm.ordinal => continue;
+            let slot = arm.ordinal - removed;
+            match body.controls[index].kind {
+                .Match(_, &arms) => { arms.remove(slot); },
+                .Try(&attempt) => { attempt.arms.remove(slot); },
+                // A processed static match already chose a region, using the actual value.
+                .Region(_) => {},
+                .If(_, _) => assert(false, "covered arms refer to their lexical dispatch"),
+            }
+        }
+        body.controls[index].covered_arms = covered;
+    }
+    discharge_inherited(&body);
+    refresh_actual(input, &body)?;
+    project_runtime(&body);
+    job.state.output = &&body;
+}
+
+const fn respond(&job: BodyPreparation, id: PreparationID, response: PreparationResponse) {
+    assert(!job.cursor.is_empty(), "a preparation response has a suspended cursor");
+    match job.cursor.last() {
+        .AwaitHeader(source) => match source {
+            .Control(control) => match response {
+                .Selected(region, bindings) => {
+                    job.cursor.last() = .Selected(control, id, region, bindings);
+                },
+                _ => assert(false, "a control header yields its selected region"),
+            },
+            .Loop(loop) => match response {
+                .Item(ordinal, region, bindings) => {
+                    job.cursor.last() = .Item(loop, id, ordinal, region, bindings);
+                },
+                .Prepared => {
+                    job.cursor.last() = .LoopDone(loop);
+                },
+                _ => assert(false, "an iteration header yields an item or completes"),
+            },
+        },
+        .AwaitLoop(loop, expected) => {
+            assert(id.index == expected.index, "a loop resumes its innermost selector");
+            match response {
+                .Item(ordinal, region, bindings) => {
+                    job.cursor.last() = .Item(loop, id, ordinal, region, bindings);
+                },
+                .Prepared => {
+                    job.cursor.last() = .LoopDone(loop);
+                },
+                _ => assert(false, "a loop response supplies its next item or completion"),
+            }
+        },
+        .AwaitSelection(expected) => {
+            assert(
+                id.index == expected.index,
+                "selection completion belongs to its waiting cursor"
+            );
+            match response {
+                .Prepared => { job.cursor.pop(); },
+                _ => assert(false, "a selected header completes after its body is prepared"),
+            }
+        },
+        _ => assert(false, "a preparation response belongs to an awaiting header"),
+    }
+}
+
+const fn next(
+    input: BodyInput,
+    &job: BodyPreparation,
+    &state: BodyState
+) -> PreparationStep throw CompileError + ConstructionRequest {
+    // One stable path segment borrows this small owned snapshot. An item starts
+    // a new segment; its completion restores the path and returns to execution.
+    let expansion = job.expansion;
+    let context = expanded_input(input, expansion);
+    while !job.cursor.is_empty() {
+        let work = job.cursor.last();
+        match work {
+            .Static(index) => {
+                if index == job.state.output.expressions.length() {
+                    job.cursor.pop();
+                } else {
+                    apply_update(context, &job, index, &state)?;
+                    job.cursor.last() = .Static(index + 1);
+                }
+            },
+            .Region(owner, index) => {
+                if index == 0 {
+                    let i = suspension(job.state, owner.index, true);
+                    if i < job.state.suspended.length() {
+                        job.preserves_access = false;
+                        let suffix = match job.state.suspended[i].destination {
+                            .Suffix => true,
+                            _ => false,
+                        };
+                        let actual = resume(context, &job.state, i, false, owner, [])?;
+                        if suffix {
+                            replace_suffix(&job, actual);
+                            job.cursor.pop();
+                            continue;
+                        }
+                        job.state.output.regions[owner.index] = &&actual;
+                    }
+                }
+                if index == job.state.output.regions[owner.index].statements.length() {
+                    // Only reaching the end of the entry region falls through.
+                    if job.runtime && owner.index == job.state.output.region.index {
+                        match context.environment {
+                            .Instance(id) if result_binding(
+                                context.catalog,
+                                context.catalog.functions[id.index].callable
+                            ) == .Declared => {
+                                let callable = context.catalog.functions[id.index].callable;
+                                let definition = context.catalog.callables[callable.index].definition;
+                                throw missing_return(
+                                    definition_source(context.catalog.declarations, definition).span
+                                );
+                            },
+                            _ => {},
+                        }
+                    }
+                    match job.result {
+                        .Inferred(.Type(type)) if owner.index == job.state.output.region.index
+                            && !is_builtin(body_type_model(context), type, .Void) =>
+                            throw missing_return(
+                                job.state.output.regions[owner.index].statements[index - 1].span
+                            ),
+                        _ => {},
+                    }
+                    job.cursor.pop();
+                    optional(&job, job.state.output.regions[owner.index].result);
+                } else {
+                    let source = job.state.output.regions[owner.index].statements[index];
+                    // A binding owns its initializer. A nested static block still runs
+                    // in statement order when its enclosing body executes statically.
+                    match source.kind {
+                        .Bind(target, value) => match prepare_constant_binding(
+                            context,
+                            &job.state.output,
+                            job.state.suspended,
+                            target,
+                            value,
+                            job.runtime
+                        )? {
+                            .Found(root) => {
+                                job.state.output.expressions[value.index].kind = .Constant({
+                                    root: root,
+                                    ...
+                                });
+                                job.preserves_access = false;
+                            },
+                            .Missing => {},
+                        },
+                        _ => {},
+                    }
+                    match source.kind {
+                        .For(form) if form.needs_preparation => {
+                            loop_work(context, form.target.holder, 1)?;
+                            let template = region_body(job.state.output, form.body);
+                            let loop = job.loops.length();
+                            job.loops.push({
+                                owner: owner,
+                                statement: index,
+                                source: form,
+                                template: &&template,
+                                ...
+                            });
+                            job.cursor.last() = .StatementDone(owner, index, false);
+                            job.cursor.push(.AwaitHeader(.Loop(loop)));
+                            return .Header(
+                                header_body(
+                                    job.state.output,
+                                    job.state.output.bindings,
+                                    .For(owner, index)
+                                ),
+                                job.expansion
+                            );
+                        },
+                        _ => {
+                            job.cursor.last() = .StatementDone(owner, index, false);
+                            statement_children(&job, owner, index);
+                        },
+                    }
+                }
+            },
+            .StatementDone(owner, index, dirty) => {
+                if dirty {
+                    target_flow(
+                        context,
+                        &job.state.output,
+                        .Statement(owner, index),
+                        job.handlers
+                    )?;
+                }
+                match job.result {
+                    .Inferred(_) => {
+                        let statement = addressof(
+                            job.state.output.regions[owner.index].statements[index]
+                        );
+                        let model = body_type_model(context);
+                        match statement->kind {
+                            .Return(value) if job.state.output.expressions[value.index].exits.normal =>
+                                record_return_type(
+                                    model,
+                                    &job.result,
+                                    job.state.output.expressions[value.index].value_type,
+                                    statement->span
+                                )?,
+                            .ReturnVoid => record_return_type(
+                                model,
+                                &job.result,
+                                builtin_type(model, .Void),
+                                statement->span
+                            )?,
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+                let normal = job.state.output.regions[owner.index].statements[index].exits.normal;
+                job.cursor.pop();
+                if normal => job.cursor.push(.Region(owner, index + 1));
+            },
+            .Value(id) => {
+                while job.prepared.length() < job.state.output.expressions.length() {
+                    job.prepared.push(false);
+                }
+                if job.prepared[id.index] {
+                    job.cursor.pop();
+                } else {
+                    job.cursor.last() = .ValueDone(id);
+                    value_children(context, &job, id);
+                }
+            },
+            .ValueDone(id) => {
+                apply_update(context, &job, id.index, &state)?;
+                job.prepared[id.index] = true;
+                job.cursor.pop();
+            },
+            .Pattern(id) => {
+                job.cursor.pop();
+                pattern_children(&job, id);
+            },
+            .Control(id) => {
+                if job.state.output.controls[id.index].needs_preparation {
+                    job.cursor.last() = .AwaitHeader(.Control(id));
+                    return .Header(
+                        header_body(job.state.output, job.state.output.bindings, .Control(id)),
+                        job.expansion
+                    );
+                } else {
+                    job.cursor.pop();
+                    control_children(&job, id);
+                }
+            },
+            .CatchEnter(control, arm) => {
+                let handler = catch_context(context, job.state.output, control, arm, job.handlers)?;
+                let prefix = job.handlers.length();
+                job.handlers.push(&&handler);
+                job.cursor.last() = .CatchLeave(prefix);
+                match job.state.output.controls[control.index].kind {
+                    .Try(attempt) => {
+                        job.cursor.push(.Region(attempt.arms[arm].body, 0));
+                        optional(&job, attempt.arms[arm].guard);
+                    },
+                    _ => assert(false, "a catch continuation belongs to a checked try"),
+                }
+            },
+            .CatchLeave(prefix) => {
+                job.handlers.truncate(prefix);
+                job.cursor.pop();
+            },
+            .Selected(control, id, region, bindings) => {
+                for value in bindings {
+                    job.state.output.bindings[value.binding].storage = .Constant(value.reference);
+                }
+                let selected = match region {
+                    .Present(region) => region,
+                    .Absent => {
+                        let region = RegionID { index: job.state.output.regions.length() };
+                        job.state.output.regions.push({
+                            result: .Absent,
+                            exits: {
+                                normal: true,
+                                ...
+                            },
+                            ...
+                        });
+                        region
+                    },
+                };
+                let i = suspension(job.state, control.index, false);
+                if i < job.state.suspended.length() {
+                    let resumed = resume(context, &job.state, i, false, selected, [])?;
+                    job.preserves_access = false;
+                    replace_suffix(&job, resumed);
+                    job.cursor.last() = .SelectionDone(id);
+                } else {
+                    job.state.output.controls[control.index].kind = .Region(selected);
+                    job.state.output.controls[control.index].needs_preparation = false;
+                    changed_structure(&job);
+                    job.cursor.last() = .SelectionDone(id);
+                    job.cursor.push(.Region(selected, 0));
+                }
+            },
+            .SelectionDone(id) => {
+                job.cursor.last() = .AwaitSelection(id);
+                return .Resume(id, .Finish);
+            },
+            .Item(loop, id, ordinal, region, bindings) => {
+                assert(
+                    region.index == job.loops[loop].source.body.index,
+                    "an item specializes its source body"
+                );
+                let path = iteration_path(
+                    job.expansion,
+                    {
+                        site: job.loops[loop].source.site,
+                        ordinal: ordinal
+                    }
+                );
+                let step = ExpansionStep {
+                    site: job.loops[loop].source.site,
+                    ordinal: ordinal
+                };
+                let binding = job.loops[loop].source.target.holder;
+                let source_index = suspension(job.state, region.index, true);
+                let prepared = if source_index < job.state.suspended.length() {
+                    job.preserves_access = false;
+                    let resumed = resume(
+                        expanded_input(input, path),
+                        &job.state,
+                        source_index,
+                        true,
+                        region,
+                        bindings
+                    )?;
+                    publish_region(&job.state, &&resumed)
+                } else {
+                    append_iteration(
+                        expanded_input(input, path),
+                        &job.state.output,
+                        job.loops[loop].template,
+                        bindings,
+                        step,
+                        binding
+                    )?
+                };
+                job.loops[loop].regions.push(prepared);
+                let prefix = job.expansion.length();
+                job.expansion = &&path;
+                job.cursor.last() = .IterationDone(loop, id, prepared, prefix);
+                job.cursor.push(.Region(prepared, 0));
+                return next(input, &job, &state)?;
+            },
+            .IterationDone(loop, id, region, prefix) => {
+                let fact = target_flow(context, &job.state.output, .Region(region), job.handlers)?;
+                job.expansion.truncate(prefix);
+                job.cursor.last() = .AwaitLoop(loop, id);
+                return .Resume(
+                    id,
+                    if fact.exits.normal || fact.exits.continued { .Next } else { .Stop }
+                );
+            },
+            .LoopDone(loop) => {
+                assert(
+                    loop + 1 == job.loops.length(),
+                    "nested loop preparations finish in stack order"
+                );
+                let owner = job.loops[loop].owner;
+                let index = job.loops[loop].statement;
+                let regions = job.loops[loop].regions;
+                job.state.output.regions[owner.index].statements[index].kind = .ExpandedLoop(
+                    regions
+                );
+                changed_structure(&job);
+                job.loops.pop();
+                job.cursor.pop();
+            },
+            .AwaitHeader(_) | .AwaitLoop(_, _) | .AwaitSelection(_) => assert(
+                false,
+                "the coordinator supplies a suspended preparation response"
+            ),
+        }
+    }
+    finish(&job);
+    return .Complete;
+}

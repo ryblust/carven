@@ -1,0 +1,133 @@
+import std::ascii using is_digit;
+import std::fs using { FileError, canonical, join, parent, read_text, status }
+import std::process using {
+    OperatingSystem,
+    ProcessError,
+    environment,
+    executable,
+    operating_system,
+    run_with_variable
+}
+import std::utf using starts_with;
+import <carven/std/compiler/installation.hpp> using carven::standard::toolchain::detail;
+
+private const installation_prefix = "carven-toolchain-v1\n";
+private const native_installation_prefix = "carven-toolchain-v2\n";
+private const native_prefix = "carven-xclang-v1\n";
+private const compiler_variable = "CARVEN_RUN_COMPILER";
+
+export enum ToolchainLayoutError {
+    MissingRoot(String),
+    MissingBundle(String),
+    InvalidMarker(String),
+    MissingTool(String),
+}
+
+export const fn layout_message(error: ToolchainLayoutError) -> String =>
+    match error {
+        .MissingRoot(program) =>
+            f"incomplete Carven layout around '{program}': cannot locate crafts/carven",
+        .MissingBundle(path) => f"missing xclang package '{path}'",
+        .InvalidMarker(path) => f"missing or invalid xclang marker '{path}'",
+        .MissingTool(path) => f"missing xclang tool '{path}'",
+    };
+
+// Resolve one root from the real executable. Installed tools never search PATH
+// or the working directory for their resources or companions.
+export const fn root(program: str) -> String throw FileError + ToolchainLayoutError {
+    let actual = canonical(program)?;
+    let directory = parent(actual);
+    let installed = parent(directory);
+    if status(join(installed, "crafts/carven"))? == .Directory => return installed;
+
+    // Uninstalled developer binaries use the editable checkout's Crafts.
+    var candidate = directory;
+    while true {
+        if status(join(candidate, "src/carven.cv"))? == .File
+            && status(join(candidate, "crafts/carven"))? == .Directory =>
+            return candidate;
+        let outer = parent(candidate);
+        if outer == candidate => break;
+        candidate = outer;
+    }
+    throw ToolchainLayoutError::MissingRoot(actual);
+}
+
+private const fn accepted_identity(text: str, prefix: str) -> String {
+    let start = prefix.byte_length();
+    let bytes = text.bytes;
+    if bytes.length() != start + 65 || !starts_with(text, prefix) => return "";
+    if bytes[start + 64] != 0x0a => return "";
+    for index in start..start + 64 {
+        let byte = bytes[index];
+        if !is_digit(byte) && !(byte >= 0x61 && byte <= 0x66) => return "";
+    }
+    return text;
+}
+
+// Returns an empty string for a missing or invalid installation marker. The marker
+// identifies the installed bundle and cannot detect later edits to individual files.
+export const fn installation_identity(directory: str) -> String throw FileError {
+    let marker = join(directory, ".carven-toolchain");
+    if status(marker)? != .File => return "";
+    let identity = read_text(marker)?;
+    let prefix = if starts_with(identity, native_installation_prefix) {
+        native_installation_prefix
+    } else {
+        installation_prefix
+    };
+    return accepted_identity(identity, prefix);
+}
+
+struct NativeTools {
+    cxx: String,
+    archiver: String,
+    identity: String,
+}
+
+// The executable basename selects Clang's C++ mode. Retain the relative
+// alias shipped with xclang instead of canonicalizing it to the llvm binary.
+const fn bundled_native_tools(program: str) -> NativeTools throw FileError + ToolchainLayoutError {
+    let sdk = root(program)?;
+    var directory = sdk;
+    let installation = installation_identity(sdk)?;
+    if installation.is_empty() && status(join(sdk, "src/carven.cv"))? == .File {
+        directory = join(sdk, "build/native-toolchain");
+    }
+    let marker = join(directory, ".carven-xclang");
+    let bundle = join(directory, "xclang");
+    if status(bundle)? != .Directory => throw ToolchainLayoutError::MissingBundle(bundle);
+    if status(marker)? != .File => throw ToolchainLayoutError::InvalidMarker(marker);
+    let identity = accepted_identity(read_text(marker)?, native_prefix);
+    if identity.is_empty() => throw ToolchainLayoutError::InvalidMarker(marker);
+    let suffix = if operating_system() == OperatingSystem::Windows { ".exe" } else { "" };
+    let cxx = join(bundle, f"bin/clang++{suffix}");
+    let archiver = join(bundle, f"bin/llvm-ar{suffix}");
+    if status(cxx)? != .File => throw ToolchainLayoutError::MissingTool(cxx);
+    if status(archiver)? != .File => throw ToolchainLayoutError::MissingTool(archiver);
+    return {
+        cxx: cxx,
+        archiver: archiver,
+        identity: identity
+    };
+}
+
+// Keep the driver spelling. Resolving its symlink would invoke llvm directly.
+export const fn bundled_cxx(program: str) -> String throw FileError + ToolchainLayoutError =>
+    bundled_native_tools(program)?.cxx;
+
+// Use the running compiler first, then `CARVEN_RUN_COMPILER`, then `carven` beside the executable.
+export const fn compiler() -> String throw FileError + ProcessError {
+    if detail::is_compiler() => return canonical(executable()?)?;
+    let inherited = environment(compiler_variable)?;
+    if !inherited.is_empty() => return canonical(inherited)?;
+    let directory = parent(canonical(executable()?)?);
+    let suffix = if operating_system() == OperatingSystem::Windows { ".exe" } else { "" };
+    return canonical(join(directory, f"carven{suffix}"))?;
+}
+
+// Process groups and external launchers take a NAME=value entry.
+export const fn compiler_environment(program: str) -> String => f"{compiler_variable}={program}";
+
+const fn run_program(program: str, arguments: [String]) -> i32 throw FileError + ProcessError =>
+    run_with_variable(program, arguments, compiler_variable, compiler()?)?;

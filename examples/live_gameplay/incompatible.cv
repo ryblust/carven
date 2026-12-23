@@ -1,0 +1,1 @@
+fn score(points: bool) -> i32 => if points { 1 } else { 0 };

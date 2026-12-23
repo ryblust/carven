@@ -1,0 +1,143 @@
+const character_views = (String::from_str("é我").chars, "A\0é我😀".chars);
+const character_array = [character_views.0; 2];
+
+fn character_header(&calls: i32) -> String {
+    calls += 1;
+    return String::from_str("a\0é|我😀");
+}
+
+fn view(text: String) -> str => text.as_str();
+
+fn first_window(values: [String]) -> str => values.slice(0, values.length())[0].as_str();
+
+fn return_for(first: [String], second: [String]) -> [String] {
+    var selected = first;
+    for _ in 0..1 {
+        selected = second;
+        return selected;
+    }
+    return selected;
+}
+
+fn return_while(first: [String], second: [String], once: bool) -> [String] {
+    var selected = first;
+    while once {
+        selected = second;
+        return selected;
+    }
+    return selected;
+}
+
+fn break_while(first: [String], second: [String], once: bool) -> [String] {
+    var selected = first;
+    while once {
+        selected = second;
+        break;
+    }
+    return selected;
+}
+
+fn branch_copy(flag: bool) -> String {
+    let first: String = "first";
+    var second: String = "second";
+    var selected = first.as_str();
+    if flag {
+        selected = second.as_str();
+        return selected as String;
+    }
+    second.append("!");
+    return second;
+}
+
+private struct OwnedText {
+    text: String,
+}
+
+private const fn copy_return(text: str) -> String => text;
+
+private const fn copy_argument(text: String, &source: String) -> String {
+    source.append("!");
+    return text;
+}
+
+private const fn contextual_copies_detach() -> bool {
+    var source: String = "é\0before";
+    let field = OwnedText { text: source.as_str() };
+    let returned = copy_return(source.as_str());
+    var assigned = String {};
+    assigned = source.as_str();
+    let argument = copy_argument(source.as_str(), &source);
+
+    return source == "é\0before!"
+        && field.text == "é\0before"
+        && returned == field.text
+        && argument == field.text
+        && assigned == field.text;
+}
+
+private const static_copies_detach = contextual_copies_detach();
+
+private fn main() {
+    assert(static_copies_detach && contextual_copies_detach());
+    let text: String = "a borrowed view must keep the caller's original backing alive after returning";
+    let result = view(text);
+    println(result);
+
+    let binary: String = "a\0b";
+    println(binary.byte_length(), binary.bytes[1], binary.bytes[2]);
+    let raw: String = r#"a\"b"#;
+    println(raw.byte_length(), raw.bytes[1], raw.bytes[2]);
+    let multiline: String = """
+        first
+          second
+        """;
+    println(view(multiline));
+
+    var characters = String {};
+    characters.push('我');
+    characters.push('\u{1f642}');
+    println(characters, 'é', '\u{1f642}');
+    println('我' as u32, 'a' == 'a');
+    match '我' {
+        '我' => println("scalar"),
+        _ => println("other"),
+    }
+
+    let owners: Vector<String> = [
+        "a slice descriptor must retain the caller's original String element backing"
+    ];
+    let window = first_window(owners);
+    println(window);
+
+    let first: Vector<String> = ["first"];
+    let second: Vector<String> = ["second"];
+    println(return_for(first, second)[0]);
+    println(return_while(first, second, true)[0]);
+    println(return_while(first, second, false)[0]);
+    println(break_while(first, second, true)[0]);
+    println(break_while(first, second, false)[0]);
+    println(branch_copy(true), branch_copy(false));
+
+    var repeated = String {};
+    for characters in character_array {
+        for scalar in characters {
+            repeated.push(scalar);
+        }
+    }
+    println(repeated);
+    for scalar in character_views.1 {
+        println(scalar as u32);
+    }
+    var calls = 0;
+    var prefix = String {};
+    for _ in "".chars {
+        calls += 1;
+    }
+    for scalar in character_header(&calls).chars {
+        if scalar == '\0' => continue;
+        if scalar == '|' => break;
+        prefix.push(scalar);
+    }
+    println(calls, prefix);
+    println(char::from_u32_unchecked(0) == '\0', char::from_u32_unchecked(0x1f600) == '😀');
+}

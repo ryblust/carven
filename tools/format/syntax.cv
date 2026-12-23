@@ -1,0 +1,244 @@
+import frontend.lexing.concrete using { TriviaKind, absent, ending, gap, starting }
+import frontend.lexing.token using { Token, TokenKind }
+import frontend.parsing.concrete using ConcreteSyntax;
+import source.text using Span;
+
+struct Item {
+    first: usize,
+    last: usize,
+    comma: usize
+}
+
+struct List {
+    open: usize,
+    close: usize,
+    items: Vector<Item>,
+    spaced: bool,
+    expanded: bool,
+    attached: bool
+}
+
+struct ListView {
+    open: usize,
+    close: usize,
+    items: [Item],
+    spaced: bool,
+    expanded: bool,
+    attached: bool
+}
+
+// Tokens already own lexical structure: braces within text and native fragments
+// never enter this stack. The pair table is shared by AST layout consumers.
+const fn pairs(tokens: [Token]) -> Vector<usize> {
+    var result: Vector<usize> = [];
+    var stack: Vector<usize> = [];
+    for _ in tokens {
+        result.push(absent);
+    }
+    for index in 0..tokens.length() {
+        match tokens[index].kind {
+            .LeftBrace | .LeftParen | .LeftBracket => stack.push(index),
+            .RightBrace | .RightParen | .RightBracket => {
+                if stack.is_empty() => continue;
+                let open = stack.pop();
+                result[open] = index;
+                result[index] = open;
+            },
+            _ => {},
+        }
+    }
+    return result;
+}
+
+class Lists {
+    forms: Vector<List>,
+    openings: Vector<usize>,
+    comments: Vector<usize>,
+
+    private const fn add(
+        &self,
+        source: ConcreteSyntax,
+        spans: [Span],
+        open: usize,
+        close: usize,
+        spaced: bool,
+        expanded: bool,
+        defaults: bool,
+        attached: bool
+    ) {
+        let tokens = source.concrete.tokens;
+        if spans.is_empty() || open == absent || close == absent || open >= close => return;
+        if self.comments[open + 1] != self.comments[close + 1] => return;
+        var selected: Vector<Item> = [];
+        var expected = open + 1;
+        for span in spans {
+            let first = starting(tokens, span.start as usize);
+            let last = ending(tokens, span.end as usize);
+            if first == absent
+                || last == absent
+                || first != expected
+                || first > last
+                || last >= close =>
+                return;
+            let next = last + 1;
+            let comma = if next < close && tokens[next].kind == .Comma { next } else { absent };
+            expected = if comma == absent { next } else { comma + 1 };
+            selected.push({
+                first: first,
+                last: last,
+                comma: comma
+            });
+        }
+        if defaults {
+            if expected >= close || tokens[expected].kind != .Ellipsis => return;
+            let comma = if expected + 1 < close && tokens[expected + 1].kind == .Comma {
+                expected + 1
+            } else { absent };
+            selected.push({
+                first: expected,
+                last: expected,
+                comma: comma
+            });
+            expected = if comma == absent { expected + 1 } else { comma + 1 };
+        }
+        if expected != close => return;
+
+        self.openings[open] = self.forms.length();
+        self.forms.push({
+            open: open,
+            close: close,
+            items: &&selected,
+            spaced: spaced,
+            expanded: expanded,
+            attached: attached
+        });
+    }
+
+    const fn scan(source: ConcreteSyntax, matching: [usize]) -> Lists {
+        let tokens = source.concrete.tokens;
+        var result = Lists {
+            forms: [],
+            openings: [],
+            comments: [0]
+        };
+        var comments = 0usize;
+        for index in 0..tokens.length() {
+            result.openings.push(absent);
+            for trivia in gap(source.concrete, index) {
+                if trivia.kind == .Comment => comments += 1;
+            }
+            result.comments.push(comments);
+        }
+
+        for expression in source.expressions {
+            var spans: Vector<Span> = [];
+            var open = absent;
+            let close = ending(tokens, expression.span.end as usize);
+            if close == absent => continue;
+            var spaced = false;
+            var expanded = false;
+            var defaults = false;
+            var attached = false;
+            match expression.kind {
+                .Call(callee, arguments) | .Pipeline(callee, arguments) => {
+                    let first = match expression.kind {
+                        .Pipeline(_, _) => 1usize,
+                        _ => 0usize,
+                    };
+                    let end = ending(tokens, source.expressions[callee.index].span.end as usize);
+                    if end == absent => continue;
+                    open = end + 1;
+                    for index in first..arguments.length() {
+                        spans.push(source.expressions[arguments[index].index].span);
+                    }
+                    if spans.length() == 1 {
+                        match source.expressions[arguments[first].index].kind {
+                            .Construct(_, fields, has_defaults) => {
+                                attached = fields.length() + (if has_defaults { 1usize } else { 0usize }) > 1;
+                            },
+                            _ => {},
+                        }
+                    }
+                    if open >= tokens.length() || tokens[open].kind != .LeftParen => continue;
+                },
+                .Construct(_, fields, has_defaults) => {
+                    if fields.is_empty() => continue;
+                    let first = starting(tokens, fields.first().span.start as usize);
+                    if first == absent || first == 0 => continue;
+                    open = first - 1;
+                    if tokens[open].kind != .LeftBrace => continue;
+                    for field in fields {
+                        spans.push(field.span);
+                    }
+                    spaced = true;
+                    defaults = has_defaults;
+                    expanded = fields.length() + (if defaults { 1usize } else { 0usize }) > 1;
+                },
+                .PositionalConstruct(_, values) => {
+                    open = matching[close];
+                    spaced = true;
+                    for value in values {
+                        spans.push(source.expressions[value.index].span);
+                    }
+                },
+                .Elements(elements) | .Tuple(elements) => {
+                    open = starting(tokens, expression.span.start as usize);
+                    for element in elements {
+                        spans.push(source.expressions[element.index].span);
+                    }
+                },
+                _ => continue,
+            }
+            if open == absent || matching[open] != close => continue;
+            result.add(source, spans, open, close, spaced, expanded, defaults, attached);
+        }
+
+        for function in source.functions {
+            if function.role != .Named => continue;
+            if function.parameters.is_empty() => continue;
+            var spans: Vector<Span> = [];
+            for parameter in function.parameters {
+                spans.push(parameter.signature_span);
+            }
+            let first = starting(tokens, spans.first().start as usize);
+            if first == absent || first == 0 => continue;
+            let open = first - 1;
+            if tokens[open].kind != .LeftParen => continue;
+            result.add(source, spans, open, matching[open], false, false, false, false);
+        }
+
+        for imported in source.imports {
+            if imported.selections.is_empty() => continue;
+            var spans: Vector<Span> = [];
+            for selected in imported.selections {
+                spans.push(selected.span);
+            }
+            let first = starting(tokens, spans.first().start as usize);
+            if first == absent || first == 0 => continue;
+            let open = first - 1;
+            if tokens[open].kind != .LeftBrace => continue;
+            result.add(source, spans, open, matching[open], true, false, false, false);
+        }
+        for imported in source.headers {
+            match imported.selection {
+                .Explicit(selections) => {
+                    if selections.is_empty() => continue;
+                    var spans: Vector<Span> = [];
+                    for selected in selections {
+                        spans.push(selected.span);
+                    }
+                    let first = starting(tokens, spans.first().start as usize);
+                    if first == absent || first == 0 => continue;
+                    let open = first - 1;
+                    if tokens[open].kind != .LeftBrace => continue;
+                    result.add(source, spans, open, matching[open], true, false, false, false);
+                },
+                _ => {},
+            }
+        }
+        return result;
+    }
+
+    const fn entries(self) -> [List] => self.forms;
+    const fn positions(self) -> [usize] => self.openings;
+}

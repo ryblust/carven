@@ -1,0 +1,1040 @@
+import .closure using CaptureBinding;
+import .iteration using { IterationCursor, IterationSource }
+import .scope using { EnclosingScope, Local, PendingLocal, enclosing_index }
+import frontend.parsing.tree using {
+    BindingTarget,
+    BranchBody,
+    OptionalExpr,
+    Expression,
+    Pattern,
+    SourceStage,
+    Statement,
+    SyntaxFile,
+    TypeSyntax,
+}
+import semantic.failure.graph using append_reference;
+import semantic.program.access using MutationKind;
+import semantic.program.catalog using { CatalogView, builtin }
+import semantic.program.inputs using ReadPort;
+import semantic.program.model using {
+    BindingOrigin,
+    BodyObservation,
+    ObservedMember,
+    ObservedOwner,
+    CallableID,
+    LexicalOwner,
+    CatchID,
+    CheckedExpressionKind,
+    CheckedBody,
+    CheckedRegion,
+    CheckedStatement,
+    ControlID,
+    DeclID,
+    RegionID,
+    ExitSet,
+    StaticRootID,
+    BodyEnvironment,
+    CompletionOwner,
+    ConstructionRequest,
+    ExpansionStep,
+    StaticPurpose,
+    StaticValues,
+    ValueID,
+    terminal_assertion,
+}
+import semantic.type.canonical using { BuiltinType, Intrinsic, Type, TypeID }
+import semantic.type.contents using { TypeContents, has }
+import semantic.type.forms using { same_failure_ref, FailureRef, TypeRef, }
+import semantic.type.proof using may;
+import semantic.type.query using { ExpectedType, body_type_model, shape, type_model }
+import source.text using { CompileError, Span, compile_error }
+import std::collections using { HashMap, Lookup }
+
+struct ValueFact {
+    has_place: bool,
+    writable: bool,
+    pending: Vector<FlowExit>,
+    failures: Vector<FlowExit>,
+}
+
+enum ExitKind {
+    Normal,
+    Return,
+    Break,
+    Continue,
+    Failure(FailureRef, Span),
+}
+
+struct FlowExit {
+    kind: ExitKind,
+}
+
+struct RegionResult {
+    region: CheckedRegion,
+    flow: Vector<FlowExit>,
+    value_type: TypeRef,
+    fact: ValueFact,
+}
+
+struct CaughtFailure {
+    id: CatchID,
+    failures: Vector<FlowExit>,
+}
+
+struct SyntaxView {
+    bytes: [u8],
+    types: [TypeSyntax],
+    expressions: [Expression],
+    patterns: [Pattern],
+    binding_targets: [BindingTarget],
+}
+
+const fn syntax_view(syntax: SyntaxFile, bytes: [u8]) -> SyntaxView => {
+    bytes: bytes,
+    types: syntax.types,
+    expressions: syntax.expressions,
+    patterns: syntax.patterns,
+    binding_targets: syntax.binding_targets,
+};
+
+enum ReturnTarget {
+    Function(TypeRef),
+    Test(SourceStage),
+    Static,
+}
+
+// These slices live only for one synchronous body construction and never escape.
+
+struct BodyInput {
+    syntax: SyntaxView,
+    catalog: CatalogView,
+    module: usize,
+    lexical: LexicalOwner,
+    environment: BodyEnvironment,
+    expansion: [ExpansionStep],
+    purpose: StaticPurpose,
+    values: StaticValues,
+    return_target: ReturnTarget,
+    await_allowed: bool,
+    failures: [FailureRef],
+    enclosing: EnclosingScope,
+}
+
+const fn expanded_input(input: BodyInput, expansion: [ExpansionStep]) -> BodyInput => {
+    syntax: input.syntax,
+    catalog: input.catalog,
+    module: input.module,
+    lexical: input.lexical,
+    environment: input.environment,
+    expansion: expansion,
+    purpose: input.purpose,
+    values: input.values,
+    return_target: input.return_target,
+    await_allowed: input.await_allowed,
+    failures: input.failures,
+    enclosing: input.enclosing,
+};
+
+const fn return_type(input: BodyInput, span: Span) -> TypeRef throw CompileError =>
+    match input.return_target {
+        .Function(value_type) => value_type,
+        .Test(_) => .Concrete(builtin(input.catalog, .Void)),
+        .Static => throw compile_error(span, "return cannot leave a static initializer"),
+    };
+
+const fn local_stage(input: BodyInput) -> SourceStage =>
+    match input.return_target {
+        .Function(_) => .Runtime,
+        .Test(stage) => stage,
+        .Static => .Static,
+    };
+
+enum ConstructionMode {
+    Ordinary,
+    CheckOnly,
+}
+
+enum QueryTarget {
+    Binding(Span),
+    Completion(Span, ptr<&HashMap<usize, TypeID>>),
+    Member(Span),
+    Members(Span, ptr<HashMap<u32, usize>>),
+}
+
+const fn query_span(target: QueryTarget) -> Span =>
+    match target {
+        .Binding(span) | .Completion(span, _) | .Member(span) | .Members(span, _) => span,
+    };
+
+struct MemberCollection {
+    wanted: ptr<HashMap<u32, usize>>,
+    seen: Vector<bool>,
+    hits: Vector<(Span, ObservedMember)>,
+}
+
+enum BodyQuery {
+    Inactive,
+    Collecting(usize, MemberCollection),
+    Requested(QueryTarget, usize),
+    Recording(QueryTarget, usize, Lookup<ClosureFact>),
+}
+
+enum ClosureFact {
+    SourceMember(ObservedMember),
+    Binding(TypeRef),
+    Completion(CompletionOwner),
+    Projection(Lookup<Intrinsic>, TypeRef, TypeRef),
+    BuiltinMethod(ObservedOwner),
+}
+
+const fn closure_fact(value: ClosureFact) -> BodyObservation =>
+    match value {
+        .SourceMember(member) => .SourceMember(member),
+        .Binding(type) => .Binding(type),
+        .Completion(owner) => .Completion(owner),
+        .BuiltinMethod(receiver) => .BuiltinMethod(receiver),
+        .Projection(operation, receiver, type) => .IntrinsicProjection(operation, receiver, type),
+    };
+
+struct ClosureObservation {
+    source: usize,
+    target: Lookup<QueryTarget>,
+    result: Lookup<ClosureFact>,
+    members: Vector<(Span, ObservedMember)>,
+}
+
+const fn query_remaining(query: BodyQuery) -> usize =>
+    match query {
+        .Inactive => ~0usize,
+        .Collecting(remaining, _) | .Requested(_, remaining) | .Recording(_, remaining, _) =>
+            remaining,
+    };
+
+enum FunctionResult {
+    Declared,
+    Instance,
+    Inferred(ExpectedType),
+}
+
+struct PendingArm {
+    region: RegionID,
+    source: BranchBody,
+    locals: Vector<Local>,
+}
+
+struct Choice {
+    arms: Vector<PendingArm>,
+    separate: bool,
+    local: bool,
+}
+
+// Only a suspended sequence retains a prefix. The values already belong to
+// the checked body, and only the current iteration owns these local bindings.
+struct SequenceFrame {
+    source: IterationSource,
+    limit: usize,
+    cursor: IterationCursor,
+    bindings: Vector<Local>,
+    values: Vector<ValueID>,
+}
+
+enum LocalValue {
+    Ordinary,
+    Selected(ValueID, Vector<SequenceFrame>),
+    Waiting(ControlID, Vector<PendingArm>, Vector<SequenceFrame>),
+}
+
+enum ResumePoint {
+    Block,
+    Binding,
+    Tail,
+    Initializer,
+}
+
+// An unfinished binding resumes at the same lexical depth. Only a nested
+// value region has a prefix and a tail that must be completed first.
+struct Continuation {
+    sequences: Vector<SequenceFrame>,
+    prefix: Vector<CheckedStatement>,
+    tail: OptionalExpr,
+    locals: Vector<Local>,
+    statements: Vector<Statement>,
+    depth: usize,
+    loops: usize,
+}
+
+enum RegionDestination {
+    Statement,
+    Suffix,
+    Value(ExpectedType, bool, Span),
+}
+
+struct SuspendedRegion {
+    copies: Vector<Span>,
+    destination: RegionDestination,
+    point: ResumePoint,
+    site: usize,
+    frames: Vector<Continuation>,
+    arms: Vector<PendingArm>,
+}
+
+enum BindingDemand {
+    None,
+    Destination(usize),
+    Checking,
+    Outward,
+    Incomplete
+}
+
+// A discarded arm has no value IDs after rollback. Keep only outstanding
+// proof obligations, never executable edges into the arm.
+enum FailureCheck {
+    Empty,
+    Nonempty,
+    Outward
+}
+
+struct CoveredFailure {
+    references: Vector<FailureRef>,
+    check: FailureCheck,
+    span: Span,
+}
+
+struct BodyState {
+    probing:bool,
+    covered: Vector<CoveredFailure>,
+    query: BodyQuery,
+    output: CheckedBody<TypeRef, Vector<FailureRef>>,
+    locals: Vector<Local>,
+    next_catch: usize,
+    facts: Vector<ValueFact>,
+    static_boundary: usize,
+    value_boundaries: Vector<usize>,
+    loop_depth: usize,
+    depth: usize,
+    construction: ConstructionMode,
+    admission: bool,
+    handlers: Vector<CaughtFailure>,
+    callees: Vector<CallableID>,
+    direct_stop: bool,
+    function_result: FunctionResult,
+    deferred_type_branch: bool,
+    captures: Vector<CaptureBinding>,
+    closure_body: bool,
+    suspended: Vector<SuspendedRegion>,
+    initializer: LocalValue,
+    resuming: bool,
+    waiting_local: bool,
+    demand: BindingDemand,
+    // Ordinary selectors postpone dependent checks but confer no type or operation proof.
+    selectors: Vector<ValueID>,
+    conditional: Vector<(usize, bool)>,
+    refined: Vector<(usize, TypeRef)>,
+    unresolved: Vector<PendingLocal>,
+}
+
+const fn body_state(admission: bool) -> BodyState => {
+    output: {
+        region: {},
+        ...
+    },
+    query: .Inactive,
+    construction: .Ordinary,
+    admission: admission,
+    ...
+};
+
+const fn query_step(&state: BodyState) throw ConstructionRequest {
+    match &state.query {
+        .Inactive => {},
+        .Collecting(&remaining, _) | .Requested(_, &remaining) | .Recording(_, &remaining, _) => {
+            if remaining == 0 => throw .ObservationLimited;
+            remaining -= 1;
+        },
+    }
+}
+
+const fn query_within(state: BodyState, span: Span) -> bool =>
+    match state.query {
+        .Requested(.Binding(target), _) | .Recording(.Binding(target), _, _) =>
+            span.start <= target.start && target.end <= span.end,
+        _ => false,
+    };
+
+const fn observes_member(state: BodyState, span: Span) -> bool =>
+    match state.query {
+        .Requested(.Member(target), _) => span.start == target.start && span.end == target.end,
+        _ => false,
+    };
+
+private const fn collect_member(&collection: MemberCollection, span: Span, member: ObservedMember) {
+    let wanted = collection.wanted;
+    assert(wanted != nullptr, "a member query owns its requested positions");
+    let slot = wanted->find(span.start);
+    if slot == nullptr || collection.seen[*slot] => return;
+    collection.seen[*slot] = true;
+    collection.hits.push((span, member));
+}
+
+const fn member_query(
+    remaining: usize,
+    wanted: ptr<HashMap<u32,usize>>,
+    completed: [(Span, ObservedMember)]
+) -> BodyQuery {
+    assert(wanted != nullptr);
+    var members = MemberCollection {
+        wanted: wanted,
+        ...
+    };
+    for _ in 0..wanted->length() {
+        members.seen.push(false);
+    }
+    for (span, member) in completed {
+        collect_member(&members, span, member);
+    }
+    return .Collecting(remaining, &&members);
+}
+
+const fn observe_source_member(
+    &state: BodyState,
+    span: Span,
+    member: ObservedMember
+) throw ConstructionRequest {
+    match &state.query {
+        .Collecting(_, &collection) => {
+            collect_member(&collection, span, member);
+            if !state.closure_body && collection.hits.length() == collection.seen.length() =>
+                throw .Observed(.Members(collection.hits));
+        },
+        .Requested(.Member(target), _) | .Recording(.Member(target), _, _)
+        if target.start == span.start && target.end == span.end =>
+            publish_body_observation(&state, .SourceMember(member))?,
+        _ => {},
+    }
+}
+
+const fn observe_binding(
+    &state: BodyState,
+    name: str,
+    span: Span,
+    value_type: TypeRef
+) throw ConstructionRequest {
+    if !name.is_empty() && name != "_" && query_within(state, span) {
+        publish_body_observation(&state, .Binding(value_type))?;
+    }
+}
+
+private const fn publish_body_observation(
+    &state: BodyState,
+    value: ClosureFact
+) throw ConstructionRequest {
+    match &state.query {
+        .Requested(_, _) => throw .Observed(closure_fact(value)),
+        .Recording(_, _, &result) => {
+            match result {
+                .Missing => { result = .Found(value); },
+                .Found(_) => {},
+            }
+        },
+        .Inactive | .Collecting(_, _) => {},
+    }
+}
+
+const fn observes_completion(state: BodyState, span: Span) -> bool =>
+    match state.query {
+        .Requested(.Completion(target, _), _) | .Recording(.Completion(target, _), _, _) =>
+            span.start == target.start && span.end == target.end,
+        _ => false,
+    };
+
+const fn observe_receiver_completion(
+    input: BodyInput,
+    &state: BodyState,
+    span: Span,
+    receiver: ValueID
+) throw ConstructionRequest {
+    observe_receiver_facts(
+        input,
+        &state,
+        span,
+        state.output.expressions[receiver.index].value_type,
+        writable_place(state, receiver),
+        can_take_value(state, receiver)
+    )?;
+}
+
+// A static projection may know the entire receiver type before its value
+// exists. Only an actual place can grant write or take access.
+const fn observe_receiver_facts(
+    input: BodyInput,
+    &state: BodyState,
+    span: Span,
+    owner: TypeRef,
+    write: bool,
+    take: bool
+) throw ConstructionRequest {
+    if !observes_completion(state, span) => return;
+    publish_body_observation(
+        &state,
+        .Completion(
+            .Receiver({
+                type: owner,
+                lexical: input.lexical,
+                write: write,
+                take: take,
+                const_required: requires_const_call(input, state),
+            })
+        )
+    )?;
+}
+
+const fn requires_const_call(input: BodyInput, state: BodyState) -> bool {
+    if local_stage(input) != .Static || state.construction != .Ordinary => return false;
+    return match input.return_target {
+        .Test(_) => false,
+        _ => true,
+    };
+}
+
+const fn observe_contextual_completion(
+    input: BodyInput,
+    &state: BodyState,
+    span: Span,
+    expected: ExpectedType
+) throw ConstructionRequest {
+    if !observes_completion(state, span) => return;
+    let choice: CompletionOwner = match expected {
+        .Infer => .Unavailable,
+        .Type(owner) => match shape(body_type_model(input), owner) {
+            .Enum(definition) => .Cases(definition),
+            .Parameter(_) | .CppNamed | .CppQuery => .Unavailable,
+            _ => .Empty,
+        },
+    };
+    publish_body_observation(&state, .Completion(choice))?;
+}
+
+const fn observe_member_fact(
+    &state: BodyState,
+    span: Span,
+    fact: ClosureFact
+) throw ConstructionRequest {
+    match state.query {
+        .Requested(.Member(target), _) | .Recording(.Member(target), _, _)
+        if span.start == target.start && span.end == target.end =>
+            publish_body_observation(&state, fact)?,
+        _ => {},
+    }
+}
+
+const fn publish_region(&state: BodyState, &&region: CheckedRegion) -> RegionID {
+    let id = RegionID { index: state.output.regions.length() };
+    state.output.regions.push(&&region);
+    return id;
+}
+
+const fn register_binding(
+    &state: BodyState,
+    name: str,
+    span: Span,
+    value_type: TypeRef,
+    origin: BindingOrigin
+) -> usize {
+    let id = state.output.bindings.length();
+    state.output.bindings.push({
+        name: if name == "_" { "" } else { name },
+        span: span,
+        storage: .Runtime,
+        value_type: value_type,
+        origin: origin,
+    });
+    return id;
+}
+
+const fn local_index(state: BodyState, name: str) -> usize =>
+    enclosing_index(
+        {
+            bindings: state.output.bindings,
+            pending: state.unresolved,
+            locals: state.locals
+        },
+        name
+    );
+
+const fn local_id_index(state: BodyState, id: usize) -> usize {
+    for index in 0..state.locals.length() {
+        if state.locals[index].id == id => return index;
+    }
+    return state.locals.length();
+}
+
+const fn require_type_dependency_binding(
+    input: BodyInput,
+    local: Local,
+    span: Span
+) -> void throw CompileError {
+    if input.purpose != .TypeDependency || local.stage != .Static => return;
+    match local.parameter {
+        .None => {},
+        .Read(_) | .Write(_) | .Take(_) => throw compile_error(
+            span,
+            "a type dependency cannot read a static function parameter"
+        ),
+    }
+}
+
+const fn require_child_stage(
+    input: BodyInput,
+    state: BodyState,
+    child: usize,
+    span: Span
+) throw CompileError {
+    let local = local_id_index(state, child);
+    assert(local < state.locals.length(), "a child belongs to the current activation");
+    require_type_dependency_binding(input, state.locals[local], span)?;
+    if local_stage(input) == .Static && state.locals[local].stage == .Runtime =>
+        throw compile_error(span, "static execution cannot observe an enclosing runtime child");
+}
+
+const fn storage_fact(state: BodyState, value: ValueID) -> ValueFact => {
+    has_place: state.facts[value.index].has_place,
+    writable: state.facts[value.index].writable,
+    ...
+};
+
+const fn exit_index(flow: [FlowExit], kind: ExitKind) -> usize {
+    for index in 0..flow.length() {
+        if same_exit(flow[index].kind, kind) => return index;
+    }
+    return flow.length();
+}
+
+const fn same_exit(left: ExitKind, right: ExitKind) -> bool =>
+    match left {
+        .Normal => match right {
+            .Normal => true,
+            _ => false
+        },
+        .Return => match right {
+            .Return => true,
+            _ => false
+        },
+        .Break => match right {
+            .Break => true,
+            _ => false
+        },
+        .Continue => match right {
+            .Continue => true,
+            _ => false
+        },
+        .Failure(value, span) => match right {
+            .Failure(other, source) =>
+                same_failure_ref(value, other)
+                && span.start == source.start
+                && span.end == source.end,
+            _ => false,
+        },
+    };
+
+const fn merge_flow(&flow: Vector<FlowExit>, source: [FlowExit]) {
+    for incoming in source {
+        if exit_index(flow, incoming.kind) == flow.length() => flow.push(incoming);
+    }
+}
+
+const fn single_flow(kind: ExitKind) -> Vector<FlowExit> => [{ kind: kind }];
+
+const fn flow_exits(flow: [FlowExit]) -> ExitSet {
+    var exits = ExitSet {};
+    for exit in flow {
+        match exit.kind {
+            .Normal => { exits.normal = true; },
+            .Return => { exits.returned = true; },
+            .Break => { exits.broken = true; },
+            .Continue => { exits.continued = true; },
+            .Failure(_, _) => { exits.failed = true; },
+        }
+    }
+    return exits;
+}
+
+const fn failure_refs(flow: [FlowExit]) -> Vector<FailureRef> {
+    var failures: Vector<FailureRef> = [];
+    for exit in flow {
+        match exit.kind {
+            .Failure(value, _) => append_reference(&failures, value),
+            _ => {},
+        }
+    }
+    return failures;
+}
+
+const fn require_resolved(&state: BodyState, value: ValueID, span: Span) {
+    state.output.failure_constraints.push({
+        value: value,
+        requirement: .Empty,
+        span: span,
+        inherited: false,
+    });
+}
+
+const fn record_failures(state: BodyState, value: ValueID, &flow: Vector<FlowExit>) {
+    merge_flow(&flow, state.facts[value.index].failures);
+}
+
+const fn record_call(&state: BodyState, target: CallableID) {
+    if state.construction == .CheckOnly => return;
+    for callee in state.callees {
+        if callee.index == target.index => return;
+    }
+    state.callees.push(target);
+}
+
+private const fn values_complete(state: BodyState, values: [ValueID]) -> bool {
+    for value in values {
+        if !state.output.expressions[value.index].exits.normal => return false;
+    }
+    return true;
+}
+
+private const fn expression_completes(state: BodyState, kind: CheckedExpressionKind) -> bool =>
+    match kind {
+        .Default
+            | .Null
+            | .Integer(_)
+            | .Floating(_)
+            | .Text(_)
+            | .Character(_)
+            | .Boolean(_)
+            | .FunctionValue(_)
+            | .Local(_)
+            | .Constant(_)
+            | .Metadata(.Type(_))
+            | .Child(_) => true,
+        .Format(form) => {
+            let normal = match form.receiver {
+                .Absent => true,
+                .Present(value) => state.output.expressions[value.index].exits.normal,
+            };
+            normal && values_complete(state, form.arguments)
+        },
+        .Invoke(target, arguments) => {
+            var normal = state.output.expressions[target.index].exits.normal;
+            for argument in arguments {
+                normal = normal && state.output.expressions[argument.value.index].exits.normal;
+            }
+            normal
+        },
+        .ClosureView(_, value, _) | .CallableWiden(value) =>
+            state.output.expressions[value.index].exits.normal,
+        .Call(_, values)
+            | .Compose(_, values)
+            | .Cpp(values)
+            | .Print(values, _)
+            | .EnumCase(_, values)
+            | .Tuple(values)
+            | .VectorLiteral(values)
+            | .Array(values)
+            | .Intrinsic(_, values) => values_complete(state, values),
+        .Report(report) => if report.kind == .Fail
+            || terminal_assertion(report, state.output.expressions)
+        {
+            false
+        } else {
+            match report.condition {
+                .Present(value) => state.output.expressions[value.index].exits.normal,
+                .Absent => {
+                    assert(false, "conditional reports have a checked condition");
+                },
+            }
+        },
+        .Unary(_, value)
+            | .Metadata(.Value(value))
+            | .AddressOf(value)
+            | .Dereference(value)
+            | .Field(value, _)
+            | .Index(value, .First)
+            | .Index(value, .Last)
+            | .Cast(value, _)
+            | .Await(value)
+            | .Propagate(value)
+            | .Take(value) => state.output.expressions[value.index].exits.normal,
+        .Freeze(frozen) => state.output.expressions[frozen.value.index].exits.normal,
+        .Timeout(timeout) => values_complete(state, [timeout.operation, timeout.duration]),
+        .Binary(operation, left, right) =>
+            state.output.expressions[left.index].exits.normal
+            && (operation == .And
+                || operation == .Or
+                || state.output.expressions[right.index].exits.normal),
+        .Range(begin, end, _) | .Index(begin, .At(end)) =>
+            state.output.expressions[
+                begin.index
+            ].exits.normal
+            && state.output.expressions[end.index].exits.normal,
+        .Construct(initializers) => {
+            var normal = true;
+            for initializer in initializers {
+                if !state.output.expressions[
+                    initializer.value.index
+                ].exits.normal =>
+                    normal = false;
+            }
+            normal
+        },
+        .Control(id) => state.output.controls[id.index].exits.normal,
+    };
+
+private const fn inherit_operand(&state: BodyState, value: ValueID, &fact: ValueFact) {
+    merge_flow(&fact.pending, state.facts[value.index].pending);
+    merge_flow(&fact.failures, state.facts[value.index].failures);
+}
+
+private const fn inherit_operands(&state: BodyState, values: [ValueID], &fact: ValueFact) {
+    var reachable = true;
+    for value in values {
+        if reachable => inherit_operand(&state, value, &fact);
+        reachable = reachable && state.output.expressions[value.index].exits.normal;
+    }
+}
+
+const fn append_value(
+    &state: BodyState,
+    kind: CheckedExpressionKind,
+    value_type: TypeRef,
+    span: Span,
+    fact: ValueFact
+) -> ValueID {
+    let id = ValueID { index: state.output.expressions.length() };
+    let normal = expression_completes(state, kind);
+    var assembled = fact;
+    match kind {
+        .Report(report) => {
+            var reachable = true;
+            match report.condition {
+                .Present(value) => {
+                    inherit_operand(&state, value, &assembled);
+                    reachable = state.output.expressions[value.index].exits.normal;
+                },
+                .Absent => {},
+            }
+            if reachable {
+                match report.message {
+                    .Present(value) => inherit_operand(&state, value, &assembled),
+                    .Absent => {},
+                }
+            }
+        },
+        .Format(form) => {
+            var reachable = true;
+            match form.receiver {
+                .Absent => {},
+                .Present(value) => {
+                    inherit_operand(&state, value, &assembled);
+                    reachable = state.output.expressions[value.index].exits.normal;
+                },
+            }
+            if reachable => inherit_operands(&state, form.arguments, &assembled);
+        },
+        .Invoke(target, arguments) => {
+            inherit_operand(&state, target, &assembled);
+            var normal = state.output.expressions[target.index].exits.normal;
+            for argument in arguments {
+                if !normal => break;
+                inherit_operand(&state, argument.value, &assembled);
+                normal = state.output.expressions[argument.value.index].exits.normal;
+            }
+        },
+        .ClosureView(_, value, _) | .CallableWiden(value) => inherit_operand(
+            &state,
+            value,
+            &assembled
+        ),
+        .Call(_, values)
+            | .Compose(_, values)
+            | .Cpp(values)
+            | .Print(values, _)
+            | .EnumCase(_, values)
+            | .Tuple(values)
+            | .VectorLiteral(values)
+            | .Array(values)
+            | .Intrinsic(_, values) => inherit_operands(&state, values, &assembled),
+        .Timeout(timeout) => inherit_operands(
+            &state,
+            [timeout.operation, timeout.duration],
+            &assembled
+        ),
+        .Unary(_, value)
+            | .Metadata(.Value(value))
+            | .AddressOf(value)
+            | .Dereference(value)
+            | .Field(value, _)
+            | .Index(value, .First)
+            | .Index(value, .Last)
+            | .Cast(value, _)
+            | .Await(value)
+            | .Take(value) => inherit_operand(&state, value, &assembled),
+        .Binary(_, left, right) | .Range(left, right, _) | .Index(left, .At(right)) =>
+            inherit_operands(&state, [left, right], &assembled),
+        .Construct(initializers) => {
+            var reachable = true;
+            for initializer in initializers {
+                if reachable => inherit_operand(&state, initializer.value, &assembled);
+                reachable = reachable
+                    && state.output.expressions[initializer.value.index].exits.normal;
+            }
+        },
+        .Propagate(value) => {
+            merge_flow(&assembled.failures, state.facts[value.index].failures);
+            merge_flow(&assembled.failures, state.facts[value.index].pending);
+            assembled.pending.clear();
+        },
+        _ => {},
+    }
+    state.output.expressions.push({
+        kind: kind,
+        value_type: value_type,
+        span: span,
+        has_place: fact.has_place,
+        exits: {
+            normal: normal,
+            failed: !assembled.failures.is_empty(),
+            ...
+        },
+        pending: failure_refs(assembled.pending),
+        dispatch: false,
+        static_operand: false,
+        temporary_backings: []
+    });
+    state.facts.push(&&assembled);
+    return id;
+}
+
+const fn is_builtin(types: [Type], value: TypeID, kind: BuiltinType) -> bool {
+    if value.index == types.length() => return false;
+    return match types[value.index].kind {
+        .Builtin(selected) => selected == kind,
+        _ => false,
+    };
+}
+
+const fn contains_view(facts: [TypeContents], value: TypeID) -> bool => has(facts, value, .View);
+
+const fn contains_operation(facts: [TypeContents], value: TypeID) -> bool =>
+    has(facts, value, .Operation);
+
+const fn copyable(facts: [TypeContents], value: TypeID) -> bool => !has(facts, value, .MoveOnly);
+
+const fn require_copyable(
+    facts: [TypeContents],
+    value: TypeID,
+    span: Span
+) -> void throw CompileError {
+    if !copyable(facts, value) =>
+        throw compile_error(span, "operation-containing values require Take instead of copying");
+}
+
+const fn native_read_holder(facts: [TypeContents], value: TypeID) -> bool =>
+    has(facts, value, .NativeRead);
+
+const fn assignment_mutation(catalog: CatalogView, value_type: TypeRef) -> MutationKind {
+    let model = type_model(
+        catalog,
+        {
+            inputs: ReadPort::none(),
+            ...
+        }
+    );
+    return match shape(model, value_type) {
+        .Pointer(_, _) => .Content,
+        .Builtin(_) if !may(model, value_type, .Storage) => .Content,
+        _ => .Structural,
+    };
+}
+
+private const fn writable_place(state: BodyState, value: ValueID) -> bool =>
+    state.facts[value.index].has_place && state.facts[value.index].writable;
+
+const fn check_write_access(state: BodyState, value: ValueID, span: Span) throw CompileError {
+    if !writable_place(state, value) {
+        throw CompileError {
+            code: .WriteRequired,
+            span: span,
+            message: "mutation requires a writable local place",
+            ...
+        };
+    }
+}
+
+const fn source_owner(state: BodyState, id: usize) -> bool {
+    match state.output.bindings[id].storage {
+        .Constant(_) => return false,
+        .Runtime => {},
+    }
+    return match state.output.bindings[id].origin {
+        .Local(_) => true,
+        .Constant | .Selection(_) | .Child => false,
+        .Parameter(_) => {
+            let local = local_id_index(state, id);
+            if local == state.locals.length() {
+                false
+            } else {
+                match state.locals[local].parameter {
+                    .Take(_) => true,
+                    .None | .Read(_) | .Write(_) => false,
+                }
+            }
+        },
+    };
+}
+
+private const fn can_take_value(state: BodyState, value: ValueID) -> bool {
+    if !state.facts[value.index].has_place => return true;
+    return match state.output.expressions[value.index].kind {
+        .Local(id) => source_owner(state, id),
+        _ => false,
+    };
+}
+
+const fn take_value(&state: BodyState, value: ValueID, span: Span) -> ValueID throw CompileError {
+    if !can_take_value(state, value) => throw CompileError {
+        code: .OwnerRequired,
+        span: span,
+        message: "Take requires a complete source owner or an owned temporary",
+        ...
+    };
+    // Dot completion stops before access analysis. Hide the consumed owner
+    // at its binding position, without declaring a name in the current scope.
+    match (state.query, state.output.expressions[value.index].kind) {
+        (.Requested(.Completion(_, _), _), .Local(id)) => {
+            let index = local_id_index(state, id);
+            if index < state.locals.length() => state.unresolved.push({
+                name: state.output.bindings[id].name,
+                before: index + 1,
+                ...
+            });
+        },
+        _ => {},
+    }
+    return append_value(
+        &state,
+        .Take(value),
+        state.output.expressions[value.index].value_type,
+        span,
+        ValueFact {}
+    );
+}
+
+const fn return_value(&state: BodyState, value: ValueID, span: Span) -> ValueID throw CompileError {
+    let move = match state.output.expressions[value.index].kind {
+        .Local(id) => source_owner(state, id),
+        _ => false,
+    };
+    return if move { take_value(&state, value, span)? } else { value };
+}
+
+const fn missing_return(span: Span) -> CompileError => {
+    code: .MissingReturn,
+    span: span,
+    message: "function can complete without returning its declared value",
+    ...
+};

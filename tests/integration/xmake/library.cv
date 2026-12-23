@@ -1,0 +1,5 @@
+export(cpp) fn answer() -> i32 => 6 * 7;
+
+test "local function" {
+    assert(answer() == 42);
+}

@@ -1,0 +1,75 @@
+// Each edit changes the provider overlay. The consumer stays open at version 1.
+const contract_consumer = "import provider using { Allowed, leaf, view }\r\nprivate fn relay() -> i32 => leaf()?;\r\nfn accept() -> i32 throw Allowed => relay()?;\r\nfn escape() -> str { let local: String = \"😀\"; return view(local); }\r\nfn main() { try { println(accept()?); } catch { _ => {}, } println(escape()); }\r\n";
+
+// A second recursive component keeps the same source through every revision.
+const revision_dependency = """
+    private fn even(value: usize) -> bool {
+        if value == 0 => return true;
+        return odd(value - 1);
+    }
+    private fn odd(value: usize) -> bool {
+        if value == 0 => return false;
+        return even(value - 1);
+    }
+    fn depth(value: usize) -> usize => if even(value) { 2 } else { 1 };
+    """;
+
+private const recursive_view = """
+    private fn left(text: String, depth: usize) -> str {
+        if depth == 0 => return from_leaf(text);
+        return right(text, depth - 1);
+    }
+    private fn right(text: String, depth: usize) -> str => left(text, depth);
+    """;
+
+private enum Change {
+    Original,
+    Body,
+    Callee,
+    Generic,
+    Static,
+}
+
+private const fn change(edit: usize) -> Change {
+    if edit % 2 == 0 => return .Original;
+    return match (edit / 2) % 4 {
+        0 => .Body,
+        1 => .Callee,
+        2 => .Generic,
+        _ => .Static,
+    };
+}
+
+fn contract_provider(edit: usize, advancing: bool) -> String {
+    let selected = change(edit);
+    let result: String = if selected == .Body { "text.as_str()" } else if advancing {
+        f"\"revision {edit / 2}\""
+    } else { "\"static\"" };
+    let failure = if selected == .Callee { "Changed" } else { "Allowed" };
+    let marker = if selected == .Generic { "42" } else { "true" };
+    let borrow = if selected == .Static { "true" } else { "false" };
+    let imports = if advancing { "import stable using depth;\n" } else { "" };
+    let recursive: String = if advancing { f"{recursive_view}\n" } else { "" };
+    let read = if advancing { "left(text, depth(2))" } else { "from_leaf(text)" };
+    return f"""
+        {imports}struct Allowed {{}}
+        struct Changed {{}}
+        fn leaf() -> i32 throw {failure} {{ throw {failure} {{}}; }}
+        const borrow_input = {borrow};
+        private fn from_leaf(text: String) -> str => {result};
+        {recursive}private fn choose<T>(tag: T, text: String) -> str {{
+            const if tag is bool {{
+                const if borrow_input {{ return text.as_str(); }} else {{ return {read}; }}
+            }} else {{ return text.as_str(); }}
+        }}
+        fn view(text: String) -> str => choose({marker}, text);
+        """;
+}
+
+// Zero-based UTF-16 positions in the unchanged consumer, including its emoji.
+fn contract_error(edit: usize) -> (str, u64, u64, u64) =>
+    if change(edit) == .Callee {
+        ("function body propagates failures outside its throw contract", 2, 0, 45)
+    } else {
+        ("a returned view cannot outlive its backing", 3, 47, 66)
+    };

@@ -1,0 +1,320 @@
+import .clean using { clean_project, run_cache }
+import .command using Command;
+import .execute using { execute_plan, execute_work }
+import .fingerprint using { fingerprint, metadata_key }
+import .library using { new_reuse, report_reuse }
+import .lock using { claim_build, release_build }
+import .native using supports_authored_reuse;
+import .plan using {
+    ResolvedPlan,
+    ResolvedTarget,
+    action_targets,
+    build_plan,
+    resolve_plan,
+    resolve_command,
+    test_plan
+}
+import .platform using { canonical, file_error, process_error }
+import .query using describe;
+import .schedule using Schedule;
+import .settings using compile_flags;
+import .work using { empty_work, include_test, pair_authored_products }
+import std::build using {
+    ActionSelection,
+    BuildError,
+    BuildOutput,
+    BuildPlan,
+    BuildProfile,
+    RunRequest,
+    TargetKind
+}
+import std::compiler.installation using run_program;
+import std::compiler.path using module_identifier;
+import std::compiler.timing using { begin_phase, end_phase }
+import std::fs using { FileError, join, parent }
+import std::json using JSONValueError;
+import std::meta using active_case;
+import std::process using { ProcessError, executable, operating_system }
+import std::utf using { ends_with, starts_with }
+
+private const fn execute_program(path: str, arguments: [String]) -> i32 throw BuildError {
+    begin_phase("Run executable");
+    let status = try {
+        run_program(path, arguments)?
+    } catch {
+        FileError(error) => {
+            end_phase("Run executable");
+            throw file_error(error);
+        },
+        ProcessError(error) => {
+            end_phase("Run executable");
+            throw process_error(f"cannot run '{path}'", error);
+        },
+    };
+    end_phase("Run executable");
+    return status;
+}
+
+private const fn run_output(
+    outputs: [BuildOutput],
+    target: str,
+    arguments: [String]
+) -> i32 throw BuildError {
+    var selected = outputs.length();
+    for index in 0..outputs.length() {
+        if outputs[index].kind != TargetKind::Executable => continue;
+        if !target.is_empty() {
+            if outputs[index].name == target => selected = index;
+        } else {
+            if selected != outputs.length() {
+                throw BuildError {
+                    message: "multiple executable targets; use 'carven run <target>'",
+                    ...
+                };
+            }
+            selected = index;
+        }
+    }
+
+    if selected == outputs.length() {
+        if target.is_empty() => throw BuildError {
+            message: "no executable target to run",
+            ...
+        };
+        throw BuildError {
+            message: f"unknown executable target '{target}'",
+            ...
+        };
+    }
+
+    return execute_program(outputs[selected].path, arguments)?;
+}
+
+private const fn target_index(plan: ResolvedPlan, name: str) -> usize throw BuildError {
+    for index in plan.order {
+        if plan.targets[index].name == name => return index;
+    }
+    throw BuildError {
+        message: f"unknown target '{name}'",
+        ...
+    };
+}
+
+private const fn test_configuration(plan: ResolvedPlan, target: ResolvedTarget) -> String {
+    var native_sources: Vector<String> = [];
+    for source in target.sources {
+        if !ends_with(source, ".cv") => native_sources.push(source);
+    }
+    var dependencies: Vector<String> = [];
+    for dependency in target.dependencies {
+        dependencies.push(plan.targets[dependency].name);
+    }
+    var libraries: Vector<String> = [];
+    for library in target.libraries {
+        libraries.push(
+            match library {
+                .Name(name) => f"name:{name}",
+                .File(path) => f"file:{path}",
+                .Hosting => "hosting",
+            }
+        );
+    }
+    var requirements: Vector<String> = [];
+    for group in target.system_libraries {
+        requirements.push(metadata_key([group.platform, metadata_key(group.libraries)]));
+    }
+    return metadata_key(
+        [
+            active_case(target.settings.cpp_standard).name,
+            f"{target.settings.strip_symbols}:{active_case(target.link_lto).name}",
+            metadata_key(compile_flags(target.settings, plan.profile)),
+            metadata_key(native_sources),
+            metadata_key(target.header_roots),
+            metadata_key(target.include_dirs),
+            metadata_key(target.defines),
+            metadata_key(target.compile_flags),
+            metadata_key(target.compile_inputs),
+            metadata_key(target.library_dirs),
+            metadata_key(target.link_flags),
+            metadata_key(libraries),
+            metadata_key(requirements),
+            metadata_key(dependencies),
+        ]
+    );
+}
+
+private export(cpp) const fn test_selected(
+    plan: ResolvedPlan,
+    selection: ActionSelection
+) throw BuildError {
+    let selections = action_targets(plan, selection, false)?;
+    if selections.is_empty() {
+        eprintln("No selected tests");
+        return;
+    }
+    let lease = claim_build(plan.output_directory, false)?;
+    var schedule = Schedule::new(plan.jobs)?;
+    var reuse = new_reuse(plan.output_directory, plan.root, operating_system() == .MacOS)?;
+    let program = try {
+        canonical(executable()?)?
+    } catch {
+        BuildError(_) | ProcessError(_) => String {},
+    };
+    var work = empty_work(plan);
+    let profile = if plan.profile == .Release { "Release" } else { "Debug" };
+    eprintln(f"Tests  {profile}  selected {selections.length()}");
+    for selected in selections {
+        let suite = test_plan(plan, selected)?;
+        let configuration = match plan.targets[selected].role {
+            .Product => test_configuration(suite, suite.targets[suite.order.last()]),
+            .TestTarget(_) => String {},
+        };
+        include_test(&work, plan, suite, configuration, program)?;
+    }
+    if supports_authored_reuse(plan) => pair_authored_products(&work, plan);
+    execute_work(work, &reuse, &schedule)?;
+    report_reuse(reuse);
+    release_build(lease)?;
+}
+
+private const fn run_target(plan: ResolvedPlan, requested: str) -> String throw BuildError {
+    let name = requested;
+    if !name.is_empty() {
+        let index = target_index(plan, name)?;
+        let product = match plan.targets[index].role {
+            .Product => true,
+            .TestTarget(_) => false
+        };
+        if !product || plan.targets[index].kind != .Executable => throw BuildError {
+            message: f"run target '{name}' is not executable",
+            ...
+        };
+        return name;
+    }
+    var selected = String {};
+    for target in plan.targets {
+        if !target.automatic_build || target.kind != .Executable => continue;
+        if !selected.is_empty() => throw BuildError {
+            message: "multiple executable targets; use 'carven run <target>'",
+            ...
+        };
+        selected = target.name;
+    }
+    if selected.is_empty() => throw BuildError {
+        message: "no executable target to run",
+        ...
+    };
+    return selected;
+}
+
+private export(cpp) const fn build_selected(
+    plan: ResolvedPlan,
+    selection: ActionSelection
+) -> Vector<BuildOutput> throw BuildError =>
+    execute_plan(build_plan(plan, selection)?, .Product)?;
+
+private export(cpp) const fn run_selected(
+    plan: ResolvedPlan,
+    request: RunRequest
+) -> i32 throw BuildError {
+    let name = run_target(plan, request.target)?;
+    let outputs = build_selected(plan, .Only([name]))?;
+    return run_output(outputs, name, request.arguments)?;
+}
+
+private const fn standalone_root(path: str, cwd: String) -> String {
+    let prefix = if ends_with(cwd, "/") { cwd } else { f"{cwd}/" };
+    if !starts_with(path, prefix) => return parent(path);
+    var root = cwd;
+    var start = prefix.byte_length();
+    for index in start..path.byte_length() {
+        if path.bytes[index] != 0x2f => continue;
+        if !module_identifier(str::from_utf8_unchecked(path.bytes.slice(start, index))) {
+            root = String::from_utf8_unchecked(path.bytes.slice(0, index));
+        }
+        start = index + 1;
+    }
+    return root;
+}
+
+// Build a standalone file without loading `build.cv` and return the program’s exit status.
+export const fn run_source(
+    source: str,
+    profile: BuildProfile,
+    arguments: [String]
+) -> i32 throw BuildError {
+    begin_phase("Source collection");
+    let path = canonical(source)?;
+    let root = standalone_root(path, canonical(".")?);
+    end_phase("Source collection");
+    begin_phase("Resolve build plan");
+    let plan = resolve_plan(
+        {
+            targets: [
+                {
+                    name: "program",
+                    sources: [path],
+                    ...
+                }
+            ],
+            build_directory: join(run_cache, fingerprint([], [root, path])),
+            ...
+        },
+        {
+            profile: .Found(profile),
+            ...
+        },
+        root
+    )?;
+    end_phase("Resolve build plan");
+    let outputs = execute_plan(plan, .Standalone)?;
+    return run_output(outputs, "program", arguments)?;
+}
+
+private const fn selection(command: Command) -> ActionSelection =>
+    if !command.group.is_empty() { .Group(command.group) }
+    else if !command.target.is_empty() { .Only([command.target]) }
+    else { .Automatic };
+
+// A nonzero program exit raises `BuildError`. For a query, use `ResolvedProject.query`.
+export const fn run_command(declaration: BuildPlan, command: Command) throw BuildError {
+    if command.mode == .Clean {
+        clean_project(declaration, command.profile)?;
+        return;
+    }
+    let plan = resolve_command(declaration, command)?;
+    match command.mode {
+        .Query => assert(false, "queries use the read-only host"),
+        .Build => {
+            build_selected(plan, selection(command))?;
+        },
+        .Run => {
+            let code = run_selected(
+                plan,
+                {
+                    target: command.target,
+                    arguments: command.arguments
+                }
+            )?;
+            if code != 0 => throw BuildError {
+                message: f"program failed with exit code {code}",
+                ...
+            };
+        },
+        .Test => test_selected(plan, selection(command))?,
+        .Clean => assert(false, "clean is resolved independently of build inputs"),
+    }
+}
+
+private export(cpp) const fn describe_project(
+    plan: BuildPlan,
+    command: Command
+) -> String throw BuildError =>
+    try {
+        describe(resolve_command(plan, command)?)?.to_json()?
+    } catch {
+        JSONValueError(_) => throw BuildError {
+            message: "cannot encode project declarations",
+            ...
+        },
+    };

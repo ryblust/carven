@@ -1,0 +1,72 @@
+import tests.support.fixtures using { copy_fixture, embedded_byte }
+import tests.support.native using { ProcessFailure, invoke_with }
+import std::fs using {
+    FileError,
+    canonical,
+    create_directories,
+    create_directory_new,
+    join,
+    read_text,
+    write_text
+}
+import std::process using operating_system;
+import std::utf using contains;
+
+struct AuthoredFailure {
+    message: String,
+}
+
+private const fn expect(condition: bool, message: str) throw AuthoredFailure {
+    if !condition => throw AuthoredFailure { message: message };
+}
+
+// In the full runner the registrar-only TU runs. The ordinary archive consumer
+// extracts the referenced members and sees a different test-entry and asm input.
+fn verify_authored_objects(
+    compiler: str,
+    work: str
+) throw FileError + AuthoredFailure + ProcessFailure {
+    if operating_system() != .MacOS => return;
+    expect(create_directory_new(work)?, f"expected an unused authored-object fixture at '{work}'")?;
+    let project = canonical(work)?;
+    copy_fixture("build/objects", project)?;
+    write_text(
+        join(project, "assembler.cpp"),
+        embedded_byte(
+            "arm-data.bin",
+            r"""
+            #include "native.hpp"
+            int probe::asm_value() noexcept { return fixture_byte; }
+            """
+        )
+    )?;
+    for (product, value) in [("authored", "A"), ("authored.test", "B")] {
+        let generated = join(project, f"build/release/generated/{product}");
+        create_directories(generated)?;
+        write_text(join(generated, "arm-data.bin"), value)?;
+    }
+
+    let stdout = join(project, "test.stdout");
+    let stderr = join(project, "test.stderr");
+    invoke_with(
+        compiler,
+        ["test", "--release", "-j", "2"],
+        {
+            directory: project,
+            stdout: stdout,
+            stderr: stderr
+        }
+    )?;
+    let output = read_text(stdout)?;
+    expect(
+        contains(output, "inline: 1234 / 7 / B")
+        && contains(output, "ABI: 123 / 3 / A")
+        && contains(read_text(stderr)?, "1 passed; 0 failed"),
+        f"authored-object fixture changed constructor order, count, or native inputs in '{project}'"
+    )?;
+}
+
+private fn main(args) throw FileError + AuthoredFailure + ProcessFailure {
+    expect(args.length() == 2, "expected a compiler executable and an unused fixture directory")?;
+    verify_authored_objects(canonical(args[0])?, args[1])?;
+}

@@ -1,0 +1,254 @@
+import .delivery using snapshot_data;
+import .operand using { immediate_literal, scalar_read, simple_place, whole_place_observation }
+import backend.target.type using { TargetTypePlanView, read_reference_parameter }
+import semantic.body.operand using { delivery, parameter_use }
+import semantic.callable.contracts using { call_parameter, call_stable_read }
+import semantic.program.model using {
+    CallTarget,
+    CheckedExpression,
+    CheckedProgramView,
+    OperandUse,
+    ValueDelivery,
+    ValueID,
+}
+import semantic.type.canonical using { Type, TypeID, is_cpp }
+
+enum ArgumentStorage {
+    ReadReference,
+    WriteReference,
+    ReadValue,
+    NativeRead,
+    Take,
+}
+
+struct CallArgument {
+    value: ValueID,
+    parameter_type: TypeID,
+    prepare_as: OperandUse,
+    stable_read: bool,
+    borrows_prepared: bool,
+    storage: ArgumentStorage,
+    delivery: ValueDelivery,
+    copy: bool,
+    literal: bool,
+    move_staged: bool,
+    direct: bool,
+}
+
+const fn reads_snapshot(argument: CallArgument) -> bool =>
+    argument.storage == .ReadValue && !argument.stable_read;
+
+// The generated callable has a fixed parameter type. Its independent staged
+// operand may be copied at this boundary without changing evaluation or cleanup.
+private const fn copies_call_snapshot(
+    program: CheckedProgramView,
+    source: TypeID,
+    argument: CallArgument,
+    native_fragment: bool
+) -> bool =>
+    source.index == argument.parameter_type.index
+    && !argument.borrows_prepared
+    && (reads_snapshot(argument) || (argument.storage == .Take && !native_fragment))
+    && snapshot_data(program, source);
+
+private const fn plan_argument(
+    program: CheckedProgramView,
+    types: TargetTypePlanView,
+    target: CallTarget,
+    index: usize,
+    value: ValueID,
+    expression: CheckedExpression<TypeID, Vector<TypeID>>,
+    source_body: bool
+) -> CallArgument {
+    let parameter = call_parameter(program.callables, program.functions, target, index);
+    let use = parameter_use(parameter);
+    let selected = delivery(program.type_contents, expression, use);
+    let stable_read = use == .Read
+        && call_stable_read(program.callables, program.functions, target, index);
+    let stable_place = stable_read && expression.has_place;
+    let storage: ArgumentStorage = match use {
+        .Read => {
+            if stable_place {
+                .ReadReference
+            } else if types.adaptive_read[expression.value_type.index] {
+                .NativeRead
+            } else if selected == .Read {
+                .ReadReference
+            } else {
+                .ReadValue
+            }
+        },
+        .Place => .WriteReference,
+        .Take => .Take,
+        .Value | .Observe => {
+            assert(false, "a call parameter has a checked access mode");
+        },
+    };
+    return {
+        value: value,
+        parameter_type: parameter.value_type,
+        prepare_as: if stable_place { .Place } else { use },
+        stable_read: stable_read,
+        borrows_prepared: expression.value_type.index == parameter.value_type.index
+            && (storage == .NativeRead
+                || read_reference_parameter(program, types, parameter, stable_read))
+            // A generated ReadArg either copies trivially or binds const&.
+            // A native overload can still distinguish lvalues and rvalues.
+            && (!is_cpp(program.types[parameter.value_type.index].kind) || source_body),
+        storage: storage,
+        delivery: selected,
+        ...
+    };
+}
+
+// A direct call is possible only if every argument can be delivered without
+// observing the order of other deliveries. Owning values still need staging.
+private const fn direct_argument(
+    types: [Type],
+    native_values: [bool],
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    argument: CallArgument,
+    source_body: bool
+) -> bool {
+    // Native and provided functions have a generated parameter boundary too.
+    // A read-by-value argument is already separated from native overload resolution.
+    if !source_body && !reads_snapshot(argument) => return false;
+    let index = argument.value.index;
+    let type = expressions[index].value_type;
+    // A source Write parameter binds the exact place. Native members of a
+    // Carven record do not introduce a copy or participate in overload selection.
+    let binds_place = source_body
+        && argument.storage == .WriteReference
+        && !is_cpp(types[type.index].kind);
+    if type.index != argument.parameter_type.index
+        || (native_values[type.index] && !binds_place)
+        || !expressions[index].exits.normal
+        || !expressions[index].pending.is_empty()
+        || !expressions[index].temporary_backings.is_empty() =>
+        return false;
+    return match argument.storage {
+        .NativeRead | .Take => false,
+        .ReadReference | .WriteReference => simple_place(types, expressions, argument.value),
+        .ReadValue => match argument.delivery {
+            .Copy => simple_place(types, expressions, argument.value),
+            // Stable reads of temporaries keep their original backing storage.
+            .Owned =>
+                !argument.stable_read
+                && (immediate_literal(types, expressions[index])
+                    || whole_place_observation(types, expressions, argument.value)),
+            _ => false,
+        },
+    };
+}
+
+// The tree binds prepared operands. An expression initializer can also
+// read an independent scalar or a final plain enum without a local.
+enum CallBoundary {
+    Operands,
+    Expression
+}
+
+const fn plan_arguments(
+    program: CheckedProgramView,
+    types: TargetTypePlanView,
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    target: CallTarget,
+    inputs: [ValueID],
+    source_body: bool,
+    fragment: bool,
+    const boundary: CallBoundary,
+    &plans: Vector<CallArgument>
+) -> bool {
+    var independent = true;
+    var snapshots = true;
+    for index in 0..inputs.length() {
+        let value = inputs[index];
+        let expression = addressof(expressions[value.index]);
+        var item = plan_argument(program, types, target, index, value, *expression, source_body);
+        item.copy = copies_call_snapshot(program, expression->value_type, item, fragment);
+        item.direct = direct_argument(
+            program.types,
+            types.native_values,
+            expressions,
+            item,
+            source_body
+        );
+        const if boundary == .Operands {
+            if !item.direct || (item.storage == .ReadValue && !item.copy) => independent = false;
+        } else {
+            item.literal = reads_snapshot(item)
+                && item.delivery == .Owned
+                && expression->value_type.index == item.parameter_type.index
+                && immediate_literal(program.types, *expression);
+            item.move_staged = (item.delivery == .Move || item.delivery == .Owned)
+                && !item.borrows_prepared
+                && !item.copy;
+            let last = index + 1 == inputs.length();
+            if independent && !item.direct {
+                independent = source_body
+                    && ((reads_snapshot(item)
+                            && item.delivery == .Owned
+                            && item.parameter_type.index == expression->value_type.index
+                            && scalar_read(program, expressions, value, 4) == .Plain)
+                        || (last
+                            && snapshots
+                            && direct_case_argument(expressions, fragment, program, item)));
+            }
+            if independent
+                && source_body
+                && snapshots
+                && !last
+                && item.storage == .ReadValue
+                && !snapshot_data(program, item.parameter_type) =>
+                snapshots = false;
+        }
+        plans.push(item);
+        if !expression->exits.normal => return false;
+    }
+    return independent;
+}
+
+const fn enum_index(types: [Type], value_type: TypeID) -> usize =>
+    match types[value_type.index].kind {
+        .Enum(index) => index,
+        _ => {
+            assert(false, "a checked enum node has an enum type");
+        },
+    };
+
+// A fresh enum carries only the active case. Reading its plain payloads
+// cannot run user code while C++ evaluates the other arguments.
+private const fn direct_case_argument(
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    fragment: bool,
+    program: CheckedProgramView,
+    argument: CallArgument
+) -> bool {
+    let expression = addressof(expressions[argument.value.index]);
+    if !reads_snapshot(argument)
+        || argument.delivery != .Owned
+        || expression->value_type.index != argument.parameter_type.index
+        || !expression->pending.is_empty()
+        || !expression->temporary_backings.is_empty()
+        || !expression->exits.normal
+        || fragment =>
+        return false;
+    match expression->kind {
+        .EnumCase(item, values) => {
+            let enumeration = enum_index(program.types, expression->value_type);
+            let fields: [TypeID] = program.enums[enumeration].cases[item].payload;
+            for index in 0..values.length() {
+                let field = addressof(expressions[values[index].index]);
+                if field->value_type.index != fields[index].index
+                    || !snapshot_data(program, fields[index])
+                    || !field->pending.is_empty()
+                    || !field->temporary_backings.is_empty()
+                    || !(simple_place(program.types, expressions, values[index])
+                            || immediate_literal(program.types, *field)) =>
+                    return false;
+            }
+            return true;
+        },
+        _ => return false,
+    }
+}

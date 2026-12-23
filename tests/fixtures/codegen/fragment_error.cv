@@ -1,0 +1,9 @@
+#[cpp] ---
+#error first_fragment
+---
+
+#[cpp] ---
+#error second_fragment
+---
+
+private fn main() {}

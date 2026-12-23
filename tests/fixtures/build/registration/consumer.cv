@@ -1,0 +1,5 @@
+import sample::value using answer;
+
+private fn main() {
+    println(f"Craft: {answer()}");
+}

@@ -1,0 +1,77 @@
+private const max_spelling_bytes = 64usize;
+
+private const fn distance(name: [u8], candidate: [u8]) -> usize {
+    var rows: [[usize; 65]; 3] = {};
+    for column in 0..=candidate.length() {
+        rows[0][column] = column;
+    }
+    for row in 1..=name.length() {
+        let current = row % 3;
+        let previous = (row + 2) % 3;
+        let before = (row + 1) % 3;
+        rows[current][0] = row;
+        for column in 1..=candidate.length() {
+            let extra = if name[row - 1] == candidate[column - 1] { 0usize } else { 1usize };
+            var edits = rows[previous][column - 1] + extra;
+            let remove = rows[previous][column] + 1;
+            let insert = rows[current][column - 1] + 1;
+            if remove < edits => edits = remove;
+            if insert < edits => edits = insert;
+            if row > 1
+                && column > 1
+                && name[row - 1] == candidate[column - 2]
+                && name[row - 2] == candidate[column - 1]
+            {
+                let transpose = rows[before][column - 2] + 1;
+                if transpose < edits => edits = transpose;
+            }
+            rows[current][column] = edits;
+        }
+    }
+    return rows[name.length() % 3][candidate.length()];
+}
+
+const fn closest_spelling(name: str, candidates: [String]) -> String {
+    let bytes = name.bytes;
+    let option = bytes.length() >= 2 && bytes[0] == 0x2d && bytes[1] == 0x2d;
+    let start = if option { 2usize } else { 0usize };
+    let count = bytes.length() - start;
+    if count < 2 || count > max_spelling_bytes => return String {};
+    let limit = if count >= 6 { 2usize } else { 1usize };
+    var best = count;
+    var selected = String {};
+    var tied = false;
+    for candidate in candidates {
+        let other = candidate.bytes;
+        if option && (other.length() < 2 || other[0] != 0x2d || other[1] != 0x2d) => continue;
+        let size = other.length() - start;
+        if candidate == name
+            || size > max_spelling_bytes
+            || size + limit < count
+            || count + limit < size =>
+            continue;
+
+        let edits = distance(
+            bytes.slice(start, bytes.length()),
+            other.slice(start, other.length())
+        );
+        if edits > limit => continue;
+        if edits < best {
+            best = edits;
+            selected = candidate;
+            tied = false;
+        } else if edits == best && candidate != selected {
+            tied = true;
+        }
+    }
+    return if tied { String {} } else { selected };
+}
+
+const test "Diagnostic: spelling suggests a unique nearby candidate" {
+    check(closest_spelling("chekc", ["check", "compile"]) == "check");
+    check(closest_spelling("--outpt", ["-o", "--output", "--help"]) == "--output");
+    check(closest_spelling("coutn", ["count", "count"]) == "count");
+    check(closest_spelling("cut", ["cat", "cot"]).is_empty());
+    check(closest_spelling("node", ["start", "save"]).is_empty());
+    check(closest_spelling("b", ["a"]).is_empty());
+}

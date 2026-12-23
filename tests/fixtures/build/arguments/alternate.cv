@@ -1,0 +1,28 @@
+import std::build using { BuildError, BuildPlan, project }
+
+const plan: BuildPlan = {
+    profile: .Release,
+    build_directory: "../alternate-build",
+    targets: [
+        {
+            name: "alternate",
+            sources: ["alternate_app.cv"],
+            ...
+        },
+        {
+            name: "on-demand",
+            sources: ["alternate_app.cv"],
+            disabled: true,
+            ...
+        },
+    ],
+    ...
+};
+
+private fn main(args) throw BuildError {
+    eprintln(f"script arguments: {args.length()}");
+    for argument in args {
+        eprintln(f"[{argument}]");
+    }
+    project(plan)?;
+}

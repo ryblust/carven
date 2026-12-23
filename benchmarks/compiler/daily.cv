@@ -1,0 +1,89 @@
+struct DailyEdit {
+    path: str,
+    before: str,
+    after: str,
+}
+
+enum DailyState {
+    Original,
+    Body,
+    Syntax,
+}
+
+const body_edits: [DailyEdit; 1] = [
+    {
+        path: "src/frontend/parsing/expression.cv",
+        before: "        .Plus | .Minus => {\n            level: 9,",
+        after: "        .Plus | .Minus => {\n            level: 11,",
+    },
+];
+
+const syntax_edits: [DailyEdit; 8] = [
+    {
+        path: "src/frontend/lexing/token.cv",
+        before: "    If,\n    Else,",
+        after: "    If,\n    Unless,\n    Else,",
+    },
+    {
+        path: "src/frontend/lexing/keyword.cv",
+        before: "    { \"if\", .If },\n    { \"else\", .Else },",
+        after: "    { \"if\", .If },\n    { \"unless\", .Unless },\n    { \"else\", .Else },",
+    },
+    {
+        path: "src/frontend/parsing/state.cv",
+        before: "            | .If\n            | .Else",
+        after: "            | .If\n            | .Unless\n            | .Else",
+    },
+    {
+        path: "src/frontend/parsing/control.cv",
+        before: "    if kind == .If || kind == .Match || kind == .Try => return true;",
+        after: "    if kind == .If || kind == .Unless || kind == .Match || kind == .Try => return true;",
+    },
+    {
+        path: "src/frontend/parsing/control.cv",
+        before: "    return next == .If || next == .Match;",
+        after: "    return next == .If || next == .Unless || next == .Match;",
+    },
+    {
+        path: "src/frontend/parsing/control.cv",
+        before: "    expect(tokens, &state, .If, \"expected 'if'\")?;",
+        after: "    var inverted = accept(tokens, &state, .Unless);\n    if !inverted => expect(tokens, &state, .If, \"expected 'if'\")?;",
+    },
+    {
+        path: "src/frontend/parsing/control.cv",
+        before: "        let condition = expression(bytes, tokens, &state, false)?;",
+        after: """
+            \u{20}       var condition = expression(bytes, tokens, &state, false)?;
+            \u{20}       if inverted {
+            \u{20}           let span = state.output.expressions[condition.index].span;
+            \u{20}           condition = append_expression(&state, .Unary(.Bang, condition), span);
+            \u{20}       }
+            \u{20}       inverted = false;
+            """,
+    },
+    {
+        path: "src/frontend/parsing/control.cv",
+        before: "    if kind == .If {\n        let form = if_form(bytes, tokens, &state, statement_form)?;",
+        after: "    if kind == .If || kind == .Unless {\n        let form = if_form(bytes, tokens, &state, statement_form)?;",
+    },
+];
+
+const body_probe = "fn main() { println(2 + 3 * 4); }\n";
+
+const syntax_probe = r"""
+    const fn staged(const value: bool) -> i32 {
+        return const unless value { 7 } else { 9 };
+    }
+
+    fn decide(value: bool, &calls: i32) -> bool {
+        calls += 1;
+        return value;
+    }
+
+    fn main() {
+        var calls = 0;
+        unless decide(false, &calls) { println("unless ran"); }
+        unless decide(true, &calls) { println("unexpected"); }
+        println(calls, staged(false), staged(true));
+    }
+    """;

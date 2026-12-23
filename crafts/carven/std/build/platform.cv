@@ -1,109 +1,190 @@
 import std::build using BuildError;
-
+import std::collections using Lookup;
+import std::compiler.timing using { begin_phase, end_phase }
 import std::fs using {
     DirectoryScan,
     FileError,
     canonical as fs_canonical,
     resolve as fs_resolve,
     create_directories,
-    files as fs_files,
+    native_files,
     read_text as fs_read_text,
     remove as fs_remove,
     write_text as fs_write_text,
 }
+import std::process using { ProcessError, ProcessGroup, environment, run_with, }
 
-import std::process using {
-    ProcessError,
-    environment as process_environment,
-    run_to as process_run_to,
-}
-
-private const fn file_error(action: str, path: str, error: FileError) -> BuildError => match error {
-    .System(code) => BuildError { message: f"cannot {action} '{path}': system error {code}" },
-    .InvalidUTF8(error) => BuildError {
-        message: f"cannot {action} '{path}': invalid UTF-8 at byte {error.offset}"
-    },
+const fn file_error(error: FileError) -> BuildError => {
+    message: error.message,
+    ...
 };
 
 const fn process_error(context: str, error: ProcessError) -> BuildError {
     let code = match error {
         .System(code) => code
     };
-    return { message: f"{context}: system error {code}" };
+    return {
+        message: f"{context}: system error {code}",
+        ...
+    };
 }
 
-const fn cached_text(path: str) -> String => try {
-    fs_read_text(path)?
-} catch {
-    FileError(_) => ""
-};
+const fn cached_text(path: str) -> String =>
+    try {
+        fs_read_text(path)?
+    } catch {
+        FileError(_) => ""
+    };
 
-const fn environment(name: str) -> String throw BuildError => try {
-    process_environment(name)?
-} catch {
-    ProcessError(error) => throw process_error(f"cannot read environment variable '{name}'", error)
-};
+const fn read_environment(name: str) -> String throw BuildError =>
+    try {
+        environment(name)?
+    } catch {
+        ProcessError(error) => throw process_error(
+            f"cannot read environment variable '{name}'",
+            error
+        )
+    };
 
 const fn write_text(path: str, text: str) throw BuildError {
     try {
         fs_write_text(path, text)?;
     } catch {
-        FileError(error) => throw file_error("write", path, error)
+        FileError(error) => throw file_error(error)
     }
 }
 
-const fn read_text(path: str) -> String throw BuildError => try {
-    fs_read_text(path)?
-} catch {
-    FileError(error) => throw file_error("read", path, error)
-};
+const fn read_text(path: str) -> String throw BuildError =>
+    try {
+        fs_read_text(path)?
+    } catch {
+        FileError(error) => throw file_error(error)
+    };
 
-const fn canonical(path: str) -> String throw BuildError => try {
-    fs_canonical(path)?
-} catch {
-    FileError(error) => throw file_error("resolve", path, error)
-};
+const fn canonical(path: str) -> String throw BuildError =>
+    try {
+        fs_canonical(path)?
+    } catch {
+        FileError(error) => throw file_error(error)
+    };
 
-const fn resolve(path: str) -> String throw BuildError => try {
-    fs_resolve(path)?
-} catch {
-    FileError(error) => throw file_error("resolve", path, error)
-};
-
-const fn files(scan: DirectoryScan) -> Vector<String> throw BuildError => try {
-    fs_files(scan)?
-} catch {
-    FileError(error) => throw file_error("list", scan.root, error)
-};
+const fn resolve(path: str) -> String throw BuildError =>
+    try {
+        fs_resolve(path)?
+    } catch {
+        FileError(error) => throw file_error(error)
+    };
 
 const fn directory(path: str) throw BuildError {
     try {
         create_directories(path)?;
     } catch {
-        FileError(error) => throw file_error("create directory", path, error)
+        FileError(error) => throw file_error(error)
     }
 }
 
-const fn run_to(arguments: [String], output: str) throw BuildError {
+const fn run(arguments: [String], output: str) throw BuildError {
     let code = execute(arguments, output)?;
-    if code != 0 => throw BuildError { message: f"'{arguments[0]}' failed with exit code {code}" };
+    if code != 0 => throw BuildError {
+        message: f"'{arguments[0]}' failed with exit code {code}",
+        ...
+    };
 }
 
-const fn run(arguments: [String]) throw BuildError {
-    run_to(arguments, "")?;
+private const fn reap(group: ProcessGroup, count: usize) {
+    for _ in 0..count {
+        try {
+            group.wait()?;
+        } catch {
+            ProcessError(_) => {}
+        }
+    }
+}
+
+// Each child owns a distinct output. Drain all started children on every path;
+// a failed probe must not leave another process writing into the next build.
+const fn run_timed(label: str, arguments: [String]) throw BuildError {
+    begin_phase(label);
+    try {
+        run(arguments, "")?;
+    } catch {
+        BuildError(_) => {
+            end_phase(label);
+            rethrow;
+        },
+    }
+    end_phase(label);
+}
+
+const fn run_parallel(commands: [(Vector<String>, String)], jobs: usize) throw BuildError {
+    let group = ProcessGroup::new();
+    var pending: Vector<usize> = [];
+    let limit = if jobs == 0 { 1usize } else { jobs };
+    var index = 0usize;
+    try {
+        while index < commands.length() || !pending.is_empty() {
+            while index < commands.length() && pending.length() < limit {
+                let arguments = commands[index].0;
+                group.spawn_to(
+                    arguments[0],
+                    arguments.slice(1, arguments.length()),
+                    commands[index].1
+                )?;
+                pending.push(index);
+                index += 1;
+            }
+            let result = group.wait()?;
+            let command = pending.remove(result.index);
+            if result.status != 0 => throw BuildError {
+                message: f"'{commands[command].0[0]}' failed with exit code {result.status}",
+                ...
+            };
+        }
+    } catch {
+        BuildError(_) => {
+            reap(group, pending.length());
+            rethrow;
+        },
+        ProcessError(error) => {
+            reap(group, pending.length());
+            throw process_error("cannot query native compiler", error);
+        },
+    }
 }
 
 // Program exit codes are results, while build-tool failures stop the build.
-const fn execute(arguments: [String], output: str) -> i32 throw BuildError => try {
-    process_run_to(arguments[0], arguments.slice(1, arguments.length()), output)?
-} catch {
-    ProcessError(error) => throw process_error(f"cannot run '{arguments[0]}'", error)
-};
+const fn execute(arguments: [String], output: str) -> i32 throw BuildError =>
+    try {
+        run_with(
+            arguments[0],
+            arguments.slice(1, arguments.length()),
+            {
+                stdout: output,
+                ...
+            }
+        )?
+    } catch {
+        ProcessError(error) => throw process_error(f"cannot run '{arguments[0]}'", error)
+    };
 
 const fn remove(path: str) throw BuildError {
     try {
         fs_remove(path)?;
     } catch {
-        FileError(error) => throw file_error("remove", path, error)
+        FileError(error) => throw file_error(error)
     }
+}
+
+const fn scan_headers(scan: DirectoryScan) -> Lookup<Vector<String>> throw BuildError {
+    begin_phase("Scan include directories");
+    let entries = try {
+        native_files(scan)?
+    } catch {
+        FileError(error) => {
+            end_phase("Scan include directories");
+            throw file_error(error);
+        },
+    };
+    end_phase("Scan include directories");
+    return entries;
 }

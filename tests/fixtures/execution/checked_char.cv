@@ -1,0 +1,12 @@
+private const fn checked(value: u32) -> u32 =>
+    try {
+        char::from_u32(value)? as u32
+    } catch {
+        _ => 0u32,
+    };
+
+const saved = checked(0x1f642);
+
+private fn main() {
+    println(saved, checked(65), checked(0xd800));
+}

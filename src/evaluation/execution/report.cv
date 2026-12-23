@@ -1,0 +1,198 @@
+import .model using { Input, State, Transfer, transfer_error }
+import .stack using { Machine, Work, WorkKind }
+import evaluation.operation.display using { report_operands, report_value }
+import evaluation.value.storage using { Address, ObjectID, truth }
+import semantic.program.model using {
+    ReportCallSite,
+    ReportContext,
+    ReportIssue,
+    ReportMessage,
+    ValueID
+}
+import source.text using span_text;
+import std::collections using Lookup;
+
+const fn require_report_context(input: Input, id: ValueID, state: State) -> void throw Transfer {
+    match input.expressions[id.index].kind {
+        .Report(report) if report.kind != .Assert => match state.report_context {
+            .Test(_) => {},
+            .None => throw transfer_error(
+                input.source,
+                report.operation,
+                "test operation requires an active test. Run this code from a test or use assert for a program invariant"
+            ),
+        },
+        _ => {},
+    }
+}
+
+const fn observation_work(
+    input: Input,
+    machine: Machine,
+    activation: usize,
+    condition: ValueID
+) -> Lookup<usize> {
+    let pending: [Work] = machine.tasks[machine.current].pending;
+    if pending.is_empty() => return .Missing;
+    let index = pending.length() - 1;
+    if pending[index].activation != activation => return .Missing;
+    return match pending[index].kind {
+        .ReportCondition(id, _) => match input.expressions[id.index].kind {
+            .Report(report) => match (report.condition, report.operands) {
+                (.Present(value), .Sources(_, _)) if value.index == condition.index => .Found(
+                    index
+                ),
+                _ => .Missing,
+            },
+            _ => .Missing,
+        },
+        _ => .Missing,
+    };
+}
+
+private const fn explain(input: Input, &machine: Machine, work: usize, (left, right): (str, str)) {
+    match machine.tasks[machine.current].pending[work].kind {
+        .ReportCondition(id, _) => match input.expressions[id.index].kind {
+            .Report(report) => match report.operands {
+                .Sources(first, second) => {
+                    let explanation = report_operands(
+                        input,
+                        report.operation,
+                        (
+                            span_text(report.condition_source.bytes, first),
+                            span_text(report.condition_source.bytes, second),
+                        ),
+                        (left, right)
+                    );
+                    machine.tasks[machine.current].pending[work].kind =
+                    WorkKind::ReportCondition(id, &&explanation);
+                },
+                .Absent => {},
+            },
+            _ => {},
+        },
+        _ => {},
+    }
+}
+
+const fn observe_report_comparison(
+    input: Input,
+    &machine: Machine,
+    activation: usize,
+    condition: ValueID,
+    result: ObjectID,
+    base: usize
+) {
+    match observation_work(input, machine, activation, condition) {
+        .Found(work) if !truth(machine.state.result.memory, result) => {
+            let values: [Address] = machine.tasks[machine.current].values;
+            let span = input.expressions[condition.index].span;
+            let first = report_value(input, machine.state, values[base].object, span);
+            let second = report_value(input, machine.state, values[base + 1].object, span);
+            explain(input, &machine, work, (first, second));
+        },
+        _ => {},
+    }
+}
+
+const fn observe_report_logic(
+    input: Input,
+    &machine: Machine,
+    activation: usize,
+    condition: ValueID,
+    left: bool,
+    right_evaluated: bool
+) {
+    match observation_work(input, machine, activation, condition) {
+        .Found(work) => explain(
+            input,
+            &machine,
+            work,
+            (
+                if left { "true" } else { "false" },
+                if right_evaluated { "false" } else { "<not evaluated>" },
+            )
+        ),
+        .Missing => {},
+    }
+}
+
+// Abort may abandon a child task, so collect context before unwinding.
+const fn execution_context(machine: Machine) -> (Vector<ReportCallSite>, String) {
+    var calls: Vector<ReportCallSite> = [];
+    var block = String {};
+    var task = machine.current;
+    while true {
+        let pending: [Work] = machine.tasks[task].pending;
+        var index = pending.length();
+        while index != 0 {
+            index -= 1;
+            match pending[index].kind {
+                .FunctionExit(invocation) => calls.push({
+                    source: invocation.source,
+                    span: invocation.span,
+                }),
+                .Freeze(_, note) if block.is_empty() && !note.is_empty() => { block = note; },
+                .RootCheckpoint(_) => return (&&calls, &&block),
+                _ => {},
+            }
+        }
+        if task == 0 => break;
+        task = machine.tasks[task].parent;
+    }
+    return (&&calls, &&block);
+}
+
+const fn describe_root_assertion(
+    &reports: Vector<ReportIssue>,
+    first_report: usize,
+    exit: Transfer,
+    note: str,
+    origin: ReportContext
+) {
+    if note.is_empty() || reports.length() <= first_report => return;
+    match exit {
+        .Assertion => {
+            if reports.last().block_note.is_empty() => reports.last().block_note = note;
+            match reports.last().context {
+                .None => { reports.last().context = origin; },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+}
+
+// The machine has observed a false condition before requesting the message.
+const fn report_failure(
+    input: Input,
+    id: ValueID,
+    &&message: ReportMessage,
+    explanation: String,
+    &machine: Machine
+) -> void throw Transfer {
+    match input.expressions[id.index].kind {
+        .Report(report) => {
+            let (calls, block): (Vector<ReportCallSite>, String) = if report.kind == .Assert {
+                execution_context(machine)
+            } else { ([], String {}) };
+            machine.state.reports.push({
+                context: machine.state.report_context,
+                source: input.source,
+                span: report.operation,
+                kind: report.kind,
+                condition: report.condition_source,
+                explanation: explanation,
+                calls: &&calls,
+                message: &&message,
+                block_note: &&block,
+            });
+            match report.kind {
+                .Check => {},
+                .Require | .Fail => throw .TestStop,
+                .Assert => throw .Assertion,
+            }
+        },
+        _ => assert(false, "report delivery requires a checked report operation"),
+    }
+}

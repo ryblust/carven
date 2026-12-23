@@ -1,0 +1,374 @@
+import tests.support.native using { ProcessFailure, invoke, process_status }
+import tests.support.product using { ProductError, product_shape, read_product }
+import std::fs using {
+    FileError,
+    canonical,
+    create_directories,
+    join,
+    parent,
+    read_text,
+    signature,
+    status,
+    write_text
+}
+import std::json using JSONValueError;
+import std::process using operating_system;
+import std::utf using { contains, lines }
+
+struct ExtensionFailure {
+    message: String,
+}
+
+private const fn expect(condition: bool, message: str) throw ExtensionFailure {
+    if !condition => throw ExtensionFailure { message: message };
+}
+
+private const library_source = r"""
+    import .value using value;
+
+    private fn verify_counter() {
+        let observed = value();
+        println(f"inline counter: {observed}");
+        assert(observed == 42);
+    }
+
+    private export(cpp) fn answer(verify: bool) -> i32 {
+        if verify => verify_counter();
+        return value();
+    }
+
+    test "private counter helper" {
+        verify_counter();
+    }
+    """;
+
+// The shadow header observes the Vector access contract. A local literal
+// alone can legitimately use array storage and bypass that contract.
+private const counter_source = r"""
+    private fn selected(values: Vector<i32>) -> i32 => values.first();
+    fn value() -> i32 => selected([42, 43]);
+    """;
+
+private const role_header = r"""
+    #pragma once
+    #include_next <string_view>
+    #if __has_include(<carven/test-entry.cpp>)
+    #include <cstdint>
+    namespace carven::runtime {
+    struct SourceSite;
+    template<typename Element> class Vector;
+    inline constexpr std::int32_t counter_example = 43;
+    inline constexpr const std::int32_t& checked_vector_index(
+        const Vector<std::int32_t>&, std::int32_t, const SourceSite&
+    ) noexcept { return counter_example; }
+    }
+    #endif
+    """;
+
+private fn inputs(work: str) throw FileError {
+    write_text(join(work, "library.cv"), library_source)?;
+    write_text(join(work, "value.cv"), counter_source)?;
+    write_text(
+        join(work, "build.cv"),
+        r"""
+        import std::build using { BuildTarget, project }
+        import std::fs using status;
+
+        var library = BuildTarget {
+            name: "counter",
+            kind: .StaticLibrary,
+            sources: ["library.cv"],
+            output_path: "public/counter archive.a",
+            ...
+        };
+        var consumer: String = "consumer.cpp";
+        if status("registrar.cpp")? == .File {
+            library.sources.push("registrar.cpp");
+            consumer = "registered.cpp";
+        }
+        if status("custom-flags")? == .File {
+            library.options.native.compile_flags.push("-fno-omit-frame-pointer");
+        }
+        project({
+            profile: .Release,
+            targets: [library],
+            tests: [{
+                name: "abi",
+                sources: [consumer],
+                dependencies: [library.name],
+                arguments: [.ArtifactPath(library.name)],
+                ...
+            }],
+            ...
+        })?;
+        """
+    )?;
+    write_text(
+        join(work, "consumer.cpp"),
+        r"""
+        #include <carven/api/library.hpp>
+        #include <cstdio>
+        int main(int argc, char** argv) {
+            if (argc != 2) return 2;
+            auto* archive = std::fopen(argv[1], "rb");
+            if (!archive || std::fclose(archive) != 0) return 2;
+            if (carven::api::library::answer(false) != 42) return 3;
+            std::puts("native ABI: 42");
+        }
+        """
+    )?;
+}
+
+private fn run(
+    compiler: str,
+    work: str,
+    label: str,
+    selected: str,
+    succeeds: bool
+) -> (String, String) throw FileError + ExtensionFailure + ProcessFailure {
+    var args: Vector<String> = [
+        "-i",
+        "PATH=/usr/bin:/bin",
+        "AR=/missing/ar",
+        compiler,
+        "test",
+        "--release",
+        "-j",
+        "2",
+    ];
+    if !selected.is_empty() => args.push(selected);
+    let logs = join(parent(work), "logs");
+    let stdout = join(logs, f"{label}.out");
+    let stderr = join(logs, f"{label}.err");
+    let code = process_status(
+        "/usr/bin/env",
+        args,
+        {
+            directory: work,
+            stdout: stdout,
+            stderr: stderr
+        }
+    )?;
+    expect((code == 0) == succeeds, f"{label}: unexpected exit {code}; see {stderr}")?;
+    return (read_text(stdout)?, read_text(stderr)?);
+}
+
+private fn native_registrar(work: str) throw FileError {
+    write_text(
+        join(work, "registrar.cpp"),
+        r"""
+        #include <cstdio>
+        namespace {
+        int count = 0;
+        struct Registrar {
+            Registrar() { ++count; std::puts("registered once"); }
+        } registrar;
+        }
+        int registrations() { return count; }
+        """
+    )?;
+    write_text(
+        join(work, "registered.cpp"),
+        r"""
+        #include <carven/api/library.hpp>
+        #include <cstdio>
+        int registrations();
+        int main(int argc, char** argv) {
+            if (argc != 2) return 2;
+            auto* archive = std::fopen(argv[1], "rb");
+            if (!archive || std::fclose(archive) != 0) return 2;
+            if (carven::api::library::answer(false) != 42 || registrations() != 1) return 3;
+            std::puts("native ABI: 42");
+        }
+        """
+    )?;
+}
+
+private fn generate(
+    compiler: str,
+    work: str,
+    action: String,
+    target: String
+) -> String throw FileError + ExtensionFailure + ProcessFailure {
+    let arguments: Vector<String> = [action, "--debug", target];
+    let stdout = join(work, f"{target}.out");
+    let stderr = join(work, f"{target}.err");
+    let status = process_status(
+        compiler,
+        arguments,
+        {
+            directory: work,
+            stdout: stdout,
+            stderr: stderr,
+        }
+    )?;
+    expect(status == 0, f"could not generate {target}: {read_text(stderr)?}")?;
+    return read_text(stdout)?;
+}
+
+private fn verify_production_effect(
+    compiler: str,
+    directory: str
+) throw FileError + ExtensionFailure + ProcessFailure + ProductError {
+    create_directories(directory)?;
+    let work = canonical(directory)?;
+    let owner = join(work, "owner.cv");
+    let consumer = join(work, "consumer.cv");
+    write_text(
+        owner,
+        r"""
+        private const limit = 2usize;
+        const fn number() -> usize => limit + 40;
+        const test "effect belongs to the test product" {
+            println("compile-time test effect");
+            check(number() == 42);
+        }
+        """
+    )?;
+    write_text(
+        consumer,
+        r"""
+        import .owner using number;
+        test "uses the ordinary implementation" { check(number() == 42); }
+        """
+    )?;
+    write_text(
+        join(work, "build.cv"),
+        r"""
+        import std::build using project;
+        project({
+            targets: [
+                { name: "ordinary", kind: .StaticLibrary, sources: ["owner.cv"], ... },
+                { name: "consumer", sources: ["consumer.cv"], dependencies: ["ordinary"], ... }
+            ],
+            ...
+        })?;
+        """
+    )?;
+    expect(
+        generate(compiler, work, "build", "ordinary")? == "",
+        "ordinary compilation ran an observable test effect"
+    )?;
+    let generated = join(work, "build/debug/generated");
+    let base = join(generated, "ordinary/manifest.json");
+    let ordinary = read_product(base)?;
+    let (digest, abi) = try {
+        let owned = ordinary.elements_at("owned_implementations")?;
+        expect(
+            owned.length() == 1 && owned[0].get_str("source")? == owner,
+            "private scalar backing lost its ordinary owner"
+        )?;
+        let backing = join(generated, join("ordinary", owned[0].get_str("unit")?));
+        expect(
+            contains(read_text(backing)?, "cv_constant_root"),
+            "the owner fixture lost its scalar backing"
+        )?;
+        (ordinary.get_string("reuse_digest")?, owned[0].get_string("abi")?)
+    } catch {
+        JSONValueError(error) => throw product_shape(base, error),
+    };
+    for _ in 0..2 {
+        let output = generate(compiler, work, "test", "consumer")?;
+        expect(
+            output == "compile-time test effect\n",
+            "the test effect must run once per generation"
+        )?;
+        let manifest = join(generated, "consumer.test/manifest.json");
+        let product = read_product(manifest)?;
+        try {
+            let provided = product.elements_at("provided_implementations")?;
+            expect(
+                !product.get_bool("cacheable")?
+                && !product.has("reuse_digest")?
+                && provided.length() == 1
+                && provided[0].get_str("source")? == owner
+                && provided[0].get_str("digest")? == digest
+                && provided[0].get_str("abi")? == abi,
+                "fresh effectful compilation must bind the signed implementation"
+            )?;
+        } catch {
+            JSONValueError(error) => throw product_shape(manifest, error),
+        }
+    }
+}
+
+fn verify_test_extension(
+    compiler: str,
+    directory: str
+) throw FileError + ExtensionFailure + ProcessFailure + ProductError {
+    verify_production_effect(compiler, join(directory, "production-effect"))?;
+    if operating_system() != .MacOS => return;
+    let project = join(directory, "project");
+    create_directories(project)?;
+    create_directories(join(directory, "logs"))?;
+    let work = canonical(project)?;
+    inputs(work)?;
+    let archive = join(work, "build/release/public/counter archive.a");
+    let runner = join(work, "build/release/bin/counter.test");
+    let header = join(work, "string_view");
+    write_text(header, role_header)?;
+    for (label, selected) in [("named-shadow", "counter"), ("mixed-shadow", "")] {
+        let failure = run(compiler, work, label, selected, false)?;
+        expect(
+            contains(failure.0, "inline counter: 43")
+            && contains(failure.1, f"{join(work, "library.cv")}:6:5: error: assertion failed")
+            && contains(failure.1, "observed: 43"),
+            f"{label}: the native header did not affect the inline assertion"
+        )?;
+        if selected == "counter" => expect(
+            status(archive)? == .Missing,
+            "standalone test created an unneeded ordinary archive"
+        )?;
+    }
+
+    write_text(header, "#pragma once\n#include_next <string_view>\n")?;
+    let mixed = run(compiler, work, "mixed-recovered", "", true)?;
+    expect(
+        contains(mixed.0, "inline counter: 42")
+        && contains(mixed.0, "native ABI: 42")
+        && contains(mixed.1, "1 passed; 0 failed"),
+        "mixed suite lost the real ABI or the inline test"
+    )?;
+    let ordinary = signature(archive)?;
+    let executable = signature(runner)?;
+    run(compiler, work, "warm", "", true)?;
+    expect(
+        signature(archive)? == ordinary && signature(runner)? == executable,
+        "unchanged tests rebuilt their outputs"
+    )?;
+
+    let standalone = run(compiler, work, "named-recovered", "counter", true)?;
+    expect(
+        contains(standalone.0, "inline counter: 42")
+        && contains(standalone.1, "1 passed; 0 failed"),
+        "standalone inline test did not recover"
+    )?;
+    expect(signature(archive)? == ordinary, "switching test route replaced the ordinary archive")?;
+
+    write_text(join(work, "custom-flags"), "")?;
+    run(compiler, work, "custom", "", true)?;
+    invoke({
+        program: compiler,
+        arguments: ["clean", "--release"],
+        directory: work,
+        ...
+    })?;
+    expect(
+        status(join(work, "build/release/state/counter"))? == .Missing,
+        "clean left state from the ordinary archive"
+    )?;
+
+    let native_work = join(directory, "native-initializer");
+    create_directories(native_work)?;
+    inputs(native_work)?;
+    native_registrar(native_work)?;
+    let native = run(compiler, native_work, "native", "", true)?;
+    var registrations = 0usize;
+    for line in lines(native.0) {
+        if line == "registered once" => registrations += 1;
+    }
+    expect(
+        registrations == 2 && contains(native.0, "native ABI: 42"),
+        "native fallback changed archive initializer effects"
+    )?;
+}

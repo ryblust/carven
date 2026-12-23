@@ -1,0 +1,645 @@
+import .control using { control_expression, starts_control, for_value }
+import .lambda using { lambda_expression, starts_lambda }
+import .state using {
+    ParserState,
+    accept,
+    append_expression,
+    append_type,
+    component,
+    current,
+    expect,
+    operation,
+    reject_const_construct,
+    spelling,
+    starts_named_initializers,
+    take_operation,
+    update
+}
+import .tree using { ExprID, ExpressionKind, Initializer, InterpolationPart, TypeAnnotation, }
+import .type using { read_type, source_path, value_arguments }
+import frontend.lexing.interpolation using {
+    InterpolationLiteral,
+    PartSequence,
+    next_part,
+    part_cursor,
+    specification_parts
+}
+import frontend.lexing.text using { TextDecoder, decode_character, decode_text }
+import frontend.lexing.token using { Token, TokenKind }
+import source.text using { CompileError, Span, byte_span, span_text, compile_error }
+import std::core using NumberParseError;
+
+private struct InfixOperator {
+    level: usize,
+    chain: bool,
+}
+
+private const fn infix_operator(kind: TokenKind) -> InfixOperator =>
+    match kind {
+        .DotDot | .DotDotEqual => {
+            level: 1,
+            chain: false
+        },
+        .OrOr => {
+            level: 2,
+            chain: true
+        },
+        .AndAnd => {
+            level: 3,
+            chain: true
+        },
+        .Pipe => {
+            level: 4,
+            chain: true
+        },
+        .Caret => {
+            level: 5,
+            chain: true
+        },
+        .Ampersand => {
+            level: 6,
+            chain: true
+        },
+        .EqualEqual | .BangEqual | .Less | .LessEqual | .Greater | .GreaterEqual => {
+            level: 7,
+            chain: false
+        },
+        .ShiftLeft | .ShiftRight => {
+            level: 8,
+            chain: true
+        },
+        .Plus | .Minus => {
+            level: 9,
+            chain: true
+        },
+        .Star | .Slash | .Percent => {
+            level: 10,
+            chain: true
+        },
+        _ => {
+            level: 0,
+            chain: false
+        },
+    };
+
+private const fn positional_construct(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    target: TypeAnnotation,
+    start: usize
+) -> ExprID throw CompileError {
+    var values: Vector<ExprID> = [];
+    while current(tokens, state).kind != .RightBrace {
+        if starts_named_initializers(tokens, state.position) => throw compile_error(
+            current(tokens, state).span,
+            "positional construction cannot include named fields or a default marker"
+        );
+        values.push(expression(bytes, tokens, &state, true)?);
+        if !accept(tokens, &state, .Comma) => break;
+    }
+    let end = expect(tokens, &state, .RightBrace, "expected '}' after positional initializers")?;
+    return append_expression(
+        &state,
+        .PositionalConstruct(target, &&values),
+        byte_span(start, end.span.end as usize)
+    );
+}
+
+private const fn construct(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    owner: TypeAnnotation,
+    start: usize
+) -> ExprID throw CompileError {
+    expect(tokens, &state, .LeftBrace, "expected '{' before field initializers")?;
+    let first = current(tokens, state);
+    if first.kind != .RightBrace && !starts_named_initializers(tokens, state.position) {
+        return positional_construct(bytes, tokens, &state, owner, start)?;
+    }
+    var fields: Vector<Initializer> = [];
+    var defaults = false;
+    while current(tokens, state).kind != .RightBrace {
+        if accept(tokens, &state, .Ellipsis) {
+            defaults = true;
+            break;
+        }
+        let name = expect(tokens, &state, .Identifier, "expected a field initializer name")?;
+        expect(tokens, &state, .Colon, "expected ':' before field initializer")?;
+        let value = expression(bytes, tokens, &state, true)?;
+        fields.push({
+            name: spelling(bytes, name.span),
+            value: value,
+            span: {
+                start: name.span.start,
+                end: state.output.expressions[value.index].span.end
+            },
+        });
+        if !accept(tokens, &state, .Comma) => break;
+    }
+    let end = expect(tokens, &state, .RightBrace, "expected '}' after field initializers")?;
+    return append_expression(
+        &state,
+        .Construct(owner, &&fields, defaults),
+        byte_span(start, end.span.end as usize)
+    );
+}
+
+private const fn path_expression(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    allow_construct: bool
+) -> ExprID throw CompileError {
+    let start = current(tokens, state).span.start as usize;
+    let path = source_path(bytes, tokens, &state, .Value(allow_construct))?;
+    let span = byte_span(start, tokens[state.position - 1].span.end as usize);
+    if allow_construct && current(tokens, state).kind == .LeftBrace {
+        let type_id = append_type(&state, .Named(&&path), span);
+        return construct(bytes, tokens, &state, .Explicit(type_id), start)?;
+    }
+    return append_expression(&state, .Path(&&path), span);
+}
+
+private const fn hole_expression(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState
+) -> ExprID throw CompileError {
+    let position = state.position;
+    state.position = 0;
+    let value = try {
+        let hole = expression(bytes, tokens, &state, true)?;
+        expect(tokens, &state, .End, "expected the end of an interpolation expression")?;
+        hole
+    } catch {
+        CompileError(_) => {
+            state.position = position;
+            rethrow;
+        },
+    };
+    state.position = position;
+    return value;
+}
+
+private const fn interpolation_literal(
+    literals: [InterpolationLiteral],
+    start: usize
+) -> InterpolationLiteral {
+    var first = 0usize;
+    var end = literals.length();
+    while first < end {
+        let middle = first + (end - first) / 2;
+        if literals[middle].start < start => first = middle + 1;
+        else => end = middle;
+    }
+    assert(
+        first < literals.length() && literals[first].start == start,
+        "an interpolation token has a scanned literal"
+    );
+    return literals[first];
+}
+
+private const fn interpolation_parts(
+    bytes: [u8],
+    source: PartSequence,
+    &decoder: TextDecoder,
+    &state: ParserState
+) -> Vector<InterpolationPart> throw CompileError {
+    var parts = Vector<InterpolationPart>::with_capacity(source.count);
+    var cursor = part_cursor(source, state.interpolation.holes);
+    while {
+        match next_part(&cursor) {
+            .End => return parts,
+            .Text(span) => parts.push({
+                kind: .Text(decoder.decode(bytes, span)?),
+                span: span
+            }),
+            .Hole(index) => {
+                let hole = state.interpolation.holes[index];
+                decoder.after_hole();
+                let tokens = match hole.lexemes {
+                    .Tokens(range) => state.interpolation.tokens.slice(range.start, range.end),
+                    .Error(error) => throw state.interpolation.errors[error],
+                };
+                let value = hole_expression(bytes, tokens, &state)?;
+                let specification = if hole.specification_count == 0 {
+                    Vector<InterpolationPart> {}
+                } else {
+                    var format = TextDecoder::for_specification();
+                    interpolation_parts(bytes, specification_parts(hole, tokens), &format, &state)?
+                };
+                parts.push({
+                    kind: .Hole(value, &&specification),
+                    span: hole.span
+                });
+            },
+        }
+    }
+}
+
+private const fn primary(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    allow_construct: bool
+) -> ExprID throw CompileError {
+    let token = current(tokens, state);
+    if token.kind == .Const && tokens[state.position+1].kind == .For =>
+        return for_value(bytes, tokens, &state)?;
+    if token.kind == .Const => reject_const_construct(tokens, state)?;
+    if starts_control(tokens, state) {
+        return control_expression(bytes, tokens, &state, false)?;
+    }
+    if token.kind == .Const => throw compile_error(
+        token.span,
+        "a static value expression requires const if, const match or const for"
+    );
+    if token.kind == .LeftBrace {
+        if !allow_construct => throw compile_error(
+            token.span,
+            "a construction in a control header requires parentheses"
+        );
+        return construct(bytes, tokens, &state, .Inferred, token.span.start as usize)?;
+    }
+    state.position += 1;
+    match token.kind {
+        .Integer => return append_expression(
+            &state,
+            .Integer(spelling(bytes, token.span)),
+            token.span
+        ),
+        .Floating => return append_expression(
+            &state,
+            .Floating(spelling(bytes, token.span)),
+            token.span
+        ),
+        .Text => return append_expression(
+            &state,
+            .Text(decode_text(bytes, token.span)?),
+            token.span
+        ),
+        .CStringLiteral => return append_expression(
+            &state,
+            .CString(decode_text(bytes, token.span)?),
+            token.span
+        ),
+        .Interpolation => {
+            let literal = interpolation_literal(
+                state.interpolation.literals,
+                token.span.start as usize
+            );
+            var decoder = TextDecoder::for_literal(
+                bytes,
+                false,
+                literal.multiline,
+                true,
+                literal.parts,
+                state.interpolation.holes
+            );
+            let parts = interpolation_parts(bytes, literal.parts, &decoder, &state)?;
+            return append_expression(&state, .Interpolation(&&parts), token.span);
+        },
+        .Character => return append_expression(
+            &state,
+            .Character(decode_character(bytes, token.span)?),
+            token.span
+        ),
+        .True => return append_expression(&state, .Boolean(true), token.span),
+        .False => return append_expression(&state, .Boolean(false), token.span),
+        .Nullptr => return append_expression(&state, .Null, token.span),
+        .Identifier | .ColonColon => {
+            state.position -= 1;
+            return path_expression(bytes, tokens, &state, allow_construct)?;
+        },
+        .Dot => {
+            let name = expect(tokens, &state, .Identifier, "expected an enum case after '.'")?;
+            return append_expression(
+                &state,
+                .Case(spelling(bytes, name.span)),
+                {
+                    start: token.span.start,
+                    end: name.span.end
+                }
+            );
+        },
+        .LeftParen => {
+            var values: Vector<ExprID> = [];
+            var tuple = false;
+            if current(tokens, state).kind != .RightParen {
+                values.push(expression(bytes, tokens, &state, true)?);
+                while accept(tokens, &state, .Comma) {
+                    tuple = true;
+                    if current(tokens, state).kind == .RightParen => break;
+                    values.push(expression(bytes, tokens, &state, true)?);
+                }
+            }
+            let end = expect(tokens, &state, .RightParen, "expected ')' after expression")?;
+            if values.length() == 1 && !tuple => return append_expression(
+                &state,
+                .Group(values[0]),
+                byte_span(token.span.start as usize, end.span.end as usize)
+            );
+            return append_expression(
+                &state,
+                .Tuple(&&values),
+                byte_span(token.span.start as usize, end.span.end as usize)
+            );
+        },
+        .LeftBracket => {
+            if starts_lambda(tokens, state.position) {
+                return lambda_expression(bytes, tokens, &state, token.span.start as usize)?;
+            }
+            var values: Vector<ExprID> = [];
+            if current(tokens, state).kind != .RightBracket {
+                let first = expression(bytes, tokens, &state, true)?;
+                if accept(tokens, &state, .Semicolon) {
+                    let count = expression(bytes, tokens, &state, true)?;
+                    let end = expect(
+                        tokens,
+                        &state,
+                        .RightBracket,
+                        "expected ']' after repeat count"
+                    )?;
+                    return append_expression(
+                        &state,
+                        .Repeat(first, count),
+                        byte_span(token.span.start as usize, end.span.end as usize)
+                    );
+                }
+                values.push(first);
+                while accept(tokens, &state, .Comma)
+                    && current(tokens, state).kind != .RightBracket
+                {
+                    values.push(expression(bytes, tokens, &state, true)?);
+                }
+            }
+            let end = expect(tokens, &state, .RightBracket, "expected ']' after elements")?;
+            return append_expression(
+                &state,
+                .Elements(&&values),
+                byte_span(token.span.start as usize, end.span.end as usize)
+            );
+        },
+        _ => throw compile_error(
+            token.span,
+            "expected a value expression supported by this compiler"
+        ),
+    }
+}
+
+private const fn tuple_position(bytes: [u8], span: Span) -> String throw CompileError {
+    let message = "tuple element index requires an unprefixed decimal uint32 without leading zeros";
+    let text = span_text(bytes, span);
+    if text.byte_length() > 1 && text.bytes[0] == 0x30 => throw compile_error(span, message);
+    try {
+        u32::parse(text)?;
+    } catch {
+        NumberParseError(_) => throw compile_error(span, message),
+    }
+    return text;
+}
+
+const fn call_arguments(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    &arguments: Vector<ExprID>
+) -> Token throw CompileError {
+    while current(tokens, state).kind != .RightParen {
+        arguments.push(expression(bytes, tokens, &state, true)?);
+        if !accept(tokens, &state, .Comma) => break;
+    }
+    return expect(tokens, &state, .RightParen, "expected ')' after arguments")?;
+}
+
+private const fn postfix(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    allow_construct: bool,
+    allow_propagation: bool
+) -> ExprID throw CompileError {
+    var value = primary(bytes, tokens, &state, allow_construct)?;
+    let start = state.output.expressions[value.index].span.start as usize;
+    while {
+        if accept(tokens, &state, .LeftParen) {
+            var arguments: Vector<ExprID> = [];
+            let end = call_arguments(bytes, tokens, &state, &arguments)?;
+            value = append_expression(
+                &state,
+                .Call(value, &&arguments),
+                byte_span(start, end.span.end as usize)
+            );
+        } else if current(tokens, state).kind == .Dot || current(tokens, state).kind == .Arrow {
+            let operation = current(tokens, state);
+            state.position += 1;
+            if operation.kind == .Arrow {
+                value = append_expression(
+                    &state,
+                    .Unary(.Star, value),
+                    byte_span(start, operation.span.end as usize)
+                );
+            }
+            let token = current(tokens, state);
+            let name = if token.kind == .Integer || token.kind == .Floating {
+                state.position += 1;
+                tuple_position(bytes, token.span)?
+            } else {
+                component(bytes, tokens, &state)?
+            };
+            let arguments = value_arguments(bytes, tokens, &state, allow_construct);
+            value = append_expression(
+                &state,
+                .Field(
+                    value,
+                    {
+                        name: &&name,
+                        span: token.span,
+                        arguments: &&arguments
+                    }
+                ),
+                byte_span(start, tokens[state.position - 1].span.end as usize)
+            );
+        } else if accept(tokens, &state, .LeftBracket) {
+            let index = expression(bytes, tokens, &state, true)?;
+            let end = expect(tokens, &state, .RightBracket, "expected ']' after index")?;
+            value = append_expression(
+                &state,
+                .Index(value, index),
+                byte_span(start, end.span.end as usize)
+            );
+        } else if allow_propagation && accept(tokens, &state, .Question) {
+            value = append_expression(
+                &state,
+                .Propagate(value),
+                byte_span(start, tokens[state.position - 1].span.end as usize)
+            );
+        } else {
+            break;
+        }
+    }
+    return value;
+}
+
+private const fn prefix_operand(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    allow_construct: bool,
+    allow_propagation: bool
+) -> ExprID throw CompileError {
+    let token = current(tokens, state);
+    if update(token.kind) =>
+        throw compile_error(token.span, "prefix updates are actions and cannot be used as values");
+    let unary = match token.kind {
+        .Minus | .Bang | .Tilde | .Star | .Await => true,
+        _ => false,
+    };
+    if !unary => return postfix(bytes, tokens, &state, allow_construct, allow_propagation)?;
+    if state.depth >= 128 =>
+        throw compile_error(token.span, "expression nesting exceeds the initial compiler limit");
+    state.position += 1;
+    state.depth += 1;
+    let value = prefix_operand(
+        bytes,
+        tokens,
+        &state,
+        allow_construct,
+        allow_propagation && token.kind != .Await
+    )?;
+    state.depth -= 1;
+    var result = append_expression(
+        &state,
+        (if token.kind == .Await { .Await(value) } else { .Unary(token.kind, value) }),
+        {
+            start: token.span.start,
+            end: state.output.expressions[value.index].span.end
+        }
+    );
+    if token.kind == .Await && allow_propagation {
+        while accept(tokens, &state, .Question) {
+            result = append_expression(
+                &state,
+                .Propagate(result),
+                {
+                    start: token.span.start,
+                    end: tokens[state.position - 1].span.end
+                }
+            );
+        }
+    }
+    return result;
+}
+
+const fn prefix(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    allow_construct: bool
+) -> ExprID throw CompileError => prefix_operand(bytes, tokens, &state, allow_construct, true)?;
+
+private const fn cast(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    allow_construct: bool
+) -> ExprID throw CompileError {
+    var value = prefix(bytes, tokens, &state, allow_construct)?;
+    let start = state.output.expressions[value.index].span.start as usize;
+    while accept(tokens, &state, .As) {
+        let type_id = read_type(bytes, tokens, &state)?;
+        value = append_expression(
+            &state,
+            .Cast(value, type_id),
+            byte_span(start, state.output.types[type_id.index].span.end as usize)
+        );
+    }
+    return value;
+}
+
+const fn infix_expression(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    minimum: usize,
+    allow_construct: bool
+) -> ExprID throw CompileError {
+    if state.depth >= 128 => throw compile_error(
+        current(tokens, state).span,
+        "expression nesting exceeds the initial compiler limit"
+    );
+    state.depth += 1;
+    var left = cast(bytes, tokens, &state, allow_construct)?;
+    while {
+        let selected = operation(tokens, state);
+        let info = infix_operator(selected.kind);
+        if info.level < minimum => break;
+        take_operation(tokens, &state, selected);
+        let right = infix_expression(bytes, tokens, &state, info.level + 1, allow_construct)?;
+        let span = Span {
+            start: state.output.expressions[left.index].span.start,
+            end: state.output.expressions[right.index].span.end
+        };
+        let kind = if selected.kind == .DotDot || selected.kind == .DotDotEqual {
+            ExpressionKind::Range(left, right, selected.kind == .DotDotEqual)
+        } else {
+            ExpressionKind::Binary(selected.kind, left, right)
+        };
+        left = append_expression(&state, &&kind, span);
+        let next = operation(tokens, state);
+        if !info.chain && infix_operator(next.kind).level == info.level =>
+            throw compile_error(next.span, "non-associative operators require parentheses");
+    }
+    state.depth -= 1;
+    return left;
+}
+
+const fn expression(
+    bytes: [u8],
+    tokens: [Token],
+    &state: ParserState,
+    allow_construct: bool
+) -> ExprID throw CompileError {
+    let marker = current(tokens, state);
+    if marker.kind == .Ampersand || marker.kind == .AndAnd {
+        if state.depth >= 128 => throw compile_error(
+            marker.span,
+            "expression nesting exceeds the initial compiler limit"
+        );
+        state.position += 1;
+        state.depth += 1;
+        let value = expression(bytes, tokens, &state, allow_construct)?;
+        state.depth -= 1;
+        return append_expression(
+            &state,
+            .Unary(marker.kind, value),
+            {
+                start: marker.span.start,
+                end: state.output.expressions[value.index].span.end
+            }
+        );
+    }
+    var value = infix_expression(bytes, tokens, &state, 1, allow_construct)?;
+    while accept(tokens, &state, .PipeGreater) {
+        let start = state.output.expressions[value.index].span.start as usize;
+        let callee = path_expression(bytes, tokens, &state, false)?;
+        expect(tokens, &state, .LeftParen, "expected a named call after '|>'")?;
+        var arguments: Vector<ExprID> = [value];
+        let end = call_arguments(bytes, tokens, &state, &arguments)?;
+        value = append_expression(
+            &state,
+            .Pipeline(callee, &&arguments),
+            byte_span(start, end.span.end as usize)
+        );
+        if accept(tokens, &state, .Question) {
+            value = append_expression(
+                &state,
+                .Propagate(value),
+                byte_span(start, tokens[state.position - 1].span.end as usize)
+            );
+        }
+    }
+    return value;
+}

@@ -1,0 +1,337 @@
+import .location using indexed_range;
+import frontend.parsing.declarations using declarations;
+import frontend.parsing.tree using { Function, SyntaxFile, Visibility, member_visibility }
+import project.prepare using parse_module_recovering;
+import source.text using { SourceInfo, SourceSnapshot, Span, source_info }
+import std::collections using Lookup;
+import std::json using { JSONValue, JSONValueError }
+
+// Use the protocol numbers only at the serialization boundary.
+enum SymbolKind: i64 {
+    Module = 2,
+    Class = 5,
+    Method = 6,
+    Field = 8,
+    Enum = 10,
+    Function = 12,
+    Constant = 14,
+    Case = 22,
+    Struct = 23,
+    Test = 24,
+}
+
+// Members immediately follow their owner in source order. The summary owns
+// its names and byte spans, never the syntax tree or a protocol response.
+struct Declaration {
+    name: String,
+    kind: SymbolKind,
+    span: Span,
+    selection: Span,
+    container: String,
+    visibility: Visibility,
+    signature: Span,
+    failures: Lookup<Vector<Span>>,
+    flags: FunctionFlags,
+}
+
+struct FunctionFlags {
+    associated: bool,
+    constant: bool,
+    cpp_import: bool,
+    cpp_export: bool,
+}
+
+const fn category(kind: SymbolKind) -> str =>
+    match kind {
+        .Class => "class",
+        .Method => "method",
+        .Field => "field",
+        .Enum => "enum",
+        .Function => "fn",
+        .Constant => "const",
+        .Case => "case",
+        .Struct => "struct",
+        .Test => "test",
+        .Module => "module",
+    };
+
+const fn visibility(item: Declaration) -> str =>
+    match item.visibility {
+        .Export => "export",
+        .Craft => "bare",
+        .Private => "private",
+    };
+
+private const fn callable(
+    tree: SyntaxFile,
+    decl: Function,
+    owner: String,
+    visibility: Visibility
+) -> Declaration => {
+    decl.name,
+    if owner.is_empty() { SymbolKind::Function } else { SymbolKind::Method },
+    decl.span,
+    decl.name_span,
+    owner,
+    member_visibility(visibility, decl.visibility),
+    decl.signature_span,
+    match decl.failures {
+        .Inferred => .Missing,
+        .Explicit(types) => {
+            var spans = Vector<Span>::with_capacity(types.length());
+            for id in types {
+                spans.push(tree.types[id.index].span);
+            }
+            .Found(&&spans)
+        },
+    },
+    {
+        associated: match decl.owner {
+            .Associated(_) => true,
+            _ => false
+        },
+        constant: decl.constant,
+        cpp_import: match decl.body {
+            .Native(_) => true,
+            .Source(_) => false
+        },
+        cpp_export: decl.cpp_export
+    }
+};
+
+const fn summarize(tree: SyntaxFile) -> Vector<Declaration> {
+    let ordered = declarations(tree);
+    var items = Vector<Declaration>::with_capacity(ordered.items.length());
+    for entry in ordered.items {
+        let index = entry.index;
+        match entry.kind {
+            .Record => {
+                var method = 0usize;
+                let methods: [usize] = ordered.members[index];
+                let decl = addressof(tree.records[index]);
+                let kind = if decl->kind == .Class { SymbolKind::Class } else { SymbolKind::Struct };
+                items.push(
+                    {
+                        decl->name,
+                        kind,
+                        decl->span,
+                        decl->name_span,
+                        "",
+                        decl->visibility,
+                        decl->signature_span,
+                        .Missing,
+                        {}
+                    }
+                );
+                var field = 0usize;
+                while field < decl->fields.length() || method < methods.length() {
+                    if field < decl->fields.length()
+                        && (method == methods.length()
+                            || decl->fields[field].span.start < tree.functions[methods[method]].span.start)
+                    {
+                        let member = addressof(decl->fields[field]);
+                        items.push(
+                            {
+                                member->name,
+                                .Field,
+                                member->signature_span,
+                                member->span,
+                                decl->name,
+                                if decl->kind == .Class { .Private } else { decl->visibility },
+                                member->signature_span,
+                                .Missing,
+                                {}
+                            }
+                        );
+                        field += 1;
+                    } else {
+                        items.push(
+                            callable(
+                                tree,
+                                tree.functions[methods[method]],
+                                decl->name,
+                                decl->visibility
+                            )
+                        );
+                        method += 1;
+                    }
+                }
+            },
+            .Enum => {
+                let decl = addressof(tree.enums[index]);
+                items.push(
+                    {
+                        decl->name,
+                        .Enum,
+                        decl->span,
+                        decl->name_span,
+                        "",
+                        decl->visibility,
+                        decl->signature_span,
+                        .Missing,
+                        {}
+                    }
+                );
+                for member in decl->cases {
+                    items.push(
+                        {
+                            member.name,
+                            .Case,
+                            member.span,
+                            member.name_span,
+                            decl->name,
+                            decl->visibility,
+                            member.span,
+                            .Missing,
+                            {}
+                        }
+                    );
+                }
+            },
+            .Function => {
+                let decl = addressof(tree.functions[index]);
+                if decl->role == .Named => items.push(callable(tree, *decl, "", decl->visibility));
+            },
+            .Constant => {
+                let decl = addressof(tree.constants[index]);
+                items.push(
+                    {
+                        decl->name,
+                        .Constant,
+                        decl->span,
+                        decl->name_span,
+                        "",
+                        decl->visibility,
+                        decl->signature_span,
+                        .Missing,
+                        {}
+                    }
+                );
+            },
+            .Test => {
+                let decl = addressof(tree.tests[index]);
+                match decl->name {
+                    .Named(name) => items.push(
+                        {
+                            name,
+                            .Test,
+                            decl->span,
+                            decl->span,
+                            "",
+                            .Private,
+                            decl->span,
+                            .Missing,
+                            {}
+                        }
+                    ),
+                    .Anonymous => {},
+                }
+            },
+            .ConstBlock => {},
+        }
+    }
+    return items;
+}
+
+const fn symbol(
+    decl: Declaration,
+    bytes: [u8],
+    info: SourceInfo,
+    uri: str,
+    hierarchical: bool
+) -> JSONValue throw JSONValueError {
+    var item = JSONValue::object();
+    item.set("name", JSONValue::string(decl.name))?;
+    item.set("kind", JSONValue::integer(decl.kind as i64))?;
+    if hierarchical {
+        item.set("range", indexed_range(bytes, info, decl.span)?)?;
+        item.set("selectionRange", indexed_range(bytes, info, decl.selection)?)?;
+    } else {
+        var location = JSONValue::object();
+        location.set("uri", JSONValue::string(uri))?;
+        location.set("range", indexed_range(bytes, info, decl.selection)?)?;
+        item.set("location", &&location)?;
+        if !decl.container.is_empty() =>
+            item.set("containerName", JSONValue::string(decl.container))?;
+    }
+    return item;
+}
+
+const fn document_symbols(request: JSONValue) -> JSONValue throw JSONValueError {
+    let query = request.get("query")?;
+    let path = request.get_string("path")?;
+    let text = request.get_str("source")?;
+    let hierarchical = query.get_bool("hierarchical")?;
+    let uri = query.get_str("uri")?;
+    var remaining = request.get_u64("work")? as usize;
+    var result = JSONValue::object();
+    result.set("snapshot", request.get("snapshot")?)?;
+    result.set("path", JSONValue::string(path))?;
+    if text.byte_length() > request.get_u64("input_bytes")? as usize => return result;
+    let source = SourceSnapshot {
+        path: path,
+        bytes: Vector<u8>::from_slice(text.bytes)
+    };
+    let module = parse_module_recovering("", &&source);
+    let info = source_info(path, text.bytes, "");
+    let entries = summarize(module.module.syntax);
+    var items = JSONValue::array();
+    var index = 0usize;
+    while index < entries.length() {
+        let decl = addressof(entries[index]);
+        index += 1;
+        if decl->kind == .Test => continue;
+        if remaining == 0 => return result;
+        remaining -= 1;
+        var item = symbol(*decl, text.bytes, info, uri, hierarchical)?;
+        if hierarchical && (decl->kind == .Class || decl->kind == .Struct || decl->kind == .Enum) {
+            var children = JSONValue::array();
+            while index < entries.length() && !entries[index].container.is_empty() {
+                if remaining == 0 => return result;
+                remaining -= 1;
+                children.push(symbol(entries[index], text.bytes, info, uri, true)?)?;
+                index += 1;
+            }
+            item.set("children", &&children)?;
+        }
+        items.push(&&item)?;
+    }
+    result.set("symbols", &&items)?;
+    return result;
+}
+
+test "Analyzer: flat symbols follow recovered unsaved declarations and UTF-16 names" {
+    try {
+        let uri = "file:///outline.cv";
+        var query = JSONValue::object();
+        query.set("hierarchical", JSONValue::boolean(false))?;
+        query.set("uri", JSONValue::string(uri))?;
+        var request = JSONValue::object();
+        request.set("query", &&query)?;
+        request.set(
+            "source",
+            JSONValue::string("fn damaged() { let x = ; }\r\nconst label = \"😀\"; enum E { Case }")
+        )?;
+        request.set("path", JSONValue::string("/outline.cv"))?;
+        request.set("snapshot", JSONValue::integer(7))?;
+        request.set("input_bytes", JSONValue::integer(65536))?;
+        request.set("work", JSONValue::integer(128))?;
+        let result = document_symbols(request)?;
+        var found = false;
+        for item in result.elements_at("symbols")? {
+            if item.get_str("name")? != "Case" => continue;
+            let location = item.get("location")?;
+            let selected = location.get("range")?;
+            check(location.get_str("uri")? == uri && item.get_str("containerName")? == "E");
+            check(selected.get("start")?.get_u64("line")? == 1);
+            check(selected.get("start")?.get_u64("character")? == 29);
+            check(selected.get("end")?.get_u64("character")? == 33);
+            found = true;
+        }
+        check(found);
+        request.set("work", JSONValue::integer(1))?;
+        check(!document_symbols(request)?.has("symbols")?);
+    } catch {
+        JSONValueError(_) => fail("expected a flat outline"),
+    }
+}

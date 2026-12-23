@@ -1,0 +1,75 @@
+import .model using DriverError;
+import .options using DumpKind;
+import compilation.report using CompilationIssue;
+import frontend.dump.ast using render_ast;
+import frontend.dump.tokens using render_tokens;
+import frontend.lexing.scan using inspect_tokens;
+import frontend.parsing.parse using parse;
+import project.model using module_error;
+import source.file using { SourceLimit, read_source_bytes }
+import source.text using { CompileError, SourceSnapshot, source_byte_limit }
+import std::compiler.timing using { begin_phase, end_phase }
+import std::fs using FileError;
+import std::io using { StdoutError, write_stdout }
+
+private const fn read_source(path: str) -> SourceSnapshot throw DriverError {
+    try {
+        return {
+            path: path,
+            bytes: read_source_bytes(path, source_byte_limit)?
+        };
+    } catch {
+        FileError(error) => throw .IO(error),
+        SourceLimit(limit) => throw .InputLimit(limit),
+    }
+}
+
+private const fn emit(text: str) throw DriverError {
+    try {
+        write_stdout(text)?;
+    } catch {
+        StdoutError(issue) => throw .Filesystem({
+            operation: .Write,
+            path: "stdout",
+            cause: .System(issue.code),
+            message: "cannot write syntax dump to stdout",
+        }),
+    }
+}
+
+const fn dump(path: str, kind: DumpKind) throw DriverError {
+    begin_phase("Source loading");
+    let source = read_source(path)?;
+    end_phase("Source loading");
+    begin_phase("Lexing");
+    let scan = if kind == .Tokens {
+        inspect_tokens(source.bytes, false)
+    } else {
+        inspect_tokens(source.bytes, true)
+    };
+    end_phase("Lexing");
+    if kind != .AST {
+        if kind == .All => println("==> Tokens <==");
+        emit(render_tokens(path, source.bytes, scan.source.tokens))?;
+    }
+    if !scan.errors.is_empty() {
+        var issues: Vector<CompilationIssue> = [];
+        for issue in scan.errors {
+            issues.push(.Source(module_error(source, issue)));
+        }
+        throw .Compilation(&&issues);
+    }
+    if kind == .Tokens => return;
+    begin_phase("Parsing");
+    let syntax = try {
+        parse(source.bytes, scan.source)?
+    } catch {
+        CompileError(error) => {
+            end_phase("Parsing");
+            throw .Source(module_error(source, error));
+        },
+    };
+    end_phase("Parsing");
+    if kind == .All => println("\n==> AST <==");
+    emit(render_ast(path, source.bytes, syntax))?;
+}

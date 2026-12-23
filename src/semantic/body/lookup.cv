@@ -1,0 +1,14 @@
+import semantic.type.enumeration using { case_count, payload_count, payload_type, selected_case }
+import semantic.type.forms using TypeRef;
+import semantic.type.query using { TypeModel, is_builtin }
+import source.text using { CompileError, Span, compile_error }
+
+const fn check_lookup(model: TypeModel, result: TypeRef, span: Span) throw CompileError {
+    let missing = selected_case(model, result, "Missing", span)?;
+    let found = selected_case(model, result, "Found", span)?;
+    if case_count(model, result) != 2
+        || payload_count(model, result, missing) != 0
+        || payload_count(model, result, found) != 1
+        || !is_builtin(model, payload_type(model, result, found, 0), .Usize) =>
+        throw compile_error(span, "index_of requires Lookup<usize> with Missing and Found(usize)");
+}

@@ -1,0 +1,416 @@
+import .body using input;
+import .expr using integer_binary;
+import .model using { Binding, Input, Transfer, maximum_depth }
+import .stack using { Machine, execution_depth, frame_bindings }
+import evaluation.value.access using integer_type;
+import semantic.callable.contracts using call_parameter;
+import semantic.callable.equations using canonical_equation;
+import semantic.program.model using { CheckedStatement, FunctionID, RegionID, ValueID }
+import semantic.type.canonical using { BinaryOperation, IntegerInfo, TypeID, assignment_binary }
+import source.text using Span;
+import std::collections using Lookup;
+
+private struct Calculation {
+    op: BinaryOperation,
+    width: usize,
+    signed: bool,
+    span: Span,
+    left: usize,
+    right: usize,
+    output: usize,
+    steps: usize,
+}
+
+private struct Slot {
+    local: usize,
+    word: usize,
+    binding: Lookup<usize>,
+}
+
+private struct Write {
+    binding: usize,
+    word: usize,
+    steps: usize,
+}
+
+private struct Unsupported {}
+
+// Bound the whole expansion, including argument and binding work that
+// produces no arithmetic instruction. Keep recursion state out of the plan.
+private const work_limit = 128usize;
+private const tree_limit = 16usize;
+
+private struct Expansion {
+    path: Vector<usize>,
+    available: usize,
+}
+
+const fn available_depth(source: Input, machine: Machine) -> usize {
+    if machine.state.stage != .Interpreted
+        || machine.scalar_calls.active()
+        || !machine.state.required.is_empty() =>
+        return 0;
+    match (machine.scheduling, source.program.constants) {
+        (.Blocking, .Completed(_)) => {
+            let depth = execution_depth(machine);
+            return if depth < maximum_depth { maximum_depth - depth } else { 0 };
+        },
+        _ => return 0,
+    }
+}
+
+// Enter only an already published synchronous body. Every argument is
+// evaluated by the caller before its integer word can name a parameter.
+const fn scalar_body(
+    source: Input,
+    target: FunctionID,
+    arity: usize,
+    type: TypeID
+) -> Lookup<RegionID> {
+    let program = addressof(source.program);
+    let function = addressof(program->functions[target.index]);
+    if function->parameters.length() != arity => return .Missing;
+    let signature = canonical_equation(program->callables, function->callable);
+    if signature.asynchronous || !signature.failures.is_empty() => return .Missing;
+    for i in 0..arity {
+        let p = call_parameter(program->callables, program->functions, .Instance(target), i);
+        if p.access != .Read || p.value_type.index != type.index => return .Missing;
+    }
+    return match function->body {
+        .Source(body) if body.initializers.is_empty() => .Found(body.region),
+        _ => .Missing,
+    };
+}
+
+// Built inside a continuous loop, discarded before any handoff. Each
+// computed word has one producer. A local binding names the word produced
+// at that point, even when its source variable is later overwritten.
+class Arithmetic {
+    steps: usize,
+    words: Vector<u64>,
+    calculations: Vector<Calculation>,
+    inputs: Vector<(usize, usize)>,
+    writes: Vector<Write>,
+
+    const fn empty() -> Arithmetic => {
+        steps: 0,
+        ...
+    };
+
+    private const fn word(&self, bits: u64) -> usize {
+        let index = self.words.length();
+        self.words.push(bits);
+        return index;
+    }
+
+    private const fn slot(
+        &self,
+        &slots: Vector<Slot>,
+        bindings: [Binding],
+        id: usize
+    ) -> usize throw Unsupported {
+        for i in 0..slots.length() {
+            if slots[i].local == id => return i;
+        }
+        var index = bindings.length();
+        while index != 0 {
+            index -= 1;
+            if bindings[index].local != id => continue;
+            match bindings[index].storage {
+                .Integer(_) => {
+                    let row = self.word(0);
+                    self.inputs.push((index, row));
+                    slots.push({ id, row, .Found(index) });
+                    return slots.length() - 1;
+                },
+                _ => break,
+            }
+        }
+        throw Unsupported {};
+    }
+
+    private const fn calculate(
+        &self,
+        op: BinaryOperation,
+        info: IntegerInfo,
+        span: Span,
+        a: usize,
+        b: usize
+    ) -> usize {
+        let output = self.word(0);
+        self.calculations.push({ op, info.width, info.signed, span, a, b, output, self.steps });
+        return output;
+    }
+
+    // Charge entry in source order, compute in dependency order.
+    private const fn lower(
+        &self,
+        &expansion: Expansion,
+        source: Input,
+        bindings: [Binding],
+        &slots: Vector<Slot>,
+        id: ValueID,
+        type: TypeID,
+        depth: usize
+    ) -> usize throw Unsupported {
+        let expression = addressof(source.expressions[id.index]);
+        if depth == 0 || self.steps >= work_limit || expression->value_type.index != type.index =>
+            throw Unsupported {};
+        self.steps += 1;
+        match expression->kind {
+            .Integer(bits) => return self.word(bits),
+            .Local(local) => {
+                let pos = self.slot(&slots, bindings, local)?;
+                return slots[pos].word;
+            },
+            .Binary(op, left, right) => {
+                let a = self.lower(&expansion, source, bindings, &slots, left, type, depth - 1)?;
+                let b = self.lower(&expansion, source, bindings, &slots, right, type, depth - 1)?;
+                return self.calculate(
+                    op,
+                    integer_type(source.program, type),
+                    expression->span,
+                    a,
+                    b
+                );
+            },
+            .Call(.Instance(target), args) if !expression->dispatch =>
+                return self.call(
+                    &expansion,
+                    source,
+                    bindings,
+                    &slots,
+                    target,
+                    args,
+                    type,
+                    depth - 1
+                )?,
+            _ => throw Unsupported {},
+        }
+    }
+
+    // A parameter names a completed argument word, even if unused or read
+    // repeatedly. The callee cannot access its caller's frame by local ID.
+    private const fn call(
+        &self,
+        &expansion: Expansion,
+        source: Input,
+        bindings: [Binding],
+        &slots: Vector<Slot>,
+        target: FunctionID,
+        args: [ValueID],
+        type: TypeID,
+        depth: usize
+    ) -> usize throw Unsupported {
+        if expansion.path.length() >= expansion.available
+            || expansion.path.contains(target.index) =>
+            throw Unsupported {};
+        let program = addressof(source.program);
+        let function = addressof(program->functions[target.index]);
+        let region = match scalar_body(source, target, args.length(), type) {
+            .Found(id) => id,
+            .Missing => throw Unsupported {},
+        };
+        let child = input(*program, .Function(target));
+        if child.source != source.source => throw Unsupported {};
+        var locals: Vector<Slot> = [];
+        for i in 0..args.length() {
+            let row = self.lower(&expansion, source, bindings, &slots, args[i], type, depth)?;
+            locals.push({ function->parameters[i].local_id, row, .Missing });
+        }
+        self.steps += 1;
+        expansion.path.push(target.index);
+        let result = self.block(
+            &expansion,
+            child,
+            [],
+            &locals,
+            child.regions[region.index].statements,
+            .Found(type),
+            depth
+        )?;
+        expansion.path.pop();
+        return result;
+    }
+
+    private const fn block(
+        &self,
+        &expansion: Expansion,
+        source: Input,
+        bindings: [Binding],
+        &slots: Vector<Slot>,
+        statements: [CheckedStatement],
+        result: Lookup<TypeID>,
+        depth: usize
+    ) -> usize throw Unsupported {
+        for statement in statements {
+            self.steps += 1;
+            match statement.kind {
+                .Bind(target, value) => {
+                    match source.patterns[target.pattern.index].kind {
+                        .Binding(id) if id == target.holder => {},
+                        _ => throw Unsupported {},
+                    }
+                    let type = source.bindings[target.holder].value_type;
+                    if integer_type(source.program, type).width == 0 => throw Unsupported {};
+                    let row = self.lower(&expansion, source, bindings, &slots, value, type, depth)?;
+                    slots.push({ target.holder, row, .Missing });
+                },
+                .Assign(target, op, value) => {
+                    let place = addressof(source.expressions[target.index]);
+                    let local = match place->kind {
+                        .Local(id) => id,
+                        _ => throw Unsupported {},
+                    };
+                    let dest = self.slot(&slots, bindings, local)?;
+                    let info = integer_type(source.program, place->value_type);
+                    if info.width == 0 || slots[dest].word == 0 => throw Unsupported {};
+                    self.steps += 1;
+                    let right = self.lower(
+                        &expansion,
+                        source,
+                        bindings,
+                        &slots,
+                        value,
+                        place->value_type,
+                        depth
+                    )?;
+                    let row = if op == .Set { right } else {
+                        self.calculate(
+                            assignment_binary(op),
+                            info,
+                            place->span,
+                            slots[dest].word,
+                            right
+                        )
+                    };
+                    slots[dest].word = row;
+                    match slots[dest].binding {
+                        .Found(index) => self.writes.push({ index, row, self.steps }),
+                        .Missing => {},
+                    }
+                },
+                .Return(value) => {
+                    let type = match result {
+                        .Found(expected) => expected,
+                        .Missing => throw Unsupported {},
+                    };
+                    // Terminal Take ends the local's lifetime. An integer word
+                    // in this activation has no address or cleanup to transfer.
+                    let returned = match source.expressions[value.index].kind {
+                        .Take(place) => {
+                            match source.expressions[place.index].kind {
+                                .Local(local) => match source.bindings[local].origin {
+                                    .Local(_) => {},
+                                    _ => throw Unsupported {},
+                                },
+                                _ => throw Unsupported {},
+                            }
+                            self.steps += 1;
+                            place
+                        },
+                        _ => value,
+                    };
+                    return self.lower(&expansion, source, bindings, &slots, returned, type, depth)?;
+                },
+                _ => throw Unsupported {},
+            }
+        }
+        match result {
+            .Found(_) => throw Unsupported {},
+            .Missing => return 0,
+        }
+    }
+
+    const fn prepare(
+        &self,
+        source: Input,
+        machine: Machine,
+        activation: usize,
+        holder: Lookup<usize>,
+        block: [CheckedStatement]
+    ) -> bool {
+        if block.is_empty() || block.length() > 16 => return false;
+        match block[0].kind {
+            .Bind(_, _) | .Assign(_, _, _) => {},
+            _ => return false,
+        }
+        self.words.push(0);
+        var slots = Vector<Slot>::new();
+        match holder {
+            .Found(id) => slots.push({ id, 0, .Missing }),
+            .Missing => {},
+        }
+        var expansion = Expansion {
+            available: available_depth(source, machine),
+            ...
+        };
+        let bindings = frame_bindings(machine.tasks[machine.current], activation);
+        try {
+            self.block(&expansion, source, bindings, &slots, block, .Missing, tree_limit)?;
+        } catch {
+            Unsupported(_) => return false,
+        }
+        return !self.calculations.is_empty();
+    }
+
+    // No address can observe these words during a block. Commit in order,
+    // including earlier assignments if a later calculation fails.
+    private const fn commit(self, &machine: Machine, start: usize, steps: usize, failed: bool) {
+        match machine.state.remaining {
+            .Limited(n) => { machine.state.remaining = .Limited(n - steps); },
+            _ => {},
+        }
+        for item in self.writes {
+            if failed && item.steps >= steps => break;
+            machine.tasks[machine.current].bindings[start + item.binding].storage = .Integer(
+                self.words[item.word]
+            );
+        }
+    }
+
+    const fn execute(
+        &self,
+        source: usize,
+        &machine: Machine,
+        start: usize,
+        cursor: u64
+    ) -> bool throw Transfer {
+        // Near the limit let the ordinary path report the exact step.
+        // No construction, observation or suspension is possible here.
+        match machine.state.remaining {
+            .Limited(n) if n < self.steps => return false,
+            _ => {},
+        }
+        self.words[0] = cursor;
+        for (index, row) in self.inputs {
+            match machine.tasks[machine.current].bindings[start + index].storage {
+                .Integer(bits) => { self.words[row] = bits; },
+                _ => { assert(false, "inline input acquired an address during arithmetic"); },
+            }
+        }
+        for row in self.calculations {
+            try {
+                self.words[row.output] = integer_binary(
+                    source,
+                    row.op,
+                    {
+                        width: row.width,
+                        signed: row.signed,
+                        ...
+                    },
+                    self.words[row.left],
+                    self.words[row.right],
+                    row.span
+                )?;
+            } catch {
+                Transfer(error) => {
+                    self.commit(&machine, start, row.steps, true);
+                    throw error;
+                },
+            }
+        }
+        self.commit(&machine, start, self.steps, false);
+        return true;
+    }
+}

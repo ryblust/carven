@@ -1,0 +1,14 @@
+import std::async using cancel_requested;
+
+private const extent = if cancel_requested() { 1usize } else { 2usize };
+
+private const fn second(values: [i32; extent]) -> i32 => values[1];
+
+const test "Async: cancellation queries are admitted during static type resolution" {
+    check(!cancel_requested());
+    check(second([7, 9]) == 9);
+}
+
+test "Async: cancellation queries are false outside a task" {
+    check(!cancel_requested());
+}

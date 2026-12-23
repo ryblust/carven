@@ -1,0 +1,29 @@
+import std::build using BuildError;
+import std::build.project using ResolvedProject;
+
+private fn main(args) -> i32 throw BuildError {
+    let plan = ResolvedProject::resolve(
+        {
+            profile: .Release,
+            build_directory: args.last(),
+            targets: [
+                {
+                    name: "on-demand",
+                    sources: ["entry_arguments.cv"],
+                    disabled: true,
+                    ...
+                }
+            ],
+            ...
+        },
+        {
+            profile: .Found(.Debug),
+            ...
+        }
+    )?;
+    return plan.run({
+        target: "on-demand",
+        arguments: Vector<String>::from_slice(args),
+        ...
+    })?;
+}

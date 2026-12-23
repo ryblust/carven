@@ -1,0 +1,419 @@
+import compilation.analysis using { analyze_project, check_source, source_project }
+import compilation.report using CompilationFailure;
+import evaluation.execution.model using ExecutionStage;
+import evaluation.native.model using limited_input;
+import output.capture using CapturedOutput;
+import semantic.program.model using AnalysisError;
+import source.text using span_bytes;
+import tests.support.analysis using { expect_program_rejection, source_diagnostic }
+import tests.support.execution using { execute_test, interpret }
+
+test "Output: script failures preserve child diagnostics and messages" {
+    var input = limited_input(1000000, .Empty);
+    input.script_diagnostics = true;
+    for propagate in ["raise()?;", "try { raise()?; } catch { Fault(error) => throw error, }"] {
+        var source: String = "struct Fault { message: String, diagnostics: String }\n";
+        source.append(
+            "fn raise() throw Fault { throw Fault { message: \"context\", diagnostics: \"leaf.cv:2:3: error: useful cause\\n\" }; }\n"
+        );
+        source.append_format(f"fn main() throw Fault {{ print(\"started\"); {propagate} }}");
+        try {
+            interpret(source.bytes, [], input)?;
+            fail("an uncaught failure must stop execution");
+        } catch {
+            CompilationFailure(failure) => {
+                check(failure.output.text(.Standard) == "started");
+                check(failure.output.text(.Error).is_empty());
+                require(failure.issues.length() == 1);
+                match failure.issues[0] {
+                    .Diagnostic(.Rendered(message)) => check(
+                        message == "leaf.cv:2:3: error: useful cause\n"
+                    ),
+                    _ => fail("the error value's located diagnostic was lost"),
+                }
+            },
+        }
+    }
+    let caught = r"""
+        struct Fault { message: String }
+        fn main() {
+            try { throw Fault { message: "recovered" }; }
+            catch { Fault(error) => println(error.message), }
+        }
+        """;
+    try {
+        let output = interpret(caught.bytes, [], input)?;
+        check(output.text(.Standard) == "recovered\n");
+        check(output.text(.Error).is_empty());
+    } catch {
+        CompilationFailure(_) => fail("a caught failure must recover without a diagnostic"),
+    }
+    try {
+        interpret(
+            "struct Fault { message: String } fn main() throw Fault { throw Fault { message: \"readable\" }; }".bytes,
+            [],
+            input
+        )?;
+        fail("an uncaught message must fail");
+    } catch {
+        CompilationFailure(failure) => {
+            require(failure.issues.length() == 1);
+            match failure.issues[0] {
+                .Diagnostic(.Message(message)) => check(message == "readable"),
+                _ => fail("the error value's message was lost"),
+            }
+        },
+    }
+}
+
+test "Output: unit values retain effects and storage across execution stages" {
+    let source = r"""
+        const saved: (void, i32) = ((), 7);
+        const fn finish(&calls: i32) { calls += 1; }
+        const fn reset(&value: void) { value = (); }
+        const fn main() {
+            var calls = 0;
+            var completed = if true { finish(&calls); } else {};
+            reset(&completed);
+            let values = [(), finish(&calls)];
+            let pair = (completed, 9);
+            println(completed, calls, pair.1, values.length(), saved.0 == ());
+            println(match completed { value => value != (), });
+            println(match completed { () => saved.1, });
+            for value in values { print(value); }
+            println();
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let expected = "() 2 9 2 true\nfalse\n7\n()()\n";
+        check(execute_test(program, .Static, 10000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 10000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Output: format plans preserve staged values and append observation" {
+    let source = r"""
+        const fn padded(value: i32, width: i32) -> String => f"{value:0{width}x}";
+        const saved = padded(-7, 0);
+        const fn mark(&count: i32, value: i32) -> i32 {
+            count += 1;
+            return value;
+        }
+
+        const fn main() {
+            var minimum = -9223372036854775808i64;
+            var maximum = 18446744073709551615u64;
+            println(saved, padded(-42, 6), f"{minimum}/{maximum}", f"{{{'我'}}}\0{true}/{()}");
+            var count = 0;
+            var text: String = "prefix:";
+            text.append_format((f"{mark(&count, 12):04}/{mark(&count, 3):02}"));
+            text.append_format(f"/{text.byte_length()}");
+            println(text, count);
+
+            var updated: String = "old";
+            updated.append_format(f"{if true { updated = "new"; 7 } else { 0 }}");
+            println(updated);
+            println(f"[{"abcdef":>{7}.{3}s}][{"abcdef":>{0}.{0}s}]");
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let expected = "-7 -0002a -9223372036854775808/18446744073709551615 {我}\0true/()\nprefix:0012/03/14 2\nnew7\n[    abc][]\n";
+        check(execute_test(program, .Static, 30000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 30000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+private const fn replayed_output(output: CapturedOutput) -> String {
+    var result = String {};
+    for chunk in output.chunks() {
+        result.append(chunk.bytes);
+    }
+    return result;
+}
+
+test "Output: captured streams retain staged order failure prefixes and quiet dependencies" {
+    try {
+        let output = interpret(
+            r"""
+            private const fn initial() -> i32 {
+                print("s"); eprint("e"); return 7;
+            }
+            const saved = initial();
+            fn main() {
+                print(saved); eprintln("error"); println("done");
+            }
+            """.bytes,
+            [],
+            limited_input(10000, .Empty)
+        )?;
+        check(output.text(.Standard) == "s7done\n");
+        check(output.text(.Error) == "eerror\n");
+        check(replayed_output(output) == "se7error\ndone\n");
+
+        let quiet = analyze_project(
+            source_project(
+                r"""
+            private const fn width() -> usize {
+                print("quiet standard"); eprint("quiet error"); return 1;
+            }
+            private const fn first(values: [i32; width()]) -> i32 => values[0];
+            const fn main() {
+                println(first([9])); eprint("visible");
+            }
+            """.bytes
+            )?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        check(quiet.output.is_empty());
+        const for stage in [ExecutionStage::Static, .Interpreted] {
+            let result = execute_test(quiet.program, stage, 10000)?;
+            check(result.output.text(.Standard) == "9\n");
+            check(result.output.text(.Error) == "visible");
+            check(replayed_output(result.output) == "9\nvisible");
+        }
+    } catch {
+        CompilationFailure(_) => fail("captured streams must preserve completed execution"),
+        AnalysisError(_) => fail("quiet dependencies must retain both runtime streams"),
+    }
+
+    let failed = try {
+        interpret(
+            r"""
+            enum Trouble { Bad }
+            private const fn initial() -> i32 {
+                print("a"); eprint("b"); return 1;
+            }
+            const saved = initial();
+            private fn stop() throw Trouble {
+                print("c"); eprint("d"); throw .Bad;
+            }
+            fn main() throw Trouble { stop()?; }
+            """.bytes,
+            [],
+            limited_input(10000, .Empty)
+        )?;
+        false
+    } catch {
+        CompilationFailure(failure) => {
+            check(failure.output.text(.Standard) == "ac");
+            check(failure.output.text(.Error) == "bd");
+            check(replayed_output(failure.output) == "abcd");
+            !failure.issues.is_empty()
+        },
+    };
+    check(failed);
+}
+
+test "Output: definition-stage effects execute once and errors retain completed output" {
+    try {
+        let output = interpret(
+            r"""
+            private const fn seen(value: i32) -> i32 { print("s"); return value; }
+            fn unused() { const _ = print("d"); const first = seen(7); while false { const second = seen(8); } }
+            fn main() { println(1); }
+            """.bytes,
+            [],
+            limited_input(10000, .Empty)
+        )?;
+        check(output.text(.Standard) == "dss1\n");
+    } catch {
+        CompilationFailure(_) => fail("static obligations of uncalled bodies still execute once"),
+    }
+    let rejected = try {
+        check_source(
+            r"""
+            struct Trouble {}
+            private const fn fail_value() -> i32 throw Trouble {
+                print("before"); throw Trouble {};
+            }
+            const broken: i32 = try { const value = fail_value()?; 0 }
+                catch { Trouble(_) => 1 };
+            fn main() {}
+            """.bytes,
+            limited_input(1000000, .Empty)
+        )?;
+        false
+    } catch {
+        CompilationFailure(failure) =>
+            failure.output.text(.Standard) == "before"
+            && failure.issues.length() == 1
+            && match failure.issues[0] {
+                .Source(_) => true,
+                .Interrupted(_, _) | .Unavailable(_, _) | .Diagnostic(_) | .Report(_) => false,
+            },
+    };
+    check(rejected);
+    expect_program_rejection(
+        "const value = 100; fn hidden(value: i32) { const copy = value; } fn main() {}"
+    );
+    expect_program_rejection("const left: i32 = right; const right: i32 = left; fn main() {}");
+}
+
+test "Output: text and character views preserve byte ranges backing and frozen values" {
+    let source = r"""
+        const data: Vector<u8> = [33, 65, 0, 0xe6, 0x88, 0x91, 66, 33];
+        const windows = (
+            str::from_utf8_unchecked(data.slice(1, 7)),
+            str::from_utf8_unchecked(data.slice(3, 6))
+        );
+        const nested = str::from_utf8_unchecked(windows.0.bytes.slice(2, 5));
+        const characters = (String::from_str("é我").chars, nested.chars, (String {}).chars);
+        const repeated = [characters.0; 2];
+        const fn decode(bytes: [u8]) -> str => str::from_utf8_unchecked(bytes);
+        const fn width(const text: str) -> usize => text.byte_length();
+        const fn retain<T>(const views: [T]) -> [T] => views;
+        const selected = retain([characters.0; 1].slice())[0];
+        const fn collect(text: str) -> String {
+            var result = String {};
+            for scalar in text.chars { result.push(scalar); }
+            return result;
+        }
+        const fn temporary_text(&calls: i32) -> String {
+            calls += 1;
+            return "a\0é|我😀";
+        }
+        const fn supplied(&calls: i32) -> [u8; 3] {
+            calls += 1;
+            return [65, 0, 66];
+        }
+        const fn main() {
+            println(windows.0 == "A\0我B", windows.0.byte_length(), windows.1 == nested);
+            let bytes: [u8; 8] = [33, 65, 0, 0xe6, 0x88, 0x91, 66, 33];
+            let text = decode(bytes.slice(1, 7));
+            let copied = text;
+            println(decode(copied.bytes.slice(2, 5)) == "我"
+                && addressof(copied.bytes[0]) == addressof(bytes[1]), copied.bytes[5]);
+            var owner: Vector<u8> = [88, 121, 90];
+            if true {
+                let borrowed = decode(owner);
+                println(borrowed == "XyZ");
+            }
+            owner.push(33);
+            println(owner.length());
+            let text_owner = "!é!" as String;
+            println(decode(text_owner.bytes.slice(1, 3)) == "é");
+            println(decode([]).is_empty(), decode(bytes.slice(0, 0)) == "");
+            var calls = 0;
+            println(decode(supplied(&calls)) == "A\0B", calls);
+            println(width(windows.0), width("A\0我B"));
+            println(collect("").is_empty(), collect(windows.0) == "A\0我B");
+            let characters_owner: String = "é我";
+            let saved = characters_owner.chars;
+            let copy = saved;
+            var pairs = String {};
+            for first in saved {
+                for second in copy { pairs.push(first); pairs.push(second); }
+            }
+            println(pairs == "ééé我我é我我");
+            var frozen_text = String {};
+            for view in repeated {
+                for scalar in view { frozen_text.push(scalar); }
+            }
+            for scalar in selected { frozen_text.push(scalar); }
+            for scalar in characters.1 { frozen_text.push(scalar); }
+            println(frozen_text);
+            calls = 0;
+            var prefix = String {};
+            for _ in characters.2 { calls += 1; }
+            for scalar: char in temporary_text(&calls).chars {
+                if scalar == '\0' => continue;
+                if scalar == '|' => break;
+                prefix.push(scalar);
+            }
+            println(calls, prefix);
+            println(char::from_u32_unchecked(0) == '\0', char::from_u32_unchecked(0x10ffff) as u32);
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let expected = "true 6 true\ntrue 66\ntrue\n4\ntrue\ntrue true\ntrue 1\n6 6\ntrue true\ntrue\né我é我é我我\n1 aé\ntrue 1114111\n";
+        check(execute_test(program, .Static, 20000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 20000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+    for invalid in [
+        "fn main() { let text = str::from_utf8_unchecked([1u16]); }",
+        "fn main() { var bytes: [u8; 1] = [65]; let text = str::from_utf8_unchecked(&bytes); }",
+        "fn main() { var bytes: [u8; 1] = [65]; let text = str::from_utf8_unchecked(bytes); bytes[0] = 66; println(text); }",
+        "fn leak() -> str { let bytes: Vector<u8> = [65]; return str::from_utf8_unchecked(bytes); } fn main() {}",
+        "fn main() { var text: String = \"é\"; let view = text.chars; text.append(\"!\"); for scalar in view { println(scalar); } }",
+        "fn main() { println(\"x\".chars); }",
+        "fn main() { let view = \"x\".chars; println(view == view); }",
+        "fn store<T>(&&value: T) -> Vector<T> => [&&value]; fn main() { let view = \"x\".chars; store(&&view); }",
+    ] {
+        expect_program_rejection(invalid);
+    }
+    for invalid in [
+        (
+            "const fn main() { println(str::from_utf8_unchecked([0xffu8])); }",
+            "from_utf8_unchecked requires valid UTF-8",
+            "str::from_utf8_unchecked([0xffu8])"
+        ),
+        (
+            "const fn main() { println(String::from_utf8_unchecked([0xffu8])); }",
+            "from_utf8_unchecked requires valid UTF-8",
+            "String::from_utf8_unchecked([0xffu8])"
+        ),
+        (
+            "const fn main() { println(char::from_u32_unchecked(0xd800)); }",
+            "char::from_u32_unchecked requires a Unicode scalar value",
+            "char::from_u32_unchecked(0xd800)"
+        ),
+    ] {
+        try {
+            let checked = analyze_project(
+                source_project(invalid.0.bytes)?,
+                limited_input(1000000, .Empty),
+                .Tests
+            )?;
+            assert(checked.output.is_empty(), "this test helper expects no static output");
+            let program = (&&checked).program;
+            const for stage in [ExecutionStage::Static, .Interpreted] {
+                try {
+                    execute_test(program, stage, 10000)?;
+                    fail("unchecked execution must diagnose its content precondition");
+                } catch {
+                    AnalysisError(error) => {
+                        check(error.error.message == invalid.1);
+                        check(
+                            str::from_utf8_unchecked(
+                                span_bytes(invalid.0.bytes, error.error.span)
+                            ) == invalid.2
+                        );
+                    },
+                }
+            }
+        } catch {
+            CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        }
+    }
+}

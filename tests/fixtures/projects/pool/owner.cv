@@ -1,0 +1,17 @@
+#[cpp] ---
+namespace pool_fixture { struct Hidden {}; }
+---
+
+private struct State {
+    hidden: ptr<::pool_fixture::Hidden>,
+    numbers: [i32; 2],
+}
+
+private const empty: ptr<::pool_fixture::Hidden> = nullptr;
+private const state = State {
+    hidden: nullptr,
+    numbers: [42, 43]
+};
+const window: [i32] = state.numbers.slice(0, 1);
+
+fn is_null() -> bool => empty == nullptr;

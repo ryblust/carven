@@ -1,0 +1,200 @@
+import .descriptor using descriptor;
+import .literal using source_site;
+import .native using native_owner;
+import .render using quote_cpp_literal;
+import .spelling using { list_element, parameter_separator }
+import backend.product.artifact using angle_includes;
+import backend.target.layout using { LayoutPlan, no_api_consumer }
+import backend.target.plan using {
+    TargetPlanView,
+    function_name,
+    function_signature,
+    name_spelling,
+    type_spelling
+}
+import semantic.callable.contracts using { function_contract, function_source }
+import semantic.callable.hosting using hosting_signature;
+import semantic.program.boundary using { cpp_namespace, public_identifier }
+import semantic.program.model using { CheckedProgramView, DeclID }
+import std::collections using HashSet;
+import std::utf using starts_with;
+
+const fn api_path(module: str) -> String => cpp_path("carven/api/", module);
+
+const fn cpp_path(prefix: str, module: str) -> String {
+    var result: String = prefix;
+    let bytes = module.bytes;
+    var start = 0usize;
+    for end in 0..bytes.length() {
+        if bytes[end] != 0x2e => continue;
+        result.append(str::from_utf8_unchecked(bytes.slice(start, end)));
+        result.push('/');
+        start = end + 1;
+    }
+    result.append(str::from_utf8_unchecked(bytes.slice(start, bytes.length())));
+    result.append(".hpp");
+    return result;
+}
+
+const fn has_api(program: CheckedProgramView, source: usize) -> bool {
+    for id in program.cpp_exports {
+        if native_owner(program, id) == source => return true;
+    }
+    return false;
+}
+
+const fn type_identity(program: CheckedProgramView, id: DeclID) -> String =>
+    f"{program.declarations[id.index].module}.{program.declarations[id.index].name}";
+
+const fn api_types(
+    program: CheckedProgramView,
+    layout: LayoutPlan,
+    source: usize
+) -> Vector<String> {
+    if layout.api_consumers.is_empty() => return [];
+    let consumer = layout.api_consumers[source];
+    if consumer == no_api_consumer => return [];
+    var types: Vector<String> = [];
+    for index in 0..program.records.length() {
+        if layout.needed_records[consumer][index]
+            && (layout.external_records.is_empty() || layout.external_records[index].is_empty()) =>
+            types.push(type_identity(program, program.records[index].declaration));
+    }
+    for index in 0..program.enums.length() {
+        if layout.needed_enums[consumer][index] =>
+            types.push(type_identity(program, program.enums[index].declaration));
+    }
+    return types;
+}
+
+private const fn write_api(
+    &text: String,
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    source: usize,
+    definition: bool
+) {
+    if !has_api(program, source) => return;
+    let namespace = cpp_namespace("carven::api", program.sources[source].module);
+    text.append_format(f"\nnamespace {namespace} {{\n\n");
+    for id in program.cpp_exports {
+        if native_owner(program, id) != source => continue;
+        let function = program.functions[id.index];
+        let contract = function_contract(program.callables, function);
+        let declaration = program.callables[function.callable.index].definition;
+        let name = public_identifier(program.declarations[declaration.index].name);
+        let signature = function_signature(plan, id);
+        text.append_format(f"auto {name}(");
+        let count = signature.parameters.length();
+        for index in 0..count {
+            parameter_separator(&text, index, count);
+            text.append(type_spelling(plan, signature.parameters[index]));
+            if definition => text.append_format(f" arg{index}");
+        }
+        text.append_format(f") noexcept -> {type_spelling(plan, signature.result)}");
+        if definition {
+            text.append(" {\n    return ");
+            text.append(name_spelling(plan, function_name(plan, id)));
+            text.push('(');
+            let depth = if count < 3 { 0usize } else { 2usize };
+            for index in 0..count {
+                list_element(&text, depth, index);
+                let parameter = contract.parameters[function.parameters[index].source_index];
+                let scalar = match program.types[parameter.value_type.index].kind {
+                    .Builtin(.Char) => parameter.access != .Write,
+                    _ => false,
+                };
+                if scalar {
+                    let location = function_source(
+                        program.declarations,
+                        program.callables,
+                        function
+                    );
+                    text.append_format(f"::carven::runtime::checked_unicode_scalar(arg{index}, ");
+                    source_site(&text, program.sources[location.source], location.span);
+                    text.push(')');
+                } else if parameter.access == .Take {
+                    let type = type_spelling(plan, signature.parameters[index]);
+                    text.append_format(f"::carven::runtime::deliver_argument<{type}>(arg{index})");
+                } else {
+                    text.append_format(f"arg{index}");
+                }
+            }
+            text.append(");\n}\n");
+        } else => text.append(";\n");
+    }
+    text.append("\n}\n");
+}
+
+const fn layout_includes(&text: String, module: str, inputs: [String]) {
+    if !inputs.is_empty() {
+        var relative: String = "../";
+        for byte in module.bytes {
+            if byte == 0x2e => relative.append("../");
+        }
+        let prefix = "carven/";
+        for input in inputs {
+            text.append("#include ");
+            if starts_with(input, prefix) {
+                let tail = str::from_utf8_unchecked(
+                    input.bytes.slice(prefix.byte_length(), input.byte_length())
+                );
+                quote_cpp_literal(&text, f"{relative}{tail}");
+            } else => quote_cpp_literal(&text, input);
+            text.push('\n');
+        }
+    }
+}
+
+private const fn export_descriptors(
+    &text: String,
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    source: usize
+) {
+    let namespace = cpp_namespace("carven::api", program.sources[source].module);
+    var seen = HashSet<usize>::new();
+    for id in program.cpp_exports {
+        if native_owner(program, id) != source => continue;
+        let callable = program.functions[id.index].callable;
+        let declaration = program.callables[callable.index].definition;
+        let name = public_identifier(program.declarations[declaration.index].name);
+        descriptor(
+            &text,
+            program,
+            plan,
+            id,
+            &seen,
+            f"{namespace}::{name}",
+            hosting_signature(program, id),
+            true
+        );
+        text.append("};\n");
+    }
+}
+
+const fn api_header(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    source: usize,
+    inputs: [String],
+    runtime_headers: [String],
+    native: str
+) -> String {
+    var text: String = "#pragma once\n#include <carven/runtime/hosting/service.hpp>\n#include <array>\n#include <cstddef>\n#include <cstdint>\n#include <string_view>\n#include <tuple>\n#include <type_traits>\n#include <utility>\n";
+    angle_includes(&text, runtime_headers);
+    text.append(native);
+    layout_includes(&text, program.sources[source].module, inputs);
+    write_api(&text, program, plan, source, false);
+    export_descriptors(&text, program, plan, source);
+    return text;
+}
+
+const fn api_definitions(
+    &text: String,
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    source: usize
+) {
+    write_api(&text, program, plan, source, true);
+}

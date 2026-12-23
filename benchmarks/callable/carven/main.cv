@@ -1,0 +1,73 @@
+import .erased using erased;
+import std::core using NumberParseError;
+import std::time using { TimePoint, TimeRangeError }
+
+private const salt = 0xd1b54a32d192ed03u64;
+
+private fn step(state: u64, key: u64) -> u64 {
+    let mixed = state ^ key;
+    return (mixed ^ (mixed >> 23)) * 0x9e3779b185ebca87u64 + 0x632be59bd9b4e019u64;
+}
+
+private fn named(state: u64) -> u64 => step(state, salt);
+
+private fn direct_named(count: u64, seed: u64) -> u64 {
+    var state = seed;
+    for _ in 0..count {
+        state = named(state);
+    }
+    return state;
+}
+
+private fn known_named(count: u64, seed: u64) -> u64 {
+    let callback = named;
+    var state = seed;
+    for _ in 0..count {
+        state = callback(state);
+    }
+    return state;
+}
+
+private fn known_view(count: u64, seed: u64) -> u64 {
+    let callback: fn(u64) -> u64 = named;
+    var state = seed;
+    for _ in 0..count {
+        state = callback(state);
+    }
+    return state;
+}
+
+private fn direct_closure(count: u64, seed: u64, key: u64) -> u64 {
+    let callback = [key](state: u64) => step(state, key);
+    var state = seed;
+    for _ in 0..count {
+        state = callback(state);
+    }
+    return state;
+}
+
+private fn erased_closure(count: u64, seed: u64, key: u64) -> u64 {
+    let callback = [key](state: u64) => step(state, key);
+    return erased(callback, count, seed);
+}
+
+private fn main(args) throw NumberParseError + TimeRangeError {
+    assert(args.length() == 3, "expected a case, count, and seed");
+    let name = args[0].as_str();
+    let count = u64::parse(args[1].as_str())?;
+    let seed = u64::parse(args[2].as_str())?;
+    let started = TimePoint::now();
+    let checksum: u64 = match name {
+        "direct_named" => direct_named(count, seed),
+        "known_named" => known_named(count, seed),
+        "known_view" => known_view(count, seed),
+        "direct_closure" => direct_closure(count, seed, salt),
+        "erased_named" => erased(named, count, seed),
+        "erased_closure" => erased_closure(count, seed, salt),
+        _ => {
+            assert(false, "unknown callable benchmark case");
+        },
+    };
+    let elapsed = started.elapsed()?.nanoseconds;
+    println(f"{count} {elapsed} {checksum}");
+}

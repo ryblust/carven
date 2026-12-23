@@ -1,0 +1,247 @@
+import std::async using { Operation, cancel, cancel_requested, checkpoint, close, yield_once }
+import <carven/runtime/execution/execution.hpp> using carven::runtime::execution as scheduler;
+
+import(cpp) fn domain_stopped() -> bool = ::carven::runtime::execution::stop_requested;
+
+private struct Fault {
+    digit: i32
+}
+
+private async fn combine(first: i32, second: i32, wait: bool) -> i32 {
+    if wait => await yield_once();
+    return first * 10 + second;
+}
+
+private fn record(&trace: i32, digit: i32) -> i32 {
+    trace = trace * 10 + digit;
+    return trace;
+}
+
+private fn argument(&trace: i32) -> i32 throw Fault {
+    trace += 1;
+    throw Fault { digit: trace };
+}
+
+private async fn failed(digit: i32) -> i32 throw Fault {
+    throw Fault { digit: digit };
+}
+
+private async fn cancelled(&trace: i32) {
+    trace = await combine(1, 2, false);
+    await checkpoint();
+    trace = 99;
+}
+
+private async fn cancelled_stored(&trace: i32) {
+    let operation = combine(3, 4, false);
+    trace = await operation;
+    await checkpoint();
+    trace = 99;
+}
+
+private async fn child() {
+    println("closing child");
+    await checkpoint();
+    println("past checkpoint");
+}
+
+private fn stop() -> i32 {
+    println("request stop");
+    scheduler::request_stop();
+    return 1;
+}
+
+private async fn stop_on_start() {
+    stop();
+}
+
+private async fn request_domain_stop() {
+    println("before stop", cancel_requested(), domain_stopped());
+    scheduler::request_stop();
+    println("after stop", cancel_requested(), domain_stopped());
+}
+
+private async fn observe_domain_stop() {
+    println("stopped sibling", cancel_requested(), domain_stopped());
+}
+
+private async fn divide(n: i32) -> i32 => 30 / n;
+
+private async fn yield_and_divide(n: i32) -> i32 {
+    await yield_once();
+    return 30 / n;
+}
+
+private async fn stored_order(&trace: i32) -> i32 {
+    let operation = combine(record(&trace, 2), record(&trace, 3), true);
+    trace = 8;
+    return await operation;
+}
+
+private async fn discard_before_await(n: i32) -> i32 {
+    let operation = divide(n);
+    if n == 0 => return 77;
+    return await operation;
+}
+
+private fn relay(&&operation: Operation<i32>) -> Operation<i32> => operation;
+
+private async fn escaped() -> i32 {
+    let operation = combine(1, 2, false);
+    return await relay(&&operation);
+}
+
+private async fn alternate(early: bool) -> i32 {
+    let operation = divide(3);
+    if early => return await operation;
+    return await operation;
+}
+
+private async fn positive(n: i32) -> bool => n > 0;
+
+private async fn conditional(n: i32) -> bool {
+    let operation = positive(n);
+    return n > 0 && await operation;
+}
+
+private async fn pair() -> i32 {
+    let first = divide(2);
+    let second = divide(3);
+    return await second - await first;
+}
+
+private struct Other {}
+
+private fn interrupt(second: bool) throw Fault + Other {
+    if second => throw Other {};
+    throw Fault { digit: 0 };
+}
+
+private async fn recover(n: i32, second: bool) -> i32 {
+    try {
+        interrupt(second)?;
+    } catch {
+        _ => {
+            let operation = combine(n, 3, false);
+            return await operation;
+        },
+    }
+    return 0;
+}
+
+private async fn expanded() -> i32 {
+    var result = 0;
+    const for index: i32 in 0..3 {
+        let operation = combine(result, index, false);
+        result = await operation;
+    }
+    return result;
+}
+
+private async fn stored_stop() {
+    async let pending = child();
+    let operation = combine(3, 4, false);
+    stop();
+    println("between");
+    await operation;
+    println("past stop");
+    await pending;
+}
+
+private async fn main(args) {
+    if !args.is_empty() && args[0] == "query-stop" {
+        async let stopper = request_domain_stop();
+        async let observer = observe_domain_stop();
+        await yield_once();
+        println("past domain stop");
+        await stopper;
+        await observer;
+        return;
+    }
+    if !args.is_empty() && args[0] == "leaf-yield-stop" {
+        async let pending = child();
+        async let stopper = stop_on_start();
+        await yield_and_divide(0);
+        println("past leaf yield");
+        await pending;
+        await stopper;
+        return;
+    }
+    if !args.is_empty() && args[0] == "stored-yield-stop" {
+        async let pending = child();
+        let operation = yield_and_divide(stop() - 1);
+        println("between");
+        await operation;
+        println("past stored yield");
+        await pending;
+        return;
+    }
+    if !args.is_empty() && args[0] == "yield-stop" {
+        async let pending = child();
+        async let stopper = stop_on_start();
+        await yield_once();
+        println("past yield");
+        await pending;
+        await stopper;
+        return;
+    }
+    if !args.is_empty() && args[0] == "stored-stop" {
+        await stored_stop();
+        return;
+    }
+    if !args.is_empty() {
+        async let pending = child();
+        await combine(stop(), 2, false);
+        println("past stop");
+        await pending;
+        return;
+    }
+    assert(await alternate(true) == 10 && await alternate(false) == 10);
+    assert(await conditional(1) && !await conditional(0));
+    assert(await pair() == -5);
+    assert(await recover(4, false) == 43 && await recover(5, true) == 53);
+    assert(await expanded() == 12);
+    var order = 1;
+    let saved = await stored_order(&order);
+    println(
+        saved,
+        order,
+        await discard_before_await(0),
+        await discard_before_await(3),
+        await escaped()
+    );
+    var trace = 1;
+    let value = await combine(trace, record(&trace, 2), true);
+    println(value, trace);
+    try {
+        await combine(argument(&trace)?, record(&trace, 3), true);
+    } catch {
+        Fault(error) => println(error.digit, trace),
+    }
+    try {
+        await failed(4)?;
+    } catch {
+        Fault(error) => println(error.digit),
+    }
+    try {
+        let op = combine(argument(&trace)?, record(&trace, 4), true);
+        println("after failed construction", await op);
+    } catch {
+        Fault(error) => println(error.digit, trace),
+    }
+    try {
+        let op = failed(5);
+        println("before failed await");
+        await op?;
+    } catch {
+        Fault(error) => println(error.digit),
+    }
+    async let pending = cancelled(&trace);
+    cancel(pending);
+    await close(pending);
+    println(trace);
+    async let stored = cancelled_stored(&trace);
+    cancel(stored);
+    await close(stored);
+    println(trace);
+}

@@ -1,22 +1,25 @@
-import .objects using ObjectFile;
-import .plan using append_paths;
-import .platform using canonical;
-
+import .plan using ResolvedTarget;
 import std::build using BuildError;
-import std::collections using { HashMap, HashSet, Lookup }
-import std::compiler using { Compilation, SystemLibraries }
+import std::collections using { HashMap, HashSet, Lookup, hash_text }
+import std::compiler.providers using Provider;
+import std::compiler using Compilation;
+import std::compiler.link using SystemLibraries;
+import std::fs using { FileError, signature }
 import std::utf using ends_with;
 
 enum InputKind {
+    Module(String),
+    Root(String),
     Source(String, Lookup<String>),
     Target(String)
 }
 
 struct BuildInput {
     unit: InputKind,
+    origin: Lookup<String>,
     dependencies: Vector<usize>,
     headers: Vector<String>,
-    syslinks: Vector<SystemLibraries>
+    system_libraries: Vector<SystemLibraries>
 }
 
 private const fn source_input(
@@ -31,35 +34,125 @@ private const fn source_input(
     let position = row;
     sources.insert(&&key, &&position);
     inputs.push({
-        unit: .Source(path, if ends_with(path, ".cv") { .Missing } else { .Found(path) }),
-        dependencies: [],
-        headers: [],
-        syslinks: []
+        unit: if ends_with(path, ".cv") { .Root(path) } else { .Source(path, .Found(path)) },
+        ...
     });
     return row;
 }
 
+private const fn connect(row: usize, dependency: usize, &inputs: Vector<BuildInput>) {
+    for current in inputs[row].dependencies {
+        if current == dependency => return;
+    }
+    inputs[row].dependencies.push(dependency);
+}
+
 // The compiler reports source and declaration facts. Build execution owns the
 // target graph, selection policy, and native dependency edges.
-const fn compilation_inputs(compilation: Compilation) -> Vector<BuildInput> throw BuildError {
+const fn compilation_inputs(
+    compilation: Compilation,
+    providers: [Provider],
+    targets: [ResolvedTarget]
+) -> Vector<BuildInput> throw BuildError {
     var inputs: Vector<BuildInput> = [];
     var sources = HashMap<String, usize>::new();
-    for source in compilation.sources {
-        let row = source_input(source.source, &inputs, &sources);
-        inputs[row].unit = .Source(source.source, source.implementation);
+    for unit in compilation.native_units {
+        if sources.contains(unit.path) => throw BuildError {
+            message: f"duplicate native unit '{unit.path}'",
+            ...
+        };
+        let row = source_input(unit.path, &inputs, &sources);
+        inputs[row].unit = .Source(unit.path, .Found(unit.path));
+        inputs[row].origin = unit.source;
+        if !unit.provided_headers.is_empty() => inputs[row].headers.append(unit.provided_headers);
     }
-    for source in compilation.sources {
-        let found_source = sources.find(source.source);
-        assert(found_source != nullptr);
-        let row = *found_source;
-        for dependency in source.dependencies {
+    // Loaded modules are source aliases, including compile-time-only modules
+    // with no native body. They do not become explicit test/request roots.
+    for source in compilation.inputs {
+        let row = inputs.length();
+        let key = source;
+        sources.insert(&&key, &&row);
+        inputs.push({
+            unit: .Module(source),
+            ...
+        });
+    }
+    var requests = HashSet<String>::new();
+    for root in compilation.roots {
+        let request = root;
+        requests.insert(&&request);
+        if sources.contains(root) => continue;
+        let row = inputs.length();
+        let key = root;
+        sources.insert(&&key, &&row);
+        inputs.push({
+            unit: .Root(root),
+            ...
+        });
+    }
+    for unit in compilation.native_units {
+        let found_unit = sources.find(unit.path);
+        assert(found_unit != nullptr);
+        let row = *found_unit;
+        match unit.source {
+            .Missing => {},
+            .Found(source) => {
+                if source != unit.path {
+                    let owner = sources.find(source);
+                    if owner == nullptr => throw BuildError {
+                        message: f"native unit '{unit.path}' has an unloaded source owner '{source}'",
+                        ...
+                    };
+                    match inputs[*owner].unit {
+                        .Module(_) => connect(*owner, row, &inputs),
+                        _ => throw BuildError {
+                            message: f"native unit '{unit.path}' has an invalid source owner '{source}'",
+                            ...
+                        },
+                    }
+                };
+            },
+        }
+        for root in unit.roots {
+            if !requests.contains(root) => throw BuildError {
+                message: f"native unit '{unit.path}' names an undeclared request root '{root}'",
+                ...
+            };
+            let found = sources.find(root);
+            if found == nullptr => throw BuildError {
+                message: f"native unit '{unit.path}' names an undeclared request root '{root}'",
+                ...
+            };
+            if *found == row => continue;
+            match inputs[*found].unit {
+                .Module(_) | .Root(_) => connect(*found, row, &inputs),
+                .Source(_, _) | .Target(_) => throw BuildError {
+                    message: f"native unit '{unit.path}' has an invalid request root '{root}'",
+                    ...
+                },
+            }
+        }
+        for dependency in unit.dependencies {
             let found = sources.find(dependency);
             if found == nullptr => throw BuildError {
-                message: f"missing compilation source '{dependency}'"
+                message: f"native unit '{unit.path}' needs unavailable implementation '{dependency}'",
+                ...
             };
-            inputs[row].dependencies.push(*found);
+            match inputs[*found].unit {
+                .Source(_, _) => connect(row, *found, &inputs),
+                _ => throw BuildError {
+                    message: f"native unit '{unit.path}' names a non-native implementation '{dependency}'",
+                    ...
+                },
+            }
         }
     }
+    for provider in providers {
+        let row = source_input(provider.source, &inputs, &sources);
+        inputs[row].headers.push(provider.header);
+        inputs[row].system_libraries.append(provider.system_libraries);
+    }
+
     for craft in compilation.crafts {
         var names = HashMap<String, usize>::new();
         for target in craft.targets {
@@ -69,9 +162,10 @@ const fn compilation_inputs(compilation: Compilation) -> Vector<BuildInput> thro
             names.insert(&&key, &&row);
             inputs.push({
                 unit: .Target(target.name),
+                origin: .Missing,
                 dependencies: [],
                 headers: target.headers,
-                syslinks: target.syslinks
+                system_libraries: target.system_libraries
             });
         }
         for target in craft.targets {
@@ -86,20 +180,55 @@ const fn compilation_inputs(compilation: Compilation) -> Vector<BuildInput> thro
             for dependency in target.dependencies {
                 let found = names.find(dependency);
                 if found == nullptr => throw BuildError {
-                    message: f"source library '{target.name}' depends on unavailable source library '{dependency}' in '{craft.root}'"
+                    message: f"source library '{target.name}' depends on unavailable source library '{dependency}' in '{craft.root}'",
+                    ...
                 };
                 inputs[row].dependencies.push(*found);
             }
         }
     }
+    for target in targets {
+        for source in target.sources {
+            source_input(source, &inputs, &sources);
+        }
+    }
+
+    // Project targets select Craft owners. Only Craft targets can own an imported source.
+    // Index project headers now and connect their selection edges after owner indexing.
+    for target in targets {
+        inputs.push({
+            unit: .Target(target.name),
+            headers: target.headers,
+            system_libraries: target.system_libraries,
+            ...
+        });
+    }
     return inputs;
+}
+
+// Only a complete set can rule out an owner. A match still needs path resolution.
+private const fn header_signatures(headers: HashMap<String, Vector<usize>>) -> HashSet<u64> {
+    var hashes = HashSet<u64>::new();
+    for entry in headers.entries() {
+        let stamp = try {
+            signature(entry.key)?
+        } catch {
+            FileError(_) => String {}
+        };
+        if stamp.is_empty() => return HashSet<u64>::new();
+        let hash = hash_text(stamp);
+        hashes.insert(&&hash);
+    }
+    return hashes;
 }
 
 struct ImplementationIndex {
     sources: HashMap<String, usize>,
     files: HashMap<String, usize>,
     headers: HashMap<String, Vector<usize>>,
+    signatures: HashSet<u64>,
     owners: HashMap<usize, Vector<usize>>,
+    origins: HashMap<usize, usize>,
 }
 
 const fn index_implementations(inputs: [BuildInput]) -> ImplementationIndex {
@@ -107,8 +236,14 @@ const fn index_implementations(inputs: [BuildInput]) -> ImplementationIndex {
     var files = HashMap<String, usize>::new();
     var headers = HashMap<String, Vector<usize>>::new();
     var owners = HashMap<usize, Vector<usize>>::new();
+    var origins = HashMap<usize, usize>::new();
     for row in 0..inputs.length() {
         match inputs[row].unit {
+            .Module(path) | .Root(path) => {
+                let source = path;
+                let position = row;
+                sources.insert(&&source, &&position);
+            },
             .Source(path, implementation) => {
                 let source = path;
                 let position = row;
@@ -126,7 +261,7 @@ const fn index_implementations(inputs: [BuildInput]) -> ImplementationIndex {
                 for dependency in inputs[row].dependencies {
                     match inputs[dependency].unit {
                         .Target(_) => {},
-                        .Source(_, _) => {
+                        .Module(_) | .Root(_) | .Source(_, _) => {
                             let found = owners.find_mut(dependency);
                             if found != nullptr {
                                 found->push(row);
@@ -151,177 +286,25 @@ const fn index_implementations(inputs: [BuildInput]) -> ImplementationIndex {
             }
         }
     }
-    return {
-        sources: &&sources,
-        files: &&files,
-        headers: &&headers,
-        owners: &&owners
-    };
-}
-
-private const fn source_owner(
-    row: usize,
-    source: str,
-    index: ImplementationIndex
-) -> usize throw BuildError {
-    let owners = index.owners.find(row);
-    if owners == nullptr || owners->is_empty() => return row;
-    if owners->length() != 1 => throw BuildError {
-        message: f"source '{source}' belongs to several Craft targets; select its header or target dependency"
-    };
-    return (*owners)[0];
-}
-
-const fn source_roots(
-    sources: [String],
-    index: ImplementationIndex
-) -> Vector<usize> throw BuildError {
-    var roots: Vector<usize> = [];
-    for source in sources {
-        let found = index.sources.find(source);
-        if found == nullptr => throw BuildError {
-            message: f"missing compilation input '{source}'"
-        };
-        roots.push(source_owner(*found, source, index)?);
-    }
-    return roots;
-}
-
-private struct InputSelection {
-    selected: HashSet<usize>,
-    sources: Vector<usize>,
-    targets: Vector<usize>
-}
-
-private const fn select_input(row: usize, inputs: [BuildInput], &selection: InputSelection) {
-    let key = row;
-    if !selection.selected.insert(&&key) => return;
-    match inputs[row].unit {
-        .Source(_, _) => selection.sources.push(row),
-        .Target(_) => selection.targets.push(row),
-    }
-}
-
-// Target edges establish ownership before generated source links are followed.
-// A target's sources keep their context even when another target shares them.
-const fn input_closure(
-    roots: [usize],
-    inputs: [BuildInput],
-    index: ImplementationIndex
-) -> Vector<usize> throw BuildError {
-    var selection = InputSelection {
-        selected: HashSet<usize>::new(),
-        sources: [],
-        targets: []
-    };
-    for root in roots {
-        select_input(root, inputs, &selection);
-    }
-    var next_target = 0usize;
-    var next_source = 0usize;
-    while next_target < selection.targets.length() || next_source < selection.sources.length() {
-        if next_target < selection.targets.length() {
-            let current = selection.targets[next_target];
-            next_target += 1;
-            for dependency in inputs[current].dependencies {
-                select_input(dependency, inputs, &selection);
-            }
-            continue;
-        }
-
-        let current = selection.sources[next_source];
-        for dependency in inputs[current].dependencies {
-            match inputs[dependency].unit {
-                .Target(_) => select_input(dependency, inputs, &selection),
-                .Source(_, _) => {},
-            }
-        }
-        if next_target < selection.targets.length() => continue;
-
-        for dependency in inputs[current].dependencies {
-            if selection.selected.contains(dependency) => continue;
-            match inputs[dependency].unit {
-                .Target(_) => {},
-                .Source(path, _) => {
-                    let resolved = if ends_with(path, ".cv") {
-                        source_owner(dependency, path, index)?
-                    } else {
-                        dependency
-                    };
-                    select_input(resolved, inputs, &selection);
-                },
-            }
-            if next_target < selection.targets.length() => break;
-        }
-        if next_target == selection.targets.length() => next_source += 1;
-    }
-    return Vector<usize>::from_slice(selection.selected.values());
-}
-
-const fn implementation_files(
-    selected: [usize],
-    inputs: [BuildInput]
-) -> Vector<String> throw BuildError {
-    var paths: Vector<String> = [];
-    for row in selected {
-        match inputs[row].unit {
-            .Target(_) => {},
-            .Source(source, implementation) => match implementation {
-                .Found(file) => paths.push(file),
-                .Missing => throw BuildError {
-                    message: f"Craft source '{source}' has no generated implementation; import it or include it in the target sources"
-                },
+    for row in 0..inputs.length() {
+        match inputs[row].origin {
+            .Missing => {},
+            .Found(source) => {
+                let found = sources.find(source);
+                assert(found != nullptr, "native unit origins name a loaded source or themselves");
+                if *found == row => continue;
+                let key = row;
+                let owner = *found;
+                origins.insert(&&key, &&owner);
             },
         }
     }
-    return paths;
-}
-
-const fn required_syslinks(
-    selected: [usize],
-    inputs: [BuildInput],
-    platform: str
-) -> Vector<String> {
-    var libraries = HashSet<String>::new();
-    for row in selected {
-        for links in inputs[row].syslinks {
-            if links.platform == "all" || links.platform == platform {
-                append_paths(&libraries, links.libraries);
-            }
-        }
-    }
-    return Vector<String>::from_slice(libraries.values());
-}
-
-// Fresh compiler header dependencies select declaration targets in the same graph.
-const fn record_dependencies(
-    objects: [ObjectFile],
-    &inputs: Vector<BuildInput>,
-    index: ImplementationIndex
-) -> Vector<String> throw BuildError {
-    var selected = HashSet<usize>::new();
-    for object in objects {
-        let found = index.files.find(object.source);
-        if found == nullptr => throw BuildError {
-            message: f"unknown implementation '{object.source}'"
-        };
-        let row = *found;
-        var dependencies = HashSet<usize>::new();
-        for dependency in inputs[row].dependencies {
-            let owned = dependency;
-            dependencies.insert(&&owned);
-        }
-        for header in object.dependencies {
-            let targets = index.headers.find(canonical(header)?);
-            if targets == nullptr => continue;
-            for target in *targets {
-                let dependency = target;
-                dependencies.insert(&&dependency);
-                let pending = target;
-                selected.insert(&&pending);
-            }
-        }
-        inputs[row].dependencies = Vector<usize>::from_slice(dependencies.values());
-    }
-    return implementation_files(input_closure(selected.values(), inputs, index)?, inputs)?;
+    return {
+        sources: &&sources,
+        files: &&files,
+        signatures: header_signatures(headers),
+        headers: &&headers,
+        owners: &&owners,
+        origins: &&origins,
+    };
 }

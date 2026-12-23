@@ -1,0 +1,128 @@
+import .project using {
+    VerificationError,
+    fixture_project,
+    build,
+    compare_translation,
+    execute,
+    expect
+}
+import std::fs using { FileError, join, parent, read_text, write_text }
+import std::process using ProcessError;
+import std::utf using contains;
+
+fn verify_enum_values(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "enum_values")?;
+    let model = join(work, "model.cv");
+    write_text(model, "enum Code: i16 { First = 0, Chosen = 42, Other = 120 }\n")?;
+    write_text(
+        join(work, "defaults.cv"),
+        r"""
+        import model using Code;
+        struct Settings { code: Code, names: Vector<String> }
+        fn initial() -> Code {
+            let settings = Settings {};
+            return settings.code;
+        }
+        """
+    )?;
+    write_text(
+        join(work, "select.cv"),
+        "import model using Code;\nconst fn chosen() -> Code => .Chosen;\n"
+    )?;
+    write_text(
+        join(work, "pattern.cv"),
+        r"""
+        import model using Code;
+        fn matches(value: Code) -> bool => match value { .Chosen => true, _ => false };
+        """
+    )?;
+    write_text(
+        join(work, "stage.cv"),
+        r"""
+        import select using chosen;
+        fn branch() -> i32 {
+            const if chosen() as i16 == 42i16 { return 7; }
+            else { return 13; }
+        }
+        """
+    )?;
+    write_text(
+        join(work, "reflect.cv"),
+        r"""
+        import model using Code;
+        import std::meta using { CaseInfo, active_case }
+
+        private fn observed(value: Code, &count: usize) -> Code {
+            count += 1;
+            return value;
+        }
+
+        fn describe(value: Code, &count: usize) -> CaseInfo => active_case(observed(value, &count));
+
+        fn verify_fields(value: Code, expected: CaseInfo) {
+            var count = 0usize;
+            assert(active_case(observed(value, &count)).index == expected.index);
+            assert(active_case(observed(value, &count)).name == expected.name);
+            assert(count == 2);
+        }
+        """
+    )?;
+    write_text(
+        join(work, "main.cv"),
+        r"""
+        import defaults using initial;
+        import model using Code;
+        import pattern using matches;
+        import reflect using { describe, verify_fields }
+        import select using chosen;
+        import stage using branch;
+
+        const frozen = chosen() as i16;
+        const first: Code = {};
+        fn main() {
+            let result = chosen();
+            var count = 0usize;
+            let active = describe(result, &count);
+            let defaulted = describe(first, &count);
+            verify_fields(result, active);
+            println(frozen, result as i16, branch(), active.index, defaulted.name,
+                first as i16, initial() as i16, matches(result), active.payload_count, count,
+                Code::Other as i16);
+        }
+        """
+    )?;
+    build(compiler, work, "initial", true)?;
+    execute(work, "42 42 7 1 First 0 0 true 0 2 120\n")?;
+
+    write_text(model, "enum Code: i16 { First = 0, Chosen = 42, Other = 123 }\n")?;
+    build(compiler, work, "unrelated-code", true)?;
+    execute(work, "42 42 7 1 First 0 0 true 0 2 123\n")?;
+    write_text(model, "enum Code: i16 { First = 0, Chosen = 18, Other = 123 }\n")?;
+    build(compiler, work, "selected-code", true)?;
+    let selected = "18 18 13 1 First 0 0 true 0 2 123\n";
+    execute(work, selected)?;
+
+    write_text(model, "enum Code: i16 { Chosen = 18, First = 0, Other = 123 }\n")?;
+    build(compiler, work, "reordered", true)?;
+    let reordered = "18 18 13 0 Chosen 18 18 true 0 2 123\n";
+    execute(work, reordered)?;
+
+    write_text(model, "enum Code: i16 { Chosen = 18, First = -7, Other = 18 }\n")?;
+    build(compiler, work, "duplicate-code", false)?;
+    expect(
+        contains(read_text(join(parent(work), "duplicate-code.error.log"))?, "unique"),
+        "the duplicate-code edit failed without reporting duplicate enum codes"
+    )?;
+    execute(work, reordered)?;
+    write_text(model, "enum Code: i16 { First, Chosen, Other }\n")?;
+    build(compiler, work, "dense", true)?;
+    execute(work, "1 1 13 1 First 0 0 true 0 2 2\n")?;
+    write_text(model, "enum Code: i16 { First = -7, Chosen = 42, Other = 123 }\n")?;
+    build(compiler, work, "repaired", true)?;
+    let repaired = "42 42 7 1 First -7 -7 true 0 2 123\n";
+    execute(work, repaired)?;
+    compare_translation(compiler, work, "repaired", repaired)?;
+}

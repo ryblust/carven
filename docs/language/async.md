@@ -1,15 +1,16 @@
-# Async functions and lexical children
+# Async operations and child tasks
 
-This page defines cold operations, awaiting, lexical children, cancellation, and
-native async hosts.
+[Documentation](../README.md) · [Contents](README.md) · [中文](../zh/language/async.md)
+
+An async function describes work that may wait, such as reading input or sleeping until a deadline. Calling it creates an operation; awaiting that operation runs the work and receives its result. Use a child task when work should start before you await its result.
 
 ## Cold operations and await
 
-Async functions produce cold operations consumed by prefix `await` or started as
-lexical children. Source and native producers share completion and lifetime
-contracts.
+Import `Operation` and async callables from `std::async`; see [module bindings](modules.md). An inferred operation needs no type-name import. The keywords `async` and `await` need no import.
 
-```carven
+An operation is **cold** until started: creating it does not execute the async function body. `await operation` starts it and waits for completion. `async let child = operation;` starts a child whose lifetime is tied to the surrounding scope. That scope finishes the child before releasing the values it needs.
+
+```carven run
 import std::async using yield_once;
 
 async fn next(value: i32) -> i32 {
@@ -25,18 +26,12 @@ async fn main() {
 }
 ```
 
-Calling an `async fn` constructs an operation without executing its body. The
-function's `-> T` is its successful completion type. Its declared `throw` set is
-delivered when awaited. Operations with equal success and solved failure types
-have the same type even when produced by different functions.
-Import `Operation` from `std::async`; use `Operation<T>` for an operation without nominal failures, or
-`Operation<T, throw Error + OtherError>` for its complete completion contract.
-The type can also be inferred from a cold call. Inside a parameterized
-declaration, `Operation<T, throw E>` separates the success type from a failure-set
-parameter containing copyable nominal payload types, possibly the empty set.
+The function's `-> T` is its successful completion type; its declared `throw` set is delivered when awaited. Use `Operation<T>` for an operation without nominal failures, or `Operation<T, throw Error + OtherError>` for its full contract. Matching success types and final failure sets give operations the same type, even when different functions produce them.
+
+Inside a parameterized declaration, `Operation<T, throw E>` separates the success type from a failure-set parameter. The set contains copyable nominal payload types and may be empty; see [failure-set parameters](failures.md).
+
 `Operation<void, throw ()>` and `Operation<void>` both complete successfully with
-the unit value `()` and have no nominal failure alternatives. Cancellation remains
-a separate completion.
+the unit value `()` and have no nominal failure alternatives. Cancellation remains a separate completion: it has no failure payload type for a typed catch arm.
 
 `await` starts and consumes an operation exactly once. A direct await executes a
 dependency in the current logical task; it does not implicitly yield. Execution
@@ -62,14 +57,10 @@ An async successful result cannot itself contain an operation.
 
 `await action()?` awaits completion before propagating its nominal failure.
 Ordinary `try`/`catch` handles those declared failures. Cancellation is a separate
-completion and does not add a nominal type to the failure set. Await is admitted
-in async function and test bodies and static roots, blocks, and tests. Structured
-expressions, arguments, returns, and loop steps may contain await and preserve
-source evaluation order.
+completion and does not add a nominal type to the failure set. Use await in async bodies, constant initializers, const blocks, and compile-time tests. Structured expressions,
+arguments, returns, and loop steps may contain await and preserve source evaluation order.
 
-Host execution errors stop the whole invocation, close its children, and return
-the execution error to its owner. A stopped child cannot become a successful
-candidate or a cancelled fallback. Source `catch` handles declared failures only.
+Postfix calls, member access, and indexing belong to the await operand. Group an await result before using those operations on its successful value: `(await action()).member`. In `await action().member`, `.member` instead selects part of the operand before awaiting it. A trailing `?` is outside the await operand: `await action()?` propagates the completed operation's failure. Grouping changes that boundary: `await (action()?)` propagates a failure from constructing the operand, then awaits the operation it returns. See [await grammar](grammar.md).
 
 ## Cold composition
 
@@ -78,20 +69,25 @@ The builtin composition operations `when_all`, `when_any`, and
 cold operations and returns a cold operation. They require a direct call and
 cannot be used as callable values.
 
-```carven
-import std::async using when_all;
+```carven run
+import std::async using { when_all, yield_once }
+
+async fn next(value: i32) -> i32 {
+    await yield_once();
+    return value + 1;
+}
 
 async fn main() {
-    let results = await when_all(next(4), next(8));
-    println(results.0, results.1);
+    let (first, second) = await when_all(next(4), next(8));
+    println(first, second);
 }
 ```
 
-| Operation | Successful result | Selection |
-| --- | --- | --- |
-| `when_all(a, b, ...)` | `(A, B, ...)` in input order | Every input succeeds |
-| `when_any(a, b, ...)` | `(usize, T)` | First terminal completion |
-| `first_successful(a, b, ...)` | `(usize, T)` | First successful completion |
+| Operation                     | Successful result            | Selection                   |
+| ----------------------------- | ---------------------------- | --------------------------- |
+| `when_all(a, b, ...)`         | `(A, B, ...)` in input order | Every input succeeds        |
+| `when_any(a, b, ...)`         | `(usize, T)`                 | First terminal completion   |
+| `first_successful(a, b, ...)` | `(usize, T)`                 | First successful completion |
 
 Join preserves nested products and unit slots. An empty join succeeds with `()`;
 one input produces a singleton Tuple. Selection requires at least one input and
@@ -104,9 +100,8 @@ inputs' backing without starting them. Discarding the unstarted composite
 destroys its inputs without executing them. A later input-expression failure
 also destroys the earlier inputs without starting them.
 
-At execution, all inputs start in argument order before any child is dispatched.
-Already terminal candidates are selected by input position; otherwise the first
-published completion commits selection. Join requests sibling cancellation after
+At execution, all inputs start in argument order before the queue runs any child.
+If candidates have already completed, selection follows input position. Otherwise the first reported completion determines the selection. Join requests sibling cancellation after
 a selected failure or cancellation. Its first selected nominal failure commits
 the outward failure. Child cancellation keeps selection open for a nominal
 failure; without one, the closed group completes as cancelled.
@@ -126,9 +121,9 @@ Result assembly follows ordinary value-transfer requirements.
 `async let child = operation;` queues the operation's initial execution at the
 same-thread loop tail and gives the current lexical scope responsibility for its
 lifetime. A child cannot be copied or transferred. It may be awaited once. Every normal
-path out of its owning scope must observe it, close it, or use `cancel child;`.
+path out of its owning scope must observe it, close it, or use `cancel(child);`.
 
-`cancel child;` makes an idempotent cancellation request and returns immediately.
+`cancel(child);` makes an idempotent cancellation request and returns immediately.
 It does not release retained backing. Scope closure waits until its children have
 finished before destroying their backing or completing the parent. On failure or
 cancelled exits, closure requests cancellation automatically. Return and other
@@ -137,39 +132,39 @@ such an operand remains invalid. A callee has its own child scope and does not
 wait for siblings started by its caller, even though direct awaits share the
 same logical cancellation task.
 
-`cancel` is a reserved keyword. Its statement accepts a named lexical child:
+Import `cancel` from `std::async` and pass the child name. A cold operation has no running child to cancel.
 
-```carven
-async let child = next(8);
-cancel child;
+```carven run
+import std::async using { cancel, yield_once }
+
+async fn main() {
+    async let child = yield_once();
+    cancel(child);
+}
 ```
-
-It cannot be used as a callable, shadowed by a bare source name, or applied to a
-cold operation. Parenthesized operands and arbitrary expressions are not admitted.
 
 Import the following callables from `std::async`:
 
-| Operation | Behavior |
-| --- | --- |
-| `cancel_requested()` | Read the current task's request; false outside async execution |
-| `cancel_point()` | Cold void operation accepting a pending request as cancelled completion |
-| `yield_once()` | Cold void operation that queues the current task continuation at the FIFO tail when executed |
+| Operation                              | Behavior                                                                                                            |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `cancel_requested() -> bool`           | Read the current task's request; false outside async execution                                                      |
+| `cancel_point() -> Operation<void>`    | Cold void operation accepting a pending request as cancelled completion                                             |
+| `yield_once() -> Operation<void>`      | Cold void operation that queues the current task continuation at the FIFO tail when executed                        |
+| `checkpoint() -> Operation<void>`      | Cold void operation that accepts cancellation, yields once, then accepts cancellation requested during the yield    |
 | `await wait_ready(first, second, ...)` | Wait for a child's terminal completion; return its input position and committed cancellation bit as `(usize, bool)` |
-| `await close(child)` | Request cancellation, wait for completion, discard its outcome, and release its active backing loan |
+| `await close(child)`                   | Request cancellation, wait for completion, discard its outcome, and release its active backing loan                 |
 
-Async builtin names follow ordinary lookup. Local bindings, module declarations,
-and module bindings determine the selected entity. Explicit native selections
-retain their conflict rules with explicit Carven imports. Opened C++
-namespaces provide fallback for names not otherwise resolved. The selected
-declaration determines the call contract in both synchronous and async bodies.
-Each async builtin requires a direct call; taking one as a callable value,
-capturing it, or passing it as a function argument is rejected.
+These helpers have no declared failures. Each async builtin requires a direct call; taking one as a callable value, capturing it, or passing it as a function argument is rejected. Names follow ordinary lookup and [native import conflict rules](../interop/README.md) in both synchronous and async bodies.
 
-Constructing a cold yield or cancellation checkpoint does not execute it. The
-checkpoint reads the request when started or awaited. Yield does not implicitly
-accept cancellation. A synchronous helper called by an async body observes that
+Constructing a cold operation does not execute it. `cancel_point` reads the
+request when started or awaited. `yield_once` does not implicitly accept cancellation. A synchronous helper called by an async body observes that
 body's cancellation context. Cancellation is cooperative: a child that never
 reaches an accepting operation can delay scope closure.
+
+Use `await checkpoint()` in a cooperative CPU loop to let other tasks run and
+respond to cancellation. It accepts an already pending request before yielding
+and a request made while yielded before the caller continues. Constructing or
+discarding the cold operation performs neither cancellation acceptance nor scheduling.
 
 ## Terminal waiting and explicit closure
 
@@ -177,18 +172,27 @@ reaches an accepting operation can delay scope closure.
 children belonging to the current activation. They cannot be stored as operations or callable
 values. Candidates may have different result types and declared failure sets.
 
-```carven
-import std::async using { wait_ready, close }
+```carven run
+import std::async using { close, wait_ready, yield_once }
 
-async let first = next(4);
-async let second = next(8);
-let (index, cancelled) = await wait_ready(first, second);
-if index == 0 {
-    await close(second);
-    if cancelled { await close(first); } else { println(await first); }
-} else {
-    await close(first);
-    if cancelled { await close(second); } else { println(await second); }
+async fn next(value: i32) -> i32 {
+    await yield_once();
+    return value + 1;
+}
+
+async fn main() {
+    async let first = next(4);
+    async let second = next(8);
+
+    let (index, cancelled) = await wait_ready(first, second);
+
+    if index == 0 {
+        await close(second);
+        if cancelled { await close(first); } else { println(await first); }
+    } else {
+        await close(first);
+        if cancelled { await close(second); } else { println(await second); }
+    }
 }
 ```
 
@@ -208,19 +212,17 @@ the child is consumed and its active loan closes. Closing an already consumed
 child is a no-op, including after conditional observation. A cold operation is
 not a valid operand.
 
-Neither operation accepts parent cancellation. A pending request remains visible;
-closing continues until completion and provider quiescence. Neither suppresses
+Neither operation stops because its parent receives a cancellation request. The request remains visible. Closure waits for completion and for native callbacks to stop accessing the operation's state. Neither suppresses
 traps, execution limits, or native protocol violations. Noncooperative children
 can delay either operation indefinitely. Static execution follows these same
 selection and closure rules.
 
 ## Retained access and admission
 
-Cold operations and active children retain the backing needed by their inputs.
+An operation can use its inputs after construction. Cold operations and active children therefore keep borrowing the input storage they need.
 Write access remains nonexclusive and mutation of admitted value slots may continue; taking or
 reconstructing retained owner storage is rejected until its loan closes. A
-cancellation request alone does not close that loan. Observation closes the active
-loan while the lexical scope retains responsibility for the child state.
+cancellation request alone does not close that loan. Receiving the completed result releases the child's active borrowing constraints. Its scope still manages the child state.
 
 Async inputs admit scalar, SIMD vector, mask, and unit values by Read or Write,
 recursively pure Carven aggregate/enum Read, owning Take values without external
@@ -292,8 +294,7 @@ cannot use await; static roots, `const` blocks, `const test`, and
 `const async test` bodies can.
 Operations are execution-local values and cannot be frozen as constants.
 
-Static execution admits marked source callees, lexical children, and the async
-intrinsics. Child startup and explicit yield use a FIFO queue; a direct await
+During compile-time execution, source calls must target const functions. Lexical children and async builtins use the same execution rules. Child startup and explicit yield use a FIFO queue; a direct await
 remains in the current task. Cancellation is requested separately from acceptance
 at a checkpoint. Children close before their borrowed local backing is released,
 using the same source rules as runtime execution.
@@ -303,77 +304,8 @@ input, clocks, and waits use the compiler host and the ordinary cold-operation,
 cancellation, and failure contracts. Native C++ provider bodies remain outside semantic
 execution capability. Runtime calls to the same source definition use C++ coroutines.
 
-## Native header operations
+## Host operations
 
-An ordinary header call can initialize an explicitly typed `Operation<T, throw Error>`.
-The annotation supplies the source completion contract; C++ checks that the native
-return type matches its `AsyncOperation<T, Error>` representation. Construct the
-operation directly from the call. Creation evaluates the arguments and calls the
-native factory; `await` starts its cold body. The operation cannot be copied.
+An async function creates a cold operation at each call. Its inputs must stay valid until completion or closure. During interpreted or static execution, a host binding must supply each native operation that runs. Registering the name of a C++ function in a header is insufficient to execute it.
 
-```carven
-let pending: Operation<i32> = ::carven::standard::io::write_output(&&bytes);
-let code = await pending;
-```
-
-Inputs follow the ordinary async ownership rules. Native implementations retain
-or own their required arguments until completion. Interpreted execution retains
-typed call storage and drives the existing native operation without encoding it
-as an ordinary native value. Cancellation closes started work before releasing
-its storage. Interpreted native operations currently drive self-registering waits;
-operations requiring a host-supplied external event source use an explicit host
-contract. The host retains its resources through completion and child closure.
-
-## Native providers and hosts
-
-`import(cpp) async fn` declares a native function that returns a cold
-`carven::runtime::execution::AsyncOperation<Result, Failures...>`. Its source result and
-failure declarations describe completion, not operation construction. Native
-imports undergo the same async signature checks even without a source body.
-`export(cpp) async fn` exposes a source async function through its module's existing
-C++ API header with the same cold AsyncOperation representation.
-
-A native host owns its event source and provider resources, passes an explicit
-context to the exported root, and calls `drive_root(operation, &source)`. Context
-Read is a const-reference borrow. The native caller keeps its holder and hidden
-resources alive until the cold owner is dropped or execution and child closure
-finish. Source loans check the holder; they do not prove native fd, buffer, or
-callback lifetimes. The provider maps events to Completion, releases external
-reachability, and queues the existing continuation before source execution resumes.
-Requesting cancellation does not establish callback quiescence: provider-reachable
-state remains alive until no pending or executing callback can access it.
-Native provider awaiters use `ResumeContinuation` from the execution core,
-`carven/runtime/execution/execution.hpp`.
-They bind the suspended coroutine, query its cancellation request, and enqueue
-resumption through the supplied driver after committing completion. The provider
-keeps the continuation alive through dispatch and performs event delivery on the
-driver thread. The host source derives from `EventSource` and implements
-`poll(Driver&) noexcept` and
-`wait(std::optional<std::int64_t> deadline) noexcept -> bool`. Polling commits
-ready completions and queues their continuations. Waiting returns false when
-there are no pending native requests; otherwise it waits for readiness or the
-supplied steady-clock nanosecond deadline and returns true. These methods run
-on the driver thread and do not resume source code directly.
-
-The driver services registered event sources and builtin timers through one
-polling and waiting loop. A single source waits directly until readiness or the
-nearest timer. With multiple independent sources, waits are capped at ten
-milliseconds so each source can be polled. Standard input registers its source
-while reads are pending. `drive_root` borrows the host source through root and
-child closure, then detaches it. Providers using `Driver::attach` and `detach`
-keep their source alive throughout that registration. Several roots may borrow
-one driver and the same event source; each attachment has a matching detach,
-and the source remains registered until its last borrower finishes. The driver
-outlives its borrowing roots. Advancing a root resumes only that root and its
-children, preserving the host's current invocation context. Native requests use
-`TaskContext::request_cancel()` on the driver thread so parked timer cancellation
-is notified.
-
-Successful `char` values received by await are checked as Unicode scalar values,
-including discarded awaits and direct completion returns. Failure and cancelled
-completion transfer before that value check. Destroying an unstarted cold owner
-does not receive a result.
-
-Composition checks each selected successful `char` input before retaining it in
-a product or committing a result. This also applies to discarded products and
-joins whose later inputs fail. Native C++ types keep their declared native contract.
+Use the [standard library](../standard/async.md) for deadlines, channels and I/O and [C++ interop](../interop/README.md) for host responsibilities.

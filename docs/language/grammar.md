@@ -1,26 +1,14 @@
-# Grammar
+# Grammar and precedence
 
-This document defines source encoding, tokens, productions, precedence, and
-syntactic disambiguation.
+[Documentation](../README.md) · [Contents](README.md) · [中文](../zh/language/grammar.md)
 
-## Contents
-
-- [1. Notation](#1-notation)
-- [2. Lexical Grammar](#2-lexical-grammar)
-- [3. Source Modules and Items](#3-source-modules-and-items)
-- [4. Types](#4-types)
-- [5. Statements and Blocks](#5-statements-and-blocks)
-- [6. Branch Blocks](#6-branch-blocks)
-- [7. Expressions](#7-expressions)
-- [8. Conditional Forms](#8-conditional-forms)
-- [9. Try and Match Forms](#9-try-and-match-forms)
-- [10. Syntactic Disambiguation](#10-syntactic-disambiguation)
+Use this appendix when you need the exact token order or want to resolve a parsing question. For ordinary programming examples, follow the topic pages linked from the [reference index](README.md). The grammar describes syntax; type, ownership, and failure rules decide which parsed programs are valid.
 
 ## 1. Notation
 
 Productions use an ISO-style extended Backus-Naur form.
 
-```ebnf
+```text
 production = term, term;
 choice     = first | second;
 optional   = [ element ];
@@ -54,7 +42,7 @@ C++ payload bytes are preserved without tokenizing their contents. The identifie
 alphabet is ASCII-only. Unicode source characters may occur in comments, string
 literals, C++ header names, and C++ source fragments, but not in identifiers.
 
-```ebnf
+```text
 line-terminator = U+000A | U+000D, [ U+000A ];
 horizontal-space = U+0020 | U+0009;
 whitespace = horizontal-space | line-terminator;
@@ -68,7 +56,7 @@ opaque C++ source fragment because Carven does not tokenize its payload.
 
 ### 2.2 Identifiers and Keywords
 
-```ebnf
+```text
 ASCII_LETTER = "A" | ... | "Z" | "a" | ... | "z";
 DIGIT        = "0" | ... | "9";
 
@@ -79,8 +67,8 @@ IDENTIFIER = ( ASCII_LETTER | "_" ),
 The following spellings are reserved keywords and are not emitted as
 `IDENTIFIER` tokens:
 
-```ebnf
-reserved-keyword = "as" | "async" | "await" | "break" | "cancel" | "catch"
+```text
+reserved-keyword = "as" | "async" | "await" | "break" | "catch"
                  | "class" | "const" | "continue" | "else" | "enum" | "export"
                  | "false" | "fn" | "for" | "if" | "import" | "in" | "is"
                  | "let" | "match" | "nullptr" | "private" | "rethrow"
@@ -102,18 +90,18 @@ keyword token whose spelling matches the identifier alphabet. Accepting a keywor
 in one name position does not change its token kind or make it a bare identifier.
 There is no escaped-identifier syntax.
 
-| Class | Recognition layer | Grammar role and legal positions | Reservation scope | Shadowing |
-| --- | --- | --- | --- | --- |
-| Reserved keywords, including `async`, `await`, `cancel`, and `fn` | Lexical token classification | Their language productions; also identifier-shaped name positions below | Bare declaration, binding, and expression names cannot use these tokens | Cannot be shadowed as bare names |
-| `self` and `cpp` | Identifier token; contextual syntax or semantic checks | `self` is an untyped first class-operation receiver; `cpp` selects the native declaration form | Only those positions have special meaning | Ordinary names elsewhere |
-| `ptr` | Identifier token; structural type parsing | `ptr<T>` and `ptr<&T>` | Module declarations, type parameters, and import local names are reserved | Runtime bindings do not change structural type syntax |
-| Provided type names, including `String`, `i32`, `Vector`, `Range`, and `Operation` | Identifier token; shared binding selection | Named types, construction, and associated operations | No additional reservation | Type parameters and module bindings may shadow them; runtime locals shadow only expression uses |
-| Provided callables, including `print`, `assert`, `addressof`, and `when_all` | Identifier token; ordinary name lookup | Ordinary expression and call productions | No lexical or module-name reservation | Local bindings, module declarations, and imports may shadow them |
-| Literal prefixes `c`, `r`, and `f` | Lexical recognition of an adjacent literal introducer | C strings, raw strings, and interpolated strings under their literal productions | Bare `c`, `r`, and `f` remain identifiers | Ordinary names may use them; bindings do not alter adjacent prefix recognition |
-| `#[cpp]` | Exact lexical source-fragment introducer | One complete `CPP_SOURCE_FRAGMENT` token at module scope | Bare `cpp` remains an identifier; no general attribute-name grammar | Name lookup does not participate in fragment recognition |
-| Module path components | Identifier-shaped tokens; module-reference parsing | Module and craft path components; `std::` selects the standard-library domain | Paths do not reserve bare names | Path selection follows module resolution |
-| Qualified and member name components | Identifier-shaped tokens; name-position parsing | After expression `.`, `::`, or `->`; after type or pattern `::`; global C++ path roots; native header selections | Keywords are accepted only in these positions | Carven or C++ lookup determines the selected declaration |
-| Tuple positions | Number token with syntax-checked decimal spelling | After expression `.` or `->`; zero-based positional fields | Not names and not subject to name lookup | Semantic analysis requires a tuple and an existing slot |
+| Class                                                                              | Recognition layer                                      | Grammar role and legal positions                                                                                 | Reservation scope                                                         | Shadowing                                                                                       |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| Reserved keywords, including `async`, `await`, and `fn`                  | Lexical token classification                           | Their language productions; also identifier-shaped name positions below                                          | Bare declaration, binding, and expression names cannot use these tokens   | Cannot be shadowed as bare names                                                                |
+| `self` and `cpp`                                                                   | Identifier token; contextual syntax or semantic checks | `self` is an untyped first class-operation receiver; `cpp` selects the native declaration form                   | Only those positions have special meaning                                 | Ordinary names elsewhere                                                                        |
+| `ptr`                                                                              | Identifier token; structural type parsing              | `ptr<T>` and `ptr<&T>`                                                                                           | Module declarations, type parameters, and import local names are reserved | Runtime bindings do not change structural type syntax                                           |
+| Provided type names, including `String`, `i32`, `Vector`, `Range`, and `Operation` | Identifier token; shared binding selection             | Named types, construction, and associated operations                                                             | No additional reservation                                                 | Type parameters and module bindings may shadow them; runtime locals shadow only expression uses |
+| Provided callables, including `print`, `assert`, `addressof`, and `when_all`       | Identifier token; ordinary name lookup                 | Ordinary expression and call productions                                                                         | No lexical or module-name reservation                                     | Local bindings, module declarations, and imports may shadow them                                |
+| Literal prefixes `c`, `r`, and `f`                                                 | Lexical recognition of an adjacent literal introducer  | C strings, raw strings, and interpolated strings under their literal productions                                 | Bare `c`, `r`, and `f` remain identifiers                                 | Ordinary names may use them; bindings do not alter adjacent prefix recognition                  |
+| `#[cpp]`                                                                           | Exact lexical source-fragment introducer               | One complete `CPP_SOURCE_FRAGMENT` token at module scope                                                         | Bare `cpp` remains an identifier; no general attribute-name grammar       | Name lookup does not participate in fragment recognition                                        |
+| Module path components                                                             | Identifier-shaped tokens; module-reference parsing     | Module and craft path components; `std::` selects the standard-library domain                                    | Paths do not reserve bare names                                           | Path selection follows module resolution                                                        |
+| Qualified and member name components                                               | Identifier-shaped tokens; name-position parsing        | After expression `.`, `::`, or `->`; after type or pattern `::`; global C++ path roots; native header selections | Keywords are accepted only in these positions                             | Carven or C++ lookup determines the selected declaration                                        |
+| Tuple positions                                                                    | Number token with syntax-checked decimal spelling      | After expression `.` or `->`; zero-based positional fields                                                       | Not names and not subject to name lookup                                  | Semantic analysis requires a tuple and an existing slot                                         |
 
 Source declaration names, unqualified expression names, and source-module `using`
 selections require `IDENTIFIER`. A global C++ path or a qualified/member name may
@@ -129,7 +117,7 @@ one literal. C strings admit neither raw forms nor implicit concatenation.
 
 ### 2.3 Numeric Literals
 
-```ebnf
+```text
 HEX_DIGIT    = DIGIT | "a" | ... | "f" | "A" | ... | "F";
 BINARY_DIGIT = "0" | "1";
 OCTAL_DIGIT  = "0" | ... | "7";
@@ -188,7 +176,7 @@ requires an ordinary import.
 
 ### 2.4 Character and String Literals
 
-```ebnf
+```text
 simple-escape = "\\'" | "\\\"" | "\\\\" | "\\n" | "\\t"
               | "\\r" | "\\0";
 
@@ -232,7 +220,7 @@ normalization.
 Interpolated strings are expressions with an adjacent `f"` prefix. A standalone
 `f` remains an identifier. Their text uses the same escapes and UTF-8 rules:
 
-```ebnf
+```text
 interpolated-string = 'f"', { interpolation-text | interpolation-hole }, '"'
                     | 'f"""', multiline-interpolation-body, '"""';
 interpolation-hole = "{", expression, [ ":", format-specification ], "}";
@@ -258,7 +246,7 @@ concatenated by the Carven grammar.
 
 ### 2.5 C++ Header Names
 
-```ebnf
+```text
 CPP_ANGLE_HEADER_NAME = "<", cpp-angle-header-content, ">";
 CPP_QUOTE_HEADER_NAME = "\"", cpp-quote-header-content, "\"";
 cpp-angle-header-content = cpp-angle-header-character,
@@ -277,7 +265,7 @@ No Carven escape decoding or interpolation occurs. Outside that lexical context,
 
 ### 2.6 C++ Source Fragments
 
-```ebnf
+```text
 cpp-fence = "-", "-", "-", { "-" };
 
 CPP_SOURCE_FRAGMENT = "#[cpp]",
@@ -313,14 +301,14 @@ Lexical analysis uses maximal munch. The punctuator set is:
 + - * / % ! ? = < > & | ^ ~
 += -= *= /= %= != == <= >= ++ --
 && || << >> &= |= ^= <<= >>=
--> => ::
+-> => :: |>
 ```
 
 ## 3. Source Modules and Items
 
 The source-module grammar describes the order and shape of source items.
 
-```ebnf
+```text
 source-module = { import-declaration },
               { top-level-item };
 
@@ -333,7 +321,7 @@ top-level-item = module-item
 
 (* A top-level const binding is a module constant declaration;
    const test introduces a test, const { a const block,
-   const if a conditional, and const for a loop. *)
+   const if a conditional, const match a match, and const for a loop. *)
 module-item = [ visibility-modifier ], module-declaration;
 
 visibility-modifier = "private" | "export";
@@ -350,7 +338,7 @@ cpp-import-function-declaration = [ visibility-modifier ],
 
 cpp-function-target = "::", cpp-name;
 
-cpp-export-function-definition = "export", "(", "cpp", ")",
+cpp-export-function-definition = [ "private" ], "export", "(", "cpp", ")",
                                  function-head, function-body;
 
 module-constant-declaration = "const", declaration-name,
@@ -370,7 +358,7 @@ during semantic analysis. Namespace blocks are unsupported.
 
 ### 3.1 Imports
 
-```ebnf
+```text
 import-declaration = module-import-declaration
                    | cpp-header-import-declaration;
 
@@ -417,7 +405,7 @@ List imports end with `}` and reject a following semicolon. Non-list imports
 require a terminating semicolon. These rules apply to source modules and C++
 headers; line breaks do not terminate imports.
 
-Accepted shapes include:
+For a batch supplying the named modules and native headers, imports have these forms:
 
 ```carven
 import math using answer;
@@ -433,7 +421,7 @@ an ordinary identifier.
 
 ### 3.2 Enumerations
 
-```ebnf
+```text
 enum-declaration = "enum", IDENTIFIER, [ type-parameter-clause ],
                    [ ":", type ],
                    "{", enum-case-list, "}";
@@ -452,26 +440,22 @@ valid.
 
 ### 3.3 Structures
 
-```ebnf
+```text
 struct-declaration = "struct", IDENTIFIER, [ type-parameter-clause ],
-                     "{", [ struct-field-list ], "}";
-
-struct-field-list = struct-field,
-                    { ",", struct-field },
-                    [ "," ];
+                     "{", { const-block | struct-field, "," }, [ struct-field ], "}";
 
 struct-field = IDENTIFIER, ":", type;
 ```
 
 The declaration has no trailing semicolon in Carven syntax. Struct bodies
-contain fields only.
+admit fields and static blocks.
 
 ### 3.4 Classes and functions
 
-```ebnf
+```text
 class-declaration = "class", IDENTIFIER, [ type-parameter-clause ],
-                    "{", { class-member }, "}";
-class-member = struct-field, ","
+                    "{", { class-member }, [ struct-field ], "}";
+class-member = const-block | struct-field, ","
              | [ "private" ], class-operation;
 class-operation = [ function-modifier ], "fn", IDENTIFIER, [ type-parameter-clause ],
                   "(", [ class-parameter-list ], ")",
@@ -486,14 +470,14 @@ parameter is untyped `self`, `&self`, or `&&self`. This fixed spelling is
 contextual, not a globally reserved keyword. Without that receiver, a class
 function is an associated operation; no `static` keyword is needed. Other
 parameters require ordinary type annotations. Class fields and operations
-may be interleaved. Class forms, nested declarations, and C++ boundary
+may be interleaved. Class patterns, nested declarations, and C++ boundary
 operations are not admitted within class bodies.
 Associated operations may use `async fn`; async operations with an instance
 receiver are rejected.
 
 #### Functions
 
-```ebnf
+```text
 function-definition = function-head, function-body;
 
 function-body = ordinary-block | "=>", expression, ";";
@@ -526,10 +510,8 @@ head, an optional `= ::qualified::target` binding, and `;`;
 prefix `import(cpp)`; `export(cpp)` and `import(cpp)` cannot be combined.
 `export(cpp)` retains bare Carven visibility; its `export` token belongs to the
 C++ interface form, not the ordinary visibility modifier.
-An exported declaration selects one public boundary. `export(cpp)` cannot take
-an ordinary visibility prefix or a list of destinations; `fn` has no native
-interface annotation. `export` and `export(cpp)` are separate declaration forms,
-not modifiers to stack on one declaration.
+`private export(cpp)` retains module-private Carven visibility. `export`
+and `export(cpp)` cannot be stacked.
 Both `const async fn` and `async const fn` apply the same two modifiers.
 `async` introduces a function declaration, a test declaration, or an `async let` binding.
 
@@ -549,12 +531,12 @@ Named functions and class operations support checked parameterized bodies.
 Class operations inherit their owner's parameters and may declare additional
 parameters with the same clause.
 
-```ebnf
+```text
 type-parameter-clause = "<", generic-parameter,
                         { ",", generic-parameter }, [ "," ], ">";
-generic-parameter = [ "throw" ], IDENTIFIER,
-                    [ ":", capability-bound, { "+", capability-bound } ];
-capability-bound = qualified-name;
+generic-parameter = "throw", IDENTIFIER
+                  | IDENTIFIER, [ ":", predicate, { "+", predicate } ];
+predicate = qualified-name;
 ```
 
 A plain identifier declares a type parameter; `throw E` declares a failure-set
@@ -571,7 +553,7 @@ scope. `private` and `export` may prefix the declaration through the common
 
 ### 3.6 Tests
 
-```ebnf
+```text
 test-declaration = [ function-modifier ], "test", [ STRING_LITERAL ], test-block;
 
 test-block = "{", { statement }, "}";
@@ -581,7 +563,7 @@ A test declaration is a top-level item and cannot follow `export`. It has no
 parameter or result syntax. A name is optional; explicit names must be unique
 within their module. Anonymous tests are identified by source location in reports.
 `async test` admits await and lexical children. `const test` and `const async test`
-execute during analysis; both admit static asynchronous operations. Combined
+run when selected for test compilation. Both admit static asynchronous operations. Combined
 modifiers accept either order, with `const async test` as the canonical spelling.
 
 `check`, `require`, `fail`, and the printing names are ordinary identifiers.
@@ -590,8 +572,8 @@ Name resolution and argument constraints are semantic rules.
 
 ## 4. Types
 
-```ebnf
-type = named-type | array-type | slice-type | tuple-type
+```text
+type = projected-type | named-type | array-type | slice-type | tuple-type
      | grouped-type | function-type | pointer-type;
 
 grouped-type = "(", type, ")";
@@ -605,6 +587,8 @@ type-list-element = type;
 pointer-type = "ptr", "<", [ "&" ], type, ">";
 
 named-type = qualified-type-name, [ type-arguments ];
+projected-type = IDENTIFIER, "<", type, ">", "(", expression,
+                 [ ",", expression ], ")";
 
 type-arguments = "<", generic-argument,
                  { ",", generic-argument }, [ "," ], ">";
@@ -635,7 +619,7 @@ function-type-parameter = [ access-marker ], type;
 `String` is an `IDENTIFIER`. Its factories, dot methods, and `.bytes`/`.chars`
 projections use ordinary member and call syntax.
 
-Unqualified `Range<T>` in type position denotes an integer interval value; `T`
+The standard `Range<T>` type denotes an integer interval value; `T`
 must be a builtin integer type. Half-open and closed intervals have this type.
 
 Unqualified `ptr` in type position constructs a pointer type. Its optional inner
@@ -645,7 +629,7 @@ abbreviates `(*p).member`. Neither spelling adds an address-of operation.
 
 A named type can carry a nonempty generic argument list after its qualified name.
 Arguments use their declared kind: an ordinary type or a `throw` failure clause.
-A Tuple such as `(i32, bool)` is one type argument.
+A tuple such as `(i32, bool)` is one type argument.
 Nested lists may close with `>>`; token splitting applies only during type
 parsing and leaves expression shift operators unchanged.
 
@@ -657,7 +641,7 @@ There is no type-alias declaration or general reference-type syntax.
 
 ### 5.1 Ordinary Blocks
 
-```ebnf
+```text
 ordinary-block = "{", { statement }, "}";
 ```
 
@@ -666,7 +650,7 @@ expression. An empty ordinary block is valid.
 
 ### 5.2 Statement Categories
 
-```ebnf
+```text
 statement = simple-statement
           | const-block
           | while-statement
@@ -679,7 +663,6 @@ simple-statement = variable-declaration
                  | rethrow-statement
                  | break-statement
                  | continue-statement
-                 | cancel-statement
                  | assignment-statement
                  | update-statement
                  | expression-statement;
@@ -705,7 +688,7 @@ take a trailing semicolon.
 
 ### 5.3 Assignment and Update Forms
 
-```ebnf
+```text
 assignment-form = expression, assignment-operator, expression;
 
 assignment-operator = "=" | "+=" | "-=" | "*=" | "/=" | "%="
@@ -722,7 +705,7 @@ analysis determines whether the parsed target is mutable and assignable.
 
 ### 5.4 Variable Declarations
 
-```ebnf
+```text
 variable-declaration = variable-declaration-head, ";";
 
 variable-declaration-head = binding-kind, binding-target,
@@ -753,7 +736,7 @@ targets. `async let` requires one named target.
 
 ### 5.5 Control Transfer
 
-```ebnf
+```text
 return-statement = "return", [ expression ], ";";
 
 throw-statement = "throw", expression, ";";
@@ -764,17 +747,17 @@ break-statement = "break", ";";
 
 continue-statement = "continue", ";";
 
-cancel-statement = "cancel", IDENTIFIER, ";";
+
 ```
 
 The grammar does not decide whether a control-transfer form is valid at its
-location. A cancel statement names one lexical child; analysis validates its
+location. A call to the imported `cancel` names one lexical child. Analysis validates its
 identity and owning scope. It requests cancellation without transferring control.
 Its operand is a bare identifier, not a general expression.
 
 ### 5.6 While Statements
 
-```ebnf
+```text
 while-statement = "while", [ expression ], ordinary-block;
 ```
 
@@ -782,7 +765,7 @@ The loop body is always braced. `while { ... }` has no condition.
 
 ### 5.7 For Statements
 
-```ebnf
+```text
 for-statement = "const", "for", range-for-header, ordinary-block
               | "for", for-header, ordinary-block;
 
@@ -822,7 +805,7 @@ permitted only in range patterns. Step and implicit-reverse forms are not suppor
 Braced `if-statement` branches, `if-form` result branches, protected `try-form`
 bodies, and braced match or catch arms use `branch-block`.
 
-```ebnf
+```text
 branch-block = "{", { statement }, [ branch-result ], "}";
 
 branch-result = expression;
@@ -832,14 +815,24 @@ A branch block is a structural component of `if-statement`, `if-form`,
 `match-form`, or `try-form`; it is not a general expression and cannot appear
 independently.
 
+A trailing unparenthesized `if-form`, `match-form`, or `try-form` without a
+terminating semicolon inherits the containing branch’s statement or value role.
+An inherited `if-form` has braces on every branch; an `if-statement` with any
+arrow branch retains its statement role. A semicolon ends an expression
+statement, and parentheses retain an explicitly grouped expression.
+
 ## 7. Expressions
+
+<span id="precedence"></span>
 
 ### 7.1 Precedence and Associativity
 
 The expression grammar is ordered from the loosest binding form to the tightest.
 
-```ebnf
-expression = access-expression | range-expression;
+```text
+expression = access-expression | pipeline-expression;
+pipeline-expression = range-expression, { "|>", pipeline-call, [ "?" ] };
+pipeline-call = qualified-name, [ type-arguments ], "(", [ argument-list ], ")";
 
 range-expression = logical-or-expression,
                    [ ( ".." | "..=" ), logical-or-expression ];
@@ -890,7 +883,7 @@ or alternative productions.
 
 ### 7.2 Prefix Expressions
 
-```ebnf
+```text
 prefix-expression = prefix-operator, prefix-expression
                   | await-expression
                   | postfix-expression;
@@ -917,7 +910,7 @@ belong to its operand.
 
 ### 7.3 Postfix Expressions
 
-```ebnf
+```text
 postfix-expression = primary-expression, { postfix-operation };
 
 postfix-operation = call-operation
@@ -958,7 +951,7 @@ select a case, as in `Maybe<i32>::Some(1)`.
 
 ### 7.4 Primary Expressions
 
-```ebnf
+```text
 primary-expression = interpolated-string
                    | literal
                    | construction-expression
@@ -971,7 +964,10 @@ primary-expression = interpolated-string
                    | lambda-expression
                    | if-form
                    | match-form
+                   | const-expansion
                    | try-form;
+
+const-expansion = "const", "for", range-for-header, "=>", expression;
 
 literal = NUMBER_LITERAL | STRING_LITERAL | C_STRING_LITERAL | CHAR_LITERAL
         | "true" | "false" | "nullptr";
@@ -990,7 +986,7 @@ tuple-expression = "(", ")"
 
 construction-expression = construction-type,
                           "{", [ construction-initializer-list ], "}"
-                        | "{", [ field-initializer-list ], "}";
+                        | "{", [ construction-initializer-list ], "}";
 
 construction-type = named-type | function-type;
 
@@ -1005,7 +1001,7 @@ field-initializer-list = "..."
                        | field-initializer, { ",", field-initializer },
                          [ "," | ",", "..." ];
 
-field-initializer = IDENTIFIER, ":", expression;
+field-initializer = IDENTIFIER, [ ":", expression ];
 
 array-expression = "[", [ array-element-list ], "]"
                  | "[", expression, ";", expression, "]";
@@ -1045,15 +1041,16 @@ information is sufficient.
 
 ## 8. Conditional Forms
 
-```ebnf
-if-statement = [ "const" ], "if", expression, if-statement-body,
-               { "else", "if", expression, if-statement-body },
+```text
+if-statement = [ "const" ], "if", condition, if-statement-body,
+               { "else", "if", condition, if-statement-body },
                [ "else", if-statement-body ];
 
 if-statement-body = branch-block | "=>", simple-statement;
 
-if-form = [ "const" ], "if", expression, branch-block,
-          { "else", "if", expression, branch-block },
+condition = expression, [ "is", type ];
+if-form = [ "const" ], "if", condition, branch-block,
+          { "else", "if", condition, branch-block },
           [ "else", branch-block ];
 ```
 
@@ -1072,7 +1069,7 @@ not repeat it.
 
 A `try` form uses the following typed catch shell:
 
-```ebnf
+```text
 try-form = "try", branch-block, "catch", "{", [ catch-arm-list ], "}";
 catch-arm-list = catch-arm, { ",", catch-arm }, [ "," ];
 catch-arm = catch-pattern, [ "if", expression ], "=>", match-arm-body;
@@ -1082,8 +1079,8 @@ catch-atom = "_" | named-type, "(", pattern, ")";
 
 ### 9.1 Match Form and Patterns
 
-```ebnf
-match-form = "match", expression,
+```text
+match-form = [ "const" ], "match", expression,
              "{", [ match-arm-list ], "}";
 
 match-arm-list = match-arm, { ",", match-arm }, [ "," ];
@@ -1101,11 +1098,23 @@ atomic-pattern = wildcard-pattern
                | constraint-pattern
                | case-pattern
                | tuple-pattern
+               | struct-pattern
+               | array-pattern
                | "(", pattern, ")"
                | range-pattern;
 
 tuple-pattern = "(", ")"
               | "(", pattern, ",", [ pattern, { ",", pattern }, [ "," ] ], ")";
+
+struct-pattern = [ qualified-name ], "{", [ struct-pattern-fields ], "}";
+
+struct-pattern-fields = "...", [ "," ]
+                      | struct-pattern-field, { ",", struct-pattern-field },
+                        [ ",", "..." ], [ "," ];
+
+struct-pattern-field = IDENTIFIER, [ ":", pattern ] | "&", IDENTIFIER;
+
+array-pattern = "[", [ pattern-list ], "]";
 
 range-pattern = shift-expression, "..", [ shift-expression ]
               | "..", shift-expression
@@ -1138,9 +1147,15 @@ are expressions; parentheses permit the full expression grammar. An unparenthesi
 A bare identifier introduces a binding; it does not match membership in a
 stored range.
 
+Struct patterns select named fields. A field without `:` introduces a binding
+with the field's name; `&field` introduces a Write binding. The trailing `...`
+permits omitted fields and must be the final entry. The optional qualifier names
+the subject's struct declaration. Array patterns require the fixed array's exact
+element count; they do not admit rest patterns.
+
 ### 9.2 Match Arm Bodies
 
-```ebnf
+```text
 match-arm-body = match-expression-arm
                | control-transfer-form
                | branch-block;
@@ -1191,8 +1206,9 @@ creates an empty element. A comma not owned by such a production is invalid.
 
 ### 10.4 Patterns
 
-The keyword `is` always starts a constraint pattern. A bare identifier is parsed
-as `binding-pattern` without consulting a symbol table. Enum case-pattern syntax
+The keyword `is` always starts a constraint pattern. An identifier followed by
+`{` starts a struct pattern; otherwise a bare identifier is parsed as
+`binding-pattern` without consulting a symbol table. Enum case-pattern syntax
 uses `.Case` or `Owner::Case`, optionally followed by a parenthesized pattern
 list; semantic analysis validates the selected case and its payload arity. The
 `|` tokens between
@@ -1202,9 +1218,8 @@ expression grammar outside a pattern.
 ### 10.5 Construction and Calls
 
 `T { ... }` supplies an explicit construction type. `{ ... }` omits the type
-and accepts only named fields, a trailing `...` default marker, or an empty
-initializer; semantic analysis requires
-a known expected type. In match and catch arm bodies, a leading `{` followed by
+and needs a known expected type. It accepts positional fields, named fields
+with an optional trailing `...`, or an empty initializer. In match and catch arm bodies, a leading `{` followed by
 `IDENTIFIER :` or `...` begins a construction expression. Other leading braces begin a
 branch block, so an empty `{}` remains an empty block. Use `({})` for an empty
 construction arm. Required function and control-flow bodies remain blocks.
@@ -1223,3 +1238,7 @@ expression `ready` and an empty body, while `while (Flag {}) {}` and
 their conditions; semantic validity is separate. The same boundary rule
 applies to `if` and `match` headers, the container iterable and each bound in a
 range-for source, and the final step position of a C-style `for` header.
+
+## Static type syntax
+
+In a projected type, the identifier must resolve to the imported `meta` operation. The `is` test in an if condition requires static selection. See [static control](functions.md) and [reflection](reflection.md). A pipeline call takes an ordinary argument list with the left operand supplied first.

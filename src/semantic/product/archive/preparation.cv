@@ -1,0 +1,310 @@
+import .model using { ArchiveView, CandidateHeader, ProductDependency }
+import .partitions using { ArchivedCandidates, pack_view }
+import project.model using ParsedModule;
+import semantic.callable.product using SourceProduct;
+import semantic.constant.roots using { StaticRootView, lookup_root }
+import semantic.product.codec.binary using { ProductError, Reader, Writer }
+import semantic.product.codec.body using { read_body, write_body }
+import semantic.product.codec.frames using { Frame, finish_frame, read_frame, write_frame }
+import semantic.product.fingerprint.value using static_arguments;
+import semantic.product.proof.binding using { BoundObservations, ImportedProof, expected_input }
+import semantic.product.proof.evidence using EvidenceSnapshot;
+import semantic.product.reference.context using { Encoder, finish_decoding }
+import semantic.product.reference.identity using Identities;
+import semantic.product.reference.restore using {
+    ReferenceGraph,
+    binding,
+    bytes_at,
+    complete_binding,
+}
+import semantic.program.catalog using { Catalog, CatalogView, catalog_view, declared_callable }
+import semantic.program.inputs using { InputSubject, same_evidence }
+import semantic.program.model using {
+    CallableID,
+    CheckedBody,
+    ConstructionRequest,
+    FunctionID,
+    StaticValues,
+}
+import semantic.type.forms using { FailureRef, TypeRef }
+import std::collections using HashMap;
+import std::simd.bytes using equal_bytes;
+
+// Module declarations are evaluated before interfaces are restored. Their reads
+// still bind to current evidence; restoring a template cannot skip their execution.
+private const fn needs_root_work(roots: StaticRootView, subject: InputSubject) -> bool =>
+    match subject {
+        .Static(id, _) | .RootType(id) => id.index >= roots.module_count,
+        .RootLookup(key, _) => match lookup_root(roots, key) {
+            .Found(id) => id.index >= roots.module_count,
+            .Missing => true,
+        },
+        _ => false,
+    };
+
+private const fn preparation_requires_source_work(
+    catalog: CatalogView,
+    callable: CallableID,
+    product: SourceProduct,
+    observations: BoundObservations
+) -> bool {
+    // Source repeats charge the declaration environment before a checked
+    // template exists. Instance preparation grants are reacquired by each job.
+    for grant in catalog.work.grants {
+        match grant.key.environment {
+            .Callable(owner) if owner.index == callable.index => return true,
+            _ => {},
+        }
+    }
+    // The reusable template must not replace source-side static root demands.
+    match product.interface_proof {
+        .Source => {
+            for input in product.inputs.view() {
+                if needs_root_work(catalog.roots, input.read.subject) => return true;
+            }
+        },
+        .Imported(proof) => {
+            for phase in proof.inputs.phases {
+                for use in phase {
+                    let reads_root = match use {
+                        .Local(slot) => needs_root_work(
+                            catalog.roots,
+                            proof.inputs.locals[slot].read.subject
+                        ),
+                        .Shared(slot) | .Owner(slot) =>
+                            needs_root_work(
+                                catalog.roots,
+                                observations.inputs()[slot].read.subject
+                            ),
+                    };
+                    if reads_root => return true;
+                }
+            }
+        },
+        .Deferred(_) => return true,
+    }
+    return false;
+}
+
+// A declaration shares its admitted typed template across witnessed actual
+// specializations. None of the working jobs or their executed roots are stored.
+const fn capture_preparation(
+    &encoder: Encoder,
+    catalog: CatalogView,
+    values: StaticValues,
+    callable: CallableID,
+    product: SourceProduct,
+    observations: BoundObservations,
+    restored: ptr<CheckedBody<TypeRef, Vector<FailureRef>>>
+) -> Vector<u8> {
+    // A checked prefix without its lexical continuation is not a template.
+    if !product.suspended.is_empty()
+        || !product.demands.preparation
+        || callable.index >= catalog.instances.families.length()
+        || declared_callable(catalog, catalog.callables[callable.index].definition).index
+        != callable.index =>
+        return [];
+    var arguments: Vector<Vector<u8>> = [];
+    for instance in catalog.instances.families[callable.index] {
+        match catalog.functions[instance.index].body {
+            .Source(_) => {},
+            .Reserved if restored != nullptr => {},
+            _ => continue,
+        }
+        match static_arguments(
+            encoder.modules,
+            catalog,
+            values,
+            catalog.instances.arguments[instance.index]
+        ) {
+            .Found(key) => arguments.push(key),
+            .Missing => {},
+        }
+    }
+    if arguments.is_empty() => return [];
+    if preparation_requires_source_work(catalog, callable, product, observations) => return [];
+
+    let checkpoint: [usize; 7] = const for group in 0usize..7 => encoder.references.length(group);
+    match product.implementation {
+        .Source(body) => write_body(&encoder, catalog, body),
+        .Reserved if restored != nullptr => write_body(&encoder, catalog, *restored),
+        _ => return [],
+    }
+    let body = finish_frame(&encoder);
+    for use in body.uses {
+        match use.domain {
+            .Root if encoder.references.value(5, use.slot) < catalog.roots.module_count => {},
+            .Function | .Root => {
+                for group in 0usize..7 {
+                    encoder.references.truncate(group, checkpoint[group]);
+                }
+                return [];
+            },
+            _ => {},
+        }
+    }
+
+    var packet = Writer::archive();
+    packet.count(arguments.length());
+    for key in arguments {
+        packet.count(key.length());
+        packet.append(key);
+    }
+    write_frame(&packet, body);
+    return packet.finish();
+}
+
+private const fn decode_preparation(
+    archive: ArchiveView,
+    header: CandidateHeader,
+    frame: Frame,
+    &graph: ReferenceGraph,
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    &identities: Identities
+) -> CheckedBody<TypeRef, Vector<FailureRef>> throw ProductError + ProductDependency + ConstructionRequest {
+    var state = binding(archive, header, catalog_view(catalog), identities)?;
+    graph.bind_frame(archive, &state, frame, modules, &catalog, &identities)?;
+    complete_binding(&state, &catalog)?;
+    var input = graph.decoder(archive, frame, state, modules, catalog, addressof(&identities))?;
+    let body = read_body(&input, catalog_view(catalog))?;
+    finish_decoding(input)?;
+    return body;
+}
+
+private const fn preparation_inputs_current(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    values: StaticValues,
+    observations: BoundObservations,
+    callable: CallableID,
+    proof: ImportedProof
+) -> bool {
+    let evidence = EvidenceSnapshot::new(modules, catalog, values);
+    for use in proof.inputs.changing {
+        let input = expected_input(proof.inputs, observations, use, .Found(callable));
+        if !same_evidence(input.expected, evidence.fingerprint(input.read.subject)) => return false;
+    }
+    return true;
+}
+
+// A session binds a template once per declaration. Each consumer still proves
+// its own actual argument witness before borrowing the bound template.
+class PreparationBodies {
+    bodies: HashMap<usize, CheckedBody<TypeRef, Vector<FailureRef>>>,
+    restored_instances: usize,
+
+    const fn new() -> PreparationBodies => {
+        bodies: HashMap<usize, CheckedBody<TypeRef, Vector<FailureRef>>>::new(),
+        restored_instances: 0,
+    };
+
+    const fn body(self, callable: CallableID) -> ptr<CheckedBody<TypeRef, Vector<FailureRef>>> =>
+        self.bodies.find(callable.index);
+
+    const fn restored_count(self) -> usize => self.restored_instances;
+
+    private const fn restore(
+        &self,
+        &identities: Identities,
+        archive: ArchiveView,
+        header: CandidateHeader,
+        &graph: ReferenceGraph,
+        modules: [ParsedModule],
+        &catalog: Catalog,
+        callable: CallableID,
+        arguments: [u8]
+    ) -> ptr<CheckedBody<TypeRef, Vector<FailureRef>>> throw ProductError + ProductDependency + ConstructionRequest {
+        let packet = header.preparation_payload;
+        if packet.start == packet.end => return nullptr;
+        var reader = Reader::archive(bytes_at(archive, packet)?);
+        var found = false;
+        for _ in 0..reader.sequence()? {
+            let length = reader.count()?;
+            let key = reader.take(length)?;
+            if equal_bytes(key, arguments) => found = true;
+        }
+        if !found => return nullptr;
+        let cached = self.body(callable);
+        if cached != nullptr => return cached;
+        let frame = read_frame(&reader, packet.start, .Local)?;
+        reader.finish()?;
+        let template = decode_preparation(
+            archive,
+            header,
+            frame,
+            &graph,
+            modules,
+            &catalog,
+            &identities
+        )?;
+        let key = callable.index;
+        self.bodies.insert(&&key, &&template);
+        return self.body(callable);
+    }
+
+    // The caller copies the borrowed template into a job before the next cache mutation.
+    const fn restore_instance(
+        &self,
+        &identities: Identities,
+        &archived: ArchivedCandidates,
+        modules: [ParsedModule],
+        &catalog: Catalog,
+        values: StaticValues,
+        observations: BoundObservations,
+        product: SourceProduct,
+        id: FunctionID
+    ) -> ptr<CheckedBody<TypeRef, Vector<FailureRef>>> {
+        match product.implementation {
+            .Reserved => {},
+            _ => return nullptr,
+        }
+        var candidate = 0usize;
+        match product.interface_proof {
+            .Imported(proof) => { candidate = proof.candidate; },
+            _ => return nullptr,
+        }
+        let arguments = catalog.output.instances.view()[id.index];
+        let header = archived.headers[candidate];
+        if header.preparation_payload.start == header.preparation_payload.end => return nullptr;
+        var key: Vector<u8> = [];
+        match static_arguments(modules, catalog_view(catalog), values, arguments) {
+            .Found(encoded) => { key = encoded; },
+            .Missing => return nullptr,
+        }
+        let pack = archived.packs[candidate];
+        let callable = catalog.output.functions[id.index].callable;
+        let restored = try {
+            self.restore(
+                &identities,
+                pack_view(archived.prior, pack),
+                header,
+                &archived.domains[pack].graph,
+                modules,
+                &catalog,
+                callable,
+                key
+            )?
+        } catch {
+            ProductError(_) | ProductDependency(_) | ConstructionRequest(_) => nullptr,
+        };
+        if restored == nullptr => return nullptr;
+        // Reference binding can complete structural facts while relocating a template.
+        match product.interface_proof {
+            .Imported(proof) => {
+                if !preparation_inputs_current(
+                    modules,
+                    catalog_view(catalog),
+                    values,
+                    observations,
+                    callable,
+                    proof
+                ) =>
+                    return nullptr;
+            },
+            _ => return nullptr,
+        }
+        self.restored_instances += 1;
+        return restored;
+    }
+}

@@ -1,0 +1,448 @@
+import evaluation.value.freeze using FrozenView;
+import evaluation.value.storage using {
+    ObjectID,
+    Value,
+    value_children,
+    value_element,
+    dense_values
+}
+import semantic.program.model using { CheckedProgramView, StaticReference, StaticRootID }
+import semantic.program.structure using frozen_children;
+import semantic.type.canonical using { Type, TypeID, integer_info }
+import semantic.type.contents using has;
+import source.order using later_first;
+import std::collections using ByteDigest;
+
+const fn constant_object(frozen: FrozenView, reference: StaticReference) -> ObjectID {
+    var value = frozen.roots()[reference.root.index];
+    for field in reference.projection {
+        value = value_element(dense_values(frozen.values()), value, field);
+    }
+    return value;
+}
+
+enum FrozenScalar {
+    Integer(TypeID, u64),
+    Boolean(TypeID, bool),
+    Other,
+}
+
+const fn frozen_scalar(program: CheckedProgramView, root: StaticRootID) -> FrozenScalar {
+    let value = program.constants.values()[program.constants.roots()[root.index].index];
+    return match (value.kind, program.types[value.value_type.index].kind) {
+        (.Integer(bits), .Builtin(kind)) if integer_info(kind).width != 0 =>
+            .Integer(value.value_type, bits),
+        (.Boolean(bit), .Builtin(.Bool)) => .Boolean(value.value_type, bit),
+        _ => .Other,
+    };
+}
+
+enum TargetConstantProjection {
+    Field(usize),
+    Tuple(usize),
+    Element(usize),
+    Payload(usize, usize),
+    Range(bool),
+}
+
+enum TargetConstantLocation {
+    Root(usize),
+    VectorElement(ObjectID, usize),
+    Child(usize, TargetConstantProjection),
+}
+
+struct TargetConstantObject {
+    value: ObjectID,
+    location: TargetConstantLocation,
+}
+
+// Locations describe final C++ storage; the planner borrows checked types and frozen values.
+struct TargetConstantPlan {
+    names: Vector<String>,
+    root_order: Vector<usize>,
+    owners: Vector<usize>,
+    dynamic: Vector<bool>,
+    objects: Vector<TargetConstantObject>,
+    canonical: Vector<usize>,
+    roots: Vector<usize>,
+    vectors: Vector<ObjectID>,
+}
+
+struct TargetConstantPlanView {
+    names: [String],
+    root_order: [usize],
+    owners: [usize],
+    dynamic: [bool],
+    objects: [TargetConstantObject],
+    canonical: [usize],
+    roots: [usize],
+    vectors: [ObjectID],
+}
+
+const fn constant_view(plan: TargetConstantPlan) -> TargetConstantPlanView => {
+    names: plan.names,
+    root_order: plan.root_order,
+    owners: plan.owners,
+    dynamic: plan.dynamic,
+    objects: plan.objects,
+    canonical: plan.canonical,
+    roots: plan.roots,
+    vectors: plan.vectors,
+};
+
+private const unplaced = ~0usize;
+
+private class Planner {
+    types: [Type],
+    values: [Value],
+    output: TargetConstantPlan,
+
+    const fn new(
+        types: [Type],
+        frozen: FrozenView,
+        &&names: Vector<String>,
+        &&owners: Vector<usize>
+    ) -> Planner {
+        var locations: Vector<usize> = [];
+        for _ in frozen.values() {
+            locations.push(unplaced);
+        }
+        return {
+            types: types,
+            values: frozen.values(),
+            output: {
+                names: &&names,
+                owners: &&owners,
+                canonical: &&locations,
+                ...
+            },
+        };
+    }
+
+    private const fn own(&self, value: ObjectID, location: TargetConstantLocation) -> usize {
+        let object = self.output.objects.length();
+        self.output.objects.push({
+            value: value,
+            location: location
+        });
+        let first = self.output.canonical[value.index] == unplaced;
+        if first => self.output.canonical[value.index] = object;
+
+        match self.values[value.index].kind {
+            .Vector(_) => {
+                if first {
+                    self.output.vectors.push(value);
+                    let children = value_children(dense_values(self.values), value);
+                    for index in 0..children.length() {
+                        self.own(children.at(index), .VectorElement(value, index));
+                    }
+                };
+            },
+            .Elements(children) => match self.types[
+                self.values[value.index].value_type.index
+            ].kind {
+                .Array(_, _) | .Record(_) | .Tuple(_) => {
+                    for index in 0..children.length() {
+                        let projection = match self.types[
+                            self.values[value.index].value_type.index
+                        ].kind {
+                            .Array(_, _) => TargetConstantProjection::Element(index),
+                            .Record(_) => TargetConstantProjection::Field(index),
+                            .Tuple(_) => TargetConstantProjection::Tuple(index),
+                            _ => {
+                                assert(false, "a product has a checked storage projection");
+                            },
+                        };
+                        self.own(children.at(index), .Child(object, projection));
+                    }
+                },
+                _ => assert(false, "frozen elements have an owning product type"),
+            },
+            .Enum(selected, payload) => {
+                for index in 0..payload.length() {
+                    self.own(payload.at(index), .Child(object, .Payload(selected, index)));
+                }
+            },
+            .Range(first, last, _) => {
+                self.own(first, .Child(object, .Range(false)));
+                self.own(last, .Child(object, .Range(true)));
+            },
+            .Callable(_) => assert(false, "callable views cannot be frozen"),
+            .Operation(_) | .Pending(_) => assert(false, "cold operations cannot be frozen"),
+            .Native(_) => assert(false, "native owners cannot be frozen"),
+            _ => {},
+        }
+        return object;
+    }
+
+    const fn root(&self, value: ObjectID) {
+        if self.output.canonical[value.index] != unplaced => return;
+        let index = self.output.roots.length();
+        let object = self.own(value, .Root(index));
+        self.output.roots.push(object);
+    }
+
+    const fn complete(&self, order: [usize]) {
+        for index in order {
+            if self.output.canonical[index] == unplaced && !self.output.names[index].is_empty() =>
+                self.root({ index: index });
+        }
+    }
+
+    const fn finish(&&self) -> TargetConstantPlan => (&&self).output;
+}
+
+const fn constant_label(key: str) -> String {
+    var digest = ByteDigest::new();
+    digest.update(key.bytes);
+    let (first, second) = digest.value();
+    return f"{first:016x}{second:016x}";
+}
+
+private const fn native_types(program: CheckedProgramView) -> Vector<bool> {
+    var native: Vector<bool> = [];
+    var parents: Vector<Vector<usize>> = [];
+    var pending: Vector<usize> = [];
+    for _ in 0..program.types.length() {
+        native.push(false);
+        parents.push([]);
+    }
+    for index in 0..program.types.length() {
+        var children: Vector<TypeID> = [];
+        match program.types[index].kind {
+            .CppNamed(_) | .CppQuery(_) => {
+                native[index] = true;
+                pending.push(index);
+            },
+            .Record(record) => {
+                for field in program.records[record].fields {
+                    children.push(field.value_type);
+                }
+            },
+            .Enum(enumeration) => {
+                for item in program.enums[enumeration].cases {
+                    children.append(item.payload);
+                }
+            },
+            .Pointer(value, _)
+                | .Slice(value)
+                | .Vector(value)
+                | .Range(value)
+                | .Array(value, _) => children.push(value),
+            .Tuple(values) => children.append(values),
+            .Operation(result, failures) => {
+                children.push(result);
+                children.append(failures);
+            },
+            .Callable(signature) => {
+                children.push(signature.result);
+                children.append(signature.failures);
+                for parameter in signature.parameters {
+                    children.push(parameter.value_type);
+                }
+            },
+            .Builtin(_) => {},
+        }
+        for child in children {
+            parents[child.index].push(index);
+        }
+    }
+    while !pending.is_empty() {
+        let current = pending.pop();
+        for parent in parents[current] {
+            if native[parent] => continue;
+            native[parent] = true;
+            pending.push(parent);
+        }
+    }
+    return native;
+}
+
+// Only the operations used to construct the frozen value matter here.
+// Every view shares its backing's component, including chains of views.
+private const fn runtime_initialization(program: CheckedProgramView, value: Value) -> bool =>
+    match value.kind {
+        .Bytes(_) | .Floats(_) | .Mask(_) => true,
+        .Enum(_, _) => has(program.type_contents, value.value_type, .Storage),
+        .Slice(view) => match program.constants.values()[view.source.index].kind {
+            .Text(_) | .TextView(_) => true,
+            _ => false,
+        },
+        .TextView(view) => match program.constants.values()[view.source.index].kind {
+            .Elements(_) | .Vector(_) | .Slice(_) => true,
+            _ => false,
+        },
+        _ => false,
+    };
+
+const fn constant_plan(program: CheckedProgramView) -> TargetConstantPlan {
+    let frozen = program.constants;
+    let values = frozen.values();
+    assert(
+        program.frozen_roots.length() == frozen.roots().length(),
+        "frozen roots retain their publication identity"
+    );
+    var keys: Vector<String> = [];
+    for root in program.frozen_roots {
+        keys.push(root.key);
+    }
+    var root_order: Vector<usize> = [];
+    for root in later_first(keys) {
+        // Only value demands can escape into the native product.
+        if !program.frozen_roots[root].materialized => continue;
+        match values[frozen.roots()[root].index].kind {
+            .Callable(.Function(_)) => continue,
+            _ => {},
+        }
+        root_order.push(root);
+    }
+    var parents: Vector<usize> = [];
+    var owners: Vector<usize> = [];
+    var names: Vector<String> = [];
+    for index in 0..values.length() {
+        parents.push(index);
+        owners.push(program.sources.length() + 1);
+        names.push("");
+    }
+    for index in 0..values.length() {
+        for child in frozen_children(values, { index: index }) {
+            join_component(&parents, index, child.index);
+        }
+    }
+    for index in 0..parents.length() {
+        parents[index] = component(parents, index);
+    }
+
+    let native = native_types(program);
+    var dynamic: Vector<bool> = [];
+    var native_owner: Vector<bool> = [];
+    for _ in values {
+        dynamic.push(false);
+        native_owner.push(false);
+    }
+    for root in root_order {
+        let value = frozen.roots()[root];
+        let leader = parents[value.index];
+        let typed = native[values[value.index].value_type.index];
+        if owners[leader] > program.sources.length() || (typed && !native_owner[leader]) {
+            owners[leader] = program.frozen_roots[root].source;
+            native_owner[leader] = typed;
+        }
+        let label = constant_label(keys[root]);
+        var pending: Vector<ObjectID> = [value];
+        var ordinal = 0usize;
+        while !pending.is_empty() {
+            let current = pending.pop();
+            if !names[current.index].is_empty() => continue;
+            if runtime_initialization(program, values[current.index]) => dynamic[leader] = true;
+            names[current.index] = f"{label}_{ordinal}";
+            ordinal += 1;
+            let descendants = frozen_children(values, current);
+            for offset in 0..descendants.length() {
+                pending.push(descendants[descendants.length() - offset - 1]);
+            }
+        }
+    }
+    // The smallest index leads a component. Read its owner before clearing
+    // an unnamed leader shared with a materialized descendant.
+    for offset in 0..values.length() {
+        let index = values.length() - 1 - offset;
+        dynamic[index] = dynamic[parents[index]];
+        owners[index] = if names[index].is_empty() { program.sources.length() + 1 }
+        else { owners[parents[index]] };
+    }
+    let object_order = later_first(names);
+    var planner = Planner::new(program.types, frozen, &&names, &&owners);
+    for root in root_order {
+        planner.root(frozen.roots()[root]);
+    }
+    planner.complete(object_order);
+    var plan = planner.finish();
+    plan.root_order = &&root_order;
+    plan.dynamic = &&dynamic;
+    return plan;
+}
+
+// Visibility depends on placement. Storage ownership belongs to the frozen graph.
+struct PoolPlan {
+    exposed: Vector<bool>,
+    external_roots: Vector<bool>,
+}
+
+private const fn component(parents: [usize], value: usize) -> usize {
+    var root = value;
+    while parents[root] != root {
+        root = parents[root];
+    }
+    return root;
+}
+
+private const fn join_component(&parents: Vector<usize>, first: usize, second: usize) {
+    let left = component(parents, first);
+    let right = component(parents, second);
+    if left == right => return;
+    if left < right => parents[right] = left;
+    else => parents[left] = right;
+}
+
+// Every backing component keeps its static root's owner, regardless of which
+// modules currently use it. Accessors are a stable product interface.
+const fn pool_plan(
+    program: CheckedProgramView,
+    target: TargetConstantPlanView,
+    units: [usize]
+) -> PoolPlan {
+    var result = PoolPlan { ... };
+    var used: Vector<bool> = [];
+    for _ in program.constants.values() {
+        used.push(false);
+        result.exposed.push(false);
+    }
+    for _ in program.constants.roots() {
+        result.external_roots.push(false);
+    }
+    for index in target.root_order {
+        let root = program.constants.roots()[index];
+        used[root.index] = true;
+        // Aliased roots can share backing in another defining module. Their
+        // source owner still needs a declaration, irrespective of visibility.
+        result.external_roots[index] = target.owners[root.index] != program.frozen_roots[index].source;
+    }
+    for declaration in program.declarations {
+        if declaration.visibility == .Private => continue;
+        match declaration.kind {
+            .Constant(root) if used[program.constants.roots()[root.index].index] => {
+                result.external_roots[root.index] = true;
+            },
+            _ => {},
+        }
+    }
+    for function in 0..program.functions.length() {
+        let callable = program.functions[function].callable;
+        let declaration = program.declarations[program.callables[callable.index].definition.index];
+        let owner = match declaration.origin {
+            .Source(origin) => origin.source,
+            .Provided => program.sources.length()
+        };
+        // A moved computation can still use a named constant by address.
+        // Leave storage at home and publish only the referenced roots.
+        if units[function] != owner {
+            for root in program.functions[function].constant_reads {
+                if !used[program.constants.roots()[root.index].index] => continue;
+                result.external_roots[root.index] = true;
+            }
+        }
+        for root in program.instance_arguments[function] {
+            let value = program.constants.roots()[root.index];
+            if used[value.index] && target.owners[value.index] != owner {
+                result.external_roots[root.index] = true;
+            }
+        }
+    }
+    for root in 0..result.external_roots.length() {
+        if result.external_roots[root] {
+            result.exposed[program.constants.roots()[root].index] = true;
+        }
+    }
+    return result;
+}

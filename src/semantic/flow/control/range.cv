@@ -1,0 +1,147 @@
+import .domain using { Cell, CoverageBudget, CoverageInput, cell, charge }
+import semantic.constant.integer using { KnownInteger, known_integer }
+import semantic.program.model using { CheckedOptionalValue, CheckedPatternID }
+import semantic.type.canonical using { IntegerInfo, integer_info }
+import semantic.type.forms using TypeRef;
+import semantic.type.query using shape;
+import source.text using CompileError;
+
+struct IntegerInterval {
+    begin: u64,
+    end: u64,
+    empty: bool,
+    dynamic: bool,
+}
+
+const fn integer_type(input: CoverageInput, type: TypeRef) -> IntegerInfo =>
+    match shape(input.model, type) {
+        .Builtin(kind) => integer_info(kind),
+        _ => integer_info(.Void),
+    };
+
+const fn integer_max(info: IntegerInfo) -> u64 =>
+    if info.width == 64 { ~0u64 } else { (1u64 << (info.width as u64)) - 1 };
+
+private const fn ordinal(info: IntegerInfo, bits: u64) -> u64 =>
+    (bits & integer_max(info)) ^ if info.signed { 1u64 << ((info.width - 1) as u64) } else { 0u64 };
+
+private const fn bound(
+    input: CoverageInput,
+    value: CheckedOptionalValue,
+    &budget: CoverageBudget
+) -> KnownInteger throw CompileError =>
+    match value {
+        .Absent => .Unknown,
+        .Present(id) => {
+            let result = known_integer(
+                {
+                    model: input.model,
+                    expressions: input.expressions,
+                },
+                id,
+                &budget.remaining
+            )?;
+            match result {
+                .Pending(root) => {
+                    if budget.pending.is_empty() => budget.pending.push(root);
+                },
+                _ => {},
+            }
+            result
+        },
+    };
+
+const fn interval(
+    input: CoverageInput,
+    value: Cell,
+    type: TypeRef,
+    &budget: CoverageBudget
+) -> IntegerInterval throw CompileError {
+    let info = integer_type(input, type);
+    let maximum = integer_max(info);
+    var result = IntegerInterval {
+        begin: 0,
+        end: maximum,
+        ...
+    };
+    match cell(input, value) {
+        .Any => {},
+        .Pattern(id) => match input.patterns[id.index].kind {
+            .Integer(bits) => {
+                result.begin = ordinal(info, bits);
+                result.end = result.begin;
+            },
+            .Range(lower, upper, inclusive) => {
+                match lower {
+                    .Absent => {},
+                    .Present(_) => match bound(input, lower, &budget)? {
+                        .Value(bits) => { result.begin = ordinal(info, bits); },
+                        _ => { result.dynamic = true; },
+                    },
+                }
+                match upper {
+                    .Absent => {},
+                    .Present(_) => {
+                        match bound(input, upper, &budget)? {
+                            .Value(bits) => {
+                                result.end = ordinal(info, bits);
+                                if !inclusive {
+                                    if result.end == 0 {
+                                        result.empty = true;
+                                    } else {
+                                        result.end -= 1;
+                                    }
+                                }
+                            },
+                            _ => {
+                                result.dynamic = true;
+                            },
+                        }
+                    },
+                }
+                if result.begin > result.end => result.empty = true;
+            },
+            _ => assert(false, "integer coverage uses integer patterns"),
+        },
+    }
+    return result;
+}
+
+const fn contains(value: IntegerInterval, point: u64, candidate: bool) -> bool =>
+    if value.dynamic {
+        candidate
+    } else {
+        !value.empty && value.begin <= point && point <= value.end
+    };
+
+private const fn add_cut(&cuts: Vector<u64>, value: u64) {
+    var index = 0usize;
+    while index < cuts.length() && cuts[index] < value {
+        index += 1;
+    }
+    if index < cuts.length() && cuts[index] == value => return;
+    cuts.push(value);
+    var position = cuts.length() - 1;
+    while position > index {
+        cuts[position] = cuts[position - 1];
+        position -= 1;
+    }
+    cuts[index] = value;
+}
+
+const fn add_interval_cuts(
+    input: CoverageInput,
+    &cuts: Vector<u64>,
+    value: IntegerInterval,
+    maximum: u64,
+    &budget: CoverageBudget
+) throw CompileError {
+    if value.dynamic || value.empty => return;
+    charge(input, &budget, cuts.length() + 1)?;
+    add_cut(&cuts, value.begin);
+    if value.end < maximum {
+        charge(input, &budget, cuts.length() + 1)?;
+        add_cut(&cuts, value.end + 1);
+    }
+}
+

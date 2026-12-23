@@ -1,0 +1,175 @@
+private struct Pair {
+    first: i32,
+    second: i32,
+}
+
+private enum Packet {
+    Pair(i32, i32),
+}
+
+private const fn step(&trace: i32, digit: i32) -> i32 {
+    trace = trace * 10 + digit;
+    return digit;
+}
+
+// Reordered fields must not shadow the input while staging the operands.
+private const fn pair(&a0: i32) -> Pair {
+    match a0 {
+        _ => {},
+    }
+    return Pair {
+        second: step(&a0, 2),
+        first: step(&a0, 1),
+    };
+}
+
+private struct Rejected {}
+
+private enum Message {
+    Ready(String, Vector<i32>),
+    Pair(Pair),
+}
+
+private const fn send(&trace: i32, fail: bool) -> Message throw Rejected {
+    if trace == 0 => return .Pair({
+        second: step(&trace, 2),
+        first: step(&trace, 1),
+    });
+    return .Ready("ready", numbers(&trace, fail)?);
+}
+
+private const fn numbers(&trace: i32, fail: bool) -> Vector<i32> throw Rejected {
+    step(&trace, 3);
+    if fail => throw Rejected {};
+    return [trace];
+}
+
+private const fn bound(&trace: i32, digit: i32) -> usize =>
+    step(&trace, digit) as usize;
+
+private const fn combine(a: i32, b: i32) -> i32 => a * 100 + b;
+
+private const fn ordered(&trace: i32) -> i32 throw Rejected {
+    if trace < 0 => throw Rejected {};
+    return combine(trace + 1, step(&trace, 2));
+}
+
+private struct Entry {
+    text: String,
+}
+
+private const fn checked_text(value: str, fail: bool) -> String throw Rejected {
+    if fail => throw Rejected {};
+    return String::from_str(value);
+}
+
+private const fn next_entry(entries: Vector<Entry>) -> Entry =>
+    if entries.is_empty() { { text: "first" } } else { entries[0] };
+
+private const fn build_entries() -> Vector<Entry> {
+    var entries: Vector<Entry> = {};
+    entries.push(next_entry(entries));
+    entries.push(next_entry(entries));
+    entries.push({ text: String{} });
+    entries.push(next_entry(entries));
+    return entries;
+}
+
+private const fn verify_replacement() {
+    let text = "long enough to require independent owned storage";
+    var entries: Vector<Entry> = [];
+    entries.push({ text: String::from_str(text) });
+    for _ in 0..8 {
+        entries.push({});
+    }
+    assert(entries.length() == 9 && entries.last().text.is_empty());
+    try {
+        entries[0] = { text: String::from_str(entries[0].text.as_str()) };
+        entries[0] = { text: checked_text(entries[0].text.as_str(), true)? };
+        assert(false);
+    } catch {
+        Rejected(_) => assert(entries[0].text == text),
+    }
+    entries[0] = {};
+    assert(entries[0].text.is_empty());
+}
+
+private const fn successive(&trace: i32) -> [i32; 2] =>
+    [step(&trace, 1), step(&trace, 2)];
+
+private const fn finish(&trace: i32) -> [i32; 2] => successive(&trace);
+
+private const fn measured(&trace: i32, fail: bool) -> (String, i32) throw Rejected =>
+    (checked_text("prepared", fail)?, step(&trace, 3));
+
+private const fn verify_result_order() {
+    var trace = 0;
+    let pair = finish(&trace);
+    assert(pair[0] == 1 && pair[1] == 2 && trace == 12);
+    try {
+        let (label, value) = measured(&trace, false)?;
+        assert(label == "prepared" && value == 3 && trace == 123);
+        let unexpected = measured(&trace, true)?;
+        assert(false);
+    } catch {
+        Rejected(_) => assert(trace == 123),
+    }
+}
+
+private const fn verify_delivery() {
+    verify_result_order();
+    var entries = build_entries();
+    entries[0].text.clear();
+    assert(entries[1].text == "first" && entries[2].text.is_empty() && entries[3].text == "first");
+    verify_replacement();
+    var sequence = 0;
+    let result = pair(&sequence);
+    assert(result.first == 1 && result.second == 2 && sequence == 21);
+
+    let data = [1, 2, 3];
+    var order = 0;
+    let window = data.slice(bound(&order, 1), bound(&order, 2));
+    assert(order == 12 && window[0] == 2);
+    let copy = Message::Ready("all", Vector<i32>::from_slice(data.slice(0, data.length())));
+    match copy {
+        .Ready(_, values) => assert(values.length() == 3 && values[2] == 3),
+        _ => assert(false),
+    }
+
+    var trace = 0;
+    try {
+        var input = 1;
+        assert(ordered(&input)? == 202 && input == 12);
+        assert(combine(input * 2 + 1, data[1] + 3) == 2505);
+        assert((input + 2) * 3 + step(&input, 4) == 46 && input == 124);
+        match send(&trace, false)? {
+            .Pair(p) => assert(p.first == 1 && p.second == 2 && trace == 21),
+            _ => assert(false),
+        }
+        match send(&trace, false)? {
+            .Ready(label, values) => assert(label == "ready" && values[0] == 213),
+            _ => assert(false),
+        }
+        let unexpected = send(&trace, true)?;
+        assert(false);
+    } catch {
+        Rejected(_) => assert(trace == 2133),
+    }
+}
+
+const {
+    verify_delivery();
+}
+
+private fn main() {
+    verify_delivery();
+    var trace = 0;
+    let record = pair(&trace);
+    println(record.first, record.second, trace);
+    let (first, second) = (step(&trace, 3), step(&trace, 4));
+    println(first, second, trace);
+    let packet = Packet::Pair(step(&trace, 5), step(&trace, 6));
+    match packet {
+        .Pair(left, right) => println(left, right, trace),
+    }
+}

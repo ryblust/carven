@@ -1,0 +1,434 @@
+import semantic.observation.model using {
+    DefinitionTarget,
+    DescriptionForm,
+    ObservationState,
+    SymbolDescription,
+    SymbolKind,
+    TypeFact,
+}
+import source.text using { Span, byte_span, source_byte_limit }
+import std::collections using { HashMap, Lookup }
+import std::json using { JSONValue, JSONValueError }
+
+struct Position {
+    line: usize,
+    character: usize,
+}
+
+struct Location {
+    uri: String,
+    start: Position,
+    end: Position,
+}
+
+const readonly_modifier = 2u64;
+const default_library_modifier = 16u64;
+const runtime_readonly_modifier = 32u64;
+
+const fn token_kind(kind: SymbolKind) -> u64 =>
+    match kind {
+        .Type => 0,
+        .Struct => 1,
+        .Class => 2,
+        .Enum => 3,
+        .TypeParameter => 4,
+        .Parameter => 5,
+        .Variable | .Constant => 6,
+        .Property => 7,
+        .EnumCase => 8,
+        .Function => 9,
+        .Method => 10,
+        .Namespace => 11,
+    };
+
+struct Occurrence {
+    span: Span,
+    kind: u64,
+    modifiers: u64,
+    location: Lookup<Location>,
+    description: Lookup<usize>,
+}
+
+struct MemberSite {
+    span: Span,
+    kind: Lookup<u64>,
+    method: bool,
+    queried: bool,
+    occurrence_bytes: usize,
+    description_bytes: usize,
+}
+
+struct FileDefinition {
+    span: Span,
+    path: String,
+    check_file: bool,
+    relative_angle: bool,
+}
+
+struct Observation {
+    files: Vector<FileDefinition>,
+    state: ObservationState,
+    occurrences: Vector<Occurrence>,
+    descriptions: Vector<SymbolDescription>,
+    member_sites: Vector<MemberSite>,
+    wire_bytes: usize,
+}
+
+private const fn span(value: JSONValue) -> Span throw JSONValueError {
+    let start = value.get_u64("start")?;
+    let end = value.get_u64("end")?;
+    if start > end || end > source_byte_limit as u64 => throw .NumberConversion;
+    return byte_span(start as usize, end as usize);
+}
+
+private const fn position(value: JSONValue) -> Position throw JSONValueError => {
+    line: value.get_u64("line")? as usize,
+    character: value.get_u64("character")? as usize,
+};
+
+private const fn location(value: JSONValue) -> Lookup<Location> throw JSONValueError {
+    if value.kind() == .Null => return .Missing;
+    let bounds = value.get("range")?;
+    let target = Location {
+        uri: value.get_string("uri")?,
+        start: position(bounds.get("start")?)?,
+        end: position(bounds.get("end")?)?,
+    };
+    return .Found(&&target);
+}
+
+private const fn identity(value: JSONValue) -> DefinitionTarget throw JSONValueError =>
+    match value.get_str("kind")? {
+        "source" => .Source(value.get_string("path")?, span(value)?),
+        "provided" => .Provided(value.get_string("module")?, value.get_string("name")?),
+        "intrinsic" => .Intrinsic(value.get_string("path")?, span(value)?),
+        "external" => .External(value.get_string("path")?, span(value)?),
+        _ => throw .WrongKind,
+    };
+
+const extent_evidence_budget = 16usize * 1024;
+const constant_preview_rows = 32usize;
+const constant_preview_budget = 4096usize;
+
+const fn constant_preview_bytes(path: str, value: str) -> usize =>
+    path.byte_length() + value.byte_length() + 160;
+
+struct ConstantPreview {
+    path: String,
+    name: Span,
+    value: String,
+}
+
+const fn constant_previews(
+    response: JSONValue
+) -> (Vector<ConstantPreview>, usize) throw JSONValueError {
+    if !response.has("constant_previews")? => return ([], 0usize);
+    let rows = response.elements_at("constant_previews")?;
+    if rows.length() > constant_preview_rows => return ([], 0usize);
+    var previews: Vector<ConstantPreview> = [];
+    var bytes = 0usize;
+    for row in rows {
+        match identity(row)? {
+            .Source(path, name) if !path.is_empty() && name.start < name.end => {
+                let value = row.get_str("value")?;
+                if value.is_empty() || value.byte_length() > 194 => return ([], 0usize);
+                bytes += constant_preview_bytes(path, value);
+                if bytes > constant_preview_budget => return ([], 0usize);
+                previews.push({
+                    path: path,
+                    name: name,
+                    value: value
+                });
+            },
+            _ => return ([], 0usize),
+        }
+    }
+    return (&&previews, bytes);
+}
+
+private const fn form(value: JSONValue) -> DescriptionForm throw JSONValueError =>
+    match value.as_str()? {
+        "declaration" => .Declaration,
+        "binding" => .Binding,
+        "provided" => .Provided,
+        "intrinsic" => .Intrinsic,
+        "external" => .External,
+        _ => throw .WrongKind,
+    };
+
+private const fn fact(value: JSONValue) -> TypeFact throw JSONValueError =>
+    match value.get_str("state")? {
+        "unrequested" => .Unrequested,
+        "known" => if value.has("literal")? {
+            .KnownLiteral(value.get_string("text")?, value.get_string("literal")?)
+        } else { .Known(value.get_string("text")?) },
+        "unavailable" => .Unavailable,
+        "limited" => .Limited,
+        _ => throw .WrongKind,
+    };
+
+const fn observation(response: JSONValue) -> Observation throw JSONValueError {
+    let state = match response.get_str("state")? {
+        "complete" => ObservationState::Complete,
+        "partial" => ObservationState::Partial,
+        "limited" => ObservationState::Limited,
+        _ => throw .WrongKind,
+    };
+    var files: Vector<FileDefinition> = [];
+    if response.has("file_links")? {
+        for row in response.elements_at("file_links")? {
+            let name = span(row)?;
+            if name.start == name.end => continue;
+            files.push({
+                span: name,
+                path: row.get_string("path")?,
+                check_file: row.get_bool("check_file")?,
+                relative_angle: row.has("relative_angle")? && row.get_bool("relative_angle")?,
+            });
+        }
+    }
+    let description_rows = response.elements_at("descriptions")?;
+    var descriptions: Vector<SymbolDescription> = [];
+    for value in description_rows {
+        descriptions.push({
+            target: identity(value.get("identity")?)?,
+            declaration: value.get_string("declaration")?,
+            documentation: value.get_string("documentation")?,
+            module: value.get_string("module")?,
+            form: form(value.get("form")?)?,
+            value_type: fact(value.get("value_type")?)?,
+        });
+    }
+    let occurrence_rows = response.elements_at("occurrences")?;
+    var occurrences: Vector<Occurrence> = [];
+    for value in occurrence_rows {
+        let selected = value.get("description")?;
+        var description: Lookup<usize> = .Missing;
+        if selected.kind() != .Null {
+            let index = selected.as_u64()? as usize;
+            if index >= descriptions.length() => throw .IndexOutOfBounds;
+            description = .Found(index);
+        }
+        occurrences.push({
+            span: span(value)?,
+            kind: value.get_u64("kind")?,
+            modifiers: value.get_u64("modifiers")?,
+            location: location(value.get("target")?)?,
+            description: description,
+        });
+    }
+    var member_sites: Vector<MemberSite> = [];
+    if response.has("member_sites")? {
+        var candidate = 0usize;
+        for row in response.elements_at("member_sites")? {
+            var site = MemberSite {
+                span: span(row)?,
+                kind: if row.has("kind")? { .Found(row.get_u64("kind")?) } else { .Missing },
+                method: row.has("method")?,
+                queried: row.has("queried")?,
+                ...
+            };
+            if site.queried {
+                while candidate < occurrences.length()
+                    && occurrences[candidate].span.end <= site.span.start
+                {
+                    candidate += 1;
+                }
+                if candidate < occurrences.length()
+                    && equal_span(occurrences[candidate].span, site.span)
+                {
+                    let wire = occurrence_rows[candidate];
+                    // These two fields may change when the row moves to a new observation.
+                    site.occurrence_bytes = wire.to_json()?.byte_length()
+                    - wire.get("description")?.to_json()?.byte_length();
+                    match occurrences[candidate].description {
+                        .Found(index) => {
+                            let description = description_rows[index];
+                            site.description_bytes = description.to_json()?.byte_length()
+                            - description.get("value_type")?.to_json()?.byte_length();
+                        },
+                        .Missing => {},
+                    }
+                }
+            }
+            member_sites.push(&&site);
+        }
+    }
+    return {
+        state: state,
+        occurrences: &&occurrences,
+        descriptions: &&descriptions,
+        member_sites: &&member_sites,
+        files: &&files,
+        wire_bytes: response.to_json()?.byte_length(),
+    };
+}
+
+const fn target_key(target: DefinitionTarget) -> (u8, String, usize, usize, String) =>
+    match target {
+        .Source(path, span) => (0, path, span.start as usize, span.end as usize, String {}),
+        .Provided(module, name) => (1, module, 0, 0, name),
+        .Intrinsic(path, span) => (2, path, span.start as usize, span.end as usize, String {}),
+        .External(path, span) => (3, path, span.start as usize, span.end as usize, String {}),
+    };
+
+// Retain the original admission units. Each adopted fact replaces exactly the
+// unrequested value_type object in the incoming wire payload.
+private const unrequested_bytes = r#"{"state":"unrequested"}"#.byte_length();
+
+private const fn fact_bytes(value: TypeFact) -> usize throw JSONValueError =>
+    match value {
+        .Unrequested => unrequested_bytes,
+        .Unavailable => r#"{"state":"unavailable"}"#.byte_length(),
+        .Limited => r#"{"state":"limited"}"#.byte_length(),
+        .Known(name) =>
+            r#"{"state":"known","text":}"#.byte_length()
+            + JSONValue::string(name).to_json()?.byte_length(),
+        .KnownLiteral(name, literal) =>
+            fact_bytes(.Known(name))? + r#","literal":"#.byte_length()
+            + JSONValue::string(literal).to_json()?.byte_length(),
+    };
+
+private const fn preserve_types(&current: Observation, previous: Observation) throw JSONValueError {
+    var types = HashMap<(u8, String, usize, usize, String), usize>::new();
+    for index in 0..previous.descriptions.length() {
+        if previous.descriptions[index].value_type == .Unrequested => continue;
+        let identity = target_key(previous.descriptions[index].target);
+        let row = index;
+        types.insert(&&identity, &&row);
+    }
+    for index in 0..current.descriptions.length() {
+        if current.descriptions[index].value_type != .Unrequested => continue;
+        let found = types.find(target_key(current.descriptions[index].target));
+        if found == nullptr => continue;
+        let value = previous.descriptions[*found].value_type;
+        current.wire_bytes = current.wire_bytes - unrequested_bytes + fact_bytes(value)?;
+        current.descriptions[index].value_type = value;
+    }
+}
+
+private const fn digits(value: u64) -> usize {
+    var remaining = value;
+    var size = 1usize;
+    while remaining >= 10 {
+        remaining /= 10;
+        size += 1;
+    }
+    return size;
+}
+
+private const fn description_key(
+    value: SymbolDescription
+) -> ( (u8, String, usize, usize, String), String, String, String, u8 ) {
+    let form = match value.form {
+        .Declaration => 0u8,
+        .Binding => 1u8,
+        .Provided => 2u8,
+        .Intrinsic => 3u8,
+        .External => 4u8,
+    };
+    return (target_key(value.target), value.declaration, value.documentation, value.module, form);
+}
+
+private const fn equal_span(left: Span, right: Span) -> bool =>
+    left.start == right.start && left.end == right.end;
+
+const fn preserve_observation(&current: Observation, previous: Observation) throw JSONValueError {
+    preserve_types(&current, previous)?;
+    if previous.member_sites.is_empty() || current.member_sites.is_empty() => return;
+    // Current lexical roles win. A queried member may only fill its original
+    // site when the new observation still leaves that whole span open.
+    var inherited: Vector<Occurrence> = [];
+    var descriptions = HashMap<((u8, String, usize, usize, String), String, String, String, u8), usize>::new();
+    var site_index = 0usize;
+    var old_index = 0usize;
+    var new_index = 0usize;
+    for index in 0..current.member_sites.length() {
+        let site = current.member_sites[index];
+        if site.queried => continue;
+        while site_index < previous.member_sites.length()
+            && previous.member_sites[site_index].span.start < site.span.start
+        {
+            site_index += 1;
+        }
+        if site_index == previous.member_sites.length() => break;
+        let old_site = previous.member_sites[site_index];
+        if !old_site.queried
+            || old_site.method != site.method
+            || old_site.kind != site.kind
+            || !equal_span(old_site.span, site.span) =>
+            continue;
+        while new_index < current.occurrences.length()
+            && current.occurrences[new_index].span.end <= site.span.start
+        {
+            new_index += 1;
+        }
+        if new_index < current.occurrences.length()
+            && current.occurrences[new_index].span.start < site.span.end =>
+            continue;
+        while old_index < previous.occurrences.length()
+            && previous.occurrences[old_index].span.end <= site.span.start
+        {
+            old_index += 1;
+        }
+        if old_index < previous.occurrences.length()
+            && previous.occurrences[old_index].span.start < site.span.end
+        {
+            var occurrence = previous.occurrences[old_index];
+            if !equal_span(occurrence.span, site.span) => continue;
+            var reference_bytes = 4usize;
+            match occurrence.description {
+                .Missing => {},
+                .Found(row) => {
+                    if descriptions.is_empty() {
+                        for existing in 0..current.descriptions.length() {
+                            let identity = description_key(current.descriptions[existing]);
+                            let row = existing;
+                            descriptions.insert(&&identity, &&row);
+                        }
+                    }
+                    let description = previous.descriptions[row];
+                    let identity = description_key(description);
+                    let found = descriptions.find(identity);
+                    let rebound = if found != nullptr {
+                        *found
+                    } else {
+                        let next = current.descriptions.length();
+                        current.wire_bytes += old_site.description_bytes + fact_bytes(
+                            description.value_type
+                        )?
+                        + if next == 0 { 0 } else { 1 };
+                        current.descriptions.push(description);
+                        let row = next;
+                        descriptions.insert(&&identity, &&row);
+                        next
+                    };
+                    occurrence.description = .Found(rebound);
+                    reference_bytes = digits(rebound as u64);
+                },
+            }
+            current.wire_bytes += old_site.occurrence_bytes + reference_bytes
+            + if current.occurrences.is_empty() && inherited.is_empty() { 0 } else { 1 };
+            inherited.push(&&occurrence);
+        }
+        current.member_sites[index].queried = true;
+        current.member_sites[index].occurrence_bytes = old_site.occurrence_bytes;
+        current.member_sites[index].description_bytes = old_site.description_bytes;
+        current.wire_bytes += ",\"queried\":true".byte_length();
+    }
+    if inherited.is_empty() => return;
+
+    var occurrences = Vector<Occurrence>::with_capacity(
+        current.occurrences.length() + inherited.length()
+    );
+    var index = 0usize;
+    for occurrence in current.occurrences {
+        while index < inherited.length() && inherited[index].span.start < occurrence.span.start {
+            occurrences.push(inherited[index]);
+            index += 1;
+        }
+        occurrences.push(occurrence);
+    }
+    occurrences.append(inherited.slice(index, inherited.length()));
+    current.occurrences = &&occurrences;
+}

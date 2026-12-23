@@ -1,0 +1,205 @@
+import .modules using { StoredModule, decode_modules, encode_modules }
+import .reuse using digest;
+import semantic.product.archive.model using {
+    DefinitionArchive,
+    DefinitionWork,
+    InterfacePartition
+}
+import semantic.product.archive.storage using { ArchiveSource, content_name, read_archive }
+import std::fs using {
+    FileError,
+    canonical,
+    create_directories,
+    join,
+    read_bytes,
+    read_text,
+    status,
+    write_bytes_atomic,
+    write_text_atomic,
+}
+import std::json using { encode, JSONParseError, JSONValue, JSONValueError }
+
+private const format = "carven-module-products-v10";
+
+struct Previous {
+    definitions: DefinitionArchive,
+    modules: Vector<StoredModule>,
+    surface: String,
+    topology: String,
+}
+
+struct Publication {
+    directory: String,
+    key: String,
+    scope: String,
+    definitions: DefinitionArchive,
+    work: DefinitionWork,
+    generated: usize,
+    surface: String,
+    topology: String,
+}
+
+private const fn read_names(items: [JSONValue]) -> Vector<String> throw JSONValueError {
+    var result: Vector<String> = [];
+    for item in items {
+        result.push(item.as_string()?);
+    }
+    return result;
+}
+
+const fn archive_source(directory: str, index: JSONValue) -> ArchiveSource throw JSONValueError {
+    if index.get_str("format")? != format => return {};
+    var retained: Vector<InterfacePartition> = [];
+    for row in index.elements_at("retained")? {
+        retained.push({
+            identity: row.get_string("archive")?,
+            owners: read_names(row.elements_at("owners")?)?,
+            ...
+        });
+    }
+    return {
+        directory: directory,
+        definitions: {
+            identity: index.get_string("archive")?,
+            owners: read_names(index.elements_at("owners")?)?,
+            retained: &&retained,
+            ...
+        },
+    };
+}
+
+// The index selects source owners in complete, immutable packs. A missing or
+// damaged pack invalidates that publication as a whole.
+const fn load(directory: str, key: str) -> Previous {
+    if directory.is_empty() || key.is_empty() => return {};
+    try {
+        let index_path = join(directory, "index.json");
+        if status(index_path)? != .File || canonical(index_path)? != index_path => return {};
+        let published = read_text(index_path)?;
+        var index = JSONValue::parse(published)?;
+        if index.get_str("format")? != format || index.get_str("key")? != key => return {};
+        let seal = index.get_string("seal")?;
+        if index.erase("seal")? != 1 || digest(index.to_json()?.bytes) != seal => return {};
+        let topology = index.get_string("topology")?;
+        // An unavailable closure still permits ordinary per-observation validation.
+        if !topology.is_empty() && !content_name(topology) => return {};
+        let source = archive_source(directory, index)?;
+        let archive = read_archive(&&source, ~0usize);
+        if archive.identity.is_empty() => return {};
+        if read_text(index_path)? != published => return {};
+        let modules = decode_modules(index.elements_at("modules")?)?;
+        return {
+            definitions: &&archive,
+            modules: &&modules,
+            surface: index.get_string("surface")?,
+            topology: &&topology,
+        };
+    } catch {
+        FileError(_) | JSONParseError(_) | JSONValueError(_) => return {},
+    }
+}
+
+private const fn archive_entry(identity: str, owners: [String]) -> JSONValue throw JSONValueError {
+    var row = JSONValue::object();
+    row.set("archive", JSONValue::string(identity))?;
+    row.set("owners", encode(owners)?)?;
+    return row;
+}
+
+// Content is complete before the only mutable entry is replaced. Work records
+// describe this analysis, but never participate in candidate validity.
+const fn publish(product: Publication, modules: [StoredModule]) throw FileError {
+    if product.directory.is_empty() || product.key.is_empty() => return;
+    let identity = digest(product.definitions.bytes);
+    let products = join(product.directory, "products");
+    create_directories(products)?;
+    let path = join(products, f"{identity}.bin");
+    if status(path)? != .File || digest(read_bytes(path)?) != identity {
+        write_bytes_atomic(path, product.definitions.bytes)?;
+    }
+    try {
+        var index = JSONValue::object();
+        index.set("format", JSONValue::string(format))?;
+        index.set("key", JSONValue::string(product.key))?;
+        index.set("archive", JSONValue::string(identity))?;
+        index.set("owners", encode(product.definitions.owners)?)?;
+        index.set("surface", JSONValue::string(product.surface))?;
+        index.set("topology", JSONValue::string(product.topology))?;
+        var retained = JSONValue::array();
+        for archive in product.definitions.retained {
+            let known = !archive.identity.is_empty();
+            let identity = if known { archive.identity } else { digest(archive.bytes) };
+            let retained_path = join(products, f"{identity}.bin");
+            if status(retained_path)? != .File
+                || (!known && digest(read_bytes(retained_path)?) != identity)
+            {
+                write_bytes_atomic(retained_path, archive.bytes)?;
+            }
+            retained.push(archive_entry(identity, archive.owners)?)?;
+        }
+        index.set("retained", &&retained)?;
+        var pending = index;
+        index.set("archive_available", JSONValue::boolean(!product.definitions.bytes.is_empty()))?;
+        var work = JSONValue::object();
+        work.set("checked", JSONValue::unsigned_integer(product.work.checked as u64))?;
+        work.set("reused", JSONValue::unsigned_integer(product.work.reused as u64))?;
+        work.set(
+            "implementations",
+            JSONValue::unsigned_integer(product.work.implementations as u64)
+        )?;
+        work.set(
+            "restored_instance_preparations",
+            JSONValue::unsigned_integer(product.work.restored_instance_preparations as u64)
+        )?;
+        work.set("rejected", encode(product.work.rejected)?)?;
+        work.set("generated", JSONValue::unsigned_integer(product.generated as u64))?;
+        index.set("work", &&work)?;
+        var partitions = JSONValue::object();
+        partitions.set("rebound_inputs", JSONValue::integer(product.work.rebound_inputs as i64))?;
+        partitions.set(
+            "checked_interfaces",
+            JSONValue::integer(product.work.checked_interfaces as i64)
+        )?;
+        partitions.set(
+            "revalidated_interfaces",
+            JSONValue::integer(product.work.revalidated_interfaces as i64)
+        )?;
+        partitions.set(
+            "revalidated_groups",
+            JSONValue::integer(product.work.revalidated_groups as i64)
+        )?;
+        partitions.set("settled_groups", JSONValue::integer(product.work.settled_groups as i64))?;
+        partitions.set("source_digests", JSONValue::integer(product.work.source_digests as i64))?;
+        partitions.set("shared_proofs", JSONValue::integer(product.work.shared_proofs as i64))?;
+        partitions.set(
+            "checked_observations",
+            JSONValue::integer(product.work.checked_observations as i64)
+        )?;
+        partitions.set(
+            "shared_observations",
+            JSONValue::integer(product.work.shared_observations as i64)
+        )?;
+        partitions.set("deferred_inputs", JSONValue::integer(product.work.deferred_inputs as i64))?;
+        partitions.set(
+            "encoded_interfaces",
+            JSONValue::integer(product.work.encoded_interfaces as i64)
+        )?;
+        partitions.set("retained", JSONValue::integer(product.work.retained_partitions as i64))?;
+        partitions.set("encoded_layouts", JSONValue::integer(product.work.encoded_layouts as i64))?;
+        index.set("partitions", &&partitions)?;
+        index.set("modules", encode_modules(modules)?)?;
+
+        let seal = digest(index.to_json()?.bytes);
+        index.set("seal", JSONValue::string(seal))?;
+        write_text_atomic(join(product.directory, "index.json"), index.to_json()?)?;
+        pending.set("scope", JSONValue::string(product.scope))?;
+        let stamp = digest(pending.to_json()?.bytes);
+        pending.set("seal", JSONValue::string(stamp))?;
+        let receipt = pending.to_json()?;
+        let staging = join(product.directory, "interfaces.pending.json");
+        if status(staging)? != .File || read_text(staging)? != receipt =>
+            write_text_atomic(staging, receipt)?;
+    } catch {
+        JSONValueError(_) => assert(false, "a semantic product index has fixed object fields"),
+    }
+}

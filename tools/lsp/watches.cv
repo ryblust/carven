@@ -1,0 +1,341 @@
+import .protocol using Outbox;
+import tools.workspace.project using ProjectDependencies;
+import tools.workspace.uri using uri_from_path;
+import std::collections using { ByteDigest, HashSet, Lookup }
+import std::fs using { FileError, filename, parent, status }
+import std::json using { JSONValue, JSONValueError }
+import std::utf using { ends_with, starts_with }
+
+private const method = "workspace/didChangeWatchedFiles";
+private const request_prefix = "carven-watches-";
+private const source_request = "carven-watches-sources";
+
+private const fn literal(path: str) -> String {
+    var escaped = String {};
+    for character in path.chars {
+        match character {
+            '*' | '?' | '[' | ']' | '{' | '}' => {
+                escaped.push('[');
+                escaped.push(character);
+                escaped.push(']');
+            },
+            _ => escaped.push(character),
+        }
+    }
+    return escaped;
+}
+
+private const fn watcher(
+    base: str,
+    pattern: str,
+    kind: i64,
+    relative: bool
+) -> JSONValue throw JSONValueError {
+    var glob = JSONValue::null();
+    if relative {
+        glob = JSONValue::object();
+        glob.set("baseUri", JSONValue::string(uri_from_path(base)))?;
+        glob.set("pattern", JSONValue::string(pattern))?;
+    } else {
+        let separator = if ends_with(base, "/") { "" } else { "/" };
+        glob = JSONValue::string(f"{literal(base)}{separator}{pattern}");
+    }
+    var result = JSONValue::object();
+    result.set("globPattern", &&glob)?;
+    result.set("kind", JSONValue::integer(kind))?;
+    return result;
+}
+
+private const fn directory(path: str) -> bool =>
+    try {
+        status(path)? == .Directory
+    } catch {
+        FileError(_) => false,
+    };
+
+private class WatchList {
+    items: JSONValue,
+    seen: HashSet<String>,
+    exact: HashSet<String>,
+    relative: bool,
+
+    const fn new(relative: bool) -> WatchList => {
+        items: JSONValue::array(),
+        seen: HashSet<String>::new(),
+        exact: HashSet<String>::new(),
+        relative: relative,
+    };
+
+    const fn add(&self, base: str, pattern: str, kind: i64) throw JSONValueError {
+        let key = f"{kind}:{base}/{pattern}";
+        if self.seen.insert(&&key) =>
+            self.items.push(watcher(base, pattern, kind, self.relative)?)?;
+    }
+
+    private const fn exact_path(&self, path: str, kind: i64) throw JSONValueError {
+        var base = parent(path);
+        var pattern = literal(filename(path));
+        while !base.is_empty() && !pattern.is_empty() {
+            if directory(base) {
+                self.add(base, pattern, kind)?;
+                return;
+            }
+            let next = parent(base);
+            if next == base => return;
+            pattern = f"{literal(filename(base))}/{pattern}";
+            base = next;
+        }
+    }
+
+    const fn path(&self, path: str) throw JSONValueError {
+        self.exact_path(path, 7)?;
+        // Editors can report only the renamed or newly created ancestor.
+        var ancestor = parent(path);
+        while !ancestor.is_empty() {
+            let next = parent(ancestor);
+            if next == ancestor => break;
+            let key = ancestor;
+            if !self.exact.insert(&&key) => break;
+            self.exact_path(ancestor, 5)?;
+            ancestor = next;
+        }
+    }
+
+    const fn result(self) -> JSONValue => self.items;
+}
+
+private const fn watch_list(
+    dependencies: ProjectDependencies,
+    relative: bool
+) -> JSONValue throw JSONValueError {
+    var list = WatchList::new(relative);
+    for path in dependencies.files {
+        list.path(path)?;
+    }
+    for path in dependencies.missing {
+        list.path(path)?;
+    }
+    for path in dependencies.directories {
+        list.path(path)?;
+        if directory(path) => list.add(path, "*", 5)?;
+    }
+    return list.result();
+}
+
+private const fn request(
+    &outbox: Outbox,
+    id: str,
+    operation: str,
+    field: str,
+    registration: JSONValue
+) throw JSONValueError {
+    var registrations = JSONValue::array();
+    let item = registration;
+    registrations.push(&&item)?;
+    var params = JSONValue::object();
+    params.set(field, &&registrations)?;
+    var value = JSONValue::object();
+    value.set("jsonrpc", JSONValue::string("2.0"))?;
+    value.set("id", JSONValue::string(id))?;
+    value.set("method", JSONValue::string(operation))?;
+    value.set("params", &&params)?;
+    outbox.send(value)?;
+}
+
+private const fn register(&outbox: Outbox, id: str, watchers: JSONValue) throw JSONValueError {
+    var options = JSONValue::object();
+    let registrations = watchers;
+    options.set("watchers", &&registrations)?;
+    var registration = JSONValue::object();
+    registration.set("id", JSONValue::string(id))?;
+    registration.set("method", JSONValue::string(method))?;
+    registration.set("registerOptions", &&options)?;
+    request(&outbox, id, "client/registerCapability", "registrations", registration)?;
+}
+
+private const fn unregister(&outbox: Outbox, id: str, previous: str) throw JSONValueError {
+    var registration = JSONValue::object();
+    registration.set("id", JSONValue::string(previous))?;
+    registration.set("method", JSONValue::string(method))?;
+    request(&outbox, id, "client/unregisterCapability", "unregisterations", registration)?;
+}
+
+private struct RegisteredWatches {
+    id: String,
+    digest: (u64, u64),
+}
+
+private struct ProjectWatches {
+    root: String,
+    active: Lookup<RegisteredWatches>,
+    pending: Lookup<RegisteredWatches>,
+    refresh: bool,
+    retired: bool,
+}
+
+private enum SourceWatches {
+    Waiting,
+    Pending,
+    Complete,
+}
+
+struct WatchReply {
+    refresh: String,
+    declined: bool,
+}
+
+class Watches {
+    projects: Vector<ProjectWatches>,
+    source_watch: SourceWatches,
+    sequence: u64,
+
+    const fn new() -> Watches => {
+        source_watch: .Waiting,
+        ...
+    };
+
+    const fn sources(&self, &outbox: Outbox, roots: [String], relative: bool) throw JSONValueError {
+        if roots.is_empty() || self.source_watch != .Waiting => return;
+        var watchers = JSONValue::array();
+        for root in roots {
+            watchers.push(watcher(root, "**/*.cv", 7, relative)?)?;
+        }
+        register(&outbox, source_request, watchers)?;
+        self.source_watch = .Pending;
+    }
+
+    private const fn project_position(self, root: str) -> usize {
+        for index in 0..self.projects.length() {
+            if self.projects[index].root == root => return index;
+        }
+        return self.projects.length();
+    }
+
+    const fn forget(&self, &outbox: Outbox, root: str) throw JSONValueError {
+        let position = self.project_position(root);
+        if position == self.projects.length() => return;
+        match self.projects[position].active {
+            .Found(watch) => {
+                self.sequence += 1;
+                unregister(&outbox, f"{request_prefix}remove-{self.sequence}", watch.id)?;
+            },
+            .Missing => {},
+        }
+        self.projects[position].active = .Missing;
+        match self.projects[position].pending {
+            .Found(_) => { self.projects[position].retired = true; },
+            .Missing => self.projects.remove(position),
+        }
+    }
+
+    const fn project(
+        &self,
+        &outbox: Outbox,
+        root: str,
+        dependencies: ProjectDependencies,
+        relative: bool
+    ) throw JSONValueError {
+        let watchers = watch_list(dependencies, relative)?;
+        let text = watchers.to_json()?;
+        var hash = ByteDigest::new();
+        hash.update(text.bytes);
+        let digest = hash.value();
+        let position = self.project_position(root);
+        if position == self.projects.length() => self.projects.push({
+            root: root,
+            ...
+        });
+        self.projects[position].retired = false;
+        match self.projects[position].pending {
+            .Found(previous) => {
+                // The workspace owns the latest desired dependencies. Re-read only on a reply.
+                self.projects[position].refresh = previous.digest != digest;
+                return;
+            },
+            .Missing => {},
+        }
+        match self.projects[position].active {
+            .Found(current) if current.digest == digest => return,
+            _ => {},
+        }
+        self.sequence += 1;
+        let id = f"{request_prefix}project-{self.sequence}";
+        register(&outbox, id, watchers)?;
+        self.projects[position].pending = .Found({
+            id: id,
+            digest: digest
+        });
+    }
+
+    private const fn confirm(
+        &self,
+        &outbox: Outbox,
+        position: usize,
+        registered: RegisteredWatches,
+        declined: bool
+    ) -> WatchReply throw JSONValueError {
+        if self.projects[position].retired {
+            self.projects.remove(position);
+            if !declined {
+                self.sequence += 1;
+                unregister(&outbox, f"{request_prefix}remove-{self.sequence}", registered.id)?;
+            }
+            return {};
+        }
+        let refresh = if self.projects[position].refresh {
+            self.projects[position].root
+        } else { String {} };
+        self.projects[position].pending = .Missing;
+        self.projects[position].refresh = false;
+        if !declined {
+            let previous = self.projects[position].active;
+            self.projects[position].active = .Found(registered);
+            match previous {
+                .Found(old) => {
+                    self.sequence += 1;
+                    unregister(&outbox, f"{request_prefix}remove-{self.sequence}", old.id)?;
+                },
+                .Missing => {},
+            }
+        }
+        return {
+            refresh: refresh,
+            declined: declined
+        };
+    }
+
+    const fn response(&self, &outbox: Outbox, value: JSONValue) -> WatchReply throw JSONValueError {
+        if !value.has("id")? => return {};
+        let identifier = value.get("id")?;
+        if identifier.kind() != .String => return {};
+        let id = identifier.as_str()?;
+        if !starts_with(id, request_prefix) || !value.has("jsonrpc")? => return {};
+        let protocol = value.get("jsonrpc")?;
+        if protocol.kind() != .String || protocol.as_str()? != "2.0" => return {};
+        let declined = value.has("error")?;
+        if declined {
+            if value.has("result")? || value.get("error")?.kind() != .Object => return {};
+        } else if !value.has("result")? || value.get("result")?.kind() != .Null => return {};
+
+        if id == source_request && self.source_watch == .Pending {
+            self.source_watch = .Complete;
+            return {
+                declined: declined,
+                ...
+            };
+        }
+        for index in 0..self.projects.length() {
+            let pending = self.projects[index].pending;
+            match pending {
+                .Found(item) if item.id == id => return self.confirm(
+                    &outbox,
+                    index,
+                    item,
+                    declined
+                )?,
+                _ => {},
+            }
+        }
+        return {};
+    }
+}

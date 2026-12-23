@@ -1,0 +1,541 @@
+import .catalog using ModuleScope;
+import .initializers using Initializers;
+import .model using {
+    bound_instance,
+    AnalysisError,
+    analysis_error,
+    CheckedBody,
+    CheckedProgramView,
+    FunctionID,
+    CallTarget,
+    StaticRootID,
+    StaticValues,
+    loaded_constant,
+}
+import evaluation.value.storage using { ObjectID, has_value, value_count, value_row }
+import semantic.callable.contracts using function_source;
+import semantic.constant.roots using StaticRootRegistry;
+import semantic.type.canonical using { Intrinsic, TypeID }
+import source.text using Span;
+import std::collections using Lookup;
+
+struct WorkerSite {
+    source: usize,
+    span: Span,
+    worker: FunctionID,
+    parameter: Lookup<StaticRootID>,
+}
+private enum Domain {
+    Owned,
+    Local,
+    Shared
+}
+private struct Proof {
+    owned: Vector<bool>,
+    local: Vector<bool>,
+    shared: Vector<bool>,
+    objects: Vector<bool>,
+    functions: Vector<bool>,
+}
+private const fn flags(count: usize) -> Vector<bool> {
+    var output = Vector<bool>::with_capacity(count);
+    for _ in 0..count {
+        output.push(false);
+    }
+    return output;
+}
+
+private const fn types(
+    p: CheckedProgramView,
+    root: TypeID,
+    domain: Domain,
+    &seen: Vector<bool>
+) -> str {
+    if seen[root.index] => return "";
+    var pending: Vector<TypeID> = [root];
+    while !pending.is_empty() {
+        let id = pending.pop();
+        if seen[id.index] => continue;
+        seen[id.index] = true;
+        match p.types[id.index].kind {
+            .Builtin(k) => {
+                if domain == .Owned && (k == .Str || k == .StrCharsView) =>
+                    return "borrowed text in transferred value";
+            },
+            .CppNamed(_) | .CppQuery(_) =>
+                return "native representation has no proven transfer and destruction contract",
+            .Operation(_, _) | .Callable(_) => return "retained operation or callable",
+            .Pointer(t, _) => {
+                if domain != .Local => return "pointer in transferred or shared value";
+                pending.push(t);
+            },
+            .Slice(t) => {
+                if domain == .Owned => return "borrowed slice in transferred value";
+                pending.push(t);
+            },
+            .Array(t, _) | .Vector(t) | .Range(t) => pending.push(t),
+            .Tuple(fields) => pending.append(fields),
+            .Enum(i) => {
+                for item in p.enums[i].cases {
+                    pending.append(item.payload);
+                }
+            },
+            .Record(i) => {
+                if p.records[i].origin != .Declared => return "captured closure state";
+                for field in p.records[i].fields {
+                    pending.push(field.value_type);
+                }
+            },
+        }
+    }
+    return "";
+}
+
+// During static execution the owning session has materialized the argument,
+// but the final frozen snapshot need not exist yet. Both stages read that
+// same live binding before the worker may run.
+private const fn frozen_root(
+    p: CheckedProgramView,
+    values: StaticValues,
+    id: StaticRootID,
+    &proof: Proof
+) -> str {
+    var root = ObjectID {};
+    match loaded_constant(values.loaded, id, .TypeDependency) {
+        .Found(object) => { root = object; },
+        .Missing => return "unavailable frozen root",
+    }
+    var pending: Vector<ObjectID> = [root];
+    while !pending.is_empty() {
+        let obj = pending.pop();
+        if !has_value(values.objects, obj) => return "missing frozen object";
+        if proof.objects[obj.index] => continue;
+        let v = addressof(value_row(values.objects, obj.index)[0]);
+        // Erased function identities carry no data. Never mark a callable
+        // safe as part of a larger value or allow an indirect runtime use.
+        match v->kind {
+            .Callable(.Function(_)) if obj.index == root.index => return "",
+            _ => {},
+        }
+        proof.objects[obj.index] = true;
+        let problem = types(p, v->value_type, .Shared, &proof.shared);
+        if !problem.is_empty() => return problem;
+        match v->kind {
+            .Elements(ids) | .Enum(_, ids) => ids.view().append_to(&pending),
+            .Vector(items) => pending.append(items.elements),
+            .Slice(view) | .TextView(view) => pending.push(view.source),
+            .Range(first, last, _) => {
+                pending.push(first);
+                pending.push(last);
+            },
+            .Unit
+                | .Integer(_)
+                | .Real(_)
+                | .Real32(_)
+                | .Boolean(_)
+                | .Character(_)
+                | .Text(_)
+                | .EmptySlice
+                | .Bytes(_)
+                | .Floats(_)
+                | .Mask(_) => {},
+            _ => return "frozen object retains unproven state",
+        }
+    }
+    return "";
+}
+
+private const fn local_intrinsic(kind: Intrinsic) -> bool =>
+    match kind {
+        .IntegerParse
+            | .FloatParse
+            | .FloatIsFinite
+            | .VectorNew
+            | .VectorWithCapacity
+            | .VectorFromSlice
+            | .VectorReserve
+            | .VectorCapacity
+            | .VectorRemove
+            | .VectorPop
+            | .VectorTruncate
+            | .VectorClear
+            | .Swap
+            | .VectorPush
+            | .VectorAppend
+            | .SequenceLength
+            | .SequenceIsEmpty
+            | .SequenceFirst
+            | .SequenceLast
+            | .SequenceSlice
+            | .StringNew
+            | .StringFromStr
+            | .StrFromUtf8Unchecked
+            | .CharFromU32
+            | .CharFromU32Unchecked
+            | .StringAppend
+            | .StringClear
+            | .StringPush
+            | .StringByteLength
+            | .StringBytes
+            | .StringChars
+            | .StringAsStr
+            | .Simd(_)
+            | .FloatAbs
+            | .FloatMin
+            | .FloatMax
+            | .FloatClamp
+            | .IntegerMin
+            | .IntegerMax
+            | .IntegerClamp
+            | .SequenceContains
+            | .SequenceIndexOf
+            | .FloatSqrt => true,
+    };
+
+private const fn check_worker(
+    p: CheckedProgramView,
+    values: StaticValues,
+    root: FunctionID,
+    &proof: Proof,
+    &missing: Vector<FunctionID>
+) -> String throw AnalysisError {
+    let target = p.functions[root.index].callable;
+    match p.callables[target.index].product {
+        .Ready(c) => {
+            if c.asynchronous || c.parameters.length() != 1 =>
+                return "worker must accept one input synchronously";
+            // A synchronous read cannot outlive the call. Take inputs, results
+            // and failures must remain valid independently of the source slice.
+            var crossing: Vector<TypeID> = [c.result];
+            let input = c.parameters[0];
+            match input.access {
+                .Read => {
+                    let reason = types(p, input.value_type, .Shared, &proof.shared);
+                    if !reason.is_empty() => return f"shared input: {reason}";
+                },
+                .Take => crossing.push(input.value_type),
+                .Write => return "worker cannot modify a shared input",
+            }
+            crossing.append(c.failures);
+            for t in crossing {
+                let reason = types(p, t, .Owned, &proof.owned);
+                if !reason.is_empty() => return f"transfer: {reason}";
+            }
+        },
+        _ => return "missing checked contract",
+    }
+    var pending: Vector<FunctionID> = [root];
+    while !pending.is_empty() {
+        let id = pending.pop();
+        if proof.functions[id.index] => continue;
+        proof.functions[id.index] = true;
+        let function = addressof(p.functions[id.index]);
+        let decl = addressof(
+            p.declarations[p.callables[function->callable.index].definition.index]
+        );
+        match p.callables[function->callable.index].product {
+            .Ready(c) => {
+                if c.asynchronous => return f"{decl->name}: asynchronous call";
+                for failure in c.failures {
+                    let issue = types(p, failure, .Local, &proof.local);
+                    if !issue.is_empty() => return f"{decl->name}: {issue}";
+                }
+            },
+            _ => return f"{decl->name}: incomplete contract",
+        }
+        match function->body {
+            .Source(body) => {
+                for root_id in body.initializers {
+                    let issue = frozen_root(p, values, root_id, &proof);
+                    if !issue.is_empty() => return f"{decl->name}: {issue}";
+                }
+                for binding in body.bindings {
+                    match binding.storage {
+                        .Constant(site) => {
+                            let reason = frozen_root(p, values, site.root, &proof);
+                            if !reason.is_empty() => return f"{decl->name}: {reason}";
+                        },
+                        .Runtime => {
+                            let issue = types(p, binding.value_type, .Local, &proof.local);
+                            if !issue.is_empty() => return f"{decl->name}: {issue}";
+                        },
+                    }
+                }
+                for region in body.regions {
+                    for statement in region.statements {
+                        match statement.kind {
+                            .StartChild(_, _) => return f"{decl->name}: starts a child",
+                            .Bind(_, _)
+                                | .Assign(_, _, _)
+                                | .RestoreOwner(_, _)
+                                | .Return(_)
+                                | .ReturnVoid
+                                | .Expression(_)
+                                | .While(_, _, _)
+                                | .For(_)
+                                | .ExpandedLoop(_)
+                                | .Control(_)
+                                | .Break
+                                | .Continue
+                                | .Throw(_)
+                                | .Rethrow(_) => {},
+                        }
+                    }
+                }
+                for e in body.expressions {
+                    let issue = types(p, e.value_type, .Local, &proof.local);
+                    if !issue.is_empty() => return f"{decl->name}: {issue}";
+                    match e.kind {
+                        .Call(.Instance(f), _) => {
+                            match p.functions[f.index].body {
+                                .Native(_) => {
+                                    let native = p.callables[p.functions[f.index].callable.index].definition;
+                                    let origin = function_source(
+                                        p.declarations,
+                                        p.callables,
+                                        *function
+                                    );
+                                    throw handoff_error(
+                                        origin.source,
+                                        e.span,
+                                        f"native call {p.declarations[native.index].name} has no worker contract"
+                                    );
+                                },
+                                _ => {},
+                            }
+                            pending.push(f);
+                        },
+                        .Constant(site) => {
+                            let reason = frozen_root(p, values, site.root, &proof);
+                            if !reason.is_empty() => return f"{decl->name}: {reason}";
+                        },
+                        .Call(.Source(_), _)
+                            | .FunctionValue(_)
+                            | .ClosureView(_, _, _)
+                            | .Invoke(_, _)
+                            | .CallableWiden(_) =>
+                            return f"{decl->name}: unresolved or indirect call",
+                        .Await(_)
+                            | .Compose(_, _)
+                            | .Timeout(_)
+                            | .Child(_)
+                            | .Print(_, _)
+                            | .Cpp(_) => return f"{decl->name}: external execution effect",
+                        .Report(r) => {
+                            if r.kind != .Assert => return f"{decl->name}: test reporting state";
+                        },
+                        .Freeze(_) | .Metadata(_) =>
+                            return f"{decl->name}: unresolved static expression",
+                        .Cast(_, _) => { match p.types[e.value_type.index].kind {
+                                .Pointer(_, _) => return f"{decl->name}: unproven pointer cast",
+                                _ => {},
+                            } },
+                        .Intrinsic(kind, _) => {
+                            if !local_intrinsic(kind) => return f"{decl->name}: unknown intrinsic";
+                        },
+                        .Default
+                            | .Null
+                            | .Integer(_)
+                            | .Text(_)
+                            | .Format(_)
+                            | .Character(_)
+                            | .Boolean(_)
+                            | .Local(_)
+                            | .Take(_)
+                            | .AddressOf(_)
+                            | .Dereference(_)
+                            | .Unary(_, _)
+                            | .Binary(_, _, _)
+                            | .Range(_, _, _)
+                            | .Field(_, _)
+                            | .Index(_, _)
+                            | .Construct(_)
+                            | .EnumCase(_, _)
+                            | .Tuple(_)
+                            | .Control(_)
+                            | .VectorLiteral(_)
+                            | .Array(_)
+                            | .Propagate(_)
+                            | .Floating(_) => {},
+                    }
+                }
+            },
+            .Reserved => missing.push(id),
+            .Native(_) | .Provided(_) => return f"{decl->name}: no checked source body",
+        }
+    }
+    return "";
+}
+
+private const fn handoff_error(source: usize, span: Span, message: str) -> AnalysisError =>
+    analysis_error(source, span, f"parallel handoff: {message}");
+
+// A dispatch consumes the kernel's static work argument at the dispatch site.
+const fn dispatch_input(arguments: [Vector<StaticRootID>], kernel: FunctionID) -> StaticRootID =>
+    arguments[kernel.index][0];
+
+const fn dispatch_worker(p: CheckedProgramView, id: FunctionID) -> FunctionID {
+    let root = dispatch_input(p.instance_arguments, id);
+    let object = p.constants.roots()[root.index];
+    match p.constants.values()[object.index].kind {
+        .Callable(.Function(target)) => return bound_instance(p, target),
+        _ => assert(false, "dispatch has a checked function identity"),
+    }
+}
+
+private const fn collect(
+    p: CheckedProgramView,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    source: usize,
+    &sites: Vector<WorkerSite>
+) throw AnalysisError {
+    for e in body.expressions {
+        if !e.dispatch => continue;
+        match e.kind {
+            .Call(.Instance(id), _) => {
+                sites.push({
+                    source: source,
+                    span: e.span,
+                    worker: dispatch_worker(p, id),
+                    parameter: .Found(p.instance_arguments[id.index][0])
+                });
+            },
+            _ => throw handoff_error(source, e.span, "invalid dispatch operation"),
+        }
+    }
+}
+
+const fn worker_sites(
+    p: CheckedProgramView,
+    scopes: [ModuleScope]
+) -> Vector<WorkerSite> throw AnalysisError {
+    var sites: Vector<WorkerSite> = [];
+    // An import permits dispatch. Only marked calls actually cross domains.
+    var possible = false;
+    for scope in scopes {
+        if scope.can_dispatch {
+            possible = true;
+            break;
+        }
+    }
+    if !possible => return [];
+    for f in p.functions {
+        match f.body {
+            .Source(b) => {
+                let source = function_source(p.declarations, p.callables, f).source;
+                if scopes[source].can_dispatch => collect(p, b, source, &sites)?;
+            },
+            _ => {},
+        }
+    }
+    for item in p.tests {
+        if scopes[item.origin.source].can_dispatch =>
+            collect(p, item.body, item.origin.source, &sites)?;
+    }
+    return sites;
+}
+
+private const fn evaluated_span(
+    initializers: Initializers,
+    source: usize,
+    span: Span,
+    position: usize
+) -> Span {
+    for def in initializers.definitions() {
+        if def.root.source != source => continue;
+        for call in def.root.body.expressions {
+            if call.span.start != span.start || call.span.end != span.end => continue;
+            match call.kind {
+                .Call(.Source(_), args) if position < args.length() =>
+                    return def.root.body.expressions[args[position].index].span,
+                _ => {},
+            }
+        }
+    }
+    return span;
+}
+
+private const fn report_worker(
+    p: CheckedProgramView,
+    initializers: Initializers,
+    roots: StaticRootRegistry,
+    site: WorkerSite,
+    reason: str
+) throw AnalysisError {
+    match site.parameter {
+        .Found(parameter) => {
+            let bindings = roots.argument_origins();
+            var current = parameter;
+            var index = bindings.length();
+            while index != 0 {
+                index -= 1;
+                let (bound, origin) = bindings[index];
+                if bound.index != current.index => continue;
+                match origin {
+                    .Evaluated(source, span) => {
+                        match roots.view().sources[current.index].key.site {
+                            .Parameter(_, position) => throw handoff_error(
+                                source,
+                                evaluated_span(initializers, source, span, position),
+                                reason
+                            ),
+                            _ => {},
+                        }
+                    },
+                    .Bound(argument) => {
+                        if !initializers.has_definition(argument) => break;
+                        let slot = initializers.definition_index(argument);
+                        let root = addressof(initializers.definitions()[slot].root);
+                        if root->body.expressions.length() == 1 {
+                            match root->body.expressions[0].kind {
+                                .Constant(ref) => {
+                                    match roots.view().sources[ref.root.index].key.site {
+                                        .Parameter(_, _) => {
+                                            current = ref.root;
+                                            continue;
+                                        },
+                                        _ => {},
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                        throw handoff_error(root->source, root->span, reason);
+                    },
+                }
+            }
+        },
+        _ => {},
+    }
+    let callable = p.functions[site.worker.index].callable;
+    let declaration = p.callables[callable.index].definition;
+    match p.declarations[declaration.index].origin {
+        .Source(origin) => throw handoff_error(origin.source, origin.name_span, reason),
+        .Provided => throw handoff_error(site.source, site.span, reason),
+    }
+}
+
+const fn worker_requests(
+    initializers: Initializers,
+    roots: StaticRootRegistry,
+    p: CheckedProgramView,
+    values: StaticValues,
+    sites: [WorkerSite]
+) -> Vector<FunctionID> throw AnalysisError {
+    var missing: Vector<FunctionID> = [];
+    if sites.is_empty() => return [];
+    // All sites see one checked program. Revisit reserved bodies in the next
+    // request after materialization, never once per caller in this snapshot.
+    var proof = Proof {
+        owned: flags(p.types.length()),
+        local: flags(p.types.length()),
+        shared: flags(p.types.length()),
+        objects: flags(value_count(values.objects)),
+        functions: flags(p.functions.length())
+    };
+    for site in sites {
+        let reason = check_worker(p, values, site.worker, &proof, &missing)?;
+        if !reason.is_empty() => report_worker(p, initializers, roots, site, reason)?;
+    }
+    return missing;
+}

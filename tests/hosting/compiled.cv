@@ -1,0 +1,28 @@
+import std::async using yield_once;
+import "opaque.hpp" using hosting_test::Counted;
+
+private struct Ticket {
+    code: i32,
+}
+
+private import(cpp) fn read(code: i32) -> i32;
+private import(cpp) async fn request(code: i32) -> i32;
+
+private export(cpp) fn answer(ticket: Ticket) -> i32 => read(ticket.code) + 1;
+
+private export(cpp) async fn later(value: i32) -> i32 {
+    await yield_once();
+    return value * 2;
+}
+
+private export(cpp) async fn requested(code: i32) -> i32 => await request(code);
+
+private import(cpp) fn sample() -> Counted;
+private import(cpp) fn consume(&&value: Counted) -> i32;
+
+private export(cpp) fn copied_carrier() -> i32 {
+    let original = sample();
+    let duplicate = original;
+    let _ = consume(&&original);
+    return consume(&&duplicate);
+}

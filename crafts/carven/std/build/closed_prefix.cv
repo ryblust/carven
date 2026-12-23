@@ -1,0 +1,856 @@
+import .artifacts using {
+    claim_closed_storage,
+    closed_role_proof_file,
+    closed_role_proof_marker,
+    digest_name
+}
+import .fingerprint using {
+    MetadataFrameError,
+    Signatures,
+    append_part,
+    fingerprint,
+    metadata_key,
+    read_part,
+    signature_key
+}
+import .objects using {
+    ObjectFile,
+    current_dependencies,
+    object_dependencies,
+    prefix_file,
+    publish_object
+}
+import .prefix using { guarded_sdk_header, sdk_spelling }
+import .progress using Progress;
+import std::ascii using { is_alphanumeric, is_digit }
+import std::compiler.timing using { begin_phase, end_phase }
+import std::build using BuildError;
+import std::collections using { HashSet, Lookup }
+import std::compiler using PrecompiledHeader;
+import std::fs using {
+    FileError,
+    FileLock,
+    canonical,
+    filename,
+    join,
+    link_status,
+    parent,
+    read_text,
+    remove,
+    resolve,
+    write_text_atomic,
+    write_text_new
+}
+import std::process using { CommandGroup, ProcessError, environment_set }
+import std::utf using { contains, ends_with, find, split_char, starts_with }
+import .platform using cached_text;
+
+private const fn file_slot(path: str) -> bool throw FileError {
+    let status = link_status(path)?;
+    return status == .File || status == .Missing;
+}
+
+private const fn probe(
+    command: [String],
+    stdout: str,
+    stderr: str,
+    variables: [String]
+) -> bool throw FileError + ProcessError {
+    if (!stdout.is_empty() && !file_slot(stdout)?) || !file_slot(stderr)? => return false;
+    let group = CommandGroup::new();
+    group.spawn_with(
+        command[0],
+        command.slice(1, command.length()),
+        {
+            stdout: stdout,
+            stderr: stderr,
+            ...
+        },
+        variables
+    )?;
+    return group.wait()?.status == 0;
+}
+
+private const fn wrapper(hint: PrecompiledHeader) -> String {
+    if hint.sdk_includes.is_empty() => return "";
+    var text: String = "#pragma once\n";
+    for include in hint.sdk_includes {
+        if !sdk_spelling(include) => return "";
+        text.append_format(f"#include <{include}>\n");
+    }
+    return if cached_text(hint.header) == text { &&text } else { String {} };
+}
+
+private const fn common_arguments(
+    arguments: [String],
+    generated: str
+) -> Vector<String> throw FileError {
+    var common: Vector<String> = [];
+    var removed = false;
+    for argument in arguments {
+        if starts_with(argument, "-I")
+            && resolve(str::from_utf8_unchecked(argument.bytes.slice(2, argument.byte_length())))?
+            == generated
+        {
+            removed = true;
+        } else {
+            common.push(argument);
+        }
+    }
+    return if removed { &&common } else { [] };
+}
+
+private const fn in_directory(path: str, root: str) -> bool =>
+    !root.is_empty() && starts_with(path, f"{root}/");
+
+private const fn same_paths(left: [String], right: [String]) -> bool {
+    if left.length() != right.length() => return false;
+    for index in 0..left.length() {
+        if left[index] != right[index] => return false;
+    }
+    return true;
+}
+
+private const macro_file = "prefix-macros.state";
+private const macro_marker = "carven-closed-prefix-macros-v1\n";
+
+private const fn identifier_byte(byte: u8) -> bool =>
+    byte == 0x5f || is_alphanumeric(byte);
+
+// Clang's -dD output records the macro definitions encountered by the
+// physical action, including predefined and command-line macros. Keep even
+// names subsequently undefined or restored so this is an upper bound.
+private const fn macro_names(text: str) -> String {
+    const directive = "\n#define ";
+    var names = String {};
+    var tail = text;
+    while true {
+        let offset = match find(tail, directive) {
+            .Found(index) => index + directive.byte_length(),
+            .Missing => tail.byte_length(),
+        };
+        if offset == tail.byte_length() => return names;
+        let bytes = tail.bytes;
+        var end = offset;
+        while end < bytes.length() && identifier_byte(bytes[end]) {
+            end += 1;
+        }
+        if end == offset
+            || end == bytes.length()
+            || (bytes[end] != 0x28
+                && bytes[end] != 0x20
+                && bytes[end] != 0x09
+                && bytes[end] != 0x0a) =>
+            return "";
+        names.append(str::from_utf8_unchecked(bytes.slice(offset, end)));
+        names.append("\n");
+        tail = str::from_utf8_unchecked(bytes.slice(end, bytes.length()));
+    }
+    return names;
+}
+
+private const fn macro_stamp(prefix: str, inputs: str, names: str) -> String {
+    let directory = parent(prefix);
+    let stamp = signature_key(
+        [prefix, join(directory, "runtime-prefix.d"), join(directory, "runtime-prefix.state")],
+        [macro_marker, inputs, names]
+    );
+    return if stamp.is_empty() { "" } else { fingerprint([], [stamp]) };
+}
+
+private const fn publish_macros(prefix: str, inputs: str, names: str) -> bool throw FileError {
+    let stamp = macro_stamp(prefix, inputs, names);
+    if stamp.is_empty() => return false;
+    var record: String = macro_marker;
+    append_part(&record, inputs);
+    append_part(&record, names);
+    append_part(&record, stamp);
+    let path = join(parent(prefix), macro_file);
+    match link_status(path)? {
+        .Missing => write_text_new(path, record)?,
+        .File => {},
+        _ => return false,
+    }
+    return link_status(path)? == .File && read_text(path)? == record;
+}
+
+private const fn checked_macro_names(prefix: str, expected_inputs: str) -> String {
+    if filename(prefix) != "runtime-prefix.pch" => return "";
+    try {
+        let directory = parent(prefix);
+        let path = join(directory, macro_file);
+        for input in [
+            prefix,
+            join(directory, "runtime-prefix.d"),
+            join(directory, "runtime-prefix.state"),
+            path,
+        ] {
+            if link_status(input)? != .File => return "";
+        }
+        let record = read_text(path)?;
+        if !starts_with(record, macro_marker) => return "";
+        var offset = macro_marker.byte_length();
+        let inputs = read_part(record, &offset)?;
+        let names = read_part(record, &offset)?;
+        let stamp = read_part(record, &offset)?;
+        if offset != record.byte_length()
+            || stamp.is_empty()
+            || names.is_empty()
+            || (!expected_inputs.is_empty() && inputs != expected_inputs)
+            || filename(directory) != fingerprint([], [inputs, names])
+            || macro_stamp(prefix, inputs, names) != stamp =>
+            return "";
+        return names;
+    } catch {
+        FileError(_) | MetadataFrameError(_) => { return ""; },
+    }
+}
+
+const fn prefix_macros(prefix: str) -> HashSet<String> {
+    var result = HashSet<String>::new();
+    for name in split_char(checked_macro_names(prefix, ""), '\n') {
+        if name.is_empty() => continue;
+        let word = name;
+        result.insert(&&word);
+    }
+    return result;
+}
+
+private const fn supported_arguments(arguments: [String]) -> bool {
+    for argument in arguments.slice(1, arguments.length()) {
+        if starts_with(argument, "-I") && argument.byte_length() > 2 => continue;
+        if argument == "-std=c++20"
+            || argument == "-std=c++23"
+            || argument == "-D_LIBCPP_REMOVE_TRANSITIVE_INCLUDES"
+            || argument == "-DCARVEN_LINKED_RUNTIME"
+            || argument == "-DNDEBUG"
+            || argument == "-O0"
+            || argument == "-O3"
+            || argument == "-Os"
+            || argument == "-g"
+            || argument == "-fno-rtti"
+            || argument == "-fno-exceptions"
+            || argument == "-fvisibility=hidden"
+            || argument == "-fvisibility-inlines-hidden"
+            || argument == "-flto=thin"
+            || argument == "-Wall"
+            || argument == "-Wextra"
+            || argument == "-Werror" =>
+            continue;
+        return false;
+    }
+    return true;
+}
+
+private const fn prefix_text(
+    text: str,
+    header: str,
+    role_root: str,
+    include_count: usize
+) -> String {
+    let marker = f" \"{header}\"";
+    let first = f"# 1{marker}\n";
+    if !starts_with(text, first) => return "";
+    var returns: Vector<String> = [];
+    for line in 1..include_count + 3 {
+        returns.push(f"# {line}{marker} 2");
+    }
+    // Walk only Clang line markers; copy ordinary source text in spans.
+    var result: String = "# 1 \"<carven-prefix>\"";
+    var tail = str::from_utf8_unchecked(
+        text.bytes.slice(first.byte_length() - 1, text.byte_length())
+    );
+    while true {
+        let offset = match find(tail, "\n# ") {
+            .Found(index) => index + 1,
+            .Missing => tail.byte_length(),
+        };
+        if offset == tail.byte_length() {
+            result.append(tail);
+            return result;
+        }
+        result.append(str::from_utf8_unchecked(tail.bytes.slice(0, offset)));
+        let marker_text = str::from_utf8_unchecked(tail.bytes.slice(offset, tail.byte_length()));
+        let size = match find(marker_text, "\n") {
+            .Found(index) => index,
+            .Missing => marker_text.byte_length(),
+        };
+        if size == marker_text.byte_length() => return "";
+        let line = str::from_utf8_unchecked(marker_text.bytes.slice(0, size));
+        if contains(line, marker) {
+            var returned = false;
+            for step in 0..returns.length() {
+                if line != returns[step] => continue;
+                result.append_format(f"# {step + 1} \"<carven-prefix>\" 2");
+                returned = true;
+                break;
+            }
+            if !returned => return "";
+        } else {
+            if contains(line, role_root) || contains(line, "/generated/") => return "";
+            result.append(line);
+        }
+        tail = str::from_utf8_unchecked(marker_text.bytes.slice(size, marker_text.byte_length()));
+    }
+    return result;
+}
+
+private struct PrefixProbe {
+    text: String,
+    dependencies: Vector<String>,
+}
+
+private const fn prefix_dependencies(
+    paths: [String],
+    header: str
+) -> Vector<String> throw FileError {
+    var inputs: Vector<String> = [];
+    var found = false;
+    for dependency in paths {
+        let physical = canonical(dependency)?;
+        if physical == header {
+            found = true;
+        } else {
+            inputs.push(physical);
+        }
+    }
+    return if found { &&inputs } else { [] };
+}
+
+private const fn preprocess(
+    arguments: [String],
+    header: str,
+    role_root: str,
+    include_count: usize,
+    output: str,
+    variables: [String]
+) -> PrefixProbe throw FileError + ProcessError {
+    let out = f"{output}.ii";
+    let dependencies = f"{output}.d";
+    let error = f"{output}.stderr";
+    var compiler = Vector<String>::from_slice(arguments);
+    compiler.append(
+        [
+            "-E",
+            "-dD",
+            "-Werror",
+            "-Wsystem-headers",
+            "-Werror=date-time",
+            "-MD",
+            "-MF",
+            dependencies,
+            "-MT",
+            "object",
+            "-x",
+            "c++-header",
+            header,
+            "-o",
+            out,
+        ]
+    );
+    remove(out)?;
+    remove(dependencies)?;
+    if !probe(compiler, "", error, variables)? || !read_text(error)?.is_empty() => return {};
+    let action = ObjectFile {
+        dependency_file: dependencies,
+        ...
+    };
+    return {
+        text: prefix_text(read_text(out)?, header, role_root, include_count),
+        dependencies: prefix_dependencies(object_dependencies(action), header)?,
+    };
+}
+
+// The stock driver's dry-run prints a quoted argv. This narrow lane accepts
+// simple quoted words and gives other spellings back to the ordinary compiler.
+private const fn scanner(data: str) -> Vector<String> {
+    for line in split_char(data, '\n') {
+        if !contains(line, "\"-cc1depscan\"") => continue;
+        var words: Vector<String> = [];
+        for piece in split_char(line, ' ') {
+            if piece.is_empty() => continue;
+            if piece.byte_length() < 2
+                || !starts_with(piece, "\"")
+                || !ends_with(piece, "\"")
+                || contains(piece, "\\") =>
+                return [];
+            let value = str::from_utf8_unchecked(piece.bytes.slice(1, piece.byte_length() - 1));
+            if contains(value, "\"") => return [];
+            words.push(value);
+        }
+        return words;
+    }
+    return [];
+}
+
+private struct IncludeTree {
+    id: String,
+    driver: String,
+}
+
+private const fn driver_identity(parsed: [String], response: str) -> String throw FileError {
+    // The driver inserts a unique response path both before and inside the
+    // cc1 arguments. Replace only that path when recording its actual recipe.
+    if parsed.length() < 6 || parsed[3] != "-o" || parsed[5] != "-cc1-args" => return "";
+    let temporary = parsed[4];
+    var actual: Vector<String> = [];
+    for item in parsed {
+        actual.push(if item == temporary { response } else { item });
+    }
+    let spelling = parsed[0];
+    let physical = canonical(spelling)?;
+    let recipe = signature_key([spelling, physical], [metadata_key(actual)]);
+    return if recipe.is_empty() { "" } else { fingerprint([], [recipe]) };
+}
+
+private const fn include_tree(
+    arguments: [String],
+    header: str,
+    common: str,
+    output: str,
+    cas: str,
+    scan_inputs: bool
+) -> IncludeTree throw FileError + ProcessError {
+    let driver = f"{output}.driver";
+    let response = f"{output}.rsp";
+    let id = f"{output}.tree";
+    let error = f"{output}.scan.stderr";
+    if !file_slot(response)? || !file_slot(id)? => return {};
+    var command = Vector<String>::from_slice(arguments);
+    command.append(
+        [
+            "-###",
+            "-fdepscan=inline",
+            "-Xclang",
+            "-fcas-path",
+            "-Xclang",
+            cas,
+            "-x",
+            "c++-header",
+            "-c",
+            header,
+            "-o",
+            f"{output}.unused",
+        ]
+    );
+    if header != common => command.push(f"-fdepscan-prefix-map={header}={common}");
+    if !probe(command, "", driver, [])? => return {};
+    let parsed = scanner(cached_text(driver));
+    if !scan_inputs => return {
+        driver: driver_identity(parsed, response)?,
+        ...
+    };
+    var scan: Vector<String> = [];
+    var has_response = false;
+    var cc1 = false;
+    var skip = false;
+    for item in parsed {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if !cc1 && item == "-o" {
+            if has_response => return {};
+            has_response = true;
+            skip = true;
+            scan.append(["-o", response]);
+            continue;
+        }
+        if item == "-cc1-args" {
+            if cc1 => return {};
+            scan.append(["-fdepscan-include-tree", f"-dump-depscan-tree={id}"]);
+            cc1 = true;
+        }
+        scan.push(item);
+    }
+    remove(id)?;
+    if !has_response
+        || !cc1
+        || skip
+        || !probe(scan, "", error, [])?
+        || !read_text(error)?.is_empty() =>
+        return {};
+    let result = read_text(id)?;
+    let lines = split_char(result, '\n');
+    if lines.is_empty()
+        || lines.first().byte_length() != 74
+        || !starts_with(lines.first(), "llvmcas://") =>
+        return {};
+    for byte in lines.first().bytes.slice(10, 74) {
+        if !is_digit(byte) && !(byte >= 0x61 && byte <= 0x66) => return {};
+    }
+    return {
+        id: lines.first(),
+        driver: driver_identity(parsed, response)?
+    };
+}
+
+private const fn sdk_directory(arguments: [String], first: str) -> String throw FileError {
+    for argument in arguments {
+        if !starts_with(argument, "-I") => continue;
+        let directory = resolve(
+            str::from_utf8_unchecked(argument.bytes.slice(2, argument.byte_length()))
+        )?;
+        if guarded_sdk_header(directory, first) => return directory;
+    }
+    return "";
+}
+
+private const fn compiler_directory(root: str, label: str) -> String throw FileError {
+    let rows = split_char(cached_text(join(root, label)), '\n');
+    if rows.is_empty() || rows[0].is_empty() => return "";
+    return canonical(rows[0])?;
+}
+
+private const fn approved_inputs(
+    dependencies: [String],
+    sdk: str,
+    sysroot: str,
+    resources: str
+) -> bool {
+    if dependencies.is_empty() || sdk.is_empty() || sysroot.is_empty() || resources.is_empty() =>
+        return false;
+    for dependency in dependencies {
+        if !in_directory(dependency, sdk)
+            && !in_directory(dependency, sysroot)
+            && !in_directory(dependency, resources) =>
+            return false;
+    }
+    return true;
+}
+
+private struct PrefixLookup {
+    tree: String,
+    key: String,
+}
+
+private const fn prefix_lookup_key(context: str, role: IncludeTree, common_driver: str) -> String =>
+    if context.is_empty() || role.driver.is_empty() || common_driver.is_empty() {
+        ""
+    } else { fingerprint([], [context, role.id, role.driver, common_driver]) };
+
+private const fn recorded_common_driver(directory: str) -> String throw FileError {
+    let prior = join(directory, "shared.driver");
+    if link_status(prior)? != .File => return "";
+    return driver_identity(scanner(cached_text(prior)), join(directory, "shared.rsp"))?;
+}
+
+private const fn observe_prefix(
+    arguments: [String],
+    common: [String],
+    role: str,
+    header: str,
+    directory: str,
+    context: str,
+    prior_key: str
+) -> PrefixLookup throw FileError + ProcessError {
+    let cas = join(directory, "cas");
+    let first = include_tree(arguments, role, header, join(directory, "role"), cas, true)?;
+    if first.id.is_empty() => return {};
+    if !prior_key.is_empty() {
+        // The signed role key authenticates the common argv captured when
+        // this physical PCH was admitted. Only the role will run Clang now.
+        let recorded = try {
+            recorded_common_driver(directory)?
+        } catch {
+            FileError(_) => String {},
+        };
+        let key = prefix_lookup_key(context, first, recorded);
+        if key == prior_key => return {
+            tree: first.id,
+            key: key
+        };
+    }
+    let next = include_tree(
+        common,
+        header,
+        header,
+        join(directory, "shared"),
+        cas,
+        prior_key.is_empty()
+    )?;
+    if prior_key.is_empty() && first.id != next.id => return {};
+    return {
+        tree: first.id,
+        key: prefix_lookup_key(context, first, next.driver)
+    };
+}
+
+private struct RoleProof {
+    key: String,
+    slot: String,
+    stamp: String,
+}
+
+private const fn read_role_proof(path: str) -> RoleProof {
+    try {
+        if link_status(path)? != .File => return {};
+        let text = read_text(path)?;
+        if !starts_with(text, closed_role_proof_marker) => return {};
+        var offset = closed_role_proof_marker.byte_length();
+        let key = read_part(text, &offset)?;
+        let slot = read_part(text, &offset)?;
+        let stamp = read_part(text, &offset)?;
+        if offset != text.byte_length()
+            || !digest_name(key, "", "", 32)
+            || !digest_name(slot, "", "", 32)
+            || !digest_name(stamp, "", "", 32) =>
+            return {};
+        return {
+            key: key,
+            slot: slot,
+            stamp: stamp
+        };
+    } catch {
+        FileError(_) | MetadataFrameError(_) => { return {}; },
+    }
+}
+
+private const fn role_stamp(action: ObjectFile, key: str) -> String {
+    let receipt = join(parent(action.path), macro_file);
+    let stamp = signature_key(
+        [action.path, action.dependency_file, action.state_file, receipt],
+        [key]
+    );
+    return if stamp.is_empty() { "" } else { fingerprint([], [stamp]) };
+}
+
+private const fn publish_role_proof(path: str, key: str, action: ObjectFile) {
+    if key.is_empty() => return;
+    let stamp = role_stamp(action, key);
+    if stamp.is_empty() => return;
+    var text: String = closed_role_proof_marker;
+    append_part(&text, key);
+    append_part(&text, filename(parent(action.path)));
+    append_part(&text, stamp);
+    try {
+        match link_status(path)? {
+            .Missing => write_text_new(path, text)?,
+            .File if starts_with(cached_text(path), closed_role_proof_marker) =>
+                write_text_atomic(path, text)?,
+            _ => {},
+        }
+    } catch {
+        FileError(_) => {},
+    }
+}
+
+private const fn current_role_prefix(
+    action: ObjectFile,
+    proof: RoleProof,
+    identity: str,
+    tree: str
+) -> bool {
+    if proof.stamp.is_empty() || role_stamp(action, proof.key) != proof.stamp => return false;
+    var observed = Signatures::new();
+    var paths: Vector<String> = [];
+    let count = current_dependencies(action, identity, &observed, &paths);
+    if count == 0 => return false;
+    try {
+        if canonical(action.path)? != action.path => return false;
+        let inputs = prefix_dependencies(paths.slice(0, count), action.source)?;
+        if inputs.is_empty() => return false;
+        let stamp = signature_key(inputs, [tree]);
+        return !stamp.is_empty()
+            && !checked_macro_names(action.path, fingerprint([], [stamp])).is_empty();
+    } catch {
+        FileError(_) => { return false; },
+    }
+}
+
+private const fn closed(
+    hint: PrecompiledHeader,
+    arguments: [String],
+    native_identity: str,
+    root: str,
+    shared_root: str,
+    flag: str,
+    progress: Progress
+) -> String throw BuildError + FileError + ProcessError {
+    if arguments.is_empty()
+        || arguments[0] != "/usr/bin/clang++"
+        || flag != "-MD"
+        || native_identity.is_empty()
+        || !supported_arguments(arguments) =>
+        return "";
+    for name in [
+        "SOURCE_DATE_EPOCH",
+        "CCC_OVERRIDE_OPTIONS",
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "CPLUS_INCLUDE_PATH",
+        "OBJC_INCLUDE_PATH",
+        "OBJCPLUS_INCLUDE_PATH",
+        "INCLUDE",
+        "DEVELOPER_DIR",
+        "SDKROOT",
+        "RC_DEBUG_OPTIONS",
+        "RC_DEBUG_PREFIX_MAP",
+    ] {
+        if environment_set(name) => return "";
+    }
+    let text = wrapper(hint);
+    if text.is_empty() => return "";
+    let role_header = canonical(hint.header)?;
+    let role_root = parent(parent(role_header));
+    let common = common_arguments(arguments, role_root)?;
+    if common.is_empty() => return "";
+    let sdk = sdk_directory(common, hint.sdk_includes[0])?;
+    if sdk.is_empty() => return "";
+    for name in hint.sdk_includes {
+        if !guarded_sdk_header(sdk, name) => return "";
+    }
+    let sysroot = compiler_directory(root, "sdk-path")?;
+    let resources = compiler_directory(root, "cxx-resource")?;
+    if !claim_closed_storage(shared_root) => return "";
+    let slot = join(
+        resolve(shared_root)?,
+        fingerprint(
+            [],
+            ["closed-prefix-v1", native_identity, signature_key([], common), text, canonical(".")?,]
+        )
+    );
+    if !claim_closed_storage(slot) => return "";
+    let header = join(slot, "runtime.hpp");
+    let existing = cached_text(header);
+    if existing != text {
+        if !existing.is_empty() => return "";
+        write_text_new(header, text)?;
+        if cached_text(header) != text => return "";
+    }
+    if link_status(header)? != .File => return "";
+    let probe_root = join(root, "closed-prefix-probe");
+    if !claim_closed_storage(probe_root) => return "";
+    let proof_path = join(probe_root, closed_role_proof_file);
+    let context = signature_key(
+        [role_header, header, sdk, sysroot, resources],
+        [
+            closed_role_proof_marker,
+            native_identity,
+            canonical(".")?,
+            flag,
+            metadata_key(arguments),
+            metadata_key(common)
+        ]
+    );
+    let prior = read_role_proof(proof_path);
+    if !prior.key.is_empty() {
+        let action = prefix_file(header, common, join(slot, prior.slot), flag);
+        // Recheck this role's tree and the signed inputs of the existing PCH.
+        let observed = observe_prefix(
+            arguments,
+            common,
+            role_header,
+            header,
+            probe_root,
+            context,
+            prior.key
+        )?;
+        if observed.key == prior.key
+            && current_role_prefix(action, prior, native_identity, observed.tree) =>
+            return action.path;
+    }
+    let count = hint.sdk_includes.length();
+    let role = preprocess(arguments, role_header, role_root, count, join(probe_root, "role"), [])?;
+    let shared = preprocess(common, header, role_root, count, join(probe_root, "shared"), [])?;
+    if role.text.is_empty()
+        || role.text != shared.text
+        || !same_paths(role.dependencies, shared.dependencies)
+        || !approved_inputs(shared.dependencies, sdk, sysroot, resources) =>
+        return "";
+    let observed = observe_prefix(arguments, common, role_header, header, probe_root, context, "")?;
+    if observed.tree.is_empty() => return "";
+
+    // Inputs from assembler directives are outside the preprocessor
+    // graph. The syntax guard is usable only if changing that option and
+    // changing the clock leave the actual preprocessed program untouched.
+    var guarded = common;
+    guarded.push("-fno-gnu-inline-asm");
+    for epoch in ["0", "2147483647"] {
+        let guard = preprocess(
+            guarded,
+            header,
+            role_root,
+            count,
+            join(probe_root, "guard"),
+            [f"SOURCE_DATE_EPOCH={epoch}"]
+        )?;
+        if guard.text != shared.text || !same_paths(guard.dependencies, shared.dependencies) =>
+            return "";
+    }
+    guarded.append(["-Werror", "-fsyntax-only", "-x", "c++-header", header]);
+    let syntax_error = join(probe_root, "syntax.stderr");
+    if !probe(guarded, "", syntax_error, [])? || !cached_text(syntax_error).is_empty() => return "";
+
+    let inputs = signature_key(shared.dependencies, [observed.tree]);
+    let names = macro_names(shared.text);
+    if inputs.is_empty() || names.is_empty() => return "";
+    let input_key = fingerprint([], [inputs]);
+    let output = join(slot, fingerprint([], [input_key, names]));
+    if !claim_closed_storage(output) => return "";
+    match FileLock::acquire(join(output, ".lock"), true, true)? {
+        .Missing => return "",
+        .Found(lease) => {
+            let action = prefix_file(header, common, output, flag);
+            for path in [action.path, action.dependency_file, action.state_file] {
+                if !file_slot(path)? => return "";
+            }
+            var signatures = Signatures::new();
+            var paths: Vector<String> = [];
+            if current_dependencies(action, native_identity, &signatures, &paths) == 0 {
+                if link_status(action.state_file)? == .File => return "";
+                progress.stage("Precompiling");
+                let error = join(probe_root, "compile.stderr");
+                begin_phase("Precompile C++ headers");
+                let compiled = try {
+                    probe(action.command, "", error, [])?
+                } catch {
+                    ProcessError(_) | FileError(_) => false,
+                };
+                end_phase("Precompile C++ headers");
+                if !compiled
+                    || !read_text(error)?.is_empty()
+                    || !same_paths(
+                        prefix_dependencies(object_dependencies(action), header)?,
+                        shared.dependencies
+                    )
+                    || signature_key(shared.dependencies, [observed.tree]) != inputs =>
+                    return "";
+                let confirmed = observe_prefix(
+                    arguments,
+                    common,
+                    role_header,
+                    header,
+                    probe_root,
+                    context,
+                    ""
+                )?;
+                if confirmed.tree != observed.tree || confirmed.key != observed.key => return "";
+                paths = object_dependencies(action);
+                var after = Signatures::new();
+                publish_object(action, native_identity, &after, &paths)?;
+            }
+            if !publish_macros(action.path, input_key, names)? => return "";
+            publish_role_proof(proof_path, observed.key, action);
+            lease.close()?;
+            return action.path;
+        },
+    }
+}
+
+// This is optional. Every unsupported Clang, warning, mismatch or unavailable
+// cache slot keeps the role-local compilation recipe.
+const fn closed_prefix(
+    hint: PrecompiledHeader,
+    arguments: [String],
+    native_identity: str,
+    root: str,
+    shared_root: str,
+    flag: str,
+    progress: Progress
+) -> String throw BuildError =>
+    try {
+        closed(hint, arguments, native_identity, root, shared_root, flag, progress)?
+    } catch {
+        BuildError(_) | FileError(_) | ProcessError(_) => "",
+    };

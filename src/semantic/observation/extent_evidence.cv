@@ -1,0 +1,177 @@
+import project.model using { ModuleDependency, ParsedModule }
+import semantic.type.forms using {
+    ExtentBinding,
+    ExtentSource,
+    ObservedExtent,
+    observed_count,
+    same_extent_binding
+}
+import source.text using Span;
+import std::collections using { ByteDigest, HashMap, Lookup }
+
+struct ExtentWitness {
+    stamp: (u64, u64),
+    length: usize,
+    facts: Vector<ObservedExtent>,
+}
+
+// These views borrow the current discovery result. The analyzer owns its
+// configuration prefix and packet codec. Semantic reads only compare inputs.
+struct ExtentInputs {
+    prefix: ByteDigest,
+    modules: [ParsedModule],
+    edges: [ModuleDependency],
+}
+
+private const fn append_count(&digest: ByteDigest, size: usize) {
+    let bytes: [u8; 8] = const for i in 0u64..8 => (((size as u64) >> (i * 8)) & 255) as u8;
+    digest.update(bytes);
+}
+
+private const fn append_text(&digest: ByteDigest, text: str) {
+    append_count(&digest, text.byte_length());
+    digest.update(text.bytes);
+}
+
+// Only the input owner decides whether a cursor insertion may be omitted.
+const fn extent_stamp(inputs: ExtentInputs, selected: usize, inserted: Span) -> (u64, u64) {
+    var digest = inputs.prefix;
+    for index in 0..inputs.modules.length() {
+        let module = addressof(inputs.modules[index]);
+        append_text(&digest, module->name);
+        append_text(&digest, module->source.path);
+        digest.update(
+            [
+                if module->explicit_root { 1u8 } else { 0u8 },
+                if module->test_owned { 1u8 } else { 0u8 }
+            ]
+        );
+        let bytes = module->source.bytes.slice();
+        if index == selected && inserted.start < inserted.end {
+            let first = inserted.start as usize;
+            let last = inserted.end as usize;
+            append_count(&digest, bytes.length() - (last - first));
+            digest.update(bytes.slice(0, first));
+            digest.update(bytes.slice(last, bytes.length()));
+        } else {
+            append_count(&digest, bytes.length());
+            digest.update(bytes);
+        }
+    }
+    return digest.value();
+}
+
+private const fn editable(inputs: ExtentInputs, selected: usize, inserted: Span) -> bool {
+    let module = addressof(inputs.modules[selected]);
+    if inserted.start >= inserted.end || inserted.end as usize > module->source.bytes.length() =>
+        return false;
+    for edge in inputs.edges {
+        if edge.imported == module->name => return false;
+    }
+    return true;
+}
+
+// One observation owns the borrowed project, lexical occurrences, and validated
+// rows. Its source receipts are read at most once per admissible input length.
+class ExtentReader {
+    inputs: ExtentInputs,
+    source: usize,
+    inserted: Span,
+    candidates: Vector<ExtentWitness>,
+    sites: HashMap<usize, Lookup<ExtentBinding>>,
+    checked: bool,
+    facts: Vector<ObservedExtent>,
+
+    const fn new(
+        inputs: ExtentInputs,
+        inserted: Span,
+        &&candidates: Vector<ExtentWitness>
+    ) -> ExtentReader => {
+        inputs: inputs,
+        inserted: inserted,
+        source: ~0usize,
+        candidates: &&candidates,
+        sites: HashMap<usize, Lookup<ExtentBinding>>::new(),
+        ...
+    };
+
+    const fn select(&self, source: usize) {
+        self.source = source;
+    }
+
+    const fn observes(self, source: usize) -> bool => source == self.source;
+
+    // Preparing a signature can encounter several unrelated parameters. Retain
+    // the actual lexical identity without consuming their source receipts.
+    const fn bind(&self, expression: usize, binding: Lookup<ExtentBinding>) {
+        let prior = self.sites.find_mut(expression);
+        if prior == nullptr {
+            let key = expression;
+            let value = binding;
+            self.sites.insert(&&key, &&value);
+            return;
+        }
+        match (*prior, binding) {
+            (.Found(first), .Found(next)) if same_extent_binding(first, next) => {},
+            _ => { *prior = .Missing; },
+        }
+    }
+
+    private const fn validate(&self) {
+        self.checked = true;
+        let inputs = self.inputs;
+        if self.source >= inputs.modules.length() => return;
+        let length = inputs.modules[self.source].source.bytes.length();
+        for edited in [false, true] {
+            if edited && !editable(inputs, self.source, self.inserted) => return;
+            let inserted = if edited { self.inserted } else { Span {} };
+            let original = length - (inserted.end - inserted.start) as usize;
+            var actual = Lookup<(u64,u64)>::Missing;
+            for index in 0..self.candidates.length() {
+                let candidate = addressof(self.candidates[index]);
+                if candidate->length != original => continue;
+                let stamp = match actual {
+                    .Found(value) => value,
+                    .Missing => {
+                        let value = extent_stamp(inputs, self.source, inserted);
+                        actual = .Found(value);
+                        value
+                    },
+                };
+                if stamp.0 != candidate->stamp.0 || stamp.1 != candidate->stamp.1 => continue;
+                for fact in candidate->facts {
+                    let body = fact.editable_body;
+                    if !edited || (body.start < inserted.start && inserted.start < body.end) =>
+                        self.facts.push(fact);
+                }
+                return;
+            }
+        }
+    }
+
+    const fn value(&self, binding: ExtentBinding) -> Lookup<usize> {
+        if !self.checked {
+            for candidate in self.candidates {
+                match observed_count(candidate.facts, binding) {
+                    .Found(_) => {
+                        self.validate();
+                        break;
+                    },
+                    .Missing => {},
+                }
+            }
+        }
+        return observed_count(self.facts, binding);
+    }
+
+    const fn value_at(&self, source: ExtentSource) -> Lookup<usize> {
+        if !self.observes(source.module) => return .Missing;
+        let site = self.sites.find(source.expression.index);
+        if site == nullptr => return .Missing;
+        return match *site {
+            .Found(binding) => self.value(binding),
+            .Missing => .Missing,
+        };
+    }
+}
+

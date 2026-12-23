@@ -1,0 +1,1 @@
+fn score(points: i32) -> i32 => points * 2;

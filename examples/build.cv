@@ -1,0 +1,48 @@
+import std::build using project;
+
+project({
+    targets: [
+        {
+            name: "audio-mixer",
+            sources: ["audio_mixer/main.cv"],
+            ...
+        },
+        {
+            name: "log-analyzer",
+            sources: ["log_analyzer/main.cv"],
+            ...
+        },
+        {
+            name: "config-inspector",
+            sources: ["config_inspector/main.cv"],
+            ...
+        },
+        {
+            name: "registry",
+            sources: ["registry/main.cv"],
+            ...
+        },
+        {
+            name: "stream-collector",
+            sources: ["stream_collector/workflow.cv", "stream_collector/main.cpp"],
+            ...
+        },
+        {
+            name: "live-gameplay",
+            sources: [
+                "live_gameplay/gameplay.cv",
+                "live_gameplay/main.cpp",
+                "live_gameplay/frames.cpp"
+            ],
+            options: {
+                settings: [.CppStandard(.Cpp23)],
+                native: {
+                    libraries: [.Hosting],
+                    ...
+                },
+            },
+            ...
+        },
+    ],
+    ...
+})?;

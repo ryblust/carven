@@ -1,0 +1,15 @@
+import <carven/std/io/native.hpp>;
+
+export enum Output {
+    Stdout,
+    Stderr
+}
+
+private import(cpp) const fn terminal_columns(error: bool) -> usize =
+::carven::standard::io::terminal_columns;
+
+// Returns zero when the stream has no reported terminal width.
+export const fn columns(output: Output) -> usize => terminal_columns(output == .Stderr);
+
+export import(cpp) const fn stderr_is_terminal() -> bool = ::carven::standard::io::stderr_is_terminal;
+export import(cpp) const fn stderr_supports_ansi() -> bool = ::carven::standard::io::stderr_supports_ansi;

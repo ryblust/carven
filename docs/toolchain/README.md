@@ -1,11 +1,20 @@
-# Toolchain
+# Using the toolchain
 
-These references cover compiler commands, generated artifacts, and native build
-integration.
+[Documentation](../README.md) · [中文](../zh/toolchain/README.md)
 
-## References
+[Install and configure VS Code](install.md) · [Command reference](cli.md) · [Projects and tests](projects.md) · [C++ output](artifacts.md)
 
-| Task | Reference |
+Choose a command by the result you need.
+
+| Goal | Start with |
 | --- | --- |
-| Run, check, interpret, inspect, or generate C++ | [Command-line interface](cli.md): invocation, source collection, retained programs, output and test modes, and exit status |
-| Compile and link generated code | [Artifacts](artifacts.md): native requirements, generated paths, build integration, and support headers |
+| Try a short program without a native build | `carven interpret hello.cv` |
+| Check a file and its imports | `carven check hello.cv` |
+| Run a standalone native program | `carven run hello.cv` |
+| Work with several targets | Run `carven init demo`, enter `demo`, then run `carven query` and `carven build` |
+| Find a declaration or explain a call | [Search, inspect and preview a rename](inspect.md) |
+| Understand an error or apply a suggestion | [Diagnostics and formatting](diagnostics.md) |
+| Build generated files in an existing C++ project | [CMake and xmake](artifacts.md#external-builds) |
+
+Run project commands in the directory containing `build.cv`. Use
+`carven help` to list commands and `carven help run` for one command.

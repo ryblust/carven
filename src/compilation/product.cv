@@ -1,0 +1,986 @@
+import .analysis using begin_build;
+import .generation using { compile_modules, module_contexts }
+import .impact using ModuleImpact;
+import .implementations using {
+    ArchiveImplementations,
+    ImplementationError,
+    archive_implementations,
+    implementation_metadata,
+    implementation_sources
+}
+import .modules using { StoredArtifact, StoredModule, StoredWorker }
+import .report using CompilationFailure;
+import .request using ProductRequest;
+import .reuse using {
+    ReuseEvidence,
+    SourceEvidence,
+    header_path,
+    manifest_path,
+    owned_path,
+    product_current,
+    product_key,
+    workspace_key,
+}
+import .selection using select_modules;
+import .store using { Publication, load }
+import .tests using { TestEntry, apply_test_plan }
+import backend.cpp.prelude using system_headers;
+import backend.product.artifact using {
+    Artifact,
+    ArtifactRole,
+    ArtifactText,
+    EmissionKind,
+    ModuleProduct,
+    runtime_compatibility_path,
+    runtime_header_path,
+    types_header_path
+}
+import backend.product.nominal using LayoutError;
+import backend.product.reachability using {
+    RuntimeReachability,
+    empty_reachability,
+    reachability_json,
+}
+import backend.product.requirements using ModuleRequirements;
+import evaluation.native.model using standard_input;
+import output.capture using CapturedOutput;
+import project.load using { load_product_sources, toolchain }
+import project.model using { Compilation, LoadError }
+import project.path using domain;
+import project.publication using PublishedProject;
+import semantic.product.archive.model using DefinitionArchive;
+import semantic.program.handoff using WorkerSite;
+import semantic.program.identity using function_identity;
+import semantic.program.model using AnalysisPurpose;
+import std::collections using { HashMap, HashSet, Lookup }
+import std::compiler using {
+    CompilerError,
+    NominalLayout,
+    encode_layout_owners,
+    validate_layout_owners,
+}
+import std::compiler.link using SystemLibraries;
+import std::compiler.paths using product_include_paths;
+import std::compiler.providers using standard_providers;
+import std::compiler.timing using { begin_phase, end_phase }
+import std::fs using { FileError, canonical, join, resolve }
+import std::json using { encode, JSONParseError, JSONValue, JSONValueError }
+import std::order using sorted_indices;
+import std::process using image_identity;
+import std::utf using { ends_with, starts_with }
+
+enum Delivery {
+    Current,
+    Files(CompilationProduct),
+    Preview(Vector<ArtifactText>, CapturedOutput),
+}
+
+enum ProductError {
+    Invalid(String),
+    IO(FileError),
+}
+
+struct CompilationProduct {
+    protect: bool,
+    directory: String,
+    modules: Vector<StoredModule>,
+    generated: Vector<ModuleProduct>,
+    roots: Vector<String>,
+    manifest: JSONValue,
+    output: CapturedOutput,
+    reuse: Lookup<ReuseEvidence>,
+    semantic: Lookup<Publication>,
+    reachability: Lookup<JSONValue>,
+}
+
+// Layout demand can appear or disappear even when its declaring module is retained.
+// Replan the inventory, reusing the validated files that remain reachable.
+private const fn retained_inputs(
+    &modules: Vector<StoredModule>,
+    &layouts: HashMap<String, String>
+) -> Vector<Artifact> {
+    var result: Vector<Artifact> = [];
+    for module in 0..modules.length() {
+        var index = modules[module].artifacts.length();
+        while index > 0 {
+            index -= 1;
+            let artifact = addressof(modules[module].artifacts[index].artifact);
+            if artifact->role != .GeneratedHeader || artifact->provided_types.is_empty() =>
+                continue;
+            let old = modules[module].artifacts.remove(index);
+            let path = old.artifact.path;
+            let stamp = (&&old).stamp;
+            layouts.insert(&&path, &&stamp);
+        }
+        for stored in modules[module].artifacts {
+            result.push(stored.artifact);
+        }
+    }
+    return result;
+}
+
+private const fn record_values(
+    &module: StoredModule,
+    artifact: Artifact,
+    plan: ModuleRequirements
+) {
+    for key in artifact.value_inputs {
+        let value = plan.values.find(key);
+        assert(value != nullptr, "each emitted value read has a current value");
+        module.value_inputs.push((key, *value));
+    }
+}
+
+private const fn stored_module(
+    product: ModuleProduct,
+    impact: ModuleImpact,
+    requirements: Lookup<ModuleRequirements>
+) -> StoredModule {
+    var result = StoredModule {
+        owner: product.owner,
+        ...
+    };
+    match requirements {
+        .Found(plan) => {
+            let index = impact.source(product.owner);
+            let sources = impact.snapshot();
+            if index < sources.length() {
+                result.source_path = sources[index].path;
+                result.source_digest = sources[index].digest;
+                result.requirements = plan.modules[index];
+                result.interface_stamp = plan.interfaces[index];
+            }
+            for artifact in product.artifacts {
+                record_values(&result, artifact, plan);
+            }
+        },
+        .Missing => {},
+    }
+    for artifact in product.artifacts {
+        result.artifacts.push({
+            artifact: artifact,
+            ...
+        });
+    }
+    return result;
+}
+
+private const fn append_unique(&values: Vector<String>, value: str) {
+    if !values.contains(value) => values.push(value);
+}
+
+private const fn select_entry(
+    &project: PublishedProject,
+    roots: [String],
+    no_entry: bool,
+    owned_only: bool
+) -> bool throw ProductError {
+    let modules = project.modules();
+    let count = modules.length();
+    var selected = count;
+    for index in 0..count {
+        let module = modules[index];
+        let candidate = if owned_only { module.test_owned } else {
+            roots.contains(module.source.path)
+        };
+        if !candidate => continue;
+        var main = false;
+        for function in module.syntax.functions {
+            if function.name != "main" && function.role != .Entry => continue;
+            match function.owner {
+                .Module => { main = true; },
+                _ => {},
+            }
+        }
+        for constant in module.syntax.constants {
+            if constant.name == "main" => main = true;
+        }
+        if !main => continue;
+        if no_entry => throw .Invalid(
+            f"library source root '{module.source.path}' declares an executable entry"
+        );
+        if selected != count =>
+            throw .Invalid("a compilation product has more than one source entry");
+        selected = index;
+    }
+    if selected == count => return false;
+    project.select_entry(selected);
+    return true;
+}
+
+private const fn real_source(path: str) -> bool => !starts_with(path, "<");
+
+private const fn craft_root(name: str, root: str, sdk: str) -> String {
+    let owner = domain(name);
+    if owner.is_empty() || owner == name => return {};
+    if owner == "crafts.carven" => return join(sdk, "crafts/carven");
+    let package = str::from_utf8_unchecked(
+        owner.bytes.slice("crafts.".byte_length(), owner.byte_length())
+    );
+    return join(root, f"crafts/{package}");
+}
+
+private const fn observed_header(
+    &lookups: HashMap<String, String>,
+    spelling: str,
+    paths: ProductInputs,
+    inventory: [Artifact]
+) -> String throw FileError {
+    let key: String = spelling;
+    let found = lookups.find(key);
+    if found != nullptr => return *found;
+    var path = header_path(spelling, paths.includes)?;
+    // The generated include directory is searched last. Its planned headers
+    // already participate in this product, even before the first publication.
+    if path == spelling && !paths.directory.is_empty() && owned_path(spelling) {
+        for file in inventory {
+            if file.role == .GeneratedHeader && file.path == spelling {
+                path = join(paths.directory, spelling);
+                break;
+            }
+        }
+    }
+    let cached = path;
+    lookups.insert(&&key, &&cached);
+    return path;
+}
+
+private const fn resolved_headers(
+    headers: [String],
+    paths: ProductInputs,
+    inventory: [Artifact],
+    &lookups: HashMap<String, String>
+) -> Vector<String> throw FileError {
+    var resolved: Vector<String> = [];
+    for header in headers {
+        let path = header.as_str();
+        let spelling = str::from_utf8_unchecked(path.bytes.slice(1, path.byte_length() - 1));
+        append_unique(&resolved, observed_header(&lookups, spelling, paths, inventory)?);
+    }
+    return resolved;
+}
+
+private struct ProductInputs {
+    directory: String,
+    workspace: String,
+    roots: Vector<String>,
+    sources: Vector<String>,
+    native: Vector<String>,
+    includes: Vector<String>,
+    loaded: Vector<String>,
+    crafts: Vector<String>,
+}
+
+private const fn product_inputs(
+    requested: [String],
+    root: str,
+    sdk: str,
+    destination: str
+) -> ProductInputs throw ProductError + FileError {
+    var paths = ProductInputs {
+        directory: destination,
+        workspace: root,
+        crafts: [join(sdk, "crafts/carven")],
+        ...
+    };
+    for path in requested {
+        let absolute = canonical(join(root, path))?;
+        append_unique(&paths.roots, absolute);
+        if ends_with(absolute, ".cv") {
+            append_unique(&paths.sources, absolute);
+        } else if ends_with(absolute, ".cpp")
+            || ends_with(absolute, ".cc")
+            || ends_with(absolute, ".cxx")
+            || ends_with(absolute, ".c")
+        {
+            append_unique(&paths.native, absolute);
+        } else if !ends_with(absolute, ".hpp") && !ends_with(absolute, ".h") {
+            throw ProductError::Invalid(f"unsupported product source '{path}'");
+        }
+    }
+    paths.includes = product_include_paths(root, sdk, destination);
+    return paths;
+}
+
+private struct ManifestTests {
+    runtime_count: usize,
+    runner: bool,
+    owners: Vector<String>,
+    implementations: ArchiveImplementations,
+}
+
+private const fn sorted_strings(values: [String]) -> JSONValue throw JSONValueError {
+    var result = JSONValue::array();
+    for index in sorted_indices(values) {
+        result.push(JSONValue::string(values[index]))?;
+    }
+    return result;
+}
+
+private const fn closed_unit(
+    artifacts: [Artifact],
+    indices: HashMap<String, usize>,
+    root: usize
+) -> JSONValue throw JSONValueError {
+    var pending: Vector<usize> = [root];
+    var visited = HashSet<usize>::new();
+    var inputs: Vector<String> = [];
+    var runtime: Vector<String> = [];
+    while !pending.is_empty() {
+        let index = pending.pop();
+        let key = index;
+        if !visited.insert(&&key) => continue;
+        let artifact = addressof(artifacts[index]);
+        if !artifact->closed_native => return JSONValue::null();
+        if index != root {
+            if artifact->role != .GeneratedHeader => return JSONValue::null();
+            inputs.push(artifact->path);
+        }
+        if artifact->path == types_header_path {
+            for header in system_headers {
+                append_unique(&runtime, header);
+            }
+        }
+        for header in artifact->runtime_headers {
+            if !starts_with(header, "carven/runtime/") || !owned_path(header) =>
+                return JSONValue::null();
+            append_unique(&runtime, header);
+        }
+        for input in artifact->inputs {
+            // A qualified translation unit starts with ScopedTypesEntry,
+            // so the first inclusion of types.hpp suppresses this guard.
+            if artifact->path == types_header_path && input == runtime_compatibility_path =>
+                continue;
+            let next = indices.find(input);
+            if next == nullptr => return JSONValue::null();
+            pending.push(*next);
+        }
+    }
+    var item = JSONValue::object();
+    item.set("unit", JSONValue::string(artifacts[root].path))?;
+    item.set("inputs", sorted_strings(inputs)?)?;
+    item.set("runtime_headers", sorted_strings(runtime)?)?;
+    return item;
+}
+
+// Keep the complete inventory for clients with a target graph. A standalone
+// translation needs only the implementation edges of its requested roots.
+private const fn required_units(
+    generated: [Artifact],
+    indices: HashMap<String, usize>,
+    roots: [Vector<String>]
+) -> HashSet<usize> throw ImplementationError {
+    var selected = HashSet<usize>::new();
+    var pending: Vector<usize> = [];
+    for index in 0..roots.length() {
+        if !roots[index].is_empty() => pending.push(index);
+    }
+    while !pending.is_empty() {
+        let index = pending.pop();
+        let key = index;
+        if !selected.insert(&&key) => continue;
+        for path in generated[index].dependencies {
+            let next = indices.find(path);
+            if next == nullptr || generated[*next].role != .NativeSource =>
+                throw ImplementationError { message: f"missing native implementation '{path}'" };
+            pending.push(*next);
+        }
+    }
+    return selected;
+}
+
+private const fn closed_units(
+    generated: [Artifact],
+    indices: HashMap<String, usize>
+) -> JSONValue throw JSONValueError {
+    var result = JSONValue::array();
+    for index in 0..generated.length() {
+        if !generated[index].closed_native || generated[index].role != .NativeSource => continue;
+        let item = closed_unit(generated, indices, index)?;
+        if item.kind() != .Null => result.push(&&item)?;
+    }
+    return result;
+}
+
+private const fn manifest(
+    paths: ProductInputs,
+    generated: [Artifact],
+    tests: ManifestTests,
+    cacheable: bool,
+    explicit_includes: bool,
+    &headers: HashMap<String, String>
+) -> JSONValue throw JSONValueError + FileError + ImplementationError {
+    var workspace = JSONValue::object();
+    workspace.set("root", JSONValue::string(paths.workspace))?;
+    var declared_inputs = JSONValue::array();
+    for path in paths.loaded {
+        var input = JSONValue::object();
+        input.set("path", JSONValue::string(path))?;
+        input.set("kind", JSONValue::string("carven"))?;
+        declared_inputs.push(&&input)?;
+    }
+    var artifacts = JSONValue::array();
+    var runtime_entries = HashSet<String>::new();
+    var runtime_prefix: Vector<String> = [];
+    var indices = HashMap<String, usize>::with_capacity(generated.length());
+    var roots: Vector<Vector<String>> = [];
+    for index in 0..generated.length() {
+        let generated = addressof(generated[index]);
+        let path = generated->path;
+        let position = index;
+        if !indices.insert(&&path, &&position) =>
+            throw ImplementationError { message: f"duplicate artifact '{generated->path}'" };
+        var owners: Vector<String> = [];
+        if generated->role == .NativeSource {
+            for root in paths.roots {
+                if (generated->root_entry && ends_with(root, ".cv")) || generated->source == root =>
+                    owners.push(root);
+            }
+        }
+        roots.push(&&owners);
+        if generated->path == runtime_header_path => runtime_prefix = generated->runtime_headers;
+        if generated->role == .GeneratedHeader
+            && generated->path != runtime_compatibility_path
+            && !generated->inputs.is_empty()
+            && generated->inputs[0] == runtime_header_path
+        {
+            let entry = generated->path;
+            runtime_entries.insert(&&entry);
+        }
+        var artifact = JSONValue::object();
+        artifact.set("path", JSONValue::string(generated->path))?;
+        artifact.set(
+            "role",
+            JSONValue::string(
+                match generated->role {
+                    .GeneratedHeader => "generated-header",
+                    .NativeSource => "native-source",
+                }
+            )
+        )?;
+        if generated->role == .GeneratedHeader && !generated->provided_types.is_empty() =>
+            artifact.set("defines", encode(generated->provided_types)?)?;
+        artifacts.push(&&artifact)?;
+    }
+    var inventory = JSONValue::object();
+    inventory.set("path", JSONValue::string(manifest_path))?;
+    inventory.set("role", JSONValue::string("manifest"))?;
+    artifacts.push(&&inventory)?;
+    var units = JSONValue::array();
+    var runtime_units: Vector<String> = [];
+    let required = required_units(generated, indices, roots)?;
+    var sources: Vector<String> = [];
+    var declarations = HashSet<String>::new();
+    for index in 0..generated.length() {
+        let file = addressof(generated[index]);
+        if file->role != .NativeSource => continue;
+        // Only a producer-owned unit entering the known shared header first
+        // begins with the Runtime prefix. Authored units are appended below.
+        if !file->inputs.is_empty() && runtime_entries.contains(file->inputs.first()) =>
+            runtime_units.push(file->path);
+        var unit = JSONValue::object();
+        unit.set("path", JSONValue::string(file->path))?;
+        if file->source.is_empty() => unit.set("source", JSONValue::null())?;
+        else => unit.set("source", JSONValue::string(file->source))?;
+        unit.set("roots", encode(roots[index])?)?;
+        unit.set("dependencies", encode(file->dependencies)?)?;
+        if !file->implementation_digest.is_empty() =>
+            unit.set("implementation_digest", JSONValue::string(file->implementation_digest))?;
+        let resolved = resolved_headers(file->headers, paths, generated, &headers)?;
+        if required.contains(index) {
+            sources.push(join(paths.directory, file->path));
+            for header in resolved {
+                let key = header;
+                declarations.insert(&&key);
+            }
+        }
+        unit.set("headers", encode(resolved)?)?;
+        if !file->provided_headers.is_empty() =>
+            unit.set("provided_headers", encode(file->provided_headers)?)?;
+        if !file->provided_types.is_empty() =>
+            unit.set("provided_types", encode(file->provided_types)?)?;
+        if !file->nominal_layouts.is_empty() =>
+            unit.set("nominal_layouts", encode_layout_owners(file->nominal_layouts)?)?;
+        units.push(&&unit)?;
+    }
+    for path in paths.native {
+        append_unique(&sources, path);
+        var unit = JSONValue::object();
+        unit.set("path", JSONValue::string(path))?;
+        unit.set("source", JSONValue::string(path))?;
+        unit.set("dependencies", JSONValue::array())?;
+        unit.set("roots", encode([path])?)?;
+        unit.set("headers", JSONValue::array())?;
+        units.push(&&unit)?;
+    }
+    var result = JSONValue::object();
+    result.set("workspace", &&workspace)?;
+    result.set("roots", encode(paths.roots)?)?;
+    result.set("inputs", &&declared_inputs)?;
+    result.set("artifacts", &&artifacts)?;
+    result.set("native_units", &&units)?;
+    var libraries: Vector<SystemLibraries> = [];
+    if !declarations.is_empty() {
+        let sdk = paths.crafts.first();
+        for provider in standard_providers {
+            if !declarations.contains(join(sdk, provider.header)) => continue;
+            append_unique(&sources, join(sdk, provider.source));
+            libraries.append(provider.system_libraries);
+        }
+    }
+    result.set("native_sources", encode(sources)?)?;
+    result.set("system_libraries", encode(libraries)?)?;
+    if cacheable {
+        let closed = closed_units(generated, indices)?;
+        if !closed.elements()?.is_empty() => result.set("closed_native_units", &&closed)?;
+    }
+    if !runtime_units.is_empty() {
+        var prefix = JSONValue::object();
+        prefix.set("header", JSONValue::string(runtime_header_path))?;
+        prefix.set("sdk_includes", encode(runtime_prefix)?)?;
+        prefix.set("units", encode(runtime_units)?)?;
+        if explicit_includes => prefix.set("explicit_includes", JSONValue::boolean(true))?;
+        result.set("pch", &&prefix)?;
+    }
+    result.set("include_dirs", encode(paths.includes)?)?;
+    result.set("craft_roots", encode(paths.crafts)?)?;
+    result.set("cacheable", JSONValue::boolean(cacheable))?;
+    implementation_metadata(&result, generated, paths.loaded, tests.implementations, cacheable)?;
+    result.set("runtime_test_count", JSONValue::unsigned_integer(tests.runtime_count as u64))?;
+    if tests.runner => result.set("test_runner", JSONValue::boolean(true))?;
+    if !tests.owners.is_empty() => result.set("test_owners", encode(tests.owners)?)?;
+    return result;
+}
+
+const fn compile_product(
+    request: ProductRequest,
+    const hosted: fn(str) -> bool
+) -> Delivery throw LoadError + CompilationFailure + ProductError {
+    try {
+        begin_phase("Source collection");
+        let root = canonical(request.root)?;
+        end_phase("Source collection");
+        let sdk = toolchain()?;
+        begin_phase("Source collection");
+        let destination = match request.destination {
+            .Default => join(root, "build/generated"),
+            .Directory(path) => resolve(path)?,
+            .Selected | .All => String {},
+        };
+        let preview = destination.is_empty();
+        if !preview && resolve(destination)? != destination =>
+            throw ProductError::Invalid(f"output directory has a path alias '{destination}'");
+        let (purpose, no_entry, directory) = match request.mode {
+            .Program(path) | .Executable(path) => (EmissionKind::Program, false, path),
+            .Library(path) => (EmissionKind::Program, true, path),
+            .Tests(_) => (EmissionKind::Tests, false, String {}),
+        };
+        let state = if directory.is_empty() { String {} } else { resolve(directory)? };
+        if !state.is_empty() && (state == destination || starts_with(state, f"{destination}/")) {
+            throw ProductError::Invalid(
+                "semantic state must be outside the generated include directory"
+            );
+        }
+        var paths = product_inputs(request.sources, root, sdk, destination)?;
+        if preview && paths.sources.is_empty() =>
+            throw ProductError::Invalid("--stdout requires at least one Carven source");
+        let compiler = if preview
+            || paths.sources.is_empty()
+        { String {} } else { image_identity() };
+        let owners: [NominalLayout] = request.layouts;
+        if !owners.is_empty() {
+            try {
+                validate_layout_owners(owners)?;
+            } catch {
+                CompilerError(error) => throw ProductError::Invalid(error.message),
+            }
+        }
+        let implementations = archive_implementations(
+            request.implementations,
+            compiler,
+            root,
+            sdk,
+            destination,
+            paths.roots,
+            paths.includes,
+            no_entry && purpose == .Program && owners.is_empty()
+        )?;
+        let key = product_key(
+            compiler,
+            root,
+            sdk,
+            destination,
+            paths.roots,
+            paths.includes,
+            request.mode,
+            owners,
+            request.implementations
+        );
+        end_phase("Source collection");
+        if !preview
+            && !request.reachability
+            && product_current(key, destination, root, sdk, paths.includes) =>
+            return .Current;
+
+        var output = CapturedOutput::new();
+        var products: Vector<ModuleProduct> = [];
+        var retained: Vector<StoredModule> = [];
+        var inventory: Vector<Artifact> = [];
+        var tests = ManifestTests {
+            implementations: implementations,
+            ...
+        };
+        var kind = purpose;
+        var cacheable = false;
+        var explicit_includes = false;
+        var observed: Vector<SourceEvidence> = [];
+        var semantic: Lookup<Publication> = .Missing;
+        var reachability: Lookup<RuntimeReachability> = .Missing;
+        if !paths.sources.is_empty() {
+            var published = load_product_sources(paths.sources, root, sdk)?;
+            let entry = match request.mode {
+                .Tests(.Found(plan)) => apply_test_plan(&published, plan),
+                _ => TestEntry::Default,
+            };
+            let runner = entry == .Runner;
+            let has_entry = select_entry(&published, paths.sources, no_entry, runner)?;
+            if runner && has_entry => throw ProductError::Invalid(
+                "a test target cannot declare a program entry alongside test blocks"
+            );
+            if entry == .Program => kind = .Program;
+            let project = published.view();
+            assert(project != nullptr);
+            for module in project->modules {
+                if !real_source(module.source.path) => continue;
+                append_unique(&paths.loaded, module.source.path);
+                if purpose == .Tests && module.test_owned && !module.syntax.tests.is_empty() =>
+                    tests.owners.push(module.source.path);
+                let craft = craft_root(module.name, root, sdk);
+                if !craft.is_empty() => append_unique(&paths.crafts, craft);
+            }
+            let native_roots = paths.roots.length() != paths.sources.length();
+            let local_craft = paths.crafts.length() == 1;
+            begin_phase("Read product archive");
+            let previous = load(state, key);
+            end_phase("Read product archive");
+            begin_phase("Compare source revisions");
+            var impact = ModuleImpact::scan(*project, previous.modules, previous.topology);
+            end_phase("Compare source revisions");
+            let persistent = !state.is_empty() && !key.is_empty();
+            begin_phase("Semantic analysis");
+            var assembly = begin_build(
+                *project,
+                standard_input(1000000),
+                if purpose == .Program { AnalysisPurpose::Production } else { .Tests },
+                previous.definitions,
+                persistent,
+                impact.interfaces(persistent, previous.surface)
+            )?;
+            var sites: Vector<WorkerSite> = [];
+            let contexts = module_contexts(*project);
+            let requirements = select_modules(
+                contexts,
+                &assembly,
+                *project,
+                kind,
+                &impact,
+                previous,
+                persistent,
+                destination,
+                &sites
+            )?;
+            retained = impact.retained(previous.modules);
+            var layouts = HashMap<String, String>::new();
+            inventory = retained_inputs(&retained, &layouts);
+            let selected = impact.generation_roots();
+            var site_keys: Vector<(String, StoredWorker)> = [];
+            for site in sites {
+                if !impact.is_selected(site.source) => continue;
+                site_keys.push(
+                    (
+                        project->modules[site.source].name,
+                        {
+                            key: function_identity(assembly.view(), site.worker),
+                            start: site.span.start,
+                            end: site.span.end,
+                        }
+                    )
+                );
+            }
+            let generated = try {
+                compile_modules(
+                    &&assembly,
+                    published,
+                    paths.sources,
+                    kind,
+                    native_roots,
+                    match request.mode {
+                        .Executable(_) => !native_roots,
+                        _ => false,
+                    },
+                    local_craft,
+                    owners,
+                    selected,
+                    inventory,
+                    persistent,
+                    contexts,
+                    match requirements {
+                        .Found(plan) => plan.placements.slice(),
+                        .Missing => [],
+                    },
+                    implementation_sources(tests.implementations),
+                    hosted
+                )?
+            } catch {
+                LayoutError(error) => throw ProductError::Invalid(error.message),
+            };
+            output = generated.output;
+            let definitions = generated.definitions;
+            let work = generated.work;
+            tests.runtime_count = generated.runtime_test_count;
+            cacheable = generated.cacheable && !key.is_empty();
+            explicit_includes = generated.explicit_includes;
+            let emission = (&&generated).emission;
+            match request.destination {
+                .Selected | .All => {
+                    let roots: [String] = match request.destination {
+                        .Selected => paths.sources,
+                        _ => [],
+                    };
+                    let files = emission.preview(roots);
+                    end_phase("C++ generation");
+                    return .Preview(&&files, &&output);
+                },
+                .Default | .Directory(_) => {},
+            }
+            if request.reachability => reachability = .Found(emission.reachability());
+            products = emission.products(layouts);
+            end_phase("C++ generation");
+            if cacheable {
+                for source in impact.snapshot() {
+                    if real_source(source.path) => observed.push(source);
+                }
+            }
+            var owners = HashMap<String, usize>::with_capacity(retained.length());
+            for index in 0..retained.length() {
+                let key = retained[index].owner;
+                let slot = index;
+                owners.insert(&&key, &&slot);
+            }
+            for product in products {
+                inventory.append(product.artifacts);
+                let owner = owners.find(product.owner);
+                if owner != nullptr {
+                    for artifact in product.artifacts {
+                        let stamp = layouts.find(artifact.path);
+                        // A retained owner can acquire a newly demanded layout.
+                        if stamp == nullptr {
+                            match requirements {
+                                .Found(plan) => record_values(&retained[*owner], artifact, plan),
+                                .Missing => {},
+                            }
+                        }
+                        retained[*owner].artifacts.push({
+                            artifact: artifact,
+                            stamp: if stamp == nullptr { String {} } else { *stamp },
+                        });
+                    }
+                    continue;
+                }
+                var stored = stored_module(product, impact, requirements);
+                for (owner, worker) in site_keys {
+                    if owner == product.owner => stored.workers.push(worker);
+                }
+                retained.push(&&stored);
+            }
+            if persistent {
+                semantic = .Found({
+                    directory: state,
+                    key: key,
+                    scope: if cacheable
+                        && !no_entry
+                        && request.layouts.is_empty()
+                        && match request.implementations {
+                            .Missing => true,
+                            _ => false,
+                        }
+                    { workspace_key(root, sdk, destination, paths.roots) } else { String {} },
+                    definitions: if cacheable { &&definitions } else { DefinitionArchive {} },
+                    work: &&work,
+                    generated: products.length(),
+                    surface: impact.surface_stamp(),
+                    topology: impact.topology_stamp(),
+                });
+            }
+        }
+        tests.runner = kind == .Tests;
+
+        var headers = HashMap<String, String>::new();
+        let metadata = try {
+            manifest(paths, inventory, tests, cacheable, explicit_includes, &headers)?
+        } catch {
+            JSONValueError(_) => throw ProductError::Invalid("cannot encode compilation product"),
+        };
+
+        let report: Lookup<JSONValue> = if request.reachability {
+            try {
+                var data = match reachability {
+                    .Found(facts) => reachability_json(facts)?,
+                    .Missing => reachability_json(empty_reachability(kind))?,
+                };
+                data.set("native_sources", encode(paths.native)?)?;
+                data.set("product_roots", encode(paths.roots)?)?;
+                data.set(
+                    "product_kind",
+                    JSONValue::string(
+                        if kind == .Tests {
+                            "tests"
+                        } else if no_entry { "library" } else { "program" }
+                    )
+                )?;
+                .Found(&&data)
+            } catch {
+                JSONValueError(_) => throw ProductError::Invalid(
+                    "cannot encode runtime reachability report"
+                ),
+            }
+        } else { .Missing };
+        return .Files({
+            protect: match request.destination {
+                .Default => true,
+                _ => false,
+            },
+            directory: destination,
+            modules: &&retained,
+            generated: &&products,
+            roots: (&&paths).roots,
+            manifest: &&metadata,
+            output: &&output,
+            semantic: &&semantic,
+            reachability: &&report,
+            reuse: if cacheable {
+                .Found({
+                    key: key,
+                    sources: &&observed,
+                    headers: &&headers,
+                })
+            } else { .Missing },
+        });
+    } catch {
+        FileError(error) => throw ProductError::IO(error),
+        ImplementationError(error) => throw ProductError::Invalid(error.message),
+    }
+}
+
+const fn project_query(project: Compilation, text: str) -> JSONValue throw ProductError {
+    try {
+        var scripts: Vector<String> = [];
+        for module in project.modules {
+            if real_source(module.source.path) => append_unique(&scripts, module.source.path);
+        }
+        var result = JSONValue::object();
+        result.set("scripts", encode(scripts)?)?;
+        result.set("project", JSONValue::parse(text)?)?;
+        return result;
+    } catch {
+        JSONParseError(_) => throw .Invalid("query script must emit one JSON project"),
+        JSONValueError(_) => throw .Invalid("cannot encode project query"),
+    }
+}
+
+test "Build: a generated header has the same identity before publication" {
+    let plan: [Artifact; 2] = [
+        {
+            path: "carven/api/provider.hpp",
+            role: .GeneratedHeader,
+            ...
+        },
+        {
+            path: "modules/consumer.cpp",
+            role: .NativeSource,
+            ...
+        },
+    ];
+    let paths = ProductInputs {
+        directory: "/out",
+        ...
+    };
+    var headers = HashMap<String, String>::new();
+    try {
+        check(
+            observed_header(&headers, "carven/api/provider.hpp", paths, plan)?
+            == "/out/carven/api/provider.hpp"
+        );
+        check(
+            observed_header(&headers, "carven/api/other.hpp", paths, plan)?
+            == "carven/api/other.hpp"
+        );
+        check(
+            observed_header(&headers, "modules/consumer.cpp", paths, plan)?
+            == "modules/consumer.cpp"
+        );
+    } catch {
+        FileError(_) => fail("no search directory requires a filesystem lookup"),
+    }
+}
+
+test "Build: native-only publication preserves source units without generating an entry" {
+    try {
+        var headers = HashMap<String, String>::new();
+        let published = manifest(
+            {
+                directory: "/project/build/generated",
+                workspace: "/project",
+                roots: ["/project/main.cpp"],
+                native: ["/project/main.cpp"],
+                includes: ["/sdk/crafts"],
+                crafts: ["/sdk/crafts/carven"],
+                ...
+            },
+            [],
+            {},
+            false,
+            false,
+            &headers
+        )?;
+        check(!published.get_bool("cacheable")?);
+        check(!published.has("pch")?);
+        let sources = published.elements_at("native_sources")?;
+        check(sources.length() == 1 && sources.first().as_str()? == "/project/main.cpp");
+        check(published.elements_at("system_libraries")?.is_empty());
+        var found = false;
+        for unit in published.elements_at("native_units")? {
+            check(unit.get_str("path")? == "/project/main.cpp");
+            let roots = unit.elements_at("roots")?;
+            check(roots.length() == 1 && roots[0].as_str()? == "/project/main.cpp");
+            found = true;
+        }
+        check(found);
+        for artifact in published.elements_at("artifacts")? {
+            check(artifact.get_str("role")? != "native-source");
+        }
+        check(published.elements_at("inputs")?.is_empty());
+    } catch {
+        JSONValueError(_) | ImplementationError(_) => fail(
+            "native publication must describe actual units and roots"
+        ),
+        FileError(_) => fail("native-only publication has no generated headers to resolve"),
+    }
+}
+
+test "Build: project queries distinguish the script inputs from declared application sources" {
+    try {
+        let project = Compilation {
+            modules: [],
+            dependencies: [],
+            entry: "build",
+        };
+        let query = project_query(project, "{\"root\":\"/project\",\"targets\":[]}")?;
+        check(query.get("project")?.get_str("root")? == "/project");
+        check(query.elements_at("scripts")?.is_empty());
+    } catch {
+        ProductError(.Invalid(message)) => fail(message),
+        ProductError(.IO(error)) => fail(error.message),
+        JSONValueError(_) => fail("query must publish a project and its script inputs"),
+    }
+}

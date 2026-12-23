@@ -1,5 +1,0 @@
-struct LeftValue {
-    value: i32,
-}
-
-fn make_left() -> LeftValue => { value: 19 };

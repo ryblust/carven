@@ -1,589 +1,226 @@
-module;
+#include "program.hpp"
+#include "compiled.hpp"
 
-#include <carven/hosting/api.hpp>
-#include <carven/hosting/operation.hpp>
-#include <carven/hosting/value.hpp>
+#include <carven/runtime/text/utf8.hpp>
 
-module carven:hosting.session.impl;
+#include <algorithm>
+#include <deque>
+#include <mutex>
 
-import :hosting.environment;
-import :hosting.event;
-import :hosting.execution;
-import :hosting.operation;
-import :hosting.program;
-import :hosting.session;
-import :hosting.value;
-import :interpreter.execute;
-import :semantic.evaluation.execution;
-import :semantic.evaluation.value;
-import :semantic.semir.contract;
-import :semantic.semir.decl;
-import :semantic.semir.program;
-import :semantic.semir.type;
-import :source.module_path;
-import :support.invariant;
-import std;
+namespace native = carven::hosting::detail;
+
+struct HostTaskState {
+    HostTaskStatus status = HostTaskStatus::Runnable;
+    bool cancelled = false;
+    std::optional<std::expected<HostOutcome, HostError>> result;
+};
 
 namespace {
 
-auto session_error(HostErrorKind kind, std::string message) noexcept -> std::unexpected<HostError> {
-    return std::unexpected(hosting_error(kind, std::move(message)));
+struct QueuedEvent {
+    std::weak_ptr<HostEventState> subscription;
+    std::vector<HostValue> arguments;
+    std::shared_ptr<HostTaskState> task;
+};
+
+void finish(HostTaskState& task, std::expected<HostOutcome, HostError> result) noexcept {
+    task.result.emplace(std::move(result));
+    task.status = HostTaskStatus::Finished;
 }
 
-auto entry_name(const HostBoundEntry& entry) noexcept -> std::string_view {
-    return entry.contract.name;
+void cancel_event(const QueuedEvent& event) noexcept {
+    finish(*event.task, HostOutcome(HostCancelled {}));
 }
 
-auto resolve_providers(
-    const HostProgramState& source,
-    std::span<const HostProvider> registrations
-) noexcept -> std::expected<std::vector<std::pair<CallableID, std::size_t>>, HostError> {
-    auto resolved = std::vector<std::pair<CallableID, std::size_t>>();
-    const auto& program = source.program;
-    for (const auto entry : program.declarations().callables()) {
-        const auto* imported = std::get_if<CppImportImplementation>(&entry.value.implementation);
-        if (imported == nullptr) {
-            continue;
+struct Mailbox {
+    std::mutex mutex;
+    std::deque<QueuedEvent> events;
+    bool accepting = true;
+
+    auto take() noexcept -> std::optional<QueuedEvent> {
+        const auto lock = std::lock_guard(mutex);
+        if (events.empty()) return std::nullopt;
+        auto event = std::move(events.front());
+        events.pop_front();
+        return event;
+    }
+
+    auto size() noexcept -> std::size_t {
+        const auto lock = std::lock_guard(mutex);
+        return events.size();
+    }
+
+    void close() noexcept {
+        auto revoked = std::deque<QueuedEvent>();
+        {
+            const auto lock = std::lock_guard(mutex);
+            accepting = false;
+            revoked.swap(events);
         }
-        const auto function = program.declarations().function_for_callable(entry.id);
-        if (!function) {
-            invariant_violation("native declaration has no source function");
-        }
-        const auto& declaration = program.declarations().function(*function);
-        const auto& module_decl = program.declarations().module_decl(declaration.module_id);
-        const auto target = std::format(
-            "{}.{}",
-            program.provenance().module_record(module_decl.provenance_module).path.value(),
-            program.provenance().spelling(declaration.name)
-        );
-        const auto found = std::ranges::find(
-            registrations,
-            target,
-            [](const auto& provider) static noexcept -> const std::string& {
-                return provider.contract.name;
+        for (const auto& event : revoked) cancel_event(event);
+    }
+};
+
+} // namespace
+
+struct HostEventState {
+    std::weak_ptr<Mailbox> mailbox;
+    HostObjectRef owner;
+    std::string name;
+    // Posting reads active under the mailbox lock. Lifecycle writes are serialized.
+    bool active = true;
+};
+
+namespace {
+
+void revoke(const std::shared_ptr<HostEventState>& subscription) noexcept {
+    const auto queue = subscription->mailbox.lock();
+    if (!queue) return;
+    auto revoked = std::vector<QueuedEvent>();
+    {
+        const auto lock = std::lock_guard(queue->mutex);
+        if (!subscription->active) return;
+        subscription->active = false;
+        auto current = queue->events.begin();
+        while (current != queue->events.end()) {
+            const auto& owner = current->subscription;
+            if (!owner.owner_before(subscription) && !subscription.owner_before(owner)) {
+                revoked.push_back(std::move(*current));
+                current = queue->events.erase(current);
+            } else {
+                ++current;
             }
-        );
-        if (found == registrations.end()) {
-            // Loaded Crafts may contain native capabilities this host does not expose.
-            // Reached calls still fail at the invocation boundary if unregistered.
-            continue;
         }
-        const auto& signature = program.callable_signatures().signature(entry.value.signature);
-        if (!hosting_signature_supported(program, signature, true, true)
-            || !hosting_contract_matches(program, entry.value.signature, found->contract)) {
-            return session_error(
-                HostErrorKind::Signature,
-                "host binding does not match the native declaration: " + target
-            );
-        }
-        resolved.emplace_back(entry.id, static_cast<std::size_t>(found - registrations.begin()));
     }
-    return resolved;
+    for (const auto& event : revoked) cancel_event(event);
 }
 
-auto make_session_state(std::string_view module_path, HostSessionOptions options) noexcept
-    -> std::expected<std::unique_ptr<HostSessionState>, HostError> {
-    if (!CanonicalModulePath::from_value(module_path)) {
-        return session_error(HostErrorKind::Input, "invalid source module path");
+struct Invocation {
+    std::unique_ptr<HostCall> call;
+    std::shared_ptr<HostTaskState> task;
+
+    void advance() noexcept {
+        if (task->cancelled) call->cancel();
+        task->status = call->advance();
+        if (task->status == HostTaskStatus::Finished) task->result.emplace(call->take_result());
     }
-    auto environment = make_host_environment(options.calls, options.services, options.objects);
-    if (!environment) {
-        return std::unexpected(std::move(environment.error()));
-    }
-    auto entries = std::vector<HostBoundEntry>();
-    for (const auto& binding : options.entries) {
-        const auto& registration = HostEntryAccess::registration(binding);
-        const auto& entry = registration.contract;
-        if (!hosting_contract_valid(entry)
-            || std::ranges::any_of(entry.parameters, [](const auto& parameter) static noexcept {
-                   return parameter.access == HostCallAccess::Write;
-               })) {
-            return session_error(
-                HostErrorKind::Signature,
-                "compiled entry requires a name and registered signature"
-            );
-        }
-        if (std::ranges::find(entries, entry.name, entry_name) != entries.end()) {
-            return session_error(
-                HostErrorKind::Arguments,
-                "duplicate compiled entry: " + std::string(entry.name)
-            );
-        }
-        if (auto collected = add_host_native_types(*environment, entry.native_types); !collected) {
-            return std::unexpected(std::move(collected.error()));
-        }
-        entries.push_back({.contract = entry, .implementation = registration.prepare});
-    }
-    return std::make_unique<HostSessionState>(HostSessionState {
-        .environment = std::move(*environment),
-        .entries = std::move(entries),
-        .module_path = std::string(module_path),
-        .programs = {},
-        .latest = nullptr,
-        .active = {},
-        .events = std::make_shared<HostEventQueue>(),
-        .subscriptions = {},
-        .prefer_event = true,
-        .closed = false,
-        .dispatching = false
-    });
+};
+
+class Dispatch final {
+public:
+    explicit Dispatch(bool& flag) noexcept : active(flag) { active = true; }
+    ~Dispatch() noexcept { active = false; }
+    Dispatch(const Dispatch&) = delete;
+    auto operator=(const Dispatch&) -> Dispatch& = delete;
+
+private:
+    bool& active;
+};
+
+auto unavailable() noexcept -> std::unexpected<HostError> {
+    return std::unexpected(hosting_error(HostErrorKind::Input, "session is closed or dispatching"));
 }
 
-auto resolve_entries(
-    const HostProgramState& program,
-    std::span<const HostBoundEntry> entries
-) noexcept -> std::expected<std::vector<std::pair<std::size_t, FunctionID>>, HostError> {
-    auto replacements = std::vector<std::pair<std::size_t, FunctionID>>();
-    for (auto index = 0uz; index < entries.size(); ++index) {
-        const auto& entry = entries[index].contract;
-        auto function = program.function(entry.name);
-        if (!function) {
-            if (function.error().kind == HostErrorKind::Lookup) {
-                continue;
-            }
-            return std::unexpected(std::move(function.error()));
-        }
-        const auto& source = program.program;
-        const auto signature = source.declarations()
-                                   .callable(source.declarations().function(*function).callable)
-                                   .signature;
-        if (!hosting_contract_matches(source, signature, entry)) {
-            return session_error(
-                HostErrorKind::Signature,
-                "replacement function does not match the hosted entry: " + entry.name
-            );
-        }
-        replacements.emplace_back(index, *function);
-    }
-    return replacements;
+auto supported(HostSessionOptions options) noexcept -> bool {
+    return options.objects.empty() && native::supported(options.calls);
+}
+
+auto unsupported() noexcept -> std::unexpected<HostError> {
+    return std::unexpected(hosting_error(HostErrorKind::Signature, "unsupported hosting session policy"));
+}
+
+auto entry_name(const HostEntry& entry) noexcept -> std::string_view {
+    return HostEntryAccess::registration(entry).contract.name;
 }
 
 } // namespace
 
-extern "C++" {
+struct HostCodeState {
+    std::weak_ptr<Mailbox> owner;
+    std::shared_ptr<const HostProgramState> latest;
+    // Indexed by the session's fixed registration order. Null selects compiled code.
+    std::vector<std::shared_ptr<const HostFunctionState>> replacements;
+};
 
-HostSourceCall::HostSourceCall(
-    const HostEnvironment& environment,
-    HostCallContext& host,
-    HostLoadedProgram& program,
-    FunctionID function,
-    std::vector<ExecutionValue> arguments
-) noexcept
-    : environment(environment),
-      host(host),
-      program(program),
-      function(function),
-      engine() {
-    const auto limits = environment.limits;
-    engine = std::make_unique<InterpreterInvocation>(
-        program.owner->program,
-        function,
-        std::move(arguments),
-        *this,
-        InterpreterOptions {
-            .limits =
-                {.steps = limits.steps,
-                 .byte_work = limits.byte_work,
-                 .aggregate_work = limits.aggregate_work},
-            .trace = {},
-            .report = {},
-            .host_call = *this
-        },
-        environment.host_effects
-    );
-    ++program.active;
-}
+HostCodeSnapshot::HostCodeSnapshot(std::shared_ptr<const HostCodeState> code) noexcept
+    : code(std::move(code)) {}
 
-HostSourceCall::~HostSourceCall() noexcept {
-    engine.reset();
-    --program.active;
-}
+struct HostSessionState {
+    HostSessionState(
+        std::string_view module,
+        HostSessionOptions options,
+        native::Catalog catalog
+    ) noexcept
+        : module(module), calls(options.calls), catalog(std::move(catalog)),
+          services(std::make_shared<native::CompiledServices>(
+              options.services, options.calls.allow_host_effects
+          )) {}
 
-auto HostSourceCall::operator()(
-    const ExecutionValueAccess& values,
-    SemanticExecutionContext& execution_context,
-    ExecutionCallSite target,
-    std::span<ExecutionValue> arguments,
-    ProgramOriginID origin
-) noexcept -> std::expected<ExecutionHostResult, ExecutionCallFailure> {
-    if (std::holds_alternative<const SemanticExpression*>(target)) {
-        return hosting_execution_call(
-            values,
-            execution_context,
-            environment,
-            host,
-            target,
-            arguments,
-            origin
-        );
-    }
-    const auto* selected = std::get_if<CallableID>(&target);
-    if (selected == nullptr) {
-        invariant_violation("host call has no callable or native expression");
-    }
-    const auto callable = *selected;
-    const auto found =
-        std::ranges::find(program.providers, callable, [](const auto& item) static noexcept {
-            return item.first;
-        });
-    if (found == program.providers.end()) {
-        return hosting_service_error(origin, "missing session host binding");
-    }
-    const auto& provider = environment.providers[found->second];
-    const auto& source = program.owner->program;
-    const auto& signature =
-        source.callable_signatures().signature(source.declarations().callable(callable).signature);
-    if (arguments.size() != signature.parameters.size()) {
-        invariant_violation("session host call lost its checked arguments");
-    }
-    auto context = provider.context;
-    if (provider.object) {
-        context = carven::runtime::hosting::detail::ObjectAccess::resolve(
-            *provider.object,
-            provider.object_type
-        );
-        if (context == nullptr) {
-            return hosting_service_error(
-                origin,
-                provider.object->alive() ? "host method does not match the registered object type"
-                                         : "host object is no longer alive"
-            );
-        }
-    }
-    return hosting_invoke(
-        values,
-        provider.call,
-        provider.contract,
-        context,
-        &host,
-        found->second,
-        signature.parameters,
-        signature.result,
-        source.failure_sets().failure_set(signature.failures).members,
-        arguments,
-        environment.limits,
-        environment.native_types,
-        origin,
-        execution_context,
-        provider.static_effects == HostServiceEffects::Environment
-    );
-}
+    std::string module;
+    std::shared_ptr<const HostCodeState> code;
+    HostCallOptions calls;
+    native::Catalog catalog;
+    std::shared_ptr<const native::CompiledServices> services;
+    std::vector<HostEntry> entries;
+    std::deque<Invocation> pending;
+    std::shared_ptr<Mailbox> mailbox = std::make_shared<Mailbox>();
+    bool prefer_event = true;
+    bool dispatching = false;
+    bool closed = false;
+};
 
-auto HostSourceCall::operator()(ExecutionOutputStream stream, std::string_view bytes) const noexcept
-    -> void {
-    if (environment.output.write != nullptr) {
-        environment.output
-            .write(environment.output.context, stream == ExecutionOutputStream::Error, bytes);
-    }
-}
+namespace {
 
-auto HostSourceCall::advance() noexcept -> HostTaskStatus {
-    // A host call slice advances a bounded group of interpreter continuations.
-    // Events and other calls regain control between slices; execution limits
-    // still account for each source operation inside the interpreter.
-    constexpr auto continuation_quantum = 256uz;
-    const auto progress = engine->advance(continuation_quantum);
-    if (progress == ExecutionProgress::Complete) {
-        return HostTaskStatus::Finished;
-    }
-    return progress == ExecutionProgress::Runnable ? HostTaskStatus::Runnable
-                                                   : HostTaskStatus::Waiting;
-}
-
-auto HostSourceCall::cancel() noexcept -> void {
-    engine->cancel();
-}
-
-auto HostSourceCall::take_result() noexcept -> std::expected<HostOutcome, HostError> {
-    return program.owner
-        ->complete(function, engine->take_result(), environment.limits, environment.native_types);
-}
-
-HostInvocationState::HostInvocationState(
-    const HostEnvironment& environment,
-    const HostCallContract* entry,
-    std::shared_ptr<HostTaskState> completion
-) noexcept
-    : environment(environment),
-      host(HostContextAccess::make(environment)),
-      entry(entry),
-      completion(std::move(completion)),
-      operation(),
-      started(false) {
-    this->completion->invocation = this;
-}
-
-HostInvocationState::~HostInvocationState() noexcept {
-    completion->invocation = nullptr;
-}
-
-auto HostInvocationState::finish(std::expected<HostOutcome, HostError> result) noexcept -> void {
-    if (const auto* error = HostContextAccess::stopped_error(host)) {
-        result = std::unexpected(*error);
-    }
-    completion->result.emplace(std::move(result));
-    completion->status = HostTaskStatus::Finished;
-    completion->invocation = nullptr;
-    operation.reset();
-    HostContextAccess::cancel(host);
-}
-
-auto HostInvocationState::advance() noexcept -> void {
-    const auto scope = HostContextAccess::native_scope(host);
-    if (!started) {
-        started = true;
-        if (completion->cancellation_requested) {
-            finish(HostOutcome(HostCancelled {}));
-            return;
-        }
-    }
-    if (HostContextAccess::stopped_error(host)) {
-        cancel();
-    }
-    const auto progress = operation->advance();
-    if (progress == HostTaskStatus::Finished) {
-        finish(operation->take_result());
-    } else if (HostContextAccess::stopped_error(host) && !completion->cancellation_requested) {
-        // Stop the whole call, including sibling requests and native children.
-        // Keep the context's original error as the reason for this cleanup.
-        cancel();
-    } else {
-        completion->status = progress;
-    }
-}
-
-auto HostInvocationState::cancel() noexcept -> void {
-    if (completion->cancellation_requested) {
-        return;
-    }
-    completion->cancellation_requested = true;
-    completion->status = HostTaskStatus::Runnable;
-    HostContextAccess::cancel(host);
-    if (operation) {
-        operation->cancel();
-    }
-}
-
-auto HostSessionState::lookup(std::string_view name) const noexcept
-    -> std::expected<void, HostError> {
-    if (std::ranges::find(entries, name, entry_name) != entries.end()) {
-        return {};
-    }
-    if (latest) {
-        auto function = latest->owner->function(name);
-        if (!function) {
-            return std::unexpected(std::move(function.error()));
-        }
-        return {};
-    }
-    return session_error(HostErrorKind::Lookup, "hosted entry was not found");
-}
-
-auto HostSessionState::submit(
-    std::string_view name,
+auto enqueue(
+    HostSessionState& state,
+    std::shared_ptr<const HostFunctionState> function,
     std::span<const HostValue> arguments,
-    std::shared_ptr<HostTaskState> completion
-) noexcept -> std::expected<std::shared_ptr<HostTaskState>, HostError> {
-    const auto entry = std::ranges::find(entries, name, entry_name);
-    if (entry == entries.end()) {
-        if (!latest) {
-            return session_error(HostErrorKind::Lookup, "hosted entry was not found");
-        }
-        auto function = latest->owner->function(name);
-        if (!function) {
-            return std::unexpected(std::move(function.error()));
-        }
-        return submit(*latest, *function, arguments, std::move(completion));
-    }
-    return admit(entry->implementation, &entry->contract, arguments, std::move(completion));
+    const std::shared_ptr<HostTaskState>& task
+) noexcept -> std::expected<void, HostError> {
+    auto call = native::prepare_call(std::move(function), arguments, state.calls, state.catalog);
+    if (!call) return std::unexpected(std::move(call.error()));
+    state.pending.push_back({std::move(*call), task});
+    return {};
 }
 
-auto HostSessionState::publish(
-    std::shared_ptr<const HostProgramState> program,
-    std::vector<std::pair<CallableID, std::size_t>> providers,
-    std::span<const std::pair<std::size_t, FunctionID>> replacements
-) noexcept -> void {
-    // All resolution and contract checks have finished before changing any binding.
-    programs.push_back(
-        {.owner = std::move(program), .providers = std::move(providers), .active = 0uz}
-    );
-    latest = &programs.back();
-    for (const auto& [entry, function] : replacements) {
-        entries[entry].implementation =
-            HostSourceImplementation {.program = latest, .function = function};
+} // namespace
+
+HostEvent::HostEvent(std::weak_ptr<HostEventState> state) noexcept
+    : state(std::move(state)) {}
+
+auto HostEvent::post(std::span<const HostValue> arguments) const noexcept -> std::optional<HostTask> {
+    const auto subscription = state.lock();
+    if (!subscription) return std::nullopt;
+    const auto queue = subscription->mailbox.lock();
+    if (!queue) return std::nullopt;
+    const auto accepts = [&]() noexcept {
+        return queue->accepting && subscription->active && queue->events.size() < 256;
+    };
+    {
+        const auto lock = std::lock_guard(queue->mutex);
+        if (!accepts()) return std::nullopt;
     }
-    collect_programs();
+    auto task = std::make_shared<HostTaskState>();
+    auto event = QueuedEvent {subscription, {arguments.begin(), arguments.end()}, task};
+    {
+        const auto lock = std::lock_guard(queue->mutex);
+        if (!accepts()) return std::nullopt;
+        queue->events.push_back(std::move(event));
+    }
+    return HostTask(std::move(task));
 }
 
-auto HostSessionState::collect_programs() noexcept -> void {
-    std::erase_if(programs, [this](const auto& program) noexcept {
-        if (&program == latest || program.active != 0uz) {
-            return false;
-        }
-        return std::ranges::none_of(entries, [&](const auto& entry) noexcept {
-            const auto* source = std::get_if<HostSourceImplementation>(&entry.implementation);
-            return source && source->program == &program;
-        });
-    });
-}
+HostSubscription::HostSubscription(std::shared_ptr<HostEventState> state) noexcept
+    : state(std::move(state)) {}
 
-auto HostSessionState::dispatch(HostQueuedEvent event) noexcept -> void {
-    const auto subscription = event.subscription.lock();
-    if (!subscription
-        || !subscription->active
-        || !subscription->owner.alive()
-        || event.completion->cancellation_requested) {
-        event.completion->result.emplace(HostOutcome(HostCancelled {}));
-        event.completion->status = HostTaskStatus::Finished;
-        return;
-    }
-    auto admitted = submit(subscription->entry, event.arguments, event.completion);
-    if (!admitted) {
-        event.completion->result.emplace(std::unexpected(std::move(admitted.error())));
-        event.completion->status = HostTaskStatus::Finished;
-    }
-}
+HostSubscription::HostSubscription(HostSubscription&&) noexcept = default;
 
-auto HostSessionState::pump(std::size_t quantum) noexcept -> HostSessionStatus {
-    if (dispatching) {
-        invariant_violation("hosting session controls reentered from a callback");
-    }
-    dispatching = true;
-    auto waiting = 0uz;
-    while (quantum != 0uz) {
-        if (prefer_event || active.empty()) {
-            auto event = events->take();
-            if (event) {
-                dispatch(std::move(*event));
-                --quantum;
-                prefer_event = false;
-                waiting = 0uz;
-                continue;
-            }
-        }
-        if (active.empty()) {
-            break;
-        }
-        auto invocation = std::move(active.front());
-        active.pop_front();
-        invocation->advance();
-        --quantum;
-        prefer_event = true;
-        if (invocation->completion->status == HostTaskStatus::Finished) {
-            invocation.reset();
-            collect_programs();
-            waiting = 0uz;
-            continue;
-        }
-        waiting = invocation->completion->status == HostTaskStatus::Waiting ? waiting + 1uz : 0uz;
-        active.push_back(std::move(invocation));
-        if (waiting >= active.size() && events->size() == 0uz) {
-            break;
-        }
-    }
-    std::erase_if(subscriptions, [](const auto& subscription) static noexcept {
-        return !subscription->active;
-    });
-    dispatching = false;
-    if (events->size() != 0uz) {
-        return HostSessionStatus::Runnable;
-    }
-    if (active.empty()) {
-        return HostSessionStatus::Idle;
-    }
-    return std::ranges::any_of(
-               active,
-               [](const auto& task) static noexcept {
-                   return task->completion->status == HostTaskStatus::Runnable;
-               }
-           )
-        ? HostSessionStatus::Runnable
-        : HostSessionStatus::Waiting;
-}
+HostSubscription::~HostSubscription() noexcept { cancel(); }
 
-auto HostSessionState::submit(
-    HostLoadedProgram& program,
-    FunctionID function,
-    std::span<const HostValue> arguments,
-    std::shared_ptr<HostTaskState> completion
-) noexcept -> std::expected<std::shared_ptr<HostTaskState>, HostError> {
-    const auto& source = program.owner->program;
-    const auto name = source.provenance().spelling(source.declarations().function(function).name);
-    const auto entry = std::ranges::find(entries, name, entry_name);
-    return admit(
-        HostSourceImplementation {.program = &program, .function = function},
-        entry == entries.end() ? nullptr : &entry->contract,
-        arguments,
-        std::move(completion)
-    );
-}
+auto HostSubscription::event() const noexcept -> HostEvent { return HostEvent(state); }
 
-auto HostSessionState::admit(
-    HostEntryImplementation implementation,
-    const HostCallContract* entry,
-    std::span<const HostValue> arguments,
-    std::shared_ptr<HostTaskState> completion
-) noexcept -> std::expected<std::shared_ptr<HostTaskState>, HostError> {
-    auto inputs = std::vector<ExecutionValue>();
-    const auto* source = std::get_if<HostSourceImplementation>(&implementation);
-    if (source) {
-        const auto& program = source->program->owner->program;
-        const auto& signature = program.callable_signatures().signature(
-            program.declarations()
-                .callable(program.declarations().function(source->function).callable)
-                .signature
-        );
-        if (arguments.size() != signature.parameters.size()) {
-            return session_error(
-                HostErrorKind::Arguments,
-                "argument count does not match the function"
-            );
-        }
-        auto budget = environment.limits;
-        for (auto index = 0uz; index < arguments.size(); ++index) {
-            auto converted = hosting_import(
-                ProgramValues(program),
-                arguments[index],
-                signature.parameters[index].type,
-                budget,
-                environment.native_types
-            );
-            if (!converted) {
-                return std::unexpected(std::move(converted.error()));
-            }
-            inputs.push_back(std::move(*converted));
-        }
-    }
-    if (!completion) {
-        completion = std::make_shared<HostTaskState>(HostTaskState {
-            .invocation = nullptr,
-            .status = HostTaskStatus::Runnable,
-            .result = std::nullopt,
-            .cancellation_requested = false
-        });
-    }
-    auto invocation = std::make_unique<HostInvocationState>(environment, entry, completion);
-    if (source) {
-        invocation->operation = std::make_unique<HostSourceCall>(
-            environment,
-            invocation->host,
-            *source->program,
-            source->function,
-            std::move(inputs)
-        );
-    } else {
-        const auto* prepare = std::get_if<HostEntryPrepare>(&implementation);
-        if (prepare == nullptr || entry == nullptr) {
-            invariant_violation("compiled entry lost its typed preparation");
-        }
-        auto prepared = (*prepare)(arguments, *entry, environment.limits);
-        if (!prepared) {
-            return std::unexpected(std::move(prepared.error()));
-        }
-        invocation->operation = std::move(*prepared);
-    }
-    active.push_back(std::move(invocation));
-    return completion;
+auto HostSubscription::cancel() noexcept -> void {
+    if (state) revoke(std::exchange(state, {}));
 }
 
 auto host_session_options() noexcept -> HostSessionOptions {
@@ -595,250 +232,312 @@ HostSession::HostSession(std::unique_ptr<HostSessionState> state) noexcept
 
 HostSession::HostSession(HostSession&&) noexcept = default;
 
-HostSession::~HostSession() noexcept {
-    close();
-}
-
-auto HostSession::create(std::string_view module_path, HostSessionOptions options) noexcept
-    -> std::expected<HostSession, HostError> {
-    auto state = make_session_state(module_path, options);
-    if (!state) {
-        return std::unexpected(std::move(state.error()));
-    }
-    return HostSession(std::move(*state));
-}
+HostSession::~HostSession() noexcept { close(); }
 
 auto HostSession::create(const HostProgram& program, HostSessionOptions options) noexcept
     -> std::expected<HostSession, HostError> {
-    if (!program.state) {
-        return session_error(HostErrorKind::Lookup, "program handle was moved from");
+    if (!program.state) return unavailable();
+    auto session = create(program.state->module, options);
+    if (!session) return session;
+    auto admitted = native::validate_providers(*program.state, session->state->catalog);
+    if (!admitted) return std::unexpected(std::move(admitted.error()));
+    auto published = session->publish(program.state, {});
+    if (!published) return std::unexpected(std::move(published.error()));
+    return session;
+}
+
+auto HostSession::create(std::string_view module, HostSessionOptions options) noexcept
+    -> std::expected<HostSession, HostError> {
+    if (!supported(options)) return unsupported();
+    auto valid_module = native::validate_module(module);
+    if (!valid_module) return std::unexpected(std::move(valid_module.error()));
+    auto catalog = native::make_catalog(options);
+    if (!catalog) return std::unexpected(std::move(catalog.error()));
+    auto state = std::make_unique<HostSessionState>(module, options, std::move(*catalog));
+    for (const auto& entry : options.entries) {
+        const auto& registration = HostEntryAccess::registration(entry);
+        const auto& contract = registration.contract;
+        if (contract.name.empty() || !carven::runtime::utf8_is_valid(contract.name)
+            || !registration.prepare || !contract.result.describe
+            || std::ranges::any_of(contract.parameters, [](const auto& parameter) noexcept {
+                return parameter.access == HostCallAccess::Write || !parameter.type.describe;
+            })) {
+            return std::unexpected(hosting_error(HostErrorKind::Signature, "invalid compiled entry"));
+        }
+        if (std::ranges::find(state->entries, contract.name, entry_name)
+            != state->entries.end()) {
+            return std::unexpected(hosting_error(
+                HostErrorKind::Arguments, "duplicate compiled entry: " + contract.name
+            ));
+        }
+        state->entries.push_back(entry);
     }
-    auto state = make_session_state(program.state->module_path, options);
-    if (!state) {
-        return std::unexpected(std::move(state.error()));
-    }
-    auto& session = **state;
-    auto resolved = resolve_providers(*program.state, session.environment.providers);
-    if (!resolved) {
-        return std::unexpected(std::move(resolved.error()));
-    }
-    auto checked = resolve_entries(*program.state, session.entries);
-    if (!checked) {
-        return std::unexpected(std::move(checked.error()));
-    }
-    session.publish(program.state, std::move(*resolved), *checked);
-    return HostSession(std::move(*state));
+    auto initial = std::make_shared<HostCodeState>();
+    initial->owner = state->mailbox;
+    initial->replacements.resize(state->entries.size());
+    state->code = std::move(initial);
+    return HostSession(std::move(state));
 }
 
 auto HostSession::load(
-    std::string_view module_path,
+    std::string_view module,
     std::string_view text,
     HostSessionOptions options
 ) noexcept -> std::expected<HostSession, HostError> {
-    const auto source = HostSource {
-        .module_path = std::string(module_path),
-        .origin = std::string(module_path) + ".cv",
-        .text = std::string(text)
-    };
-    return load(module_path, std::span(&source, 1uz), options);
+    const auto source = HostSource {std::string(module), std::string(module) + ".cv", std::string(text)};
+    return load(module, std::span(&source, 1), options);
 }
 
 auto HostSession::load(
-    std::string_view module_path,
-    std::span<const HostSource> batch,
+    std::string_view module,
+    std::span<const HostSource> sources,
     HostSessionOptions options,
     HostSourceResolver dependencies
 ) noexcept -> std::expected<HostSession, HostError> {
-    auto state = make_session_state(module_path, options);
-    if (!state) {
-        return std::unexpected(std::move(state.error()));
-    }
-    auto& session = **state;
-    auto program = HostProgramState::load(
-        module_path,
-        batch,
-        options.calls.output,
-        dependencies,
-        &session.environment
-    );
-    if (!program) {
-        return std::unexpected(std::move(program.error()));
-    }
-    auto resolved = resolve_providers(**program, session.environment.providers);
-    if (!resolved) {
-        return std::unexpected(std::move(resolved.error()));
-    }
-    auto checked = resolve_entries(**program, session.entries);
-    if (!checked) {
-        return std::unexpected(std::move(checked.error()));
-    }
-    session.publish(std::move(*program), std::move(*resolved), *checked);
-    return HostSession(std::move(*state));
-}
-
-auto HostSession::reload(std::string_view text) noexcept -> std::expected<void, HostError> {
-    if (!state || state->closed) {
-        return session_error(HostErrorKind::Input, "hosting session is closed");
-    }
-    const auto source = HostSource {
-        .module_path = state->module_path,
-        .origin = state->module_path + ".cv",
-        .text = std::string(text)
-    };
-    return reload(std::span(&source, 1uz));
+    auto session = create(module, options);
+    if (!session) return session;
+    auto loaded = session->reload(sources, dependencies);
+    if (!loaded) return std::unexpected(std::move(loaded.error()));
+    return session;
 }
 
 auto HostSession::reload(
-    std::span<const HostSource> batch,
-    HostSourceResolver dependencies
+    std::string_view text,
+    std::span<const std::string_view> required
 ) noexcept -> std::expected<void, HostError> {
-    if (!state || state->closed) {
-        return session_error(HostErrorKind::Input, "hosting session is closed");
-    }
-    if (state->dispatching) {
-        return session_error(HostErrorKind::Input, "hosting session controls cannot be reentered");
-    }
-    // Static execution can call user code too. Keep lifecycle reentry excluded during load.
-    state->dispatching = true;
-    auto program = HostProgramState::load(
-        state->module_path,
-        batch,
-        state->environment.output,
-        dependencies,
-        &state->environment
+    if (!state || state->closed || state->dispatching) return unavailable();
+    const auto source = HostSource {
+        state->module,
+        state->module + ".cv",
+        std::string(text)
+    };
+    return reload(std::span(&source, 1), {}, required);
+}
+
+auto HostSession::reload(
+    std::span<const HostSource> sources,
+    HostSourceResolver dependencies,
+    std::span<const std::string_view> required
+) noexcept -> std::expected<void, HostError> {
+    if (!state || state->closed || state->dispatching) return unavailable();
+    const auto dispatch = Dispatch(state->dispatching);
+    auto program = native::load_program(
+        state->module, sources, state->calls.output, dependencies, state->catalog
     );
-    if (!program) {
-        state->dispatching = false;
-        return std::unexpected(std::move(program.error()));
+    if (!program) return std::unexpected(std::move(program.error()));
+    return publish(std::move(*program), required);
+}
+
+auto HostSession::publish(
+    std::shared_ptr<const HostProgramState> program,
+    std::span<const std::string_view> required
+) noexcept -> std::expected<void, HostError> {
+    const auto candidate = HostProgram(program);
+    for (const auto name : required) {
+        // Registered names are resolved with their signatures below.
+        if (std::ranges::find(state->entries, name, entry_name) != state->entries.end()) continue;
+        auto function = candidate.function(name);
+        if (!function) return std::unexpected(std::move(function.error()));
     }
-    auto resolved = resolve_providers(**program, state->environment.providers);
-    if (!resolved) {
-        state->dispatching = false;
-        return std::unexpected(std::move(resolved.error()));
+    // Inherit omitted bindings, without chaining snapshots or copying contracts.
+    auto next = std::make_shared<HostCodeState>(*state->code);
+    next->latest = std::move(program);
+    for (std::size_t index = 0; index < state->entries.size(); ++index) {
+        const auto& entry = state->entries[index];
+        auto function = candidate.function(entry_name(entry));
+        if (!function) {
+            if (function.error().kind == HostErrorKind::Lookup
+                && std::ranges::find(required, entry_name(entry)) == required.end()) continue;
+            return std::unexpected(std::move(function.error()));
+        }
+        auto signature = native::replacement_signature(*function->state);
+        if (!signature) return std::unexpected(std::move(signature.error()));
+        const auto& expected = HostEntryAccess::registration(entry).contract.source_signature;
+        if (!expected || expected->empty() || *signature != *expected) {
+            return std::unexpected(hosting_error(
+                HostErrorKind::Signature, "source replacement changes the compiled entry: "
+                    + std::string(entry_name(entry))
+            ));
+        }
+        next->replacements[index] = std::move(function->state);
     }
-    auto checked = resolve_entries(**program, state->entries);
-    if (!checked) {
-        state->dispatching = false;
-        return std::unexpected(std::move(checked.error()));
+    state->code = std::move(next);
+    return {};
+}
+
+auto HostSession::snapshot_code() const noexcept -> std::expected<HostCodeSnapshot, HostError> {
+    if (!state || state->closed || state->dispatching) return unavailable();
+    return HostCodeSnapshot(state->code);
+}
+
+auto HostSession::restore(const HostCodeSnapshot& snapshot) noexcept -> std::expected<void, HostError> {
+    if (!state || state->closed || state->dispatching) return unavailable();
+    if (!snapshot.code || snapshot.code->owner.lock() != state->mailbox) {
+        return std::unexpected(hosting_error(
+            HostErrorKind::Arguments, "code snapshot belongs to a different session"
+        ));
     }
-    state->publish(std::move(*program), std::move(*resolved), *checked);
-    state->dispatching = false;
+    state->code = snapshot.code;
     return {};
 }
 
 auto HostSession::diagnostics() const noexcept -> std::string_view {
-    return state && state->latest ? std::string_view(state->latest->owner->diagnostics)
-                                  : std::string_view();
+    if (!state || !state->code || !state->code->latest) return {};
+    return HostProgram(state->code->latest).diagnostics();
 }
 
 auto HostSession::submit(
     const HostFunction& function,
     std::span<const HostValue> arguments
 ) noexcept -> std::expected<HostTask, HostError> {
-    if (!state || state->closed) {
-        return session_error(HostErrorKind::Input, "hosting session is closed");
+    if (!state || state->closed || state->dispatching) return unavailable();
+    if (!function.state || function.state->owner != state->code->latest) {
+        return std::unexpected(hosting_error(
+            HostErrorKind::Arguments, "function does not belong to the session's latest program"
+        ));
     }
-    if (state->dispatching) {
-        return session_error(HostErrorKind::Input, "hosting session controls cannot be reentered");
-    }
-    if (!state->latest || !function.state || function.state->owner != state->latest->owner) {
-        return session_error(
-            HostErrorKind::Arguments,
-            "function does not belong to the session's latest program; submit by name after reload"
+    const auto dispatch = Dispatch(state->dispatching);
+    auto task = std::make_shared<HostTaskState>();
+    auto admitted = enqueue(*state, function.state, arguments, task);
+    if (!admitted) return std::unexpected(std::move(admitted.error()));
+    return HostTask(std::move(task));
+}
+
+auto HostSession::submit(
+    std::string_view name,
+    std::span<const HostValue> arguments
+) noexcept -> std::expected<HostTask, HostError> {
+    if (!state || state->closed || state->dispatching) return unavailable();
+    const auto dispatch = Dispatch(state->dispatching);
+    auto task = std::make_shared<HostTaskState>();
+    auto admitted = enqueue_named(name, arguments, task);
+    if (!admitted) return std::unexpected(std::move(admitted.error()));
+    return HostTask(std::move(task));
+}
+
+auto HostSession::enqueue_named(
+    std::string_view name,
+    std::span<const HostValue> arguments,
+    const std::shared_ptr<HostTaskState>& task
+) noexcept -> std::expected<void, HostError> {
+    const auto entry = std::ranges::find(state->entries, name, entry_name);
+    if (entry != state->entries.end()) {
+        const auto index = static_cast<std::size_t>(entry - state->entries.begin());
+        const auto& replacement = state->code->replacements[index];
+        if (replacement) return enqueue(*state, replacement, arguments, task);
+        auto call = native::prepare_compiled_call(
+            *entry, arguments, state->calls.limits, state->services
         );
+        if (!call) return std::unexpected(std::move(call.error()));
+        state->pending.push_back({std::move(*call), task});
+        return {};
     }
-    auto completion = state->submit(*state->latest, function.state->function, arguments);
-    if (!completion) {
-        return std::unexpected(std::move(completion.error()));
-    }
-    return HostTask(std::move(*completion));
+    auto function = HostProgram(state->code->latest).function(name);
+    if (!function) return std::unexpected(std::move(function.error()));
+    return enqueue(*state, function->state, arguments, task);
 }
 
-auto HostSession::submit(std::string_view name, std::span<const HostValue> arguments) noexcept
-    -> std::expected<HostTask, HostError> {
-    if (!state || state->closed) {
-        return session_error(HostErrorKind::Input, "hosting session is closed");
-    }
-    if (state->dispatching) {
-        return session_error(HostErrorKind::Input, "hosting session controls cannot be reentered");
-    }
-    auto completion = state->submit(name, arguments);
-    if (!completion) {
-        return std::unexpected(std::move(completion.error()));
-    }
-    return HostTask(std::move(*completion));
-}
-
-auto HostSession::subscribe(HostObjectRef owner, std::string_view entry) noexcept
+auto HostSession::subscribe(HostObjectRef owner, std::string_view name) noexcept
     -> std::expected<HostSubscription, HostError> {
-    if (!state || state->closed || state->dispatching) {
-        return session_error(HostErrorKind::Input, "session is closed or dispatching");
-    }
+    if (!state || state->closed || state->dispatching) return unavailable();
     if (!owner.alive()) {
-        return session_error(HostErrorKind::Arguments, "event owner is no longer alive");
+        return std::unexpected(hosting_error(HostErrorKind::Arguments, "event owner is no longer alive"));
     }
-    auto checked = state->lookup(entry);
-    if (!checked) {
-        return std::unexpected(std::move(checked.error()));
+    if (std::ranges::find(state->entries, name, entry_name) == state->entries.end()) {
+        auto function = HostProgram(state->code->latest).function(name);
+        if (!function) return std::unexpected(std::move(function.error()));
     }
     auto subscription = std::make_shared<HostEventState>(HostEventState {
-        .queue = state->events,
-        .owner = std::move(owner),
-        .entry = std::string(entry),
-        .active = true
-    });
-    std::erase_if(state->subscriptions, [](const auto& previous) static noexcept {
-        return !previous->active;
+        state->mailbox, std::move(owner), std::string(name)
     });
     if (!carven::runtime::hosting::detail::ObjectAccess::observe(
             subscription->owner,
             subscription,
-            [](const std::shared_ptr<void>& target) static noexcept {
-                std::static_pointer_cast<HostEventState>(target)->cancel();
-            }
-        )) {
-        return session_error(HostErrorKind::Arguments, "event owner is no longer alive");
+            [](const std::shared_ptr<void>& target) noexcept {
+                revoke(std::static_pointer_cast<HostEventState>(target));
+            })) {
+        return std::unexpected(hosting_error(HostErrorKind::Arguments, "event owner is no longer alive"));
     }
-    state->subscriptions.push_back(subscription);
     return HostSubscription(std::move(subscription));
 }
 
 auto HostSession::poll(std::size_t quantum) noexcept -> HostSessionStatus {
-    return !state || state->closed ? HostSessionStatus::Closed : state->pump(quantum);
+    if (!state || state->closed) return HostSessionStatus::Closed;
+    if (state->dispatching) std::terminate();
+    const auto dispatch = Dispatch(state->dispatching);
+    auto waiting = 0uz;
+    while (quantum != 0) {
+        if (state->prefer_event || state->pending.empty()) {
+            if (auto event = state->mailbox->take()) {
+                --quantum;
+                state->prefer_event = false;
+                waiting = 0;
+                const auto subscription = event->subscription.lock();
+                if (!subscription || !subscription->active || !subscription->owner.alive()
+                    || event->task->cancelled) {
+                    cancel_event(*event);
+                    continue;
+                }
+                auto admitted = enqueue_named(subscription->name, event->arguments, event->task);
+                if (!admitted) finish(*event->task, std::unexpected(std::move(admitted.error())));
+                continue;
+            }
+        }
+        if (state->pending.empty()) break;
+        --quantum;
+        auto current = std::move(state->pending.front());
+        state->pending.pop_front();
+        current.advance();
+        state->prefer_event = true;
+        const auto status = current.task->status;
+        waiting = status == HostTaskStatus::Waiting ? waiting + 1 : 0;
+        if (status != HostTaskStatus::Finished) state->pending.push_back(std::move(current));
+        if (waiting == state->pending.size() && state->mailbox->size() == 0) break;
+    }
+    if (state->mailbox->size() != 0) return HostSessionStatus::Runnable;
+    if (state->pending.empty()) return HostSessionStatus::Idle;
+    return std::ranges::any_of(state->pending, [](const Invocation& invocation) noexcept {
+        return invocation.task->status == HostTaskStatus::Runnable;
+    }) ? HostSessionStatus::Runnable : HostSessionStatus::Waiting;
 }
 
 auto HostSession::active_count() const noexcept -> std::size_t {
-    return state ? state->active.size() + state->events->size() : 0uz;
+    return state ? state->pending.size() + state->mailbox->size() : 0;
 }
 
 auto HostSession::close() noexcept -> void {
-    if (!state || state->closed) {
-        return;
-    }
-    if (state->dispatching) {
-        invariant_violation("hosting session closed from a callback");
-    }
+    if (!state) return;
+    if (state->dispatching) std::terminate();
+    if (state->closed) return;
+    const auto dispatch = Dispatch(state->dispatching);
     state->closed = true;
-    state->events->close();
-    for (const auto& subscription : state->subscriptions) {
-        subscription->cancel();
+    state->mailbox->close();
+    for (auto& current : state->pending) current.task->cancelled = true;
+    auto waiting = 0uz;
+    while (!state->pending.empty()) {
+        auto current = std::move(state->pending.front());
+        state->pending.pop_front();
+        current.advance();
+        const auto status = current.task->status;
+        waiting = status == HostTaskStatus::Waiting ? waiting + 1 : 0;
+        if (status != HostTaskStatus::Finished) state->pending.push_back(std::move(current));
+        if (waiting != 0 && waiting == state->pending.size()) {
+            // Independent native roots need a bounded wait so every owner is polled again.
+            const auto deadline = carven::evaluation::native::monotonic() + 10'000'000;
+            const auto owned = std::ranges::any_of(state->pending, [deadline](Invocation& pending) noexcept {
+                return pending.call->wait(deadline);
+            });
+            if (!owned) std::terminate();
+            waiting = 0;
+        }
     }
-    state->subscriptions.clear();
-    for (auto& invocation : state->active) {
-        invocation->cancel();
-    }
-    while (!state->active.empty()) {
-        state->pump(256uz);
-    }
-    state->latest = nullptr;
+    state->code.reset();
+    state->services.reset();
     state->entries.clear();
-    state->programs.clear();
-    state->environment.providers.clear();
-    state->environment.output = {.context = nullptr, .write = nullptr};
+    state->catalog = {};
 }
 
-HostTask::HostTask(std::shared_ptr<HostTaskState> state) noexcept
-    : state(std::move(state)) {}
+HostTask::HostTask(std::shared_ptr<HostTaskState> state) noexcept : state(std::move(state)) {}
 
 auto HostTask::status() const noexcept -> HostTaskStatus {
     return state ? state->status : HostTaskStatus::Finished;
@@ -846,16 +545,11 @@ auto HostTask::status() const noexcept -> HostTaskStatus {
 
 auto HostTask::cancel() const noexcept -> void {
     if (state && !state->result) {
-        if (state->invocation) {
-            state->invocation->cancel();
-        } else {
-            state->cancellation_requested = true;
-        }
+        state->cancelled = true;
+        state->status = HostTaskStatus::Runnable;
     }
 }
 
 auto HostTask::result() const noexcept -> const std::expected<HostOutcome, HostError>* {
-    return state && state->result ? std::addressof(*state->result) : nullptr;
+    return state && state->result ? &*state->result : nullptr;
 }
-
-} // extern "C++"

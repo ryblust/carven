@@ -1,0 +1,140 @@
+import semantic.product.codec.binary using ArchiveRange;
+import semantic.product.proof.binding using { BoundInputs, ProofScope }
+import semantic.program.model using {
+    CallableContract,
+    CallableID,
+    FunctionID,
+    StaticRootID,
+    StaticRootRequest
+}
+import semantic.type.canonical using TypeID;
+import semantic.type.forms using { FailureRef, TypeRef }
+import source.text using Span;
+
+// Completed interfaces, their evidence and actual executable layout roots cross
+// sessions. Implementations are formed from source only when consumed.
+struct DefinitionArchive {
+    bytes: Vector<u8>,
+    owners: Vector<String>,
+    identity: String,
+    retained: Vector<InterfacePartition>,
+}
+
+// Owners select source partitions inside an immutable pack. The pack can still
+// contain recipes reached by other partitions through its local reference table.
+struct InterfacePartition {
+    identity: String,
+    owners: Vector<String>,
+    bytes: Vector<u8>,
+}
+
+struct ArchiveView {
+    bytes: [u8],
+}
+
+struct InterfaceReuse {
+    enabled: bool,
+    same_surface: bool,
+    unchanged: [bool],
+    closed_sources: [bool],
+}
+
+// One executable consumer owns these actual layout roots. The function identity
+// is matched against this compilation; it never creates an execution task.
+struct LayoutDemand {
+    consumer: String,
+    function: FunctionID,
+    types: Vector<TypeID>,
+}
+
+struct LayoutHeader {
+    consumer: String,
+    owner: String,
+    origin: Span,
+    references: ArchiveRange,
+    types: ArchiveRange,
+    record: ArchiveRange,
+}
+
+// All ranges refer to the same immutable archive. Inputs are decoded only after
+// their reference domain has been bound to the current compilation.
+struct CandidateHeader {
+    owner: String,
+    application_key: String,
+    module: String,
+    declaration: bool,
+    available: bool,
+    scope: ProofScope,
+    external_producers: Vector<String>,
+    runtime_callees: Vector<usize>,
+    external_callees: Vector<String>,
+    source_digest: (u64, u64),
+    origin: Span,
+    producers: Vector<usize>,
+    identity_payload: ArchiveRange,
+    inputs: ArchiveRange,
+    local_references: ArchiveRange,
+    interface_payload: ArchiveRange,
+    preparation_payload: ArchiveRange,
+    record: ArchiveRange,
+}
+
+struct RootAttachment {
+    id: StaticRootID,
+    request: StaticRootRequest,
+}
+
+// Import creates an unpublished value. The coordinator checks the candidate's
+// complete input obligations and admits a recursive component atomically.
+struct ImportedInterface {
+    callable: CallableID,
+    contract: CallableContract<TypeRef, FailureRef>,
+    inputs: BoundInputs,
+    requires_preparation: bool,
+    constant_reads: Vector<StaticRootID>,
+    implementation_callees: Vector<CallableID>,
+}
+
+// Work evidence is diagnostic output, never an input to validity decisions.
+struct DefinitionWork {
+    checked: usize,
+    implementations: usize,
+    restored_instance_preparations: usize,
+    reused: usize,
+    rejected: Vector<String>,
+    rebound_inputs: usize,
+    checked_interfaces: usize,
+    revalidated_interfaces: usize,
+    revalidated_groups: usize,
+    settled_groups: usize,
+    source_digests: usize,
+    shared_proofs: usize,
+    deferred_inputs: usize,
+    checked_observations: usize,
+    shared_observations: usize,
+    encoded_interfaces: usize,
+    encoded_layouts: usize,
+    retained_partitions: usize,
+}
+
+enum InputPhase {
+    Structure,
+    StaticValues,
+}
+
+// This is a slot in the candidate's reference domain, never a current RootID.
+struct ProductDependency {
+    root: usize,
+}
+
+struct RootHeader {
+    slot: usize,
+    owner: String,
+    source: String,
+    source_digest: (u64, u64),
+    constant: String,
+    origin: Span,
+    key: ArchiveRange,
+    inputs: ArchiveRange,
+    payload: ArchiveRange,
+}

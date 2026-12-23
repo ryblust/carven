@@ -1,0 +1,221 @@
+import .body using region;
+import .call using return_from_call;
+import .loop using { next_iteration, step_while }
+import .model using { ProgramView, Transfer, const_block_transfer, escaped }
+import .pattern using { trim_pattern_bindings, trim_pattern_values }
+import .report using execution_context;
+import .stack using {
+    Machine,
+    push,
+    truncate_values,
+    clean_temporary_scope,
+    transfer_address,
+    restore_context,
+    restore_root,
+    close_activation,
+    trim_frame,
+    close_catch,
+}
+import .task using { begin_drain, finish_child }
+import evaluation.value.storage using release_storage;
+
+// Transfer unwinding visits the same explicit scopes used by normal completion.
+// It never restarts an expression or refunds the session's consumed budget.
+const fn unwind(program: ProgramView, &machine: Machine, initial: Transfer) -> void throw Transfer {
+    var exit = initial;
+    while !machine.tasks[machine.current].pending.is_empty() {
+        let work = machine.tasks[machine.current].pending.pop();
+        let activation = work.activation;
+        match work.kind {
+            .TemporaryScope(mark) => {
+                let retained = transfer_address(machine.state.result.memory, exit);
+                clean_temporary_scope(&machine, mark, retained);
+            },
+            .Retained(address) => release_storage(&machine.state.result.memory, address),
+            .PatternScope(count, projections) => {
+                trim_pattern_bindings(&machine, count);
+                trim_pattern_values(&machine, projections);
+            },
+            .ChildScope(count, base, first) => {
+                push(&machine, activation, .Scope(count, base));
+                machine.tasks[machine.current].transfers.push(exit);
+                push(&machine, activation, .ResumeTransfer);
+                let request = match exit {
+                    .Return(_) | .Break | .Continue => false,
+                    _ => true,
+                };
+                begin_drain(&machine, activation, first, request);
+                return;
+            },
+            .Scope(count, base) => {
+                trim_frame(&machine, activation, count);
+                truncate_values(&machine, base);
+            },
+            .Propagate => match exit {
+                .Failure(&failure) => { failure.phase = .Propagated; },
+                _ => {},
+            },
+            .Freeze(context, note) => {
+                restore_context(&machine, context);
+                exit = const_block_transfer(exit, note);
+            },
+            .StaticHeader(_, context) => {
+                restore_context(&machine, context);
+                exit = escaped(exit);
+            },
+            .Try(id, base) => {
+                match exit {
+                    .Failure(failure) => {
+                        if failure.phase == .Propagated {
+                            truncate_values(&machine, base);
+                            push(&machine, activation, .Catch(id, 0, failure));
+                            return;
+                        }
+                    },
+                    _ => {},
+                };
+            },
+            .CatchScope(count, base) => {
+                close_catch(&machine, activation);
+                trim_frame(&machine, activation, count);
+                truncate_values(&machine, base);
+            },
+            .WhileBody(loop) => {
+                match exit {
+                    .Break => return,
+                    .Continue => {
+                        step_while(&machine, activation, loop);
+                        return;
+                    },
+                    _ => {},
+                };
+            },
+            .ForBody(iteration) => {
+                match exit {
+                    .Break => {
+                        trim_frame(&machine, activation, iteration.count);
+                        return;
+                    },
+                    .Continue => {
+                        var next = iteration;
+                        if next.range && next.inclusive && next.next == next.end {
+                            trim_frame(&machine, activation, next.count);
+                        } else {
+                            next_iteration(&next, program);
+                            push(&machine, activation, .For(&&next));
+                        }
+                        return;
+                    },
+                    _ => {
+                        trim_frame(&machine, activation, iteration.count);
+                    },
+                };
+            },
+            .ExpandedBody(region, statement, index) => {
+                match exit {
+                    .Break => return,
+                    .Continue => {
+                        push(&machine, activation, .Expanded(region, statement, index + 1));
+                        return;
+                    },
+                    _ => {},
+                }
+            },
+            .PreparationExit(_, base) => {
+                close_activation(&machine, activation, base);
+                exit = escaped(exit);
+            },
+            .FunctionExit(invocation) => {
+                match exit {
+                    .Return(value) => {
+                        return_from_call(program, &machine, activation, invocation, value);
+                        return;
+                    },
+                    .Failure(&failure) => {
+                        failure.phase = .Pending;
+                        // The root invocation names the entry declaration, not a call site.
+                        if machine.state.stage == .Interpreted
+                            && (activation != 0 || machine.current != 0)
+                        {
+                            failure.calls.push({
+                                source: invocation.source,
+                                span: invocation.span,
+                            });
+                        }
+                    },
+                    _ => {},
+                }
+                close_activation(&machine, activation, invocation.base);
+            },
+            .TestExit(base, previous) => {
+                close_activation(&machine, activation, base);
+                restore_root(&machine, previous);
+                match exit {
+                    .Return(_) | .TestStop => return,
+                    _ => throw exit,
+                }
+            },
+            .RootExit(_, base, _, context) => {
+                close_activation(&machine, activation, base);
+                restore_context(&machine, context);
+                exit = escaped(exit);
+            },
+            .RootCheckpoint(previous) => {
+                restore_root(&machine, previous);
+                throw exit;
+            },
+            _ => {},
+        }
+    }
+    throw exit;
+}
+
+const fn unwind_task(
+    program: ProgramView,
+    &machine: Machine,
+    exit: Transfer
+) -> void throw Transfer {
+    // Capture only a blocked execution, while the active scopes and parents
+    // still identify the calls that required the operation.
+    match exit {
+        .Unavailable(issue) => {
+            var blocked = issue;
+            let (calls, _) = execution_context(machine);
+            blocked.calls = &&calls;
+            deliver_exit(program, &machine, .Unavailable(&&blocked))?;
+        },
+        _ => deliver_exit(program, &machine, exit)?,
+    }
+}
+
+private const fn deliver_exit(
+    program: ProgramView,
+    &machine: Machine,
+    exit: Transfer
+) -> void throw Transfer {
+    if machine.tasks.length() > 1 {
+        match exit {
+            .Error(_) | .Unavailable(_) | .Interrupted(_) | .Assertion | .TestStop => {
+                machine.stopping = .Stop(exit);
+                return;
+            },
+            _ => {},
+        }
+    }
+    try {
+        unwind(program, &machine, exit)?;
+    } catch {
+        Transfer(failure) => {
+            if machine.current != 0 {
+                match failure {
+                    .Failure(_) | .Cancelled(_, _) => {
+                        finish_child(&machine, .Escaped(failure));
+                        return;
+                    },
+                    _ => {},
+                }
+            }
+            throw failure;
+        },
+    }
+}

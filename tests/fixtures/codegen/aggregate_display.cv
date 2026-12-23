@@ -1,0 +1,29 @@
+private class Secret {
+    value: i32,
+
+    const fn new() -> Secret => { value: 9 };
+}
+
+private struct Row {
+    label: str,
+    fields: (i32, String),
+    secret: Secret,
+}
+
+private enum Entry {
+    Empty,
+    Data(Row),
+}
+
+private enum Code: i16 {
+    Mark = -7
+}
+
+private fn main() {
+    let row = Row { "a\nb", (2, "x"), Secret::new() };
+    let render: fn(Entry) -> void = println;
+    render(.Data(row));
+    println(Entry::Empty, Code::Mark, 1..=3);
+    let letters = "Aé";
+    println(letters.bytes);
+}

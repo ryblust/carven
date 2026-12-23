@@ -1,0 +1,102 @@
+import .command using ProjectRequest;
+import .model using DriverError;
+import .project using { build_input, project_failure }
+import compilation.analysis using analyze_project;
+import compilation.execution using execute_project;
+import compilation.product using { ProductError, project_query }
+import compilation.report using CompilationFailure;
+import output.capture using CapturedOutput;
+import project.load using load_project;
+import project.model using { Compilation, LoadError }
+import project.selection using project_sources;
+import std::compiler.timing using { begin_phase, end_phase }
+import std::fs using FileError;
+import std::json using { encode, JSONValue, JSONValueError }
+import "query.hpp" using carven::driver::query;
+
+private import(cpp) fn observe(enabled: bool) -> query::Capture =
+::carven::driver::query::observe;
+
+private import(cpp) fn collect(capture: query::Capture) -> query::Inputs =
+::carven::driver::query::collect;
+
+private fn dependencies(capture: query::Capture) -> JSONValue throw JSONValueError {
+    let inputs = collect(capture);
+    var result = JSONValue::object();
+    result.set("files", encode<[String]>(inputs.files)?)?;
+    result.set("directories", encode<[String]>(inputs.directories)?)?;
+    result.set("missing", encode<[String]>(inputs.missing)?)?;
+    result.set("paths", encode<[String]>(inputs.paths)?)?;
+    result.set("complete", JSONValue::boolean(inputs.complete))?;
+    return result;
+}
+
+private const fn query_result(
+    project: Compilation,
+    output: CapturedOutput,
+    sources: bool
+) -> JSONValue throw ProductError + FileError + JSONValueError + LoadError {
+    var body = String {};
+    for chunk in output.chunks() {
+        match chunk.stream {
+            .Error => eprint(chunk.bytes),
+            .Standard => body.append(chunk.bytes),
+        }
+    }
+    begin_phase("Query output");
+    var result = project_query(project, body)?;
+    if sources => result.set("sources", project_sources(result)?)?;
+    return result;
+}
+
+private fn evaluate(request: ProjectRequest) -> JSONValue throw DriverError {
+    try {
+        let project = load_project(request.source, ".")?;
+        let input = build_input(1000000, request.command);
+        let output = execute_project(
+            project,
+            [],
+            input,
+            analyze_project(project, input, .Production)?
+        )?;
+        return query_result(project, output, request.command.sources)?;
+    } catch {
+        LoadError(error) => throw project_failure(request, error),
+        CompilationFailure(error) => {
+            for chunk in error.output.chunks() {
+                eprint(chunk.bytes);
+            }
+            throw .Compilation(error.issues);
+        },
+        ProductError(.Invalid(message)) => throw .Product(message),
+        ProductError(.IO(error)) | FileError(error) => throw .Filesystem(error),
+        JSONValueError(_) => throw .Product("cannot encode project query"),
+    }
+}
+
+fn run_query(request: ProjectRequest) throw DriverError {
+    let capture = observe(request.dependencies);
+    var result = try {
+        evaluate(request)?
+    } catch {
+        DriverError(_) => {
+            if request.dependencies {
+                try {
+                    var failure = JSONValue::object();
+                    failure.set("dependencies", dependencies(capture)?)?;
+                    println(failure.to_json()?);
+                } catch {
+                    JSONValueError(_) => {},
+                }
+            }
+            rethrow;
+        },
+    };
+    try {
+        if request.dependencies => result.set("dependencies", dependencies(capture)?)?;
+        println(result.to_json()?);
+        end_phase("Query output");
+    } catch {
+        JSONValueError(_) => throw .Product("cannot encode project query"),
+    }
+}

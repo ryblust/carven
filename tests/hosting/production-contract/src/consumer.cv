@@ -1,0 +1,29 @@
+import .component using Report;
+import .storage using { independent, packet, shared, shared_storage }
+
+private const tail = shared_storage.slice(1, 3);
+
+private export(cpp) fn narrowed(extra: u32) -> Report {
+    let whole = shared();
+    let integer = packet(23, tail);
+    let flag = packet(false, shared());
+    let specialized_code = extra;
+    let specialized = packet(&&specialized_code, tail);
+    let other = independent();
+    return {
+        code: integer.code,
+        first: integer.witness[0],
+        last: specialized.code as i32,
+        shares_backing: addressof(integer.witness[0]) == addressof(flag.witness[1])
+            && addressof(specialized.witness[1]) == addressof(whole[2]),
+        independent_backing: addressof(other[0]) != addressof(whole[0]),
+        boolean_payload: flag.code,
+    };
+}
+
+test "Hosting: cross-module generic calls retain each frozen backing" {
+    let report = narrowed(42);
+    check(report.code == 23 && report.first == 23 && report.last == 42);
+    check(!report.boolean_payload);
+    check(report.shares_backing && report.independent_backing);
+}

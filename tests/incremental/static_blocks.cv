@@ -1,0 +1,80 @@
+import .project using { VerificationError, fixture_project, build, execute, expect, module_object }
+import std::fs using { FileError, join, parent, read_text, signature, write_text }
+import std::process using ProcessError;
+
+fn verify_static_blocks(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "static-blocks")?;
+    let logs = parent(work);
+    write_text(
+        join(work, "main.cv"),
+        "import helper using answer; fn main() => println(answer());"
+    )?;
+    let helper = join(work, "helper.cv");
+    write_text(helper, "const { println(\"seed\"); } fn answer() -> i32 => 42;")?;
+
+    build(compiler, work, "seed", true)?;
+    expect(read_text(join(logs, "seed.log"))? == "seed\n", "cold module block did not execute")?;
+    execute(work, "42\n")?;
+    let object = module_object(work, "helper")?;
+    let stamp = signature(object)?;
+    build(compiler, work, "warm", true)?;
+    expect(read_text(join(logs, "warm.log"))? == "seed\n", "warm build skipped the static effect")?;
+    expect(signature(object)? == stamp, "warm build changed the reusable native object")?;
+
+    write_text(helper, "const { println(\"edit\"); } fn answer() -> i32 => 42;")?;
+    build(compiler, work, "edited", true)?;
+    expect(
+        read_text(join(logs, "edited.log"))? == "edit\n",
+        "edited block reused previous output"
+    )?;
+    expect(signature(object)? == stamp, "static-only edit changed the native object")?;
+    execute(work, "42\n")?;
+
+    write_text(helper, "const { assert(true); } fn answer() -> i32 => 42;")?;
+    build(compiler, work, "pure", true)?;
+    build(compiler, work, "pure-warm", true)?;
+    write_text(helper, "const { assert(false); } fn answer() -> i32 => 42;")?;
+    build(compiler, work, "rejected", false)?;
+    write_text(helper, "const { assert(true); } fn answer() -> i32 => 42;")?;
+    build(compiler, work, "restored", true)?;
+    execute(work, "42\n")?;
+
+    write_text(
+        join(work, "main.cv"),
+        r"""
+        import helper using Box;
+        import std::meta using meta;
+        struct Empty {}
+        fn consume(x:Box<i32>) {}
+        fn main() {
+            const for m in meta<Empty>().fields { let skipped = Box<u8>{value:1}; }
+            let b = Box<i32>{value:42};
+            println(b.value);
+        }
+        """
+    )?;
+    write_text(
+        helper,
+        r"""
+        import policy using enabled;
+        const fn allowed<T>() -> bool => enabled();
+        struct Box<T:allowed> {const { const { println("validated"); } } value:T}
+        """
+    )?;
+    let policy = join(work, "policy.cv");
+    for step in ["initial", "unchanged", "reject", "undo"] {
+        let legal = step != "reject";
+        if step != "unchanged" => write_text(policy, f"const fn enabled() -> bool => {legal};")?;
+        build(compiler, work, step, legal)?;
+        if legal {
+            expect(
+                read_text(join(logs, f"{step}.log"))? == "validated\n",
+                "a type block must deliver output once per build"
+            )?;
+            execute(work, "42\n")?;
+        }
+    }
+}

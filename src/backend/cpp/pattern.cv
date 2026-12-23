@@ -1,0 +1,280 @@
+import .enumeration using { finish_projection, payload_projection }
+import .literal using { floating_literal, text_view }
+import .output using BodyOutput;
+import .spelling using { indent, list_depth, numbered, numeric_case, product_field, stage_break }
+import backend.lowering.call using enum_index;
+import backend.lowering.pattern using { MatchProjection, PatternBinding, pattern_binding }
+import backend.target.plan using { TargetPlanView, name_spelling, type_ref, type_spelling, }
+import semantic.program.model using { CheckedEnum, CheckedPattern, CheckedPatternID }
+import semantic.type.canonical using { Type, TypeID }
+import std::collections using Lookup;
+
+enum ProjectionRoot {
+    Local(str),
+    Deferred(str),
+}
+
+// Predicates and projections consume an already-checked pattern. The body
+// emitter owns evaluation of range endpoints and the enclosing control flow.
+struct PatternView {
+    plan: TargetPlanView,
+    types: [Type],
+    enums: [CheckedEnum],
+    patterns: [CheckedPattern<TypeID>],
+}
+
+private const fn project(
+    view: PatternView,
+    root: ProjectionRoot,
+    path: [MatchProjection],
+    length: usize,
+    &output: String
+) -> void {
+    if length == 0 {
+        match root {
+            .Local(name) => output.append(name),
+            .Deferred(name) => {
+                output.append("(*");
+                output.append(name);
+                output.append(")");
+            },
+        }
+        return;
+    }
+    match path[length - 1] {
+        .Product(owner, index) => {
+            output.push('(');
+            project(view, root, path, length - 1, &output);
+            output.push(')');
+            match view.types[owner.index].kind {
+                .Tuple(_) | .Record(_) => product_field(&output, view.plan, type_ref(owner), index),
+                .Array(_, _) => output.append_format(f"[{index}]"),
+                _ => assert(false, "a product projection has a concrete layout"),
+            }
+        },
+        .Payload(owner, item, index) => {
+            let enumeration = enum_index(view.types, owner);
+            payload_projection(view.plan, enumeration, item, &output);
+            project(view, root, path, length - 1, &output);
+            finish_projection(view.plan, enumeration, item, index, &output);
+        },
+    }
+}
+
+const fn write_projection(
+    view: PatternView,
+    root: ProjectionRoot,
+    path: [MatchProjection],
+    &output: String
+) {
+    project(view, root, path, path.length(), &output);
+}
+
+private const fn write_tag(
+    view: PatternView,
+    value_type: TypeID,
+    item: usize,
+    path: [MatchProjection],
+    &output: BodyOutput
+) {
+    let enumeration = enum_index(view.types, value_type);
+    write_projection(view, .Local("cv_subject"), path, &output.text);
+    match view.enums[enumeration].profile {
+        .Numeric(profile) => {
+            let name = name_spelling(view.plan, view.plan.names.enums[enumeration]);
+            output.dependencies.enum_member(name, view.enums[enumeration].cases[item].name);
+            output.text.append(" == ");
+            numeric_case(&output.text, name, profile.values[item]);
+        },
+        .Payload => output.text.append_format(f".carven_data.index() == {item}"),
+    }
+}
+
+// A direct binding is projected by the arm body. A selected binding must
+// record its address while this alternative is being matched.
+const fn needs_condition(
+    view: PatternView,
+    id: CheckedPatternID,
+    bindings: [PatternBinding]
+) -> bool =>
+    match view.patterns[id.index].kind {
+        .Wildcard => false,
+        .Binding(local) => match bindings[pattern_binding(bindings, local)].projection {
+            .Direct(_) => false,
+            .Selected => true,
+        },
+        _ => true,
+    };
+
+const fn scalar_test(plan: TargetPlanView, pattern: CheckedPattern<TypeID>, &text: String) {
+    match pattern.kind {
+        .Integer(number) => {
+            text.append(" == static_cast<");
+            text.append(type_spelling(plan, type_ref(pattern.value_type)));
+            text.append_format(f">({number}ULL)");
+        },
+        .Character(value) => text.append_format(f" == char32_t({value as u32}U)"),
+        .Boolean(value) => text.append(if value { " == true" } else { " == false" }),
+        _ => assert(false, "a scalar test requires a literal"),
+    }
+}
+
+const fn write_condition(
+    view: PatternView,
+    id: CheckedPatternID,
+    bindings: [PatternBinding],
+    &path: Vector<MatchProjection>,
+    grouped: bool,
+    &output: BodyOutput
+) -> void {
+    if grouped => output.text.append("(");
+    match view.patterns[id.index].kind {
+        .Wildcard => output.text.append("true"),
+        .Binding(local) => {
+            match bindings[pattern_binding(bindings, local)].projection {
+                .Direct(_) => output.text.append("true"),
+                .Selected => {
+                    output.text.append_format(f"cv_pattern{local} = ::std::addressof(");
+                    write_projection(view, .Local("cv_subject"), path, &output.text);
+                    output.text.append("), true");
+                },
+            }
+        },
+        .Integer(_) | .Boolean(_) | .Character(_) => {
+            write_projection(view, .Local("cv_subject"), path, &output.text);
+            scalar_test(view.plan, view.patterns[id.index], &output.text);
+        },
+        .Floating(bits) => {
+            write_projection(view, .Local("cv_subject"), path, &output.text);
+            output.text.append(" == ");
+            let single = match view.types[view.patterns[id.index].value_type.index].kind {
+                .Builtin(.F32) => true,
+                _ => false,
+            };
+            floating_literal(&output.text, single, bits);
+        },
+        .Text(text) => {
+            output.text.append("(::carven::generated::cv_text)(");
+            write_projection(view, .Local("cv_subject"), path, &output.text);
+            output.text.append(") == ");
+            text_view(&output.text, text);
+        },
+        .Or(alternatives) => {
+            if alternatives.is_empty() => output.text.append("false");
+            let depth = list_depth(output.text, alternatives.length());
+            for index in 0..alternatives.length() {
+                if index != 0 {
+                    output.text.append(" ||");
+                    stage_break(&output.text, depth);
+                }
+                write_condition(view, alternatives[index], bindings, &path, true, &output);
+            }
+        },
+        .Product(fields) => {
+            var first = true;
+            for field in fields {
+                if !needs_condition(view, field.pattern, bindings) => continue;
+                if !first => output.text.append(" && ");
+                first = false;
+                path.push(.Product(view.patterns[id.index].value_type, field.index));
+                write_condition(view, field.pattern, bindings, &path, true, &output);
+                path.pop();
+            }
+            if first => output.text.append("true");
+        },
+        .EnumCase(item, children) => {
+            write_tag(view, view.patterns[id.index].value_type, item, path, &output);
+            for index in 0..children.length() {
+                if !needs_condition(view, children[index], bindings) => continue;
+                output.text.append(" && ");
+                path.push(.Payload(view.patterns[id.index].value_type, item, index));
+                write_condition(view, children[index], bindings, &path, true, &output);
+                path.pop();
+            }
+        },
+        .Range(_, _, _) => assert(false, "range endpoints are prepared in their source scope"),
+    }
+    if grouped => output.text.append(")");
+}
+
+const fn write_range_condition(
+    view: PatternView,
+    &output: BodyOutput,
+    path: [MatchProjection],
+    first: Lookup<usize>,
+    last: Lookup<usize>,
+    inclusive: bool,
+    result: usize,
+    depth: usize
+) {
+    indent(&output.text, depth);
+    numbered(&output.text, "cv_matched", result, " = (true");
+    match first {
+        .Found(temporary) => {
+            output.text.append(" && (");
+            write_projection(view, .Local("cv_subject"), path, &output.text);
+            numbered(&output.text, " >= cv_bound", temporary, ")");
+        },
+        .Missing => {},
+    }
+    match last {
+        .Found(temporary) => {
+            output.text.append(" && (");
+            write_projection(view, .Local("cv_subject"), path, &output.text);
+            output.text.append(if inclusive { " <= " } else { " < " });
+            numbered(&output.text, "cv_bound", temporary, ")");
+        },
+        .Missing => {},
+    }
+    output.text.append(");\n");
+}
+
+const fn write_prepared_condition(
+    view: PatternView,
+    id: CheckedPatternID,
+    bindings: [PatternBinding],
+    &path: Vector<MatchProjection>,
+    &output: BodyOutput,
+    result: usize,
+    depth: usize
+) {
+    indent(&output.text, depth);
+    numbered(&output.text, "cv_matched", result, " = ");
+    write_condition(view, id, bindings, &path, true, &output);
+    output.text.append(";\n");
+}
+
+const fn write_prepared_tag(
+    view: PatternView,
+    value_type: TypeID,
+    item: usize,
+    path: [MatchProjection],
+    &output: BodyOutput,
+    result: usize,
+    depth: usize
+) {
+    indent(&output.text, depth);
+    numbered(&output.text, "cv_matched", result, " = ");
+    write_tag(view, value_type, item, path, &output);
+    output.text.append(";\n");
+}
+
+const fn write_match_state(&output: BodyOutput, result: usize, matched: bool, depth: usize) {
+    indent(&output.text, depth);
+    numbered(
+        &output.text,
+        "cv_matched",
+        result,
+        if matched { " = true;\n" } else { " = false;\n" }
+    );
+}
+
+const fn open_match_branch(&output: BodyOutput, result: usize, matched: bool, depth: usize) {
+    indent(&output.text, depth);
+    numbered(
+        &output.text,
+        if matched { "if (cv_matched" } else { "if (!cv_matched" },
+        result,
+        ") {\n"
+    );
+}

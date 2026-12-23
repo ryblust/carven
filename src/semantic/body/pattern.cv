@@ -1,0 +1,669 @@
+import .binding using pending_name;
+import .context using {
+    observe_binding,
+    observe_source_member,
+    query_step,
+    BodyInput,
+    BodyState,
+    FlowExit,
+    merge_flow,
+    record_failures,
+    require_resolved,
+    local_stage,
+    register_binding,
+}
+import .expr using { check_expression, construct_static_expression, independent }
+import .integer using parse_integer;
+import .real using parse_floating;
+import .scope using { Local, local_spelling }
+import frontend.parsing.tree using { OptionalExpr, ParameterAccess, PatternID, TypeAnnotation }
+import semantic.constant.initialization using check_annotation;
+import semantic.flow.control.coverage using { pattern_outcomes, require_coverage }
+import semantic.flow.control.domain using CoverageInput;
+import semantic.program.model using {
+    CheckedBinding,
+    CheckedOptionalValue,
+    CheckedPatternField,
+    CheckedPatternID,
+    CheckedPatternKind,
+    ConstructionRequest,
+    DeclID,
+}
+import semantic.type.canonical using { BuiltinType, integer_info }
+import semantic.type.codes using require_enum_codes;
+import semantic.type.enumeration using {
+    multiple_cases,
+    payload_count,
+    payload_type,
+    selected_case
+}
+import semantic.type.forms using TypeRef;
+import semantic.type.identity using { require_bound }
+import semantic.type.query using {
+    query_model,
+    body_type_model,
+    shape,
+    is_builtin,
+    prove_same_type,
+    field_type,
+    field_name,
+    extent_value,
+}
+import source.text using { CompileError, Span, compile_error, trailing_name_span }
+import std::collections using Lookup;
+
+struct PatternContext {
+    input: BodyInput,
+    scope_start: usize,
+    bindings: PatternBindings,
+    subject_writable: bool,
+    needs_preparation: bool,
+}
+
+struct PatternFlow {
+    accepted: bool,
+    rejected: bool,
+    abrupt: Vector<FlowExit>,
+}
+
+struct PatternResult {
+    id: CheckedPatternID,
+    flow: PatternFlow,
+}
+
+const fn coverage_input(input: BodyInput, state: BodyState, span: Span) -> CoverageInput => {
+    model: body_type_model(input),
+    patterns: state.output.patterns,
+    expressions: state.output.expressions,
+    span: span,
+};
+
+// A successful prefix enters the next slot. Rejection skips the remaining slots.
+private const fn next_pattern(&flow: PatternFlow, next: PatternFlow) {
+    if !flow.accepted => return;
+    merge_flow(&flow.abrupt, next.abrupt);
+    flow.rejected = flow.rejected || next.rejected;
+    flow.accepted = next.accepted;
+}
+
+private const fn check_bound(
+    context: PatternContext,
+    source: OptionalExpr,
+    value_type: TypeRef,
+    &state: BodyState
+) -> CheckedOptionalValue throw CompileError + ConstructionRequest {
+    match source {
+        .None => return .Absent,
+        .Value(id) => {
+            // Candidate bindings are not in scope until the whole pattern succeeds.
+            // Looking up the enclosing scope still permits an outer same-named binding.
+            let locals = state.locals;
+            state.locals.truncate(context.scope_start);
+            try {
+                let value = if context.needs_preparation {
+                    construct_static_expression(context.input, id, &state, .Type(value_type))?
+                } else {
+                    check_expression(context.input, id, &state, .Type(value_type))?
+                };
+                let span = context.input.syntax.expressions[id.index].span;
+                require_resolved(&state, value, span);
+                state.locals = locals;
+                return .Present(value);
+            } catch {
+                CompileError(_) => {
+                    state.locals = locals;
+                    rethrow;
+                },
+                ConstructionRequest(_) => {
+                    state.locals = locals;
+                    rethrow;
+                },
+            }
+        },
+    }
+}
+
+enum PatternBindings {
+    Fresh,
+    Canonical([Local]),
+}
+
+struct AlternativeBindings {
+    locals: Vector<Local>,
+    initialized: bool,
+}
+
+const fn alternative_context(
+    context: PatternContext,
+    bindings: AlternativeBindings
+) -> PatternContext => {
+    input: context.input,
+    scope_start: context.scope_start,
+    bindings: if bindings.initialized { .Canonical(bindings.locals) } else { context.bindings },
+    subject_writable: context.subject_writable,
+    needs_preparation: context.needs_preparation,
+};
+
+private const fn selection_access(binding: CheckedBinding<TypeRef>) -> ParameterAccess =>
+    match binding.origin {
+        .Selection(access) => access,
+        _ => {
+            assert(false, "pattern bindings have selection access");
+        },
+    };
+
+private const alternative_error: str =
+"pattern alternatives must bind the same names, types and access modes";
+
+private const fn require_count(expected: usize, actual: usize, span: Span) throw CompileError {
+    if expected != actual => throw compile_error(span, alternative_error);
+}
+
+const fn finish_alternative(
+    &bindings: AlternativeBindings,
+    state: BodyState,
+    start: usize,
+    span: Span
+) throw CompileError {
+    if !bindings.initialized {
+        bindings.locals.append(state.locals.slice(start, state.locals.length()));
+        bindings.initialized = true;
+        return;
+    }
+    // Every incoming name already matched a distinct canonical slot.
+    require_count(bindings.locals.length(), state.locals.length() - start, span)?;
+}
+
+const fn restore_bindings(&state: BodyState, start: usize, bindings: AlternativeBindings) {
+    state.locals.truncate(start);
+    state.locals.append(bindings.locals);
+}
+
+private const fn record_qualifier(input: BodyInput, owner: TypeAnnotation) -> Lookup<DeclID> =>
+    match owner {
+        .Explicit(id) => match input.catalog.scopes[input.module].type_expressions[id.index] {
+            .RecordQualifier(definition) => {
+                input.catalog.inputs.read(.TypeSyntax(input.module, id, .Source), .Require);
+                .Found(definition)
+            },
+            _ => .Missing,
+        },
+        .Inferred => .Missing,
+    };
+
+// A pattern introduces names even when its subject has no type yet.
+const fn pending_pattern(
+    input: BodyInput,
+    id: PatternID,
+    &state: BodyState
+) throw CompileError + ConstructionRequest {
+    var names: Vector<(String, ParameterAccess)> = [];
+    collect_names(input, id, &state, &names)?;
+    for (name, _) in names {
+        pending_name(name, &state);
+    }
+}
+
+private const fn collect_names(
+    input: BodyInput,
+    id: PatternID,
+    &state: BodyState,
+    &names: Vector<(String, ParameterAccess)>
+) throw CompileError + ConstructionRequest {
+    let syntax = input.syntax.patterns[id.index];
+    match syntax.kind {
+        .Binding(name, access) => {
+            for (previous, _) in names {
+                if previous == name =>
+                    throw compile_error(syntax.span, "a pattern cannot bind the same name twice");
+            }
+            names.push((name, access));
+        },
+        .Tuple(parts) | .Array(parts) | .Case(_, _, parts) => {
+            for part in parts {
+                collect_names(input, part, &state, &names)?;
+            }
+        },
+        .Record(_, fields, _) => {
+            for field in fields {
+                collect_names(input, field.pattern, &state, &names)?;
+            }
+        },
+        .Or(parts) => {
+            let start = names.length();
+            collect_names(input, parts[0], &state, &names)?;
+            for index in 1..parts.length() {
+                var other: Vector<(String, ParameterAccess)> = [];
+                collect_names(input, parts[index], &state, &other)?;
+                let span = input.syntax.patterns[parts[index].index].span;
+                require_count(names.length() - start, other.length(), span)?;
+                for binding in other {
+                    if !names.slice(start, names.length()).contains(binding) =>
+                        throw compile_error(span, alternative_error);
+                }
+            }
+        },
+        .Range(low, high, _) => {
+            for bound in [low, high] {
+                match bound {
+                    .Value(source) => independent(input, source, &state)?,
+                    .None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+const fn check_pattern(
+    context: PatternContext,
+    source: PatternID,
+    value_type: TypeRef,
+    &state: BodyState
+) -> PatternResult throw CompileError + ConstructionRequest {
+    query_step(&state)?;
+    state.depth += 1;
+    let syntax = context.input.syntax.patterns[source.index];
+    if state.depth >= 64 =>
+        throw compile_error(syntax.span, "pattern nesting exceeds the supported limit");
+    let input = context.input;
+    let model = body_type_model(input);
+    var constraints: Vector<TypeRef> = [];
+    var flow = PatternFlow {
+        accepted: true,
+        rejected: true,
+        abrupt: []
+    };
+    let kind = match syntax.kind {
+        .Wildcard => {
+            flow.rejected = false;
+            CheckedPatternKind::Wildcard
+        },
+        .Constraint(type) => {
+            let expected = match check_annotation(input, .Explicit(type), &state)? {
+                .Type(expected) => expected,
+                .Infer => {
+                    assert(false, "a type constraint has an explicit type");
+                },
+            };
+            match prove_same_type(model, expected, value_type) {
+                .No => throw compile_error(
+                    input.syntax.types[type.index].span,
+                    "type constraint is incompatible with the match subject"
+                ),
+                .Pending => constraints.push(expected),
+                .Yes => {},
+            }
+            flow.rejected = false;
+            CheckedPatternKind::Wildcard
+        },
+        .Binding(name, access) => {
+            if access == .Take =>
+                throw compile_error(syntax.span, "Take pattern bindings are not supported");
+            if access == .Write && !context.subject_writable => throw CompileError {
+                code: .WriteRequired,
+                span: syntax.span,
+                message: "Write pattern binding requires a writable tracked subject",
+                ...
+            };
+            for index in context.scope_start..state.locals.length() {
+                if local_spelling(
+                    {
+                        bindings: state.output.bindings,
+                        pending: state.unresolved,
+                        locals: state.locals
+                    },
+                    index
+                )
+                == name =>
+                    throw compile_error(syntax.span, "a pattern cannot bind the same name twice");
+            }
+            let id = match context.bindings {
+                .Fresh => register_binding(
+                    &state,
+                    name,
+                    syntax.span,
+                    value_type,
+                    .Selection(access)
+                ),
+                .Canonical(bindings) => {
+                    var selected = state.output.bindings.length();
+                    for binding in bindings {
+                        if state.output.bindings[binding.id].name == name {
+                            let equality = prove_same_type(model, binding.value_type, value_type);
+                            if equality == .Pending => constraints.push(binding.value_type);
+                            if equality == .No
+                                || selection_access(state.output.bindings[binding.id])
+                                != access =>
+                                throw compile_error(syntax.span, alternative_error);
+                            selected = binding.id;
+                            break;
+                        }
+                    }
+                    if selected == state.output.bindings.length() =>
+                        throw compile_error(syntax.span, alternative_error);
+                    selected
+                },
+            };
+            state.locals.push({
+                value_type: value_type,
+                stage: if context.needs_preparation { .Static } else { local_stage(input) },
+                mutable: access == .Write,
+                id: id,
+                parameter: .None,
+                source: if context.needs_preparation { .StaticSelection } else { .None },
+            });
+            observe_binding(&state, name, syntax.span, value_type)?;
+            flow.rejected = false;
+            CheckedPatternKind::Binding(id)
+        },
+        .Character(value) => {
+            if !is_builtin(model, value_type, .Char) =>
+                throw compile_error(syntax.span, "a character pattern requires a char subject");
+            CheckedPatternKind::Character(value)
+        },
+        .Boolean(value) => {
+            if !is_builtin(model, value_type, .Bool) =>
+                throw compile_error(syntax.span, "a bool pattern requires a bool subject");
+            CheckedPatternKind::Boolean(value)
+        },
+        .Text(value) => {
+            if !is_builtin(model, value_type, .Str) && !is_builtin(model, value_type, .String) =>
+                throw compile_error(syntax.span, "a text pattern requires a text subject");
+            CheckedPatternKind::Text(value)
+        },
+        .Integer(text) => {
+            var kind = BuiltinType::Void;
+            match shape(model, value_type) {
+                .Builtin(selected) => { kind = selected; },
+                _ => {},
+            }
+            if integer_info(kind).width == 0 =>
+                throw compile_error(syntax.span, "an integer pattern requires an integer subject");
+            let literal = parse_integer(text, kind, syntax.span)?;
+            if literal.kind != kind =>
+                throw compile_error(syntax.span, "pattern literal type differs from its subject");
+            CheckedPatternKind::Integer(literal.bits)
+        },
+        .Floating(text) => {
+            let kind = if is_builtin(model, value_type, .F32) {
+                BuiltinType::F32
+            } else {
+                if !is_builtin(model, value_type, .F64) => throw compile_error(
+                    syntax.span,
+                    "a floating pattern requires a floating subject"
+                );
+                BuiltinType::F64
+            };
+            let literal = parse_floating(text, kind, syntax.span)?;
+            if literal.kind != kind =>
+                throw compile_error(syntax.span, "pattern literal type differs from its subject");
+            // Signed zeros are the same pattern because both use numeric equality.
+            let sign = if kind == .F32 { 0x80000000u64 } else { 0x8000000000000000u64 };
+            CheckedPatternKind::Floating(if literal.bits == sign { 0u64 } else { literal.bits })
+        },
+        .Range(lower, upper, inclusive) => {
+            var info = integer_info(.Void);
+            match shape(model, value_type) {
+                .Builtin(kind) => { info = integer_info(kind); },
+                _ => {},
+            }
+            if info.width == 0 =>
+                throw compile_error(syntax.span, "a range pattern requires an integer subject");
+            let begin = check_bound(context, lower, value_type, &state)?;
+            let end = check_bound(context, upper, value_type, &state)?;
+            var normal = true;
+            let bounds: [CheckedOptionalValue; 2] = [begin, end];
+            for bound in bounds {
+                match bound {
+                    .Absent => {},
+                    .Present(value) => {
+                        if normal => record_failures(state, value, &flow.abrupt);
+                        normal = normal && state.output.expressions[value.index].exits.normal;
+                    },
+                }
+            }
+            flow.accepted = normal;
+            flow.rejected = normal;
+            CheckedPatternKind::Range(begin, end, inclusive)
+        },
+        .Tuple(children) => {
+            let count = match shape(model, value_type) {
+                .Tuple(count) => count,
+                .Builtin(.Void) => 0usize,
+                _ => throw compile_error(syntax.span, "a tuple pattern requires a tuple subject"),
+            };
+            if children.length() != count =>
+                throw compile_error(syntax.span, "tuple pattern arity differs from its subject");
+            var fields: Vector<CheckedPatternField> = [];
+            flow.rejected = false;
+            for index in 0..children.length() {
+                let checked = check_pattern(
+                    context,
+                    children[index],
+                    field_type(model, value_type, index),
+                    &state
+                )?;
+                next_pattern(&flow, checked.flow);
+                fields.push({
+                    index: index,
+                    pattern: checked.id
+                });
+            }
+            CheckedPatternKind::Product(&&fields)
+        },
+        .Array(children) => {
+            var element = value_type;
+            match shape(model, value_type) {
+                .Array(value, extent) => {
+                    element = value;
+                    match extent_value(model, extent) {
+                        .Known(count) if count != children.length() => throw compile_error(
+                            syntax.span,
+                            "array pattern arity differs from its subject extent"
+                        ),
+                        .Pending => constraints.push(
+                            require_bound(model.forms, .Array(value, .Known(children.length())))?
+                        ),
+                        _ => {},
+                    }
+                },
+                _ => throw compile_error(
+                    syntax.span,
+                    "an array pattern requires a fixed array subject"
+                ),
+            }
+            var fields: Vector<CheckedPatternField> = [];
+            flow.rejected = false;
+            for index in 0..children.length() {
+                let checked = check_pattern(context, children[index], element, &state)?;
+                next_pattern(&flow, checked.flow);
+                fields.push({
+                    index: index,
+                    pattern: checked.id
+                });
+            }
+            CheckedPatternKind::Product(&&fields)
+        },
+        .Record(owner, fields, rest) => {
+            let qualifier = record_qualifier(input, owner);
+            match qualifier {
+                .Found(_) => {},
+                .Missing => match check_annotation(input, owner, &state)? {
+                    .Type(expected) => match prove_same_type(model, expected, value_type) {
+                        .No => throw compile_error(
+                            syntax.span,
+                            "record pattern type differs from its subject"
+                        ),
+                        .Pending => constraints.push(expected),
+                        .Yes => {},
+                    },
+                    .Infer => {},
+                },
+            }
+            let (record, count) = match shape(model, value_type) {
+                .Record(definition, kind, width) => {
+                    if kind == .Class => throw compile_error(
+                        syntax.span,
+                        "class representation cannot be matched by a record pattern"
+                    );
+                    match qualifier {
+                        .Found(expected) if definition.index != expected.index =>
+                            throw compile_error(
+                                syntax.span,
+                                "record pattern type differs from its subject"
+                            ),
+                        _ => {},
+                    }
+                    (definition, width)
+                },
+                _ => throw compile_error(syntax.span, "a record pattern requires a record subject"),
+            };
+            var selected: Vector<bool> = [];
+            for _ in 0..count {
+                selected.push(false);
+            }
+            var patterns: Vector<CheckedPatternField> = [];
+            flow.rejected = false;
+            for field in fields {
+                var index = 0usize;
+                while index < count {
+                    if field_name(model, value_type, index) == field.name => break;
+                    index += 1;
+                }
+                if index == count =>
+                    throw compile_error(field.span, "record has no field with this name");
+                if selected[index] => throw compile_error(
+                    field.span,
+                    "record field appears more than once in this pattern"
+                );
+                selected[index] = true;
+                let label = trailing_name_span(field.span, field.name);
+                let binding = input.syntax.patterns[field.pattern.index].name_span;
+                observe_source_member(
+                    &state,
+                    label,
+                    .Field(record, index, binding.start == label.start)
+                )?;
+                let checked = check_pattern(
+                    context,
+                    field.pattern,
+                    field_type(model, value_type, index),
+                    &state
+                )?;
+                next_pattern(&flow, checked.flow);
+                patterns.push({
+                    index: index,
+                    pattern: checked.id
+                });
+            }
+            if !rest {
+                for initialized in selected {
+                    if !initialized => throw compile_error(
+                        syntax.span,
+                        "record pattern must name every field or end with '...'"
+                    );
+                }
+            }
+            CheckedPatternKind::Product(&&patterns)
+        },
+        .Case(owner, name, children) => {
+            match check_annotation(input, owner, &state)? {
+                .Type(expected) => match prove_same_type(model, expected, value_type) {
+                    .No => throw compile_error(
+                        syntax.span,
+                        "enum pattern type differs from its subject"
+                    ),
+                    .Pending => constraints.push(expected),
+                    .Yes => {},
+                },
+                .Infer => {},
+            }
+            let enumeration = match shape(model, value_type) {
+                .Enum(declaration) => declaration,
+                _ => throw compile_error(syntax.span, "an enum pattern requires an enum subject"),
+            };
+            require_enum_codes(input.catalog, value_type, input.module, syntax.span)?;
+            let item = selected_case(model, value_type, name, syntax.span)?;
+            let members = query_model(model);
+            if children.length() != payload_count(members, value_type, item) =>
+                throw compile_error(syntax.span, "enum pattern arity differs from its payload");
+            observe_source_member(&state, syntax.name_span, .EnumCase(enumeration, item))?;
+            var patterns: Vector<CheckedPatternID> = [];
+            flow.rejected = multiple_cases(model, value_type);
+            for index in 0..children.length() {
+                let checked = check_pattern(
+                    context,
+                    children[index],
+                    payload_type(members, value_type, item, index),
+                    &state
+                )?;
+                next_pattern(&flow, checked.flow);
+                patterns.push(checked.id);
+            }
+            CheckedPatternKind::EnumCase(item, &&patterns)
+        },
+        .Or(children) => {
+            let start = state.locals.length();
+            var bindings = AlternativeBindings {};
+            var patterns: Vector<CheckedPatternID> = [];
+            flow.accepted = false;
+            flow.rejected = true;
+            for child in children {
+                state.locals.truncate(start);
+                let pattern = check_pattern(
+                    alternative_context(context, bindings),
+                    child,
+                    value_type,
+                    &state
+                )?;
+                finish_alternative(
+                    &bindings,
+                    state,
+                    start,
+                    input.syntax.patterns[child.index].span
+                )?;
+                patterns.push(pattern.id);
+                if flow.rejected {
+                    merge_flow(&flow.abrupt, pattern.flow.abrupt);
+                    flow.accepted = flow.accepted || pattern.flow.accepted;
+                    flow.rejected = pattern.flow.rejected;
+                }
+            }
+            restore_bindings(&state, start, bindings);
+            require_coverage(
+                coverage_input(input, state, syntax.span),
+                {
+                    value_type: value_type,
+                    requirement: .Alternatives(patterns),
+                    span: syntax.span,
+                    inherited: false,
+                },
+                &state.output.coverage
+            )?;
+            CheckedPatternKind::Or(&&patterns)
+        },
+    };
+
+    let id = CheckedPatternID { index: state.output.patterns.length() };
+    state.output.patterns.push({
+        kind: kind,
+        value_type: value_type
+    });
+    for expected in constraints {
+        state.output.constraints.push({
+            site: .Pattern(id),
+            expected: expected,
+            span: syntax.span,
+            inherited: false,
+        });
+    }
+    let possible = pattern_outcomes(coverage_input(input, state, syntax.span), id)?;
+    flow.accepted = flow.accepted && possible.accepted;
+    flow.rejected = flow.rejected && possible.rejected;
+    state.depth -= 1;
+    return {
+        id: id,
+        flow: &&flow
+    };
+}

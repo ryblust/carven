@@ -1,0 +1,79 @@
+import compilation.analysis using source_project;
+import compilation.execution using interpret_project;
+import compilation.report using CompilationFailure;
+import evaluation.execution.entry using { execute, execute_function }
+import evaluation.execution.model using { Evaluation, ExecutionStage }
+import evaluation.native.model using { ExecutionInput, limited_input }
+import evaluation.value.freeze using FrozenView;
+import output.capture using CapturedOutput;
+import semantic.program.model using { AnalysisError, AnalysisFailure, FunctionID }
+import semantic.program.product using CheckedProgram;
+
+const fn interpret(
+    bytes: [u8],
+    arguments: [String],
+    input: ExecutionInput
+) -> CapturedOutput throw CompilationFailure =>
+    interpret_project(source_project(bytes)?, arguments, input)?;
+
+const fn named_test_function(program: CheckedProgram, name: str) -> FunctionID {
+    let view = program.view();
+    var selected = FunctionID { index: view.functions.length() };
+    for index in 0..view.functions.length() {
+        let definition = view.callables[view.functions[index].callable.index].definition;
+        if view.declarations[definition.index].name == name {
+            match view.declarations[definition.index].scope {
+                .Module => {
+                    assert(
+                        selected.index == view.functions.length(),
+                        "a test target is unambiguous"
+                    );
+                    selected = { index: index };
+                },
+                _ => {},
+            }
+        }
+    }
+    assert(selected.index < view.functions.length(), "the test names a checked function");
+    return selected;
+}
+
+const fn execute_test(
+    program: CheckedProgram,
+    const stage: ExecutionStage,
+    budget: usize
+) -> Evaluation throw AnalysisError {
+    let view = program.view();
+    try {
+        return match stage {
+            .Interpreted => execute(program, [], limited_input(budget, .Empty))?,
+            .Static => execute_function(
+                program,
+                {
+                    function: match view.entry {
+                        .Present(function) => function,
+                        .Absent => { fail("this execution test requires a program entry"); },
+                    },
+                    arguments: FrozenView::empty(),
+                },
+                .Static,
+                limited_input(budget, .Empty)
+            )?,
+        };
+    } catch {
+        AnalysisFailure(failure) => {
+            assert(
+                failure.output.is_empty(),
+                "this test helper expects no completed output before failure"
+            );
+            assert(failure.issues.length() == 1, "this execution test expects one source issue");
+            match failure.issues[0] {
+                .Source(issue) => throw issue,
+                .Interrupted(_) | .Unavailable(_) | .Diagnostic(_) | .Uncaught(_) => fail(
+                    "this execution test requires normal source completion"
+                ),
+                .Report(_) => fail("this execution test produced an execution report"),
+            }
+        },
+    }
+}

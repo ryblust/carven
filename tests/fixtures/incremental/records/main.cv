@@ -1,0 +1,11 @@
+import .describe using fields;
+
+const saved = fields<i32>();
+
+private fn main() {
+    let repeated = fields<i32>();
+    let other = fields<bool>();
+    println(saved[0].name, saved[0].type_name);
+    println(repeated[0].name, repeated[0].type_name);
+    println(other[0].name, other[0].type_name);
+}

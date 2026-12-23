@@ -1,0 +1,498 @@
+import .context using {
+    BodyInput,
+    BodyState,
+    ConstructionMode,
+    ValueFact,
+    append_value,
+    check_write_access,
+    local_stage,
+    merge_flow,
+    record_call,
+    require_resolved,
+    requires_const_call,
+    single_flow,
+    take_value,
+}
+import .conversion using coerce;
+import .draft using attempt;
+import .expr using {
+    needs_destination,
+    independent,
+    check_take_operand,
+    check_expression,
+    check_static_expression,
+    construct_expression
+}
+import .name using source_arguments;
+import .result using selected_result;
+import frontend.parsing.tree using { ExprID, ParameterAccess, SyntaxArgument }
+import semantic.callable.contracts using { SignatureView, require_signature }
+import semantic.constant.request using request_root;
+import semantic.failure.graph using callable_failures;
+import semantic.program.catalog using { application_is_rigid, result_binding, require_callable }
+import semantic.program.model using {
+    const_call_error,
+    CallableApplication,
+    CallableID,
+    CallableOwner,
+    ConstructionRequest,
+    ParameterContract,
+    StaticRootID,
+    ValueID,
+}
+import semantic.type.deduction using {
+    complete_deduction,
+    deduce_failures,
+    deduce_type,
+    deduced_arguments,
+    needs_deduction,
+    partial_arguments,
+    validate_call_arguments,
+}
+import semantic.type.formation using check_predicates;
+import semantic.type.forms using { ArgumentRef, FailureRef, TypeRef, generic_parameters }
+import semantic.type.query using {
+    ExpectedType,
+    body_type_model,
+    is_cpp,
+    operation_failures,
+    provided_type,
+    prove_same_type,
+    shape,
+}
+import source.text using { CompileError, Span, compile_error }
+
+struct SourceArgument {
+    expression: ExprID,
+    access: ParameterAccess,
+    marker: Span,
+}
+
+const fn source_argument(input: BodyInput, original: ExprID) -> SourceArgument throw CompileError {
+    var selected = original;
+    while true {
+        match input.syntax.expressions[selected.index].kind {
+            .Group(inner) => { selected = inner; },
+            _ => { break; },
+        }
+    }
+    let expression = addressof(input.syntax.expressions[selected.index]);
+    return match expression->kind {
+        .Unary(operation, value) if operation == .Ampersand => {
+            expression: value,
+            access: .Write,
+            ...
+        },
+        .Unary(operation, value) if operation == .AndAnd => {
+            expression: value,
+            access: .Take,
+            marker: {
+                start: expression->span.start,
+                end: expression->span.start + 2
+            },
+        },
+        _ => {
+            expression: original,
+            access: .Read,
+            ...
+        },
+    };
+}
+
+private const fn check_callee(
+    input: BodyInput,
+    target: SourceArgument,
+    &state: BodyState,
+    expected: ExpectedType
+) -> ValueID throw CompileError + ConstructionRequest =>
+    if target.access == .Take {
+        check_take_operand(input, target.expression, &state, expected, false)?
+    } else {
+        check_expression(input, target.expression, &state, expected)?
+    };
+
+private const fn check_inputs(
+    input: BodyInput,
+    arguments: [ExprID],
+    first: usize,
+    &state: BodyState
+) throw CompileError + ConstructionRequest {
+    for index in first..arguments.length() {
+        let argument = source_argument(input, arguments[index])?;
+        independent(input, argument.expression, &state)?;
+    }
+}
+
+const fn call_target(
+    input: BodyInput,
+    target: SourceArgument,
+    arguments: [ExprID],
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    match attempt(input, target, &state, .Infer, check_callee)? {
+        .Found(value) => return value,
+        .Missing(_) => {
+            check_inputs(input, arguments, 0, &state)?;
+            throw ConstructionRequest::StaticBinding(
+                input.module,
+                input.syntax.expressions[target.expression.index].span,
+                []
+            );
+        },
+    }
+}
+
+private const fn can_omit_take(input: BodyInput, state: BodyState, value: ValueID) -> bool {
+    // Classify the source value before coercion. A delegated result has no
+    // Carven contract that proves whether C++ returns a value or a reference.
+    if state.facts[value.index].has_place => return false;
+    return match shape(body_type_model(input), state.output.expressions[value.index].value_type) {
+        .CppQuery => false,
+        _ => true,
+    };
+}
+
+const fn check_source_argument(
+    input: BodyInput,
+    source: (SourceArgument, ParameterContract<TypeRef>),
+    &state: BodyState,
+    expected: ExpectedType
+) -> ValueID throw CompileError + ConstructionRequest {
+    let (argument, parameter) = source;
+    let span = input.syntax.expressions[argument.expression.index].span;
+    let implicit_take = parameter.access == .Take && argument.access == .Read;
+    if parameter.access == .Write && argument.access == .Read {
+        let value = check_expression(input, argument.expression, &state, .Infer)?;
+        check_write_access(state, value, span)?;
+        throw compile_error(span, "writing an existing place requires explicit &");
+    }
+    if argument.access != parameter.access && !implicit_take =>
+        throw compile_error(span, "argument access does not match its parameter");
+    return match parameter.access {
+        .Write => check_expression(input, argument.expression, &state, .Infer)?,
+        .Read => if parameter.stage == .Static && local_stage(input) != .Static {
+            check_static_expression(input, argument.expression, &state, expected)?
+        } else {
+            check_expression(input, argument.expression, &state, expected)?
+        },
+        .Take => {
+            let value = construct_expression(input, argument.expression, &state, expected, false)?;
+            // Only a complete owner can be repaired by adding a Take marker.
+            let checked = take_value(&state, value, span)?;
+            if implicit_take && !can_omit_take(input, state, value) => throw compile_error(
+                span,
+                if state.facts[value.index].has_place {
+                    "taking an existing place requires explicit &&"
+                } else {
+                    "taking a delegated C++ expression requires explicit &&"
+                }
+            );
+            if argument.access == .Take
+                && state.construction != .CheckOnly
+                && state.output.expressions[value.index].exits.normal
+                && can_omit_take(input, state, value)
+                && source_argument(input, argument.expression)?.access == .Read =>
+                state.output.redundant_take.push({
+                    expression: checked,
+                    marker: argument.marker
+                });
+            checked
+        },
+    };
+}
+
+enum CallReceiver {
+    None,
+    Value(ValueID),
+}
+
+struct FunctionCall {
+    callable: CallableID,
+    owner: CallableOwner,
+    type_arguments: [SyntaxArgument],
+    expected: ExpectedType,
+    span: Span,
+    arguments: [ExprID],
+    receiver: CallReceiver,
+}
+
+private enum CallOperand {
+    Source(SourceArgument),
+    Receiver(ValueID),
+}
+
+private const fn call_application(
+    input: BodyInput,
+    site: FunctionCall,
+    arguments: [ArgumentRef],
+    &state: BodyState,
+    checked: usize
+) -> (CallableID, SignatureView<TypeRef, FailureRef>) throw CompileError + ConstructionRequest {
+    let key = CallableApplication {
+        definition: input.catalog.callables[site.callable.index].definition,
+        owner: site.owner,
+        arguments: Vector<ArgumentRef>::from_slice(arguments),
+    };
+    check_predicates(input, key.definition, key.arguments, site.span, &state)?;
+    if !validate_call_arguments(body_type_model(input), key, site.span, state.conditional)? {
+        if checked < site.arguments.length() =>
+            check_inputs(input, site.arguments, checked, &state)?;
+        throw ConstructionRequest::StaticBinding(input.module, site.span, []);
+    }
+    let selected = require_callable(input.catalog, key, .Signature(input.module, site.span))?;
+    input.catalog.inputs.read(.Callable(selected, .Signature), .Require);
+    return (selected, require_signature(input.catalog.callables, selected)?);
+}
+
+const fn deliver_argument(
+    input: BodyInput,
+    parameter: ParameterContract<TypeRef>,
+    value: ValueID,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    let argument_span = state.output.expressions[value.index].span;
+    let actual = state.output.expressions[value.index].value_type;
+    if parameter.access == .Write {
+        if prove_same_type(model, actual, parameter.value_type) == .No
+            && !is_cpp(model, actual)
+            && !is_cpp(model, parameter.value_type) =>
+            throw compile_error(argument_span, "Write argument type does not match its parameter");
+        if prove_same_type(model, actual, parameter.value_type) == .Pending
+            && !is_cpp(model, actual)
+            && !is_cpp(model, parameter.value_type) =>
+            state.output.constraints.push({
+                site: .Expression(value),
+                expected: parameter.value_type,
+                span: argument_span,
+                inherited: false,
+            });
+        check_write_access(state, value, argument_span)?;
+    } else {
+        if parameter.access == .Take {
+            match (shape(model, actual), shape(model, parameter.value_type)) {
+                (.Pointer(_, _), .Pointer(_, _)) if prove_same_type(
+                    model,
+                    actual,
+                    parameter.value_type
+                ) == .No => throw compile_error(
+                    argument_span,
+                    "Take pointer argument type does not match its parameter"
+                ),
+                _ => {},
+            }
+        }
+        return coerce(input, &state, value, .Type(parameter.value_type), argument_span)?;
+    }
+    return value;
+}
+
+const fn bind_function(
+    input: BodyInput,
+    site: FunctionCall,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    let span = site.span;
+    let definition = input.catalog.callables[site.callable.index].definition;
+    let identity: [ArgumentRef] = input.catalog.callable_applications[
+        site.callable.index
+    ].arguments;
+    let explicit = !site.type_arguments.is_empty();
+    var deduction = deduced_arguments(
+        generic_parameters(input.catalog.type_forms, definition).length()
+    );
+    let infer = !explicit && !deduction.is_empty();
+    var target = if explicit {
+        let arguments = source_arguments(input, site.type_arguments, span, &state)?;
+        call_application(input, site, arguments, &state, 0)?
+    } else {
+        call_application(input, site, identity, &state, 0)?
+    };
+    let prototype = target.1;
+    let by_instance = result_binding(input.catalog, site.callable) != .Shared;
+    if !explicit && !by_instance {
+        match site.expected {
+            .Type(expected) => {
+                if prototype.asynchronous {
+                    match shape(model, expected) {
+                        .Operation(success) => {
+                            deduce_type(
+                                input,
+                                definition,
+                                prototype.result,
+                                success,
+                                &deduction,
+                                span
+                            )?;
+                            if prototype.declared_failures.length() == 1 => deduce_failures(
+                                model,
+                                definition,
+                                prototype.declared_failures[0],
+                                operation_failures(model, expected)?,
+                                &deduction,
+                                span
+                            )?;
+                        },
+                        _ => {},
+                    }
+                } else {
+                    deduce_type(input, definition, prototype.result, expected, &deduction, span)?;
+                }
+            },
+            .Infer => {},
+        }
+    }
+    let receiver_count = match site.receiver {
+        .None => 0usize,
+        .Value(_) => 1usize
+    };
+    if site.arguments.length() + receiver_count != prototype.parameters.length() =>
+        throw compile_error(span, "function argument count does not match its declaration");
+
+    var values = Vector<ValueID>::with_capacity(prototype.parameters.length());
+    let static_context = local_stage(input) == .Static;
+    for index in 0..prototype.parameters.length() {
+        if infer => target = call_application(
+            input,
+            site,
+            partial_arguments(identity, deduction),
+            &state,
+            if index > receiver_count { index - receiver_count } else { 0 }
+        )?;
+        let parameter = target.1.parameters[index];
+        let operand = if index < receiver_count {
+            match site.receiver {
+                .Value(value) => CallOperand::Receiver(value),
+                .None => {
+                    assert(false, "a receiver parameter has a checked receiver");
+                },
+            }
+        } else {
+            CallOperand::Source(source_argument(input, site.arguments[index - receiver_count])?)
+        };
+        let argument_span = match operand {
+            .Receiver(value) => state.output.expressions[value.index].span,
+            .Source(argument) => input.syntax.expressions[argument.expression.index].span,
+        };
+        let context = if infer
+            && needs_deduction(model, parameter.value_type, definition, deduction)
+        {
+            ExpectedType::Infer
+        } else {
+            ExpectedType::Type(parameter.value_type)
+        };
+        var value = ValueID {};
+        match operand {
+            .Receiver(receiver) => {
+                value = if parameter.access == .Take {
+                    take_value(&state, receiver, argument_span)?
+                } else { receiver };
+            },
+            .Source(argument) => {
+                if values.length() < index
+                    && match context {
+                        .Infer => needs_destination(input, argument.expression),
+                        _ => false,
+                    }
+                {
+                    independent(input, argument.expression, &state)?;
+                    continue;
+                }
+                match attempt(
+                    input,
+                    (argument, parameter),
+                    &state,
+                    context,
+                    check_source_argument
+                )? {
+                    .Missing(_) => continue,
+                    .Found(id) => { value = id; },
+                }
+            },
+        }
+        require_resolved(&state, value, argument_span);
+        if !explicit => deduce_type(
+            input,
+            definition,
+            prototype.parameters[index].value_type,
+            state.output.expressions[value.index].value_type,
+            &deduction,
+            argument_span
+        )?;
+        values.push(value);
+    }
+
+    if values.length() != prototype.parameters.length() =>
+        throw ConstructionRequest::StaticBinding(input.module, span, []);
+    if infer
+        && !by_instance
+        && state.demand == .Destination(state.depth)
+        && needs_deduction(model, prototype.result, definition, deduction) =>
+        throw ConstructionRequest::StaticBinding(input.module, span, []);
+    if infer => target = call_application(
+        input,
+        site,
+        complete_deduction(deduction, span)?,
+        &state,
+        site.arguments.length()
+    )?;
+    let (selected, signature) = target;
+    var completes = true;
+    for index in 0..values.length() {
+        let value = values[index];
+        values[index] = deliver_argument(input, signature.parameters[index], value, &state)?;
+        completes = completes && state.output.expressions[values[index].index].exits.normal;
+    }
+
+    // Static subexpressions in a callable run with the enclosing instance.
+    // Their operands still have to satisfy the definition's contracts.
+    if static_context && state.construction == .Ordinary {
+        match (input.environment, input.return_target) {
+            (.Callable(_), .Static) => {
+                if input.purpose == .TypeDependency
+                    && application_is_rigid(input.catalog, selected) =>
+                    state.demand = .Incomplete;
+            },
+            _ if application_is_rigid(input.catalog, selected) => throw compile_error(
+                span,
+                "static calls require concrete type and failure-set arguments"
+            ),
+            _ => {},
+        }
+    }
+
+    if !signature.constant && requires_const_call(input, state) => throw const_call_error(span);
+
+    record_call(&state, selected);
+    let failures = callable_failures(selected);
+    var fact = ValueFact {};
+    if !signature.asynchronous && completes =>
+        merge_flow(&fact.pending, single_flow(.Failure(failures, span)));
+    var success = signature.result;
+    if by_instance {
+        var roots: Vector<StaticRootID> = [];
+        for index in 0..values.length() {
+            if signature.parameters[index].stage != .Static => continue;
+            let argument = source_argument(input, site.arguments[index - receiver_count])?;
+            // The original operand still owns execution on the selected path.
+            let root = request_root(
+                input,
+                {
+                    expression: argument.expression,
+                    expected: .Type(signature.parameters[index].value_type),
+                },
+                .TypeDependency,
+                &state
+            )?;
+            roots.push(root);
+        }
+        success = selected_result(input, selected, &&roots)?;
+    }
+    let result = if signature.asynchronous {
+        provided_type(model, .Operation, [.Type(success), .Failures(failures)])?
+    } else {
+        success
+    };
+    return append_value(&state, .Call(.Source(selected), &&values), result, span, fact);
+}

@@ -1,0 +1,91 @@
+import .generic_reflection using {
+    Box,
+    box_fields,
+    counted,
+    fields as generic_fields,
+    increase,
+    take
+}
+import std::async using Operation;
+import std::meta using { FieldInfo, TypeKind, field, construct, meta }
+
+struct Config {
+    enabled: bool,
+    count: i32,
+    title: String
+}
+struct Empty {}
+struct Problem {
+    code: i32
+}
+const info = meta<Config>();
+const integer_fields = generic_fields<Box<i32>>();
+const empty_fields = generic_fields<Empty>();
+const boxed_integer_fields = box_fields<i32>();
+
+const fn members() -> [FieldInfo<Config>] => meta<Config>().fields;
+
+const fn tuple(&calls: i32) -> (bool, i32, String) {
+    calls += 1;
+    return (true, 7, "kept");
+}
+
+const fn bump(&value: i32) {
+    value += 1;
+}
+
+private const fn main() {
+    println(info.name, info.kind == TypeKind::Struct, info.cases.length(), info.fields.length());
+    for item in members() {
+        println(item.name, item.index, item.type_name);
+    }
+    var calls = 0;
+    var config = construct<Config>(tuple(&calls));
+    bump(&field(config, 1));
+    let enabled = config.enabled;
+    let count = config.count;
+    let title = field(&&config, 2);
+    println(enabled, count, calls, title);
+    construct<Empty>(());
+    let values = (false, 11, "copy" as String);
+    let copied = construct<Config>(values);
+    let taken = construct<Config>(&&values);
+    println(copied.title, taken.title, taken.count, meta<Empty>().fields.length());
+
+    let retained_integer_fields = generic_fields<Box<i32>>();
+    let text_fields = generic_fields<Box<String>>();
+    println(
+        "generic",
+        integer_fields[0].type_name,
+        text_fields[0].type_name,
+        retained_integer_fields[0].type_name,
+        empty_fields.length()
+    );
+    let nested_fields = box_fields<Box<String>>();
+    let boxed_text_fields = box_fields<String>();
+    println(
+        "bound",
+        boxed_integer_fields[0].type_name,
+        boxed_text_fields[0].type_name,
+        nested_fields[0].type_name
+    );
+
+    var generic_calls = 0;
+    let number = 41;
+    var numbered = counted(&generic_calls, &&number);
+    increase(&numbered);
+    let text = String::from_str("moved");
+    let texted = counted(&generic_calls, &&text);
+    let generic_count = numbered.count;
+    println("owned", take(&&numbered), generic_count, take(&&texted), generic_calls);
+
+    let explicit_empty = box_fields<Operation<i32, throw ()>>();
+    let implicit_empty = box_fields<Operation<i32>>();
+    let fallible = box_fields<Operation<i32, throw Problem>>();
+    println(
+        "operation",
+        explicit_empty[0].type_name,
+        implicit_empty[0].type_name,
+        fallible[0].type_name
+    );
+}

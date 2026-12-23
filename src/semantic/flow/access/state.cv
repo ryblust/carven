@@ -1,0 +1,167 @@
+import .exit using { FlowExit, Local, NullPlace }
+import .nulls using NullFact;
+import .place using { ContainedReference, PlaceOrigin, Protection }
+import .replay using ReplayPass;
+import .summary using AccessSummary;
+import semantic.callable.equations using EquationScope;
+import semantic.program.catalog using CatalogView;
+import semantic.program.model using {
+    CatchID,
+    CheckedBinding,
+    CheckedControl,
+    CheckedExpression,
+    CheckedPattern,
+    CheckedRegion,
+    ParameterContract,
+    RegionID,
+    ValueID,
+}
+import semantic.type.contents using ContentProperty;
+import semantic.type.forms using { FailureRef, TypeRef }
+import semantic.type.proof using { PropertyAnswer, may }
+import semantic.type.query using TypeModel;
+
+// Source ownership is independent of a snapshot's physical storage.
+enum AccessRole {
+    Function,
+    Test,
+    Initializer
+}
+
+struct AccessInput {
+    catalog: CatalogView,
+    equations: EquationScope,
+    parameters: [ParameterContract<TypeRef>],
+    model: TypeModel,
+    role: AccessRole,
+}
+
+struct BodyView {
+    bindings: [CheckedBinding<TypeRef>],
+    expressions: [CheckedExpression<TypeRef, Vector<FailureRef>>],
+    patterns: [CheckedPattern<TypeRef>],
+    controls: [CheckedControl<TypeRef, Vector<FailureRef>>],
+    regions: [CheckedRegion],
+}
+
+struct ValueFact {
+    has_place: bool,
+    places: Vector<PlaceOrigin>,
+    writable: bool,
+    borrows: Vector<ContainedReference>,
+    holds: Vector<ContainedReference>,
+    nulls: Vector<NullFact>,
+    null_places: Vector<NullPlace>,
+}
+
+struct Handler {
+    id: CatchID,
+    failures: Vector<FlowExit>
+}
+
+struct Retained {
+    value: ValueID,
+    local_count: usize
+}
+
+struct RestoreSite {
+    region: RegionID,
+    statement: usize,
+    local: usize,
+    value: ValueID
+}
+
+struct AccessState {
+    // Fixed for this body; control-flow forks retain only dynamic local facts.
+    catalog: CatalogView,
+    equations: EquationScope,
+    parameters: [ParameterContract<TypeRef>],
+    model: TypeModel,
+    replay: ReplayPass,
+    role: AccessRole,
+    output: BodyView,
+    root: RegionID,
+    // Active local scopes form one lexical path. Typed region IDs remain stable
+    // when branches and loop fixed points revisit the same body.
+    scopes: Vector<RegionID>,
+    locals: Vector<Local>,
+    facts: Vector<ValueFact>,
+    protections: Vector<Protection>,
+    catching: bool,
+    handlers: Vector<Handler>,
+    retained: Vector<Retained>,
+    admission: bool,
+    // A draft may already prove a local conflict. An unresolved input
+    // ends that guarantee for subsequent visits, never for final admission.
+    immediate: bool,
+    summarize: bool,
+    deliver: bool,
+    next_revision: usize,
+    products: AccessResult,
+}
+
+// Concrete facts already have an authoritative closed TypeContents row.
+const fn may_contain(
+    &state: AccessState,
+    value: TypeRef,
+    const property: ContentProperty
+) -> bool =>
+    may(state.model, value, property);
+
+// Unknown parameters and every move-only owner imply storage. A negative
+// answer already permits a read snapshot. Copying a place is checked separately.
+const fn snapshot(&state: AccessState, value: TypeRef) -> bool =>
+    !may_contain(&state, value, .Storage);
+
+const fn contains_pointer(&state: AccessState, value: TypeRef) -> bool =>
+    may_contain(&state, value, .Pointer);
+
+const fn may_write_pointer(&state: AccessState, value: TypeRef) -> bool =>
+    may_contain(&state, value, .WritePointer);
+
+const fn local_id_index(state: AccessState, id: usize) -> usize {
+    for index in 0..state.locals.length() {
+        if state.locals[index].id == id => return index;
+    }
+    return state.locals.length();
+}
+
+const fn enter_scope(&state: AccessState, id: RegionID) -> usize {
+    let count = state.scopes.length();
+    // Pattern and iteration bindings already enter their body's scope.
+    if count == 0 || state.scopes.last().index != id.index => state.scopes.push(id);
+    return count;
+}
+
+const fn leave_scope(&state: AccessState, count: usize) => state.scopes.truncate(count);
+
+const fn scope_index(state: AccessState, id: RegionID) -> usize {
+    for index in 0..state.scopes.length() {
+        if state.scopes[index].index == id.index => return index;
+    }
+    return state.scopes.length();
+}
+
+const fn origin_local_index(state: AccessState, origin: PlaceOrigin) -> usize =>
+    match origin.root {
+        .Local(id) => local_id_index(state, id),
+        _ => state.locals.length(),
+    };
+
+struct AccessResult {
+    summary: AccessSummary,
+    delivery: AccessDelivery,
+}
+
+// Keep only the answers that can depend on the instance environment.
+// No source context or mutable query state escapes the admission visit.
+struct AccessProof {
+    result: AccessDelivery,
+    properties: Vector<PropertyAnswer>,
+}
+
+struct AccessDelivery {
+    backings: Vector<(ValueID, ValueID)>,
+    restores: Vector<RestoreSite>,
+    return_identity: usize,
+}

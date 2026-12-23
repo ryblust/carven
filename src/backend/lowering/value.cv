@@ -1,0 +1,1051 @@
+import .call using { CallArgument, plan_arguments }
+import .delivery using {
+    BindingUses,
+    SourceReturn,
+    construct_return_value,
+    copies_exact_value,
+    copies_failure_payload,
+    direct_result,
+    direct_return_scope,
+    fresh_automatic_result,
+    inline_return_operand,
+    plan_return,
+    root_source_return,
+    reads_iteration_source,
+    reads_return_slot,
+    scalar_data,
+    snapshot_data,
+    source_producer,
+    transferable_box,
+    trivial_discard_result,
+}
+import .expression using Expressions;
+import .initialization using { ConstructionInputs, owned_element, tail_arguments }
+import .operand using { OperandStorage, record_evaluation, whole_place_observation }
+import .prepare using runtime_instance;
+import .tree using FunctionTree;
+import backend.target.plan using { TargetPlanView, TargetTypeRef, function_signature, type_ref, }
+import backend.target.tree using {
+    TargetBinaryOperator,
+    TargetExprID,
+    TargetLabelID,
+    TargetLocalID,
+    TargetOptionalExpr,
+    TargetScopeID,
+    TargetSequenceID,
+}
+import backend.target.type using TargetTypePlanView;
+import semantic.body.operand using { OperandView, closed_cpp_operands, delivery }
+import semantic.callable.contracts using function_contract;
+import semantic.program.model using {
+    CallTarget,
+    CheckedBinding,
+    CheckedBody,
+    CheckedExpression,
+    CheckedProgramView,
+    FunctionID,
+    OperandUse,
+    ValueID,
+}
+import semantic.type.canonical using {
+    AssignmentOperation,
+    BinaryOperation,
+    TypeID,
+    assignment_binary,
+}
+import std::collections using Lookup;
+
+private const fn is_void(program: CheckedProgramView, type: TypeID) -> bool =>
+    match program.types[type.index].kind {
+        .Builtin(.Void) => true,
+        _ => false,
+    };
+
+private enum FailureDestination {
+    Function,
+    Protected(usize),
+}
+
+private struct FailureReceiver {
+    local: TargetLocalID,
+    label: TargetLabelID,
+    used: bool,
+}
+
+class ValueLowering {
+    program: CheckedProgramView,
+    types: TargetTypePlanView,
+    native_fragments: bool,
+    bindings: [CheckedBinding<TypeID>],
+    source_expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    result: TypeID,
+    carrier: TargetTypeRef,
+    failures: [TypeID],
+    source_return: SourceReturn,
+    operands: OperandStorage,
+    expressions: Expressions,
+    receivers: Vector<FailureReceiver>,
+    propagation: Vector<FailureDestination>,
+
+    const fn new(
+        program: CheckedProgramView,
+        plan: TargetPlanView,
+        id: FunctionID,
+        source: usize,
+        body: CheckedBody<TypeID, Vector<TypeID>>,
+        uses: BindingUses
+    ) -> ValueLowering {
+        let signature = function_contract(program.callables, program.functions[id.index]);
+        return {
+            program: program,
+            types: plan.types,
+            native_fragments: plan.fragment_contexts[source],
+            bindings: body.bindings,
+            source_expressions: body.expressions,
+            result: signature.result,
+            carrier: function_signature(plan, id).result,
+            failures: signature.failures,
+            source_return: if signature.failures.is_empty() {
+                root_source_return(program, uses, body, signature.result)
+            } else { SourceReturn {} },
+            operands: OperandStorage::new(plan.unit, body.bindings.length()),
+            expressions: Expressions::new(
+                program,
+                plan,
+                id,
+                plan.fragment_contexts[source],
+                body.expressions
+            ),
+            ...
+        };
+    }
+
+    const fn transports_failure(self) -> bool => !self.failures.is_empty();
+
+    const fn return_void(&self, &tree: FunctionTree, sequence: TargetSequenceID) {
+        if self.transports_failure() {
+            let success = tree.expression(
+                tree.scope(sequence),
+                .StaticCall(self.carrier, "success", [])
+            );
+            tree.statement(sequence, .Return(.Present(success)));
+        } else {
+            tree.statement(sequence, .Return(.Absent));
+        }
+    }
+
+    const fn enter_receiver(&self, local: TargetLocalID, label: TargetLabelID) {
+        self.receivers.push({
+            local: local,
+            label: label,
+            ...
+        });
+    }
+
+    const fn leave_receiver(&self) -> bool => self.receivers.pop().used;
+
+    const fn throw_value(&self, &tree: FunctionTree, sequence: TargetSequenceID, value: ValueID) {
+        let source = addressof(self.source_expressions[value.index]);
+        // Prepare effectful operands in order, but give the completed prvalue
+        // to its only consumer before creating any new local owner.
+        if !self.native_fragments
+            && !self.operands.has_value(value)
+            && direct_result(self.program, *source, source->value_type, false)
+        {
+            match self.lower_value(&tree, sequence, value, .Value) {
+                .Present(payload) => self.escape(&tree, sequence, payload),
+                .Absent => {},
+            }
+            return;
+        }
+        self.prepare(&tree, sequence, value, .Value);
+        if !source->exits.normal => return;
+        let scope = tree.scope(sequence);
+        let payload = if snapshot_data(self.program, source->value_type) {
+            self.operands.copy(&tree, scope, value)
+        } else { self.operands.value(&tree, scope, value) };
+        self.escape(&tree, sequence, payload);
+    }
+
+    const fn escape(&self, &tree: FunctionTree, sequence: TargetSequenceID, value: TargetExprID) {
+        self.failure(&tree, sequence, self.destination(), value);
+    }
+
+    const fn checkpoint(self) -> usize => self.operands.checkpoint();
+
+    const fn restore(&self, checkpoint: usize) {
+        self.operands.restore(checkpoint);
+    }
+
+    const fn value(self, &tree: FunctionTree, scope: TargetScopeID, id: ValueID) -> TargetExprID =>
+        self.operands.value(&tree, scope, id);
+
+    // The destination owns a snapshot at this point. Reading an exact
+    // success payload leaves its carrier in the original cleanup scope.
+    const fn initializer(
+        self,
+        &tree: FunctionTree,
+        scope: TargetScopeID,
+        id: ValueID,
+        binding: usize
+    ) -> TargetExprID =>
+        if !self.native_fragments
+            && copies_exact_value(
+                self.program,
+                self.source_expressions[id.index].value_type,
+                self.bindings[binding].value_type
+            )
+        {
+            self.operands.copy(&tree, scope, id)
+        } else { self.value(&tree, scope, id) };
+
+    const fn iteration_source(
+        self,
+        &tree: FunctionTree,
+        scope: TargetScopeID,
+        id: ValueID
+    ) -> TargetExprID =>
+        if reads_iteration_source(self.program, self.source_expressions[id.index].value_type) {
+            self.operands.copy(&tree, scope, id)
+        } else { self.value(&tree, scope, id) };
+
+    const fn condition(
+        &self,
+        &tree: FunctionTree,
+        sequence: TargetSequenceID,
+        id: ValueID
+    ) -> TargetOptionalExpr {
+        let scope = tree.scope(sequence);
+        match self.expressions.immediate_read(&tree, self.operands, scope, id) {
+            .Present(read) => return .Present(read),
+            .Absent => {},
+        }
+        self.prepare(&tree, sequence, id, .Value);
+        if !self.source_expressions[id.index].exits.normal => return .Absent;
+        return .Present(self.operands.copy(&tree, scope, id));
+    }
+
+    const fn activate_binding(&self, binding: usize, local: TargetLocalID) {
+        self.operands.activate_binding(binding, local);
+    }
+
+    const fn enter_binding(&self, binding: usize, local: TargetLocalID) -> Lookup<TargetLocalID> {
+        let previous = self.operands.binding_index(binding);
+        self.operands.activate_binding(binding, local);
+        return previous;
+    }
+
+    const fn restore_binding(&self, binding: usize, previous: Lookup<TargetLocalID>) {
+        self.operands.restore_binding(binding, previous);
+    }
+
+    const fn prepare_initializer(
+        &self,
+        &tree: FunctionTree,
+        sequence: TargetSequenceID,
+        value: ValueID,
+        first_local: usize
+    ) -> (Lookup<TargetLocalID>, bool) {
+        let checkpoint = self.operands.checkpoint();
+        self.prepare(&tree, sequence, value, .Value);
+        let local = self.operands.new_owner(value, first_local);
+        let scoped = self.operands.initializer_needs_scope(
+            checkpoint,
+            local,
+            self.program,
+            self.source_expressions
+        );
+        return (local, scoped);
+    }
+
+    const fn require_closed(self) {
+        assert(self.operands.checkpoint() == 0, "body materialization scratch is closed");
+        assert(
+            self.receivers.is_empty() && self.propagation.is_empty(),
+            "body failure construction scratch is closed"
+        );
+    }
+
+    private const fn destination(self) -> FailureDestination =>
+        if self.receivers.is_empty() { .Function } else { .Protected(self.receivers.length() - 1) };
+
+    private const fn failure(
+        &self,
+        &tree: FunctionTree,
+        sequence: TargetSequenceID,
+        destination: FailureDestination,
+        value: TargetExprID
+    ) {
+        let scope = tree.scope(sequence);
+        match destination {
+            .Function => {
+                assert(
+                    self.transports_failure(),
+                    "an escaping failure has a selected function carrier"
+                );
+                let result = tree.expression(scope, .OutcomeFailure(self.carrier, value));
+                tree.statement(sequence, .Return(.Present(result)));
+            },
+            .Protected(index) => {
+                let receiver = self.receivers[index];
+                tree.statement(sequence, .Emplace(receiver.local, value));
+                tree.statement(sequence, .Goto(receiver.label));
+                self.receivers[index].used = true;
+            },
+        }
+    }
+
+    private const fn call(
+        &self,
+        &tree: FunctionTree,
+        sequence: TargetSequenceID,
+        target: CallTarget,
+        inputs: [ValueID],
+        tail: TargetOptionalExpr
+    ) -> TargetOptionalExpr {
+        let function = runtime_instance(target);
+        let source_body = source_producer(self.program, function);
+        var plans = Vector<CallArgument>::with_capacity(inputs.length());
+        var independent = plan_arguments(
+            self.program,
+            self.types,
+            self.source_expressions,
+            target,
+            inputs,
+            source_body,
+            self.native_fragments,
+            .Operands,
+            &plans
+        );
+        if independent {
+            for plan in plans {
+                if self.operands.has_value(plan.value) {
+                    independent = false;
+                    break;
+                }
+            }
+        }
+
+        let scope = tree.scope(sequence);
+        var values = Vector<TargetExprID>::with_capacity(inputs.length());
+        for plan in plans {
+            let value = plan.value;
+            let expression = addressof(self.source_expressions[value.index]);
+            let exact = expression->value_type.index == plan.parameter_type.index;
+            let scalar = exact && scalar_data(self.program, plan.parameter_type);
+            // Reference parameters can bind the local itself. Only a scalar
+            // or view can use the same shortcut for a by-value snapshot.
+            if independent && !self.operands.has_value(value) {
+                let direct = match plan.storage {
+                    .WriteReference => true,
+                    .ReadReference => plan.delivery == .Read,
+                    .ReadValue if plan.delivery == .Copy && !plan.stable_read =>
+                        scalar
+                        || match self.program.types[plan.parameter_type.index].kind {
+                            .Slice(_) | .Builtin(.Str) => true,
+                            _ => false,
+                        },
+                    _ => false,
+                };
+                match expression->kind {
+                    .Local(binding) if direct => {
+                        values.push(self.operands.binding_value(&tree, scope, binding));
+                        continue;
+                    },
+                    _ => {},
+                }
+            }
+            // The direct-call proof keeps these reads independent of other
+            // deliveries. Capture a view or extent at the fixed parameter.
+            if independent
+                && plan.storage == .ReadValue
+                && plan.delivery == .Owned
+                && whole_place_observation(self.program.types, self.source_expressions, value)
+            {
+                match self.lower_value(&tree, sequence, value, plan.prepare_as) {
+                    .Present(observed) => values.push(observed),
+                    .Absent => return .Absent,
+                }
+                continue;
+            }
+            self.prepare(&tree, sequence, value, plan.prepare_as);
+            if !expression->exits.normal => return .Absent;
+            values.push(
+                if plan.copy || (source_body && plan.borrows_prepared && !self.native_fragments) {
+                    self.operands.copy(&tree, scope, value)
+                } else if plan.borrows_prepared
+                    || (scalar && (plan.prepare_as == .Read || plan.stable_read))
+                {
+                    self.operands.read(&tree, scope, value)
+                } else { self.operands.value(&tree, scope, value) }
+            );
+        }
+        let result = self.expressions.function_call(&tree, scope, function, &&values);
+        match tail {
+            .Absent => return .Present(result),
+            .Present(receiver) => {
+                if independent && tail_arguments(self.program, plans) {
+                    let type = function_contract(
+                        self.program.callables,
+                        self.program.functions[function.index]
+                    ).result;
+                    let factory = tree.expression(
+                        scope,
+                        .Factory({ .Capture, type_ref(type), result })
+                    );
+                    return .Present(
+                        tree.expression(scope, .Method(receiver, "push_result", [factory]))
+                    );
+                }
+                return .Present(tree.expression(scope, .Method(receiver, "push", [result])));
+            },
+        }
+    }
+
+    private const fn append(
+        &self,
+        &tree: FunctionTree,
+        sequence: TargetSequenceID,
+        args: [ValueID]
+    ) -> TargetOptionalExpr {
+        let scope = tree.scope(sequence);
+        let base = args[0];
+        let value = args[1];
+        let receiver = match self.source_expressions[base.index].kind {
+            .Local(binding) => self.operands.binding_value(&tree, scope, binding),
+            _ => { assert(false, "the target append receiver is a local"); },
+        };
+        let input = addressof(self.source_expressions[value.index]);
+        let type = input->value_type;
+        let exact = match self.program.types[self.source_expressions[base.index].value_type.index].kind {
+            .Vector(element) => element.index == type.index,
+            _ => false,
+        };
+        if exact && !self.native_fragments && self.operands.checkpoint() == 0 {
+            let inputs = ConstructionInputs::new(
+                self.expressions.hosted_records(),
+                self.bindings,
+                self.source_expressions,
+                []
+            );
+            match inputs.tail(self.program, value, inputs.local_owner(base), false) {
+                .Constructor => {
+                    // Admission excludes enum constructors here. A closed tree
+                    // of records and tuples with only default leaves is T{}.
+                    let element = type_ref(type);
+                    let initial = tree.expression(scope, .Construct(element, []));
+                    let factory = tree.expression(scope, .Factory({ .Empty, element, initial }));
+                    return .Present(
+                        tree.expression(scope, .Method(receiver, "push_from", [factory]))
+                    );
+                },
+                .Producer => { match input->kind {
+                        .Call(target, values) => return self.call(
+                            &tree,
+                            sequence,
+                            target,
+                            values,
+                            .Present(receiver)
+                        ),
+                        _ => assert(false, "a producer names a checked call"),
+                    } },
+                .Borrow => {
+                    let source = match input->kind {
+                        .Local(binding) => self.operands.binding_value(&tree, scope, binding),
+                        _ => {
+                            self.prepare(&tree, sequence, value, .Read);
+                            self.operands.read(&tree, scope, value)
+                        },
+                    };
+                    return .Present(
+                        tree.expression(scope, .Method(receiver, "push_copy", [source]))
+                    );
+                },
+                .Consume(source) => {
+                    let owned = self.expressions.lower(&tree, self.operands, scope, source);
+                    let moved = tree.expression(scope, .Move(owned));
+                    return .Present(
+                        tree.expression(scope, .Method(receiver, "push_owned", [moved]))
+                    );
+                },
+                .Value => {},
+            }
+        }
+        self.prepare(&tree, sequence, value, .Value);
+        if !input->exits.normal => return .Absent;
+        let owned = exact
+            && owned_element(self.program, type)
+            && match self.operands.storage(value) {
+                .Owned(_) | .Success(_) => true,
+                _ => false,
+            };
+        let argument = if exact && snapshot_data(self.program, type) {
+            self.operands.copy(&tree, scope, value)
+        } else { self.operands.value(&tree, scope, value) };
+        return .Present(
+            tree.expression(
+                scope,
+                .Method(receiver, if owned {"push_owned"} else {"push"}, [argument])
+            )
+        );
+    }
+
+    private const fn lower_value(
+        &self,
+        &tree: FunctionTree,
+        sequence: TargetSequenceID,
+        id: ValueID,
+        use: OperandUse
+    ) -> TargetOptionalExpr {
+        match self.source_expressions[id.index].kind {
+            .Call(target, arguments) => return self.call(
+                &tree,
+                sequence,
+                target,
+                arguments,
+                .Absent
+            ),
+            .Intrinsic(.VectorPush, args) => return self.append(&tree, sequence, args),
+            // Keep the field snapshot at this evaluation point, including a
+            // view descriptor that a later operand could rebind.
+            .Field(_, _) if !self.native_fragments
+                && delivery(
+                    self.program.type_contents,
+                    self.source_expressions[id.index],
+                    use
+                ) == .Copy
+                && snapshot_data(self.program, self.source_expressions[id.index].value_type) => {
+                match self.expressions.immediate_read(
+                    &tree,
+                    self.operands,
+                    tree.scope(sequence),
+                    id
+                ) {
+                    .Present(value) => return .Present(value),
+                    .Absent => {},
+                }
+            },
+            .Tuple(elements) | .Array(elements) => {
+                match self.expressions.direct_sequence(
+                    &tree,
+                    self.operands,
+                    tree.scope(sequence),
+                    self.source_expressions[id.index].value_type,
+                    elements
+                ) {
+                    .Present(value) => return .Present(value),
+                    .Absent => {},
+                }
+            },
+            .Construct(inputs) => {
+                let plan = self.expressions.record_plan(id, inputs);
+                let braced = self.expressions.braced_record(self.operands, plan);
+                if !braced {
+                    let completes = self.source_expressions[id.index].exits.normal;
+                    let prefix = record_evaluation(self.source_expressions, inputs, completes);
+                    for input in prefix {
+                        self.prepare(&tree, sequence, input.value, .Value);
+                    }
+                    if !completes => return .Absent;
+                }
+                return .Present(
+                    self.expressions.construct_record(
+                        &tree,
+                        self.operands,
+                        tree.scope(sequence),
+                        self.source_expressions[id.index].value_type,
+                        plan,
+                        braced
+                    )
+                );
+            },
+            _ => {},
+        }
+        let operands = OperandView<TypeID>::of(
+            self.source_expressions[id.index].kind,
+            closed_cpp_operands(
+                self.source_expressions[id.index].kind,
+                self.program.types,
+                self.source_expressions[id.index].value_type
+            ),
+            self.program.callables,
+            self.program.functions,
+            use
+        );
+        for index in 0..operands.length() {
+            let operand = operands.at(index);
+            self.prepare(&tree, sequence, operand.value, operand.use);
+            if !self.source_expressions[operand.value.index].exits.normal => return .Absent;
+        }
+        match self.source_expressions[id.index].kind {
+            .Print(arguments, mode) => {
+                self.expressions.print(&tree, self.operands, sequence, arguments, mode);
+                return .Absent;
+            },
+            _ => return .Present(
+                self.expressions.lower(&tree, self.operands, tree.scope(sequence), id)
+            ),
+        }
+    }
+
+    private const fn logical(
+        &self,
+        &tree: FunctionTree,
+        sequence: TargetSequenceID,
+        id: ValueID,
+        operation: BinaryOperation,
+        left: ValueID,
+        right: ValueID
+    ) {
+        let scope = tree.scope(sequence);
+        let right_read = self.expressions.immediate_read(&tree, self.operands, scope, right);
+        let left_read = match right_read {
+            .Present(_) => self.expressions.immediate_read(&tree, self.operands, scope, left),
+            .Absent => .Absent,
+        };
+        var initial = TargetExprID {};
+        match left_read {
+            .Present(read) => { initial = read; },
+            .Absent => {
+                self.prepare(&tree, sequence, left, .Value);
+                if !self.source_expressions[left.index].exits.normal {
+                    self.operands.store(id, .Unit);
+                    return;
+                }
+                initial = self.operands.copy(&tree, scope, left);
+            },
+        }
+        match right_read {
+            .Present(read) => {
+                let selected: TargetBinaryOperator = if operation == .And { .And } else { .Or };
+                let result = tree.expression(scope, .Binary(selected, initial, read));
+                let local = tree.named_temporary(scope, .ConstAuto, "condition");
+                tree.statement(sequence, .Declare(local, .Present(result)));
+                let snapshot = tree.local_value(scope, local);
+                // Deliver a Boolean prvalue even when a native overload sees the result.
+                let type = type_ref(self.source_expressions[id.index].value_type);
+                self.operands.store(id, .Direct(tree.expression(scope, .Cast(type, snapshot))));
+                return;
+            },
+            .Absent => {},
+        }
+        let local = tree.named_temporary(scope, .Auto, "condition");
+        tree.statement(sequence, .Declare(local, .Present(initial)));
+        let saved = self.operands.checkpoint();
+        let branch = tree.sequence(scope, true);
+        self.prepare(&tree, branch, right, .Value);
+        if self.source_expressions[right.index].exits.normal {
+            let branch_scope = tree.scope(branch);
+            let result = self.operands.copy(&tree, branch_scope, right);
+            let target = tree.local_value(branch_scope, local);
+            tree.statement(branch, .Assign(target, result));
+        }
+        self.operands.restore(saved);
+        let selected = tree.local_value(scope, local);
+        let condition = if operation == .And {
+            selected
+        } else {
+            tree.expression(scope, .Not(selected))
+        };
+        let body = tree.detached_statement(scope, .Block(branch));
+        tree.statement(sequence, .If(condition, body, .Absent));
+        self.operands.store(id, .Owned(local));
+    }
+
+    const fn prepare(
+        &self,
+        &tree: FunctionTree,
+        sequence: TargetSequenceID,
+        id: ValueID,
+        use: OperandUse
+    ) -> void {
+        if self.operands.has_value(id) => return;
+        let expression = self.source_expressions[id.index];
+        // These values have neither effects nor owner identity to preserve in storage.
+        // Locals and owning literals still follow the selected delivery below.
+        let direct = match expression.kind {
+            .Integer(_) | .Floating(_) | .Boolean(_) | .Character(_) | .Null => true,
+            .Text(_) => match self.program.types[expression.value_type.index].kind {
+                .Builtin(.Str) => true,
+                _ => false,
+            },
+            _ => false,
+        };
+        if direct {
+            assert(!expression.has_place, "a direct literal does not identify source storage");
+            let value = self.expressions.lower(&tree, self.operands, tree.scope(sequence), id);
+            self.operands.store(id, .Direct(value));
+            return;
+        }
+        match expression.kind {
+            .Take(value) => {
+                self.prepare(&tree, sequence, value, .Take);
+                self.operands.store(id, self.operands.storage(value));
+                return;
+            },
+            .Propagate(value) => {
+                self.propagation.push(self.destination());
+                self.prepare(&tree, sequence, value, use);
+                self.propagation.pop();
+                self.operands.store(id, self.operands.storage(value));
+                return;
+            },
+            .Binary(operation, left, right) if operation == .And || operation == .Or => {
+                self.logical(&tree, sequence, id, operation, left, right);
+                return;
+            },
+            _ => {},
+        }
+        var raw = TargetExprID {};
+        match self.lower_value(&tree, sequence, id, use) {
+            .Absent => {
+                self.operands.store(id, .Unit);
+                return;
+            },
+            .Present(value) => { raw = value; },
+        }
+        let scope = tree.scope(sequence);
+        match expression.kind {
+            .Call(target, _) => {
+                let function = runtime_instance(target);
+                let signature = function_contract(
+                    self.program.callables,
+                    self.program.functions[function.index]
+                );
+                if !signature.failures.is_empty() {
+                    let local = tree.named_temporary(scope, .Auto, "outcome");
+                    tree.statement(sequence, .Declare(local, .Present(raw)));
+                    assert(
+                        !self.propagation.is_empty(),
+                        "pending failures retain their selected propagation destination"
+                    );
+                    let destination = self.propagation.last();
+                    let fresh = source_producer(self.program, function);
+                    for failure in signature.failures {
+                        let owner = tree.local_value(scope, local);
+                        let boxed = fresh && transferable_box(self.program, failure);
+                        let query = tree.expression(
+                            scope,
+                            .FailureIf(owner, type_ref(failure), boxed)
+                        );
+                        let handled = tree.sequence(scope, true);
+                        let handled_scope = tree.scope(handled);
+                        // Each if owns this pointer. Only the outcomes outlive their checks.
+                        let error = tree.local(handled_scope, "cv_error", .Pointer);
+                        let pointer = tree.local_value(handled_scope, error);
+                        let payload = tree.expression(handled_scope, .Dereference(pointer));
+                        let delivered = if copies_failure_payload(self.program, failure, boxed) {
+                            payload
+                        } else { tree.expression(handled_scope, .Move(payload)) };
+                        self.failure(&tree, handled, destination, delivered);
+                        tree.statement(sequence, .IfPointer(error, query, handled));
+                    }
+                    self.operands.store(
+                        id,
+                        if is_void(self.program, expression.value_type) {
+                            .Unit
+                        } else {
+                            .Success(local)
+                        }
+                    );
+                    return;
+                }
+            },
+            _ => {},
+        }
+        // A unit result has no data, but Write still needs the selected location.
+        if use != .Place && is_void(self.program, expression.value_type) {
+            tree.statement(sequence, .DiscardResult(raw));
+            self.operands.store(id, .Unit);
+            return;
+        }
+        let selected = delivery(self.program.type_contents, expression, use);
+        let local = tree.temporary(
+            scope,
+            match selected {
+                .Read => .ConstReference,
+                .Write => .Reference,
+                .Copy | .Move | .Owned => .ConstAuto,
+            }
+        );
+        let initial = match selected {
+            .Copy => tree.expression(scope, .Copy(type_ref(expression.value_type), raw)),
+            .Move if !self.native_fragments && snapshot_data(self.program, expression.value_type) =>
+                raw,
+            .Move => tree.expression(scope, .Move(raw)),
+            .Read | .Write | .Owned => raw,
+        };
+        tree.statement(sequence, .Declare(local, .Present(initial)));
+        self.operands.store(
+            id,
+            match selected {
+                .Read | .Write => .Borrowed(local),
+                .Copy | .Move | .Owned => .Owned(local),
+            }
+        );
+    }
+
+    const fn returned(
+        &self,
+        &tree: FunctionTree,
+        sequence: TargetSequenceID,
+        value: ValueID,
+        outside_catch: bool
+    ) {
+        // Whole-function admission excludes async and test stops on this path.
+        let can_relay = direct_return_scope({
+            has_receiver: !self.receivers.is_empty(),
+            in_catch: !outside_catch,
+            has_children: false,
+        });
+        let source = self.source_return;
+        if source.eligible
+            && source.value.index == value.index
+            && tree.scope(sequence).index == 0
+            && can_relay
+        {
+            match self.operands.binding_index(source.binding) {
+                .Found(local) if tree.is_automatic(local, {}, source.snapshot) => {
+                    tree.statement(sequence, .ReturnLocal(local));
+                    return;
+                },
+                _ => {},
+            }
+        }
+        if can_relay {
+            match inline_return_operand(
+                self.program,
+                self.bindings,
+                self.source_expressions,
+                self.result,
+                value
+            ) {
+                .Present(operand) if !self.operands.has_value(value)
+                    && !self.operands.has_value(operand)
+                    && (!self.transports_failure()
+                        || (!self.native_fragments && scalar_data(self.program, self.result))) => {
+                    let scope = tree.scope(sequence);
+                    let source = self.expressions.lower(&tree, self.operands, scope, operand);
+                    let result = if self.transports_failure() {
+                        tree.expression(scope, .StaticCall(self.carrier, "success", [source]))
+                    } else if operand.index == value.index { source } else { tree.expression(
+                            scope,
+                            .Copy(type_ref(self.result), source)
+                        ) };
+                    tree.statement(sequence, .Return(.Present(result)));
+                    return;
+                },
+                _ => {},
+            }
+        }
+        if can_relay && !self.operands.has_value(value) {
+            match plan_return(
+                self.program,
+                self.source_expressions,
+                value,
+                self.result,
+                .Function(false),
+                self.failures,
+                self.native_fragments,
+                false
+            ) {
+                .Relay(operand) if !self.operands.has_value(operand) => {
+                    self.propagation.push(.Function);
+                    let result = self.lower_value(&tree, sequence, operand, .Value);
+                    self.propagation.pop();
+                    match result {
+                        .Present(call) => tree.statement(sequence, .Return(.Present(call))),
+                        .Absent => {},
+                    }
+                    return;
+                },
+                .Initialize => {
+                    match self.lower_value(&tree, sequence, value, .Value) {
+                        .Present(initial) => self.finish_result(&tree, sequence, initial, false),
+                        .Absent => {},
+                    }
+                    return;
+                },
+                _ => {},
+            }
+        }
+        let first_local = tree.local_count();
+        self.prepare(&tree, sequence, value, .Value);
+        if !self.source_expressions[value.index].exits.normal => return;
+        let scope = tree.scope(sequence);
+        let type = self.source_expressions[value.index].value_type;
+        let snapshot = !self.native_fragments
+            && copies_exact_value(self.program, type, self.result);
+        if !self.transports_failure() && type.index == self.result.index {
+            match self.operands.storage(value) {
+                .Owned(local) if tree.is_automatic(local, scope, true) => {
+                    if snapshot || reads_return_slot(self.program, type, self.result) {
+                        let result = tree.local_value(scope, local);
+                        tree.statement(sequence, .Return(.Present(result)));
+                        return;
+                    }
+                    if local.index >= first_local
+                        && fresh_automatic_result(
+                            self.program,
+                            self.source_expressions[value.index],
+                            self.result
+                        )
+                    {
+                        tree.expose_owner(local);
+                        tree.statement(sequence, .ReturnLocal(local));
+                        return;
+                    }
+                },
+                _ => {},
+            }
+        }
+        let result = if snapshot {
+            self.operands.copy(&tree, scope, value)
+        } else { self.operands.value(&tree, scope, value) };
+        if self.transports_failure() {
+            // The runtime's value overload admits trivial copies/destruction.
+            // Keep effects and the checked operand transfer in preparation.
+            if self.source_expressions[value.index].value_type.index == self.result.index
+                && scalar_data(self.program, self.result)
+            {
+                match self.operands.storage(value) {
+                    .Owned(_) => {
+                        let success = tree.expression(
+                            scope,
+                            .StaticCall(self.carrier, "success", [result])
+                        );
+                        tree.statement(sequence, .Return(.Present(success)));
+                        return;
+                    },
+                    _ => {},
+                }
+            }
+        }
+        self.finish_result(&tree, sequence, result, !snapshot);
+    }
+
+    private const fn finish_result(
+        self,
+        &tree: FunctionTree,
+        sequence: TargetSequenceID,
+        result: TargetExprID,
+        convert: bool
+    ) {
+        let scope = tree.scope(sequence);
+        if self.transports_failure() {
+            let success = if is_void(self.program, self.result) {
+                tree.expression(scope, .StaticCall(self.carrier, "success", []))
+            } else {
+                let factory = tree.expression(
+                    scope,
+                    .Factory({
+                        use: .Success,
+                        result: type_ref(self.result),
+                        value: result
+                    })
+                );
+                let arguments: Vector<TargetExprID> = [factory];
+                tree.expression(scope, .StaticCall(self.carrier, "success_from", &&arguments))
+            };
+            tree.statement(sequence, .Return(.Present(success)));
+        } else if is_void(self.program, self.result) {
+            tree.statement(sequence, .Return(.Absent));
+        } else {
+            let completed = if convert && construct_return_value(self.program, self.result) {
+                tree.expression(scope, .Cast(type_ref(self.result), result))
+            } else { result };
+            tree.statement(sequence, .Return(.Present(completed)));
+        }
+    }
+
+    const fn assign(
+        &self,
+        &tree: FunctionTree,
+        sequence: TargetSequenceID,
+        place: ValueID,
+        operation: AssignmentOperation,
+        value: ValueID
+    ) {
+        let block = tree.sequence(tree.scope(sequence), true);
+        let scope = tree.scope(block);
+        // A local already names the destination. Projected places may have
+        // index checks or effects and must still be selected before the RHS.
+        match self.source_expressions[place.index].kind {
+            .Local(binding) => self.operands.store(
+                place,
+                .Direct(self.operands.binding_value(&tree, scope, binding))
+            ),
+            _ => self.prepare(&tree, block, place, .Place),
+        }
+        if self.source_expressions[place.index].exits.normal {
+            let target = self.operands.value(&tree, scope, place);
+            var prior = TargetExprID {};
+            if operation != .Set {
+                let local = tree.temporary(scope, .ConstAuto);
+                tree.statement(block, .Declare(local, .Present(target)));
+                prior = tree.local_value(scope, local);
+            }
+            // The destination and its prior scalar value precede all RHS effects.
+            self.prepare(&tree, block, value, .Value);
+            if self.source_expressions[value.index].exits.normal {
+                let type = self.source_expressions[place.index].value_type;
+                let right = if operation == .Set
+                    && (type.index != self.source_expressions[value.index].value_type.index
+                        || !scalar_data(self.program, type))
+                { self.operands.value(&tree, scope, value) }
+                else { self.operands.copy(&tree, scope, value) };
+                let result = if operation == .Set { right } else {
+                    self.expressions.binary(
+                        &tree,
+                        scope,
+                        type,
+                        assignment_binary(operation),
+                        prior,
+                        right,
+                        self.source_expressions[place.index].span
+                    )
+                };
+                tree.statement(block, .Assign(target, result));
+            }
+        }
+        tree.statement(sequence, .Block(block));
+    }
+
+    const fn restore_owner(
+        &self,
+        &tree: FunctionTree,
+        sequence: TargetSequenceID,
+        local: usize,
+        value: ValueID
+    ) {
+        let block = tree.sequence(tree.scope(sequence), true);
+        self.prepare(&tree, block, value, .Value);
+        if self.source_expressions[value.index].exits.normal {
+            let scope = tree.scope(block);
+            let result = self.operands.value(&tree, scope, value);
+            let target = self.operands.binding_value(&tree, scope, local);
+            tree.statement(block, .Assign(target, result));
+        }
+        tree.statement(sequence, .Block(block));
+    }
+
+    const fn discard_result(&self, &tree: FunctionTree, sequence: TargetSequenceID, id: ValueID) {
+        if self.operands.has_value(id) => return;
+        let expression = self.source_expressions[id.index];
+        if trivial_discard_result(self.program, expression, expression.value_type) {
+            match self.lower_value(&tree, sequence, id, .Value) {
+                .Present(call) => tree.statement(sequence, .DiscardResult(call)),
+                .Absent => {},
+            }
+            return;
+        }
+        self.prepare(&tree, sequence, id, .Value);
+        if !expression.exits.normal => return;
+        match self.operands.storage(id) {
+            .Owned(local) | .Borrowed(local) => {
+                tree.mark_maybe_unused(local);
+            },
+            _ => {},
+        }
+    }
+}

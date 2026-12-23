@@ -1,0 +1,322 @@
+import .borrow using {
+    check_alias,
+    current_storage_borrows,
+    current_storage_holds,
+    protect_origins,
+    protect_references,
+    protect_views,
+    temporary_backings,
+    with_borrow_holder,
+}
+import .exit using { Local, LocalPlaces, NullPlace }
+import .place using { PlaceOrigin, origin_contains, origins_overlap }
+import .pointer using { current_null_places, current_nulls }
+import .state using { AccessState, ValueFact, contains_pointer, local_id_index, snapshot, }
+import semantic.body.operand using { value_delivery, pattern_value_delivery }
+import semantic.callable.contracts using { signature }
+import semantic.program.access using PlaceProjection;
+import semantic.program.model using {
+    CallTarget,
+    ValueDelivery,
+    OperandUse,
+    ValueID,
+    return_identity_observed,
+}
+import source.text using { CompileError, Span, compile_error }
+
+const fn source_delivery(&state: AccessState, id: usize, use: OperandUse) -> ValueDelivery {
+    let has_place = state.output.expressions[id].has_place;
+    let copies_read = use == .Read
+        && has_place
+        && snapshot(&state, state.output.expressions[id].value_type);
+    return value_delivery(has_place, copies_read, use);
+}
+
+const fn pattern_plan(&state: AccessState, local: usize) -> ValueDelivery =>
+    pattern_value_delivery(
+        state.output.bindings[local].origin,
+        snapshot(&state, state.output.bindings[local].value_type)
+    );
+
+// Observation is sticky across branches, exits and loop rechecks. A borrow
+// through a field or pattern selection records the original binding, not the
+// transient alias. Null invalidation is a separate, pointer-valued fact.
+const fn observe_identity(&state: AccessState, value: ValueID) {
+    let candidate = state.products.delivery.return_identity;
+    if candidate == 0 || candidate == return_identity_observed => return;
+    for place in state.facts[value.index].places {
+        match place.root {
+            .Local(binding) if binding + 1 == candidate => {
+                state.products.delivery.return_identity = return_identity_observed;
+                return;
+            },
+            _ => {},
+        }
+    }
+}
+
+private const fn source_owner(state: AccessState, id: usize) -> bool {
+    match state.output.bindings[id].storage {
+        .Constant(_) => return false,
+        _ => {},
+    }
+    return match state.output.bindings[id].origin {
+        .Local(_) => true,
+        .Parameter(index) => state.parameters[index].access == .Take,
+        .Constant | .Selection(_) | .Child => false,
+    };
+}
+
+const fn asynchronous_call(state: AccessState, target: CallTarget) -> bool {
+    let callable = match target {
+        .Source(owner) => owner,
+        .Instance(function) => state.catalog.functions[function.index].callable,
+    };
+    state.catalog.inputs.read(.Callable(callable, .Signature), .Require);
+    return signature(state.catalog.callables, callable).asynchronous;
+}
+
+const fn own_place(id: usize) -> [PlaceOrigin; 1] =>
+    [
+        {
+            root: .Local(id),
+            path: []
+        }
+    ];
+
+const fn place_view(places: LocalPlaces, own: [PlaceOrigin]) -> [PlaceOrigin] =>
+    match places {
+        .Own => own,
+        .Aliases(origins) => origins,
+    };
+
+const fn add_local(&state: AccessState, id: usize, fact: ValueFact) {
+    var places = LocalPlaces::Own;
+    var exposed = false;
+    var borrows = fact.borrows;
+    var holds = fact.holds;
+    var null_places: Vector<NullPlace> = [];
+    var nulls = fact.nulls;
+    let has_pointers = contains_pointer(&state, state.output.bindings[id].value_type);
+    if has_pointers => null_places.push({
+        local: id,
+        path: [],
+        revision: 0
+    });
+    else => nulls.clear();
+    match state.output.bindings[id].origin {
+        .Child | .Local(_) => {},
+        .Constant | .Selection(.Read) => {
+            if fact.has_place && !snapshot(&state, state.output.bindings[id].value_type) {
+                places = .Aliases(fact.places);
+                null_places = fact.null_places;
+            };
+        },
+        .Selection(.Write) => {
+            places = .Aliases(fact.places);
+            borrows.clear();
+            holds.clear();
+            null_places = fact.null_places;
+            nulls.clear();
+            for place in fact.null_places {
+                let local = local_id_index(state, place.local);
+                if local < state.locals.length() => state.locals[local].exposed = true;
+            }
+        },
+        .Selection(.Take) => assert(false, "selection bindings are non-owning"),
+        .Parameter(index) => {
+            exposed = has_pointers
+                && (state.parameters[index].access == .Write
+                    || (state.parameters[index].access == .Read
+                        && !snapshot(&state, state.parameters[index].value_type)));
+        },
+    }
+    match state.output.bindings[id].storage {
+        .Constant(reference) => {
+            var path: Vector<PlaceProjection> = [];
+            for field in reference.projection {
+                path.push(.Field(field));
+            }
+            places = .Aliases(
+                [
+                    {
+                        root: .Constant(reference.root),
+                        path: &&path,
+                    }
+                ]
+            );
+        },
+        .Runtime => {},
+    }
+
+    state.locals.push({
+        id: id,
+        scope: state.scopes.last(),
+        available: true,
+        child_handled: match state.output.bindings[id].origin {
+            .Child => false,
+            _ => true
+        },
+        places: &&places,
+        borrows: &&borrows,
+        holds: &&holds,
+        nulls: &&nulls,
+        null_places: &&null_places,
+        revision: 0,
+        exposed: exposed,
+    });
+}
+
+private const fn unavailable(span: Span) -> CompileError => {
+    code: .UseAfterTake,
+    span: span,
+    message: "binding is unavailable after Take",
+    ...
+};
+
+const fn local_fact(
+    state: AccessState,
+    id: usize,
+    allow_unavailable: bool,
+    span: Span
+) -> ValueFact throw CompileError {
+    let index = local_id_index(state, id);
+    assert(index < state.locals.length(), "an access selects an active binding");
+    if state.immediate && !allow_unavailable && !state.locals[index].available =>
+        throw unavailable(span);
+    let own = own_place(id);
+    let places = place_view(state.locals[index].places, own);
+    return {
+        has_place: true,
+        writable: match state.output.bindings[id].origin {
+            .Local(writable) => writable,
+            .Selection(.Write) => true,
+            .Parameter(parameter) => state.parameters[parameter].access == .Write,
+            .Child | .Constant | .Selection(_) => false,
+        },
+        places: Vector<PlaceOrigin>::from_slice(places),
+        borrows: match state.output.bindings[id].origin {
+            .Selection(.Write) => current_storage_borrows(state, places, []),
+            _ => state.locals[index].borrows,
+        },
+        holds: match state.output.bindings[id].origin {
+            .Selection(.Write) => current_storage_holds(state, places, []),
+            _ => state.locals[index].holds,
+        },
+        nulls: current_nulls(state, state.locals[index].null_places, state.locals[index].nulls),
+        null_places: current_null_places(state, state.locals[index].null_places),
+        ...
+    };
+}
+
+const fn protect_pending(&state: AccessState, value: ValueID, use: OperandUse, call: bool) {
+    protect_views(&state, value);
+    protect_references(&state, state.facts[value.index].holds, .Selected);
+    if call && state.facts[value.index].has_place && use != .Take {
+        protect_origins(&state, state.facts[value.index].places, .Consume);
+    }
+}
+
+const fn take(&state: AccessState, id: ValueID, operand: ValueID) -> ValueFact throw CompileError {
+    let span = state.output.expressions[id.index].span;
+    let fact = state.facts[operand.index];
+    match state.output.expressions[operand.index].kind {
+        .Local(binding) => {
+            if !source_owner(state, binding) =>
+                throw compile_error(span, "this binding cannot be used as a Take source");
+            let local = local_id_index(state, binding);
+            if state.immediate && !state.locals[local].available => throw unavailable(span);
+            for target in fact.places {
+                for protected in state.protections {
+                    let conflicts = if protected.mode == .Selected {
+                        origin_contains(target, protected.origin)
+                    } else {
+                        origins_overlap(target, protected.origin)
+                    };
+                    if state.admission && conflicts => throw CompileError {
+                        code: .BorrowConflict,
+                        span: span,
+                        message: "Take conflicts with a prepared operand or active borrow",
+                        ...
+                    };
+                }
+                for holder in state.locals {
+                    for reference in holder.borrows {
+                        if state.admission && origins_overlap(target, reference.source) =>
+                            throw with_borrow_holder(
+                                state,
+                                holder.id,
+                                {
+                                    code: .BorrowConflict,
+                                    span: span,
+                                    message: "Take conflicts with a live borrowed view",
+                                    ...
+                                }
+                            );
+                    }
+                    for reference in holder.holds {
+                        check_alias(&state, target, reference.source, .Ancestor, span)?;
+                    }
+                }
+            }
+            state.locals[local].available = false;
+            state.locals[local].borrows.clear();
+            state.locals[local].holds.clear();
+            state.locals[local].nulls.clear();
+            state.locals[local].revision = state.next_revision;
+            state.next_revision += 1;
+        },
+        _ => {
+            if state.admission && fact.has_place => throw CompileError {
+                code: .OwnerRequired,
+                span: span,
+                message: "Take requires a complete source owner or an owned temporary",
+                ...
+            };
+        },
+    }
+    return {
+        borrows: fact.borrows,
+        holds: fact.holds,
+        nulls: fact.nulls,
+        ...
+    };
+}
+
+const fn remember(&state: AccessState, id: ValueID, &&fact: ValueFact) {
+    if state.deliver {
+        for value in temporary_backings(fact) {
+            state.products.delivery.backings.push((id, value));
+        }
+    }
+    state.facts[id.index] = &&fact;
+}
+
+const fn retain(&state: AccessState, value: ValueID, use: OperandUse) -> ValueFact {
+    var fact = state.facts[value.index];
+    if use != .Place && snapshot(&state, state.output.expressions[value.index].value_type) {
+        fact.has_place = false;
+        fact.writable = false;
+        fact.places.clear();
+    } else if !fact.has_place {
+        fact.has_place = true;
+        fact.writable = false;
+        fact.places = [
+            {
+                root: .Temporary(value),
+                path: []
+            }
+        ];
+    }
+    for temporary in temporary_backings(fact) {
+        var found = false;
+        for retained in state.retained {
+            if retained.value.index == temporary.index => found = true;
+        }
+        if !found => state.retained.push({
+            value: temporary,
+            local_count: state.locals.length()
+        });
+    }
+    return fact;
+}

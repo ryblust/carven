@@ -1,0 +1,61 @@
+enum Code: i16 {
+    Initial = -7,
+    Next,
+}
+
+enum Scalar {
+    Code(Code),
+    Number(i32),
+    Other(i32),
+}
+
+enum Payload {
+    Initial(Scalar),
+    Values(Vector<i32>, String),
+    Other(Vector<i32>),
+    Empty,
+}
+
+struct Rejected {
+    value: Payload,
+}
+
+const frozen = Payload::Values([8, 9], "frozen");
+
+fn make(value: i32) -> Payload => .Values([value, value + 1], "live");
+
+fn copy(value: Payload) -> Payload => value;
+
+fn transfer(&&value: Payload, reject: bool) -> Payload throw Rejected {
+    if reject => throw Rejected { value: &&value };
+    return value;
+}
+
+fn refer(value: Payload) -> [i32] =>
+    match value {
+        .Values(values, _) | .Other(values) => values,
+        _ => [],
+    };
+
+enum TreeKind {
+    Leaf(i32),
+    Branch(Vector<Tree>),
+}
+
+struct Tree {
+    kind: TreeKind,
+}
+
+fn tree() -> Tree => { kind: .Branch([{ kind: .Leaf(20) }, { kind: .Leaf(22) }]) };
+
+fn total(value: Tree) -> i32 =>
+    match value.kind {
+        .Leaf(number) => number,
+        .Branch(children) => {
+            var sum = 0;
+            for child in children {
+                sum += total(child);
+            }
+            sum
+        },
+    };

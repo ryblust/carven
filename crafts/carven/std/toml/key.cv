@@ -1,15 +1,15 @@
 import .string using read_string;
 import .syntax using { error, spaces }
 import std::simd.scan using { one_of, byte_range, set_union, prefix_end }
-import std::toml using TOMLError;
+import std::toml using TOMLParseError;
 
 private const bare_key = set_union(
     set_union(byte_range(0x30, 0x39), byte_range(0x41, 0x5a)),
     set_union(byte_range(0x61, 0x7a), one_of([0x2d, 0x5f]))
 );
 
-const fn key_path(bytes: [u8], &offset: usize) -> Vector<String> throw TOMLError {
-    var path: Vector<String> = [];
+const fn read_key_path(bytes: [u8], &offset: usize, &path: Vector<String>) throw TOMLParseError {
+    path.clear();
     while {
         spaces(bytes, &offset);
         if offset == bytes.length() => throw error(.UnexpectedEnd, offset);
@@ -25,7 +25,7 @@ const fn key_path(bytes: [u8], &offset: usize) -> Vector<String> throw TOMLError
         path.push(&&key);
         if path.length() > 64 => throw error(.DepthLimit, offset);
         spaces(bytes, &offset);
-        if offset == bytes.length() || bytes[offset] != 0x2e => return path;
+        if offset == bytes.length() || bytes[offset] != 0x2e => return;
         offset += 1;
     }
 }

@@ -1,0 +1,111 @@
+import .model using Input;
+import .stack using { Machine, execution_context, push, restore_context, selected_region }
+import evaluation.value.storage using temporary_mark;
+import semantic.program.model using {
+    CheckedIfBranch,
+    CheckedOptionalRegion,
+    ControlID,
+    PreparationTarget
+}
+import semantic.type.canonical using BinaryOperation;
+import std::collections using Lookup;
+
+const fn stops(operation: BinaryOperation, left: bool) -> bool =>
+    (operation == .And && !left) || (operation == .Or && left);
+
+// Missing means that a continuation was queued. Found(.Absent) is a finished if.
+const fn advance_if(
+    &vm: Machine,
+    activation: usize,
+    id: ControlID,
+    index: usize,
+    arms: [CheckedIfBranch],
+    other: CheckedOptionalRegion,
+    result: Lookup<bool>,
+    const temporaries: bool
+) -> Lookup<CheckedOptionalRegion> {
+    match result {
+        .Found(value) => {
+            if value => return .Found(.Present(arms[index].body));
+            push(&vm, activation, .If(id, index + 1));
+        },
+        .Missing => {
+            if index == arms.length() => return .Found(other);
+            push(&vm, activation, .IfSelected(id, index));
+            const if temporaries {
+                push(&vm, activation, .TemporaryScope(temporary_mark(vm.state.result.memory)));
+            }
+            push(&vm, activation, .Expression(arms[index].condition, .Value));
+        },
+    }
+    return .Missing;
+}
+
+private const fn same_preparation_target(
+    left: PreparationTarget,
+    right: PreparationTarget
+) -> bool =>
+    match (left, right) {
+        (.Control(first), .Control(second)) => first.index == second.index,
+        (.For(first, a), .For(second, b)) => first.index == second.index && a == b,
+        _ => false,
+    };
+
+const fn begin_static_header(&machine: Machine, activation: usize, target: PreparationTarget) {
+    let context = execution_context(machine);
+    machine.state.stage = .Static;
+    machine.state.report_context = .None;
+    push(&machine, activation, .StaticHeader(target, context));
+}
+
+const fn end_static_header(&machine: Machine, activation: usize, target: PreparationTarget) {
+    var index = machine.tasks[machine.current].pending.length();
+    while index != 0 {
+        index -= 1;
+        if machine.tasks[machine.current].pending[index].activation != activation => continue;
+        let work = machine.tasks[machine.current].pending[index];
+        match work.kind {
+            .StaticHeader(selected, context) if same_preparation_target(selected, target) => {
+                restore_context(&machine, context);
+                machine.tasks[machine.current].pending.remove(index);
+                return;
+            },
+            _ => {},
+        }
+    }
+    assert(false, "a prepared header closes its original static input boundary");
+}
+
+const fn enter_control_region(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    control: ControlID,
+    selected: CheckedOptionalRegion,
+    captures: usize
+) {
+    if source.controls[control.index].needs_preparation {
+        end_static_header(&machine, activation, .Control(control));
+    }
+    match machine.tasks[machine.current].activations[activation].mode {
+        .Select(.Control(target)) if target.index == control.index => {
+            match machine.tasks[machine.current].activations[activation].owner {
+                .Preparation(id) => push(
+                    &machine,
+                    activation,
+                    .AwaitPreparationDecision(id, .Selected(selected, captures))
+                ),
+                _ => assert(false, "only a preparation activation yields a selected region"),
+            }
+            return;
+        },
+        _ => {},
+    }
+    selected_region(
+        source.program,
+        &machine,
+        activation,
+        source.controls[control.index].role,
+        selected
+    );
+}

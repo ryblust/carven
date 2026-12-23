@@ -1,0 +1,296 @@
+import .body using BodyEmitter;
+import .context using BodyView;
+import .display using display_prelude;
+import .entry using { append_program_entry, process_entry, test_signature }
+import .header using { render_signature, select_namespace, select_section, success_signature }
+import .native using { native_bridge, native_owner }
+import .output using {
+    PreparedSlots,
+    BodyOutput,
+    ModuleDependencies,
+    OptionalDeclarations,
+    finish_module
+}
+import .render using render_function;
+import .success using write_success_namespace;
+import backend.lowering.admit using source_view;
+import backend.lowering.body using TargetFunction;
+import backend.lowering.collection using collection_plan;
+import backend.lowering.delivery using BindingUses;
+import backend.lowering.prepare using { Preparation, prepare_body }
+import backend.product.artifact using {
+    EmissionKind,
+    ModuleBody,
+    execution_header,
+    module_artifact,
+}
+import backend.target.local using local_names;
+import backend.target.plan using { TargetPlanView, function_namespace, name_spelling, }
+import semantic.callable.contracts using { function_contract, function_source }
+import semantic.program.model using { CheckedProgramView, FunctionID }
+import semantic.program.product using CheckedProgram;
+import std::collections using Lookup;
+
+private const fn emit_test(
+    view: CheckedProgramView,
+    plan: TargetPlanView,
+    index: usize,
+    name: str,
+    &preparation: Preparation,
+    &emitter: BodyEmitter,
+    &output: BodyOutput
+) {
+    let result = plan.unit;
+    if view.tests[index].asynchronous => output.dependencies.runtime(execution_header);
+    test_signature(plan, name, view.tests[index].asynchronous, &output.text);
+    output.text.append(" {\n");
+    let source = view.tests[index].origin.source;
+    let names = local_names(
+        view,
+        source,
+        plan.fragment_contexts[source],
+        view.tests[index].body.bindings
+    );
+    let native_sites = prepare_body(
+        view,
+        view.tests[index].body,
+        plan.types,
+        plan.fragment_contexts[source],
+        &preparation
+    );
+    let uses = BindingUses::collect(
+        view,
+        view.tests[index].body,
+        plan.fragment_contexts[source],
+        native_sites
+    );
+    let context = BodyView {
+        call_scope: "",
+        binding_names: names,
+        uses: &&uses,
+        bindings: view.tests[index].body.bindings,
+        expressions: view.tests[index].body.expressions,
+        patterns: view.tests[index].body.patterns,
+        controls: view.tests[index].body.controls,
+        regions: view.tests[index].body.regions,
+        preparation: { preparation.requirements, preparation.arguments },
+        collection: if view.tests[index].asynchronous
+            || plan.fragment_contexts[view.tests[index].origin.source]
+        { .Ordinary } else {
+            collection_plan(view, source_view(view.tests[index].body))
+        },
+        result: result,
+        failures: [],
+        asynchronous: view.tests[index].asynchronous,
+        native_sites: native_sites,
+        source: view.tests[index].origin.source,
+        exit: .Test
+    };
+    emitter.emit(&output, context, view.tests[index].body);
+    output.text.append("}\n\n");
+}
+
+private const fn emit_function(
+    program: CheckedProgram,
+    plan: TargetPlanView,
+    index: usize,
+    &preparation: Preparation,
+    &emitter: BodyEmitter,
+    &output: BodyOutput,
+    &scope: str,
+    success: bool
+) {
+    let view = program.view();
+    let id = FunctionID { index: index };
+    let target: Lookup<TargetFunction> = if success { .Missing } else { TargetFunction::lower(
+            program,
+            plan,
+            id
+        ) };
+    match target {
+        .Found(completed) => {
+            let source = native_owner(view, id);
+            let target = completed.view(view.sources.slice(source, source + 1));
+            for function in completed.calls() {
+                output.dependencies.function(view, function);
+            }
+            select_section(&output.text, &scope, name_spelling(plan, target.namespace));
+            render_function(plan, target, &output.text);
+            return;
+        },
+        .Missing => {},
+    }
+    // Both source definitions and native bridges return a complete operation.
+    let signature = function_contract(view.callables, view.functions[index]);
+    if signature.asynchronous => output.dependencies.runtime(execution_header);
+    match view.functions[index].body {
+        .Reserved => assert(false, "reserved function bodies cannot reach target emission"),
+        .Provided(_) => {},
+        .Native(_) => {
+            select_namespace(&output.text, &scope, "");
+            output.text.append(native_bridge(view, plan, id));
+        },
+        .Source(body) => {
+            let source = function_source(
+                view.declarations,
+                view.callables,
+                view.functions[index]
+            ).source;
+            let names = local_names(view, source, plan.fragment_contexts[source], body.bindings);
+            let native_sites = prepare_body(
+                view,
+                body,
+                plan.types,
+                plan.fragment_contexts[source],
+                &preparation
+            );
+            let uses = BindingUses::collect(
+                view,
+                body,
+                plan.fragment_contexts[source],
+                native_sites
+            );
+            if success {
+                output.text.append("\nnamespace ");
+                write_success_namespace(plan, &output.text, id);
+                output.text.append(" {\n\n");
+                let signature_text = success_signature(
+                    view,
+                    plan,
+                    names,
+                    index,
+                    uses.observed(),
+                    signature.result
+                );
+                output.success_declarations.append("\nnamespace ");
+                write_success_namespace(plan, &output.success_declarations, id);
+                output.success_declarations.append(" {\n\n");
+                output.success_declarations.append(signature_text);
+                output.success_declarations.append(";\n\n}\n");
+                output.text.append(signature_text);
+            } else {
+                select_section(
+                    &output.text,
+                    &scope,
+                    name_spelling(plan, function_namespace(plan, id))
+                );
+                output.text.append(render_signature(view, plan, names, index, uses.observed()));
+            }
+            output.text.append(" {\n");
+            let context = BodyView {
+                call_scope: if success { "" } else { name_spelling(
+                        plan,
+                        function_namespace(plan, id)
+                    ) },
+                binding_names: names,
+                uses: &&uses,
+                bindings: body.bindings,
+                expressions: body.expressions,
+                patterns: body.patterns,
+                controls: body.controls,
+                regions: body.regions,
+                preparation: { preparation.requirements, preparation.arguments },
+                collection: if signature.asynchronous
+                    || plan.fragment_contexts[source]
+                { .Ordinary } else {
+                    collection_plan(view, source_view(body))
+                },
+                result: signature.result,
+                failures: if success { [] } else { signature.failures },
+                asynchronous: signature.asynchronous,
+                native_sites: native_sites,
+                source: source,
+                exit: .Function(signature.stops_test)
+            };
+            emitter.emit(&output, context, body);
+            output.text.append("}\n");
+            if success => output.text.append("\n}\n");
+        },
+    }
+}
+
+const fn emit_module(
+    program: CheckedProgram,
+    plan: TargetPlanView,
+    tests: [String],
+    source: usize,
+    functions: [usize],
+    kind: EmissionKind,
+    shared_metadata: bool,
+    separate_entry: bool
+) -> ModuleBody {
+    let view = program.view();
+    var writer = BodyEmitter::new(view, plan);
+    var output = BodyOutput {
+        dependencies: ModuleDependencies::for_source(
+            source,
+            plan.units,
+            plan.names.function_rank,
+            shared_metadata
+        ),
+        optional: OptionalDeclarations::new(),
+        slots: PreparedSlots::new(),
+        ...
+    };
+    var preparation: Preparation = {};
+    var scope: str = "";
+    for index in functions {
+        output.dependencies.defining(index);
+        match view.functions[index].body {
+            .Native(_) | .Source(_) => emit_function(
+                program,
+                plan,
+                index,
+                &preparation,
+                &writer,
+                &output,
+                &scope,
+                false
+            ),
+            .Reserved => assert(
+                false,
+                "selected module implementations are materialized before emission"
+            ),
+            .Provided(_) => {},
+        }
+    }
+    select_namespace(&output.text, &scope, "");
+    if kind == .Tests {
+        var opened = false;
+        for index in 0..view.tests.length() {
+            if view.tests[index].stage != .Runtime || view.tests[index].origin.source != source =>
+                continue;
+            if !opened {
+                output.text.append("\nnamespace carven::generated {\n\n");
+                opened = true;
+            }
+            emit_test(view, plan, index, tests[index], &preparation, &writer, &output);
+        }
+        if opened => output.text.append("\n}\n");
+    } else {
+        match view.entry {
+            .Present(entry) if native_owner(view, entry) == source && !separate_entry => {
+                output.text.append("\nnamespace carven::generated {\n\n");
+                append_program_entry(view, plan, &output);
+                output.text.append("\n}\n");
+                process_entry(&output.text);
+            },
+            _ => {},
+        }
+    }
+
+    output.emitting_success = true;
+    for index in 0..output.success_calls.length() {
+        let target = output.success_calls[index];
+        emit_function(program, plan, target.index, &preparation, &writer, &output, &scope, true);
+    }
+
+    var prelude = String {};
+    display_prelude(view, plan, output.displays, &output.dependencies, &prelude);
+    var artifact = finish_module(&&output, module_artifact(view, source, false));
+    if !prelude.is_empty() {
+        prelude.append(artifact.text);
+        artifact.text = &&prelude;
+    }
+    return artifact;
+}

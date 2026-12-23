@@ -3,6 +3,7 @@
 #include <carven/runtime/hosting/enumeration.hpp>
 #include <carven/runtime/hosting/object.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,13 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+
+namespace carven {
+
+template<auto Function>
+struct contract;
+
+} // namespace carven
 
 namespace carven::runtime {
 
@@ -163,6 +171,35 @@ inline auto native_elements_error(std::size_t count, std::size_t& remaining) noe
     return {};
 }
 
+// A top-level value gets its own size allowance while retaining cumulative work.
+class AggregateBudget final {
+public:
+    AggregateBudget(std::size_t& remaining, std::size_t limit, bool root) noexcept
+        : remaining(remaining),
+          total(remaining),
+          available(std::min(remaining, limit)),
+          root(root) {
+        if (root) {
+            remaining = available;
+        }
+    }
+
+    AggregateBudget(const AggregateBudget&) = delete;
+    auto operator=(const AggregateBudget&) -> AggregateBudget& = delete;
+
+    ~AggregateBudget() noexcept {
+        if (root) {
+            remaining = total - (available - remaining);
+        }
+    }
+
+private:
+    std::size_t& remaining;
+    std::size_t total;
+    std::size_t available;
+    bool root;
+};
+
 template<typename T>
 auto native_value_error(
     const T& value,
@@ -285,6 +322,7 @@ public:
         std::size_t byte_limit,
         std::size_t per_value_limit,
         std::size_t aggregate_limit,
+        std::size_t value_elements,
         std::size_t depth_limit,
         bool (*valid_text)(std::string_view) noexcept
     ) noexcept
@@ -296,6 +334,7 @@ public:
           byte_limit(byte_limit),
           per_value_limit(per_value_limit),
           aggregate_limit(aggregate_limit),
+          value_elements(value_elements),
           depth_limit(depth_limit),
           valid_text(valid_text) {}
 
@@ -344,6 +383,7 @@ public:
             (
                 [&]() noexcept {
                     if (error.empty()) {
+                        const auto value_budget = AggregateBudget(aggregate, value_elements, true);
                         error = native_value_error(
                             values,
                             bytes,
@@ -374,6 +414,7 @@ private:
     std::size_t byte_limit;
     std::size_t per_value_limit;
     std::size_t aggregate_limit;
+    std::size_t value_elements;
     std::size_t depth_limit;
     bool (*valid_text)(std::string_view) noexcept;
 };

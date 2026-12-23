@@ -1,0 +1,828 @@
+import compilation.analysis using { analyze_project, check_project, check_source, source_project }
+import compilation.report using CompilationFailure;
+import evaluation.execution.model using ExecutionStage;
+import evaluation.native.model using limited_input;
+import output.diagnostic using plain_text;
+import project.model using ModuleError;
+import project.prepare using prepare_sources;
+import semantic.program.model using AnalysisError;
+import source.text using SourceSnapshot;
+import tests.support.analysis using {
+    expect_program_issue,
+    expect_program_rejection,
+    expect_source_error,
+    source_diagnostic
+}
+import tests.support.execution using { execute_test, interpret }
+import std::utf using starts_with;
+
+private const active_helpers = r"""
+    import std::meta using { CaseInfo, active_case as inspect }
+
+    enum Envelope<T> {
+        Empty,
+        Value(T),
+        Pair(T, bool)
+    }
+
+    struct QueryFailure {
+        code: i32
+    }
+
+    const fn active<T>(value: T) -> CaseInfo => inspect(value);
+
+    const fn forward_active<U>(value: U) -> CaseInfo => active(value);
+
+    const fn active_name<V>(value: V) -> str => forward_active(value).name;
+
+    const fn static_active<T>(const value: T) -> CaseInfo => inspect(value);
+
+    const fn known_active<T>(value: Envelope<T>) -> CaseInfo => inspect(value);
+
+    private const fn produce<T>(&calls: i32, &&value: T, fail: bool) -> T throw QueryFailure {
+        calls += 1;
+        if fail => throw QueryFailure { code: 9 };
+        return value;
+    }
+
+    const fn with_effect<T>(
+        &calls: i32,
+        &&value: T,
+        fail: bool
+    ) -> CaseInfo throw QueryFailure => inspect(produce(&calls, &&value, fail)?);
+
+    const async fn finish<T>(&&value: T) -> i32 throw () => 42;
+
+    private const fn unused<T>(value: T) -> str => inspect(value).name;
+    """;
+
+private const fn active_sources(source: str) -> Vector<SourceSnapshot> =>
+    [
+        {
+            path: "src/main.cv",
+            bytes: Vector<u8>::from_slice(source.bytes),
+        },
+        {
+            path: "src/helper.cv",
+            bytes: Vector<u8>::from_slice(active_helpers.bytes),
+        },
+        {
+            path: "crafts/carven/std/meta.cv",
+            bytes: Vector<u8>::from_slice(
+                "export struct CaseInfo { name: str, index: usize, payload_count: usize }".bytes
+            ),
+        },
+    ];
+
+test "Numbers: enum value metadata uses source descriptors and Read observation" {
+    let standard = SourceSnapshot {
+        path: "crafts/carven/std/meta.cv",
+        bytes: Vector<u8>::from_slice(
+            ("export struct CaseInfo { name: str, index: usize, payload_count: usize }").bytes
+        )
+    };
+    let source = r"""
+        import std::meta using { CaseInfo as SelectedCase, active_case as inspect }
+        import std::async using Operation;
+        import helper using default_name;
+        struct CaseInfo { value: i32 }
+        enum Signal { Empty, Text(String), Pair(i32, bool) }
+        enum Digit: u8 { Zero, One, Two }
+        enum Cold { Hold(Operation<i32>) }
+        const fn meta(value: i32) -> i32 => value + 100;
+        const fn subject(&calls: i32) -> Signal { calls += 1; return .Pair(3, true); }
+        private const async fn cold() -> i32 throw () { println("unexpected"); return 7; }
+        const saved = inspect(Signal::Text("payload"));
+        const fn main() {
+            println(saved.name, saved.index, saved.payload_count);
+            var calls = 0;
+            let info: SelectedCase = inspect(subject(&calls));
+            println(info.name, info.index, info.payload_count, calls);
+            let owned = Cold::Hold(cold());
+            let first = inspect(owned);
+            let moved = &&owned;
+            let second = inspect(moved);
+            println(first.name, second.payload_count);
+            println(meta(1), default_name());
+            println(CaseInfo { value: 9 }.value);
+            let digit = inspect(Digit::Two);
+            println(digit.name, digit.index);
+        }
+        """;
+    try {
+        let project = prepare_sources(
+            [
+                SourceSnapshot {
+                    path: "main.cv",
+                    bytes: Vector<u8>::from_slice(source.bytes)
+                },
+                SourceSnapshot {
+                    path: "helper.cv",
+                    bytes: Vector<u8>::from_slice(
+                        ("import std::meta using active_case; private enum Hidden { Ready } const fn default_name() -> str => active_case(Hidden::Ready).name;").bytes
+                    )
+                },
+                standard,
+            ],
+            "main.cv"
+        )?;
+        let analysis = analyze_project(project, limited_input(1000000, .Empty), .Tests)?;
+        check(analysis.output.is_empty());
+        let program = (&&analysis).program;
+        let expected = "Text 1 1\nPair 2 2 1\nHold 1\n101 Ready\n9\nTwo 2\n";
+        check(execute_test(program, .Static, 20000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 20000)?.output.text(.Standard) == expected);
+        assert(
+            check_source(
+                "fn meta(value: i32) -> i32 => value; fn main() { println(meta(2)); }".bytes,
+                limited_input(1000000, .Empty)
+            )?.is_empty(),
+            "this test helper expects no static output"
+        );
+        assert(
+            check_source(
+                "fn main() { let meta = 7; println(meta); }".bytes,
+                limited_input(1000000, .Empty)
+            )?.is_empty(),
+            "this test helper expects no static output"
+        );
+        assert(
+            check_source(
+                "fn active_case(value: i32) -> i32 => value; fn main() { println(active_case(2)); }".bytes,
+                limited_input(1000000, .Empty)
+            )?.is_empty(),
+            "ordinary functions retain their source name"
+        );
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+
+        AnalysisError(error) => fail(error.error.message),
+    }
+    for (invalid, diagnostic) in [
+        (
+            "enum E { A } fn main() { var value: E = .A; active_case(&value); }",
+            "active_case(value) requires Read access"
+        ),
+        (
+            "enum E { A } fn main() { let value: E = .A; active_case(&&value); }",
+            "active_case(value) requires Read access"
+        ),
+        ("fn main() { active_case(1); }", "active_case(value) requires an enum"),
+        ("fn main() { active_case(); }", "active_case(value) requires one enum value"),
+        (
+            "enum E { A } fn main() { active_case<E>(E::A); }",
+            "this operation does not accept type arguments"
+        ),
+        (
+            "import std::meta using meta; enum E { A } fn main() { meta(E::A); }",
+            "meta<T> requires one type argument and at most two static indices"
+        ),
+        (
+            "fn inspect<T>(value: T) { active_case(value); } fn main() { inspect(1); }",
+            "active_case(value) requires"
+        ),
+    ] {
+        try {
+            let source = f"import std::meta using active_case; {invalid}";
+            check_project(
+                prepare_sources(
+                    [
+                        SourceSnapshot {
+                            path: "src/main.cv",
+                            bytes: Vector<u8>::from_slice(source.bytes)
+                        },
+                        standard
+                    ],
+                    "src/main.cv"
+                )?,
+                limited_input(1000000, .Empty)
+            )?;
+            fail("invalid project was accepted");
+        } catch {
+            ModuleError(error) => fail(error.message),
+            CompilationFailure(failure) => {
+                check(failure.output.is_empty());
+                require(failure.issues.length() == 1);
+                let error = source_diagnostic(failure);
+                check(error.path.as_str() == "src/main.cv");
+                check(starts_with(error.message, diagnostic));
+            },
+        }
+    }
+}
+
+test "Numbers: generic active metadata preserves stages effects and payload owners" {
+    let source = r"""
+        import helper using {
+            Envelope,
+            QueryFailure,
+            active_name,
+            finish,
+            forward_active,
+            known_active,
+            static_active,
+            with_effect
+        }
+        import std::async using Operation;
+
+        enum Digit: u8 {
+            Zero,
+            One,
+            Two
+        }
+
+        enum Signal {
+            Empty,
+            Text(String),
+            Pair(i32, bool)
+        }
+
+        enum Cold {
+            Hold(Operation<i32>)
+        }
+
+        private const async fn cold() -> i32 throw () {
+            println("unexpected payload activation");
+            return 7;
+        }
+
+        const saved = forward_active(Digit::Two);
+        const saved_name = active_name(Signal::Text("frozen"));
+        const first_static = static_active(Digit::One);
+        const second_static = static_active(Digit::Two);
+
+        const async fn main() throw QueryFailure {
+            println(saved.name, saved.index, saved.payload_count, saved_name);
+            println(first_static.name, first_static.index, second_static.name, second_static.index);
+            let first = forward_active(Signal::Empty);
+            let second = forward_active(Signal::Pair(7, true));
+            println(first.name, second.name, second.payload_count);
+            let integer = known_active(Envelope<i32>::Value(7));
+            let text = known_active(Envelope<String>::Pair("kept", true));
+            let opaque = forward_active(Envelope<bool>::Pair(true, false));
+            println(integer.name, text.name, text.payload_count, opaque.name);
+
+            var calls = 0;
+            let successful = with_effect(&calls, Signal::Pair(3, true), false)?;
+            println(successful.name, successful.index, successful.payload_count, calls);
+            try {
+                with_effect(&calls, Signal::Text("discarded"), true)?;
+            } catch {
+                QueryFailure(error) => println(error.code, calls),
+            }
+            let retained_name = with_effect(&calls, Envelope<String>::Value("temporary"), false)?.name;
+            println(retained_name, calls);
+
+            let owner = Cold::Hold(cold());
+            let selected = forward_active(owner);
+            let name = active_name(owner);
+            let moved = &&owner;
+            println(selected.name, selected.index, selected.payload_count, name);
+            println(await finish(&&moved));
+        }
+        """;
+    try {
+        let project = prepare_sources(active_sources(source), "src/main.cv")?;
+        let analysis = analyze_project(project, limited_input(1000000, .Empty), .Tests)?;
+        check(analysis.output.is_empty());
+        let expected = "Two 2 0 Text\nOne 1 Two 2\nEmpty Pair 2\nValue Pair 2 Pair\nPair 2 2 1\n9 2\nValue 3\nHold 0 1 Hold\n42\n";
+        check(execute_test(analysis.program, .Static, 100000)?.output.text(.Standard) == expected);
+        check(
+            execute_test(analysis.program, .Interpreted, 100000)?.output.text(.Standard) == expected
+        );
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Numbers: generic active metadata validates every concrete enum argument" {
+    for source in [
+        "import helper using forward_active; enum E { Ready } fn main() { forward_active(E::Ready); forward_active(7); }",
+        "import helper using forward_active; enum E { Ready } fn main() { forward_active(7); forward_active(E::Ready); }",
+        "import helper using forward_active; struct Record { value: i32 } fn main() { forward_active(Record { value: 7 }); }",
+        "import helper using forward_active; class Hidden {} fn invalid(value: Hidden) { forward_active(value); } fn main() {}",
+        "import helper using static_active; fn main() { static_active(7); }",
+    ] {
+        try {
+            check_project(
+                prepare_sources(active_sources(source), "src/main.cv")?,
+                limited_input(1000000, .Empty)
+            )?;
+            fail(f"invalid generic active metadata was accepted: {source}");
+        } catch {
+            ModuleError(error) => fail(error.message),
+            CompilationFailure(failure) => check(
+                starts_with(source_diagnostic(failure).message, "active_case(value) requires")
+            ),
+        }
+    }
+}
+
+test "Numbers: invalid float casts fail at execution, including static execution" {
+    for expression in [
+        "256.0 as u8",
+        "-129.0 as i8",
+        "-1.0f32 as u32",
+        "9223372036854775808.0 as i64",
+        "18446744073709551616.0 as u64",
+        "(0.0 / 0.0) as i32",
+        "(1.0f32 / 0.0f32) as isize",
+    ] {
+        let source = f"const bad = {expression}; fn main() {{}}";
+        try {
+            check_source(source.bytes, limited_input(10000, .Empty))?;
+            fail("expected a range diagnostic during static execution");
+        } catch {
+            CompilationFailure(failure) => check(
+                source_diagnostic(
+                    failure
+                ).message == "floating-point value is outside the integer range"
+            ),
+        }
+    }
+}
+
+test "Numbers: a contextual integer stays exact and a bound value stays typed" {
+    expect_program_issue(.TypeMismatch, "fn main() { let n: f32 = ", "16777217", "; }");
+    expect_program_issue(.TypeMismatch, "fn main() { let n: f32 = ", "-0x1000001", "; }");
+    expect_program_issue(.TypeMismatch, "fn main() { let n: f64 = ", "9007199254740993", "; }");
+    expect_program_issue(.TypeMismatch, "fn main() { let n: f64 = ", "2i32", "; }");
+    expect_program_issue(.TypeMismatch, "fn main() { let n = 2; let f: f64 = ", "n", "; }");
+    expect_program_issue(.TypeMismatch, "const n = 2; fn main() { let f: f64 = ", "n", "; }");
+}
+
+test "Numbers: f64 parsing arithmetic and finite queries share execution semantics" {
+    let source = r"""
+        import std::core using NumberParseError;
+        const negative_zero = f64::parse("-0")?;
+        const nan = f64::parse("nan")?;
+        private const fn stamp() -> i32 { println("instance"); return 0; }
+        const fn finite(const value: f64) -> bool {
+            const marker = stamp();
+            return value.is_finite();
+        }
+        const fn reciprocal(const value: f64) -> f64 => 1 / value;
+        const fn main() throw NumberParseError {
+            let first = f64::parse("1.5")?;
+            let sum = first + 2;
+            let infinity = 1 / negative_zero;
+            println(first, sum, -first, finite(nan), infinity.is_finite());
+            println(f"{negative_zero}", nan != nan);
+            let precision = 2;
+            println(f"{sum:.{precision}f}/{negative_zero:+08.2F}");
+            println(reciprocal(0), reciprocal(negative_zero), finite(nan));
+            try { f64::parse("1x")?; }
+            catch { NumberParseError(.Invalid) => println("invalid"), }
+        }
+        """;
+    try {
+        let core = SourceSnapshot {
+            path: "crafts/carven/std/core.cv",
+            bytes: Vector<u8>::from_slice("export enum NumberParseError { Invalid }".bytes),
+        };
+        let project = prepare_sources(
+            [
+                {
+                    path: "src/main.cv",
+                    bytes: Vector<u8>::from_slice(source.bytes),
+                },
+                core,
+            ],
+            "src/main.cv"
+        )?;
+        let analysis = analyze_project(project, limited_input(1000000, .Empty), .Tests)?;
+        check(analysis.output.text(.Standard) == "instance\n");
+        let expected = "1.5 3.5 -1.5 false false\n-0 true\n3.50/-0000.00\ninf -inf false\ninvalid\n";
+        check(execute_test(analysis.program, .Static, 10000)?.output.text(.Standard) == expected);
+        check(
+            execute_test(analysis.program, .Interpreted, 10000)?.output.text(.Standard) == expected
+        );
+
+        expect_program_issue(.TypeMismatch, "fn main() { let value: u32 = ", "2.2", "; }");
+        for cast in ["2.2 as bool", "2.2 as f32"] {
+            expect_program_issue(.TypeMismatch, "fn main() { let value = ", cast, "; }");
+        }
+        expect_source_error(
+            r#"fn main() { let value = 1 as f64; println(f"{value:x}"); }"#,
+            "floating format specification"
+        );
+    } catch {
+        ModuleError(error) => fail(error.message),
+        AnalysisError(error) => fail(error.error.message),
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Numbers: integer parsing shares complete decimal input and ordinary nominal failures" {
+    let core = SourceSnapshot {
+        path: "crafts/carven/std/core.cv",
+        bytes: Vector<u8>::from_slice("export enum NumberParseError { Other, Invalid }".bytes)
+    };
+    let source = r"""
+        import std::core using { NumberParseError as ParseError, i32 as Count }
+        import helper using parsed_count;
+        enum NumberParseError { Local }
+        enum InputError { Missing }
+        const parsed = u16::parse("42")?;
+        const fn observe(&calls: i32, text: str) -> str { calls += 1; return text; }
+        const fn input(ok: bool) -> str throw InputError {
+            if ok { return "9"; }
+            throw .Missing;
+        }
+        const fn number(ok: bool) -> u8 throw InputError + ParseError => u8::parse(input(ok)?)?;
+        const fn main() throw ParseError + InputError {
+            println(i8::parse("-128")?, i16::parse("-32768")?,
+                i32::parse("-2147483648")?, i64::parse("-9223372036854775808")?);
+            println(u8::parse("255")?, u16::parse("65535")?,
+                u32::parse("4294967295")?, u64::parse("18446744073709551615")?,
+                usize::parse("123")?);
+            let bytes: [u8; 4] = [120, 49, 50, 51];
+            let view = str::from_utf8_unchecked(bytes.slice(1, 4));
+            println(parsed, parsed_count("0012"), i8::parse("-0")?, u16::parse(view)?);
+
+            var calls = 0;
+            var text = "123" as String;
+            let independent = Count::parse(observe(&calls, text))?;
+            text.append(" changed");
+            println(independent, calls, NumberParseError::Local == .Local && parsed_count("bad") == 0);
+            var invalid = 0;
+            for text in ["", "-", "+1", " 1", "1 ", "0x1", "1u8", "1_0", "1\0", "128", "-129"] {
+                try { i8::parse(observe(&calls, text))?; }
+                catch { ParseError(error) => { if error == .Invalid { invalid += 1; } }, }
+            }
+            for text in ["-0", "256"] {
+                try { u8::parse(text)?; }
+                catch { ParseError(error) => { if error == .Invalid { invalid += 1; } }, }
+            }
+            try { u64::parse("18446744073709551616")?; }
+            catch { ParseError(error) => { if error == .Invalid { invalid += 1; } }, }
+            println(invalid, calls, number(true)?);
+            try { number(false)?; }
+            catch { InputError(error) => println(error == .Missing), }
+        }
+        """;
+    try {
+        let analysis = analyze_project(
+            prepare_sources(
+                [
+                    SourceSnapshot {
+                        path: "src/main.cv",
+                        bytes: Vector<u8>::from_slice(source.bytes)
+                    },
+                    SourceSnapshot {
+                        path: "src/helper.cv",
+                        bytes: Vector<u8>::from_slice(
+                            r"""
+                    private const fn parse_count(text: str) -> usize => usize::parse(text)?;
+                    const fn parsed_count(text: str) -> usize => try {
+                        parse_count(text)?
+                    } catch { _ => 0 };
+                    """.bytes
+                        )
+                    },
+                    core,
+                ],
+                "src/main.cv"
+            )?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        check(analysis.output.is_empty());
+        let expected = "-128 -32768 -2147483648 -9223372036854775808\n255 65535 4294967295 18446744073709551615 123\n42 12 0 123\n123 1 true\n14 12 9\ntrue\n";
+        check(execute_test(analysis.program, .Static, 20000)?.output.text(.Standard) == expected);
+        check(
+            execute_test(analysis.program, .Interpreted, 20000)?.output.text(.Standard) == expected
+        );
+        let ordinary = analyze_project(
+            prepare_sources(
+                [
+                    SourceSnapshot {
+                        path: "src/main.cv",
+                        bytes: Vector<u8>::from_slice(
+                            r"""
+                import owner using i32 as Imported;
+                import other using *;
+                class i32 { const fn parse(text: str) -> i64 => 7; }
+                enum Envelope { parse(str) }
+                const fn main() {
+                    let item: Envelope = .parse("x");
+                    println(i32::parse("local"), Imported::parse("imported"), usize::parse("wildcard"));
+                    match item { .parse(text) => println(text), }
+                }
+                """.bytes
+                        )
+                    },
+                    SourceSnapshot {
+                        path: "src/owner.cv",
+                        bytes: Vector<u8>::from_slice(
+                            ("export class i32 { const fn parse(text: str) -> i64 => 8; }").bytes
+                        )
+                    },
+                    SourceSnapshot {
+                        path: "src/other.cv",
+                        bytes: Vector<u8>::from_slice(
+                            ("export class usize { const fn parse(text: str) -> i64 => 9; }").bytes
+                        )
+                    },
+                ],
+                "src/main.cv"
+            )?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        check(
+            execute_test(ordinary.program, .Static, 20000)?.output.text(.Standard) == "7 8 9\nx\n"
+        );
+        check(
+            execute_test(ordinary.program, .Interpreted, 20000)?.output.text(.Standard)
+            == "7 8 9\nx\n"
+        );
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+    for invalid in [
+        "fn main() { i32::parse(1)?; }",
+        "fn invalid() -> NumberParseError => .Invalid; fn main() {}",
+        r#"fn main() throw NumberParseError { i32::parse("1")?; }"#,
+        r#"fn main() { try { f64::parse("x")?; } catch { NumberParseError(_) => {}, } }"#,
+        r#"fn main() { let n = i32::parse("1")?; println(n, NumberParseError::Invalid); }"#,
+        "fn main() { var text = \"1\"; i32::parse(&text)?; }",
+        "fn main() { i32::parse(\"1\"); }",
+        "fn main() { let value: i32 = .parse(\"7\")?; }",
+        "enum NumberParseError { Invalid } fn named(text: str) -> i32 throw NumberParseError => i32::parse(text)?; fn main() {}",
+        "const value = u8::parse(\"256\")?; fn main() {}",
+    ] {
+        try {
+            check_project(
+                prepare_sources(
+                    [
+                        SourceSnapshot {
+                            path: "src/main.cv",
+                            bytes: Vector<u8>::from_slice(invalid.bytes)
+                        },
+                        core
+                    ],
+                    "src/main.cv"
+                )?,
+                limited_input(1000000, .Empty)
+            )?;
+            fail("invalid project was accepted");
+        } catch {
+            ModuleError(error) => check(error.path.as_str() == "src/main.cv"),
+            CompilationFailure(failure) => {
+                check(failure.output.is_empty());
+                require(failure.issues.length() == 1);
+                let error = source_diagnostic(failure);
+                check(error.path.as_str() == "src/main.cv");
+            },
+        }
+    }
+}
+
+test "Numbers: SIMD operations use the receiver's lane type and width" {
+    let source = r"""
+        import std::simd using { mask16, u8x16, u8x32 }
+        enum ControlFailure { Missing }
+        const fn lanes() -> [u8; 16] => const for i in 0u8..16 => i;
+        const fn reverse() -> [u8; 16] => const for i in 0u8..16 => 15 - i;
+        const fn shift() -> usize { print("control"); return 4; }
+        const sixteen = u8x16::from_array(lanes());
+        const fn choice(&calls: i32, value: u8) -> u8x16 {
+            calls = calls * 10 + value as i32;
+            return u8x16::splat(value);
+        }
+        const fn vector_or_fail(ok: bool) -> u8x16 throw ControlFailure {
+            if ok { return u8x16::splat(2); }
+            throw .Missing;
+        }
+        const fn main() {
+            let zeroes: u8x16 = {};
+            println(zeroes.sum(), sixteen.swizzle(reverse()).lane(0));
+            let table32 = u8x32::splat(8).with_lane(31, 31);
+            let indexes16 = u8x16::splat(15).with_lane(1, 16);
+            let indexes32 = u8x32::splat(15).with_lane(1, 16);
+            let narrow = sixteen.lookup(indexes16);
+            let wide = sixteen.lookup(indexes32);
+            println(narrow.lane(0), wide.lane(1), table32.lookup(u8x16::splat(31)).lane(0),
+                table32.lookup(u8x32::splat(16)).lane(0));
+            println(narrow.to_array().length(), wide.to_array().length());
+            let tail = ~mask16::prefix(15);
+            println(tail.bits(), tail.count(), tail.any(), tail.all(), tail.first_or(91));
+            println(mask16::from_bits(0xffff).all(), mask16::prefix(0).first_or(91));
+            let joined = u8x16::splat(1).extract(u8x16::splat(2), 15);
+            let joined32 = u8x32::splat(3).extract(u8x32::splat(4), 31);
+            println(joined.lane(0), joined.lane(1), joined32.lane(0), joined32.lane(1));
+            let shifted = u8x16::splat(1).shift_left(shift()).shift_right(3);
+            println(shifted.sum());
+            let input = [5u8, 6, 7];
+            let partial = u8x16::load_partial(input, 2, 9);
+            println(partial.lane(0), partial.lane(1), u8x16::load_partial(input, 3, 4).sum());
+            println(u8x16::load(sixteen.to_array(), 0).sum(),
+                u8x32::load(table32.to_array(), 0).sum());
+            let scalar = 3u8;
+            var broadcast = scalar + u8x16::splat(2);
+            broadcast += 1;
+            println(broadcast.sum(), (u8x16::splat(2) + 3).sum(),
+                (3 < u8x16::splat(4)).all());
+            var calls = 0;
+            let selected = mask16::prefix(1).select(choice(&calls, 1), choice(&calls, 2));
+            println(calls, selected.lane(0), selected.lane(1));
+            let flag = false;
+            let via_if = 1u8 + if flag { u8x16::splat(4) } else { u8x16::splat(2) };
+            let via_group = 1u8 + (if flag { fail("unselected"); } else { u8x16::splat(2) });
+            let via_match = 1u8 + match flag {
+                true => u8x16::splat(4),
+                false => u8x16::splat(2),
+            };
+            let via_try = 1u8 + try { vector_or_fail(flag)? } catch {
+                ControlFailure(_) => u8x16::splat(2),
+            };
+            let inverted = 1u8 + ~(if flag { u8x16::splat(254) } else { u8x16::splat(253) });
+            println(via_if.sum(), via_group.sum(), via_match.sum(), via_try.sum(), inverted.sum(),
+                1u8 + if flag { 3 } else { 2 },
+                (u8x16::splat(2) + if flag { 3 } else { 1 }).sum());
+        }
+        """;
+    try {
+        let analysis = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        check(analysis.output.text(.Standard) == "control");
+        let program = (&&analysis).program;
+        let expected = "0 15\n15 0 31 8\n16 32\n32768 1 true false 15\ntrue 91\n1 2 3 4\n32\n7 9 64\n120 279\n96 80 true\n12 1 2\n48 48 48 48 48 3 48\n";
+        check(execute_test(program, .Static, 30000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 30000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+    for invalid in [
+        "import std::simd using u8x16; fn unused(value: u8x16) -> u8x16 => value.shift_left(8); fn main() {}",
+        "import std::simd using u8x16; fn unused(value: u8x16) -> u8x16 => value.extract(value, 17); fn main() {}",
+        "import std::simd using u8x16; fn unused(value: u8x16) -> u8x16 => value.swizzle([16u8; 16]); fn main() {}",
+        "import std::simd using u8x16; fn unused(value: u8x16, count: usize) -> u8x16 => value.shift_left(count); fn main() {}",
+        "import std::simd using { u8x16, u8x32 } fn main() { let value = u8x16::splat(1) + u8x32::splat(1); }",
+        "import std::simd using u8x16; fn main() { let value = 1u16 + u8x16::splat(1); }",
+        "import std::simd using u8x16; fn main() { let value = u8x16::splat(1).lookup(1u8); }",
+        "import std::simd using f32x4; fn main() { f32x4::splat(1.0).sum(); }",
+        "import std::simd using f32x4; fn main() { let value = ~f32x4::splat(1.0); }",
+        "import std::simd using { f32x4, f32x8 } fn main() { let value = f32x8::splat(1.0) + f32x4::splat(2.0); }",
+        "import std::simd using { f32x8, mask4 } fn main() { mask4::prefix(1).select(f32x8::splat(1.0), f32x8::splat(2.0)); }",
+        "import std::simd using { f32x4, u8x16 } fn main() { u8x16::splat(1).lookup(f32x4::splat(1.0)); }",
+        "import std::simd using u8x16; fn main() { let value: u8 = if true { u8x16::splat(1) } else { u8x16::splat(2) }; }",
+    ] {
+        expect_program_rejection(invalid);
+    }
+}
+
+test "Numbers: numeric enum profiles preserve implicit values through casts and static roots" {
+    let source = r"""
+        enum Default { Zero, One }
+        enum Byte: u8 { Zero, One, Two }
+        enum Word: u16 { Zero, One }
+        const selected: Byte = .Two;
+        const initial = Word {};
+        const fn number(const value: Byte) -> u8 => value as u8;
+        const saved = number(.One);
+        const fn main() {
+            let word: Word = .One;
+            println(saved, number(.Two), selected as u64, word as u16,
+                Default::One as i32, initial as u16);
+            println(match selected { .Zero => 0, .One => 1, .Two => 2 });
+        }
+        """;
+    try {
+        let analysis = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        check(analysis.output.is_empty());
+        const for stage in [ExecutionStage::Static, .Interpreted] {
+            check(
+                execute_test(analysis.program, stage, 10000)?.output.text(.Standard)
+                == "1 2 2 1 1 0\n2\n"
+            );
+        }
+    } catch {
+        CompilationFailure(failure) => {
+            for issue in failure.issues {
+                match issue {
+                    .Source(error) | .Interrupted(error, _) | .Unavailable(error, _) => fail(
+                        error.message
+                    ),
+                    .Diagnostic(message) => fail(plain_text(message)),
+                    .Report(report) => match report.message {
+                        .Present(message) => fail(message),
+                        .Absent => fail(report.condition),
+                    },
+                }
+            }
+            fail("numeric enum formation failed");
+        },
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Numbers: numeric enum profiles reject invalid representations and payload casts" {
+    var overflowing: String = "enum Small: u8 {";
+    for index in 0..256 {
+        overflowing.append_format(f"C{index},");
+    }
+    var boundary = overflowing;
+    boundary.append("} fn main() { println(Small::C255 as u16); }");
+    try {
+        check(
+            interpret(boundary.bytes, [], limited_input(10000, .Empty))?.text(.Standard) == "255\n"
+        );
+    } catch {
+        CompilationFailure(failure) => {
+            for issue in failure.issues {
+                match issue {
+                    .Source(error) | .Interrupted(error, _) | .Unavailable(error, _) => fail(
+                        error.message
+                    ),
+                    .Diagnostic(message) => fail(plain_text(message)),
+                    .Report(report) => match report.message {
+                        .Present(message) => fail(message),
+                        .Absent => fail(report.condition),
+                    },
+                }
+            }
+            fail("the largest implicit u8 enum case must be representable");
+        },
+    }
+    overflowing.append("C256,} fn main() {}");
+    for source in [
+        "enum Invalid: f64 { Value } fn main() {}",
+        "enum Invalid<T>: u8 { Value } fn main() {}",
+        "enum Invalid: u8 { Value(i32) } fn main() {}",
+        "enum Value { Item(i32) } fn main() { let value = Value::Item(1); let number = value as i32; }",
+        "class Required { number: i32 } enum Value { Item(Required), Empty } struct Container { value: Value } fn main() { let value = Container { ... }; }",
+        "enum Value: u8 { Item } fn main() { let value = 0u8 as Value; }",
+        overflowing,
+    ] {
+        let rejected = try {
+            check_source(source.bytes, limited_input(1000000, .Empty))?;
+            false
+        } catch {
+            CompilationFailure(_) => true,
+        };
+        check(rejected);
+    }
+}
+
+test "Numbers: scalar construction needs only the declared standard error" {
+    let source = r"""
+        import std::utf using UnicodeScalarError as ScalarError;
+        private const fn once(&calls: usize, value: u32) -> u32 {
+            calls += 1;
+            return value;
+        }
+        const fn main() {
+            var calls = 0usize;
+            for value in [0xd7ffu32, 0xd800, 0xdfff, 0xe000, 0x10ffff, 0x110000] {
+                try {
+                    let result = char::from_u32(once(&calls, value))?;
+                    println("ok", result as u32);
+                } catch {
+                    ScalarError(error) => println("error", error.value),
+                }
+            }
+            println(calls);
+        }
+        """;
+    try {
+        let project = prepare_sources(
+            [
+                {
+                    path: "main.cv",
+                    bytes: Vector<u8>::from_slice(source.bytes)
+                },
+                {
+                    path: "crafts/carven/std/utf.cv",
+                    bytes: Vector<u8>::from_slice(
+                        "export struct UnicodeScalarError { value: u32 }".bytes
+                    )
+                }
+            ],
+            "main.cv"
+        )?;
+        let analysis = analyze_project(project, limited_input(1000000, .Empty), .Tests)?;
+        let expected = "ok 55295\nerror 55296\nerror 57343\nok 57344\nok 1114111\nerror 1114112\n6\n";
+        const for stage in [ExecutionStage::Static, .Interpreted] {
+            check(execute_test(analysis.program, stage, 10000)?.output.text(.Standard) == expected);
+        }
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}

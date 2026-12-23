@@ -1,8 +1,8 @@
 #pragma once
 
 #include <carven/runtime/collection/slice.hpp>
-#include <carven/runtime/text/string.hpp>
-#include <carven/runtime/text/utf8.hpp>
+#include <carven/runtime/text/scalar.hpp>
+#include <carven/runtime/text/value.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -63,9 +63,7 @@ private:
 };
 
 inline auto text_bytes(std::string_view text) noexcept -> Slice<std::uint8_t> {
-    return Slice<std::uint8_t>(
-        std::span(reinterpret_cast<const std::uint8_t*>(text.data()), text.size())
-    );
+    return Slice<std::uint8_t>(reinterpret_cast<const std::uint8_t*>(text.data()), text.size());
 }
 
 // The borrowed range must contain valid UTF-8.

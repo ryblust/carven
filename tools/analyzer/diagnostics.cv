@@ -1,0 +1,217 @@
+import .extents using extent_witness;
+import project.model using { Compilation, ParsedModule }
+import semantic.observation.extent_evidence using { ExtentInputs, ExtentReader, ExtentWitness }
+import semantic.product.codec.binary using Writer;
+import source.text using { SourceSnapshot, Span }
+import std::collections using { ByteDigest, Lookup }
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::simd.bytes using equal_bytes;
+
+struct DiagnosticQuery {
+    path: String,
+    root: String,
+    sdk: String,
+    configuration: String,
+    work: u64,
+    input_bytes: u64,
+}
+
+const fn diagnostic_query(request: JSONValue) -> DiagnosticQuery throw JSONValueError => {
+    path: request.get_string("path")?,
+    root: request.get_string("root")?,
+    sdk: request.get_string("sdk")?,
+    configuration: if request.has("configuration")? { request.get(
+            "configuration"
+        )?.to_json()? } else { "" },
+    work: request.get_u64("work")?,
+    input_bytes: request.get_u64("input_bytes")?,
+};
+
+// The compiler receives borrowed source inputs and a seeded digest. It never
+// parses an analyzer request or retains a workspace or diagnostics cache.
+const fn extent_inputs(query: DiagnosticQuery, project: Compilation) -> ExtentInputs {
+    var header = Writer::new();
+    header.text(query.path);
+    header.text(query.root);
+    header.text(query.sdk);
+    header.text(query.configuration);
+    header.integer(query.work);
+    header.integer(query.input_bytes);
+    header.text(project.entry);
+    header.count(project.modules.length());
+    var prefix = ByteDigest::new();
+    prefix.update(header.view());
+    return {
+        prefix: prefix,
+        modules: project.modules,
+        edges: project.dependencies
+    };
+}
+
+private const fn same_query(left: DiagnosticQuery, right: DiagnosticQuery) -> bool =>
+    left.path == right.path
+    && left.work == right.work
+    && left.input_bytes == right.input_bytes
+    && left.root == right.root
+    && left.sdk == right.sdk
+    && left.configuration == right.configuration;
+
+private struct ModuleInput {
+    name: String,
+    source: SourceSnapshot,
+    explicit_root: bool,
+    test_owned: bool,
+}
+
+private struct Entry {
+    query: DiagnosticQuery,
+    entry: String,
+    modules: Vector<ModuleInput>,
+    payload: String,
+    extents: String,
+    charge: usize,
+    successful: bool,
+}
+
+private const fn same_module(old: ModuleInput, current: ParsedModule) -> bool =>
+    old.name == current.name
+    && old.source.path == current.source.path
+    && old.explicit_root == current.explicit_root
+    && old.test_owned == current.test_owned;
+
+private const fn same_inputs(saved: Entry, project: Compilation) -> bool {
+    if saved.entry != project.entry || saved.modules.length() != project.modules.length() =>
+        return false;
+    for index in 0..saved.modules.length() {
+        let old = addressof(saved.modules[index]);
+        let current = addressof(project.modules[index]);
+        if !same_module(*old, *current) || !equal_bytes(old->source.bytes, current->source.bytes) =>
+            return false;
+    }
+    return true;
+}
+
+// Each entry witnesses exactly the ordered modules passed to analyze_observing.
+// Discovery runs first on every request, including unsuccessful path lookups.
+// The bounded, provider-free analysis has no external execution inputs.
+class DiagnosticCache {
+    entries: Vector<Entry>,
+    retained: usize,
+
+    const fn new() -> DiagnosticCache => { ... };
+
+    const fn extent_reader(
+        self,
+        request: JSONValue,
+        query: DiagnosticQuery,
+        project: Compilation,
+        inserted: Span
+    ) -> Lookup<ExtentReader> throw JSONValueError {
+        var candidates: Vector<ExtentWitness> = [];
+        if request.has("array_extents")? {
+            let packet = try {
+                extent_witness(request.get_str("array_extents")?, query.work)
+            } catch {
+                JSONValueError(_) => .Missing
+            };
+            match packet {
+                .Found(value) => candidates.push(value),
+                .Missing => {},
+            }
+        } else {
+            var end = self.entries.length();
+            while end != 0 {
+                end -= 1;
+                let entry = addressof(self.entries[end]);
+                if entry->extents.is_empty() || !same_query(entry->query, query) => continue;
+                match extent_witness(entry->extents, query.work) {
+                    .Found(value) => candidates.push(value),
+                    .Missing => {},
+                }
+            }
+        }
+        if candidates.is_empty() => return .Missing;
+        return .Found(ExtentReader::new(extent_inputs(query, project), inserted, &&candidates));
+    }
+
+    const fn lookup(&self, query: DiagnosticQuery, project: Compilation) -> Lookup<JSONValue> {
+        var end = self.entries.length();
+        while end != 0 {
+            end -= 1;
+            let entry = addressof(self.entries[end]);
+            if !same_query(entry->query, query) || !same_inputs(*entry, project) => continue;
+            try {
+                var payload = JSONValue::parse(entry->payload)?;
+                if !entry->extents.is_empty() =>
+                    payload.set("array_extents", JSONValue::string(entry->extents))?;
+                if end + 1 != self.entries.length() {
+                    let recent = self.entries.remove(end);
+                    self.entries.push(&&recent);
+                }
+                return .Found(&&payload);
+            } catch {
+                JSONParseError(_) => return .Missing,
+                JSONValueError(_) => return .Missing,
+            }
+        }
+        return .Missing;
+    }
+
+    const fn remember(
+        &self,
+        query: DiagnosticQuery,
+        project: Compilation,
+        result: JSONValue,
+        extents: String,
+        successful: bool
+    ) throw JSONValueError {
+        let limit = 16usize * 1024 * 1024;
+        let payload = result.to_json()?;
+        var charge = 512usize + query.path.byte_length() + query.root.byte_length()
+        + query.sdk.byte_length() + query.configuration.byte_length()
+        + project.entry.byte_length() + payload.byte_length() + extents.byte_length();
+        for module in project.modules {
+            charge += 192 + module.name.byte_length() + module.source.path.byte_length()
+            + module.source.bytes.length();
+        }
+        if charge > limit => return;
+        // Keep the latest two inputs for immediate undo. During a run of
+        // errors also keep the last successful analysis within the same budget.
+        var recent = true;
+        var have_success = successful;
+        var index = self.entries.length();
+        while index != 0 {
+            index -= 1;
+            if !same_query(self.entries[index].query, query) => continue;
+            if recent || (!have_success && self.entries[index].successful) {
+                recent = false;
+                have_success = have_success || self.entries[index].successful;
+            } else {
+                self.retained -= self.entries.remove(index).charge;
+            }
+        }
+        while self.retained > limit - charge {
+            let removed = self.entries.remove(0);
+            self.retained -= removed.charge;
+        }
+        var modules = Vector<ModuleInput>::with_capacity(project.modules.length());
+        for module in project.modules {
+            modules.push({
+                name: module.name,
+                source: module.source,
+                explicit_root: module.explicit_root,
+                test_owned: module.test_owned,
+            });
+        }
+        self.entries.push({
+            query: query,
+            entry: project.entry,
+            modules: &&modules,
+            payload: &&payload,
+            extents: extents,
+            charge: charge,
+            successful: successful,
+        });
+        self.retained += charge;
+    }
+}

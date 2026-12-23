@@ -1,0 +1,144 @@
+import .measurement using { executable, probe, probe_binary, stats, verify_release_balance }
+import .support using { Fixture, JSONFailure, require }
+import runner.order using CaseOrder;
+import std::json using { JSONValue, JSONValueError }
+
+const batch = 16u64;
+
+struct Arm {
+    label: String,
+    work: String,
+    provider: String,
+}
+
+fn allocation_samples(
+    arms: [Arm],
+    fixture: Fixture,
+    phase: str,
+    expected: u64
+) -> JSONValue throw JSONFailure + JSONValueError {
+    var allocations = JSONValue::object();
+    for arm in arms {
+        let sample = probe(
+            arm.work,
+            arm.provider,
+            phase,
+            fixture.path,
+            expected,
+            batch,
+            batch,
+            true
+        )?;
+        if phase == "scan" || phase == "decode" || phase == "parse" || phase == "reject" {
+            require(
+                sample.allocations.get_u64("new")? == sample.allocations.get_u64("delete")?,
+                f"{fixture.name}/{phase}: allocations do not balance for {arm.label}"
+            )?;
+        }
+        allocations.set(arm.label, (&&sample).allocations)?;
+    }
+    var report = JSONValue::object();
+    report.set("allocation_sample", &&allocations)?;
+    return report;
+}
+
+private fn elapsed(
+    arm: Arm,
+    logs: str,
+    fixture: Fixture,
+    phase: str,
+    expected: u64,
+    count: u64
+) -> u64 throw JSONFailure =>
+    probe_binary(
+        if logs.is_empty() { arm.work.as_str() } else { logs },
+        executable(arm.work, arm.provider, false),
+        phase,
+        fixture.path,
+        expected,
+        count,
+        batch,
+        "",
+        false
+    )?.elapsed;
+
+fn add_paired_timings(
+    &report: JSONValue,
+    arms: [Arm],
+    fixture: Fixture,
+    phase: str,
+    expected: u64,
+    rounds: usize,
+    minimum_ns: u64,
+    logs: str,
+    &order: CaseOrder
+) throw JSONFailure + JSONValueError {
+    let baseline = arms[0];
+    var count = batch * 8;
+    while elapsed(baseline, logs, fixture, phase, expected, count)? < minimum_ns {
+        require(count <= (~0u64 / 2), "JSON stage calibration exceeded the iteration range")?;
+        count *= 2;
+    }
+    require(expected == 0 || count <= (~0u64 / expected), "JSON stage checksum exceeds u64")?;
+    var rows: Vector<Vector<u64>> = [];
+    var raw = JSONValue::array();
+    for round in 0..(rounds + 2) {
+        var samples: Vector<u64> = [];
+        for _ in arms {
+            samples.push(0);
+        }
+        var row = JSONValue::object();
+        for index in order.shuffled(arms.length()) {
+            let arm = arms[index];
+            let value = elapsed(arm, logs, fixture, phase, expected, count)?;
+            require(value > 0, f"{fixture.name}/{phase}: timer reported zero for {arm.label}")?;
+            samples[index] = value;
+            row.set(arm.label, JSONValue::unsigned_integer(value))?;
+        }
+        if round >= 2 {
+            rows.push(&&samples);
+            raw.push(&&row)?;
+        }
+    }
+    var summary = JSONValue::object();
+    for index in 0..arms.length() {
+        var elapsed: Vector<f64> = [];
+        var ratios: Vector<f64> = [];
+        for row in rows {
+            elapsed.push((row[index] as f64) / (count as f64));
+            ratios.push((row[index] as f64) / (row[0] as f64));
+        }
+        summary.set(arms[index].label, stats(elapsed, ratios)?)?;
+    }
+
+    report.set("count", JSONValue::unsigned_integer(count))?;
+    report.set("expected_checksum", JSONValue::unsigned_integer(count * expected))?;
+    report.set("raw_process_ns", &&raw)?;
+    report.set("summary", &&summary)?;
+}
+
+fn paired_stages(
+    arms: [Arm],
+    fixture: Fixture,
+    phase: str,
+    expected: u64,
+    rounds: usize,
+    minimum_ns: u64,
+    &order: CaseOrder
+) -> JSONValue throw JSONFailure + JSONValueError {
+    // The last arm repeats the reference timer without a second allocation sample.
+    var report = allocation_samples(arms.slice(0, arms.length() - 1), fixture, phase, expected)?;
+    add_paired_timings(&report, arms, fixture, phase, expected, rounds, minimum_ns, "", &order)?;
+    return report;
+}
+
+const fn verify_paired_release(
+    samples: JSONValue,
+    fixture: str,
+    label: str
+) throw JSONFailure + JSONValueError {
+    let fresh = samples.get("parse")?.get("allocation_sample")?.get(label)?;
+    let build = samples.get("build")?.get("allocation_sample")?.get(label)?;
+    let drop = samples.get("drop")?.get("allocation_sample")?.get(label)?;
+    verify_release_balance(fresh, build, drop, fixture, label)?;
+}

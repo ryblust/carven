@@ -1,0 +1,145 @@
+import frontend.parsing.tree using { SyntaxFile, fixed_signature }
+import semantic.program.catalog using CatalogView;
+import semantic.program.inputs using read_value;
+import semantic.program.model using { StaticRootID, StaticValues }
+import semantic.program.initializers using Initializers;
+import source.text using Span;
+import semantic.type.extent using { extent_owner, read_extent }
+import semantic.type.forms using ObservedExtent;
+import std::collections using HashSet;
+
+// A simple name reads one frozen module root. Its value can survive an edit
+// in the consumer body if the producer lives outside the consumer's dependent
+// modules, or if its local initializer is a self-contained integer literal.
+private const fn independent_name(
+    syntax: SyntaxFile,
+    expression: usize,
+    source: usize,
+    catalog: CatalogView,
+    products: Initializers,
+    root: StaticRootID
+) -> bool {
+    match syntax.expressions[expression].kind {
+        .Path(_) => {},
+        _ => return false,
+    }
+    if !products.has_definition(root) => return false;
+    let body = addressof(products.definitions()[products.definition_index(root)].root.body);
+    if body->expressions.length() != 1 => return false;
+    return match body->expressions[0].kind {
+        .Constant(value) if value.projection.is_empty()
+            && value.root.index < catalog.roots.module_count => {
+            let key = addressof(catalog.roots.sources[value.root.index].key);
+            match key->site {
+                .Expression(site) if site.source != source => true,
+                .Expression(site) => match (
+                    site.annotation,
+                    syntax.expressions[site.initializer.index].kind
+                ) {
+                    (.Inferred, .Integer(_)) => true,
+                    _ => false,
+                },
+                _ => false,
+            }
+        },
+        _ => false,
+    };
+}
+
+// A diagnostic observes completed values before the session releases the root
+// registry. These keys never escape the session: only source identities do.
+const fn checked_extents(
+    syntax: SyntaxFile,
+    source: usize,
+    catalog: CatalogView,
+    values: StaticValues,
+    products: Initializers,
+    work: usize
+) -> Vector<ObservedExtent> {
+    if syntax.types.length() > work => return [];
+    var selected = HashSet<usize>::new();
+    for type in syntax.types {
+        match type.kind {
+            .Array(_, expression) => match syntax.expressions[expression.index].kind {
+                .Integer(_) => {},
+                _ => {
+                    let id = expression.index;
+                    selected.insert(&&id);
+                },
+            },
+            _ => {},
+        }
+    }
+
+    let allowance = work - syntax.types.length();
+    let expressions = syntax.expressions.length().min(allowance);
+    for index in 0..expressions {
+        match syntax.expressions[index].kind {
+            .Repeat(_, count) => {
+                let id = count.index;
+                selected.insert(&&id);
+            },
+            _ => {},
+        }
+    }
+
+    if selected.is_empty() => return [];
+    let limit = work.min(64);
+    var out: Vector<ObservedExtent> = [];
+    let roots = catalog.roots.sources;
+    let remaining = allowance - expressions;
+    let count = roots.length().min(remaining);
+    for index in 0..count {
+        let key = addressof(roots[index].key);
+        if !key->expansion.is_empty() => continue;
+        match key->site {
+            .Expression(site) if site.source == source
+                && selected.contains(site.initializer.index) => {
+                match extent_owner(catalog, source, key->environment) {
+                    .Found(owner) if owner.0 == .Module
+                        || fixed_signature(syntax, syntax.functions[owner.2]) => {
+                        match read_value(values, { index: index }, .TypeDependency, .Observe) {
+                            .Found(object) => match read_extent(
+                                catalog.types,
+                                values.objects,
+                                object
+                            ) {
+                                .Value(count) => out.push({
+                                    editable_body: if owner.0 == .Signature
+                                        && !syntax.functions[owner.2].constant
+                                        && independent_name(
+                                            syntax,
+                                            site.initializer.index,
+                                            source,
+                                            catalog,
+                                            products,
+                                            { index: index }
+                                        )
+                                    {
+                                        let function = addressof(syntax.functions[owner.2]);
+                                        Span {
+                                            start: function->signature_span.end,
+                                            end: function->span.end
+                                        }
+                                    } else { Span {} },
+                                    binding: {
+                                        environment: owner.0,
+                                        owner: owner.1,
+                                        span: syntax.expressions[site.initializer.index].span,
+                                    },
+                                    count: count
+                                }),
+                                _ => {},
+                            },
+                            .Missing => {},
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+        if out.length() == limit => break;
+    }
+    return out;
+}

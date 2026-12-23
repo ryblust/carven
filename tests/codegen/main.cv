@@ -1,0 +1,382 @@
+import .samples using { Sample, codegen_cases, enum_api_case, interop_case, receiver_case, samples }
+import tests.support.native using {
+    ProcessFailure,
+    Run,
+    invoke,
+    native_compiler,
+    process_status,
+    selected_compiler,
+    test_workspace
+}
+import tests.support.product using { ProductError, append_product }
+import std::fs using { FileError, create_directories, join, read_text, resolve, write_text }
+import std::process using { ProcessError, operating_system }
+import std::testing using { CaseReportError, run_cases }
+import std::utf using contains;
+
+private struct CodegenVerificationError {
+    message: String,
+}
+
+private fn enum_api(compiler: str, command: Run, output: str) {
+    let generated = join(output, "enum-api-product");
+    invoke({
+        program: compiler,
+        arguments: ["compile", "tests/fixtures/codegen/enum_api.cv", "--no-entry", "-o", generated],
+        directory: command.directory,
+        output: join(output, "enum-api-generate.txt")
+    })?;
+    let source = join(output, "enum-api.cpp");
+    write_text(
+        source,
+        r"""
+        #include "carven/api/tests/fixtures/codegen/enum_api.hpp"
+        #include <carven/runtime/hosting/enumeration.hpp>
+        #include <cstddef>
+        #include <cstdint>
+        #include <type_traits>
+
+        namespace api = carven::api::tests::fixtures::codegen::enum_api;
+        using Tag = api::PublicTag;
+        static_assert(static_cast<unsigned>(Tag::Ready) == 1U);
+        static_assert(std::get<1>(carven_cases(static_cast<Tag*>(nullptr))).second == Tag::Ready);
+        static_assert(std::is_same_v<decltype(api::signed_offset), std::ptrdiff_t(std::ptrdiff_t) noexcept>);
+        using SignedCode = api::SignedCode;
+        static_assert(std::is_same_v<std::underlying_type_t<SignedCode>, std::int8_t>);
+        static_assert(static_cast<int>(SignedCode::Minimum) == -128);
+        static_assert(static_cast<int>(SignedCode::Next) == -127);
+        static_assert(static_cast<int>(SignedCode::Answer) == 42);
+        static_assert(std::get<1>(carven_cases(static_cast<SignedCode*>(nullptr))).second == SignedCode::Next);
+
+        int main() {
+            if (api::public_tag() != Tag::Ready || api::signed_offset(-11) != -12) return 1;
+            if (api::signed_code() != SignedCode::Next) return 1;
+            const auto visit = +[](Tag tag) noexcept -> std::int32_t {
+                return tag == Tag::Ready ? 42 : 0;
+            };
+            const auto callback = api::apply_tag(Tag::Ready, visit);
+            if (callback.success_if() == nullptr || callback.success_if()->value != 42) return 1;
+            const auto accepted = api::public_pair(17);
+            const auto rejected = api::public_pair(-17);
+            const auto* success = accepted.success_if();
+            const auto* failure = rejected.failure_if<Tag>();
+            if (success == nullptr || failure == nullptr || *failure != Tag::Empty) return 1;
+            const auto payload = api::public_payload(true);
+            using Payload = api::PublicPayload;
+            bool visited = false;
+            if (!carven::runtime::hosting::detail::visit_native_enum(
+                    payload,
+                    [&](auto name, auto fields) noexcept {
+                        if constexpr (std::tuple_size_v<decltype(fields)> == 1) {
+                            visited = name == "Value" && std::get<0>(fields).as_str() == "public";
+                        }
+                    }) || !visited) return 1;
+            const auto cases = carven_cases(static_cast<Payload*>(nullptr));
+            const auto empty = std::get<1>(cases).second();
+            if ((empty.*carven_enum_storage(static_cast<Payload*>(nullptr))).index() != 1) return 1;
+            const auto& [left, right] = success->value;
+            return left == 17 && right == 17 ? 0 : 1;
+        }
+        """
+    )?;
+    var inputs: Vector<String> = [source];
+    append_product(&inputs, generated)?;
+    run_consumer(command, generated, inputs)?;
+}
+
+private fn run_consumer(
+    command: Run,
+    generated: str,
+    inputs: [String]
+) -> String throw ProcessFailure {
+    let binary = f"{generated}.exe";
+    var arguments = Vector<String>::from_slice(command.arguments);
+    arguments.append(inputs);
+    arguments.append(["-o", binary]);
+    invoke({
+        program: command.program,
+        arguments: arguments,
+        directory: command.directory,
+        output: f"{generated}-compile.txt"
+    })?;
+    invoke({
+        program: binary,
+        ...
+    })?;
+    return binary;
+}
+
+private fn interop(
+    compiler: str,
+    command: Run,
+    output: str
+) throw FileError + ProcessFailure + ProductError + CodegenVerificationError {
+    const fixtures = "tests/fixtures/codegen/interop";
+    let generated = join(output, "build/debug/generated/workflow");
+    let archive = join(
+        output,
+        if operating_system() == .Windows {
+            "build/debug/lib/workflow.lib"
+        } else { "build/debug/lib/libworkflow.a" }
+    );
+    write_text(
+        join(output, "build.cv"),
+        r"""
+        import std::build using project;
+        project({
+            targets: [{ name: "workflow", kind: .StaticLibrary, sources: ["workflow.cv"], ... }],
+            options: { settings: [.WarningsAsErrors(true)], ... },
+            ...
+        })?;
+        """
+    )?;
+    // The original consumer must survive changes to the failure set and its order.
+    // Finally change only the body and exercise the newly declared failure.
+    for (failures, issued, consumer) in [
+        ("RecordTooLong", "RecordTooLong", "workflow.cpp"),
+        ("RecordTooLong + BadEncoding", "RecordTooLong", "workflow.cpp"),
+        ("BadEncoding + RecordTooLong", "RecordTooLong", "workflow.cpp"),
+        ("BadEncoding + RecordTooLong", "BadEncoding", "encoding.cpp"),
+    ] {
+        write_text(
+            join(output, "workflow.cv"),
+            f"""
+            struct BadEncoding {{ code: i32 }}
+            struct RecordTooLong {{ code: i32 }}
+
+            private export(cpp) fn collect() -> i32 throw {failures} {{
+                throw {issued} {{ code: 17 }};
+            }}
+            """
+        )?;
+        invoke({
+            program: compiler,
+            arguments: ["build", "--debug", "workflow"],
+            directory: output,
+            ...
+        })?;
+        // Exercise the published archive, including the incremental body-only rebuild.
+        run_consumer(command, generated, [f"-I{generated}", join(fixtures, consumer), archive])?;
+    }
+
+    let bridge = join(output, "bridge");
+    invoke({
+        program: compiler,
+        arguments: ["compile", "--no-entry", "-o", bridge, join(fixtures, "bridge.cv")],
+        directory: command.directory,
+        ...
+    })?;
+    var inputs: Vector<String> = [
+        "-fexceptions",
+        join(fixtures, "consumer.cpp"),
+        join(fixtures, "provider.cpp"),
+        join(fixtures, "api_first.cpp"),
+        join(fixtures, "provider_first.cpp"),
+    ];
+    append_product(&inputs, bridge)?;
+    let binary = run_consumer(command, bridge, inputs)?;
+    // The native throw installs a terminate handler that exits only this child.
+    if process_status(binary, ["escape"], {})? != 73 => throw CodegenVerificationError {
+        message: "an escaping C++ exception must terminate at the Carven boundary"
+    };
+}
+
+private fn verify_stop(
+    binary: str,
+    log: str,
+    argument: str,
+    expected: str
+) throw FileError + ProcessFailure + CodegenVerificationError {
+    let status = process_status(
+        binary,
+        [argument],
+        {
+            stdout: log,
+            ...
+        }
+    )?;
+    if status != 1 || read_text(log)? != expected => throw CodegenVerificationError {
+        message: f"changed stop or cleanup at {argument}; see {log}"
+    };
+}
+
+private fn verify_sample(
+    compiler: str,
+    command: Run,
+    output: str,
+    sample: Sample
+) throw FileError + ProcessFailure + ProductError + CodegenVerificationError {
+    let name = sample.name;
+    let source = f"tests/fixtures/codegen/{name}.cv";
+    if sample.execution == .Both {
+        let actual = join(output, f"{name}-interpreted.txt");
+        invoke({
+            program: compiler,
+            arguments: ["interpret", source],
+            directory: command.directory,
+            output: actual
+        })?;
+        if read_text(actual)? != sample.expected => throw CodegenVerificationError {
+            message: f"interpreted {name} produced unexpected output; see {actual}"
+        };
+    }
+    let generated = join(output, name);
+    invoke({
+        program: compiler,
+        arguments: ["compile", source, "-o", generated],
+        directory: command.directory,
+        output: join(output, f"{name}-generate.txt")
+    })?;
+    var arguments = Vector<String>::from_slice(command.arguments);
+    append_product(&arguments, generated)?;
+    if name == "fragment_error" {
+        arguments.push("-fsyntax-only");
+        let errors = join(output, f"{name}-diagnostics.txt");
+        let status = process_status(
+            command.program,
+            arguments,
+            {
+                directory: command.directory,
+                stderr: errors,
+                ...
+            }
+        )?;
+        let diagnostic = read_text(errors)?;
+        if status == 0
+            || !contains(diagnostic, "fragment_error.cv:2:")
+            || !contains(diagnostic, "fragment_error.cv:6:") =>
+            throw CodegenVerificationError {
+                message: f"{name} lost the fragment error locations; see {errors}"
+            };
+        return;
+    }
+    let binary = join(output, f"{name}.exe");
+    arguments.append(["-o", binary]);
+    invoke({
+        program: command.program,
+        arguments: arguments,
+        directory: command.directory,
+        output: join(output, f"{name}-compile.txt")
+    })?;
+    let actual = join(output, f"{name}-output.txt");
+    invoke({
+        program: binary,
+        output: actual,
+        ...
+    })?;
+    if read_text(actual)? != sample.expected => throw CodegenVerificationError {
+        message: f"{name} produced unexpected output; see {actual}"
+    };
+
+    if name == "observed_operands" {
+        let errors = join(output, "bounds.txt");
+        let status = process_status(
+            binary,
+            ["bounds"],
+            {
+                stderr: errors,
+                ...
+            }
+        )?;
+        let diagnostic = read_text(errors)?;
+        if status == 0
+            || !contains(diagnostic, "observed_operands.cv:1:48:")
+            || contains(diagnostic, "slice.hpp") =>
+            throw CodegenVerificationError {
+                message: f"slice index lost its source position; see {errors}"
+            };
+    }
+    if name == "native_callables" {
+        for argument in ["stop", "export-stop"] {
+            verify_stop(
+                binary,
+                join(output, f"{name}-{argument}.txt"),
+                argument,
+                "request stop\nnative cleanup\nsource cleanup\n"
+            )?;
+        }
+    }
+    if name == "await_leaf" {
+        for (argument, expected) in [
+            ("stop", "request stop\nclosing child\n"),
+            ("yield-stop", "closing child\nrequest stop\n"),
+            ("leaf-yield-stop", "closing child\nrequest stop\n"),
+            ("stored-stop", "request stop\nbetween\nclosing child\n"),
+            ("stored-yield-stop", "request stop\nbetween\nclosing child\n"),
+            (
+                "query-stop",
+                "before stop false false\nafter stop true true\nstopped sibling true true\n"
+            ),
+        ] {
+            verify_stop(binary, join(output, f"{name}-{argument}.txt"), argument, expected)?;
+        }
+    }
+}
+
+private fn failure_receiver(command: Run, output: str) throw ProcessFailure {
+    let receiver = join(output, "failure-receiver.exe");
+    var receiver_arguments = Vector<String>::from_slice(command.arguments);
+    receiver_arguments.append(["tests/fixtures/codegen/failure_receiver.cpp", "-o", receiver]);
+    invoke({
+        program: command.program,
+        arguments: receiver_arguments,
+        directory: command.directory,
+        ...
+    })?;
+    invoke({
+        program: receiver,
+        ...
+    })?;
+}
+
+// Interpreted invocation uses its running compiler. A scheduled test receives
+// the compiler product first and its own case name second.
+private fn main(
+    args
+) throw FileError + ProcessFailure + ProductError + CodegenVerificationError + ProcessError + CaseReportError {
+    if run_cases(codegen_cases)? => return;
+    if args.length() > 2 => throw CodegenVerificationError {
+        message: "usage: carven interpret tests/codegen/main.cv -- [COMPILER [CASE]]"
+    };
+    let compiler = selected_compiler(args)?;
+    let root = resolve(".")?;
+    let output = test_workspace(join(root, "build/tests/codegen"))?;
+    create_directories(output)?;
+    let cxx = native_compiler(compiler)?;
+    let native_flags: Vector<String> = ["-std=c++20", "-Wall", "-Wextra", "-Werror", "-Icrafts"];
+    let command = Run {
+        program: cxx,
+        arguments: native_flags,
+        directory: root,
+        ...
+    };
+    if args.length() == 2 {
+        let name = args[1].as_str();
+        if name == enum_api_case {
+            enum_api(compiler, command, output)?;
+            return;
+        }
+        if name == interop_case {
+            interop(compiler, command, output)?;
+            return;
+        }
+        if name == receiver_case {
+            failure_receiver(command, output)?;
+            return;
+        }
+        for sample in samples {
+            if sample.name != name => continue;
+            verify_sample(compiler, command, output, sample)?;
+            return;
+        }
+        throw CodegenVerificationError { message: f"unknown codegen case '{name}'" };
+    }
+
+    for sample in samples {
+        verify_sample(compiler, command, output, sample)?;
+    }
+    enum_api(compiler, command, output)?;
+    interop(compiler, command, output)?;
+    failure_receiver(command, output)?;
+    println("Codegen verification passed: native lifetimes, declarations and cross-module values.");
+}

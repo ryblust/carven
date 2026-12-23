@@ -1,0 +1,11 @@
+import "probe.hpp" using { print_generated_path, print_handwritten_path }
+
+private export(cpp) fn observe(fail: bool) {
+    assert(!fail);
+    print_generated_path();
+    print_handwritten_path();
+}
+
+test "Path probe observes the caller" {
+    observe(false);
+}

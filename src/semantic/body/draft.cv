@@ -1,0 +1,147 @@
+import .context using { BindingDemand, BodyInput, BodyState, ConstructionMode, FunctionResult }
+import frontend.parsing.tree using ExprID;
+import semantic.program.model using { ConstructionRequest, ValueID }
+import semantic.type.forms using TypeRef;
+import semantic.type.query using ExpectedType;
+import source.text using CompileError;
+
+// An unfinished expression can append rows, but cannot change published ones.
+// A retry only discards its suffix, leaving earlier values and their IDs intact.
+struct Checkpoint {
+    bindings: usize,
+    initializers: usize,
+    expressions: usize,
+    patterns: usize,
+    coverage: usize,
+    constraints: usize,
+    failure_constraints: usize,
+    redundant_take: usize,
+    unreachable_catch_alternatives: usize,
+    controls: usize,
+    regions: usize,
+    facts: usize,
+    scope: Scope,
+    value_boundaries: usize,
+    handlers: usize,
+    callees: usize,
+    suspended: usize,
+    next_catch: usize,
+    loop_depth: usize,
+    depth: usize,
+    construction: ConstructionMode,
+    function_result: FunctionResult,
+    direct_stop: bool,
+    deferred_type_branch: bool,
+    waiting_local: bool,
+    demand: BindingDemand,
+}
+
+const fn checkpoint(state: BodyState) -> Checkpoint => {
+    bindings: state.output.bindings.length(),
+    initializers: state.output.initializers.length(),
+    expressions: state.output.expressions.length(),
+    patterns: state.output.patterns.length(),
+    coverage: state.output.coverage.length(),
+    constraints: state.output.constraints.length(),
+    failure_constraints: state.output.failure_constraints.length(),
+    redundant_take: state.output.redundant_take.length(),
+    unreachable_catch_alternatives: state.output.unreachable_catch_alternatives.length(),
+    controls: state.output.controls.length(),
+    regions: state.output.regions.length(),
+    facts: state.facts.length(),
+    scope: scope(state),
+    value_boundaries: state.value_boundaries.length(),
+    handlers: state.handlers.length(),
+    callees: state.callees.length(),
+    suspended: state.suspended.length(),
+    next_catch: state.next_catch,
+    loop_depth: state.loop_depth,
+    depth: state.depth,
+    construction: state.construction,
+    function_result: state.function_result,
+    direct_stop: state.direct_stop,
+    deferred_type_branch: state.deferred_type_branch,
+    waiting_local: state.waiting_local,
+    demand: state.demand,
+};
+
+// A lexical scope owns its new bindings and type assumptions.
+struct Scope {
+    locals: usize,
+    unresolved: usize,
+    selections: usize,
+    conditional: usize,
+}
+
+const fn scope(state: BodyState) -> Scope => {
+    state.locals.length(),
+    state.unresolved.length(),
+    state.selectors.length(),
+    state.conditional.length()
+};
+
+const fn restore(&state: BodyState, start: Scope) {
+    state.locals.truncate(start.locals);
+    state.unresolved.truncate(start.unresolved);
+    state.selectors.truncate(start.selections);
+    state.conditional.truncate(start.conditional);
+}
+
+const fn rollback(&state: BodyState, mark: Checkpoint) {
+    state.output.bindings.truncate(mark.bindings);
+    state.output.initializers.truncate(mark.initializers);
+    state.output.expressions.truncate(mark.expressions);
+    state.output.patterns.truncate(mark.patterns);
+    state.output.coverage.truncate(mark.coverage);
+    state.output.constraints.truncate(mark.constraints);
+    state.output.failure_constraints.truncate(mark.failure_constraints);
+    state.output.redundant_take.truncate(mark.redundant_take);
+    state.output.unreachable_catch_alternatives.truncate(mark.unreachable_catch_alternatives);
+    state.output.controls.truncate(mark.controls);
+    state.output.regions.truncate(mark.regions);
+    state.facts.truncate(mark.facts);
+    restore(&state, mark.scope);
+    state.value_boundaries.truncate(mark.value_boundaries);
+    state.handlers.truncate(mark.handlers);
+    state.callees.truncate(mark.callees);
+    state.suspended.truncate(mark.suspended);
+    state.next_catch = mark.next_catch;
+    state.loop_depth = mark.loop_depth;
+    state.depth = mark.depth;
+    state.construction = mark.construction;
+    state.function_result = mark.function_result;
+    state.direct_stop = mark.direct_stop;
+    state.deferred_type_branch = mark.deferred_type_branch;
+    state.waiting_local = mark.waiting_local;
+    state.demand = mark.demand;
+}
+
+enum Component {
+    Found(ValueID),
+    Missing(Vector<(ExprID, TypeRef)>)
+}
+
+// A product needs every component, but the independent inputs can still
+// be checked if a sibling needs a static binding.
+const fn attempt<T>(
+    input: BodyInput,
+    source: T,
+    &state: BodyState,
+    expected: ExpectedType,
+    const operation: fn(BodyInput, T, &BodyState, ExpectedType) -> ValueID throw CompileError + ConstructionRequest
+) -> Component throw CompileError + ConstructionRequest {
+    if state.demand == .None => return .Found(operation(input, source, &state, expected)?);
+    let mark = checkpoint(state);
+    return try {
+        .Found(operation(input, source, &state, expected)?)
+    } catch {
+        ConstructionRequest(request) => match request {
+            .StaticBinding(_, _, facts) => {
+                rollback(&state, mark);
+                state.construction = .CheckOnly;
+                .Missing(facts)
+            },
+            _ => rethrow,
+        },
+    };
+}

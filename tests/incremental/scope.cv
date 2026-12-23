@@ -1,0 +1,286 @@
+import .project using {
+    VerificationError,
+    fixture_project,
+    build,
+    execute,
+    expect,
+    split_marker,
+    variant
+}
+import std::fs using {
+    FileError,
+    copy_file_if_different,
+    create_directories,
+    join,
+    parent,
+    read_text,
+    signature,
+    write_text
+}
+import std::process using ProcessError;
+import std::utf using contains;
+
+fn verify_named_fields(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "named_fields")?;
+    write_text(
+        join(work, "consumer.cv"),
+        "import model using Pair;\nfn read(value: Pair<i32>) -> i32 => value.left;\n"
+    )?;
+    write_text(
+        join(work, "main.cv"),
+        r"""
+        import consumer using read;
+        import model using sample;
+        fn main() { println(read(sample())); }
+        """
+    )?;
+    let model = join(work, "model.cv");
+    for (label, fields, values) in [
+        ("initial", "left: T, right: i32", "left: 17, right: 25"),
+        ("sibling-type", "left: T, right: bool", "left: 17, right: true"),
+        ("sibling-added", "left: T, right: bool, extra: i32", "left: 17, right: true, extra: 25"),
+        ("selected-moved", "right: bool, left: T, extra: i32", "left: 17, right: true, extra: 25")
+    ] {
+        write_text(
+            model,
+            f"struct Pair<T> {{ {fields} }}\nfn sample() -> Pair<i32> => {{ {values} }};\n"
+        )?;
+        build(compiler, work, label, true)?;
+        execute(work, "17\n")?;
+    }
+
+    let binary = join(work, "build/debug/bin/app");
+    let before = signature(binary)?;
+    for (label, fields, values, diagnostic) in [
+        (
+            "selected-type",
+            "left: bool, right: bool",
+            "left: false, right: true",
+            "expected 'i32', found 'bool'"
+        ),
+        (
+            "selected-removed",
+            "lift: T, right: bool",
+            "lift: 17, right: true",
+            "unknown record field 'left'"
+        )
+    ] {
+        write_text(
+            model,
+            f"struct Pair<T> {{ {fields} }}\nfn sample() -> Pair<i32> => {{ {values} }};\n"
+        )?;
+        build(compiler, work, label, false)?;
+        let error = read_text(join(parent(work), f"{label}.error.log"))?;
+        expect(contains(error, diagnostic), "the field reader lost its source diagnostic")?;
+        expect(signature(binary)? == before, "the invalid field edit replaced the executable")?;
+    }
+}
+
+fn verify_field_proof(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "field_proof_scope")?;
+    let model = join(work, "model.cv");
+    write_text(model, "struct Pair { left: i32 }\n")?;
+    write_text(
+        join(work, "reader.cv"),
+        "import model using Pair;\nfn read(value: Pair) -> i32 => value.left;\n"
+    )?;
+    write_text(
+        join(work, "main.cv"),
+        r"""
+        import reader using read;
+        import unrelated using { ordinary, staged }
+        fn main() {
+            const offset = staged();
+            println(read({}), ordinary(), offset);
+        }
+        """
+    )?;
+    for (label, ordinary, staged) in [
+        ("initial", 1, 2),
+        ("ordinary-edit", 3, 2),
+        ("static-edit", 3, 4)
+    ] {
+        write_text(
+            join(work, "unrelated.cv"),
+            f"fn ordinary() -> i32 => {ordinary};\nconst fn staged() -> i32 => {staged};\n"
+        )?;
+        build(compiler, work, label, true)?;
+        execute(work, f"0 {ordinary} {staged}\n")?;
+    }
+    write_text(model, "struct Pair { left: bool }\n")?;
+    build(compiler, work, "selected-type", false)?;
+    let diagnostic = read_text(join(parent(work), "selected-type.error.log"))?;
+    expect(
+        contains(diagnostic, "expected 'i32', found 'bool'"),
+        "an edited field passed under an obsolete scope proof"
+    )?;
+}
+
+fn verify_wildcard_shadow(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "wildcard_shadow")?;
+    write_text(join(work, "overrides.cv"), "fn other() {}\n")?;
+    write_text(
+        join(work, "consumer.cv"),
+        "import overrides using *;\nfn read() { println(7); }\n"
+    )?;
+    write_text(
+        join(work, "main.cv"),
+        "import consumer using read;\nfn main() { read(); println(9); }\n"
+    )?;
+    build(compiler, work, "default-print", true)?;
+    execute(work, "7\n9\n")?;
+    variant(
+        compiler,
+        work,
+        "overrides.cv",
+        "fn other() {}\nfn println(value: i32) {}\n",
+        "9\n",
+        "wildcard-print"
+    )?;
+    build(compiler, work, "restored-print", true)?;
+    execute(work, "7\n9\n")?;
+}
+
+fn verify_nested_copy_proof(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "nested_copy_proof")?;
+    let dependency = join(work, "dependency.cv");
+    let cell = "import std::async using Operation;\nstruct Cell { data: [Operation<i32>; count] }\n";
+    let empty = f"{cell}const count = 0usize;\n";
+    write_text(dependency, empty)?;
+    write_text(
+        join(work, "model.cv"),
+        "import dependency using Cell;\nstruct Envelope { cell: Cell }\n"
+    )?;
+    write_text(
+        join(work, "consumer.cv"),
+        "import model using Envelope;\nfn copy(value: Envelope) -> Envelope => value;\n"
+    )?;
+    write_text(join(work, "main.cv"), "import consumer using copy;\nfn main() { println(42); }\n")?;
+    build(compiler, work, "copyable-field", true)?;
+    execute(work, "42\n")?;
+    write_text(dependency, f"{cell}const count = 1usize;\n")?;
+    build(compiler, work, "noncopy-field", false)?;
+    let diagnostic = read_text(join(parent(work), "noncopy-field.error.log"))?;
+    expect(
+        contains(diagnostic, "this value cannot be copied"),
+        "the outer record retained an obsolete nested Copy proof"
+    )?;
+    write_text(dependency, empty)?;
+    build(compiler, work, "copyable-restored", true)?;
+    execute(work, "42\n")?;
+}
+
+fn verify_late_const(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "late_const")?;
+    write_text(
+        join(work, "reader.cv"),
+        "const fn observe() -> i32 { println(\"once\"); return 41; }\n"
+    )?;
+    let sibling = join(work, "sibling.cv");
+    let entry = join(work, "main.cv");
+    let imports = "import reader using observe;\nimport sibling using revision;\n";
+    write_text(entry, f"{imports}fn main() {{ println(revision()); }}\n")?;
+    write_text(sibling, "fn revision() -> i32 => 1;\n")?;
+    build(compiler, work, "initial", true)?;
+    execute(work, "1\n")?;
+    write_text(sibling, "fn revision() -> i32 => 2;\n")?;
+    build(compiler, work, "unrelated-edit", true)?;
+    execute(work, "2\n")?;
+    expect(
+        !contains(read_text(join(parent(work), "unrelated-edit.log"))?, "once\n"),
+        "an unused const function ran during analysis"
+    )?;
+
+    write_text(
+        entry,
+        f"{imports}fn main() {{ const value = observe(); println(value, revision()); }}\n"
+    )?;
+    build(compiler, work, "late-warm", true)?;
+    execute(work, "41 2\n")?;
+    let cold = join(directory, "late_const_cold/project");
+    create_directories(cold)?;
+    for file in ["build.cv", "main.cv", "reader.cv", "sibling.cv"] {
+        copy_file_if_different(join(work, file), join(cold, file))?;
+    }
+    build(compiler, cold, "late-cold", true)?;
+    execute(cold, "41 2\n")?;
+    let warm_output = read_text(join(parent(work), "late-warm.log"))?;
+    let once = split_marker(warm_output, "once\n");
+    expect(
+        once.found
+        && !contains(once.after, "once\n")
+        && read_text(join(parent(cold), "late-cold.log"))? == warm_output,
+        "late const execution changed its build output"
+    )?;
+}
+
+fn verify_generic_record_pattern(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "generic_record_pattern")?;
+    let consumer = join(work, "consumer.cv");
+    let model = join(work, "model.cv");
+    let unrelated = join(work, "unrelated.cv");
+    let source = r"""
+        import model using { Box as Actual }
+        import model using *;
+
+        fn read<T>(item: Actual<T>, const bias: i32) -> i32 {
+            return match item {
+                Actual { ready: true, ... } => bias + 1,
+                Box { ready: false, ... } => bias,
+            };
+        }
+        """;
+    write_text(consumer, source)?;
+    write_text(unrelated, "fn number() -> i32 => 0;\n")?;
+    for (label, fields, arguments, values, bias, output) in [
+        ("initial", "value: T, ready: bool", "i32", "value: 17, ready: true", 40, "41 0\n"),
+        ("unrelated", "value: T, ready: bool", "i32", "value: 17, ready: true", 40, "41 1\n"),
+        ("layout", "ready: bool, value: T", "i32", "value: 17, ready: true", 40, "41 1\n"),
+        ("type", "ready: bool, value: T", "bool", "value: true, ready: false", 40, "40 1\n"),
+        ("static", "ready: bool, value: T", "bool", "value: true, ready: false", 42, "42 1\n"),
+    ] {
+        if label == "unrelated" => write_text(unrelated, "fn number() -> i32 => 1;\n")?;
+        write_text(
+            model,
+            f"struct Box<T> {{ {fields} }}\nfn sample() -> Box<{arguments}> => {{ {values} }};\n"
+        )?;
+        write_text(
+            join(work, "main.cv"),
+            f"import consumer using read;\nimport model using sample;\nimport unrelated using number;\nfn main() {{ println(read(sample(), {bias}), number()); }}\n"
+        )?;
+        build(compiler, work, label, true)?;
+        execute(work, output)?;
+    }
+
+    let binary = join(work, "build/debug/bin/app");
+    let before = signature(binary)?;
+    write_text(consumer, f"{source}\nstruct Box<T> {{ ready: bool, value: T }}\n")?;
+    build(compiler, work, "rebind", false)?;
+    let error = read_text(join(parent(work), "rebind.error.log"))?;
+    expect(
+        contains(error, "record pattern type differs from its subject"),
+        "the unchanged source body accepted a different same-named record"
+    )?;
+    expect(signature(binary)? == before, "the invalid qualifier replaced the executable")?;
+    write_text(consumer, source)?;
+    build(compiler, work, "restored", true)?;
+    execute(work, "42 1\n")?;
+}

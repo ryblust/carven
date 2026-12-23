@@ -1,0 +1,5 @@
+import std::meta using { CaseInfo, active_case }
+
+const fn describe<T>(value: T) -> CaseInfo => active_case(value);
+const fn through<T>(value: T) -> CaseInfo => describe(value);
+const fn name<T>(value: T) -> str => through(value).name;

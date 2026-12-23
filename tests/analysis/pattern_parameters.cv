@@ -1,0 +1,57 @@
+import source.text using { CompileError, span_bytes }
+import tests.support.analysis using check_tests;
+
+test "Patterns: invalid constraints and tuple parameters report their source sites" {
+    for (source, message, marked) in [
+        (
+            "fn invalid(value: i32) -> bool => match value { is bool => true, };",
+            "type constraint is incompatible with the match subject",
+            "bool"
+        ),
+        (
+            "fn invalid(value: i32) -> bool => match value { is (i32) => true, };",
+            "expected qualified name or array type after 'is'",
+            "("
+        ),
+        (
+            "fn invalid(value: [i32]) -> bool => match value { is [i32] => true, };",
+            "expected a fixed array type after 'is'",
+            "[i32]"
+        ),
+        (
+            "fn invalid((left, right): (i32,)) {}",
+            "tuple binding target arity differs from its source",
+            "(left, right)"
+        ),
+        (
+            "fn invalid((number, _): (i32, i32), number: i32) {}",
+            "duplicate parameter name",
+            "number"
+        ),
+        (
+            "fn invalid((first,): (i32,)) { first += 1; }",
+            "mutation requires a writable local place",
+            "first += 1;"
+        ),
+        (
+            "fn invalid((text,): (String,)) { let owned = &&text; }",
+            "Take requires a complete source owner or an owned temporary",
+            "text"
+        ),
+        (
+            "fn invalid() { let value = (0,); match &value { _ => {}, } }",
+            "mutation requires a writable local place",
+            "&value"
+        ),
+    ] {
+        try {
+            check_tests(source.bytes)?;
+            fail(f"invalid source was accepted: {source}");
+        } catch {
+            CompileError(error) => {
+                check(error.message == message, error.message);
+                check(str::from_utf8_unchecked(span_bytes(source.bytes, error.span)) == marked);
+            },
+        }
+    }
+}

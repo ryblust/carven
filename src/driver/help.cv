@@ -1,0 +1,282 @@
+import .options using {
+    CommandSpec,
+    OptionSpec,
+    accepts,
+    commands,
+    options,
+    project_options,
+    source_command
+}
+import cli.help using HelpPage;
+import cli.terminal using stdout_width;
+import std::build.command using {
+    ProjectCommand,
+    find_project_command,
+    is_project_command,
+    project_commands
+}
+import std::utf using contains;
+
+private const help_option: (String, String) = ("-h, --help", "Show help for this command.");
+
+private const fn overview(width: usize) -> String {
+    var page = HelpPage::new("The Carven language and toolchain", width);
+    page.usage(["carven <command> [arguments]", "carven help [command]"]);
+    let longest = "-V, --version".byte_length();
+    page.section("Projects and programs");
+    page.row("init", "Create a Carven project.", longest);
+    for project in project_commands {
+        page.row(project.name, project.description, longest);
+    }
+    page.row("doc", "Read standard declarations and diagnostics offline.", longest);
+    page.row("inspect", "Inspect targets, declarations and references.", longest);
+    page.row("search", "Find declarations in the project.", longest);
+    page.row("rename", "Preview a function or field rename without writing files.", longest);
+    page.section("Source files");
+    for command in commands {
+        if command.id != .Test => page.row(command.name, command.description, longest);
+    }
+    page.row("format", "Format source files or check their formatting.", longest);
+    page.section("Options");
+    page.row("-h, --help", "Show this help.", longest);
+    page.row("-V, --version", "Show the toolchain version.", longest);
+    page.table(
+        "Examples",
+        [
+            ("carven init hello", "Create a project named hello."),
+            ("carven run script.cv", "Run a standalone source file."),
+        ]
+    );
+    return page.finish();
+}
+
+private const fn spelling(option: OptionSpec) -> String {
+    var label = String {};
+    for item in option.spellings {
+        if !label.is_empty() => label.append(", ");
+        label.append(item);
+    }
+    match option.form {
+        .Value(name) => label.append_format(f" <{name}>"),
+        .Optional(value) => label.append_format(f"[={value}]"),
+        .Flag => {},
+    }
+    return label;
+}
+
+private const fn source_page(command: CommandSpec, width: usize) -> String {
+    var page = HelpPage::new(command.description, width);
+    let form: String = match command.id {
+        .Compile => "carven compile [options] <roots...>",
+        .Interpret => "carven interpret [options] <source.cv> [-- args...]",
+        .Dump => "carven dump [tokens|ast] [options] <source.cv>",
+        _ => f"carven {command.name} [options] <source.cv>",
+    };
+    page.usage([form.as_str()]);
+    if command.id == .Compile => page.prose(
+        "Generate one set of files for all input roots. Use --stdout to preview without writing files."
+    );
+    if command.id == .Interpret => page.prose("All arguments after -- go to the program.");
+    if command.id == .Dump {
+        page.prose("Reads one file. By default, prints tokens followed by the syntax tree.");
+        page.table(
+            "Kinds",
+            [
+                ("tokens", "Print token kinds, byte ranges and source spellings."),
+                ("ast", "Parse the source and print its syntax tree."),
+            ]
+        );
+    }
+    var longest = 0usize;
+    for option in options {
+        if !accepts(command, option.id) || option.description.is_empty() => continue;
+        let length = spelling(option).byte_length();
+        if length > longest => longest = length;
+    }
+    page.section("Options");
+    for option in options {
+        if accepts(command, option.id) && !option.description.is_empty() =>
+            page.row(spelling(option), option.description, longest);
+    }
+
+    match command.id {
+        .Compile => page.table(
+            "Examples",
+            [
+                ("carven compile main.cv", "Write files to build/generated/."),
+                ("carven compile main.cv math.cv -o out", "Write both modules to out/."),
+                ("carven compile main.cv --stdout", "Inspect main.cv in the terminal."),
+            ]
+        ),
+        .Interpret => page.table(
+            "Examples",
+            [("carven interpret task.cv -- report", "Pass report to the script."),]
+        ),
+        .Check => page.table(
+            "Examples",
+            [("carven check src/main.cv", "Check the program starting at main.cv."),]
+        ),
+        .Dump => page.table(
+            "Examples",
+            [("carven dump ast main.cv", "Inspect the syntax without running the file.")],
+        ),
+        .Fix => page.table(
+            "Examples",
+            [("carven fix --dry-run main.cv", "Preview the verified source.")]
+        ),
+        .Lint | .Test => {},
+    }
+    return page.finish();
+}
+
+private const fn project_page(command: ProjectCommand, width: usize) -> String {
+    var page = HelpPage::new(command.description, width);
+    let rows = project_options(command.mode);
+    match command.mode {
+        .Build => {
+            page.usage(["carven build [options] [target]", "carven build [options] -g <group>"]);
+            page.prose(
+                "Without a target or group, build the enabled targets in build.cv. The project selects the default profile."
+            );
+            page.table("Options", rows);
+            page.table(
+                "Examples",
+                [
+                    ("carven build --release app", "Build app in Release."),
+                    ("carven build --timings", "Break down the total time by stage."),
+                ]
+            );
+        },
+        .Clean => {
+            page.usage(["carven clean [options]"]);
+            page.prose(
+                "Remove recorded products inside the build directory and standalone run caches. Both profiles are selected by default. User files and benchmark reports are kept."
+            );
+            page.table("Options", rows);
+        },
+        .Run => {
+            page.usage(
+                [
+                    "carven run [options] [target] [-- args...]",
+                    "carven run [options] <source.cv> [-- args...]"
+                ]
+            );
+            page.prose(
+                "A project target uses its project profile. A standalone source file starts in Debug with standard settings. Jobs apply only to project targets. All arguments after -- go to the program."
+            );
+            page.table("Options", rows);
+            page.table(
+                "Examples",
+                [
+                    ("carven run", "Run the default executable."),
+                    ("carven run hello.cv -- Ada", "Pass Ada to a standalone file."),
+                ]
+            );
+        },
+        .Test => {
+            page.usage(
+                [
+                    "carven test [options] [name]",
+                    "carven test [options] -g <group>",
+                    "carven test [options] <source.cv>"
+                ]
+            );
+            page.prose(
+                "A name selects a product's inline tests or a declared test target. A single source file runs its tests in the interpreter. Profile and job options apply only to project tests."
+            );
+            page.table("Options", rows);
+            var interpreter: Vector<(String, String)> = [];
+            for option in options {
+                if option.id == .Trace || option.id == .MaxSteps =>
+                    interpreter.push((spelling(option), option.description));
+            }
+            page.table("Source test options", interpreter);
+            page.table("Examples", [("carven test math.cv", "Run the tests in math.cv.")]);
+        },
+        .Query => {
+            page.usage(["carven query [options] [script.cv]"]);
+            page.prose("The default script is build.cv in the current directory.");
+            page.table("Options", rows);
+            page.table(
+                "Examples",
+                [("carven query --sources", "Inspect the project source list.")]
+            );
+        },
+    }
+    return page.finish();
+}
+
+const fn render_help(topic: str, width: usize) -> String {
+    match find_project_command(topic) {
+        .Found(project) => return project_page(project, width),
+        .Missing => {},
+    }
+    match source_command(topic) {
+        .Found(command) => return source_page(command, width),
+        .Missing => {},
+    }
+    if topic == "init" {
+        var page = HelpPage::new("Create a Carven project.", width);
+        page.usage(["carven init <directory>"]);
+        page.prose("Choose a new directory, or use . for the current directory.");
+        page.table("Options", [help_option]);
+        page.table(
+            "Examples",
+            [
+                ("carven init hello", "Create hello/build.cv and hello/src/main.cv."),
+                ("carven init .", "Initialize the current directory."),
+            ]
+        );
+        return page.finish();
+    }
+    if topic == "help" {
+        var page = HelpPage::new("Show help for Carven commands.", width);
+        page.usage(["carven help [command]"]);
+        page.table("Options", [help_option]);
+        page.table("Examples", [("carven help run", "Show run syntax and examples.")]);
+        return page.finish();
+    }
+    return overview(width);
+}
+
+const fn usage(topic: str) -> String => render_help(topic, stdout_width());
+
+const fn help_command(topic: str) -> String {
+    if is_project_command(topic)
+        || topic == "init"
+        || topic == "format"
+        || topic == "doc"
+        || topic == "inspect"
+        || topic == "rename"
+        || topic == "search"
+        || topic == "help" =>
+        return f"carven {topic} --help";
+    return match source_command(topic) {
+        .Found(_) => f"carven {topic} --help",
+        .Missing => "carven --help",
+    };
+}
+
+const test "CLI: rendered help describes the public syntax" {
+    let overview = render_help("", 80);
+    check(contains(overview, "Projects and programs"));
+    check(contains(overview, "Source files"));
+    let compile = render_help("compile", 80);
+    check(contains(compile, "compile [options] <roots...>"));
+    check(contains(compile, "-o, --output <directory>"));
+    for option in ["--stdout[=all]", "--tests", "--no-entry", "--reachability", "manifest.json"] {
+        check(contains(compile, option));
+    }
+    for option in [
+        "--archive-layouts",
+        "--archive-implementations",
+        "--semantic-state",
+        "--test-plan"
+    ] {
+        check(!contains(compile, option));
+    }
+    check(contains(render_help("test", 80), "carven test [options] <source.cv>"));
+    check(contains(render_help("init", 80), "carven init <directory>"));
+    check(!contains(render_help("query", 80), "--lto"));
+    check(!contains(render_help("build", 80), "--target"));
+}

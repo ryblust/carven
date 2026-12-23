@@ -1,0 +1,333 @@
+import .context using BodyView;
+import .literal using { quote_text }
+import .output using BodyOutput;
+import .render using quote_cpp_literal;
+import .spelling using { continuation_depth, indent, stage_break }
+import .value using ValueEmitter;
+import backend.product.artifact using { format_header, format_writer_header }
+import semantic.body.format using {
+    FormatPart,
+    FormatSpecification,
+    default_specification,
+    integer_format,
+    serialize,
+}
+import semantic.program.model using { CheckedExpression, CheckedFormat }
+import semantic.type.canonical using { BuiltinType, IntegerInfo, Type, TypeID, integer_info }
+import std::collections using Lookup;
+
+private struct FormatWrites {
+    text: String,
+    direct_append: bool,
+    minimum_size: usize,
+    maximum_size: usize,
+}
+
+private const fn add_size(&writes: FormatWrites, minimum: usize, maximum: usize) {
+    if !writes.direct_append => return;
+    if maximum > ~0usize - writes.maximum_size {
+        writes.direct_append = false;
+        return;
+    }
+    writes.minimum_size += minimum;
+    writes.maximum_size += maximum;
+}
+
+private const fn maximum_integer_size(info: IntegerInfo, base: u64) -> usize {
+    // The most negative signed value has the largest magnitude and adds a sign.
+    let width = info.width as u64;
+    var magnitude = if info.signed { 1u64 << (width - 1) }
+    else { ~0u64 >> (64 - width) };
+    var size = info.signed as usize;
+    while {
+        size += 1;
+        magnitude /= base;
+        if magnitude == 0 => return size;
+    }
+}
+
+private const fn field(
+    &writes: FormatWrites,
+    argument: str,
+    kind: BuiltinType,
+    specification: FormatSpecification
+) -> bool {
+    let info = integer_info(kind);
+    if info.width != 0 {
+        var width = 0usize;
+        match specification.width {
+            .Absent => {},
+            // Larger widths still receive the standard formatter's validation.
+            .Literal(value) if value > 0 && value <= 0x7fffffff => { width = value; },
+            _ => return false,
+        }
+        match integer_format(specification) {
+            .Found(format) => {
+                writes.text.append_format(
+                    f"cv_writer.integer<{format.base}, {format.uppercase}, {format.zero_pad}>({argument}, {width}ULL);"
+                );
+                if writes.direct_append {
+                    if info.width > 64 {
+                        writes.direct_append = false;
+                    } else {
+                        let size = maximum_integer_size(info, format.base);
+                        add_size(&writes, if width == 0 { 1 } else { width }, width.max(size));
+                    }
+                }
+            },
+            .Missing => return false,
+        }
+        return true;
+    }
+    if kind == .F32 || kind == .F64 {
+        match specification.precision {
+            .Literal(digits) if digits <= 256 => {
+                let method = match specification.presentation {
+                    'f' => "fixed",
+                    'e' => "scientific",
+                    'g' => "general",
+                    _ => "",
+                };
+                var rest = specification;
+                rest.precision = .Absent;
+                rest.presentation = '\0';
+                if !method.is_empty() && default_specification(rest) {
+                    writes.direct_append = false;
+                    writes.text.append_format(f"cv_writer.{method}<{digits}>({argument});");
+                    return true;
+                }
+            },
+            _ => {},
+        }
+    }
+    if !default_specification(specification) => return false;
+    let write = match kind {
+        .Str | .String | .Void => "append",
+        .Bool => "boolean",
+        .Char => "character",
+        .F32 | .F64 => "floating",
+        _ => "",
+    };
+    if write.is_empty() => return false;
+    writes.text.append_format(f"cv_writer.{write}({argument});");
+    match kind {
+        .Bool => add_size(&writes, 4, 5),
+        .Void => add_size(&writes, 2, 2),
+        _ => { writes.direct_append = false; },
+    }
+    return true;
+}
+
+private const fn empty_text(part: FormatPart) -> bool =>
+    match part {
+        .Text(text) => text.is_empty(),
+        .Field(_, _) => false,
+    };
+
+// A plan needing the standard formatter stays intact, including its argument
+// indices and type-dependent specification checks.
+private const fn format_writes(
+    form: CheckedFormat,
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    types: [Type],
+    names: [String],
+    append: bool,
+    depth: usize
+) -> Lookup<FormatWrites> {
+    // Checked literal text is valid UTF-8. Admit fields that write only ASCII
+    // from staged values with no backing to alias the destination.
+    var writes = FormatWrites {
+        direct_append: append,
+        ...
+    };
+    for part in form.parts {
+        if empty_text(part) => continue;
+        stage_break(&writes.text, depth);
+        match part {
+            .Text(text) => {
+                let size = text.byte_length();
+                add_size(&writes, size, size);
+                writes.text.append("cv_writer.append(::std::string_view(");
+                quote_cpp_literal(&writes.text, text);
+                writes.text.append_format(f", {size}));");
+            },
+            .Field(index, specification) => {
+                let type = expressions[form.arguments[index].index].value_type;
+                match types[type.index].kind {
+                    .Builtin(kind) => {
+                        if !field(&writes, names[index], kind, specification) => return .Missing;
+                    },
+                    _ => return .Missing,
+                }
+            },
+        }
+    }
+    return .Found(&&writes);
+}
+
+private struct PlainTextParts {
+    arguments: String,
+    literal_bytes: usize,
+}
+
+private const fn plain_text_parts(
+    form: CheckedFormat,
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    types: [Type],
+    names: [String]
+) -> Lookup<PlainTextParts> {
+    var has_field = false;
+    var pieces = 0usize;
+    var literal_bytes = 0usize;
+    for part in form.parts {
+        match part {
+            .Text(text) => {
+                if text.byte_length() > ~0usize - literal_bytes => return .Missing;
+                literal_bytes += text.byte_length();
+                if !text.is_empty() => pieces += 1;
+            },
+            .Field(index, specification) => {
+                let type = expressions[form.arguments[index].index].value_type;
+                match types[type.index].kind {
+                    .Builtin(.Str) | .Builtin(.String) if default_specification(specification) => {
+                        has_field = true;
+                        pieces += 1;
+                    },
+                    _ => return .Missing,
+                }
+            },
+        }
+    }
+    if !has_field || pieces < 2 || literal_bytes == 0 => return .Missing;
+    var result = String {};
+    var first = true;
+    for part in form.parts {
+        if empty_text(part) => continue;
+        if !first => result.append(", ");
+        first = false;
+        match part {
+            .Text(text) => {
+                result.append("::std::string_view(");
+                quote_cpp_literal(&result, text);
+                result.append_format(f", {text.byte_length()})");
+            },
+            .Field(index, _) => {
+                result.append(names[index]);
+                let type = expressions[form.arguments[index].index].value_type;
+                match types[type.index].kind {
+                    .Builtin(.String) => result.append(".as_str()"),
+                    _ => {},
+                }
+            },
+        }
+    }
+    return .Found({
+        arguments: &&result,
+        literal_bytes: literal_bytes
+    });
+}
+
+const fn format_body(
+    types: [Type],
+    renderer: ValueEmitter,
+    &output: BodyOutput,
+    context: BodyView,
+    form: CheckedFormat
+) -> void {
+    let depth = continuation_depth(output.text);
+    let start = output.text.byte_length();
+    let append = match form.receiver {
+        .Absent => false,
+        .Present(receiver) => {
+            stage_break(&output.text, depth);
+            output.text.append("auto& cv_receiver = ");
+            renderer.place(&output, context, receiver);
+            output.text.append(";");
+            true
+        },
+    };
+    var names: Vector<String> = [];
+    for index in 0..form.arguments.length() {
+        names.push(renderer.stage_read(&output, context, form.arguments[index], index, depth));
+    }
+    if output.text.byte_length() > start => output.text.push('\n');
+    stage_break(&output.text, depth);
+    let guarded = match plain_text_parts(form, context.expressions, types, names) {
+        .Found(parts) => {
+            output.text.append_format(
+                f"if constexpr (::carven::runtime::FormatWriter::should_reserve_text<{parts.literal_bytes}ULL>()) "
+            );
+            output.text.push('{');
+            stage_break(&output.text, depth + 1);
+            output.text.append(
+                if append {
+                    "::carven::runtime::FormatWriter::append_concatenated(cv_receiver, {"
+                } else {
+                    "return ::carven::runtime::FormatWriter::concatenate({"
+                }
+            );
+            output.text.append(parts.arguments);
+            output.text.append("})");
+            if append {
+                output.text.push(';');
+                stage_break(&output.text, depth + 1);
+                output.text.append("return ::carven::runtime::Void{}");
+            }
+            output.text.push(';');
+            stage_break(&output.text, depth);
+            output.text.append("} else {");
+            stage_break(&output.text, depth + 1);
+            true
+        },
+        .Missing => false,
+    };
+    let body = if guarded { depth + 1 } else { depth };
+    match format_writes(form, context.expressions, types, names, append, body) {
+        .Found(writes) => {
+            output.dependencies.runtime(format_writer_header);
+            if writes.direct_append {
+                output.text.append_format(
+                    f"::carven::runtime::FormatWriter cv_writer(cv_receiver, {writes.minimum_size}ULL, {writes.maximum_size}ULL);"
+                );
+                output.text.append(writes.text);
+            } else {
+                output.text.append("::carven::runtime::String cv_formatted;");
+                stage_break(&output.text, body);
+                output.text.append("::carven::runtime::FormatWriter cv_writer(cv_formatted);");
+                output.text.append(writes.text);
+                stage_break(&output.text, body);
+                output.text.append("cv_writer.validate();\n");
+                stage_break(&output.text, body);
+                if append => output.text.append("cv_receiver.append(cv_formatted.as_str());");
+                else => output.text.append("return cv_formatted;");
+            }
+        },
+        .Missing => {
+            output.dependencies.runtime(format_header);
+            let format = serialize(form.parts);
+            output.text.append(
+                if append {
+                    "::carven::runtime::append_format(cv_receiver, ::std::string_view("
+                } else {
+                    "return ::carven::runtime::format(::std::string_view("
+                }
+            );
+            quote_text(&output.text, format);
+            output.text.append_format(f", {format.byte_length()})");
+            for index in 0..form.arguments.length() {
+                output.text.append_format(f", {names[index]}");
+            }
+            output.text.append(");");
+        },
+    }
+    if append {
+        stage_break(&output.text, body);
+        output.text.append("return ::carven::runtime::Void{};");
+    }
+    if guarded {
+        stage_break(&output.text, depth);
+        output.text.push('}');
+    }
+    output.text.push('\n');
+    indent(&output.text, depth - 1);
+}

@@ -1,0 +1,73 @@
+import "native_callables.hpp";
+
+private enum Route: u8 {
+    First = 1,
+    Second = 2,
+    Other = 3,
+}
+
+private struct Rejected {}
+
+private const fn step(&trace: u64, digit: u64) -> u64 {
+    trace = trace * 10 + digit;
+    return digit;
+}
+
+private fn select(&trace: u64, choice: u64) -> Route =>
+    if step(&trace, 1) == choice {
+        let cleanup = ::native_callables::Cleanup(true);
+        step(&trace, 2);
+        .First
+    } else if step(&trace, 3) == choice {
+        step(&trace, 4);
+        .Second
+    } else {
+        step(&trace, 5);
+        .Other
+    };
+
+private const fn check(allowed: bool) -> u64 throw Rejected {
+    if !allowed => throw Rejected {};
+    return 7;
+}
+
+private const fn checked(allowed: bool) -> u64 throw Rejected =>
+    if allowed {
+        let value = check(allowed)?;
+        value + 10
+    } else {
+        let value = check(allowed)?;
+        value + 20
+    };
+
+private const fn relayed(&trace: u64, choice: u64) -> u64 throw Rejected =>
+    if step(&trace, 1) == choice {
+        check(choice == 1)?
+    } else {
+        step(&trace, 2);
+        check(choice == 1)?
+    };
+
+private fn main() {
+    for choice in [1u64, 3u64, 9u64] {
+        var trace = 0u64;
+        let route = select(&trace, choice);
+        println(route as u8, trace);
+    }
+
+    try {
+        println(checked(true)?);
+        println(checked(false)?);
+    } catch {
+        Rejected(_) => println("rejected"),
+    }
+    for choice in [1u64, 3u64] {
+        var trace = 0u64;
+        try {
+            let value = relayed(&trace, choice)?;
+            println(value, trace);
+        } catch {
+            Rejected(_) => println("rejected", trace),
+        }
+    }
+}

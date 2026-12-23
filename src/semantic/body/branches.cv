@@ -1,0 +1,484 @@
+import .context using { BodyInput, Choice, BodyState, RegionResult, publish_region }
+import .conversion using { coerce, value_conversion }
+import .copies using copy_sites;
+import .draft using { checkpoint, restore, rollback, scope }
+import .scope using Local;
+import .stmt using { check_group, branch_statements, check_region, suspend_group }
+import frontend.parsing.tree using BranchBody;
+import semantic.callable.product using declaration_product;
+import semantic.failure.graph using failures_empty;
+import semantic.flow.access.delivery using validate_deliveries;
+import semantic.flow.control.condition using { known_boolean, truth }
+import semantic.flow.control.reflow using { generic_propagation, propagation_references }
+import semantic.program.catalog using application_is_rigid;
+import semantic.program.model using {
+    CheckedOptionalRegion,
+    ConstructionRequest,
+    ControlID,
+    RegionID,
+    ControlRole
+}
+import semantic.type.display using type_mismatch;
+import semantic.type.forms using { Proof, TypeRef }
+import semantic.type.query using {
+    ExpectedType,
+    body_type_model,
+    builtin_type,
+    callable_destination,
+    is_builtin,
+    prove_same_type,
+}
+import source.text using { CompileError, Span, compile_error }
+
+struct ControlType {
+    incomplete: bool,
+    context: ExpectedType,
+    merged: ExpectedType,
+    allow_pointer_narrowing: bool,
+}
+
+const fn region_context(type: ControlType) -> ExpectedType =>
+    match type.merged {
+        .Infer => type.context,
+        .Type(_) => type.merged,
+    };
+
+private const fn result_type(input: BodyInput, selected: ControlType) -> TypeRef =>
+    match selected.merged {
+        .Infer => builtin_type(body_type_model(input), .Void),
+        .Type(type) => type,
+    };
+
+// Do not publish a partial control. Known arms still have to satisfy the
+// destination, regardless of which arm needed an unavailable binding.
+const fn finish_result(
+    input: BodyInput,
+    selected: ControlType,
+    span: Span
+) -> TypeRef throw CompileError + ConstructionRequest {
+    if !selected.incomplete => return result_type(input, selected);
+    match (selected.context, selected.merged) {
+        (.Type(expected), .Type(actual)) => {
+            let model = body_type_model(input);
+            if value_conversion(model, actual, expected) == .Unavailable =>
+                throw type_mismatch(span, model, expected, actual);
+        },
+        _ => {},
+    }
+    throw ConstructionRequest::StaticBinding(input.module, span, []);
+}
+
+const fn merge_region_result(
+    input: BodyInput,
+    &state: BodyState,
+    &branch: RegionResult,
+    &selected: ControlType,
+    role: ControlRole,
+    span: Span
+) -> void throw CompileError + ConstructionRequest {
+    if role != .Value || !branch.region.exits.normal => return;
+    let model = body_type_model(input);
+    match branch.region.result {
+        .Absent => {},
+        .Present(value) => {
+            match selected.merged {
+                .Infer => {
+                    var target = branch.value_type;
+                    match selected.context {
+                        .Type(context) => match value_conversion(model, target, context) {
+                            .Unavailable | .Pending => {
+                                if callable_destination(model, context) => target = context;
+                            },
+                            .PointerRead if !selected.allow_pointer_narrowing => {},
+                            _ => { target = context; },
+                        },
+                        .Infer => {},
+                    }
+                    selected.merged = .Type(target);
+                },
+                .Type(_) => {},
+            }
+            let target = match selected.merged {
+                .Type(type) => type,
+                .Infer => {
+                    assert(false, "a normal value branch selects its result type");
+                },
+            };
+            if value_conversion(model, branch.value_type, target) == .PointerRead {
+                let contextual = match selected.context {
+                    .Type(context) => prove_same_type(model, context, target) == .Yes,
+                    .Infer => false,
+                };
+                if !selected.allow_pointer_narrowing || !contextual => throw compile_error(
+                    span,
+                    "mixed ptr target permissions require an explicit result type"
+                );
+            }
+            let converted = coerce(input, &state, value, selected.merged, span)?;
+            branch.region.result = .Present(converted);
+            branch.value_type = state.output.expressions[converted.index].value_type;
+            branch.fact.pending = state.facts[converted.index].pending;
+        },
+    }
+}
+
+const fn validate_region_result(
+    input: BodyInput,
+    state: BodyState,
+    region: RegionID,
+    value_type: TypeRef,
+    span: Span
+) -> void throw CompileError {
+    if is_builtin(body_type_model(input), value_type, .Void)
+        || !state.output.regions[region.index].exits.normal =>
+        return;
+    match state.output.regions[region.index].result {
+        .Present(_) => {},
+        .Absent => {
+            for pending in state.suspended {
+                if pending.site == region.index {
+                    match pending.destination {
+                        .Value(_, _, _) => return,
+                        _ => {},
+                    }
+                }
+            }
+            throw compile_error(span, "value-control branch requires a result");
+        },
+    }
+}
+
+const fn validate_covered_failure(proof: Proof, nonempty: bool, span: Span) throw CompileError {
+    match proof {
+        .No if !nonempty => throw compile_error(
+            span,
+            "pending failures require propagation with '?' before this value is consumed"
+        ),
+        .Yes if nonempty => throw compile_error(
+            span,
+            "propagation requires an operand that can fail"
+        ),
+        _ => {},
+    }
+}
+
+const fn validate_covered_region(
+    input: BodyInput,
+    &state: BodyState,
+    &branch: RegionResult,
+    selected: ControlType,
+    role: ControlRole,
+    span: Span,
+    first_constraint: usize
+) throw CompileError + ConstructionRequest {
+    var checked = selected;
+    merge_region_result(input, &state, &branch, &checked, role, span)?;
+    if role == .Value && !selected.incomplete && branch.region.exits.normal {
+        match branch.region.result {
+            .Present(_) => {},
+            .Absent if !is_builtin(body_type_model(input), result_type(input, checked), .Void) =>
+                throw compile_error(span, "value-control branch requires a result"),
+            .Absent => {},
+        }
+    }
+    let model = body_type_model(input);
+    for index in first_constraint..state.output.failure_constraints.length() {
+        let constraint = state.output.failure_constraints[index];
+        var nonempty = false;
+        match constraint.requirement {
+            .Nonempty => { nonempty = true; },
+            .Empty => {},
+            .Subset(_) => continue,
+        }
+        let references = if nonempty {
+            propagation_references(input, state.output.expressions, constraint.value)?
+        } else { state.output.expressions[constraint.value.index].pending };
+        let proof = failures_empty(model, references);
+        if proof == .Pending {
+            state.covered.push({
+                references: &&references,
+                check: if nonempty { .Nonempty } else { .Empty },
+                span: constraint.span,
+            });
+        } else if proof != .Yes
+            || !nonempty
+            || !generic_propagation(input, state.output, constraint.value)?
+        {
+            validate_covered_failure(proof, nonempty, constraint.span)?;
+        }
+    }
+}
+
+const fn selected_region(
+    input: BodyInput,
+    source: BranchBody,
+    &state: BodyState,
+    expected: ExpectedType,
+    role: ControlRole,
+    allow_pointer_narrowing: bool
+) -> (RegionID, TypeRef) throw CompileError + ConstructionRequest {
+    var selected = ControlType {
+        context: expected,
+        allow_pointer_narrowing: allow_pointer_narrowing,
+        merged: if role == .Value { .Infer } else { .Type(
+                builtin_type(body_type_model(input), .Void)
+            ) },
+        ...
+    };
+    var branch = check_region(input, source, &state, role, &selected)?;
+    merge_region_result(input, &state, &branch, &selected, role, source.span)?;
+    let value_type = finish_result(input, selected, source.span)?;
+    let region = publish_region(&state, (&&branch).region);
+    if role == .Value => validate_region_result(input, state, region, value_type, source.span)?;
+    return (region, value_type);
+}
+
+// Before choosing a destination, keep the arm result independent. A
+// homogeneous selection keeps its ordinary checked body and needs no replay.
+const fn checked_definition(input: BodyInput) -> bool =>
+    match input.environment {
+        .Instance(_) => true,
+        .Callable(id) => !declaration_product(input.catalog, id),
+        _ => false,
+    };
+
+// A skipped branch contributes diagnostics, never a value or an execution path.
+const fn check_inactive(
+    input: BodyInput,
+    source: BranchBody,
+    &state: BodyState,
+    expected: ExpectedType,
+    role: ControlRole,
+    allow_pointer_narrowing: bool
+) -> Vector<Span> throw CompileError + ConstructionRequest {
+    if checked_definition(input) => return [];
+    let before = checkpoint(state);
+    state.demand = .Checking;
+    state.construction = .CheckOnly;
+    var selected = ControlType {
+        context: expected,
+        merged: expected,
+        incomplete: true,
+        allow_pointer_narrowing: allow_pointer_narrowing
+    };
+    var branch = check_region(input, source, &state, role, &selected)?;
+    validate_covered_region(
+        input,
+        &state,
+        &branch,
+        selected,
+        role,
+        source.span,
+        before.failure_constraints
+    )?;
+    let region = publish_region(&state, (&&branch).region);
+    validate_deliveries(
+        input.catalog,
+        body_type_model(input),
+        state.output,
+        {
+            expressions: before.expressions,
+            regions: before.regions,
+            patterns: before.patterns,
+            controls: before.controls
+        }
+    )?;
+    let copies: Vector<Span> = if before.construction == .Ordinary
+        && state.selectors.length() == 1
+    {
+        copy_sites(input.catalog, state.output, state.selectors[0], region)
+    } else { [] };
+    rollback(&state, before);
+    return copies;
+}
+
+// A generic definition checks the unselected paths once. A concrete
+// application only owes the body selected by its own static inputs.
+const fn generic_selection(input: BodyInput) -> bool =>
+    match input.environment {
+        .Callable(id) =>
+            !declaration_product(input.catalog, id) || application_is_rigid(input.catalog, id),
+        .Instance(id) =>
+            !declaration_product(input.catalog, input.catalog.functions[id.index].callable),
+        _ => false,
+    };
+
+private const fn suspend_value(
+    source: BranchBody,
+    selected: ControlType,
+    &state: BodyState
+) -> RegionID {
+    let body = suspend_group(source.statements, &state);
+    state.suspended.last().frames[0].tail = source.tail;
+    state.suspended.last().destination = .Value(
+        region_context(selected),
+        selected.allow_pointer_narrowing,
+        source.span
+    );
+    return publish_region(&state, (&&body).region);
+}
+
+const fn arm_region(
+    input: BodyInput,
+    source: BranchBody,
+    &state: BodyState,
+    role: ControlRole,
+    &selected: ControlType,
+    &choice: Choice,
+    first: usize,
+    static_branch: bool
+) -> RegionID throw CompileError + ConstructionRequest {
+    if static_branch && !state.resuming && generic_selection(input) {
+        let copies = check_inactive(
+            input,
+            source,
+            &state,
+            selected.context,
+            role,
+            selected.allow_pointer_narrowing
+        )?;
+        if role == .Statement {
+            let body = suspend_group(branch_statements(input, source), &state);
+            state.suspended.last().copies = &&copies;
+            return publish_region(&state, (&&body).region);
+        }
+        if !choice.local
+            && match selected.context {
+                .Type(_) => true,
+                .Infer => false
+            }
+        {
+            selected.merged = selected.context;
+            let region = suspend_value(source, selected, &state);
+            state.suspended.last().copies = &&copies;
+            return region;
+        }
+    }
+    if static_branch && role == .Statement {
+        if state.resuming && state.demand == .None {
+            let body = suspend_group(branch_statements(input, source), &state);
+            return publish_region(&state, (&&body).region);
+        }
+        let start = scope(state);
+        let body = check_group(input, branch_statements(input, source), &state, .Selected)?;
+        restore(&state, start);
+        return publish_region(&state, (&&body).region);
+    }
+    if static_branch
+        && !choice.local
+        && state.demand == .None
+        && (!source.statements.is_empty() || !state.selectors.is_empty())
+    {
+        let mark = checkpoint(state);
+        state.demand = .Checking;
+        var independent = selected;
+        var branch = check_region(input, source, &state, role, &independent)?;
+        merge_region_result(input, &state, &branch, &independent, role, source.span)?;
+        selected.merged = independent.merged;
+        if state.demand == .Incomplete || independent.incomplete {
+            rollback(&state, mark);
+            return suspend_value(source, selected, &state);
+        }
+        state.demand = mark.demand;
+        return publish_region(&state, (&&branch).region);
+    }
+    if !choice.local {
+        var branch = check_region(input, source, &state, role, &selected)?;
+        merge_region_result(input, &state, &branch, &selected, role, source.span)?;
+        return publish_region(&state, (&&branch).region);
+    }
+    // On resumption the independent checks have already run. Rebuilding
+    // an unselected arm here would constrain a previously unknown local.
+    if (!state.resuming || state.demand != .None) && !generic_selection(input) {
+        let before = checkpoint(state);
+        state.demand = .Checking;
+        var independent = selected;
+        independent.merged = .Infer;
+        var branch = check_region(input, source, &state, role, &independent)?;
+        let pending = independent.incomplete || state.demand == .Incomplete;
+        if pending {
+            rollback(&state, before);
+        } else {
+            state.demand = before.demand;
+            merge_region_result(input, &state, &branch, &independent, role, source.span)?;
+            if branch.region.exits.normal {
+                match selected.merged {
+                    .Infer => { selected.merged = .Type(branch.value_type); },
+                    .Type(previous) => {
+                        if prove_same_type(
+                            body_type_model(input),
+                            previous,
+                            branch.value_type
+                        ) != .Yes =>
+                            choice.separate = true;
+                    },
+                }
+            }
+            return publish_region(&state, (&&branch).region);
+        }
+    }
+    choice.separate = true;
+    let region = publish_region(
+        &state,
+        {
+            exits: {
+                normal: true,
+                ...
+            },
+            ...
+        }
+    );
+    choice.arms.push({
+        region: region,
+        source: source,
+        locals: Vector<Local>::from_slice(state.locals.slice(first, state.locals.length()))
+    });
+    return region;
+}
+
+// Observation cannot run a header. Use only facts already present in the
+// checked body and stop at the first undecided condition, pattern or guard.
+const fn observed_region(
+    input: BodyInput,
+    state: BodyState,
+    id: ControlID
+) -> CheckedOptionalRegion {
+    match state.query {
+        .Inactive => return .Absent,
+        _ => {},
+    }
+    match state.output.controls[id.index].kind {
+        .If(branches, otherwise) => {
+            for branch in branches {
+                match known_boolean(state.output.expressions, branch.condition, input.values) {
+                    .True => return .Present(branch.body),
+                    .False => continue,
+                    .Unknown => return .Absent,
+                }
+            }
+            return otherwise;
+        },
+        .Match(subject, arms) => {
+            let value = known_boolean(state.output.expressions, subject, input.values);
+            if value == .Unknown => return .Absent;
+            for arm in arms {
+                match state.output.patterns[arm.pattern.index].kind {
+                    .Boolean(expected) => {
+                        if value != truth(expected) => continue;
+                    },
+                    .Wildcard | .Binding(_) => {},
+                    _ => return .Absent,
+                }
+                let allowed = match arm.guard {
+                    .Absent => truth(true),
+                    .Present(guard) => known_boolean(state.output.expressions, guard, input.values),
+                };
+                if allowed == .Unknown => return .Absent;
+                if allowed == .False => continue;
+                return .Present(arm.body);
+            }
+        },
+        _ => {},
+    }
+    return .Absent;
+}

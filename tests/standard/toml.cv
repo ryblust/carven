@@ -1,0 +1,97 @@
+import std::toml using { TOMLParseError, TOMLValue, TOMLValueError }
+
+private const fn check_writing() {
+    try {
+        let original = TOMLValue::parse(
+            """
+                title='demo'
+                whole=2.0
+                ratio=1.25
+                date=2024-02-29
+                local=2024-02-29T12:34:56.123
+                time=07:32:00.5
+                stamp=1979-05-27 07:32:00Z
+                point={x=1,nested={y=2}}
+                [[items]]
+                name='first'
+                [[items]]
+                name='second'
+            """
+        )?;
+        let written = original.to_toml()?;
+        let decoded = TOMLValue::parse(written)?;
+        check(decoded.get("title")?.as_str()? == "demo");
+        check(decoded.get("whole")?.kind() == .Float);
+        check(decoded.get("whole")?.as_f64()? == 2.0);
+        check(decoded.get("ratio")?.as_f64()? == 1.25);
+        check(decoded.get("date")?.kind() == .LocalDate);
+        check(decoded.get("local")?.kind() == .LocalDateTime);
+        check(decoded.get("time")?.kind() == .LocalTime);
+        check(decoded.get("stamp")?.kind() == .OffsetDateTime);
+        check(decoded.get("stamp")?.date_time_text()? == "1979-05-27 07:32:00Z");
+        check(decoded.get("point")?.get("nested")?.get("y")?.as_i64()? == 2);
+        check(decoded.get("items")?.at(1)?.get("name")?.as_str()? == "second");
+    } catch {
+        TOMLParseError(_) => fail("a written value tree must remain valid TOML"),
+        TOMLValueError(_) => fail("writing must preserve value kinds and contents"),
+    }
+}
+
+private const fn check_constructed_values() {
+    try {
+        var text = String {};
+        for scalar in 0u32..32u32 {
+            text.push(char::from_u32_unchecked(scalar));
+        }
+        text.push(char::from_u32_unchecked(0x7f));
+        text.append("\"\\é你好😀");
+        let key = "literal.key \"你好\"\n";
+
+        var document = TOMLValue::table();
+        document.set(key, TOMLValue::string(text))?;
+        document.set("count", TOMLValue::integer(1))?;
+        document.set("count", TOMLValue::integer(2))?;
+        var items = TOMLValue::array();
+        items.push(TOMLValue::boolean(true))?;
+        items.push(TOMLValue::table())?;
+        document.set("items", &&items)?;
+
+        let decoded = TOMLValue::parse(document.to_toml()?)?;
+        check(decoded.length()? == 3);
+        check(decoded.members()?[0].0 == key && decoded.members()?[1].0 == "count");
+        check(decoded.get(key)?.as_str()? == text);
+        check(decoded.get("count")?.as_i64()? == 2);
+        check(decoded.get("items")?.at(0)?.as_bool()?);
+        check(decoded.get("items")?.at(1)?.kind() == .Table);
+        check(TOMLValue::parse(TOMLValue::table().to_toml()?)?.length()? == 0);
+    } catch {
+        TOMLParseError(_) => fail("constructed keys and strings must encode as valid TOML"),
+        TOMLValueError(_) => fail("constructed values must retain order and scalar contents"),
+    }
+}
+
+const test "TOML writing preserves parsed and constructed values statically" {
+    check_writing();
+    check_constructed_values();
+}
+
+test "TOML writing preserves parsed and constructed values" {
+    check_writing();
+    check_constructed_values();
+}
+
+test "TOML writing and mutation reject incompatible receivers" {
+    try {
+        let _ = TOMLValue::string("value").to_toml()?;
+        fail("a TOML document requires a table root");
+    } catch {
+        TOMLValueError(error) => check(error == .WrongKind),
+    }
+    var scalar = TOMLValue::boolean(false);
+    try {
+        scalar.set("key", TOMLValue::integer(1))?;
+        fail("only a table can accept a key");
+    } catch {
+        TOMLValueError(error) => check(error == .WrongKind),
+    }
+}

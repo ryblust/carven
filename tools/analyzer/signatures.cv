@@ -1,0 +1,90 @@
+import frontend.parsing.completion using CallSite;
+import project.model using { Compilation, ParsedModule }
+import semantic.observation.body using DotMethod;
+import semantic.observation.description using function_description;
+import semantic.observation.factories using BuiltinMember;
+import source.text using span_text;
+import std::json using { JSONValue, JSONValueError }
+
+private const fn append_signature(
+    &signatures: JSONValue,
+    label: str,
+    note: str,
+    names: [String]
+) throw JSONValueError {
+    var item = JSONValue::object();
+    item.set("label", JSONValue::string(label))?;
+    if !note.is_empty() => item.set("documentation", JSONValue::string(note))?;
+    var parameters = JSONValue::array();
+    for name in names {
+        var parameter = JSONValue::object();
+        parameter.set("label", JSONValue::string(name))?;
+        parameters.push(&&parameter)?;
+    }
+    item.set("parameters", &&parameters)?;
+    signatures.push(&&item)?;
+}
+
+private const fn response(
+    &&signatures: JSONValue,
+    selected: usize,
+    site: CallSite
+) -> JSONValue throw JSONValueError {
+    var result = JSONValue::object();
+    result.set("signatures", &&signatures)?;
+    result.set("activeSignature", JSONValue::unsigned_integer(selected as u64))?;
+    result.set("activeParameter", JSONValue::unsigned_integer(site.argument as u64))?;
+    return result;
+}
+
+const fn source_help(
+    module: ParsedModule,
+    index: usize,
+    site: CallSite
+) -> JSONValue throw JSONValueError {
+    let function = addressof(module.syntax.functions[index]);
+    let first = match function->owner {
+        .Receiver(_) => 1usize,
+        _ => 0usize,
+    };
+    let count = function->parameters.length();
+    if first > count || (site.argument >= count - first && !site.empty) => return JSONValue::null();
+    let detail = function_description(module, *function);
+    var names: Vector<String> = [];
+    for i in first..count {
+        let span = function->parameters[i].signature_span;
+        names.push(span_text(module.source.bytes, span));
+    }
+    var signatures = JSONValue::array();
+    append_signature(&signatures, detail.declaration, detail.documentation, names)?;
+    return response(&&signatures, 0, site)?;
+}
+
+const fn member_help(
+    project: Compilation,
+    methods: [DotMethod],
+    members: [BuiltinMember],
+    call: str,
+    site: CallSite
+) -> JSONValue throw JSONValueError {
+    for method in methods {
+        if method.name == call =>
+            return source_help(project.modules[method.declaration.source], method.function, site)?;
+    }
+    var signatures = JSONValue::array();
+    var selected = 0usize;
+    var found = false;
+    for member in members {
+        if member.property => continue;
+        if !found
+            && (site.argument < member.parameters.length()
+                || (site.empty && member.empty_arguments))
+        {
+            selected = signatures.length()?;
+            found = true;
+        }
+        append_signature(&signatures, member.detail, member.note, member.parameters)?;
+    }
+    if !found => return JSONValue::null();
+    return response(&&signatures, selected, site)?;
+}

@@ -1,0 +1,4 @@
+private fn main(args) {
+    assert(args.length() == 2 && args[0] == "legacy");
+    println(args[0], args[1]);
+}

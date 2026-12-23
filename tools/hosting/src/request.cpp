@@ -1,13 +1,8 @@
-module;
-
 #include <carven/hosting/request.hpp>
 
-module carven:hosting.request.impl;
-
-import :support.invariant;
-import std;
-
-extern "C++" {
+#include <atomic>
+#include <exception>
+#include <limits>
 
 HostRequestState::HostRequestState(void* context) noexcept
     : mutex(),
@@ -18,7 +13,7 @@ HostRequestState::HostRequestState(void* context) noexcept
     static auto next = std::atomic<std::uint64_t>(1);
     id = next.fetch_add(1, std::memory_order_relaxed);
     if (id == 0 || id == std::numeric_limits<std::uint64_t>::max()) {
-        invariant_violation("hosting request identities exhausted");
+        std::terminate();
     }
 }
 
@@ -56,5 +51,3 @@ auto hosting_request_active(const std::shared_ptr<HostRequestState>& state) noex
     const auto lock = std::lock_guard(state->mutex);
     return state->phase == HostRequestState::Phase::Pending;
 }
-
-} // extern "C++"

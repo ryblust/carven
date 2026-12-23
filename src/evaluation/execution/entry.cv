@@ -1,0 +1,545 @@
+import .diagnostic using execution_failure;
+import .machine using { advance, advance_slice, start_call, start_test }
+import .model using {
+    Evaluation,
+    ExecutionStage,
+    ProgramView,
+    Transfer,
+    admit_construction,
+    copy_operand,
+    append_execution_issue,
+    append_report_issues,
+    check_construction,
+}
+import .stack using { Machine, machine, pop_value }
+import evaluation.native.model using ExecutionInput;
+import evaluation.native.pending using NativeProgress;
+import evaluation.value.access using unit;
+import evaluation.value.freeze using { FreezeError, Frozen, FrozenView, frozen_work, load }
+import evaluation.value.storage using {
+    Memory,
+    ObjectID,
+    own_storage,
+    store,
+    value_view,
+    ValueView,
+    has_value,
+    has_object,
+    dense_values,
+    value_row
+}
+import output.capture using CapturedOutput;
+import semantic.body.operand using { parameter_use, value_delivery }
+import semantic.callable.contracts using { call_parameter, function_source }
+import semantic.callable.equations using canonical_equation;
+import semantic.program.model using {
+    AnalysisFailure,
+    AnalysisIssue,
+    CheckedProgramView,
+    DeclarationSource,
+    FunctionID,
+}
+import semantic.program.product using CheckedProgram;
+import semantic.type.canonical using same_type;
+import semantic.type.contents using has;
+
+struct FunctionRequest {
+    function: FunctionID,
+    arguments: FrozenView,
+}
+
+const fn program_view(program: CheckedProgramView) -> ProgramView => {
+    sources: program.sources,
+    callables: program.callables,
+    declarations: program.declarations,
+    types: program.types,
+    type_contents: program.type_contents,
+    type_parameters: program.type_forms.parameters,
+    functions: program.functions,
+    tests: program.tests,
+    records: program.records,
+    enums: program.enums,
+    constants: .Completed(program.constants),
+    ...
+};
+
+enum FunctionDisposition {
+    Returned,
+    Raised,
+    Cancelled
+}
+
+struct FunctionExecution {
+    result: Evaluation,
+    disposition: FunctionDisposition,
+}
+
+enum FunctionEnd {
+    Running,
+    Returned,
+    Escaped(Transfer),
+}
+
+struct FunctionActivation {
+    execution: Machine,
+    location: DeclarationSource,
+    end: FunctionEnd,
+    started: bool,
+}
+
+// Arguments are an independently owned graph in this program's type domain.
+const fn execute_function(
+    program: CheckedProgram,
+    request: FunctionRequest,
+    const stage: ExecutionStage,
+    input: ExecutionInput
+) -> Evaluation throw AnalysisFailure => execute_selected(program.view(), request, stage, input)?;
+
+private const fn execute_selected(
+    view: CheckedProgramView,
+    request: FunctionRequest,
+    const stage: ExecutionStage,
+    input: ExecutionInput
+) -> Evaluation throw AnalysisFailure {
+    var activation = prepare_function(view, request, stage, input)?;
+    let finished = advance_function(view, &activation, false, 0);
+    assert(finished == .Finished, "an unbounded activation runs to completion");
+    let executed = finish_function(program_view(view), &&activation, false)?;
+    return (&&executed).result;
+}
+
+// A host request owns its runtime graph in the checked program's type domain.
+const fn prepare_host_function(
+    program: CheckedProgramView,
+    function: FunctionID,
+    &&memory: Memory,
+    roots: [ObjectID],
+    input: ExecutionInput,
+    effects: bool
+) -> FunctionActivation throw AnalysisFailure {
+    require_argument_types(program, function, value_view(memory.values), roots);
+    let location = function_source(
+        program.declarations,
+        program.callables,
+        program.functions[function.index]
+    );
+    var execution = machine(input, .Interpreted);
+    execution.scheduling = .Hosted(effects);
+    execution.state.result.memory = &&memory;
+    try {
+        check_construction(location.source, location.span, execution.state)?;
+        // Hidden text and slice backing belong to the activation just like
+        // the visible parameters. None enter the body's temporary scopes.
+        for index in 0..execution.state.result.memory.values.indices.length() {
+            let object = ObjectID { index };
+            if has_object(execution.state.result.memory.values, object) =>
+                own_storage(&execution.state.result.memory, object);
+        }
+        enter_function(program, function, roots, location, &execution)?;
+        return {
+            execution: &&execution,
+            location: location,
+            end: .Running,
+            ...
+        };
+    } catch {
+        Transfer(exit) => {
+            let state = (&&execution).state;
+            throw execution_failure(program_view(program), &&state, exit);
+        },
+    }
+}
+
+// A referent may be revoked after submission and before the first VM step.
+const fn admit_host_arguments(&activation: FunctionActivation) -> bool {
+    if activation.started => return true;
+    for value in activation.execution.state.result.memory.values.payloads {
+        match value.kind {
+            .Native(carrier) if !(carrier.alive() as bool) => return false,
+            _ => {},
+        }
+    }
+    activation.started = true;
+    return true;
+}
+
+const fn advance_host_function(
+    program: CheckedProgram,
+    &activation: FunctionActivation,
+    quantum: usize
+) -> NativeProgress => advance_function(program.view(), &activation, true, quantum);
+
+const fn finish_host_function(
+    program: CheckedProgramView,
+    &&activation: FunctionActivation
+) -> FunctionExecution throw AnalysisFailure =>
+    finish_function(program_view(program), &&activation, true)?;
+
+private const fn prepare_function(
+    program: CheckedProgramView,
+    request: FunctionRequest,
+    const stage: ExecutionStage,
+    input: ExecutionInput
+) -> FunctionActivation throw AnalysisFailure {
+    let function = request.function;
+    let arguments = request.arguments;
+    let signature = canonical_equation(
+        program.callables,
+        program.functions[function.index].callable
+    );
+    let location = function_source(
+        program.declarations,
+        program.callables,
+        program.functions[function.index]
+    );
+    if stage == .Static && !signature.constant {
+        throw AnalysisFailure {
+            issues: [
+                .Source({
+                    module: location.source,
+                    error: {
+                        span: location.span,
+                        message: "static execution requires a const function",
+                        ...
+                    },
+                })
+            ],
+            output: CapturedOutput::new(),
+        };
+    }
+    require_argument_types(program, function, dense_values(arguments.values()), arguments.roots());
+
+    var execution = machine(input, stage);
+    try {
+        admit_construction(
+            location.source,
+            location.span,
+            frozen_work(arguments),
+            execution.state
+        )?;
+        let loaded = load(arguments, &execution.state.result.memory);
+        check_construction(location.source, location.span, execution.state)?;
+        enter_function(program, function, loaded, location, &execution)?;
+        return {
+            execution: &&execution,
+            location: location,
+            end: .Running,
+            ...
+        };
+    } catch {
+        Transfer(exit) => {
+            let state = (&&execution).state;
+            throw execution_failure(program_view(program), &&state, exit);
+        },
+    }
+}
+
+private const fn require_argument_types(
+    program: CheckedProgramView,
+    function: FunctionID,
+    values: ValueView,
+    roots: [ObjectID]
+) {
+    assert(
+        roots.length() == program.functions[function.index].parameters.length(),
+        "execution arguments match the function's runtime parameters"
+    );
+    for index in 0..roots.length() {
+        let root = roots[index];
+        let parameter = call_parameter(
+            program.callables,
+            program.functions,
+            .Instance(function),
+            index
+        );
+        assert(has_value(values, root), "an execution argument names an existing value");
+        assert(
+            same_type(value_row(values, root.index)[0].value_type, parameter.value_type),
+            "execution argument types match their parameter contracts"
+        );
+    }
+}
+
+private const fn enter_function(
+    program: CheckedProgramView,
+    function: FunctionID,
+    roots: [ObjectID],
+    location: DeclarationSource,
+    &execution: Machine
+) throw Transfer {
+    var prepared = Vector<ObjectID>::with_capacity(roots.length());
+    for index in 0..roots.length() {
+        let parameter = call_parameter(
+            program.callables,
+            program.functions,
+            .Instance(function),
+            index
+        );
+        // Request roots behave like addressable checked operands at delivery.
+        prepared.push(
+            match value_delivery(
+                true,
+                !has(program.type_contents, parameter.value_type, .Storage),
+                parameter_use(parameter)
+            ) {
+                .Copy => {
+                    copy_operand(location.source, location.span, roots[index], &execution.state)?
+                },
+                .Read | .Write | .Move | .Owned => roots[index],
+            }
+        );
+        check_construction(location.source, location.span, execution.state)?;
+    }
+    start_call(&execution, function, prepared, location.source, location.span);
+}
+
+private const fn advance_function(
+    program: CheckedProgramView,
+    &activation: FunctionActivation,
+    const bounded: bool,
+    quantum: usize
+) -> NativeProgress {
+    match activation.end {
+        .Returned | .Escaped(_) => return .Finished,
+        .Running => {},
+    }
+    let view = program_view(program);
+    try {
+        let progress = const if bounded {
+            advance_slice(view, &activation.execution, quantum)?
+        } else {
+            advance(view, &activation.execution)?
+        };
+        match progress {
+            .Paused => return .Runnable,
+            .Waiting => return .Waiting,
+            .Completed => {},
+            .BindInstance(_)
+                | .NeedConstant(_)
+                | .NeedEnumCode(_)
+                | .NeedContract(_)
+                | .Yield(_, _)
+                | .Prepared(_) =>
+                assert(false, "published execution contains no unresolved source dependencies"),
+        }
+        activation.execution.state.result.value = pop_value(&activation.execution).object;
+        check_construction(
+            activation.location.source,
+            activation.location.span,
+            activation.execution.state
+        )?;
+        activation.end = .Returned;
+    } catch {
+        Transfer(exit) => { activation.end = .Escaped(exit); },
+    }
+    return .Finished;
+}
+
+private const fn finish_function(
+    program: ProgramView,
+    &&activation: FunctionActivation,
+    const retain_failure: bool
+) -> FunctionExecution throw AnalysisFailure {
+    let end = activation.end;
+    var state = (&&activation).execution.state;
+    match end {
+        .Returned => return {
+            result: (&&state).result,
+            disposition: .Returned
+        },
+        .Escaped(exit) => {
+            const if retain_failure {
+                match exit {
+                    .Failure(failure) => {
+                        state.result.value = failure.value;
+                        return {
+                            result: (&&state).result,
+                            disposition: .Raised
+                        };
+                    },
+                    .Cancelled(_, _) => return {
+                        result: (&&state).result,
+                        disposition: .Cancelled
+                    },
+                    _ => {},
+                }
+            }
+            throw execution_failure(program, &&state, exit);
+        },
+        .Running => {
+            assert(false, "only a terminal activation has a result");
+        },
+    }
+}
+
+private const fn execute_entry(
+    program: CheckedProgramView,
+    entry: FunctionID,
+    arguments: [String],
+    input: ExecutionInput
+) -> Evaluation throw AnalysisFailure {
+    var memory = Memory {};
+    var roots: Vector<ObjectID> = [];
+    if !program.functions[entry.index].parameters.is_empty() {
+        let parameter = call_parameter(program.callables, program.functions, .Instance(entry), 0);
+        let element_type = match program.types[parameter.value_type.index].kind {
+            .Vector(element) => element,
+            _ => {
+                assert(false, "a checked entry argument has type Vector<String>");
+            },
+        };
+        var elements = Vector<ObjectID>::with_capacity(arguments.length());
+        for argument in arguments {
+            elements.push(
+                store(
+                    &memory,
+                    {
+                        value_type: element_type,
+                        kind: .Text(argument)
+                    }
+                )
+            );
+        }
+        roots.push(
+            store(
+                &memory,
+                {
+                    value_type: parameter.value_type,
+                    kind: .Vector({
+                        elements: &&elements,
+                        capacity: arguments.length()
+                    })
+                }
+            )
+        );
+    }
+    try {
+        let frozen = Frozen::freeze(memory, roots)?;
+        return execute_selected(
+            program,
+            {
+                function: entry,
+                arguments: FrozenView::of(frozen)
+            },
+            .Interpreted,
+            input
+        )?;
+    } catch {
+        FreezeError(error) => throw AnalysisFailure {
+            issues: [
+                .Source({
+                    module: function_source(
+                        program.declarations,
+                        program.callables,
+                        program.functions[entry.index]
+                    ).source,
+                    error: {
+                        span: function_source(
+                            program.declarations,
+                            program.callables,
+                            program.functions[entry.index]
+                        ).span,
+                        message: error.message,
+                        ...
+                    }
+                })
+            ],
+            output: CapturedOutput::new(),
+        },
+    }
+}
+
+const fn execute(
+    checked: CheckedProgram,
+    arguments: [String],
+    input: ExecutionInput
+) -> Evaluation throw AnalysisFailure {
+    let program = checked.view();
+    return match program.entry {
+        .Present(id) => execute_entry(program, id, arguments, input)?,
+        .Absent => {
+            var execution = machine(input, .Interpreted);
+            try {
+                execution.state.result.value = unit(program_view(program), &execution.state);
+                check_construction(0, {}, execution.state)?;
+                (&&execution).state.result
+            } catch {
+                Transfer(exit) => {
+                    let state = (&&execution).state;
+                    throw execution_failure(program_view(program), &&state, exit);
+                },
+            }
+        },
+    };
+}
+
+// Static tests completed during analysis. Runtime tests share completed values,
+// while start_test supplies a new budget, local frame and report context per case.
+// Count completed tests, not reports. One test can fail several checks,
+// and an assertion can stop the suite before the next test starts.
+struct TestProgress {
+    checked: usize,
+    passed: usize,
+    failed: usize,
+}
+
+const fn execute_tests(
+    checked: CheckedProgram,
+    input: ExecutionInput,
+    &progress: TestProgress
+) -> CapturedOutput throw AnalysisFailure {
+    progress = {};
+    let program = checked.view();
+    let view = program_view(program);
+    var execution = machine(input, .Interpreted);
+    var issues: Vector<AnalysisIssue> = [];
+    for index in 0..program.tests.length() {
+        if program.tests[index].stage != .Runtime {
+            progress.checked += 1;
+            continue;
+        }
+        let first_issue = issues.length();
+        let first_report = execution.state.reports.length();
+        var aborted = false;
+        try {
+            start_test(view, &execution, { index: index }, input.runtime_limits)?;
+            match advance(view, &execution)? {
+                .Completed => {},
+                .Paused
+                    | .Waiting
+                    | .BindInstance(_)
+                    | .NeedConstant(_)
+                    | .NeedEnumCode(_)
+                    | .NeedContract(_)
+                    | .Yield(_, _)
+                    | .Prepared(_) =>
+                    assert(false, "published tests contain no unresolved source dependencies"),
+            }
+            append_report_issues(
+                &issues,
+                execution.state.reports.slice(first_report, execution.state.reports.length())
+            );
+        } catch {
+            Transfer(exit) => {
+                append_report_issues(
+                    &issues,
+                    execution.state.reports.slice(first_report, execution.state.reports.length())
+                );
+                append_execution_issue(&issues, exit);
+                match exit {
+                    .Assertion => { aborted = true; },
+                    _ => {},
+                }
+            },
+        }
+        if issues.length() == first_issue => progress.passed += 1;
+        else => progress.failed += 1;
+        if aborted => break;
+    }
+    let output = (&&execution).state.result.output;
+    if !issues.is_empty() => throw AnalysisFailure {
+        issues: &&issues,
+        output: &&output
+    };
+    return output;
+}

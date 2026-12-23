@@ -1,0 +1,152 @@
+import .model using { ArchiveView, CandidateHeader, ProductDependency }
+import .pack using archive_parts;
+import project.model using ParsedModule;
+import semantic.product.codec.atoms using read_callable_id;
+import semantic.product.codec.binary using { ArchiveRange, ProductError, Reader, read_source_span }
+import semantic.product.proof.binding using ProofScope;
+import semantic.product.reference.context using finish_decoding;
+import semantic.product.reference.identity using Identities;
+import semantic.product.reference.restore using {
+    ReferenceGraph,
+    binding,
+    bytes_at,
+    complete_binding,
+    frame_at,
+}
+import semantic.program.catalog using { Catalog, catalog_view, declared_callable }
+import semantic.program.model using { CallableID, ConstructionRequest }
+
+const fn read_blob(&reader: Reader, base: usize) -> ArchiveRange throw ProductError {
+    let count = reader.count()?;
+    let start = reader.position();
+    reader.take(count)?;
+    return {
+        start: base + start,
+        end: base + start + count
+    };
+}
+
+struct ArchivedInterfaces {
+    references: ArchiveRange,
+    observations: ArchiveRange,
+    candidates: Vector<CandidateHeader>,
+}
+
+private const fn read_edges(
+    &reader: Reader,
+    count: usize
+) -> (Vector<usize>, Vector<String>) throw ProductError {
+    var local: Vector<usize> = [];
+    for _ in 0..reader.sequence()? {
+        let slot = reader.count()?;
+        if slot >= count =>
+            throw ProductError { message: "a callable edge is outside its archive" };
+        local.push(slot);
+    }
+    var external: Vector<String> = [];
+    for _ in 0..reader.sequence()? {
+        external.push(reader.text()?);
+    }
+    return (&&local, &&external);
+}
+
+const fn read_interfaces(archive: ArchiveView) -> ArchivedInterfaces throw ProductError {
+    if archive.bytes.is_empty() => return {};
+    let parts = archive_parts(archive)?;
+    var reader = Reader::archive(bytes_at(archive, parts.interfaces)?);
+    let references = read_blob(&reader, parts.interfaces.start)?;
+    let observations = read_blob(&reader, parts.interfaces.start)?;
+
+    let count = reader.sequence()?;
+    var headers: Vector<CandidateHeader> = [];
+    for _ in 0..count {
+        let start = parts.interfaces.start + reader.position();
+        let owner = reader.text()?;
+        let application_key = reader.text()?;
+        let declaration = application_key.is_empty();
+        if !reader.boolean()? {
+            headers.push({
+                owner: &&owner,
+                application_key: &&application_key,
+                declaration: declaration,
+                record: {
+                    start: start,
+                    end: parts.interfaces.start + reader.position()
+                },
+                ...
+            });
+            continue;
+        }
+        let (producers, external_producers) = read_edges(&reader, count)?;
+        let (runtime_callees, external_callees) = read_edges(&reader, count)?;
+        let scope = match reader.byte()? {
+            0u8 => ProofScope::Observations,
+            1u8 => .DeclarationSurface,
+            2u8 => .SourceClosure,
+            _ => throw ProductError { message: "unknown interface proof scope" },
+        };
+        let module = reader.text()?;
+        let digest = (reader.integer()?, reader.integer()?);
+        let origin = read_source_span(&reader)?;
+        let local_references = read_blob(&reader, parts.interfaces.start)?;
+        let inputs = read_blob(&reader, parts.interfaces.start)?;
+        let identity_payload = read_blob(&reader, parts.interfaces.start)?;
+        let interface_payload = read_blob(&reader, parts.interfaces.start)?;
+        let preparation_payload = read_blob(&reader, parts.interfaces.start)?;
+        headers.push({
+            owner: &&owner,
+            application_key: &&application_key,
+            module: &&module,
+            source_digest: digest,
+            producers: &&producers,
+            external_producers: &&external_producers,
+            runtime_callees: &&runtime_callees,
+            external_callees: &&external_callees,
+            declaration: declaration,
+            available: true,
+            scope: scope,
+            origin: origin,
+            local_references: local_references,
+            inputs: inputs,
+            identity_payload: identity_payload,
+            interface_payload: interface_payload,
+            preparation_payload: preparation_payload,
+            record: {
+                start: start,
+                end: parts.interfaces.start + reader.position()
+            },
+        });
+    }
+    reader.finish()?;
+    return {
+        references: references,
+        observations: observations,
+        candidates: &&headers
+    };
+}
+
+const fn candidate_callable(
+    archive: ArchiveView,
+    header: CandidateHeader,
+    &graph: ReferenceGraph,
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    &identities: Identities
+) -> CallableID throw ProductError + ProductDependency + ConstructionRequest {
+    var state = binding(archive, header, catalog_view(catalog), identities)?;
+    let frame = frame_at(archive, header.identity_payload)?;
+    graph.bind_frame(archive, &state, frame, modules, &catalog, &identities)?;
+    complete_binding(&state, &catalog)?;
+    var input = graph.decoder(archive, frame, state, modules, catalog, addressof(&identities))?;
+    let callable = read_callable_id(&input)?;
+    finish_decoding(input)?;
+    if identities.key(catalog.callables[callable.index].definition) != header.owner =>
+        throw ProductError { message: "a callable identity differs from its source owner", };
+    let original = declared_callable(
+        catalog_view(catalog),
+        catalog.callables[callable.index].definition
+    );
+    if (original.index == callable.index) != header.declaration =>
+        throw ProductError { message: "a callable identity differs from its declaration role", };
+    return callable;
+}

@@ -1,0 +1,566 @@
+import frontend.lexing.token using TokenKind;
+import source.text using { Span, byte_span }
+
+struct ExprID {
+    index: usize,
+}
+
+struct PatternID {
+    index: usize,
+}
+
+struct BindingTargetID {
+    index: usize,
+}
+
+struct SyntaxTypeID {
+    index: usize,
+}
+
+struct SyntaxRecordID {
+    index: usize,
+}
+
+enum GenericParameterKind {
+    Type,
+    Failures,
+}
+
+struct PredicateName {
+    name: String,
+    span: Span,
+}
+
+struct GenericParameter {
+    name: String,
+    name_span: Span,
+    kind: GenericParameterKind,
+    bounds: Vector<PredicateName>,
+    span: Span,
+}
+
+enum SyntaxArgument {
+    Projection(ExprID),
+    Type(SyntaxTypeID),
+    Failures(FailureClause),
+}
+
+struct PathPart {
+    name: String,
+    span: Span,
+    arguments: Vector<SyntaxArgument>,
+}
+
+struct SourcePath {
+    global: bool,
+    parts: Vector<PathPart>,
+}
+
+struct CallableTypeParameter {
+    value_type: SyntaxTypeID,
+    access: ParameterAccess,
+    span: Span,
+}
+
+struct CallableTypeSyntax {
+    parameters: Vector<CallableTypeParameter>,
+    result: SyntaxTypeID,
+    failures: FailureClause,
+}
+
+enum SyntaxTypeKind {
+    Named(SourcePath),
+    Pointer(SyntaxTypeID, ParameterAccess),
+    Slice(SyntaxTypeID),
+    Array(SyntaxTypeID, ExprID),
+    Tuple(Vector<SyntaxTypeID>),
+    Callable(CallableTypeSyntax),
+}
+
+struct TypeSyntax {
+    kind: SyntaxTypeKind,
+    span: Span,
+}
+
+enum TypeAnnotation {
+    Inferred,
+    Explicit(SyntaxTypeID),
+}
+
+struct Initializer {
+    name: String,
+    value: ExprID,
+    span: Span,
+}
+
+const fn initializer_name(field: Initializer) -> Span {
+    let start = field.span.start as usize;
+    return byte_span(start, start + field.name.byte_length());
+}
+
+enum InterpolationPartKind {
+    Text(String),
+    Hole(ExprID, Vector<InterpolationPart>),
+}
+
+struct InterpolationPart {
+    kind: InterpolationPartKind,
+    span: Span,
+}
+
+struct LambdaCapture {
+    name: String,
+    span: Span,
+    access: ParameterAccess,
+}
+
+struct LambdaParameter {
+    target: BindingTargetID,
+    span: Span,
+    access: ParameterAccess,
+    value_type: TypeAnnotation,
+}
+
+struct Lambda {
+    captures: Vector<LambdaCapture>,
+    parameters: Vector<LambdaParameter>,
+    result: TypeAnnotation,
+    failures: FailureClause,
+    body: Vector<Statement>,
+    body_span: Span,
+    expression_body: bool,
+}
+
+enum ExpressionKind {
+    Integer(String),
+    Floating(String),
+    Text(String),
+    CString(String),
+    Interpolation(Vector<InterpolationPart>),
+    Character(char),
+    Boolean(bool),
+    Null,
+    Path(SourcePath),
+    Group(ExprID),
+    Range(ExprID, ExprID, bool),
+    Call(ExprID, Vector<ExprID>),
+    Lambda(Lambda),
+    Unary(TokenKind, ExprID),
+    Binary(TokenKind, ExprID, ExprID),
+    Field(ExprID, PathPart),
+    Case(String),
+    Index(ExprID, ExprID),
+    Construct(TypeAnnotation, Vector<Initializer>, bool),
+    PositionalConstruct(TypeAnnotation, Vector<ExprID>),
+    Elements(Vector<ExprID>),
+    Repeat(ExprID, ExprID),
+    Cast(ExprID, SyntaxTypeID),
+    Await(ExprID),
+    Propagate(ExprID),
+    Tuple(Vector<ExprID>),
+    ForValue(ForForm, ExprID),
+    ConstBlock(ConstBlock),
+    If(IfForm),
+    Match(MatchForm),
+    Try(TryForm),
+    // The first argument is the input written to the left of the operator.
+    Pipeline(ExprID, Vector<ExprID>),
+}
+
+// Describes spelling only. Binding and range checks belong to the use site.
+enum NumericContext {
+    Fixed,
+    Integer,
+    Floating,
+}
+
+struct Expression {
+    kind: ExpressionKind,
+    numeric: NumericContext,
+    span: Span,
+}
+
+enum BindingTargetKind {
+    Name(String),
+    Tuple(Vector<BindingTargetID>),
+}
+
+struct BindingTarget {
+    kind: BindingTargetKind,
+    span: Span,
+}
+
+enum BindingKind {
+    Let,
+    Var,
+    Const,
+    Async,
+}
+
+enum SourceStage {
+    Runtime,
+    Static,
+}
+
+struct ForForm {
+    stage: SourceStage,
+    access: ParameterAccess,
+    target: BindingTargetID,
+    value_type: TypeAnnotation,
+    iterable: ExprID,
+    body: Vector<Statement>,
+}
+
+struct CForForm {
+    initializer: Vector<Statement>,
+    condition: ExprID,
+    steps: Vector<Statement>,
+    body: Vector<Statement>,
+}
+
+enum StatementKind {
+    Bind(BindingTargetID, BindingKind, TypeAnnotation, ExprID),
+    ConstBlock(BindingTargetID, ExprID),
+    Assign(ExprID, TokenKind, ExprID),
+    Update(ExprID, TokenKind),
+    Return(ExprID),
+    ReturnVoid,
+    Throw(ExprID),
+    Rethrow,
+    Expression(ExprID),
+    Control(ExprID),
+    While(OptionalExpr, Vector<Statement>),
+    For(ForForm),
+    CFor(CForForm),
+    Break,
+    Continue,
+}
+
+struct Statement {
+    kind: StatementKind,
+    span: Span,
+}
+
+struct PatternField {
+    name: String,
+    pattern: PatternID,
+    span: Span,
+}
+
+enum PatternKind {
+    Wildcard,
+    Binding(String, ParameterAccess),
+    Constraint(SyntaxTypeID),
+    Integer(String),
+    Floating(String),
+    Text(String),
+    Character(char),
+    Boolean(bool),
+    Case(TypeAnnotation, String, Vector<PatternID>),
+    Tuple(Vector<PatternID>),
+    Array(Vector<PatternID>),
+    Record(TypeAnnotation, Vector<PatternField>, bool),
+    Or(Vector<PatternID>),
+    Range(OptionalExpr, OptionalExpr, bool),
+}
+
+struct Pattern {
+    kind: PatternKind,
+    name_span: Span,
+    span: Span,
+}
+
+enum OptionalExpr {
+    None,
+    Value(ExprID),
+}
+
+struct BranchBody {
+    statements: Vector<Statement>,
+    tail: OptionalExpr,
+    span: Span,
+    braced: bool,
+}
+
+struct IfBranch {
+    condition: ExprID,
+    tested_type: TypeAnnotation,
+    body: BranchBody,
+}
+
+enum OptionalBranch {
+    None,
+    Value(BranchBody),
+}
+
+struct IfForm {
+    stage: SourceStage,
+    branches: Vector<IfBranch>,
+    otherwise: OptionalBranch,
+    span: Span,
+}
+
+struct MatchArm {
+    pattern: PatternID,
+    guard: OptionalExpr,
+    body: BranchBody,
+    span: Span,
+}
+
+struct MatchForm {
+    stage: SourceStage,
+    subject: ExprID,
+    arms: Vector<MatchArm>,
+    span: Span,
+}
+
+enum CatchPatternKind {
+    Wildcard,
+    Typed(SyntaxTypeID, PatternID),
+}
+
+struct CatchAlternative {
+    kind: CatchPatternKind,
+    span: Span,
+}
+
+struct CatchArm {
+    alternatives: Vector<CatchAlternative>,
+    guard: OptionalExpr,
+    body: BranchBody,
+    span: Span,
+}
+
+struct TryForm {
+    body: BranchBody,
+    arms: Vector<CatchArm>,
+    span: Span,
+}
+
+enum ParameterAccess {
+    Read,
+    Write,
+    Take,
+}
+
+struct Parameter {
+    stage: SourceStage,
+    access: ParameterAccess,
+    target: BindingTargetID,
+    value_type: TypeAnnotation,
+    span: Span,
+    signature_span: Span,
+}
+
+struct RecordField {
+    name: String,
+    value_type: TypeAnnotation,
+    span: Span,
+    signature_span: Span,
+}
+
+enum Visibility {
+    Private,
+    Craft,
+    Export,
+}
+
+const fn member_visibility(owner: Visibility, member: Visibility) -> Visibility =>
+    if member == .Private { .Private } else { owner };
+
+struct NativeDeclaration {
+    target: SourcePath,
+    implicit: bool,
+}
+
+enum FunctionBody {
+    Source(Vector<Statement>),
+    Native(NativeDeclaration),
+}
+
+enum FailureClause {
+    Inferred,
+    Explicit(Vector<SyntaxTypeID>),
+}
+
+enum FunctionOwner {
+    Module,
+    Associated(SyntaxRecordID),
+    Receiver(SyntaxRecordID),
+}
+
+enum FunctionRole {
+    Named,
+    Entry,
+    TypeBlock
+}
+
+struct Function {
+    name: String,
+    name_span: Span,
+    signature_span: Span,
+    owner: FunctionOwner,
+    role: FunctionRole,
+    cpp_export: bool,
+    result_has_values: bool,
+    visibility: Visibility,
+    constant: bool,
+    asynchronous: bool,
+    generic_parameters: Vector<GenericParameter>,
+    parameters: Vector<Parameter>,
+    result: TypeAnnotation,
+    failures: FailureClause,
+    body: FunctionBody,
+    span: Span,
+}
+
+// A closed application alone cannot prove what a contextual case would bind
+// to in the source recipe of a generic function or a generic receiver.
+const fn fixed_signature(syntax: SyntaxFile, function: Function) -> bool {
+    if !function.generic_parameters.is_empty() => return false;
+    for parameter in function.parameters {
+        if parameter.stage == .Static => return false;
+    }
+    return match function.owner {
+        .Module => true,
+        .Associated(record) | .Receiver(record) =>
+            syntax.records[record.index].generic_parameters.is_empty(),
+    };
+}
+
+struct Constant {
+    name: String,
+    name_span: Span,
+    signature_span: Span,
+    visibility: Visibility,
+    value_type: TypeAnnotation,
+    initializer: ExprID,
+    span: Span,
+}
+
+enum TestName {
+    Anonymous,
+    Named(String),
+}
+
+struct ConstBlock {
+    label: TestName,
+    body: Vector<Statement>,
+}
+
+struct Test {
+    name: TestName,
+    stage: SourceStage,
+    asynchronous: bool,
+    contains_const_block: bool,
+    body: Vector<Statement>,
+    span: Span,
+}
+
+enum RecordKind {
+    Struct,
+    Class,
+}
+
+struct Record {
+    name: String,
+    name_span: Span,
+    signature_span: Span,
+    kind: RecordKind,
+    visibility: Visibility,
+    generic_parameters: Vector<GenericParameter>,
+    fields: Vector<RecordField>,
+    span: Span,
+}
+
+struct EnumCase {
+    name: String,
+    name_span: Span,
+    payload: Vector<SyntaxTypeID>,
+    initializer: OptionalExpr,
+    span: Span,
+}
+
+struct Enum {
+    underlying: TypeAnnotation,
+    name: String,
+    name_span: Span,
+    signature_span: Span,
+    visibility: Visibility,
+    generic_parameters: Vector<GenericParameter>,
+    cases: Vector<EnumCase>,
+    span: Span,
+}
+
+enum ImportOrigin {
+    Root,
+    Relative,
+    Craft(String),
+}
+
+struct ImportReference {
+    origin: ImportOrigin,
+    components: Vector<String>,
+}
+
+struct ImportSelection {
+    name: String,
+    local_name: String,
+    name_span: Span,
+    local_span: Span,
+    span: Span,
+}
+
+struct Import {
+    reference: ImportReference,
+    path_span: Span,
+    selections: Vector<ImportSelection>,
+    wildcard: bool,
+    span: Span,
+}
+
+enum HeaderPath {
+    Angle(String),
+    Quoted(String),
+}
+
+struct NativeSelection {
+    path: SourcePath,
+    local_name: String,
+    local_span: Span,
+    span: Span,
+}
+
+enum HeaderSelection {
+    None,
+    Explicit(Vector<NativeSelection>),
+    Open(SourcePath),
+}
+
+struct HeaderImport {
+    path: HeaderPath,
+    path_span: Span,
+    selection: HeaderSelection,
+    span: Span,
+}
+
+struct CppSourceFragment {
+    form_span: Span,
+    payload_span: Span,
+}
+
+struct SyntaxFile {
+    imports: Vector<Import>,
+    headers: Vector<HeaderImport>,
+    cpp_source_fragments: Vector<CppSourceFragment>,
+    types: Vector<TypeSyntax>,
+    expressions: Vector<Expression>,
+    patterns: Vector<Pattern>,
+    binding_targets: Vector<BindingTarget>,
+    functions: Vector<Function>,
+    constants: Vector<Constant>,
+    const_blocks: Vector<ExprID>,
+    tests: Vector<Test>,
+    records: Vector<Record>,
+    enums: Vector<Enum>,
+}

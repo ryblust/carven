@@ -1,0 +1,3 @@
+import .leaf using number;
+
+fn answer() -> i32 => number();

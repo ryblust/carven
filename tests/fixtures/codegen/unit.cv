@@ -1,0 +1,82 @@
+enum Stop {
+    Requested,
+}
+
+fn count(&calls: i32) {
+    calls += 1;
+}
+
+fn checked_count(&calls: i32, stop: bool) throw Stop {
+    count(&calls);
+    if stop => throw .Requested;
+}
+
+fn append_count(&text: String, value: i32) => text.append_format(f"{value}");
+
+private fn field(&calls: i32, stop: bool) -> str throw Stop {
+    checked_count(&calls, stop)?;
+    return "界\0";
+}
+
+private fn replace<T>(&target: T, next: T) {
+    target = next;
+}
+
+private fn main() {
+    var slot = ();
+    replace(&slot, ());
+    var calls = 0;
+    count(&calls);
+    let completed: void = count(&calls);
+    let values = (completed, count(&calls));
+    try {
+        checked_count(&calls, false)?;
+        checked_count(&calls, true)?;
+        count(&calls);
+    } catch {
+        Stop(_) => println(values.0, values.1, calls),
+    }
+    var text = String {};
+    append_count(&text, calls);
+    println(text);
+
+    try {
+        text.append_format(
+            f" partial {checked_count(&calls, false)?}/{checked_count(&calls, true)?}"
+        );
+        assert(false, "the second argument must fail");
+    } catch {
+        Stop(_) => assert(text == "5" && calls == 7),
+    }
+
+    text.append_format(f"/{true}/我/{()}");
+    let detail: String = "borrowed text beyond an inline buffer";
+    text.append_format(f"/{detail.as_str()}");
+    assert(text == "5/true/我/()/borrowed text beyond an inline buffer");
+
+    var message: String = "kept";
+    try {
+        message.append_format(
+            f"opening a module with a long name: {field(&calls, false)?}/{field(&calls, true)?}"
+        );
+        assert(false, "the second text field must fail");
+    } catch {
+        Stop(_) => assert(message == "kept" && calls == 9),
+    }
+    let suffix = String::from_str("名\0");
+    message.append_format(f" opening a module with a long name: {suffix.as_str()}");
+    assert(message == "kept opening a module with a long name: 名\0");
+
+    const frozen: String = "frozen longer than inline storage";
+    var copy = frozen;
+    copy.append_format(f" followed by an independent view of: {frozen.as_str()}");
+    assert(
+        copy == "frozen longer than inline storage followed by an independent view of: frozen longer than inline storage"
+    );
+
+    let minimum = -9223372036854775808i64;
+    let maximum = 18446744073709551615u64;
+    var limits = String {};
+    limits.append_format(f"{minimum}/{maximum:x}/{maximum:o}");
+    assert(limits == "-9223372036854775808/ffffffffffffffff/1777777777777777777777");
+}

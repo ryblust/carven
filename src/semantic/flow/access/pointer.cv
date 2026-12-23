@@ -1,0 +1,264 @@
+import .exit using { LocalPath, NullPlace }
+import .nulls using {
+    NullFact,
+    NullProjection,
+    Nullability,
+    join_nulls,
+    null_at,
+    project_nulls,
+    put_null,
+    store_nulls,
+}
+import .place using PlaceOrigin;
+import .state using { AccessState, contains_pointer, local_id_index, origin_local_index }
+import semantic.constant.integer using known_integer;
+import semantic.flow.control.condition using { Truth, invert, join_truth, known_boolean, truth }
+import semantic.program.model using { ValueID, SequencePosition }
+import semantic.type.proof using prove;
+import semantic.type.query using { extent_value, shape }
+import source.text using CompileError;
+
+const fn project_null_places(places: [NullPlace], projection: NullProjection) -> Vector<NullPlace> {
+    var result: Vector<NullPlace> = [];
+    for place in places {
+        var selected = place;
+        selected.path.push(projection);
+        result.push(&&selected);
+    }
+    return result;
+}
+
+const fn current_null_places(state: AccessState, places: [NullPlace]) -> Vector<NullPlace> {
+    var result: Vector<NullPlace> = [];
+    for place in places {
+        let local = local_id_index(state, place.local);
+        if local == state.locals.length() => continue;
+        result.push({
+            local: place.local,
+            path: place.path,
+            revision: state.locals[local].revision
+        });
+    }
+    return result;
+}
+
+private const fn selected_nulls(state: AccessState, place: NullPlace) -> Vector<NullFact> {
+    let local = local_id_index(state, place.local);
+    if local == state.locals.length() => return [];
+    var result = state.locals[local].nulls;
+    for projection in place.path {
+        result = project_nulls(result, projection);
+    }
+    return result;
+}
+
+const fn current_nulls(
+    state: AccessState,
+    places: [NullPlace],
+    fallback: [NullFact]
+) -> Vector<NullFact> {
+    if places.is_empty() => return Vector<NullFact>::from_slice(fallback);
+    var result = selected_nulls(state, places[0]);
+    for index in 1..places.length() {
+        join_nulls(&result, selected_nulls(state, places[index]));
+    }
+    return result;
+}
+
+const fn write_nulls(&state: AccessState, places: [NullPlace], value: [NullFact]) {
+    for place in places {
+        let local = local_id_index(state, place.local);
+        if local == state.locals.length() => continue;
+        if places.length() == 1 {
+            store_nulls(&state.locals[local].nulls, place.path, value);
+        } else {
+            var possible = selected_nulls(state, place);
+            join_nulls(&possible, value);
+            store_nulls(&state.locals[local].nulls, place.path, possible);
+        }
+        state.locals[local].revision = state.next_revision;
+        state.next_revision += 1;
+    }
+}
+
+private const fn forget_null_origin(&state: AccessState, origin: PlaceOrigin) {
+    let local = origin_local_index(state, origin);
+    if local == state.locals.length() => return;
+    var path: Vector<NullProjection> = [];
+    for projection in origin.path {
+        match projection {
+            .Field(index) => path.push(.Field(index)),
+            .Index(index) => path.push(.Element(index)),
+            .Payload(item, index) => path.push(.Payload(item, index)),
+            .Element => break,
+        }
+    }
+    write_nulls(
+        &state,
+        [
+            {
+                local: state.locals[local].id,
+                path: path,
+                revision: 0
+            }
+        ],
+        []
+    );
+}
+
+const fn forget_exposed_nulls(&state: AccessState) {
+    for index in 0..state.locals.length() {
+        if !state.locals[index].exposed => continue;
+        state.locals[index].nulls.clear();
+        state.locals[index].revision = state.next_revision;
+        state.next_revision += 1;
+    }
+}
+
+const fn expose_null_value(&state: AccessState, id: ValueID) {
+    for place in state.facts[id.index].null_places {
+        let local = local_id_index(state, place.local);
+        if local < state.locals.length() => state.locals[local].exposed = true;
+    }
+}
+
+enum NullIndex {
+    Unknown,
+    Known(usize),
+}
+
+const fn null_index(
+    state: AccessState,
+    base: ValueID,
+    position: SequencePosition
+) -> NullIndex throw CompileError {
+    match position {
+        .First => return .Known(0),
+        .Last => {
+            return match shape(state.model, state.output.expressions[base.index].value_type) {
+                .Array(_, extent) => match extent_value(state.model, extent) {
+                    .Known(n) if n > 0 => .Known(n - 1),
+                    _ => .Unknown,
+                },
+                _ => .Unknown,
+            };
+        },
+        .At(index) => return explicit_index(state, index)?,
+    }
+}
+
+private const fn explicit_index(state: AccessState, id: ValueID) -> NullIndex throw CompileError {
+    var remaining = ~0usize;
+    return match known_integer(
+        {
+            model: state.model,
+            expressions: state.output.expressions
+        },
+        id,
+        &remaining
+    )? {
+        .Value(bits) => .Known(bits as usize),
+        .Unknown | .Pending(_) => .Unknown,
+    };
+}
+
+const fn forget_null_value(&state: AccessState, id: ValueID) {
+    if !contains_pointer(&state, state.output.expressions[id.index].value_type) => return;
+    if !state.facts[id.index].null_places.is_empty() {
+        write_nulls(&state, state.facts[id.index].null_places, []);
+    } else if !state.facts[id.index].places.is_empty() {
+        for origin in state.facts[id.index].places {
+            forget_null_origin(&state, origin);
+        }
+    } else {
+        forget_exposed_nulls(&state);
+    }
+}
+
+private const fn pure_null(state: AccessState, id: ValueID) -> bool =>
+    match state.output.expressions[id.index].kind {
+        .Null | .Default => match shape(
+            state.model,
+            state.output.expressions[id.index].value_type
+        ) {
+            .Pointer(_, _) => true,
+            _ => false,
+        },
+        _ => false,
+    };
+
+private const fn boolean_pair(
+    state: AccessState,
+    left: ValueID,
+    right: ValueID,
+    const stop: bool
+) -> Truth {
+    let first = bool_value(state, left);
+    const terminal = truth(stop);
+    if first == terminal => return terminal;
+    return join_truth(first, bool_value(state, right), stop);
+}
+
+const fn bool_value(state: AccessState, id: ValueID) -> Truth {
+    let pure = known_boolean(state.output.expressions, id, state.model.values);
+    if pure != .Unknown => return pure;
+    return match state.output.expressions[id.index].kind {
+        .Unary(.Not, value) => invert(bool_value(state, value)),
+        .Binary(operation, left, right) if operation == .Equal || operation == .NotEqual => {
+            let value = if pure_null(state, left) {
+                null_at(state.facts[right.index].nulls, [])
+            } else if pure_null(state, right) {
+                null_at(state.facts[left.index].nulls, [])
+            } else {
+                Nullability::Unknown
+            };
+            match value {
+                .Unknown => .Unknown,
+                _ => truth((value == .Null) == (operation == .Equal)),
+            }
+        },
+        .Binary(.And, left, right) => boolean_pair(state, left, right, false),
+        .Binary(.Or, left, right) => boolean_pair(state, left, right, true),
+        _ => .Unknown,
+    };
+}
+
+private const fn refine_null(&state: AccessState, id: ValueID, value: Nullability) {
+    if state.facts[id.index].null_places.length() != 1 => return;
+    let place = state.facts[id.index].null_places[0];
+    let local = local_id_index(state, place.local);
+    if local == state.locals.length() || state.locals[local].revision != place.revision => return;
+    put_null(&state.locals[local].nulls, place.path, value);
+}
+
+// Refinement never reevaluates a condition. A write invalidates the captured
+// slot revision, so an earlier comparison cannot prove a later modified slot.
+const fn assume_condition(&state: AccessState, id: ValueID, outcome: bool) -> bool {
+    let known = bool_value(state, id);
+    if known != .Unknown && known != truth(outcome) => return false;
+    match state.output.expressions[id.index].kind {
+        .Unary(.Not, value) => return assume_condition(&state, value, !outcome),
+        .Binary(operation, left, right) if operation == .Equal || operation == .NotEqual => {
+            let value = if outcome == (operation == .Equal) { Nullability::Null } else { .NonNull };
+            if pure_null(state, left) => refine_null(&state, right, value);
+            else if pure_null(state, right) => refine_null(&state, left, value);
+        },
+        .Binary(operation, left, right) if operation == .And || operation == .Or => {
+            let first_truth = operation == .And;
+            if outcome == first_truth {
+                return assume_condition(&state, left, outcome)
+                    && assume_condition(&state, right, outcome);
+            }
+            let before = state.locals;
+            var joined = LocalPath::absent();
+            if assume_condition(&state, left, outcome) => joined.merge(state.locals);
+            state.locals = &&before;
+            if assume_condition(&state, left, first_truth)
+                && assume_condition(&state, right, outcome) =>
+                joined.merge(state.locals);
+            return joined.resume(&state.locals);
+        },
+        _ => {},
+    }
+    return true;
+}

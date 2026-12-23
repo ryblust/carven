@@ -1,0 +1,3 @@
+import .data using window;
+
+fn second() -> [i32] => window;

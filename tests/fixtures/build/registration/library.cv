@@ -1,0 +1,91 @@
+import .plan using plan;
+import std::build using source_files;
+import std::build.project using ResolvedProject;
+import std::fs using { canonical, status }
+import std::utf using ends_with;
+
+private struct Failure {
+    message: String
+}
+
+private fn expect(condition: bool, message: str) throw Failure {
+    if !condition => throw Failure { message: message };
+}
+
+var declaration = plan();
+declaration.build_directory = "library-api";
+let inherited = ResolvedProject::resolve(declaration, {})?.query()?;
+expect(inherited.get_str("profile")? == "Release", "resolve ignored the plan's profile")?;
+let project = ResolvedProject::resolve(
+    declaration,
+    {
+        profile: .Found(.Debug),
+        options: {
+            settings: [.RTTI(true)],
+            ...
+        },
+        ...
+    }
+)?;
+let description = project.query()?;
+expect(description.get_str("profile")? == "Debug", "resolve ignored an explicit profile")?;
+expect(status("library-api")? == .Missing, "query performed a build action")?;
+for target in description.elements_at("targets")? {
+    expect(
+        target.get("native_settings")?.get_bool("rtti")?,
+        "request options did not override local false"
+    )?;
+}
+expect(project.build(.Only([]))?.is_empty(), "an empty build selection used automatic roots")?;
+let outputs = project.build(.Only(["tool"]))?;
+var tool = false;
+var archive = false;
+for output in outputs {
+    if output.name == "tool" => tool = true;
+    if output.name == "archive" => archive = true;
+}
+expect(tool && archive, "explicit build omitted its disabled dependency")?;
+expect(project.run({ ... })? == 0, "automatic run did not select its unique executable")?;
+expect(
+    project.run({
+        target: "exit",
+        ...
+    })? == 7,
+    "run lost a normal nonzero child exit"
+)?;
+project.run_tests(.Only(["suite", "optional"]))?;
+
+let selected = source_files({
+    files: ["./inline.cv"],
+    trees: ["."],
+    kind: .Carven,
+    ...
+})?;
+var occurrences = 0usize;
+for source in selected {
+    expect(ends_with(source, ".cv"), "Carven source collection included a native source")?;
+    if canonical(source)? == canonical("inline.cv")? => occurrences += 1;
+}
+expect(occurrences == 1, "source collection repeated an explicit file from a tree")?;
+let native = source_files({
+    files: ["inline.cv"],
+    trees: ["."],
+    kind: .Cpp,
+    ...
+})?;
+expect(native[0] == "inline.cv", "tree filtering changed an explicit file")?;
+for index in 1..native.length() {
+    expect(!ends_with(native[index], ".cv"), "C++ tree collection included a Carven source")?;
+}
+let mixed = source_files({
+    trees: ["."],
+    ...
+})?;
+var cpp = false;
+var cv = false;
+for source in mixed {
+    if ends_with(source, ".cv") => cv = true;
+    if ends_with(source, ".cpp") => cpp = true;
+}
+expect(cpp && cv, "default source collection omitted a supported language")?;
+println("library actions: passed");

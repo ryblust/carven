@@ -1,0 +1,195 @@
+import .compilation using Production;
+import .fingerprint using { Signatures, append_part, metadata_key }
+import .link using { default_link_environment, executable_command, product_record }
+import .native using { Preparation, prepare }
+import .objects using { DriverProbe, current_dependencies, dependency_flag, prefix_file }
+import .plan using { ResolvedPlan, ResolvedTarget }
+import .receipt using { Recipe, builder_key, read_recipe, validate }
+import std::build using BuildError;
+import std::collections using { HashSet, Lookup }
+import std::fs using { FileError, canonical, join, signature }
+
+const fn manifest_path(production: Production) -> String =>
+    match production {
+        .Native(_) => String {},
+        .Generated(root) => join(root, "manifest.json"),
+    };
+
+// Sign only a canonically located manifest, after successful production.
+const fn manifest_stamp(path: str) -> String {
+    if path.is_empty() => return String {};
+    return try {
+        if canonical(path)? != path { String {} } else { signature(path)? }
+    } catch {
+        FileError(_) => String {},
+    };
+}
+
+const fn eligible_target(target: ResolvedTarget) -> bool =>
+    target.kind == .Executable
+    && target.headers.is_empty()
+    && target.library_dirs.is_empty()
+    && target.link_flags.is_empty()
+    && target.libraries.is_empty()
+    && target.system_libraries.is_empty()
+    && target.dependencies.is_empty()
+    && target.compile_flags.is_empty()
+    && target.compile_inputs.is_empty()
+    && default_link_environment();
+
+const fn key(plan: ResolvedPlan, native: Preparation, manifest: String, flag: str) -> String {
+    let builder = builder_key();
+    if builder.is_empty() => return String {};
+    let target = addressof(plan.targets[0]);
+    var command = metadata_key(native.arguments);
+    append_part(&command, target->layout.objects);
+    if target->settings.pch => append_part(&command, "pch");
+    var values: Vector<String> = [
+        builder,
+        manifest,
+        plan.root,
+        target->name,
+        target->output_identity,
+        &&command,
+        native.identity,
+        flag
+    ];
+    values.push(f"{target->sources.length()}");
+    values.append(target->sources);
+    values.push(metadata_key(native.package_headers));
+    match native.pch {
+        .Missing => values.push("no prefix"),
+        .Found(hint) => {
+            values.push(hint.header);
+            values.push(f"{hint.units.length()}");
+            values.append(hint.units.values());
+        },
+    }
+    for provider in native.providers {
+        values.append([provider.header, provider.source]);
+        values.push(f"{provider.system_libraries.length()}");
+        for links in provider.system_libraries {
+            values.append([links.platform, f"{links.libraries.length()}"]);
+            values.append(links.libraries);
+        }
+        let library = native.libraries.find(provider.source);
+        values.push(
+            if library == nullptr { String {} } else {
+                var identity = metadata_key(library->arguments);
+                append_part(&identity, library->identity);
+                identity
+            }
+        );
+    }
+    return metadata_key(values);
+}
+
+private const fn prefix_is_current(native: Preparation, flag: str) -> bool {
+    match native.pch {
+        .Missing => return true,
+        .Found(hint) => {
+            let action = prefix_file(hint.header, native.arguments, native.native_root, flag);
+            var observed = Signatures::new();
+            var paths: Vector<String> = [];
+            return current_dependencies(action, native.identity, &observed, &paths) != 0;
+        },
+    }
+}
+
+const fn current(
+    saved: str,
+    key: str,
+    plan: ResolvedPlan,
+    native: Preparation,
+    flag: str
+) -> bool throw BuildError {
+    let previous = validate(saved, key);
+    let target = addressof(plan.targets[0]);
+    if previous.link.is_empty() || !prefix_is_current(native, flag) => return false;
+    var arguments: Vector<String> = [native.arguments[0]];
+    arguments.append(previous.objects);
+    let platform = native.platform;
+    if platform != "macos" => return false;
+    let command = executable_command(
+        arguments,
+        *target,
+        plan.profile,
+        platform,
+        native.triple,
+        native.bundled_identity,
+        true,
+        eligible_target(*target),
+        .Found(previous.objects)
+    );
+    return product_record(
+        command.arguments,
+        previous.objects,
+        target->output,
+        native.compiler_identity
+    )
+    == previous.link;
+}
+
+struct Replayed {
+    recipe: Recipe,
+    preparation: Preparation,
+}
+
+struct Attempt {
+    replayed: Lookup<Replayed>,
+    hit: bool,
+}
+
+const fn resume(
+    plan: ResolvedPlan,
+    work_identity: str,
+    artifacts: HashSet<String>,
+    saved: str,
+    path: str,
+    manifest: str,
+    &driver: DriverProbe
+) -> Attempt {
+    var recipe = Recipe {
+        pch: .Missing,
+        ...
+    };
+    match read_recipe(saved, manifest) {
+        .Missing => return {
+            replayed: .Missing,
+            hit: false
+        },
+        .Found(found) => { recipe = found; },
+    }
+    try {
+        let preparation = prepare(
+            plan,
+            work_identity,
+            recipe.includes,
+            recipe.pch,
+            artifacts,
+            false,
+            &driver
+        )?;
+        let hit = if preparation.reusable {
+            let flag = dependency_flag(true, preparation.full_depfile)?;
+            let proof = key(plan, preparation, manifest, flag);
+            !proof.is_empty() && current(saved, proof, plan, preparation, flag)?
+        } else { false };
+        if manifest_stamp(path) != manifest => return {
+            replayed: .Missing,
+            hit: false
+        };
+        return {
+            replayed: .Found({
+                recipe: &&recipe,
+                preparation: &&preparation
+            }),
+            hit: hit
+        };
+    } catch {
+        BuildError(_) => return {
+            replayed: .Missing,
+            hit: false
+        },
+    }
+}

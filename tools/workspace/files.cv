@@ -1,0 +1,72 @@
+import .ignore using { Rule, ignored, rules }
+import std::collections using HashSet;
+import std::fs using { FileError, entries, join, link_status, read_text }
+import std::json using { JSONValue, JSONValueError }
+import std::utf using ends_with;
+
+struct Selection {
+    seen: HashSet<String>,
+    paths: Vector<String>,
+}
+
+const fn add(&selection: Selection, path: String) {
+    let key = path;
+    if selection.seen.insert(&&key) => selection.paths.push(path);
+}
+
+const fn walk(
+    &selection: Selection,
+    directory: str,
+    inherited: [Rule],
+    excluded: [String]
+) throw FileError {
+    var active: Vector<Rule> = [];
+    active.append(inherited);
+    let ignore_file = join(directory, ".gitignore");
+    if link_status(ignore_file)? == .File {
+        active.append(rules(read_text(ignore_file)?, directory));
+    }
+
+    for path in entries(directory)? {
+        if excluded.contains(path) => continue;
+        let kind = link_status(path)?;
+        let is_directory = kind == .Directory;
+        // Hidden directories and ignored parents are pruned, so their children
+        // cannot re-include themselves. An explicit scan root remains selectable.
+        var name = directory.byte_length();
+        if name < path.byte_length() && path.bytes[name] == 0x2f {
+            name += 1;
+        }
+        if is_directory && name < path.byte_length() && path.bytes[name] == 0x2e => continue;
+        if ignored(active, path, is_directory) => continue;
+        if is_directory {
+            walk(&selection, path, active, excluded)?;
+        } else if kind == .File && ends_with(path, ".cv") {
+            add(&selection, path);
+        }
+    }
+}
+
+// Declared roots are explicit inputs even if directory discovery ignores them.
+struct SourceScope {
+    roots: Vector<String>,
+    explicit: Vector<String>,
+    excluded: Vector<String>,
+    standard: String,
+}
+
+const fn include_plan(&scope: SourceScope, root: str, model: JSONValue) throw JSONValueError {
+    for target in model.elements_at("targets")? {
+        if target.has("scope")? {
+            let output = join(root, target.get_str("scope")?);
+            if !scope.excluded.contains(output) => scope.excluded.push(&&output);
+        }
+        for key in ["sources", "test_sources"] {
+            if !target.has(key)? => continue;
+            for input in target.elements_at(key)? {
+                let path = input.as_str()?;
+                if ends_with(path, ".cv") => scope.explicit.push(path);
+            }
+        }
+    }
+}

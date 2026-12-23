@@ -1,0 +1,872 @@
+import .options using {
+    CommandSpec,
+    DumpKind,
+    OptionID,
+    accepts,
+    commands,
+    options,
+    project_options,
+    source_command,
+    source_option
+}
+import compilation.request using { Destination, ProductRequest }
+import source.spelling using closest_spelling;
+import std::ascii using is_digit;
+import std::build using BuildProfile;
+import std::build.arguments using { BuildArgumentError, parse }
+import std::build.command using {
+    Command,
+    CommandMode,
+    find_project_command,
+    is_project_command,
+    project_commands,
+    select_profile
+}
+import std::collections using Lookup;
+import std::utf using { TextSplit, ends_with, split_once_char, starts_with }
+
+struct CLIError {
+    message: String,
+    suggestion: String,
+}
+
+enum Action {
+    Check(bool),
+    Lint(bool),
+    Fix(bool),
+    Interpret(Interpretation),
+    Test(InterpreterControls),
+    Dump(DumpKind),
+}
+
+struct Interpretation {
+    arguments: Vector<String>,
+    controls: InterpreterControls,
+}
+
+struct InterpreterControls {
+    max_steps: Lookup<usize>,
+    trace: bool,
+}
+
+struct SourceRequest {
+    source: String,
+    action: Action,
+    timings: bool,
+}
+
+struct ProjectRequest {
+    source: String,
+    command: Command,
+    dependencies: bool,
+}
+
+enum Invocation {
+    Help(String),
+    Version,
+    Init(String),
+    RunFile(String, BuildProfile, Vector<String>, bool),
+    Source(SourceRequest),
+    Product(ProductRequest, bool),
+    Project(ProjectRequest),
+    Companion(String, Vector<String>),
+}
+
+private const fn unknown_name(name: str, topic: bool) -> CLIError {
+    var candidates: Vector<String> = [
+        "init",
+        "format",
+        "doc",
+        "search",
+        "inspect",
+        "rename",
+        "help"
+    ];
+    for item in project_commands {
+        candidates.push(item.name);
+    }
+    for command in commands {
+        if command.id != .Test => candidates.push(command.name);
+    }
+    return {
+        message: if topic { f"unknown help topic '{name}'" } else { f"unknown command '{name}'" },
+        suggestion: closest_spelling(name, candidates),
+    };
+}
+
+private const fn project_option_suggestion(mode: CommandMode, name: str) -> String {
+    var candidates: Vector<String> = [];
+    for (spelling, _) in project_options(mode) {
+        match spelling.as_str() {
+            "-h, --help" => candidates.append(["-h", "--help"]),
+            "-g, --group <name>" => candidates.append(["-g", "--group"]),
+            "-j, --jobs <n>" => candidates.append(["-j", "--jobs"]),
+            _ => candidates.push(spelling),
+        }
+    }
+    return closest_spelling(name, candidates);
+}
+
+private const fn unknown_option(command: CommandSpec, name: str) -> CLIError {
+    var candidates: Vector<String> = [];
+    for option in options {
+        if accepts(command, option.id) && !option.description.is_empty() {
+            for spelling in option.spellings {
+                candidates.push(spelling);
+            }
+        }
+    }
+    return {
+        message: f"unknown {command.name} option '{name}'",
+        suggestion: closest_spelling(name, candidates),
+    };
+}
+
+private enum OptionArgument {
+    Flag,
+    Value(String),
+}
+
+private struct ParsedOption {
+    id: OptionID,
+    argument: OptionArgument,
+}
+
+private const fn parse_option(
+    command: CommandSpec,
+    argument: str,
+    arguments: [String],
+    &index: usize
+) -> ParsedOption throw CLIError {
+    let parts = if starts_with(argument, "--") {
+        split_once_char(argument, '=')
+    } else {
+        TextSplit {
+            found: false,
+            before: argument,
+            after: ""
+        }
+    };
+
+    let option = match source_option(parts.before) {
+        .Found(value) => value,
+        .Missing => { throw unknown_option(command, parts.before); },
+    };
+    if !accepts(command, option.id) => throw unknown_option(command, parts.before);
+
+    if option.id == .MaxSteps {
+        if parts.found => throw unknown_option(command, argument);
+    }
+
+    match option.form {
+        .Optional(value) => {
+            if parts.found && parts.after != value => throw CLIError {
+                message: f"expected {parts.before} or {parts.before}={value}",
+                ...
+            };
+            return {
+                id: option.id,
+                argument: if parts.found { .Value(value) } else { .Flag }
+            };
+        },
+        .Value(_) => {
+            var value = parts.after;
+            if !parts.found {
+                index += 1;
+                if index == arguments.length()
+                    || (option.id == .Output && starts_with(arguments[index], "-"))
+                {
+                    if option.id == .MaxSteps => throw CLIError {
+                        message: "--max-steps requires a nonnegative integer",
+                        ...
+                    };
+                    throw CLIError {
+                        message: f"{parts.before} requires a value",
+                        ...
+                    };
+                }
+                value = arguments[index].as_str();
+            }
+            if value.is_empty() {
+                if option.id == .MaxSteps => throw CLIError {
+                    message: "--max-steps requires a nonnegative integer",
+                    ...
+                };
+                throw CLIError {
+                    message: f"{parts.before} value is empty",
+                    ...
+                };
+            }
+            return {
+                id: option.id,
+                argument: .Value(value)
+            };
+        },
+        .Flag => {
+            if parts.found {
+                throw CLIError {
+                    message: f"{parts.before} does not take a value",
+                    ...
+                };
+            }
+            return {
+                id: option.id,
+                argument: .Flag
+            };
+        },
+    }
+}
+
+private const fn step_budget(text: str) -> usize throw CLIError {
+    const maximum = ~0usize;
+    var budget = 0usize;
+    for byte in text.bytes {
+        if !is_digit(byte) => throw CLIError {
+            message: "--max-steps requires a nonnegative integer",
+            ...
+        };
+        let digit = (byte - 0x30) as usize;
+        if budget > (maximum - digit) / 10 => throw CLIError {
+            message: "--max-steps requires a nonnegative integer",
+            ...
+        };
+        budget = budget * 10 + digit;
+    }
+    return budget;
+}
+
+private const fn dump_kind(paths: [String]) -> DumpKind throw CLIError {
+    if paths.length() == 1 && !paths[0].is_empty() && paths[0] != "ast" && paths[0] != "tokens" =>
+        return .All;
+    if paths.length() != 2 || paths[1].is_empty() => throw CLIError {
+        message: "dump expects [tokens|ast] <source.cv>",
+        ...
+    };
+    return match paths[0].as_str() {
+        "tokens" => .Tokens,
+        "ast" => .AST,
+        _ => throw CLIError {
+            message: f"unknown dump kind '{paths[0]}'",
+            suggestion: closest_spelling(paths[0], ["tokens", "ast"]),
+        },
+    };
+}
+
+private const fn select_output(
+    previous: Destination,
+    destination: Destination
+) -> Destination throw CLIError =>
+    match previous {
+        .Default => destination,
+        _ => throw CLIError {
+            message: "select only one output with -o or --stdout",
+            ...
+        },
+    };
+
+private const fn parse_source(
+    command: CommandSpec,
+    arguments: [String]
+) -> Invocation throw CLIError {
+    var output = Destination::Default;
+    var testing = false;
+    var help = false;
+    var timings = false;
+    var json = false;
+    var dry_run = false;
+    var separated = false;
+    var interpretation = Interpretation { ... };
+    var source_paths: Vector<String> = [];
+    var no_entry = false;
+    var reachability = false;
+    var index = 0usize;
+
+    while index < arguments.length() {
+        let argument = arguments[index].as_str();
+        if command.id == .Interpret {
+            if argument == "--" && source_paths.length() == 1 {
+                interpretation.arguments.append(arguments.slice(index + 1, arguments.length()));
+                break;
+            }
+        }
+
+        if !separated && argument == "--" {
+            separated = true;
+        } else if !separated && starts_with(argument, "-") {
+            match parse_option(command, argument, arguments, &index)? {
+                { id: .Help, argument: .Flag } => {
+                    help = true;
+                },
+                { id: .Timings, argument: .Flag } => {
+                    timings = true;
+                },
+                { id: .DryRun, argument: .Flag } => {
+                    dry_run = true;
+                },
+                { id: .JSON, argument: .Flag } => {
+                    json = true;
+                },
+                { id: .Trace, argument: .Flag } => {
+                    if interpretation.controls.trace => throw CLIError {
+                        message: "--trace may be specified only once",
+                        ...
+                    };
+                    interpretation.controls.trace = true;
+                },
+                { id: .MaxSteps, argument: .Value(text) } => {
+                    match interpretation.controls.max_steps {
+                        .Found(_) => throw CLIError {
+                            message: "--max-steps may be specified only once",
+                            ...
+                        },
+                        .Missing => {},
+                    }
+                    interpretation.controls.max_steps = .Found(step_budget(text)?);
+                },
+                { id: .Output, argument: .Value(path) } => {
+                    output = select_output(output, .Directory(path))?;
+                },
+                { id: .Stdout, argument: .Flag } => {
+                    output = select_output(output, .Selected)?;
+                },
+                { id: .Stdout, argument: .Value(_) } => {
+                    output = select_output(output, .All)?;
+                },
+                { id: .Tests, argument: .Flag } => {
+                    testing = true;
+                },
+                { id: .NoEntry, argument: .Flag } => {
+                    no_entry = true;
+                },
+                { id: .Reachability, argument: .Flag } => {
+                    reachability = true;
+                },
+                _ => assert(false, "CLI option declarations must match their semantic action"),
+            }
+        } else {
+            source_paths.push(argument);
+        }
+        index += 1;
+    }
+
+    if help => return .Help(command.name);
+    if command.id != .Dump && command.id != .Compile {
+        if source_paths.length() != 1 || source_paths[0].is_empty() => throw CLIError {
+            message: f"{command.name} requires exactly one source path",
+            ...
+        };
+    }
+
+    if command.id == .Compile {
+        if source_paths.is_empty() => throw CLIError {
+            message: "compile requires at least one source root",
+            ...
+        };
+        for path in source_paths {
+            if path.is_empty() => throw CLIError {
+                message: "source paths must not be empty",
+                ...
+            };
+        }
+        if no_entry && testing => throw CLIError {
+            message: "--no-entry cannot be used with --tests",
+            ...
+        };
+        match output {
+            .Default if reachability => throw CLIError {
+                message: "--reachability requires -o <directory>",
+                ...
+            },
+            .Selected | .All if reachability => throw CLIError {
+                message: "--stdout cannot be combined with --reachability",
+                ...
+            },
+            _ => {},
+        }
+        return .Product(
+            {
+                root: ".",
+                sources: &&source_paths,
+                destination: &&output,
+                mode: if testing { .Tests(.Missing) }
+                else if no_entry { .Library(String {}) }
+                else { .Program(String {}) },
+                reachability: reachability,
+                ...
+            },
+            timings
+        );
+    }
+    let action = match command.id {
+        .Check => Action::Check(json),
+        .Lint => Action::Lint(json),
+        .Fix => Action::Fix(dry_run),
+        .Interpret => Action::Interpret(&&interpretation),
+        .Test => Action::Test(interpretation.controls),
+        _ => Action::Dump(dump_kind(source_paths)?),
+    };
+    return .Source({
+        source: source_paths.last(),
+        action: &&action,
+        timings: timings,
+    });
+}
+
+private const fn help_option(argument: str) -> bool => argument == "--help" || argument == "-h";
+
+private const fn parse_help(arguments: [String]) -> Invocation throw CLIError {
+    if arguments.is_empty() => return .Help("");
+    if arguments.length() > 1 {
+        throw CLIError {
+            message: "help accepts at most one command",
+            ...
+        };
+    }
+    let topic = arguments[0];
+    if topic == "format" => return .Companion("format", ["--help"]);
+    if topic == "doc" || topic == "search" || topic == "inspect" || topic == "rename" =>
+        return .Companion("analyzer", [topic, "--help"]);
+    if topic == "init" || topic == "help" || help_option(topic) || is_project_command(topic) {
+        return .Help(if help_option(topic) { "help" } else { topic });
+    }
+    return match source_command(topic) {
+        .Found(_) => .Help(topic),
+        .Missing => { throw unknown_name(topic, true); },
+    };
+}
+
+private const fn parse_project(
+    mode: CommandMode,
+    arguments: [String]
+) -> Invocation throw CLIError {
+    let name = arguments[0].as_str();
+    // Dependency evidence belongs to the compiler that evaluates the script.
+    // Keep the command carried into that script independent of output format.
+    var dependencies = false;
+    var input: Vector<String> = [];
+    if mode == .Query {
+        for argument in arguments {
+            if argument == "--dependencies" {
+                if dependencies => throw CLIError {
+                    message: "duplicate --dependencies option",
+                    ...
+                };
+                dependencies = true;
+            } else {
+                input.push(argument);
+                // The SDK project parser stops at help without reading later options.
+                if help_option(argument) => break;
+            }
+        }
+    }
+    try {
+        let project_arguments: [String] = if mode == .Query { input } else { arguments };
+        return match parse(project_arguments)? {
+            .Help(_) => .Help(name),
+            .Command(command, source) if command.mode == .Run && !source.is_empty() => .RunFile(
+                source,
+                select_profile(command.profile, .Debug),
+                command.arguments,
+                command.timings
+            ),
+            .Command(command, source) => .Project({
+                source: if source.is_empty() { "build.cv" } else { source },
+                command: command,
+                dependencies: dependencies,
+            }),
+        };
+    } catch {
+        BuildArgumentError(error) => throw CLIError {
+            message: error.message,
+            suggestion: if error.option.is_empty() { String {} } else {
+                project_option_suggestion(mode, error.option)
+            },
+        },
+    }
+}
+
+const fn parse_command(arguments: [String]) -> Invocation throw CLIError {
+    if arguments.is_empty() => return .Help("");
+    let command = arguments[0].as_str();
+    if arguments.length() == 1 {
+        if help_option(command) => return .Help("");
+        if command == "--version" || command == "-V" => return .Version;
+    }
+    if command == "help" => return parse_help(arguments.slice(1, arguments.length()))?;
+    if command == "format" => return .Companion(
+        "format",
+        Vector<String>::from_slice(arguments.slice(1, arguments.length()))
+    );
+    if command == "doc" || command == "search" || command == "inspect" || command == "rename" =>
+        return .Companion("analyzer", Vector<String>::from_slice(arguments));
+    if command == "init" {
+        if arguments.length() == 2 && help_option(arguments[1]) => return .Help("init");
+        if arguments.length() != 2 || arguments[1].is_empty() || starts_with(arguments[1], "-") {
+            throw CLIError {
+                message: "expected 'carven init <directory>' (use 'carven init .' here)",
+                ...
+            };
+        }
+        return .Init(arguments[1]);
+    }
+    match find_project_command(command) {
+        .Found(project) => {
+            if project.mode != .Test => return parse_project(project.mode, arguments)?;
+            var source_test = false;
+            for index in 1..arguments.length() {
+                if arguments[index] == "-g" || arguments[index] == "--group" =>
+                    return parse_project(project.mode, arguments)?;
+                if ends_with(arguments[index], ".cv") => source_test = true;
+            }
+            if !source_test => return parse_project(project.mode, arguments)?;
+        },
+        .Missing => {},
+    }
+    return match source_command(command) {
+        .Found(spec) => parse_source(spec, arguments.slice(1, arguments.length()))?,
+        .Missing => { throw unknown_name(command, false); },
+    };
+}
+
+test "CLI: CLI normalizes commands and output spellings" {
+    try {
+        match parse_command(["check", "input.cv"])? {
+            .Source({ source, action: .Check(false), timings }) => check(
+                source == "input.cv" && !timings
+            ),
+            _ => fail("check command did not produce a check request"),
+        }
+        const variants: [[String; 4]; 2] = [
+            ["compile", "input.cv", "-o", "out"],
+            ["compile", "--output", "out", "input.cv"],
+        ];
+        const for arguments in variants {
+            match parse_command(arguments)? {
+                .Product({ sources, destination: .Directory(path), mode: .Program(_), ... }, _) => {
+                    check(sources[0] == "input.cv" && path == "out");
+                },
+                _ => fail("output spellings must produce the same compile request"),
+            }
+        }
+        match parse_command(["compile", "--output=out", "input.cv"])? {
+            .Product({ sources, destination: .Directory(path), mode: .Program(_), ... }, _) => {
+                check(sources[0] == "input.cv" && path == "out");
+            },
+            _ => fail("an attached output value must produce a compile request"),
+        }
+        match parse_command(["dump", "--timings", "tokens", "--", "-input.cv"])? {
+            .Source({ source, action: .Dump(.Tokens), timings }) => check(
+                timings && source == "-input.cv"
+            ),
+            _ => fail("dump kind, timings and escaped path must survive normalization"),
+        }
+        match parse_command(["interpret", "input.cv", "--", "-O", "--help", "", "我😀", "--"])? {
+            .Source({ source, action: .Interpret({ arguments: values, ... }), ... }) => {
+                check(source == "input.cv");
+                let expected: [String; 5] = ["-O", "--help", "", "我😀", "--"];
+                check(values.length() == expected.length());
+                for index in 0..expected.length() {
+                    check(values[index] == expected[index]);
+                }
+            },
+            _ => fail("interpret must preserve the arguments following its source separator"),
+        }
+        match parse_command(["interpret", "--", "-input.cv", "--", "-O"])? {
+            .Source({ source, action: .Interpret({ arguments: values, ... }), ... }) => {
+                check(source == "-input.cv" && values.length() == 1 && values[0] == "-O");
+            },
+            _ => fail("an escaped source path must retain its separate execution arguments"),
+        }
+        match parse_command(["interpret", "input.cv"])? {
+            .Source({ action: .Interpret({ arguments, ... }), ... }) => check(arguments.is_empty()),
+            _ => fail("interpret without argument data must produce an empty input"),
+        }
+        match parse_command(
+            ["interpret", "--trace", "input.cv", "--max-steps", "0", "--", "--trace"]
+        )? {
+            .Source({ action: .Interpret({ arguments, controls: { max_steps: .Found(steps), trace } }), ... }) => {
+                check(trace && steps == 0 && arguments.length() == 1 && arguments[0] == "--trace");
+            },
+            _ => fail("interpreter options must be kept separate from program arguments"),
+        }
+        match parse_command(["test", "input.cv"])? {
+            .Source({ source, action: .Test(_), ... }) => check(source == "input.cv"),
+            _ => fail("test must select interpreted runtime tests"),
+        }
+        match parse_command(["compile", "--tests", "input.cv"])? {
+            .Product({ sources, destination: .Default, mode: .Tests(.Missing), ... }, _) => check(
+                sources[0] == "input.cv"
+            ),
+            _ => fail("compile --tests must select a native test runner"),
+        }
+    } catch {
+        CLIError(error) => fail(error.message),
+    }
+}
+
+private const fn expect_help(arguments: [String], expected: str) throw CLIError {
+    match parse_command(arguments)? {
+        .Help(topic) => check(topic == expected),
+        _ => fail("help must not require a source path or build script"),
+    }
+}
+
+const test "CLI: CLI help uses the command and option declarations" {
+    try {
+        expect_help([], "")?;
+        expect_help(["--help"], "")?;
+        expect_help(["help"], "")?;
+        expect_help(["compile", "-h"], "compile")?;
+        expect_help(["help", "compile"], "compile")?;
+        expect_help(["dump", "ast", "-h"], "dump")?;
+        expect_help(["help", "dump"], "dump")?;
+        expect_help(["compile", "first.cv", "extra.cv", "--help"], "compile")?;
+        expect_help(["check", "", "--help"], "check")?;
+        expect_help(["build", "-h"], "build")?;
+        expect_help(["query", "--help"], "query")?;
+        expect_help(["query", "--help", "--dependencies", "--dependencies"], "query")?;
+        expect_help(["query", "--dependencies", "-h", "--dependencies"], "query")?;
+        expect_help(["test", "--help"], "test")?;
+        expect_help(["test", "input.cv", "--help"], "test")?;
+        match parse_command(["help", "format"])? {
+            .Companion(name, arguments) => check(
+                name == "format" && arguments.length() == 1 && arguments[0] == "--help"
+            ),
+            _ => fail("formatter help must use the companion's command definitions"),
+        }
+    } catch {
+        CLIError(error) => fail(error.message),
+    }
+}
+
+test "CLI: CLI rejects malformed command lines" {
+    let expect_rejection = [](arguments: [String]) {
+        try {
+            parse_command(arguments)?;
+            fail("invalid CLI arguments were accepted");
+        } catch {
+            CLIError(_) => {},
+        }
+    };
+    expect_rejection(["unknown", "input.cv"]);
+    expect_rejection(["init"]);
+    expect_rejection(["init", ""]);
+    expect_rejection(["init", "a", "b"]);
+    expect_rejection(["run", "a.cv", "b.cv"]);
+    expect_rejection(["run", "--release", "--debug", "a.cv"]);
+    expect_rejection(["run", ""]);
+    expect_rejection(["clean", "application"]);
+    expect_rejection(["clean", "-j2"]);
+    expect_rejection(["build", "--target=foo"]);
+    expect_rejection(["build", "--timings", "--timings"]);
+    expect_rejection(["help", "unknown"]);
+    expect_rejection(["help", "check", "compile"]);
+    expect_rejection(["check"]);
+    expect_rejection(["check", ""]);
+    expect_rejection(["check", "--", ""]);
+    expect_rejection(["check", "input.cv", "extra.cv"]);
+    expect_rejection(["tokens", "input.cv"]);
+    expect_rejection(["help", "tokens"]);
+    expect_rejection(["dump", "tokens", "--output=out", "input.cv"]);
+    expect_rejection(["dump", "ast"]);
+    expect_rejection(["dump", "trees", "input.cv"]);
+    expect_rejection(["dump", "tokens", "a.cv", "b.cv"]);
+    expect_rejection(["compile", "input.cv", "--output"]);
+    expect_rejection(["compile", "input.cv", "-o", "--stdout"]);
+    expect_rejection(["compile", "input.cv", "--output="]);
+    expect_rejection(["compile", "input.cv", "-o", "first.cpp", "--output=second.cpp"]);
+    expect_rejection(["interpret", "--max-steps", "-1", "input.cv"]);
+    expect_rejection(["interpret", "--max-steps", "99999999999999999999999", "input.cv"]);
+    expect_rejection(["interpret", "--max-steps", "1", "--max-steps", "2", "input.cv"]);
+    expect_rejection(["interpret", "--trace", "--trace", "input.cv"]);
+    expect_rejection(["check", "--trace", "input.cv"]);
+    expect_rejection(["compile", "--help=yes"]);
+    expect_rejection(["compile", "--help", "--unknown"]);
+    expect_rejection(["test", "--tests", "input.cv"]);
+    expect_rejection(["compile", "--product", "input.cv"]);
+    for option in [
+        "--semantic-state",
+        "--archive-layouts",
+        "--archive-implementations",
+        "--test-plan"
+    ] {
+        expect_rejection(["compile", "--tests", "-o", "out", option, "path", "input.cv"]);
+    }
+    expect_rejection(["compile", "-o", "build/generated"]);
+    expect_rejection(["compile", "a.cv", "--stdout", "-o", "out"]);
+    expect_rejection(["compile", "a.cv", "--stdout=all", "--stdout"]);
+    expect_rejection(["compile", "a.cv", "--stdout="]);
+    expect_rejection(["compile", "a.cv", "--stdout=all", "--reachability"]);
+    for option in ["-O", "--optimize=size", "--lto=thin", "--rtti", "--target=test"] {
+        try {
+            parse_command(["query", option])?;
+            fail(f"query accepted '{option}'");
+        } catch {
+            CLIError(error) => check(starts_with(error.message, "unknown query option")),
+        }
+    }
+    expect_rejection(["query", "retained-artifact-directory"]);
+    expect_rejection(["query", "--sources", "--sources"]);
+    expect_rejection(["query", "--dependencies", "--dependencies"]);
+    expect_rejection(["query", "--dependencies", "--dependencies", "--help"]);
+    expect_rejection(["build", "--dependencies"]);
+    expect_rejection(["query", "-j1"]);
+    expect_rejection(["test", "input.cv", "-j1"]);
+    expect_rejection(["test", "-g"]);
+    expect_rejection(["test", "-g", "module", "suite"]);
+    expect_rejection(["test", "input.cv", "--group", "module"]);
+    expect_rejection(["run", "input.cv", "-j1"]);
+    expect_rejection(["build", "-j"]);
+    expect_rejection(["build", "-j0"]);
+    expect_rejection(["build", "-j", "-1"]);
+    expect_rejection(["build", "--jobs", "99999999999999999999999"]);
+    expect_rejection(["build", "-j1", "--jobs", "2"]);
+}
+
+test "CLI: CLI selects product publication and interpreted project commands" {
+    try {
+        match parse_command(
+            ["compile", "--tests", "-o", "build/generated", "src/main.cv", "native.cpp"]
+        )? {
+            .Product({ sources, destination: .Directory(directory), mode: .Tests(.Missing), ... }, false) => {
+                check(sources[0] == "src/main.cv" && sources[1] == "native.cpp");
+                check(directory == "build/generated");
+            },
+            _ => fail("product publication requires its source roots and destination"),
+        }
+        match parse_command(["query", "crafts/sample/build.cv"])? {
+            .Project({ source, command, dependencies }) => check(
+                source == "crafts/sample/build.cv"
+                && command.mode == .Query
+                && !command.sources
+                && command.profile == .Project
+                && command.target.is_empty()
+                && !dependencies
+            ),
+            _ => fail("query must interpret the selected project script"),
+        }
+        match parse_command(["query", "--sources"])? {
+            .Project({ source, command, ... }) => check(
+                source == "build.cv" && command.mode == .Query && command.sources
+            ),
+            _ => fail("source query must interpret the ordinary project entry"),
+        }
+        match parse_command(
+            ["query", "--release", "crafts/sample/build.cv", "--sources", "--dependencies"]
+        )? {
+            .Project({ source, command, dependencies }) => check(
+                source == "crafts/sample/build.cv"
+                && command.mode == .Query
+                && command.sources
+                && command.profile == .Override(.Release)
+                && dependencies
+            ),
+            _ => fail("query passes build options through with one source script"),
+        }
+        match parse_command(["build", "--timings", "carven"])? {
+            .Project({ source, command, ... }) => check(
+                source == "build.cv"
+                && command.mode == .Build
+                && command.timings
+                && command.target == "carven"
+                && command.profile == .Project
+                && command.jobs == 0
+            ),
+            _ => fail("build must interpret the ordinary project entry"),
+        }
+        match parse_command(["clean", "--release", "--timings"])? {
+            .Project({ command, ... }) => check(
+                command.mode == .Clean && command.profile == .Override(.Release) && command.timings
+            ),
+            _ => fail("clean did not select the Release profile"),
+        }
+        match parse_command(["test", "carven", "--debug"])? {
+            .Project({ source, command, ... }) => check(
+                source == "build.cv"
+                && command.mode == .Test
+                && command.target == "carven"
+                && command.profile == .Override(.Debug)
+            ),
+            _ => fail("a test target must use the ordinary project entry"),
+        }
+        match parse_command(["init", "."])? {
+            .Init(directory) => check(directory == "."),
+            _ => fail("init must preserve its explicit directory"),
+        }
+        match parse_command(["run", "main.cv", "--release", "--", "--debug", "", "other.cv"])? {
+            .RunFile(path, profile, arguments, false) => {
+                check(path == "main.cv" && profile == .Release);
+                require(arguments.length() == 3);
+                check(arguments[0] == "--debug" && arguments[1].is_empty());
+                check(arguments[2] == "other.cv");
+            },
+            _ => fail("a source operand must select standalone native execution"),
+        }
+        match parse_command(["run", "application", "--", "--help", "", "我😀"])? {
+            .Project({ source, command, ... }) => {
+                check(
+                    source == "build.cv" && command.mode == .Run && command.target == "application"
+                );
+                require(command.arguments.length() == 3);
+                check(command.arguments[0] == "--help" && command.arguments[1].is_empty());
+                check(command.arguments[2] == "我😀");
+            },
+            _ => fail("run arguments after the separator belong to the application"),
+        }
+        match parse(["caller", "--release", "target"])? {
+            .Command(command, source) => check(
+                command.mode == .Build
+                && command.profile == .Project
+                && command.target.is_empty()
+                && source.is_empty()
+                && command.arguments.is_empty()
+            ),
+            .Help(_) => fail("unrelated process arguments must use the project's default action"),
+        }
+    } catch {
+        CLIError(error) => fail(error.message),
+        BuildArgumentError(error) => fail(error.message),
+    }
+}
+
+test "CLI: project actions accept job limits before program arguments" {
+    try {
+        match parse_command(["build", "-j", "1", "--group", "tools"])? {
+            .Project({ command, ... }) => check(
+                command.mode == .Build && command.jobs == 1 && command.group == "tools"
+            ),
+            _ => fail("expected a project build"),
+        }
+        match parse_command(["test", "-j2", "compiler-tests"])? {
+            .Project({ command, ... }) => check(
+                command.mode == .Test && command.jobs == 2 && command.target == "compiler-tests"
+            ),
+            _ => fail("expected a project test"),
+        }
+        match parse_command(["run", "--jobs", "3", "app", "--", "-j4"])? {
+            .Project({ command, ... }) => {
+                check(command.mode == .Run && command.jobs == 3 && command.target == "app");
+                require(command.arguments.length() == 1);
+                check(command.arguments[0] == "-j4");
+            },
+            _ => fail("expected a project run"),
+        }
+    } catch {
+        CLIError(error) => fail(error.message),
+    }
+}
+
+test "CLI: spelling suggestions come from the active command" {
+    let cases: [([String; 2], str); 2] = [
+        (["build", "--relese"], "--release"),
+        (["check", "--outpt"], ""),
+    ];
+    for (args, expected) in cases {
+        try {
+            parse_command(args)?;
+            fail("unknown options must be rejected");
+        } catch {
+            CLIError(issue) => check(issue.suggestion == expected),
+        }
+    }
+}

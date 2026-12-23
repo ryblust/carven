@@ -1,0 +1,1045 @@
+import .borrow using {
+    borrowed_fact,
+    retain_callable_storage,
+    check_mutation,
+    check_write_access,
+    current_storage_borrows,
+    element_fact,
+    finish_operand_selection,
+    protect_carriers,
+    protect_origins,
+    record_store,
+    update_references,
+    restore_protection,
+}
+import .branch using evaluate_control;
+import .call using { finish_call, finish_indirect_call, native_factory }
+import .delivery using { require_delivery, require_intrinsic_delivery }
+import .exit using { FlowExit, Local, LocalPath, merge_exit, merge_flow, merge_joined_flow }
+import .local using {
+    asynchronous_call,
+    local_fact,
+    observe_identity,
+    protect_pending,
+    remember,
+    source_delivery,
+    take,
+}
+import .native using require_native_operand;
+import .nulls using { NullProjection, null_at, project_nulls, store_nulls }
+import .pattern using term_possible;
+import .place using {
+    ContainedReference,
+    is_local_root,
+    merge_mapped_references,
+    merge_reference_sources,
+    merge_references,
+    nest_references,
+    origins_overlap,
+    project_origins,
+    project_references,
+    reference_sources,
+    references_from_sources,
+    store_references,
+}
+import .pointer using {
+    assume_condition,
+    bool_value,
+    current_null_places,
+    current_nulls,
+    expose_null_value,
+    forget_exposed_nulls,
+    forget_null_value,
+    null_index,
+    project_null_places,
+}
+import .region using resume;
+import .state using {
+    AccessState,
+    ValueFact,
+    contains_pointer,
+    local_id_index,
+    may_contain,
+    may_write_pointer,
+    origin_local_index,
+}
+import .terminal using { failure_exit, finish_path }
+import semantic.body.context using assignment_mutation;
+import semantic.body.operand using { CppOperandSource, OperandView, match_subject_use }
+import semantic.callable.equations using equation_stable_read;
+import semantic.program.access using PlaceProjection;
+import semantic.program.closures using closure_write_field;
+import semantic.program.model using {
+    has_loaded,
+    CheckedReport,
+    OperandUse,
+    ValueID,
+    return_identity_observed,
+}
+import semantic.type.canonical using { Intrinsic, intrinsic_failure }
+import semantic.type.forms using { FailureTerm, TypeRef }
+import semantic.type.query using {
+    extent_value,
+    is_cpp,
+    operation_failure_terms,
+    shape,
+    source_cpp_operands,
+}
+import source.text using { CompileError, Span, compile_error }
+
+// A closed Vector receiver may select an owned descendant of the returning
+// Vector or Source struct. Require both the checked origin and a direct path
+// through Vector elements or struct fields to exclude aliases.
+private const fn vector_receiver(state: AccessState, value: ValueID, binding: usize) -> bool {
+    match shape(state.model, state.output.bindings[binding].value_type) {
+        .Vector(_) | .Record(_, .Struct, _) => {},
+        _ => return false,
+    }
+    if state.facts[value.index].places.length() != 1
+        || !is_local_root(state.facts[value.index].places[0].root, binding) =>
+        return false;
+    var cursor = value;
+    while {
+        match state.output.expressions[cursor.index].kind {
+            .Local(local) => return local == binding,
+            .Index(base, _) => {
+                match shape(state.model, state.output.expressions[base.index].value_type) {
+                    .Vector(_) => { cursor = base; },
+                    _ => return false,
+                }
+            },
+            .Field(base, _) => {
+                match shape(state.model, state.output.expressions[base.index].value_type) {
+                    .Record(_, .Struct, _) => { cursor = base; },
+                    _ => return false,
+                }
+            },
+            _ => return false,
+        }
+    }
+}
+
+// The caller has a live return identity and has already selected the operand.
+// Only the receiver of a closed operation can bypass the identity observation.
+private const fn local_receiver(state: AccessState, id: ValueID, value: ValueID) -> bool {
+    let binding = state.products.delivery.return_identity - 1;
+    let direct = match state.output.expressions[value.index].kind {
+        .Local(local) => local == binding,
+        _ => false,
+    };
+    return match state.output.expressions[id.index].kind {
+        .Intrinsic(.VectorPush, _) => direct || vector_receiver(state, value, binding),
+        .Intrinsic(.SequenceLength, _) =>
+            direct
+            || match shape(state.model, state.output.expressions[value.index].value_type) {
+                .Vector(_) => vector_receiver(state, value, binding),
+                _ => false,
+            },
+        .Intrinsic(
+            .VectorAppend
+            | .StringAppend
+            | .StringPush
+            | .SequenceIsEmpty
+            | .StringByteLength
+            | .VectorCapacity,
+            _
+        ) => direct,
+        .Format(form) =>
+            direct
+            && match form.receiver {
+                .Present(receiver) => receiver.index == value.index,
+                .Absent => false,
+            },
+        _ => false,
+    };
+}
+
+const fn cpp_operands(state: AccessState, id: ValueID) -> CppOperandSource<TypeRef> =>
+    source_cpp_operands(
+        state.output.expressions[id.index].kind,
+        state.model,
+        state.output.expressions[id.index].value_type
+    );
+
+const fn child_control(
+    &state: AccessState,
+    local: usize,
+    close: bool,
+    consume: bool,
+    span: Span
+) -> void throw CompileError {
+    let selected = local_id_index(state, local);
+    assert(selected < state.locals.length(), "a child control selects its active lexical binding");
+    if !close && state.admission && !state.locals[selected].available => throw CompileError {
+        code: .ConsumedChild,
+        span: span,
+        message: "the lexical child is already consumed on an incoming path",
+        ...
+    };
+    if consume || close {
+        state.locals[selected].available = false;
+        state.locals[selected].child_handled = true;
+        state.locals[selected].borrows.clear();
+        state.locals[selected].holds.clear();
+    }
+}
+
+const fn evaluate(
+    &state: AccessState,
+    id: ValueID,
+    use: OperandUse,
+    &flow: Vector<FlowExit>
+) -> bool throw CompileError {
+    var pending: Vector<FlowExit> = [];
+    return expression(&state, id, use, &flow, &pending)?;
+}
+
+// Storage stays addressable by ValueID. Exits belong to the enclosing flow,
+// and only propagation turns a fallible operand's pending paths into exits.
+const fn expression(
+    &state: AccessState,
+    id: ValueID,
+    use: OperandUse,
+    &flow: Vector<FlowExit>,
+    &pending: Vector<FlowExit>
+) -> bool throw CompileError {
+    let protected_count = state.protections.length();
+    var fact = ValueFact {};
+    var normal = true;
+    match state.output.expressions[id.index].kind {
+        .Child(operation) => {
+            let span = state.output.expressions[id.index].span;
+            match operation {
+                .Wait(children) => {
+                    for local in children {
+                        child_control(&state, local, false, false, span)?;
+                    }
+                },
+                .Close(local) => child_control(&state, local, true, true, span)?,
+                .Cancel(local) => {
+                    child_control(&state, local, false, false, span)?;
+                    state.locals[local_id_index(state, local)].child_handled = true;
+                },
+                .Await(local) => {
+                    child_control(&state, local, false, true, span)?;
+                    let failures = operation_failure_terms(
+                        state.model,
+                        state.output.bindings[local].value_type
+                    );
+                    forget_exposed_nulls(&state);
+                    failure_paths(&state, &pending, failures, [], span);
+                    finish_path(state, &flow, state.locals);
+                },
+            }
+        },
+        .Local(local) => {
+            fact = local_fact(state, local, false, state.output.expressions[id.index].span)?;
+        },
+        .Constant(reference) => {
+            if state.immediate
+                && !state.admission
+                && !has_loaded(state.model.values.loaded, reference.root, .TypeDependency) =>
+                state.immediate = false;
+            var path: Vector<PlaceProjection> = [];
+            for field in reference.projection {
+                path.push(.Field(field));
+            }
+            fact = {
+                has_place: true,
+                places: [
+                    {
+                        root: .Constant(reference.root),
+                        path: &&path
+                    }
+                ],
+                ...
+            };
+            if may_contain(&state, state.output.expressions[id.index].value_type, .View) =>
+                fact.borrows = references_from_sources(fact.places);
+        },
+        .Metadata(.Type(_)) => {
+            fact = frozen_fact(&state, id, state.output.expressions[id.index].value_type);
+        },
+        .Metadata(.Value(value)) => {
+            normal = expression(
+                &state,
+                value,
+                match_subject_use(state.output.expressions[value.index]),
+                &flow,
+                &pending
+            )?;
+        },
+        .Freeze(frozen) => {
+            var isolated: Vector<FlowExit> = [];
+            normal = evaluate(&state, frozen.value, .Read, &isolated)?;
+
+            fact = frozen_fact(&state, id, state.output.expressions[id.index].value_type);
+        },
+        .Propagate(value) => {
+            var delayed: Vector<FlowExit> = [];
+            normal = expression(&state, value, .Value, &flow, &delayed)?;
+            if normal {
+                merge_joined_flow(&flow, &&delayed);
+                fact = state.facts[value.index];
+            } else {
+                merge_joined_flow(&pending, &&delayed);
+            }
+        },
+        .Control(control) => {
+            var result = evaluate_control(&state, control)?;
+            for exit in result.flow {
+                match exit.kind {
+                    .Failure(_, _, _) | .Retain(_) => merge_exit(&flow, exit.kind, exit.locals),
+                    _ => {},
+                }
+            }
+            normal = resume(&state, &result.flow);
+            merge_flow(&pending, result.pending);
+            fact = (&&result).fact;
+        },
+        .Report(report) => {
+            normal = evaluate_report(&state, report, &flow, &pending)?;
+        },
+        .Binary(operation, left, right) if operation == .And || operation == .Or => {
+            normal = expression(&state, left, .Value, &flow, &pending)?;
+            if normal {
+                let known = bool_value(state, left);
+                let skip = if operation == .And { known == .False } else { known == .True };
+                if !skip {
+                    let before = if known == .Unknown { state.locals } else { [] };
+                    let selected = assume_condition(&state, left, operation == .And);
+                    assert(
+                        selected,
+                        "an evaluated short-circuit operand has a selected predecessor"
+                    );
+                    let right_normal = expression(&state, right, .Value, &flow, &pending)?;
+                    if known == .Unknown {
+                        var joined = LocalPath::absent();
+                        if right_normal => joined.merge(state.locals);
+                        state.locals = &&before;
+                        if assume_condition(&state, left, operation != .And) =>
+                            joined.merge(state.locals);
+                        normal = joined.resume(&state.locals);
+                    } else {
+                        normal = right_normal;
+                    }
+                }
+            }
+        },
+        _ => {
+            let operands = OperandView<TypeRef>::of(
+                state.output.expressions[id.index].kind,
+                cpp_operands(state, id),
+                state.catalog.callables,
+                state.catalog.functions,
+                use
+            );
+            let call = match state.output.expressions[id.index].kind {
+                .Call(_, _)
+                    | .Invoke(_, _)
+                    | .Print(_, _)
+                    | .Format(_)
+                    | .Intrinsic(_, _)
+                    | .Cpp(_) => true,
+                _ => false,
+            };
+            let cold = match state.output.expressions[id.index].kind {
+                .Call(target, _) => asynchronous_call(state, target),
+                _ => false,
+            };
+            for index in 0..operands.length() {
+                let operand = operands.at(index);
+                normal = expression(&state, operand.value, operand.use, &flow, &pending)?;
+                if !normal => break;
+                let argument_delivery = source_delivery(&state, operand.value.index, operand.use);
+                protect_pending(
+                    &state,
+                    operand.value,
+                    operand.use,
+                    call && (!cold || argument_delivery != .Copy)
+                );
+                if operand.use == .Place || argument_delivery == .Read {
+                    protect_carriers(&state, operand.value);
+                }
+                if call
+                    && (operand.use == .Place || operand.use == .Read)
+                    && state.products.delivery.return_identity != 0
+                    && state.products.delivery.return_identity != return_identity_observed
+                {
+                    let borrows = argument_delivery == .Read
+                        || argument_delivery == .Write
+                        || match state.output.expressions[id.index].kind {
+                            .Call(target, _) => equation_stable_read(
+                                state.equations,
+                                state.catalog.callables,
+                                state.catalog.functions,
+                                target,
+                                index
+                            ),
+                            _ => false,
+                        };
+                    if borrows && (index != 0 || !local_receiver(state, id, operand.value)) {
+                        observe_identity(&state, operand.value);
+                    }
+                }
+            }
+            if normal {
+                match state.output.expressions[id.index].kind {
+                    .Null | .Default => {
+                        if contains_pointer(
+                            &state,
+                            state.output.expressions[id.index].value_type
+                        ) =>
+                            fact.nulls = [
+                                {
+                                    path: [],
+                                    state: .Null
+                                }
+                            ];
+                    },
+                    .AddressOf(value) => {
+                        observe_identity(&state, value);
+                        match shape(state.model, state.output.expressions[id.index].value_type) {
+                            .Pointer(_, access) => {
+                                if access == .Write {
+                                    check_write_access(
+                                        &state,
+                                        value,
+                                        state.output.expressions[id.index].span
+                                    )?;
+                                    expose_null_value(&state, value);
+                                };
+                            },
+                            _ => assert(false, "AddressOf produces a pointer type"),
+                        }
+                        fact.nulls = [
+                            {
+                                path: [],
+                                state: .NonNull
+                            }
+                        ];
+                    },
+                    .Dereference(value) => {
+                        if state.admission
+                            && null_at(state.facts[value.index].nulls, []) != .NonNull =>
+                            throw CompileError {
+                                code: .NonNullRequired,
+                                span: state.output.expressions[id.index].span,
+                                message: "pointer dereference requires a proven non-null value",
+                                ...
+                            };
+                        fact.has_place = true;
+                        fact.places = reference_sources(state.facts[value.index].borrows);
+                        if may_contain(
+                            &state,
+                            state.output.expressions[id.index].value_type,
+                            .View
+                        ) =>
+                            fact.borrows = current_storage_borrows(
+                                state,
+                                fact.places,
+                                state.facts[value.index].borrows
+                            );
+                        fact.writable = match shape(
+                            state.model,
+                            state.output.expressions[value.index].value_type
+                        ) {
+                            .Pointer(_, access) => access == .Write,
+                            _ => false,
+                        };
+                    },
+                    .Take(value) => {
+                        restore_protection(&state, protected_count);
+                        fact = take(&state, id, value)?;
+                    },
+                    .Field(base, field) => {
+                        let inherited_fact = state.facts[base.index];
+                        fact.has_place = inherited_fact.has_place;
+                        fact.writable = inherited_fact.writable;
+                        fact.places = project_origins(inherited_fact.places, .Field(field));
+                        if !inherited_fact.holds.is_empty() =>
+                            fact.holds = project_references(inherited_fact.holds, .Field(field));
+                        let write_capture = closure_write_field(
+                            state.catalog,
+                            state.output.expressions[base.index].value_type,
+                            field
+                        );
+                        fact.nulls = if write_capture {
+                            [
+                                {
+                                    path: [],
+                                    state: .NonNull
+                                }
+                            ]
+                        } else {
+                            project_nulls(inherited_fact.nulls, .Field(field))
+                        };
+                        fact.null_places = project_null_places(
+                            inherited_fact.null_places,
+                            .Field(field)
+                        );
+                        if write_capture
+                            || may_contain(
+                                &state,
+                                state.output.expressions[id.index].value_type,
+                                .View
+                            )
+                            || may_contain(
+                                &state,
+                                state.output.expressions[id.index].value_type,
+                                .Operation
+                            ) =>
+                            fact.borrows = project_references(
+                                inherited_fact.borrows,
+                                .Field(field)
+                            );
+                    },
+                    .Index(base, index) => {
+                        let source_type = state.output.expressions[base.index].value_type;
+                        let fixed_array = match shape(state.model, source_type) {
+                            .Array(_, _) => true,
+                            _ => false,
+                        };
+                        let tracks_nulls = !state.facts[base.index].nulls.is_empty()
+                            || !state.facts[base.index].null_places.is_empty();
+                        let known_index = if fixed_array || tracks_nulls {
+                            null_index(state, base, index)?
+                        } else {
+                            .Unknown
+                        };
+                        let projection: PlaceProjection = match known_index {
+                            .Known(index) if fixed_array => .Index(index),
+                            _ => .Element,
+                        };
+                        let selected = element_fact(
+                            &state,
+                            state.facts[base.index],
+                            source_type,
+                            state.output.expressions[id.index].value_type,
+                            projection
+                        );
+                        fact.has_place = selected.has_place;
+                        fact.writable = selected.writable;
+                        fact.places = selected.places;
+                        fact.borrows = selected.borrows;
+                        fact.holds = selected.holds;
+                        if tracks_nulls {
+                            match known_index {
+                                .Known(index) => {
+                                    fact.nulls = project_nulls(
+                                        current_nulls(
+                                            state,
+                                            state.facts[base.index].null_places,
+                                            state.facts[base.index].nulls
+                                        ),
+                                        .Element(index)
+                                    );
+                                    fact.null_places = current_null_places(
+                                        state,
+                                        project_null_places(
+                                            state.facts[base.index].null_places,
+                                            .Element(index)
+                                        )
+                                    );
+                                },
+                                .Unknown => {},
+                            }
+                        }
+                    },
+                    .ClosureView(_, backing, stateless) => {
+                        if !stateless => retain_callable_storage(&state, id, backing, &fact)?;
+                    },
+                    .CallableWiden(backing) => retain_callable_storage(&state, id, backing, &fact)?,
+                    .Invoke(target, arguments) => {
+                        finish_operand_selection(&state, protected_count);
+                        finish_indirect_call(
+                            &state,
+                            id,
+                            target,
+                            arguments,
+                            &fact,
+                            &flow,
+                            &pending
+                        )?;
+                    },
+                    .Call(target, values) => {
+                        finish_call(&state, id, target, values, &fact, &flow, &pending)?;
+                    },
+                    .Compose(_, _) | .Timeout(_) => {
+                        // The cold group retains the union of its input loans
+                        // as one owner until it is awaited, dropped or closed.
+                        for index in 0..operands.length() {
+                            let operand = operands.at(index);
+                            if operand.use != .Take => continue;
+                            let input = state.facts[operand.value.index];
+                            merge_mapped_references(&fact.borrows, input.borrows, [], .Whole);
+                            merge_mapped_references(&fact.holds, input.holds, [], .Whole);
+                        }
+                    },
+                    .Await(value) => {
+                        forget_exposed_nulls(&state);
+                        let failures = operation_failure_terms(
+                            state.model,
+                            state.output.expressions[value.index].value_type
+                        );
+                        failure_paths(
+                            &state,
+                            &pending,
+                            failures,
+                            [],
+                            state.output.expressions[id.index].span
+                        );
+                        finish_path(state, &flow, state.locals);
+                    },
+                    .Intrinsic(operation, values) => {
+                        if operation == .Swap => finish_operand_selection(&state, protected_count);
+                        finish_intrinsic(&state, id, operation, values, &fact, &pending)?;
+                    },
+                    .Format(form) => match form.receiver {
+                        .Absent => {},
+                        .Present(receiver) => {
+                            finish_operand_selection(&state, protected_count);
+                            for argument in form.arguments {
+                                match shape(
+                                    state.model,
+                                    state.output.expressions[argument.index].value_type
+                                ) {
+                                    .Builtin(.String) => protect_origins(
+                                        &state,
+                                        state.facts[argument.index].places,
+                                        .Read
+                                    ),
+                                    _ => {},
+                                }
+                            }
+                            check_mutation(
+                                &state,
+                                receiver,
+                                .Structural,
+                                state.output.expressions[id.index].span
+                            )?;
+                            forget_null_value(&state, receiver);
+                        },
+                    },
+                    .Construct(fields) => {
+                        let owner = state.output.expressions[id.index].value_type;
+                        for field in fields {
+                            let captured = if closure_write_field(
+                                state.catalog,
+                                owner,
+                                field.field
+                            ) {
+                                match state.output.expressions[field.value.index].kind {
+                                    .AddressOf(source) =>
+                                        match state.output.expressions[source.index].kind {
+                                            .Dereference(pointer) =>
+                                                state.facts[pointer.index].borrows,
+                                            _ => references_from_sources(
+                                                state.facts[source.index].places
+                                            ),
+                                        },
+                                    _ => {
+                                        assert(false, "a Write capture selects an address");
+                                    },
+                                }
+                            } else {
+                                state.facts[field.value.index].borrows
+                            };
+                            merge_mapped_references(
+                                &fact.borrows,
+                                captured,
+                                [.Field(field.field)],
+                                .Subtree
+                            );
+                            merge_mapped_references(
+                                &fact.holds,
+                                state.facts[field.value.index].holds,
+                                [.Field(field.field)],
+                                .Subtree
+                            );
+                            store_nulls(
+                                &fact.nulls,
+                                [.Field(field.field)],
+                                state.facts[field.value.index].nulls
+                            );
+                        }
+                    },
+                    .EnumCase(item, values) => {
+                        for index in 0..values.length() {
+                            let value = values[index];
+                            merge_mapped_references(
+                                &fact.borrows,
+                                state.facts[value.index].borrows,
+                                [.Payload(item, index)],
+                                .Subtree
+                            );
+                            merge_mapped_references(
+                                &fact.holds,
+                                state.facts[value.index].holds,
+                                [.Payload(item, index)],
+                                .Subtree
+                            );
+                            store_nulls(
+                                &fact.nulls,
+                                [.Payload(item, index)],
+                                state.facts[value.index].nulls
+                            );
+                        }
+                    },
+                    .Tuple(values) | .Array(values) | .VectorLiteral(values) => {
+                        for index in 0..values.length() {
+                            let value = values[index];
+                            let destination: PlaceProjection = match state.output.expressions[
+                                id.index
+                            ].kind {
+                                .Tuple(_) => .Field(index),
+                                .Array(_) => .Index(index),
+                                _ => .Element,
+                            };
+                            merge_mapped_references(
+                                &fact.borrows,
+                                state.facts[value.index].borrows,
+                                [destination],
+                                .Subtree
+                            );
+                            merge_mapped_references(
+                                &fact.holds,
+                                state.facts[value.index].holds,
+                                [destination],
+                                .Subtree
+                            );
+                            let projection = match state.output.expressions[id.index].kind {
+                                .Tuple(_) => NullProjection::Field(index),
+                                _ => .Element(index),
+                            };
+                            store_nulls(&fact.nulls, [projection], state.facts[value.index].nulls);
+                        }
+                    },
+                    .Cpp(values) => {
+                        finish_operand_selection(&state, protected_count);
+                        match cpp_operands(state, id) {
+                            .Query(true, _) => {
+                                // A native subscript may call user code with the key.
+                                if values.length() > 1 {
+                                    for operand in values {
+                                        require_native_operand(
+                                            &state,
+                                            operand,
+                                            state.output.expressions[id.index].span
+                                        )?;
+                                    }
+                                    forget_exposed_nulls(&state);
+                                }
+                                let source = state.facts[values[0].index];
+                                fact.has_place = source.has_place;
+                                fact.writable = source.writable;
+                                fact.places = source.places;
+                            },
+                            .Query(false, operands) => {
+                                for index in 0..values.length() {
+                                    require_native_operand(
+                                        &state,
+                                        values[index],
+                                        state.output.expressions[id.index].span
+                                    )?;
+                                    if operands[index].access == .Write {
+                                        check_mutation(
+                                            &state,
+                                            values[index],
+                                            .Structural,
+                                            state.output.expressions[id.index].span
+                                        )?;
+                                        forget_null_value(&state, values[index]);
+                                    }
+                                    if may_write_pointer(&state, operands[index].value_type) =>
+                                        forget_exposed_nulls(&state);
+                                }
+                                forget_exposed_nulls(&state);
+                            },
+                            .Absent => assert(
+                                false,
+                                "a delegated operation retains its query operands"
+                            ),
+                        }
+                    },
+                    .Cast(value, _) => {
+                        if is_cpp(state.model, state.output.expressions[value.index].value_type)
+                            || is_cpp(state.model, state.output.expressions[id.index].value_type) =>
+                            require_native_operand(
+                                &state,
+                                value,
+                                state.output.expressions[id.index].span
+                            )?;
+                        fact.nulls = state.facts[value.index].nulls;
+                        if may_contain(
+                            &state,
+                            state.output.expressions[id.index].value_type,
+                            .Operation
+                        ) {
+                            match state.output.expressions[value.index].kind {
+                                .Cpp(_) => {
+                                    let captured = native_factory(
+                                        &state,
+                                        value,
+                                        state.output.expressions[id.index].value_type,
+                                        state.output.expressions[id.index].span
+                                    )?;
+                                    fact.borrows = captured.borrows;
+                                    fact.holds = captured.holds;
+                                },
+                                _ => {
+                                    fact.borrows = state.facts[value.index].borrows;
+                                    fact.holds = state.facts[value.index].holds;
+                                },
+                            }
+                        }
+                        if !is_cpp(state.model, state.output.expressions[value.index].value_type)
+                            && !is_cpp(state.model, state.output.expressions[id.index].value_type)
+                        {
+                            fact.borrows = state.facts[value.index].borrows;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if normal && call && !cold => forget_exposed_nulls(&state);
+        },
+    }
+    if normal => require_delivery(state.model, state.output.expressions[id.index], use)?;
+    restore_protection(&state, protected_count);
+    remember(&state, id, &&fact);
+    return normal;
+}
+
+private const fn evaluate_report(
+    &state: AccessState,
+    report: CheckedReport,
+    &flow: Vector<FlowExit>,
+    &pending: Vector<FlowExit>
+) -> bool throw CompileError {
+    var success = LocalPath::absent();
+    var failed_normal = true;
+    match report.condition {
+        .Absent => {},
+        .Present(value) => {
+            let normal = expression(&state, value, .Value, &flow, &pending)?;
+            if !normal => return false;
+            let known = bool_value(state, value);
+            if known == .True => return assume_condition(&state, value, true);
+            let before = state.locals;
+            if known != .False && assume_condition(&state, value, true) =>
+                success.merge(state.locals);
+            state.locals = &&before;
+            failed_normal = assume_condition(&state, value, false);
+        },
+    }
+    if failed_normal {
+        match report.message {
+            .Absent => {},
+            .Present(value) => {
+                failed_normal = expression(&state, value, .Value, &flow, &pending)?;
+            },
+        }
+    }
+    match report.kind {
+        .Check => {
+            if failed_normal => success.merge(state.locals);
+        },
+        .Require | .Fail => {
+            if failed_normal => finish_path(state, &flow, state.locals);
+        },
+        .Assert => {},
+    }
+    return success.resume(&state.locals);
+}
+
+const fn failure_paths(
+    &state: AccessState,
+    &pending: Vector<FlowExit>,
+    terms: [FailureTerm],
+    borrows: [ContainedReference],
+    span: Span
+) {
+    for term in terms {
+        if !term_possible(state, term) => continue;
+        let retained = match term.atom {
+            .Type(type) => may_contain(&state, type, .View),
+            .Parameter(_) | .Callable(_) => true,
+        };
+        if retained => failure_exit(state, &pending, term, borrows, span);
+        else => failure_exit(state, &pending, term, [], span);
+    }
+}
+
+private const fn finish_intrinsic(
+    &state: AccessState,
+    id: ValueID,
+    operation: Intrinsic,
+    values: [ValueID],
+    &fact: ValueFact,
+    &pending: Vector<FlowExit>
+) throw CompileError {
+    let span = state.output.expressions[id.index].span;
+    // Full admission validated every intrinsic, including inactive paths.
+    // Earlier execution still checks the intrinsics it actually visits.
+    if !state.admission => require_intrinsic_delivery(
+        state.model,
+        state.output.expressions,
+        state.output.expressions[id.index]
+    )?;
+    match intrinsic_failure(operation) {
+        .Operand(index) => failure_paths(
+            &state,
+            &pending,
+            [
+                {
+                    atom: .Type(state.output.expressions[values[index].index].value_type),
+                    ...
+                }
+            ],
+            [],
+            span
+        ),
+        .None => {},
+    }
+
+    match operation {
+        .Swap => {
+            for index in 0usize..2 {
+                let destination = values[index];
+                let incoming = state.facts[values[1 - index].index];
+                let type = state.output.expressions[destination.index].value_type;
+                check_mutation(
+                    &state,
+                    destination,
+                    assignment_mutation(state.catalog, type),
+                    span
+                )?;
+                forget_null_value(&state, destination);
+                for target in state.facts[destination.index].places {
+                    for source in incoming.places {
+                        if state.admission
+                            && target.path.length() != source.path.length()
+                            && origins_overlap(target, source) =>
+                            throw CompileError {
+                                code: .StorageInvalidation,
+                                span: span,
+                                message: "swap cannot exchange a place with its own storage",
+                                ...
+                            };
+                    }
+                    record_store(&state, target, incoming.borrows, .Contents, span)?;
+                    record_store(&state, target, incoming.holds, .Storage, span)?;
+                }
+                update_references(&state, destination, incoming.borrows, incoming.holds, true);
+            }
+        },
+        .SequenceSlice => {
+            let empty_array = match shape(
+                state.model,
+                state.output.expressions[values[0].index].value_type
+            ) {
+                .Array(_, extent) => match extent_value(state.model, extent) {
+                    .Known(0) => true,
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !empty_array {
+                let borrowed = borrowed_fact(&state, values[0], span)?;
+                fact.borrows = borrowed.borrows;
+            }
+        },
+        .StringBytes | .StringChars | .StringAsStr | .StrFromUtf8Unchecked => {
+            let borrowed = borrowed_fact(&state, values[0], span)?;
+            fact.borrows = borrowed.borrows;
+        },
+        .VectorReserve
+            | .VectorRemove
+            | .VectorPop
+            | .VectorTruncate
+            | .VectorClear
+            | .StringClear => {
+            check_mutation(&state, values[0], .Structural, span)?;
+            if operation != .VectorReserve => forget_null_value(&state, values[0]);
+            if operation == .VectorRemove || operation == .VectorPop {
+                fact.borrows = project_references(state.facts[values[0].index].borrows, .Element);
+                fact.holds = project_references(state.facts[values[0].index].holds, .Element);
+                if !may_contain(&state, state.output.expressions[id.index].value_type, .View) =>
+                    fact.borrows.clear();
+                if !may_contain(
+                    &state,
+                    state.output.expressions[id.index].value_type,
+                    .Operation
+                ) =>
+                    fact.holds.clear();
+            } else if operation == .VectorClear || operation == .StringClear {
+                update_references(&state, values[0], [], [], true);
+            }
+        },
+        .VectorPush | .VectorAppend | .StringAppend | .StringPush => {
+            check_mutation(&state, values[0], .Structural, span)?;
+            forget_null_value(&state, values[0]);
+            for index in 1..values.length() {
+                for reference in state.facts[values[index].index].borrows {
+                    for target in state.facts[values[0].index].places {
+                        if state.admission && origins_overlap(target, reference.source) =>
+                            throw compile_error(
+                                span,
+                                "a mutation cannot retain or consume a view into its own backing"
+                            );
+                    }
+                }
+            }
+            if operation == .VectorPush {
+                let borrows = nest_references(state.facts[values[1].index].borrows, [.Element]);
+                let holds = nest_references(state.facts[values[1].index].holds, [.Element]);
+                for target in state.facts[values[0].index].places {
+                    let local = origin_local_index(state, target);
+                    record_store(&state, target, borrows, .Contents, span)?;
+                    record_store(&state, target, holds, .Storage, span)?;
+                    if local != state.locals.length() {
+                        store_references(&state.locals[local].borrows, target.path, borrows, false);
+                        store_references(&state.locals[local].holds, target.path, holds, false);
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+// Static input owns its execution failures and cannot mutate the enclosing
+// runtime frame. Its checked operations still receive ordinary access admission.
+const fn evaluate_header(
+    &state: AccessState,
+    id: ValueID,
+    use: OperandUse,
+    static_input: bool,
+    &flow: Vector<FlowExit>
+) -> bool throw CompileError {
+    if !static_input => return evaluate(&state, id, use, &flow)?;
+    let before = state.locals;
+    let retained = state.retained.length();
+    var isolated: Vector<FlowExit> = [];
+    evaluate(&state, id, use, &isolated)?;
+    state.locals = &&before;
+    state.retained.truncate(retained);
+    return true;
+}
+
+const fn frozen_fact(&state: AccessState, id: ValueID, value_type: TypeRef) -> ValueFact {
+    var fact = ValueFact {
+        has_place: true,
+        places: [
+            {
+                root: .Frozen(id),
+                path: []
+            }
+        ],
+        ...
+    };
+    if may_contain(&state, value_type, .View) =>
+        fact.borrows = references_from_sources(fact.places);
+    return fact;
+}

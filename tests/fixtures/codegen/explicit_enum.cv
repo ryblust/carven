@@ -1,0 +1,135 @@
+import std::meta using { active_case, meta }
+
+const offset: i16 = -3;
+
+enum Signed: i16 {
+    First = offset * 2,
+    Second,
+    Jump = 17,
+    Last,
+}
+
+enum Wide: u64 {
+    Largest = 18446744073709551615,
+    Small = 2,
+}
+
+enum Edge: i64 {
+    Minimum = -(9223372036854775808),
+    Next,
+    Maximum = 9223372036854775807,
+}
+
+enum Crossing: i8 {
+    Negative = -1,
+    Zero,
+    Positive,
+}
+
+enum Forward: i16 {
+    Known = Later::Value as i16,
+    Next,
+}
+
+enum Deferred: i16 {
+    Known = read_once(),
+}
+
+enum DeferredSource: i16 {
+    Known = 300,
+}
+
+enum Later: i16 {
+    Value = 250,
+}
+
+const fn default_source(&visits: i16) -> DeferredSource {
+    visits += 1i16;
+    return DeferredSource {};
+}
+
+const fn read_once() -> i16 {
+    var visits = 0i16;
+    let value = default_source(&visits) as i16;
+    return value + visits;
+}
+
+struct Holder {
+    value: Signed,
+}
+
+enum Payload {
+    Item(Holder),
+    Empty,
+}
+
+struct Nested {
+    array: [Holder; 2],
+    pair: (i32, Signed),
+    payload: Payload,
+}
+
+const initializer = Signed::Second;
+const number = initializer as i64;
+const first: Holder = {};
+const declaration = meta<Signed>();
+
+fn select(value: Signed) -> i32 =>
+    match value {
+        .Jump => 31,
+        .First => 6,
+        .Last => 3,
+        .Second => 42,
+    };
+
+fn read_payload(value: Payload) -> i16 =>
+    match value {
+        .Item(holder) => holder.value as i16,
+        .Empty => 999,
+    };
+
+private fn choose(&visits: i32, value: Signed) -> Signed {
+    visits += 1;
+    return value;
+}
+
+private const fn current(items: [Nested], index: usize) -> Nested {
+    let item = items[index];
+    if index == 0 => return item;
+    return Nested {};
+}
+
+private fn main() {
+    var visits = 0;
+    for flag in [true, false] {
+        let choice = Holder {
+            value: if flag { choose(&visits, .Jump) } else { choose(&visits, .First) }
+        };
+        assert(select(choice.value) == if flag { 31 } else { 6 });
+    }
+    assert(visits == 2);
+    let value = initializer;
+    let runtime_first = Holder {};
+    let selected = active_case(value);
+    println(number, value as i32, value as u8, select(value));
+    println(selected.name, selected.index, declaration.cases[2].name, declaration.cases[2].index);
+    println(
+        first.value,
+        runtime_first.value,
+        Signed::Last,
+        Forward::Next as i32,
+        Deferred::Known as i16
+    );
+    println(
+        Wide::Largest as u64,
+        Wide::Largest as i64,
+        Wide::Small as u8,
+        Crossing::Zero as i8,
+        Crossing::Positive as i8
+    );
+    println(Edge::Minimum as i64, Edge::Next as i64, Edge::Maximum as i64);
+    const initial = current([Nested {}], 0);
+    let nested = current([initial], 0);
+    assert(nested.pair.1 == Signed::First && initial.array[1].value == Signed::First);
+    println(nested.array[1].value as i16, nested.pair.1 as i16, read_payload(nested.payload));
+}

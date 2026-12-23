@@ -1,0 +1,265 @@
+import backend.product.artifact using {
+    ModuleBody,
+    enum_first_key,
+    enum_metadata_policy_key,
+    enum_member_key,
+    frozen_boolean_key,
+    frozen_integer_key,
+    provided_runtime,
+    require_runtime_header,
+}
+import evaluation.value.storage using ObjectID;
+import semantic.program.model using { CheckedProgramView, FunctionID }
+import semantic.type.canonical using TypeID;
+import std::collections using HashSet;
+
+// Dependencies belong to the artifact that first emits each reference.
+class ModuleDependencies {
+    units: [usize],
+    source: usize,
+    references: Vector<FunctionID>,
+    forwards: Vector<usize>,
+    current: usize,
+    ranks: [usize],
+    constant_references: Vector<ObjectID>,
+    value_inputs: HashSet<String>,
+    metadata: Vector<String>,
+    shared_metadata: bool,
+    runtime_headers: Vector<String>,
+
+    const fn for_source(
+        source: usize,
+        units: [usize],
+        ranks: [usize],
+        shared_metadata: bool
+    ) -> ModuleDependencies => {
+        units: units,
+        ranks: ranks,
+        source: source,
+        shared_metadata: shared_metadata,
+        value_inputs: HashSet<String>::new(),
+        ...
+    };
+
+    const fn runtime(&self, header: str) {
+        require_runtime_header(&self.runtime_headers, header);
+    }
+
+    // Product planning groups functions by physical unit in stable name order.
+    // Each definition declares itself before any expression in its body.
+    const fn defining(&self, index: usize) {
+        assert(self.ranks[index] >= self.current);
+        self.current = self.ranks[index];
+    }
+
+    const fn function(&self, program: CheckedProgramView, target: FunctionID) {
+        // Direct emission and lowered target bodies both report their callees.
+        match program.functions[target.index].body {
+            .Provided(identity) => {
+                self.runtime(provided_runtime(identity).1);
+                return;
+            },
+            _ => {},
+        }
+        let owner = self.units[target.index];
+        if owner == program.sources.length() => return;
+        if owner == self.source {
+            if self.ranks[target.index] > self.current && !self.forwards.contains(target.index) =>
+                self.forwards.push(target.index);
+            return;
+        }
+        for previous in self.references {
+            if previous.index == target.index => return;
+        }
+        self.references.push(target);
+    }
+
+    const fn constant(&self, program: CheckedProgramView, value: ObjectID) {
+        match program.constants.values()[value.index].kind {
+            .Unit => return,
+            _ => {},
+        }
+        for previous in self.constant_references {
+            if previous.index == value.index => return;
+        }
+        self.constant_references.push(value);
+    }
+
+    const fn shares_enum_metadata(self) -> bool => self.shared_metadata;
+
+    const fn enum_metadata_policy(&self) {
+        let key: String = enum_metadata_policy_key;
+        self.value_inputs.insert(&&key);
+    }
+
+    const fn enum_metadata(&self, enumeration: str) {
+        assert(self.shared_metadata, "only a product with its own entry shares metadata");
+        if self.metadata.contains(enumeration) => return;
+        self.metadata.push(enumeration);
+    }
+
+    const fn nominal(&self, name: str) {
+        let key: String = name;
+        self.value_inputs.insert(&&key);
+    }
+
+    const fn enum_member(&self, enumeration: str, member: str) {
+        if !self.value_inputs.contains(enumeration) {
+            let key = enum_member_key(enumeration, member);
+            self.value_inputs.insert(&&key);
+        }
+    }
+
+    const fn enum_first(&self, enumeration: str) {
+        if !self.value_inputs.contains(enumeration) {
+            let key = enum_first_key(enumeration);
+            self.value_inputs.insert(&&key);
+        }
+    }
+
+    const fn boolean_literal(&self, root: str) {
+        let key = frozen_boolean_key(root);
+        self.value_inputs.insert(&&key);
+    }
+
+    const fn integer_literal(&self, root: str) {
+        let key = frozen_integer_key(root);
+        self.value_inputs.insert(&&key);
+    }
+
+    const fn artifact(self, path: String) -> ModuleBody => {
+        path: path,
+        references: self.references,
+        forwards: self.forwards,
+        constants: self.constant_references,
+        value_inputs: Vector<String>::from_slice(self.value_inputs.values()),
+        runtime_headers: self.runtime_headers,
+        enum_metadata: self.metadata,
+        ...
+    };
+}
+
+// Optional declaration offsets remain absolute until the entire artifact has been written.
+class OptionalDeclarations {
+    unused: Vector<(usize, usize)>,
+
+    const fn new() -> OptionalDeclarations => { ... };
+
+    const fn omit(&self, start: usize, end: usize) {
+        self.unused.push((start, end));
+    }
+
+    const fn has_unused(self) -> bool => !self.unused.is_empty();
+
+    const fn retained(self, bytes: [u8]) -> String {
+        var retained = String {};
+        var start = 0usize;
+        for (begin, end) in self.unused {
+            retained.append(str::from_utf8_unchecked(bytes.slice(start, begin)));
+            start = end;
+        }
+        retained.append(str::from_utf8_unchecked(bytes.slice(start, bytes.length())));
+        return retained;
+    }
+}
+
+// Offsets refer to a single function's generated text. A consumer that binds
+// storage or observes a value category keeps the original declaration.
+private enum PreparedUse {
+    Unused,
+    Copied,
+    Borrowed,
+    Storage
+}
+
+private struct PreparedSlot {
+    start: usize,
+    qualifier: usize,
+    end: usize,
+    literal: String,
+    use: PreparedUse,
+}
+
+class PreparedSlots {
+    slots: Vector<PreparedSlot>,
+    const fn new() -> PreparedSlots => { ... };
+
+    const fn record(
+        &self,
+        slot: usize,
+        start: usize,
+        qualifier: usize,
+        end: usize,
+        &&literal: String
+    ) {
+        while self.slots.length() < slot {
+            self.slots.push({ ... });
+        }
+        self.slots.push({
+            start: start,
+            qualifier: qualifier,
+            end: end,
+            literal: &&literal,
+            ...
+        });
+    }
+
+    const fn storage(&self, slot: usize) {
+        if slot < self.slots.length() => self.slots[slot].use = .Storage;
+    }
+
+    // A borrowed slot must keep its own address even when its initializer is a literal.
+    const fn borrowed(&self, slot: usize) {
+        if slot < self.slots.length() && self.slots[slot].use != .Storage =>
+            self.slots[slot].use = .Borrowed;
+    }
+
+    const fn copied(&self, slot: usize) -> String {
+        if slot < self.slots.length() && self.slots[slot].end != 0 {
+            if self.slots[slot].use == .Unused => self.slots[slot].use = .Copied;
+            if self.slots[slot].use != .Storage && !self.slots[slot].literal.is_empty() =>
+                return self.slots[slot].literal;
+        }
+        return f"t{slot}";
+    }
+
+    const fn finish(&self, &declarations: OptionalDeclarations) {
+        for row in self.slots {
+            if row.end == 0 => continue;
+            match row.use {
+                .Unused | .Storage => declarations.omit(row.qualifier, row.qualifier + 6),
+                .Copied if !row.literal.is_empty() => declarations.omit(row.start, row.end),
+                _ => {},
+            }
+        }
+        self.slots.clear();
+    }
+}
+
+struct BodyOutput {
+    slots: PreparedSlots,
+    text: String,
+    success_declarations: String,
+    success_calls: Vector<FunctionID>,
+    emitting_success: bool,
+    dependencies: ModuleDependencies,
+    optional: OptionalDeclarations,
+    displays: Vector<TypeID>,
+}
+
+private const fn finish_text(&&output: BodyOutput) -> String {
+    if !output.optional.has_unused() => return (&&output).text;
+    return output.optional.retained(output.text.bytes);
+}
+
+const fn finish_module(&&output: BodyOutput, path: String) -> ModuleBody {
+    var artifact = output.dependencies.artifact(path);
+    if output.success_declarations.is_empty() {
+        artifact.text = finish_text(&&output);
+        return artifact;
+    }
+    var declarations = output.success_declarations;
+    declarations.append(finish_text(&&output));
+    artifact.text = &&declarations;
+    return artifact;
+}

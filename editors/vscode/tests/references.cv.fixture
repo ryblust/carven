@@ -1,0 +1,19 @@
+fn ordinary(value: i32) {
+    let marker = "😀"; let actual = value;
+    let outer = [actual]() {
+        check(actual == 1);
+        let inner = [](actual: i32) {
+            check(actual == 2);
+        };
+        check(actual == 3);
+    };
+    if true {
+        check(actual == 4);
+    }
+}
+
+test "references do not execute" {
+    let actual = 5;
+    check(actual == 5);
+    fail("references must not execute tests");
+}

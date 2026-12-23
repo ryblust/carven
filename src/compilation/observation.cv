@@ -1,0 +1,2132 @@
+import .analysis using check_project;
+import .report using CompilationFailure;
+import evaluation.native.model using limited_input;
+import output.diagnostic using plain_text;
+import project.model using { Compilation, ModuleError, ParsedModule, module_error, project_error }
+import project.prepare using { prepare_sources, recover_sources }
+import semantic.observation.associated using { AssociatedMembers, associated_members }
+import semantic.observation.body using {
+    DotMembers,
+    MemberSearch,
+    observe_binding_type,
+    observe_dot_owner,
+    observe_member,
+    resolve_member_references
+}
+import semantic.observation.declarations using declared_nominal;
+import semantic.observation.description using {
+    describe_function,
+    describe_source,
+    external_description
+}
+import semantic.observation.extent_evidence using ExtentReader;
+import semantic.observation.failures using { FailureComparisons, compare_failure_sites }
+import semantic.observation.model using {
+    DefinitionTarget,
+    DocumentFacts,
+    ObservationQuery,
+    ObservationState,
+    SymbolKind,
+    TypeFact
+}
+import semantic.observation.observe using { ScopeNames, observe_module, observe_scope_names }
+import semantic.program.catalog using { Catalog, catalog_view }
+import semantic.program.heads using observe_catalog_heads;
+import semantic.program.model using AnalysisError;
+import semantic.program.resolution using lookup;
+import semantic.type.forms using NominalInput;
+import semantic.type.query using TypeQueries;
+import source.text using { CompileError, SourceSnapshot, Span, span_text }
+import std::collections using Lookup;
+import std::utf using { find, starts_with }
+
+private const fn partial(&facts: DocumentFacts) {
+    if facts.state != .Limited => facts.state = .Partial;
+}
+
+private const fn head_work(module: ParsedModule) -> usize =>
+    1
+    + module.syntax.records.length()
+    + module.syntax.enums.length()
+    + module.syntax.functions.length()
+    + module.syntax.constants.length()
+    + module.syntax.imports.length()
+    + module.syntax.headers.length()
+    + module.syntax.expressions.length()
+    + module.syntax.types.length()
+    + module.syntax.patterns.length();
+
+enum MemberOwner {
+    Missing,
+    Limited,
+    Source(NominalInput),
+}
+
+private const fn completion_module(
+    project: Compilation,
+    document_path: str,
+    &remaining: usize
+) -> usize {
+    var selected = project.modules.length();
+    for index in 0..project.modules.length() {
+        if project.modules[index].source.path == document_path => selected = index;
+        let units = head_work(project.modules[index]);
+        if units > remaining => return project.modules.length();
+        remaining -= units;
+    }
+    return selected;
+}
+
+const fn observe_names(
+    project: Compilation,
+    document_path: str,
+    marker: Span,
+    call: str,
+    &remaining: usize
+) -> ScopeNames {
+    let selected = completion_module(project, document_path, &remaining);
+    if selected == project.modules.length() => return {
+        limited: true,
+        ...
+    };
+    return try {
+        let heads = observe_catalog_heads(project.modules, remaining)?;
+        observe_scope_names(
+            project.modules,
+            catalog_view(heads.catalog),
+            selected,
+            marker,
+            call,
+            &remaining
+        )
+    } catch {
+        AnalysisError(_) => {
+            limited: true,
+            ...
+        },
+    };
+}
+
+const fn observe_dot(
+    project: Compilation,
+    document_path: str,
+    marker: Span,
+    call: str,
+    &remaining: usize,
+    reader: ptr<&ExtentReader>
+) -> DotMembers {
+    let selected = completion_module(project, document_path, &remaining);
+    if selected == project.modules.length() => return {
+        limited: true,
+        ...
+    };
+    return try {
+        var heads = observe_catalog_heads(project.modules, remaining)?;
+        if reader != nullptr => reader->select(selected);
+        var queries = TypeQueries {
+            extent_reader: reader,
+            ...
+        };
+        heads.catalog.queries = addressof(&queries);
+        observe_dot_owner(project.modules, (&&heads).catalog, selected, marker, call, &remaining)
+    } catch {
+        AnalysisError(_) => {
+            limited: true,
+            ...
+        },
+    };
+}
+
+const fn observe_associated(
+    project: Compilation,
+    document_path: str,
+    marker: Span,
+    call: str,
+    &remaining: usize
+) -> AssociatedMembers {
+    let selected = completion_module(project, document_path, &remaining);
+    if selected == project.modules.length() => return {
+        limited: true,
+        ...
+    };
+    for expression in project.modules[selected].syntax.expressions {
+        if expression.span.end != marker.end => continue;
+        match expression.kind {
+            .Path(path) if !path.global
+                && path.parts.length() == 2
+                && path.parts[1].span.start == marker.start => {
+                return try {
+                    let heads = observe_catalog_heads(project.modules, remaining)?;
+                    associated_members(
+                        project.modules,
+                        catalog_view(heads.catalog),
+                        selected,
+                        path.parts[0],
+                        marker,
+                        call,
+                        &remaining
+                    )?
+                } catch {
+                    AnalysisError(_) | CompileError(_) => {
+                        limited: true,
+                        ...
+                    },
+                };
+            },
+            _ => {},
+        }
+    }
+    return {
+        limited: true,
+        ...
+    };
+}
+
+const fn observe_member_owner(
+    project: Compilation,
+    document_path: str,
+    owner: Span,
+    &remaining: usize
+) -> MemberOwner {
+    let selected = completion_module(project, document_path, &remaining);
+    if selected == project.modules.length() => return .Limited;
+    let name = span_text(project.modules[selected].source.bytes, owner);
+    try {
+        let heads = observe_catalog_heads(project.modules, remaining)?;
+        let catalog = catalog_view(heads.catalog);
+        let id = lookup(catalog, selected, name, owner)?;
+        if id.index == catalog.declarations.length() {
+            let scope = addressof(catalog.scopes[selected]);
+            let explicit = scope->explicit_names.find(name);
+            if explicit != nullptr || !scope->wildcards_complete => return .Limited;
+            return .Missing;
+        }
+        return match declared_nominal(catalog, id) {
+            .Found(.Record(module, index))
+            if project.modules[module].syntax.records[index].kind == .Struct
+                && project.modules[module].syntax.records[index].generic_parameters.is_empty() =>
+                .Source(.Record(module, index)),
+            .Found(_) => .Limited,
+            _ => .Missing,
+        };
+    } catch {
+        AnalysisError(_) => return .Limited,
+        CompileError(_) => {},
+    }
+    return .Missing;
+}
+
+private const fn occurrence_index(facts: DocumentFacts, offset: usize) -> usize {
+    for occurrence in 0..facts.occurrences.length() {
+        let span = facts.occurrences[occurrence].span;
+        if span.start as usize <= offset && offset < span.end as usize => return occurrence;
+    }
+    return facts.occurrences.length();
+}
+
+private const fn binding_index(facts: DocumentFacts, occurrence: usize) -> usize {
+    let use = facts.occurrences[occurrence];
+    // Generic parameters have a signature, but no local value to materialize.
+    if use.kind == .TypeParameter => return facts.descriptions.length();
+    for index in 0..facts.descriptions.length() {
+        let form = facts.descriptions[index].form;
+        if form != .Binding && !(form == .Declaration && use.kind == .Constant) => continue;
+        let matches = match (
+            facts.occurrences[occurrence].target,
+            facts.descriptions[index].target
+        ) {
+            (.Source(path, name), .Source(other, target)) =>
+                path == other && name.start == target.start && name.end == target.end,
+            _ => false,
+        };
+        if matches => return index;
+    }
+    return facts.descriptions.length();
+}
+
+private const fn add_member_fact(
+    modules: [ParsedModule],
+    &&catalog: Catalog,
+    module: usize,
+    offset: usize,
+    budget: usize,
+    &facts: DocumentFacts
+) {
+    for index in 0..facts.members.length() {
+        let name = facts.members[index].name;
+        if offset < name.start as usize || offset >= name.end as usize => continue;
+        let site = facts.members[index];
+        facts.members[index].queried = true;
+        var kind = SymbolKind::Method;
+        var external = false;
+        let target = match observe_member(modules, &&catalog, module, site, budget) {
+            .Unavailable => Lookup<DefinitionTarget>::Missing,
+            .Source(source, role, function) => {
+                kind = role;
+                let declaration = modules[source.source];
+                match function {
+                    .Found(index) => describe_function(
+                        &facts.descriptions,
+                        declaration,
+                        declaration.syntax.functions[index]
+                    ),
+                    .Missing => describe_source(
+                        &facts.descriptions,
+                        declaration,
+                        source.name_span,
+                        source.signature_span,
+                        source.span.start as usize
+                    ),
+                }
+                .Found(.Source(declaration.source.path, source.name_span))
+            },
+            .Intrinsic(signature, documentation, role, implementation) => {
+                kind = role;
+                let identity = match implementation {
+                    .Found(source) => DefinitionTarget::Source(
+                        modules[source.source].source.path,
+                        source.name_span
+                    ),
+                    .Missing => DefinitionTarget::Intrinsic(facts.path, name),
+                };
+                facts.descriptions.push({
+                    module: "builtin",
+                    form: .Intrinsic,
+                    target: identity,
+                    declaration: signature,
+                    documentation: documentation,
+                    value_type: .Unrequested,
+                    ...
+                });
+                .Found(identity)
+            },
+            .External(spelling, documentation, role) => {
+                kind = role;
+                external = true;
+                let description = external_description(facts.path, name, spelling, documentation);
+                let target = description.target;
+                facts.descriptions.push(&&description);
+                .Found(&&target)
+            },
+        };
+        match target {
+            .Found(identity) => facts.occurrences.push({
+                span: name,
+                kind: kind,
+                target: identity,
+                readonly: !external && (kind == .Method || kind == .EnumCase),
+                ...
+            }),
+            .Missing => {},
+        }
+        return;
+    }
+}
+
+// Binding observations stay independent of type construction. A TypeAt request
+// forms only the selected binding or member and its required dependencies.
+const fn observe_project(
+    project: Compilation,
+    document_path: str,
+    query: ObservationQuery,
+    budget: usize,
+    reader: ptr<&ExtentReader>,
+    &comparisons: FailureComparisons
+) -> DocumentFacts {
+    var facts = DocumentFacts {
+        path: document_path,
+        state: .Partial,
+        ...
+    };
+    var selected = project.modules.length();
+    var remaining = budget;
+
+    for index in 0..project.modules.length() {
+        let path = project.modules[index].source.path.as_str();
+        if path == document_path => selected = index;
+        if !path.is_empty() && !starts_with(path, "<") => facts.inputs.push(path);
+        // Heads discover root identities but execute none. Charge their source
+        // tables before constructing them; editing input bytes are bounded by the host.
+        let units = head_work(project.modules[index]);
+        if units > remaining {
+            facts.state = .Limited;
+            return facts;
+        }
+        remaining -= units;
+    }
+
+    if selected == project.modules.length() {
+        facts.issues.push(project_error(document_path, "the observed document was not supplied"));
+        return facts;
+    }
+
+    try {
+        var heads = observe_catalog_heads(project.modules, remaining)?;
+        if reader != nullptr => reader->select(selected);
+        var queries = TypeQueries {
+            extent_reader: reader,
+            ...
+        };
+        heads.catalog.queries = addressof(&queries);
+        let observed = observe_module(
+            project.modules,
+            catalog_view(heads.catalog),
+            selected,
+            remaining,
+            .Document
+        );
+        facts.occurrences = observed.facts.occurrences;
+        facts.descriptions = observed.facts.descriptions;
+        facts.members = observed.facts.members;
+        facts.issues = observed.facts.issues;
+        facts.state = observed.facts.state;
+
+        for issue in heads.issues {
+            facts.issues.push(module_error(project.modules[issue.module].source, issue.error));
+            partial(&facts);
+        }
+
+        match query {
+            .Bindings if facts.state == .Complete && !comparisons.pairs.is_empty() => {
+                facts.state = compare_failure_sites(
+                    project.modules,
+                    &heads.catalog,
+                    observed.remaining,
+                    &comparisons
+                )?;
+            },
+            .Bindings => {},
+            .TypeAt(offset) if facts.state != .Limited => {
+                let occurrence = occurrence_index(facts, offset);
+                if occurrence == facts.occurrences.length() {
+                    add_member_fact(
+                        project.modules,
+                        (&&heads).catalog,
+                        selected,
+                        offset,
+                        observed.remaining,
+                        &facts
+                    );
+                    return facts;
+                }
+                let index = binding_index(facts, occurrence);
+                if index != facts.descriptions.length() {
+                    let target = facts.descriptions[index].target;
+                    facts.descriptions[index].value_type = .Unavailable;
+
+                    match target {
+                        .Source(path, span) => {
+                            for module in 0..project.modules.length() {
+                                if project.modules[module].source.path != path => continue;
+
+                                let catalog = (&&heads).catalog;
+                                facts.descriptions[index].value_type = observe_binding_type(
+                                    project.modules,
+                                    &&catalog,
+                                    module,
+                                    span,
+                                    observed.remaining
+                                );
+                                return facts;
+                            }
+                        },
+                        .Provided(_, _) | .Intrinsic(_, _) | .External(_, _) => {},
+                    };
+                };
+            },
+            .TypeAt(_) => {},
+        };
+    } catch {
+        AnalysisError(issue) => {
+            partial(&facts);
+            facts.issues.push(module_error(project.modules[issue.module].source, issue.error));
+        },
+    }
+    return facts;
+}
+
+struct ReferenceSite {
+    module: usize,
+    span: Span,
+}
+
+enum ReferenceScope {
+    Definition,
+    Uses,
+    All
+}
+
+struct ProjectReferences {
+    sites: Vector<ReferenceSite>,
+    source_state: ObservationState,
+    native_callers_excluded: bool,
+    shared_binding: bool,
+}
+
+const fn reference_state(result: ProjectReferences, inputs_complete: bool) -> ObservationState {
+    if result.source_state == .Limited => return .Limited;
+    if !inputs_complete || result.native_callers_excluded || result.shared_binding =>
+        return .Partial;
+    return result.source_state;
+}
+
+// Use the bound declaration even when the caller omitted it from the returned sites.
+private const fn native_entry(catalog: Catalog, owner: usize, declaration: Span) -> bool {
+    for id in catalog.cpp_exports {
+        let definition = catalog.callables[id.index].definition;
+        match catalog.output.declarations[definition.index].origin {
+            .Source(source) if source.source == owner
+                && source.name_span.start == declaration.start
+                && source.name_span.end == declaration.end =>
+                return true,
+            _ => {},
+        }
+    }
+    return false;
+}
+
+private const fn dependent_modules(
+    project: Compilation,
+    catalog: Catalog,
+    owner: usize,
+    declaration: Span,
+    function: bool
+) -> Vector<bool> {
+    var seen: Vector<bool> = [];
+    for _ in project.modules {
+        seen.push(false);
+    }
+    seen[owner] = true;
+    // A module function cannot be re-exported through an intervening import.
+    // Its resolved selections preserve aliases, including the import sites.
+    if function {
+        let name = span_text(project.modules[owner].source.bytes, declaration);
+        let selected = catalog.scopes[owner].declarations.find(name);
+        if selected != nullptr {
+            match catalog.output.declarations[selected->index].origin {
+                .Source(source) if source.name_span.start == declaration.start
+                    && source.name_span.end == declaration.end => {
+                    for item in catalog.output.imports {
+                        if item.declaration.index == selected->index => seen[item.module] = true;
+                    }
+                    // A conflicting wildcard retains only one representative.
+                    // Include the direct importer regardless of which one won.
+                    for edge in project.dependencies {
+                        if edge.imported != project.modules[owner].name => continue;
+                        let index = catalog.modules.find(edge.importer);
+                        if index == nullptr || seen[*index] => continue;
+                        let wildcard = catalog.scopes[*index].wildcard_names.find(name);
+                        if wildcard != nullptr
+                            && (wildcard->ambiguous || wildcard->symbol.index == selected->index) =>
+                            seen[*index] = true;
+                    }
+                    return seen;
+                },
+                _ => {},
+            }
+        }
+    }
+    var incoming: Vector<Vector<usize>> = [];
+    for _ in project.modules {
+        incoming.push([]);
+    }
+    for edge in project.dependencies {
+        let imported = catalog.modules.find(edge.imported);
+        let importer = catalog.modules.find(edge.importer);
+        if imported != nullptr && importer != nullptr => incoming[*imported].push(*importer);
+    }
+    var pending: Vector<usize> = [owner];
+    while !pending.is_empty() {
+        let module = pending.pop();
+        for importer in incoming[module] {
+            if seen[importer] => continue;
+            seen[importer] = true;
+            pending.push(importer);
+        }
+    }
+    return seen;
+}
+
+private const fn append_references(
+    &result: ProjectReferences,
+    facts: DocumentFacts,
+    module: usize,
+    path: str,
+    declaration: Span
+) {
+    if facts.state != .Complete => result.source_state = facts.state;
+    for occurrence in facts.occurrences {
+        match occurrence.target {
+            .Source(source, name) if source == path
+                && name.start == declaration.start
+                && name.end == declaration.end => {
+                let span = occurrence.span;
+                if facts.path != path
+                    || span.start != declaration.start
+                    || span.end != declaration.end
+                {
+                    if occurrence.shared => result.shared_binding = true;
+                    result.sites.push({
+                        module: module,
+                        span: span
+                    });
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+// Each file uses the same catalog identities and the same request budget.
+// The owner and its reverse import closure can reference the selected declaration.
+const fn observe_references(
+    project: Compilation,
+    document: str,
+    offset: usize,
+    scope: ReferenceScope,
+    budget: usize
+) -> ProjectReferences {
+    var remaining = budget;
+    if project.dependencies.length() > remaining => return {
+        source_state: .Limited,
+        ...
+    };
+    remaining -= project.dependencies.length();
+    var selected = project.modules.length();
+    for index in 0..project.modules.length() {
+        if project.modules[index].source.path == document => selected = index;
+        let units = head_work(project.modules[index]);
+        if units > remaining => return {
+            source_state: .Limited,
+            ...
+        };
+        remaining -= units;
+    }
+    if selected == project.modules.length() => return {
+        source_state: .Partial,
+        ...
+    };
+
+    try {
+        let heads = observe_catalog_heads(project.modules, remaining)?;
+        let clean_heads = heads.issues.is_empty();
+        var search = MemberSearch {
+            catalog: (&&heads).catalog,
+            ...
+        };
+        var focus = observe_module(
+            project.modules,
+            catalog_view(search.catalog),
+            selected,
+            remaining,
+            .References
+        );
+        if focus.facts.state == .Limited => return {
+            source_state: .Limited,
+            ...
+        };
+        if !clean_heads => partial(&focus.facts);
+        remaining = focus.remaining;
+        var occurrence = occurrence_index(focus.facts, offset);
+        var resolved_focus = false;
+        if occurrence == focus.facts.occurrences.length() {
+            for site in focus.facts.members {
+                if site.name.start as usize <= offset && offset < site.name.end as usize {
+                    let spelling = span_text(project.modules[selected].source.bytes, site.name);
+                    resolve_member_references(
+                        project.modules,
+                        &search,
+                        selected,
+                        spelling,
+                        &remaining,
+                        &focus.facts
+                    );
+                    resolved_focus = true;
+                    break;
+                }
+            }
+            occurrence = occurrence_index(focus.facts, offset);
+        }
+        if occurrence == focus.facts.occurrences.length() => return {
+            source_state: if focus.facts.state == .Limited { .Limited } else { .Partial },
+            ...
+        };
+
+        let identity = focus.facts.occurrences[occurrence].target;
+        match identity {
+            .Source(path, declaration) => {
+                var owner = project.modules.length();
+                for index in 0..project.modules.length() {
+                    if project.modules[index].source.path == path => owner = index;
+                }
+                if owner == project.modules.length() => return {
+                    source_state: .Partial,
+                    ...
+                };
+                if scope == .Definition => return {
+                    sites: [
+                        {
+                            module: owner,
+                            span: declaration
+                        }
+                    ],
+                    source_state: focus.facts.state,
+                    ...
+                };
+                let native = native_entry(search.catalog, owner, declaration);
+                let member = match focus.facts.occurrences[occurrence].kind {
+                    .Property | .Method | .EnumCase => true,
+                    _ => false,
+                };
+                let spelling = span_text(project.modules[owner].source.bytes, declaration);
+                if member && !resolved_focus {
+                    resolve_member_references(
+                        project.modules,
+                        &search,
+                        selected,
+                        spelling,
+                        &remaining,
+                        &focus.facts
+                    );
+                }
+                var result = ProjectReferences {
+                    source_state: .Complete,
+                    native_callers_excluded: native,
+                    ...
+                };
+                if scope == .All => result.sites.push({
+                    module: owner,
+                    span: declaration
+                });
+                append_references(&result, focus.facts, selected, path, declaration);
+                if result.source_state == .Limited => return result;
+                let dependents = dependent_modules(
+                    project,
+                    search.catalog,
+                    owner,
+                    declaration,
+                    clean_heads && focus.facts.occurrences[occurrence].kind == .Function
+                );
+                for index in 0..project.modules.length() {
+                    if index == selected || !dependents[index] => continue;
+                    let source = project.modules[index].source.path.as_str();
+                    if starts_with(source, "<") => continue;
+                    var observed = observe_module(
+                        project.modules,
+                        catalog_view(search.catalog),
+                        index,
+                        remaining,
+                        .References
+                    );
+                    if member && observed.facts.state != .Limited {
+                        resolve_member_references(
+                            project.modules,
+                            &search,
+                            index,
+                            spelling,
+                            &observed.remaining,
+                            &observed.facts
+                        );
+                    }
+                    remaining = observed.remaining;
+                    append_references(&result, observed.facts, index, path, declaration);
+                    if result.source_state == .Limited => return result;
+                }
+                return result;
+            },
+            _ => return {
+                source_state: .Partial,
+                ...
+            },
+        }
+    } catch {
+        AnalysisError(_) => return {
+            source_state: .Partial,
+            ...
+        },
+    }
+}
+
+// Tests supply the complete inventory. Disk-backed observations load on demand.
+private const fn observe_sources(
+    sources: [SourceSnapshot],
+    document_path: str,
+    query: ObservationQuery,
+    budget: usize
+) -> DocumentFacts {
+    var issues: Vector<ModuleError> = [];
+    try {
+        let (project, physical) = recover_sources(sources, document_path, &issues)?;
+        var comparisons = FailureComparisons {};
+        var facts = observe_project(project, physical, query, budget, nullptr, &comparisons);
+        if !issues.is_empty() {
+            facts.issues.append(issues);
+            partial(&facts);
+        }
+        return facts;
+    } catch {
+        ModuleError(issue) => return {
+            path: document_path,
+            state: .Partial,
+            issues: [issue],
+            ...
+        },
+    }
+}
+
+const test "Workspace: missing roots stop while ambiguous imports leave independent bindings" {
+    let source = "import item using lost; fn present() {}";
+    let inputs: Vector<SourceSnapshot> = [
+        {
+            path: "main.cv",
+            bytes: Vector<u8>::from_slice(source.bytes)
+        },
+        {
+            path: "item.cv",
+            bytes: []
+        },
+        {
+            path: "src/item.cv",
+            bytes: []
+        },
+    ];
+    let missing = observe_sources(inputs, "absent.cv", .Bindings, 10000);
+    check(missing.state == .Partial && missing.issues.length() == 1);
+    check(missing.issues[0].message == "cannot find source for module 'absent'");
+
+    let facts = observe_sources(inputs, "main.cv", .Bindings, 10000);
+    check(facts.state == .Partial);
+    var located = false;
+    for issue in facts.issues {
+        if issue.path != "main.cv" || issue.message != "multiple sources define module 'item'" =>
+            continue;
+        match issue.location {
+            .Source(span, _) => { located = span.end > span.start; },
+            .Path => {},
+        }
+    }
+    check(located);
+    var present = false;
+    for occurrence in facts.occurrences {
+        if occurrence.declaration && span_text(source.bytes, occurrence.span) == "present" =>
+            present = true;
+    }
+    check(present);
+}
+
+const test "Workspace: closure captures and tuple parameters resolve to their source bindings" {
+    let source = r"""
+        fn main() {
+            var count = 0;
+            let add = [&count]((left, right): (i32, i32)) {
+                count += left + right;
+            };
+            add((2, 3));
+        }
+        """;
+    let facts = observe_sources(
+        [
+            {
+                path: "main.cv",
+                bytes: Vector<u8>::from_slice(source.bytes)
+            }
+        ],
+        "main.cv",
+        .Bindings,
+        10000
+    );
+    check(facts.state == .Complete);
+    var captures = 0;
+    var arguments = 0;
+    for occurrence in facts.occurrences {
+        if occurrence.declaration => continue;
+        match occurrence.target {
+            .Source(_, span) => {
+                let selected = span_text(source.bytes, occurrence.span);
+                if selected == "count" {
+                    check(span.start as usize == at_text(source, "var count", 4));
+                    check(!occurrence.readonly);
+                    captures += 1;
+                } else if selected == "left" || selected == "right" {
+                    check(
+                        occurrence.kind == .Parameter && span_text(source.bytes, span) == selected
+                    );
+                    arguments += 1;
+                }
+            },
+            _ => {},
+        }
+    }
+    check(captures == 2 && arguments == 2);
+}
+
+test "Workspace: result extents bind parameters before checking static eligibility" {
+    for parameter in ["n", "const n"] {
+        let source = f"const n = 2usize; fn size({parameter}: usize) -> [i32; n] {{ return [1; 2]; }}";
+        let facts = observe_sources(
+            [
+                {
+                    path:"main.cv",
+                    bytes:Vector<u8>::from_slice(source.bytes)
+                }
+            ],
+            "main.cv",
+            .Bindings,
+            10000
+        );
+        require(facts.issues.is_empty());
+        var uses = 0usize;
+        for occurrence in facts.occurrences {
+            if span_text(source.bytes, occurrence.span) != "n" => continue;
+            match occurrence.target {
+                .Source(_, span) if span.start != occurrence.span.start => {
+                    check(occurrence.kind == .Parameter);
+                    uses += 1;
+                },
+                _ => {},
+            }
+        }
+        check(uses == 1);
+    }
+}
+
+const test "Workspace: editing bindings preserve imports aliases and lexical declaration order" {
+    let source = r"""
+        import helper using answer as calculate;
+        fn main() {
+            let answer = calculate();
+            let calculate = answer;
+            println(calculate);
+            for answer in 0..answer { println(answer); }
+            println(answer);
+        }
+        """;
+    let helper = "fn answer() -> i32 => 42;";
+    let facts = observe_sources(
+        [
+            {
+                path: "src/main.cv",
+                bytes: Vector<u8>::from_slice(source.bytes)
+            },
+            {
+                path: "src/helper.cv",
+                bytes: Vector<u8>::from_slice(helper.bytes)
+            },
+        ],
+        "src/main.cv",
+        .Bindings,
+        10000
+    );
+    check(facts.issues.is_empty());
+    var imported = 0usize;
+    var locals = 0usize;
+    for occurrence in facts.occurrences {
+        match occurrence.target {
+            .Source(path, span) => {
+                if path == "src/helper.cv" {
+                    check(span_text(helper.bytes, span) == "answer");
+                    check(occurrence.kind == .Function);
+                    imported += 1;
+                } else if span_text(source.bytes, occurrence.span) == "calculate" {
+                    check(span_text(source.bytes, span) == "calculate");
+                    check(occurrence.kind == .Variable);
+                    locals += 1;
+                }
+            },
+            .Provided(_, _) | .Intrinsic(_, _) | .External(_, _) => {},
+        }
+    }
+    check(imported == 3);
+    check(locals == 2);
+}
+
+const test "Workspace: editing facts survive unrelated bodies and local parse errors without running static roots" {
+    let main = "import helper using answer; fn before() => answer(); fn broken() { let x = ; } fn after() => answer();";
+    let facts = observe_sources(
+        [
+            {
+                path: "main.cv",
+                bytes: Vector<u8>::from_slice(main.bytes)
+            },
+            {
+                path: "helper.cv",
+                bytes: Vector<u8>::from_slice(
+                    "const bad = missing(); fn answer() -> i32 => missing;".bytes
+                )
+            },
+        ],
+        "main.cv",
+        .Bindings,
+        10000
+    );
+    check(facts.state == .Partial);
+    check(!facts.issues.is_empty());
+    var references = 0usize;
+    for occurrence in facts.occurrences {
+        match occurrence.target {
+            .Source(path, _) if path == "helper.cv" => { references += 1; },
+            _ => {},
+        }
+    }
+    check(references == 3);
+    let limited = observe_sources(
+        [
+            {
+                path: "main.cv",
+                bytes: Vector<u8>::from_slice("fn main() {}".bytes)
+            },
+        ],
+        "main.cv",
+        .Bindings,
+        0
+    );
+    check(limited.state == .Limited);
+    check(limited.issues.is_empty());
+}
+
+const test "Workspace: selected value and type conflicts retain their source ranges" {
+    let source = "import left using *; import right using *; fn main() { let result: Shared = item; }";
+    let declarations = "struct Shared {} const item = 1;";
+    let facts = observe_sources(
+        [
+            {
+                path: "main.cv",
+                bytes: Vector<u8>::from_slice(source.bytes)
+            },
+            {
+                path: "left.cv",
+                bytes: Vector<u8>::from_slice(declarations.bytes)
+            },
+            {
+                path: "right.cv",
+                bytes: Vector<u8>::from_slice(declarations.bytes)
+            },
+        ],
+        "main.cv",
+        .Bindings,
+        10000
+    );
+    check(facts.state == .Partial);
+    require(facts.issues.length() == 2);
+    for index in 0..facts.issues.length() {
+        let issue = facts.issues[index];
+        let name = ["Shared", "item"][index];
+        check(issue.path == "main.cv");
+        check(issue.message == "name is ambiguous between wildcard imports");
+        match issue.location {
+            .Source(span, _) => {
+                check(span_text(source.bytes, span) == name);
+                check(span.start as usize == at_text(source, name, 0));
+            },
+            .Path => fail("a selected name conflict must identify the reference"),
+        }
+    }
+}
+
+test "Workspace: editing scopes agree with checked match loop and catch bindings" {
+    let source = r"""
+        struct Error { code: i32 }
+        fn operation() throw Error {}
+        fn main() {
+            let value = 1;
+            match (value, 2) { (value, other) => println(value, other), }
+            for value in 0..value { println(value); }
+            for (value, other) in [(value, 2)] { println(value, other); }
+            try { operation()?; } catch { Error(value) => println(value.code), }
+            println(value);
+        }
+        """;
+    let sources: Vector<SourceSnapshot> = [
+        {
+            path: "main.cv",
+            bytes: Vector<u8>::from_slice(source.bytes)
+        },
+    ];
+    try {
+        let checked = prepare_sources(sources, "main.cv")?;
+        check_project(checked, limited_input(1000000, .Empty))?;
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(failure) => {
+            for issue in failure.issues {
+                match issue {
+                    .Source(error) | .Interrupted(error, _) | .Unavailable(error, _) => fail(
+                        f"{error.path}: {error.message}"
+                    ),
+                    .Diagnostic(message) => fail(plain_text(message)),
+                    .Report(report) => {
+                        match report.message {
+                            .Present(message) => fail(f"{report.site.path}: {message}"),
+                            .Absent => fail(f"{report.site.path}: {report.condition}"),
+                        }
+                    },
+                }
+            }
+            fail("the observation fixture failed without a diagnostic");
+        },
+    }
+    let facts = observe_sources(sources, "main.cv", .Bindings, 10000);
+    check(facts.issues.is_empty());
+    var declarations: Vector<Span> = [];
+    var references: Vector<Span> = [];
+    for occurrence in facts.occurrences {
+        if span_text(source.bytes, occurrence.span) != "value" => continue;
+        match occurrence.target {
+            .Source(path, span) if path == "main.cv" => {
+                if occurrence.declaration => declarations.push(span);
+                else => references.push(span);
+            },
+            _ => {},
+        }
+    }
+    require(declarations.length() == 5 && references.length() == 8);
+    for index in 0..references.length() {
+        let declaration = match index {
+            1 => 1usize,
+            3 => 2usize,
+            5 => 3usize,
+            6 => 4usize,
+            _ => 0usize,
+        };
+        check(references[index].start == declarations[declaration].start);
+    }
+}
+
+const test "Workspace: hover uses selected source headers and adjacent authored documentation" {
+    let main = "import utility::api using { work as transfer, Factory, Error } fn main() throw Error { println(transfer(1)?); println(Factory::make(2)); }";
+    let api = r"""
+        export struct Error {}
+        /// Transfers the supplied value.
+        export const fn work<T>(&&value: T) -> T throw Error => value;
+        export class Factory {
+            // Builds the supplied value.
+            const fn make<T>(&&value: T) -> T => value;
+        }
+        """;
+    let facts = observe_sources(
+        [
+            {
+                path: "src/main.cv",
+                bytes: Vector<u8>::from_slice(main.bytes)
+            },
+            {
+                path: "crafts/utility/api.cv",
+                bytes: Vector<u8>::from_slice(api.bytes)
+            },
+        ],
+        "src/main.cv",
+        .Bindings,
+        10000
+    );
+    check(facts.issues.is_empty());
+    var found_work = false;
+    var found_method = false;
+    for description in facts.descriptions {
+        if description.declaration == "export const fn work<T>(&&value: T) -> T throw Error" {
+            check(description.module == "crafts.utility.api");
+            check(description.form == .Declaration);
+            check(description.documentation == "Transfers the supplied value.");
+            found_work = true;
+        }
+        if description.declaration == "const fn make<T>(&&value: T) -> T" {
+            check(description.documentation == "Builds the supplied value.");
+            found_method = true;
+        }
+    }
+    check(found_work && found_method);
+}
+
+const test "Workspace: unavailable explicit imports do not fall back to same-named declarations" {
+    for source in [
+        "import absent using item as String; fn main() { let value: String = \"value\"; }",
+        "import helper using answer as selected; fn selected() {} fn main() { selected(); }",
+        "import helper using answer as selected; import other using answer as selected; fn main() { selected(); }",
+    ] {
+        let facts = observe_sources(
+            [
+                {
+                    path: "main.cv",
+                    bytes: Vector<u8>::from_slice(source.bytes)
+                },
+                {
+                    path: "helper.cv",
+                    bytes: Vector<u8>::from_slice("fn answer() {}".bytes)
+                },
+                {
+                    path: "other.cv",
+                    bytes: Vector<u8>::from_slice("fn answer() {}".bytes)
+                },
+            ],
+            "main.cv",
+            .Bindings,
+            10000
+        );
+        check(facts.state == .Partial && !facts.issues.is_empty());
+        for occurrence in facts.occurrences {
+            if occurrence.declaration => continue;
+            let name = span_text(source.bytes, occurrence.span);
+            check(name != "String" && name != "selected");
+        }
+    }
+}
+
+const test "Workspace: a failed import selection leaves independent selections available" {
+    let source = "import helper using { absent, answer as String } fn main() { String(); }";
+    let facts = observe_sources(
+        [
+            {
+                path: "main.cv",
+                bytes: Vector<u8>::from_slice(source.bytes)
+            },
+            {
+                path: "helper.cv",
+                bytes: Vector<u8>::from_slice("fn answer() {}".bytes)
+            },
+        ],
+        "main.cv",
+        .Bindings,
+        10000
+    );
+    check(facts.state == .Partial && !facts.issues.is_empty());
+    var calls = 0usize;
+    for occurrence in facts.occurrences {
+        if occurrence.declaration || span_text(source.bytes, occurrence.span) != "String" =>
+            continue;
+        check(occurrence.kind == .Function);
+        check(
+            match occurrence.target {
+                .Source(path, _) => path == "helper.cv",
+                _ => false
+            }
+        );
+        calls += 1;
+    }
+    check(calls == 1);
+}
+
+private const fn at_text(source: str, needle: str, advance: usize) -> usize {
+    require(!needle.is_empty(), "observation fixture search requires a nonempty marker");
+    return match find(source, needle) {
+        .Found(offset) => offset + advance,
+        .Missing => fail("the observation fixture must contain its queried source"),
+    };
+}
+
+private const fn type_at(facts: DocumentFacts, offset: usize) -> TypeFact {
+    for occurrence in facts.occurrences {
+        if offset < occurrence.span.start as usize || offset >= occurrence.span.end as usize =>
+            continue;
+        for description in facts.descriptions {
+            let matches = match (occurrence.target, description.target) {
+                (.Source(path, span), .Source(other, name)) =>
+                    path == other && span.start == name.start && span.end == name.end,
+                _ => false,
+            };
+            if matches => return description.value_type;
+        }
+    }
+    return .Unrequested;
+}
+
+test "Workspace: a generic parameter has one local description across type tests and annotations" {
+    let source = "fn pick<T, U>(x: T, y: U) -> U { const if T is U => return x; else => return y; }";
+    let offset = at_text(source, "T is U", 0);
+    let owner = at_text(source, "<T,", 1);
+    let facts = observe_sources(
+        [
+            {
+                path: "main.cv",
+                bytes: Vector<u8>::from_slice(source.bytes)
+            }
+        ],
+        "main.cv",
+        .TypeAt(offset),
+        30000
+    );
+    var count = 0usize;
+    for item in facts.occurrences {
+        if item.kind != .TypeParameter => continue;
+        match item.target {
+            .Source(_, span) if span.start as usize == owner => { count += 1; },
+            _ => {},
+        }
+    }
+    check(count == 3);
+    var found = false;
+    for description in facts.descriptions {
+        if description.form == .Binding && description.declaration == "T" {
+            check(description.value_type == .Unrequested);
+            found = true;
+        }
+    }
+    check(found);
+}
+
+test "Workspace: binding type queries share ordinary parameters initializers and lexical shadowing" {
+    let source = r"""
+        import helper using make;
+        struct Box<T> { value: T }
+        enum Choice { Ready, Value(i32) }
+        fn inspect<T>(input: Vector<T>, count: usize) {
+            let box = Box<i32> { value: 7 };
+            let choice = Choice::Ready;
+            let inferred = make(7);
+            let length = inferred.length();
+            let shadow = if true { let input = "local" as String; input } else { "other" as String };
+            if true { let count = count; let copied = count; }
+            let explicit: u16 = true;
+            let bad: Unknown = 0;
+        }
+        fn unrelated(value: Missing) {}
+        """;
+    let sources: Vector<SourceSnapshot> = [
+        {
+            path: "main.cv",
+            bytes: Vector<u8>::from_slice(source.bytes)
+        },
+        {
+            path: "helper.cv",
+            bytes: Vector<u8>::from_slice("fn make(value: i32) -> Vector<i32> => [value];".bytes)
+        },
+    ];
+    let parameter = at_text(source, "input: Vector<T>", 0);
+    let annotation = at_text(source, "let explicit", 4);
+    let nominal = at_text(source, "let box", 4);
+    let enumeration = at_text(source, "let choice", 4);
+    let inferred = at_text(source, "inferred.length()", 0);
+    let shadow = at_text(source, "let input", 4);
+    let outer_initializer = at_text(source, "let count = count", 4);
+    let plain = observe_sources(sources, "main.cv", .Bindings, 30000);
+    check(type_at(plain, parameter) == .Unrequested);
+    check(
+        type_at(observe_sources(sources, "main.cv", .TypeAt(parameter), 30000), parameter)
+        == .Known("Vector<T>")
+    );
+    check(
+        type_at(observe_sources(sources, "main.cv", .TypeAt(annotation), 30000), annotation)
+        == .Known("u16")
+    );
+    check(
+        type_at(observe_sources(sources, "main.cv", .TypeAt(nominal), 30000), nominal)
+        == .Known("Box<i32>")
+    );
+    check(
+        type_at(observe_sources(sources, "main.cv", .TypeAt(enumeration), 30000), enumeration)
+        == .Known("Choice")
+    );
+    check(
+        type_at(observe_sources(sources, "main.cv", .TypeAt(inferred), 30000), inferred)
+        == .Known("Vector<i32>")
+    );
+    check(
+        type_at(observe_sources(sources, "main.cv", .TypeAt(shadow), 30000), shadow)
+        == .Known("String")
+    );
+    check(
+        type_at(
+            observe_sources(sources, "main.cv", .TypeAt(outer_initializer), 30000),
+            outer_initializer
+        ) == .Known("usize")
+    );
+}
+
+test "Workspace: binding type failures retain declaration facts and fresh snapshots" {
+    let source = "fn main() { let value = missing(); println(value); }";
+    let offset = at_text(source, "println(value)", 8);
+    let failed = observe_sources(
+        [
+            {
+                path: "main.cv",
+                bytes: Vector<u8>::from_slice(source.bytes)
+            },
+        ],
+        "main.cv",
+        .TypeAt(offset),
+        10000
+    );
+    check(type_at(failed, offset) == .Unavailable);
+    var retained = false;
+    for description in failed.descriptions {
+        if description.form == .Binding && description.declaration == "let value" {
+            retained = true;
+        }
+    }
+    check(retained);
+
+    let first = "fn main() { let value = 7; println(value); }";
+    let next = "fn main() { let value = true; println(value); }";
+    let first_offset = at_text(first, "println(value)", 8);
+    let next_offset = at_text(next, "println(value)", 8);
+    let before = observe_sources(
+        [
+            {
+                path: "main.cv",
+                bytes: Vector<u8>::from_slice(first.bytes)
+            },
+        ],
+        "main.cv",
+        .TypeAt(first_offset),
+        10000
+    );
+    let after = observe_sources(
+        [
+            {
+                path: "main.cv",
+                bytes: Vector<u8>::from_slice(next.bytes)
+            },
+        ],
+        "main.cv",
+        .TypeAt(next_offset),
+        10000
+    );
+    check(type_at(before, first_offset) == .Known("i32"));
+    check(type_at(after, next_offset) == .Known("bool"));
+}
+
+const test "Workspace: contextual record labels and enum cases select their declaring types" {
+    let source = r"""
+        import failure using publish;
+        enum Unrelated { Source(i32) }
+        struct Other { issues: Vector<Unrelated> }
+        fn send() {
+            publish({ issues: [.Source(7)] });
+        }
+        """;
+    let owner = r"""
+        enum Issue { Source(i32) }
+        struct Failure { issues: Vector<Issue> }
+        fn publish(value: Failure) {}
+        """;
+    let facts = observe_sources(
+        [
+            {
+                path: "src/main.cv",
+                bytes: Vector<u8>::from_slice(source.bytes)
+            },
+            {
+                path: "src/failure.cv",
+                bytes: Vector<u8>::from_slice(owner.bytes)
+            },
+        ],
+        "src/main.cv",
+        .Bindings,
+        10000
+    );
+    check(facts.issues.is_empty());
+    var labels = 0usize;
+    var cases = 0usize;
+    for occurrence in facts.occurrences {
+        if occurrence.declaration => continue;
+        match occurrence.target {
+            .Source(path, span) if path == "src/failure.cv" => match occurrence.kind {
+                .Property => {
+                    check(span_text(source.bytes, occurrence.span) == "issues");
+                    check(span_text(owner.bytes, span) == "issues");
+                    labels += 1;
+                },
+                .EnumCase => {
+                    check(span_text(source.bytes, occurrence.span) == "Source");
+                    check(span_text(owner.bytes, span) == "Source");
+                    cases += 1;
+                },
+                _ => {},
+            },
+            _ => {},
+        }
+    }
+    check(labels == 1 && cases == 1);
+    var descriptions = 0usize;
+    for item in facts.descriptions {
+        if item.module == "failure"
+            && (item.declaration == "issues: Vector<Issue>" || item.declaration == "Source(i32)") =>
+            descriptions += 1;
+    }
+    check(descriptions == 2);
+}
+
+test "Workspace: builtin call hover uses specialized operation types without a source target" {
+    let source = r"""
+        class Counter {
+            value: usize,
+            const fn push(self, amount: usize) -> usize => amount;
+        }
+        fn copy<T>(items: [T]) -> Vector<T> => Vector<T>::from_slice(items);
+        fn inspect(items: [usize], text: String, counter: Counter) {
+            var values = Vector<usize>::from_slice(items);
+            values.push(1);
+            var permissions: Vector<String> = [];
+            permissions.push(text);
+            let owned = String::from_str("value");
+            permissions.push(&&owned);
+            let count = permissions.length();
+            let user = counter.push(1);
+        }
+        """;
+    let sources: Vector<SourceSnapshot> = [
+        {
+            path: "main.cv",
+            bytes: Vector<u8>::from_slice(source.bytes)
+        }
+    ];
+    for expectation in [
+        (
+            at_text(source, "Vector<T>::from_slice", 11),
+            "fn Vector<T>::from_slice(values: [T]) -> Vector<T>"
+        ),
+        (
+            at_text(source, "Vector<usize>::from_slice", 15),
+            "fn Vector<usize>::from_slice(values: [usize]) -> Vector<usize>"
+        ),
+        (at_text(source, "values.push", 7), "fn Vector<usize>::push(&self, value: usize)"),
+        (at_text(source, "permissions.push", 12), "fn Vector<String>::push(&self, value: String)"),
+        (
+            at_text(source, "permissions.push(&&", 12),
+            "fn Vector<String>::push(&self, value: &&String)"
+        ),
+        (at_text(source, "permissions.length", 12), "fn Vector<String>::length(self) -> usize"),
+    ] {
+        let facts = observe_sources(sources, "main.cv", .TypeAt(expectation.0), 50000);
+        let index = occurrence_index(facts, expectation.0);
+        require(index < facts.occurrences.length(), "the compiler selected the builtin call");
+        let occurrence = facts.occurrences[index];
+        check(occurrence.kind == .Method);
+        var found = false;
+        for description in facts.descriptions {
+            match (occurrence.target, description.target) {
+                (.Intrinsic(path, span), .Intrinsic(other, target))
+                if path == other && span.start == target.start && span.end == target.end => {
+                    check(description.form == .Intrinsic);
+                    check(description.declaration == expectation.1, description.declaration);
+                    found = true;
+                },
+                _ => {},
+            }
+        }
+        check(found);
+    }
+
+    let offset = at_text(source, "counter.push", 8);
+    let facts = observe_sources(sources, "main.cv", .TypeAt(offset), 50000);
+    let index = occurrence_index(facts, offset);
+    require(index < facts.occurrences.length(), "the compiler selected the ordinary method");
+    match facts.occurrences[index].target {
+        .Source(path, span) => {
+            check(path == "main.cv");
+            check(span.start as usize == at_text(source, "fn push", 3));
+        },
+        _ => fail("the ordinary method retains its authored definition"),
+    }
+}
+
+test "Workspace: checked enum references use the operand or pattern type" {
+    let source = """
+        enum Primary { Same, Packet(i32) }
+        enum Spare { Same, Packet(bool) }
+        enum Fault { Failed(i32), Other }
+        fn compare(primary: Primary, spare: Spare) -> bool => primary == .Same && spare == .Same;
+        fn packet(primary: Primary) -> bool => primary == .Packet(7);
+        fn read(value: Primary) -> i32 => match value {
+            .Packet(payload) => payload,
+            Primary::Same => 0,
+        };
+        fn possible() -> i32 throw Fault => 17;
+        fn rescue() -> i32 => try { possible()? } catch {
+            Fault(.Failed(code)) => code,
+            Fault(.Other) => 0,
+        };
+        fn dispatch<T>(x: T) throw Fault {
+            const if x is u32 { throw .Other; } else if x is bool {}
+        }
+        fn no_context(spare: Spare) -> bool => .Same == spare;
+        """;
+    let sources = [
+        SourceSnapshot {
+            path: "main.cv",
+            bytes: Vector<u8>::from_slice(source.bytes)
+        }
+    ];
+    for sample in [
+        ("primary == .Same", "primary == .", "Primary { Same", "Primary { ", "Same"),
+        ("spare == .Same", "spare == .", "Spare { Same", "Spare { ", "Same"),
+        ("primary == .Packet", "primary == .", "Same, Packet(i32)", "Same, ", "Packet"),
+        (".Packet(payload)", ".", "Same, Packet(i32)", "Same, ", "Packet"),
+        ("Primary::Same", "Primary::", "Primary { Same", "Primary { ", "Same"),
+        ("Fault(.Failed(code))", "Fault(.", "Fault { Failed", "Fault { ", "Failed"),
+        ("Fault(.Other)", "Fault(.", "Failed(i32), Other", "Failed(i32), ", "Other"),
+        ("throw .Other", "throw .", "Failed(i32), Other", "Failed(i32), ", "Other"),
+    ] {
+        let offset = at_text(source, sample.0, sample.1.byte_length());
+        let expected = at_text(source, sample.2, sample.3.byte_length());
+        let facts = observe_sources(sources, "main.cv", .TypeAt(offset), 50000);
+        let index = occurrence_index(facts, offset);
+        require(index < facts.occurrences.length(), sample.0);
+        let occurrence = facts.occurrences[index];
+        check(occurrence.kind == .EnumCase && occurrence.readonly);
+        check(span_text(source.bytes, occurrence.span) == sample.4);
+        match occurrence.target {
+            .Source(path, span) => {
+                check(path == "main.cv" && span.start as usize == expected);
+                check(span_text(source.bytes, span) == sample.4);
+            },
+            _ => fail("the case must identify its own source declaration"),
+        }
+    }
+    let facts = observe_sources(sources, "main.cv", .Bindings, 50000);
+    let payload = at_text(source, "Packet(payload)", "Packet(".byte_length());
+    let index = occurrence_index(facts, payload);
+    require(index < facts.occurrences.length());
+    check(facts.occurrences[index].kind == .Variable);
+    check(span_text(source.bytes, facts.occurrences[index].span) == "payload");
+    let unbound = at_text(source, ".Same == spare", 1);
+    let unsupported = observe_sources(sources, "main.cv", .TypeAt(unbound), 50000);
+    check(occurrence_index(unsupported, unbound) == unsupported.occurrences.length());
+}
+
+const test "Workspace: checked field selections follow the receiver and its representation access" {
+    let source = """
+        struct First { identity: String, }
+        struct Other { identity: usize, }
+        class Hidden { identity: usize, }
+        fn factory() -> Other => { ... };
+        fn update(&item: First, name: String) { item.identity = name; }
+        fn read() -> usize => factory().identity;
+        fn denied(item: Hidden) -> usize => item.identity;
+        const item = Other { identity: 42 };
+        const selected = item.identity;
+        """;
+    let sources = [
+        SourceSnapshot {
+            path: "main.cv",
+            bytes: Vector<u8>::from_slice(source.bytes)
+        }
+    ];
+    for sample in [
+        ("item.identity =", 5usize, "identity: String"),
+        ("factory().identity", 10usize, "Other { identity: usize"),
+        ("selected = item.identity", 16usize, "Other { identity: usize"),
+    ] {
+        let offset = at_text(source, sample.0, sample.1);
+        let facts = observe_sources(sources, "main.cv", .TypeAt(offset), 50000);
+        let index = occurrence_index(facts, offset);
+        require(index < facts.occurrences.length(), "the checked field has a declaration");
+        let occurrence = facts.occurrences[index];
+        check(occurrence.kind == .Property);
+        match occurrence.target {
+            .Source(path, span) => {
+                check(path == "main.cv");
+                check(
+                    span.start as usize == at_text(
+                        source,
+                        sample.2,
+                        if sample.1 == 5 { 0 } else { 8 }
+                    )
+                );
+            },
+            _ => fail("a field is defined by the receiver's nominal record"),
+        }
+    }
+    let denied = at_text(source, "=> item.identity", 9);
+    let facts = observe_sources(sources, "main.cv", .TypeAt(denied), 50000);
+    check(occurrence_index(facts, denied) == facts.occurrences.length());
+}
+
+const test "Workspace: module constants expose checked types and literals without execution" {
+    let source = r"""
+        private const paths = ["alpha", "β😀"];
+        private const fn unavailable() -> u8 { fail("hover must never run this"); return 0; }
+        private const result = unavailable();
+        fn main() { for path in paths { println(path); } }
+        """;
+    let sources: [SourceSnapshot; 1] = [
+        {
+            path: "main.cv",
+            bytes: Vector<u8>::from_slice(source.bytes)
+        }
+    ];
+    for (anchor, start) in [("const paths", 6usize), ("in paths", 3usize)] {
+        let offset = at_text(source, anchor, start);
+        let facts = observe_sources(sources, "main.cv", .TypeAt(offset), 50000);
+        check(type_at(facts, offset) == .KnownLiteral("[str; 2]", r#"["alpha", "β😀"]"#));
+    }
+    let call = at_text(source, "const result", 6);
+    let facts = observe_sources(sources, "main.cv", .TypeAt(call), 50000);
+    check(type_at(facts, call) == .Known("u8"));
+}
+
+const test "Workspace: builtin method tokens require a visible receiver and declared operation" {
+    var source: String = r"""
+        struct Box { value: usize, }
+        fn checked(box: Box, readonly: Vector<String>, slice: [usize]) {
+            var names: Vector<String> = [];
+            names.push("direct");
+            let writable_capture = [&names]() { names.push("captured"); };
+            let readonly_capture = [names]() { names.push("readonly capture"); };
+            readonly.push("readonly argument");
+            names.push();
+            box.missing();
+            slice.push(1);
+            let (unknown, other): (Vector<String>, usize) = ([], 0);
+            unknown.push("destructured");
+            var archive_output = String {};
+            if !archive_output.is_empty() {}
+            let unrelated: Box = String {};
+            unrelated.is_empty();
+        }
+        fn generic<String>(value: String) {
+            value.is_empty();
+            let from_generic = String {};
+            from_generic.is_empty();
+        }
+        fn repeated() {
+        """;
+    for _ in 0..8 {
+        source.append("    let _ = String{}.is_empty();\n");
+    }
+    source.append("}\n");
+    let sources = [
+        SourceSnapshot {
+            path: "main.cv",
+            bytes: Vector<u8>::from_slice(source.bytes)
+        }
+    ];
+    let archive_method = at_text(source, "archive_output.is_empty", 15);
+    let facts = observe_sources(sources, "main.cv", .Bindings, 50000);
+    check(facts.state != .Limited);
+    let required = [
+        at_text(source, "names.push(\"direct\")", 6),
+        at_text(source, "names.push(\"captured\")", 6),
+    ];
+    let repeated_start = at_text(source, "String{}.is_empty", 9);
+    var builtin = 0usize;
+    var value_operations = 0usize;
+    var archive_operations = 0usize;
+    var unproven = 0usize;
+    for site in facts.members {
+        let offset = site.name.start as usize;
+        if offset >= repeated_start {
+            check(site.receiver_method && span_text(source.bytes, site.name) == "is_empty");
+            builtin += 1;
+        } else if offset == required[0] || offset == required[1] {
+            check(site.receiver_method && span_text(source.bytes, site.name) == "push");
+            value_operations += 1;
+        } else if offset == archive_method {
+            check(site.receiver_method && span_text(source.bytes, site.name) == "is_empty");
+            archive_operations += 1;
+        } else {
+            check(!site.receiver_method);
+            unproven += 1;
+        }
+    }
+    check(builtin == 8 && value_operations == 2 && archive_operations == 1 && unproven == 9);
+}
+
+test "Workspace: test binding types use the checked source body" {
+    let source = r"""
+        struct Result { values: Vector<u16> }
+        enum Failure { Invalid }
+        const fn collect() -> Result throw Failure => { values: [7u16] };
+        const fn count() -> usize => 2;
+        const width = count();
+
+        const test "unrelated failure" { fail("must not execute during a type query"); }
+        const test "propagated field" {
+            try {
+                let items = collect()?.values;
+                check(items.length() == 1);
+            } catch { Failure(_) => fail("unexpected failure"), }
+        }
+        test "runtime binding" { let marker = true; check(marker); }
+        const test "requires static execution" { let delayed = [7u16; width]; }
+        const test "closure bindings do not execute" {
+            let check_values = [](data: [u8]) {
+                let local = data[0];
+                check(local == 7);
+            };
+            check_values([7u8]);
+            fail("a closure hover must not execute the test");
+        }
+        const test "closure body needs static execution" {
+            let delayed_closure = []() {
+                let trapped = [7u16; width];
+            };
+        }
+        const test "invalid initializer" { let unbound = unknown(); }
+        fn ordinary() {
+            let retained = [7u16; width];
+            let fallible = [](&input: i32, &&owned: i32) -> i32 throw Failure => input + owned;
+        }
+        fn closure() {
+            let callback = [](input: i32) {
+                let nested = input;
+                let later: i32 = 0;
+                check(nested == later);
+            };
+        }
+        """;
+    let sources = [
+        SourceSnapshot {
+            path: "main.cv",
+            bytes: Vector<u8>::from_slice(source.bytes)
+        }
+    ];
+    for sample in [
+        ("let items", 4usize, TypeFact::Known("Vector<u16>")),
+        ("check(items.length", 6usize, .Known("Vector<u16>")),
+        ("let marker", 4usize, .Known("bool")),
+        ("check(marker)", 6usize, .Known("bool")),
+        ("let delayed", 4usize, .Unavailable),
+        ("let unbound", 4usize, .Unavailable),
+        ("let retained", 4usize, .Known("[u16; 2]")),
+        ("let fallible", 4usize, .Known("closure (&i32, &&i32) -> i32 throw Failure")),
+        ("let callback", 4usize, .Known("closure (i32) -> void throw …")),
+        ("(input: i32)", 1usize, .Known("i32")),
+        ("let nested", 4usize, .Known("i32")),
+        ("nested == later", 0usize, .Known("i32")),
+        ("let check_values", 4usize, .Known("closure ([u8]) -> void throw …")),
+        ("(data: [u8])", 1usize, .Known("[u8]")),
+        ("let local", 4usize, .Known("u8")),
+        ("let trapped", 4usize, .Unavailable),
+    ] {
+        let offset = at_text(source, sample.0, sample.1);
+        let facts = observe_sources(sources, "main.cv", .TypeAt(offset), 50000);
+        check(type_at(facts, offset) == sample.2, sample.0);
+    }
+
+    var large = String::from_str("const test { let first = 42; // ");
+    for _ in 0..5000 {
+        large.append("x");
+    }
+    large.append("\n}");
+    let large_source = [
+        SourceSnapshot {
+            path: "main.cv",
+            bytes: Vector<u8>::from_slice(large.bytes)
+        }
+    ];
+    let offset = at_text(large.as_str(), "let first", 4);
+    check(
+        type_at(observe_sources(large_source, "main.cv", .TypeAt(offset), 3000), offset) == .Limited
+    );
+}
+
+test "Workspace: string projections use checked receiver types" {
+    let source = r"""
+        struct Payload { bytes: i32, chars: bool, }
+        fn view(text: str, payload: Payload, missing: i32) {
+            let _ = text.bytes;
+            let _ = text.chars;
+            let _ = payload.bytes;
+            let _ = missing.chars;
+        }
+        const test "closure projection" {
+            let scan = [](owned: String) {
+                let _ = owned.bytes;
+                let _ = owned.chars;
+            };
+            fail("editor queries must not run a test");
+        }
+        """;
+    let sources = [
+        SourceSnapshot {
+            path: "main.cv",
+            bytes: Vector<u8>::from_slice(source.bytes)
+        }
+    ];
+    for sample in [
+        ("let _ = text.bytes;", 13usize, "str.bytes: [u8]", "UTF-8"),
+        ("let _ = text.chars;", 13usize, "str.chars: character view", "Unicode scalar"),
+        ("owned.bytes", 6usize, "String.bytes: [u8]", "UTF-8"),
+        ("owned.chars", 6usize, "String.chars: character view", "Unicode scalar"),
+        ("payload.bytes", 8usize, "", ""),
+        ("missing.chars", 8usize, "", ""),
+    ] {
+        let start = at_text(source, sample.0, sample.1);
+        let facts = observe_sources(sources, "main.cv", .TypeAt(start), 50000);
+        let index = occurrence_index(facts, start);
+        var count = 0usize;
+        for text in facts.descriptions {
+            match text.target {
+                .Intrinsic(_, span) if span.start as usize == start => {
+                    check(text.declaration == sample.2);
+                    check(find(text.documentation, sample.3) != .Missing);
+                    count += 1;
+                },
+                _ => {},
+            }
+        }
+        if sample.2.is_empty() {
+            check(count == 0);
+            if sample.0 == "payload.bytes" {
+                check(index != facts.occurrences.length());
+                match facts.occurrences[index].target {
+                    .Source(_, span) => check(span_text(source.bytes, span) == "bytes"),
+                    _ => fail("a source field retains its authored declaration"),
+                }
+            }
+        } else {
+            check(count == 1);
+            check(index != facts.occurrences.length());
+            check(facts.occurrences[index].kind == .Property);
+        }
+    }
+}
+
+const test "Workspace: conflicting wildcard references stay unresolved in both orders" {
+    for imports in [
+        "import .one using *; import .two using *;",
+        "import .two using *; import .one using *;",
+    ] {
+        let entry = f"{imports} fn entry() -> i32 => answer();";
+        try {
+            var issues: Vector<ModuleError> = [];
+            let (project, _) = recover_sources(
+                [
+                    {
+                        path: "entry.cv",
+                        bytes: Vector<u8>::from_slice(entry.bytes)
+                    },
+                    {
+                        path: "one.cv",
+                        bytes: Vector<u8>::from_slice("fn answer() -> i32 => 1;".bytes)
+                    },
+                    {
+                        path: "two.cv",
+                        bytes: Vector<u8>::from_slice("fn answer() -> i32 => 2;".bytes)
+                    },
+                ],
+                "entry.cv",
+                &issues
+            )?;
+            check(issues.is_empty());
+            let uses = observe_references(project, "one.cv", 3, .Uses, 10000);
+            check(uses.source_state == .Partial && uses.sites.is_empty());
+        } catch {
+            ModuleError(issue) => fail(issue.message),
+        }
+    }
+}
+
+const test "Workspace: project references follow binding identity through imports" {
+    let entry = r"""
+        import .provider using answer as lookup;
+        import .bridge using caller;
+        fn entry() -> i32 => lookup();
+        struct Other { answer: i32 }
+        fn field(other: Other) -> i32 => other.answer;
+        """;
+    let declaring = "fn answer() -> i32 => 42;";
+    let caller = r"""
+        import .provider using *;
+        fn call() -> i32 {
+            let first = answer();
+            let answer = 7;
+            return first + answer;
+        }
+        """;
+    let bridge = "import .calls using call; fn caller() -> i32 => call();";
+    try {
+        let project = prepare_sources(
+            [
+                {
+                    path: "entry.cv",
+                    bytes: Vector<u8>::from_slice(entry.bytes)
+                },
+                {
+                    path: "provider.cv",
+                    bytes: Vector<u8>::from_slice(declaring.bytes)
+                },
+                {
+                    path: "calls.cv",
+                    bytes: Vector<u8>::from_slice(caller.bytes)
+                },
+                {
+                    path: "bridge.cv",
+                    bytes: Vector<u8>::from_slice(bridge.bytes)
+                },
+            ],
+            "entry.cv"
+        )?;
+        let declaration = 3usize;
+        let observed = observe_references(project, "provider.cv", declaration, .Uses, 10000);
+        check(observed.source_state == .Complete && observed.sites.length() == 4);
+        for site in observed.sites {
+            let offset = site.span.start as usize;
+            check(site.span.end as usize == offset + "answer".byte_length());
+            let path = project.modules[site.module].source.path;
+            if path == "entry.cv" {
+                check(
+                    offset == at_text(entry, "using answer", 6)
+                    || offset == at_text(entry, "as lookup", 3)
+                    || offset == at_text(entry, "=> lookup", 3)
+                );
+            } else {
+                check(path == "calls.cv");
+                check(offset == at_text(caller, "first = answer", 8));
+            }
+        }
+        let inclusive = observe_references(project, "provider.cv", declaration, .All, 10000);
+        check(inclusive.sites.length() == observed.sites.length() + 1);
+        check(
+            observe_references(
+                project,
+                "provider.cv",
+                declaration,
+                .All,
+                1
+            ).source_state == .Limited
+        );
+        check(
+            observe_references(
+                project,
+                "absent.cv",
+                declaration,
+                .All,
+                10000
+            ).source_state == .Partial
+        );
+    } catch {
+        ModuleError(issue) => fail(issue.message),
+    }
+}
+
+test "Workspace: native references follow the bound function through an alias" {
+    let entry = "import .provider using answer as lookup; fn answer() -> i32 => lookup();";
+    let exporting = "export(cpp) fn answer() -> i32 => 42;";
+    try {
+        let project = prepare_sources(
+            [
+                {
+                    path: "entry.cv",
+                    bytes: Vector<u8>::from_slice(entry.bytes)
+                },
+                {
+                    path: "provider.cv",
+                    bytes: Vector<u8>::from_slice(exporting.bytes)
+                },
+            ],
+            "entry.cv"
+        )?;
+        let offset = at_text(entry, "=> lookup", 3);
+        let uses = observe_references(project, "entry.cv", offset, .Uses, 10000);
+        check(uses.source_state == .Complete && uses.native_callers_excluded);
+        check(reference_state(uses, true) == .Partial && uses.sites.length() == 3);
+        let target = observe_references(project, "entry.cv", offset, .Definition, 10000);
+        check(reference_state(target, true) == .Complete && target.sites.length() == 1);
+        let local = at_text(entry, "fn answer", 3);
+        let other = observe_references(project, "entry.cv", local, .Uses, 10000);
+        check(reference_state(other, true) == .Complete && other.sites.is_empty());
+        check(reference_state(other, false) == .Partial);
+        check(
+            reference_state(
+                {
+                    source_state:.Limited,
+                    native_callers_excluded:true,
+                    ...
+                },
+                false
+            ) == .Limited
+        );
+    } catch {
+        ModuleError(issue) => fail(issue.message),
+    }
+}
+
+test "Workspace: a named initializer follows the argument's concrete record" {
+    for construct in ["", "Item "] {
+        var code = String::from_str(
+            r"""
+            struct Item { count: i32 }
+            struct Other { count: i32 }
+            struct Batch { items: Vector<Item> }
+            fn first() -> Item => { count: 1 };
+            fn second() -> Item => { count: 2 };
+            fn append() {
+                var batch = Batch { items: [] };
+                batch.items.push(
+            """
+        );
+        code.append(construct);
+        code.append("{ count: 3 }); let other = Other { count: 4 }; }");
+        try {
+            let file = "main.cv";
+            let project = prepare_sources(
+                [
+                    {
+                        path:file,
+                        bytes:Vector<u8>::from_slice(code.bytes)
+                    }
+                ],
+                file
+            )?;
+            let definition = at_text(code, "count: i32", 0);
+            let uses = observe_references(project, file, definition, .Uses, 10000);
+            require(uses.source_state == .Complete && uses.sites.length() == 3);
+            for marker in ["count: 1", "count: 2", "count: 3"] {
+                let offset = at_text(code, marker, 0);
+                var found = false;
+                for site in uses.sites {
+                    if site.span.start as usize == offset => found = true;
+                }
+                check(found);
+                let target = observe_references(project, file, offset, .Definition, 10000);
+                require(target.sites.length() == 1);
+                check(target.sites[0].span.start as usize == definition);
+            }
+            check(observe_references(project, file, definition, .Uses, 1).source_state == .Limited);
+        } catch {
+            ModuleError(issue) => fail(issue.message),
+        }
+    }
+}
+
+test "Workspace: field labels, bindings and closure bodies follow the selected record" {
+    let code = r"""
+        import std::simd using { u8x32, mask32 }
+        struct Row { key: i32 }
+        struct Other { key: i32 }
+        fn bit(b: [u8]) { let x = u8x32::load(b, 0); let y = mask32::from_bits(0); }
+        fn label(row: Row) -> i32 => match row { Row { key: n } => n, };
+        fn other(&row: Other) -> i32 => match row { Other { &key } => key, };
+        fn lambda(row: Row) {
+            let read = [row]() -> i32 { let x = row.key; let y: i32 = x; return y; };
+        }
+        """;
+    try {
+        let file = "main.cv";
+        let project = prepare_sources(
+            [
+                {
+                    path:file,
+                    bytes:Vector<u8>::from_slice(code.bytes)
+                }
+            ],
+            file
+        )?;
+        let key = at_text(code, "key: i32", 0);
+        let uses = observe_references(project, file, key, .Uses, 10000);
+        require(reference_state(uses, true) == .Complete && uses.sites.length() == 2);
+        for offset in [at_text(code, "key: n", 0), at_text(code, "row.key", 4)] {
+            let result = observe_references(project, file, offset, .All, 10000);
+            require(reference_state(result, true) == .Complete && result.sites.length() == 3);
+            check(result.sites[0].span.start as usize == key);
+        }
+        let other = at_text(code, "Other { key", 8);
+        let named = observe_references(project, file, other, .Uses, 10000);
+        require(
+            named.source_state == .Complete && named.shared_binding && named.sites.length() == 1
+        );
+        check(reference_state(named, true) == .Partial);
+        check(named.sites[0].span.start as usize == at_text(code, "&key", 1));
+        let local = observe_references(
+            project,
+            file,
+            at_text(code, "=> key", 3),
+            .Definition,
+            10000
+        );
+        require(local.sites.length() == 1);
+        check(local.sites[0].span.start as usize == at_text(code, "&key", 1));
+    } catch {
+        ModuleError(issue) => fail(issue.message),
+    }
+}

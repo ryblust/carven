@@ -1,0 +1,1009 @@
+import .builtin using {
+    emit_report,
+    observe_intrinsic,
+    report_condition_count,
+    require_print_arity,
+    require_printable,
+    require_report_arity,
+    require_report_type,
+}
+import .call using { bind_function, source_argument, check_source_argument, deliver_argument }
+import .compose using check_async_builtin;
+import .context using {
+    BodyInput,
+    BodyState,
+    ValueFact,
+    append_value,
+    local_index,
+    local_stage,
+    merge_flow,
+    observe_contextual_completion,
+    observe_member_fact,
+    observe_source_member,
+    require_resolved,
+    single_flow,
+    storage_fact
+}
+import .conversion using { coerce, explicit_type }
+import .cpp using { CppArguments, cpp_arguments, cpp_operation }
+import .draft using { checkpoint, rollback }
+import .expr using { check_expression, component, source_builtin, ungrouped }
+import .method using { method_call, simd_call }
+import .name using {
+    associated_owner,
+    associated_value,
+    local_name,
+    metadata_subject,
+    named_value,
+    reject_function_name,
+    source_arguments,
+}
+import .reference using indirect_call;
+import evaluation.value.storage using value_row;
+import frontend.parsing.tree using { ExprID, SourcePath, SyntaxArgument }
+import semantic.callable.contracts using contract_parameters;
+import semantic.constant.request using request_root;
+import semantic.failure.graph using type_failures;
+import semantic.program.catalog using { builtin, declared_callable }
+import semantic.program.inputs using read_value;
+import semantic.program.model using {
+    ParameterContract,
+    CallableID,
+    CheckedOptionalValue,
+    ExpansionStep,
+    ReportKind,
+    ReportOperands,
+    ConstructionRequest,
+    ValueID
+}
+import semantic.program.resolution using {
+    select_cpp_name,
+    prepare_cpp_name,
+    lookup,
+    lookup_operation,
+    standard_function,
+    standard_nominal,
+}
+import semantic.program.standard using {
+    meta_module,
+    FactoryParameter,
+    Factory,
+    associated_factory,
+    factory_parameter
+}
+import semantic.reflection.metadata using {
+    enum_metadata,
+    type_metadata,
+    projected_type,
+    reflect_field,
+    reflect_construct
+}
+import semantic.type.canonical using {
+    BinaryOperation,
+    BuiltinType,
+    Intrinsic,
+    intrinsic_failure,
+    is_comparison,
+    simd_member,
+}
+import semantic.type.codes using require_enum_codes;
+import semantic.type.display using spell_type;
+import semantic.type.enumeration using {
+    case_name,
+    payload_count,
+    payload_type,
+    selected_case,
+    unit_enum
+}
+import semantic.type.forms using TypeRef;
+import semantic.type.identity using require_bound;
+import semantic.type.proof using prove;
+import semantic.type.query using {
+    query_model,
+    ExpectedType,
+    body_type_model,
+    callable_shape,
+    shape,
+    is_cpp,
+    is_builtin,
+    numeric,
+    prove_same_type,
+    simd_type_layout,
+    field_name,
+    field_type,
+    record_definition,
+}
+import source.text using { CompileError, Span, span_bytes, trailing_name_span, compile_error }
+import std::collections using Lookup;
+import std::meta using ValueOperation;
+
+const fn path_value(
+    input: BodyInput,
+    site: ExprID,
+    path: SourcePath,
+    span: Span,
+    expected: ExpectedType,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let bare = !path.global && path.parts.length() == 1 && path.parts[0].arguments.is_empty();
+    if !path.global && local_name(input, state, path.parts[0].name) {
+        if !bare => throw compile_error(span, "a local value cannot qualify a name");
+        return named_value(input, site, path.parts[0].name, span, expected, &state)?;
+    }
+    match select_cpp_name(input.catalog, input.module, path, span)? {
+        .Name(name) => return cpp_operation(
+            input,
+            {
+                operation: .Name(prepare_cpp_name(input, name, path, span, &state)?),
+                span: span
+            },
+            CppArguments {},
+            &state
+        )?,
+        .Absent => {},
+    }
+    if path.parts.length() > 1 => return associated_value(
+        input,
+        associated_owner(input, path, span, &state)?,
+        path.parts.last().name,
+        span,
+        &state
+    )?;
+    if !bare => throw compile_error(span, "a generic value name requires a call");
+    return named_value(input, site, path.parts[0].name, span, expected, &state)?;
+}
+
+// A contextual case already has a checked declaration index. Binding it in
+// the caller also lets an editor request stop at the actual enum member.
+// Computed selectors still go through ordinary static evaluation.
+private const fn static_case(
+    input: BodyInput,
+    source: ExprID,
+    key: TypeRef,
+    &state: BodyState
+) -> usize throw CompileError + ConstructionRequest {
+    let contextual = match input.syntax.expressions[source.index].kind {
+        .Case(_) => true,
+        _ => false,
+    };
+    let observing = match state.query {
+        .Inactive => false,
+        _ => true,
+    };
+    if contextual || observing {
+        let before = checkpoint(state);
+        let value = check_expression(input, source, &state, .Type(key))?;
+        let selected: Lookup<usize> = match state.output.expressions[value.index].kind {
+            .EnumCase(index, _) => .Found(index),
+            _ => .Missing,
+        };
+        rollback(&state, before);
+        match selected {
+            .Found(index) if contextual => return index,
+            _ => {},
+        }
+    }
+    let root = request_root(
+        input,
+        {
+            expression: source,
+            expected: .Type(key)
+        },
+        .TypeDependency,
+        &state
+    )?;
+    let object = match read_value(input.values, root, .TypeDependency, .Require) {
+        .Missing => throw ConstructionRequest::Value({
+            source: .Registered(input.catalog.roots.sources[root.index].key),
+            purpose: .TypeDependency,
+        }),
+        .Found(value) => value,
+    };
+    return match value_row(input.values.objects, object.index)[0].kind {
+        .Enum(index, _) => index,
+        _ => throw compile_error(
+            input.syntax.expressions[source.index].span,
+            "expected a value operation"
+        ),
+    };
+}
+
+private const fn value_operation(
+    input: BodyInput,
+    source: ExprID,
+    key: TypeRef,
+    &state: BodyState
+) -> ValueOperation throw CompileError + ConstructionRequest {
+    let index = static_case(input, source, key, &state)?;
+    return match case_name(body_type_model(input), key, index) {
+        "Equality" => .Equality,
+        "Copy" => .Copy,
+        "Default" => .Default,
+        _ => throw compile_error(
+            input.syntax.expressions[source.index].span,
+            "unsupported value operation"
+        ),
+    };
+}
+
+private const fn standard_invalid(
+    input: BodyInput,
+    factory: Factory,
+    operation: Intrinsic,
+    value: ValueID,
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let type = standard_nominal(input, [], factory.module, factory.failure, span)?;
+    let model = body_type_model(input);
+    if operation == .CharFromU32 {
+        match shape(model, type) {
+            .Record(_, .Struct, 1) if field_name(model, type, 0) == "value"
+                && is_builtin(model, field_type(model, type, 0), .U32) => {},
+            _ => throw compile_error(
+                span,
+                "the standard UnicodeScalarError must contain one u32 value field"
+            ),
+        }
+        return append_value(&state, .Construct([{ 0, value }]), type, span, {});
+    }
+    if !unit_enum(model, type) =>
+        throw compile_error(span, "numeric parsing requires an enum with nullary cases");
+    let item = selected_case(model, type, "Invalid", span)?;
+    require_enum_codes(input.catalog, type, input.module, span)?;
+    return append_value(&state, .EnumCase(item, []), type, span, ValueFact {});
+}
+
+private const fn associated_call(
+    input: BodyInput,
+    selected: TypeRef,
+    name: str,
+    member: Span,
+    type_arguments: [SyntaxArgument],
+    arguments: [ExprID],
+    span: Span,
+    &state: BodyState,
+    result_context: ExpectedType
+) -> ValueID throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    var lookup = Lookup<Factory>::Missing;
+    var element_type = selected;
+    match shape(model, selected) {
+        .Record(_, _, _) => {
+            let definition = lookup_operation(
+                input.catalog,
+                input.module,
+                input.lexical,
+                .Associated(record_definition(model, selected)),
+                name,
+                span
+            )?;
+            if definition.index == input.catalog.declarations.length() =>
+                throw compile_error(span, "this type has no associated operation with that name");
+            return bind_function(
+                input,
+                {
+                    callable: declared_callable(input.catalog, definition),
+                    owner: .Type(selected),
+                    type_arguments: type_arguments,
+                    expected: result_context,
+                    span: span,
+                    arguments: arguments,
+                    receiver: .None,
+                },
+                &state
+            )?;
+        },
+        .Vector(element) => {
+            if prove(model, element, .VectorElement) == .No => throw compile_error(
+                span,
+                "Vector elements cannot contain borrowed storage or operations"
+            );
+            element_type = element;
+            lookup = associated_factory(.Vector, name);
+        },
+        .Enum(owner) => {
+            if !type_arguments.is_empty() =>
+                throw compile_error(span, "enum cases do not accept type arguments");
+            let item = selected_case(model, selected, name, span)?;
+            let members = query_model(model);
+            let count = payload_count(members, selected, item);
+            if arguments.length() != count =>
+                throw compile_error(span, "enum case argument count differs from its payload");
+            if count == 0 =>
+                throw compile_error(span, "a unit enum case is a value and cannot be called");
+            observe_source_member(&state, member, .EnumCase(owner, item))?;
+            var values: Vector<ValueID> = [];
+            for index in 0..arguments.length() {
+                let value = check_expression(
+                    input,
+                    arguments[index],
+                    &state,
+                    .Type(payload_type(members, selected, item, index))
+                )?;
+                require_resolved(
+                    &state,
+                    value,
+                    input.syntax.expressions[arguments[index].index].span
+                );
+
+                values.push(value);
+            }
+
+            return append_value(&state, .EnumCase(item, &&values), selected, span, {});
+        },
+        .Builtin(kind) => {
+            match simd_member(kind, name, true) {
+                .Present(operation) => {
+                    if !type_arguments.is_empty() =>
+                        throw compile_error(span, "SIMD factories do not accept type arguments");
+                    let layout = match simd_type_layout(model, selected) {
+                        .Present(value) => value,
+                        .Absent => {
+                            assert(false, "SIMD factories have a logical layout");
+                        },
+                    };
+                    return simd_call(
+                        input,
+                        operation,
+                        layout,
+                        .Absent,
+                        arguments,
+                        span,
+                        {
+                            name: member,
+                            owner: .Associated(selected),
+                            ...
+                        },
+                        &state
+                    )?;
+                },
+                .Absent => {},
+            }
+            lookup = associated_factory(.Builtin(kind), name);
+        },
+        _ => {},
+    }
+    if !type_arguments.is_empty() =>
+        throw compile_error(span, "this associated operation does not accept type arguments");
+    let factory = match lookup {
+        .Missing => throw compile_error(span, "unknown associated function for this type"),
+        .Found(value) => value,
+    };
+    let parameter = factory.parameter;
+    var operation = Intrinsic::VectorNew;
+    match factory.operation {
+        .SourceFunction(declaration) => {
+            let value = bind_function(
+                input,
+                {
+                    callable: standard_function(input.catalog, factory.module, declaration, span)?,
+                    owner: .Module,
+                    type_arguments: [],
+                    expected: .Infer,
+                    span: span,
+                    arguments: arguments,
+                    receiver: .None,
+                },
+                &state
+            )?;
+            let result = coerce(input, &state, value, .Type(selected), span)?;
+            observe_member_fact(&state, member, .BuiltinMethod(.Associated(selected)))?;
+            return result;
+        },
+        .Intrinsic(value) => { operation = value; },
+    }
+    let count = if parameter == .None { 0usize } else { 1usize };
+    if arguments.length() != count {
+        let owner = match spell_type(model, selected, 256) {
+            .Known(type) => f"{type}::",
+            _ => String {},
+        };
+        var element: String = "T";
+        if parameter == .Elements {
+            match spell_type(model, element_type, 256) {
+                .Known(type) => { element = type; },
+                _ => {},
+            }
+        }
+        let signature = factory_parameter(parameter, element);
+        let expected = if count == 1 { "1 argument" } else { "0 arguments" };
+        throw CompileError {
+            code: .ArgumentCount,
+            span: if arguments.length() > count {
+                input.syntax.expressions[arguments[count].index].span
+            } else { member },
+            message: f"'{owner}{name}({signature})' expects {expected}, got {arguments.length()}",
+            help: if arguments.is_empty() && operation == .VectorWithCapacity {
+                "Use new() for an empty vector without reserving capacity."
+            } else { "" },
+            ...
+        };
+    }
+    var operands: Vector<ValueID> = [];
+
+    for index in 0..arguments.length() {
+        if source_argument(input, arguments[index])?.access != .Read => throw compile_error(
+            input.syntax.expressions[arguments[index].index].span,
+            "this associated builtin requires Read arguments"
+        );
+        let expected = match parameter {
+            .Capacity => source_builtin(input.catalog, .Usize),
+            .Elements => require_bound(input.catalog.type_forms, .Slice(element_type))?,
+            .Text => source_builtin(input.catalog, .Str),
+            .CodePoint => source_builtin(input.catalog, .U32),
+            .Bytes => require_bound(
+                input.catalog.type_forms,
+                .Slice(source_builtin(input.catalog, .U8))
+            )?,
+            .None => { assert(false, "a zero-argument factory has no operands"); },
+        };
+        var value = ValueID {};
+        match component(input, arguments[index], &state, .Type(expected))? {
+            .Missing(_) => continue,
+            .Found(slot) => { value = slot; },
+        }
+        require_resolved(&state, value, input.syntax.expressions[arguments[index].index].span);
+
+        operands.push(value);
+    }
+
+    if operands.length() != arguments.length() =>
+        throw ConstructionRequest::StaticBinding(input.module, span, []);
+    var fact = ValueFact {};
+    match intrinsic_failure(operation) {
+        .Operand(_) => {
+            let invalid = standard_invalid(input, factory, operation, operands[0], span, &state)?;
+            operands.push(invalid);
+            let failure = type_failures(
+                input.catalog.type_forms,
+                state.output.expressions[invalid.index].value_type
+            )?;
+            if state.output.expressions[operands[0].index].exits.normal =>
+                merge_flow(&fact.pending, single_flow(.Failure(failure, span)));
+        },
+        .None => {},
+    }
+    observe_intrinsic(
+        input,
+        state,
+        {
+            name: member,
+            owner: .Associated(selected),
+            parameter: parameter,
+        },
+        operation,
+        [],
+        arguments,
+        operands,
+        selected
+    )?;
+    // Observation uses the authored argument and the failure type. For a
+    // scalar the failure record already owns the argument. Evaluate it once.
+    if operation == .CharFromU32 => operands.remove(0);
+    let result = if operation == .StrFromUtf8Unchecked {
+        source_builtin(input.catalog, .Str)
+    } else { selected };
+    let value = append_value(&state, .Intrinsic(operation, &&operands), result, span, fact);
+    return if operation != .StrFromUtf8Unchecked { value } else {
+        coerce(input, &state, value, .Type(selected), span)?
+    };
+}
+
+private const fn report_operands(
+    input: BodyInput,
+    source: ExprID,
+    condition: Span,
+    comparison: BinaryOperation
+) -> ReportOperands {
+    if !is_comparison(comparison) && comparison != .And && comparison != .Or => return .Absent;
+    return match input.syntax.expressions[ungrouped(input, source).index].kind {
+        .Binary(_, left, right) => {
+            let first = input.syntax.expressions[left.index].span;
+            let second = input.syntax.expressions[right.index].span;
+            .Sources(
+                {
+                    start: first.start - condition.start,
+                    end: first.end - condition.start
+                },
+                {
+                    start: second.start - condition.start,
+                    end: second.end - condition.start
+                }
+            )
+        },
+        _ => .Absent,
+    };
+}
+
+private const fn report_call(
+    input: BodyInput,
+    kind: ReportKind,
+    arguments: [ExprID],
+    operation: Span,
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    let required = report_condition_count(kind);
+    require_report_arity(kind, arguments.length(), span)?;
+    var condition = CheckedOptionalValue::Absent;
+    var message = CheckedOptionalValue::Absent;
+    var condition_source = String {};
+    var operands = ReportOperands::Absent;
+    if required != 0 {
+        let source = arguments[0];
+        let source_span = input.syntax.expressions[source.index].span;
+        if source_argument(input, source)?.access != .Read =>
+            throw compile_error(source_span, "report conditions require Read access");
+        var value = ValueID {};
+        match component(input, source, &state, .Type(source_builtin(input.catalog, .Bool)))? {
+            .Found(id) => { value = id; },
+            .Missing(_) => {
+                if arguments.length() > required =>
+                    check_expression(input, arguments[required], &state, .Infer)?;
+                throw ConstructionRequest::StaticBinding(input.module, span, []);
+            },
+        }
+        require_resolved(&state, value, source_span);
+        require_report_type(
+            model,
+            state.output.expressions[value.index].value_type,
+            true,
+            source_span
+        )?;
+        condition = .Present(value);
+        match state.output.expressions[value.index].kind {
+            .Binary(operation, _, _) => {
+                operands = report_operands(input, source, source_span, operation);
+            },
+            _ => {},
+        }
+        condition_source = String::from_utf8_unchecked(span_bytes(input.syntax.bytes, source_span));
+    }
+
+    if arguments.length() > required {
+        let source = arguments[required];
+        let source_span = input.syntax.expressions[source.index].span;
+        if source_argument(input, source)?.access != .Read =>
+            throw compile_error(source_span, "report messages require Read access");
+        let value = check_expression(input, source, &state, .Infer)?;
+        require_resolved(&state, value, source_span);
+        let value_type = state.output.expressions[value.index].value_type;
+        require_report_type(model, value_type, false, source_span)?;
+        message = .Present(value);
+    }
+    return emit_report(
+        input,
+        {
+            kind: kind,
+            condition: condition,
+            message: message,
+            condition_source: &&condition_source,
+            operands: operands,
+            operation: operation,
+        },
+        span,
+        &state
+    );
+}
+
+private const fn addressable(input: BodyInput, state: BodyState, source: ValueID) -> bool {
+    let model = body_type_model(input);
+    var id = source;
+    while {
+        match state.output.expressions[id.index].kind {
+            .Field(base, _) => {
+                id = base;
+            },
+            .Index(base, _) => {
+                match shape(model, state.output.expressions[base.index].value_type) {
+                    .Slice(_) => return true,
+                    _ => { id = base; },
+                }
+            },
+            .Local(binding) => {
+                if local_stage(input) == .Runtime {
+                    for local in state.locals {
+                        if local.id == binding && local.stage == .Static => return false;
+                    }
+                }
+                match state.output.bindings[binding].origin {
+                    .Constant => return false,
+                    .Parameter(_) => {
+                        for local in state.locals {
+                            if local.id == binding => return local.stage != .Static;
+                        }
+                        return false;
+                    },
+                    _ => return true,
+                }
+            },
+            .Dereference(_) => return true,
+            .Cpp(_) => return state.output.expressions[id.index].has_place,
+            _ => return false,
+        }
+    }
+}
+
+private const fn swap_call(
+    input: BodyInput,
+    types: [SyntaxArgument],
+    arguments: [ExprID],
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    if arguments.length() != 2 || types.length() > 1 =>
+        throw compile_error(span, "swap requires two writable places of the same type");
+    var parameter = ParameterContract<TypeRef> {
+        access: .Write,
+        ...
+    };
+    if !types.is_empty() {
+        let chosen = source_arguments(input, types, span, &state)?;
+        parameter.value_type = match chosen[0] {
+            .Type(type) => type,
+            .Failures(_) => throw compile_error(span, "swap expects a type argument"),
+        };
+    }
+    var operands: Vector<ValueID> = [];
+    for source in arguments {
+        let argument = source_argument(input, source)?;
+        let value = check_source_argument(input, (argument, parameter), &state, .Infer)?;
+        require_resolved(&state, value, span);
+        let actual = state.output.expressions[value.index].value_type;
+        if operands.is_empty() && types.is_empty() => parameter.value_type = actual;
+        let model = body_type_model(input);
+        if is_cpp(model, actual) || is_cpp(model, parameter.value_type) =>
+            throw compile_error(span, "swap requires Carven storage");
+        operands.push(deliver_argument(input, parameter, value, &state)?);
+    }
+    return append_value(
+        &state,
+        .Intrinsic(.Swap, &&operands),
+        source_builtin(input.catalog, .Void),
+        span,
+        {}
+    );
+}
+
+private const fn address_call(
+    input: BodyInput,
+    arguments: [ExprID],
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    if arguments.length() != 1 => throw compile_error(span, "addressof requires one place");
+    let argument = source_argument(input, arguments[0])?;
+    if argument.access == .Take => throw compile_error(span, "addressof does not take its target");
+    let value = check_expression(input, argument.expression, &state, .Infer)?;
+    require_resolved(&state, value, span);
+    let fact = storage_fact(state, value);
+    if !fact.has_place || !addressable(input, state, value) => throw CompileError {
+        code: .AddressRequired,
+        span: span,
+        message: "addressof requires an addressable place",
+        ...
+    };
+    if argument.access == .Write && !fact.writable =>
+        throw compile_error(span, "a writable address requires a writable place");
+    let value_type = require_bound(
+        input.catalog.type_forms,
+        .Pointer(state.output.expressions[value.index].value_type, argument.access)
+    )?;
+    return append_value(&state, .AddressOf(value), value_type, span, ValueFact {});
+}
+
+// Only the Standard Craft can bind this operation. Validate the calling
+// convention while the static argument and its access are still explicit.
+private const fn dispatch_contract(
+    input: BodyInput,
+    target: CallableID
+) -> bool throw ConstructionRequest {
+    let parameters = contract_parameters(input.catalog.callables, target);
+    let prepared = parameters.length() == 5;
+    if !prepared && parameters.length() != 3 => return false;
+    let worker = if prepared { 2usize } else { 1usize };
+    for index in 0..parameters.length() {
+        if (parameters[index].stage == .Static) != (index == worker) => return false;
+    }
+    let model = body_type_model(input);
+    if prepared {
+        match callable_shape(model, parameters[1].value_type)? {
+            .Found(load) if load.parameters.length() == 1 => {},
+            _ => return false,
+        }
+    }
+    return match callable_shape(model, parameters[worker].value_type)? {
+        .Found(work) if work.parameters.length() == 1 =>
+            work.parameters[0].access == if prepared { .Take } else { .Read },
+        _ => false,
+    };
+}
+
+const fn invoke(
+    input: BodyInput,
+    id: ExprID,
+    &state: BodyState,
+    expected: ExpectedType
+) -> ValueID throw CompileError + ConstructionRequest {
+    let source = input.syntax.expressions[id.index];
+    let model = body_type_model(input);
+    let span = source.span;
+    match source.kind {
+        .Call(callee, arguments) | .Pipeline(callee, arguments) => {
+            let none = ExpectedType::Infer;
+            let target = input.syntax.expressions[ungrouped(input, callee).index];
+            match target.kind {
+                .Field(_, _) => return method_call(input, source, &state, expected)?,
+                .Case(name) => {
+                    if name.is_empty() => observe_contextual_completion(
+                        input,
+                        &state,
+                        trailing_name_span(target.span, name),
+                        expected
+                    )?;
+                    let owner = explicit_type(expected, span)?;
+                    match shape(model, owner) {
+                        .Enum(_) => {},
+                        _ => throw compile_error(span, "a contextual case requires an enum type"),
+                    }
+                    return associated_call(
+                        input,
+                        owner,
+                        name,
+                        trailing_name_span(target.span, name),
+                        [],
+                        arguments,
+                        span,
+                        &state,
+                        expected
+                    )?;
+                },
+                .Path(path) => {
+                    if !path.global && local_name(input, state, path.parts[0].name) {
+                        return indirect_call(input, callee, arguments, expected, span, &state)?;
+                    }
+                    match select_cpp_name(input.catalog, input.module, path, span)? {
+                        .Name(name) => return cpp_operation(
+                            input,
+                            {
+                                operation: .Call(
+                                    prepare_cpp_name(input, name, path, span, &state)?
+                                ),
+                                span: span
+                            },
+                            cpp_arguments(input, arguments, &state)?,
+                            &state
+                        )?,
+                        .Absent => {},
+                    }
+                    if path.parts.length() > 1 => return associated_call(
+                        input,
+                        associated_owner(input, path, span, &state)?,
+                        path.parts.last().name,
+                        path.parts.last().span,
+                        path.parts.last().arguments,
+                        arguments,
+                        span,
+                        &state,
+                        expected
+                    )?;
+                    let name = path.parts[0].name;
+                    if local_index(state, name) != state.locals.length() =>
+                        throw compile_error(span, "the selected local value is not callable");
+                    let selected = lookup(input.catalog, input.module, name, span)?;
+                    if selected.index == input.catalog.declarations.length() {
+                        reject_function_name(input, state, path.parts[0].span, name)?;
+                        return {};
+                    }
+                    match input.catalog.declarations[selected.index].kind {
+                        .Function(_) | .Meta | .MetaConstruct | .Supports | .Swap => {},
+                        _ if !path.parts[0].arguments.is_empty() => throw CompileError {
+                            code: .UnexpectedTypeArguments,
+                            span: span,
+                            message: "this operation does not accept type arguments",
+                            ...
+                        },
+                        _ => {},
+                    }
+                    match input.catalog.declarations[selected.index].kind {
+                        .Dispatch => {
+                            if !path.parts[0].arguments.is_empty() || arguments.length() != 1 =>
+                                throw compile_error(span, "dispatch expects one direct call");
+                            let nested = ungrouped(input, arguments[0]);
+                            match input.syntax.expressions[nested.index].kind {
+                                .Call(_, _) => {},
+                                _ => throw compile_error(span, "dispatch expects a direct call"),
+                            }
+                            let call = invoke(input, nested, &state, expected)?;
+                            match state.output.expressions[call.index].kind {
+                                .Call(.Source(target), _) if !state.output.expressions[call.index].dispatch
+                                    && dispatch_contract(input, target)? => {
+                                    state.output.expressions[call.index].dispatch = true;
+                                },
+                                _ => throw compile_error(
+                                    span,
+                                    "dispatch requires a read or prepared call with one static worker"
+                                ),
+                            }
+                            return call;
+                        },
+                        .Constant(_) => return indirect_call(
+                            input,
+                            callee,
+                            arguments,
+                            expected,
+                            span,
+                            &state
+                        )?,
+                        .Async(operation) => return check_async_builtin(
+                            input,
+                            operation,
+                            arguments,
+                            span,
+                            &state
+                        )?,
+                        .Swap => return swap_call(
+                            input,
+                            path.parts[0].arguments,
+                            arguments,
+                            span,
+                            &state
+                        )?,
+                        .AddressOf => return address_call(input, arguments, span, &state)?,
+                        .Meta => {
+                            let subject = metadata_subject(
+                                input,
+                                path.parts[0].arguments,
+                                arguments.length(),
+                                span,
+                                &state
+                            )?;
+                            if !arguments.is_empty() =>
+                                return projected_type(input, subject, arguments, span, &state)?;
+                            return type_metadata(input, subject, id, span, &state)?;
+                        },
+                        .ActiveCase => {
+                            if arguments.length() != 1 => throw compile_error(
+                                span,
+                                "active_case(value) requires one enum value"
+                            );
+                            let argument = source_argument(input, arguments[0])?;
+                            if argument.access != .Read => throw compile_error(
+                                input.syntax.expressions[arguments[0].index].span,
+                                "active_case(value) requires Read access"
+                            );
+                            let value = check_expression(input, argument.expression, &state, none)?;
+                            require_resolved(&state, value, span);
+                            return enum_metadata(input, value, span, &state)?;
+                        },
+                        .MetaField => return reflect_field(input, arguments, span, &state)?,
+                        .MetaConstruct | .Supports => {
+                            if path.parts[0].arguments.length() != 1 => throw compile_error(
+                                span,
+                                "construct requires one struct or enum type"
+                            );
+                            let chosen = source_arguments(
+                                input,
+                                path.parts[0].arguments,
+                                span,
+                                &state
+                            )?;
+                            let subject = match chosen[0] {
+                                .Type(type) => type,
+                                .Failures(_) => throw compile_error(
+                                    span,
+                                    "construct requires a struct or enum type"
+                                ),
+                            };
+                            if match input.catalog.declarations[selected.index].kind {
+                                .Supports => true,
+                                _ => false,
+                            } {
+                                if arguments.length() != 1 =>
+                                    throw compile_error(span, "supports requires one operation");
+                                let key = standard_nominal(
+                                    input,
+                                    [],
+                                    meta_module,
+                                    "ValueOperation",
+                                    span
+                                )?;
+                                let op = source_argument(input, arguments[0])?;
+                                if op.access != .Read =>
+                                    throw compile_error(span, "supports requires Read");
+                                let operation = value_operation(input, op.expression, key, &state)?;
+                                return append_value(
+                                    &state,
+                                    .Metadata(
+                                        .Type({
+                                            subject:subject,
+                                            source:{
+                                                source:input.module,
+                                                initializer:id,
+                                                annotation:.Inferred
+                                            },
+                                            expansion:Vector<ExpansionStep>::from_slice(
+                                                input.expansion
+                                            ),
+                                            use:.Supports(operation)
+                                        })
+                                    ),
+                                    source_builtin(input.catalog, .Bool),
+                                    span,
+                                    {}
+                                );
+                            }
+                            return reflect_construct(input, subject, arguments, span, &state)?;
+                        },
+                        .Report(kind) => return report_call(
+                            input,
+                            kind,
+                            arguments,
+                            input.syntax.expressions[ungrouped(input, callee).index].span,
+                            span,
+                            &state
+                        )?,
+                        .Print(mode) => {
+                            require_print_arity(mode, arguments.length(), span)?;
+                            var values: Vector<ValueID> = [];
+
+                            for argument in arguments {
+                                if source_argument(input, argument)?.access != .Read =>
+                                    throw compile_error(
+                                        input.syntax.expressions[argument.index].span,
+                                        "printing arguments require Read access"
+                                    );
+                                match component(input, argument, &state, none)? {
+                                    .Found(value) => {
+                                        require_resolved(
+                                            &state,
+                                            value,
+                                            input.syntax.expressions[argument.index].span
+                                        );
+                                        require_printable(
+                                            model,
+                                            state.output.expressions[value.index].value_type,
+                                            span
+                                        )?;
+                                        values.push(value);
+                                    },
+                                    .Missing(_) => {},
+                                }
+                            }
+                            if values.length() != arguments.length() =>
+                                throw ConstructionRequest::StaticBinding(input.module, span, []);
+                            return append_value(
+                                &state,
+                                .Print(&&values, mode),
+                                source_builtin(input.catalog, .Void),
+                                span,
+                                ValueFact {}
+                            );
+                        },
+                        .Function(callable) => return bind_function(
+                            input,
+                            {
+                                callable: callable,
+                                owner: .Module,
+                                type_arguments: path.parts[0].arguments,
+                                expected: expected,
+                                span: span,
+                                arguments: arguments,
+                                receiver: .None,
+                            },
+                            &state
+                        )?,
+                        _ => throw compile_error(span, "the selected declaration is not callable"),
+                    }
+                },
+                _ => return indirect_call(input, callee, arguments, expected, span, &state)?,
+            }
+        },
+        _ => {},
+    }
+    assert(false, "call checking requires a parsed call expression");
+}
+
+// Child identities never become source values or cold-operation aliases.

@@ -1,65 +1,49 @@
-# Bindings, access, and mutation
+# Access and ownership
 
-This page defines binding roles, Read/Write/Take access, value transfer, and
-lifetime rules shared by language operations.
+[Documentation](../README.md) · [Contents](README.md) · [中文](../zh/language/ownership.md)
 
-- [Binding roles and access](#binding-roles-and-access)
-- [Read values and aliases](#read-values-and-aliases)
-- [Ownership transfer and mutation](#ownership-transfer-and-mutation)
-- [Value ownership and lifetime](#value-ownership-and-lifetime)
+## Bindings and access
 
-## Binding roles and access
+A local `let` or `var` owns its value. When the binding leaves scope, it releases the value it still owns. A view such as `str` or a slice borrows storage from another value without extending that value’s lifetime. Copying a `String` gives you independent text. Copying a `str` gives you another view of the same text and does not extend its lifetime.
 
-Carven separates value type, binding role, and access mode. Binding and argument
-markers `&` and `&&` describe access; they do not construct reference types.
-Inside `ptr<&T>`, `&` is the pointer type's explicit target-access parameter.
+Read lets a function read an argument. Write lets it change the caller’s value. Take transfers ownership to the function. On parameters and arguments, `&` and `&&` describe access without changing the value’s type. In `ptr<&T>`, the `&` specifies permission to write to the pointer’s target.
 
-| Form | Binding or access |
-| --- | --- |
-| `let` | Immutable runtime owner |
-| `var` | Mutable runtime owner |
-| Local `const` | Static binding |
-| Unmarked parameter | `Read` access |
-| Parameter marked `&` | `Write` access |
-| Parameter marked `&&` | `Take` access |
-| Unmarked range binding | `Read` element access |
-| Range binding marked `&` | `Write` element access when the source permits mutation |
-| Unmarked pattern binding | `Read` access to the selected value |
-| Pattern binding marked `&` | `Write` access when the subject permits mutation |
+| Form                       | Binding or access                                       |
+| -------------------------- | ------------------------------------------------------- |
+| `let`                      | Immutable runtime owner                                 |
+| `var`                      | Mutable runtime owner                                   |
+| Local `const`              | Static binding                                          |
+| Unmarked parameter         | `Read` access                                           |
+| Parameter marked `&`       | `Write` access                                          |
+| Parameter marked `&&`      | `Take` access                                           |
+| Unmarked range binding     | `Read` element access                                   |
+| Range binding marked `&`   | `Write` element access when the source permits mutation |
+| Unmarked pattern binding   | `Read` access to the selected value                     |
+| Pattern binding marked `&` | `Write` access when the subject permits mutation        |
 
-Every binding declaration has an initializer. An optional declared type must be
-compatible with that initializer. The exact target `_` creates no symbol, may
-be repeated, and is never an unused-warning candidate. `_name` is an ordinary
-identifier. A discarded runtime initializer is still evaluated and its value
-lives until the enclosing scope ends; local `const _` still requires a constant
-fact. Module constants always require a named target.
+See [variable declarations and scope](bindings.md) for initialization,
+shadowing, discard bindings, and tuple targets.
 
-A local declaration publishes its name only after its declared type,
-initializer, and any constant it needs are complete. Its own name is not
-visible in those inputs, so an initializer may select an outer binding with the
-same spelling. The completed binding is visible to following statements in its
-scope.
+The parameter determines how to pass an argument.
 
-A call repeats every declared parameter access exactly: `read(value)`,
-`write(&value)`, or `take(&&value)`. `Read` grants non-owning read-only access,
-`Write` grants non-owning mutable access, and `Take` transfers ownership. Write
-access permits but does not require mutation. It is non-owning and nonexclusive:
-the same mutable owner may be passed to multiple `Write` parameters in one call.
+- `read(value)` grants read-only access and leaves ownership with the caller.
+- `write(&value)` allows the function to change the caller’s value. Write access
+  is nonexclusive. The same mutable owner can supply several Write arguments
+  in one call.
+- `take(&&value)` transfers ownership of a named value. You can pass a
+  fresh temporary directly, as in `take(make_value())`.
+
 Arguments are evaluated left to right, and mutations take effect in the
 function body's execution order. Read prevents writes to the parameter's current
 storage. Contained pointers and Write captures retain their separate target access.
 
 ## Read values and aliases
 
-Read parameters preserve Carven array, Vector, String, and closure storage
-through const references, including storage nested in aggregates. Pure Carven
-values use const value snapshots. Native-containing values use a const value
+A Read parameter borrows array, Vector, String, and closure storage through const references. This includes storage nested in structs or tuples. Other pure Carven values use const value snapshots. Native-containing values use a const value
 when C++ copy construction and destruction are both trivial, and a const
 reference otherwise. Object size does not affect this choice.
 
-When a callee retains a parameter holder through its result or external state,
-that parameter uses a const reference throughout the call chain, including
-argument temporaries and native wrappers. Async native-containing Read parameters
+Some results or external state retain access to a parameter object. In that case, the parameter uses a const reference throughout the call chain. This also covers argument temporaries and native wrappers. Async native-containing Read parameters
 retain their holders from cold construction until operation closure.
 `import(cpp)` and `export(cpp)` use the same policy. Callable views use the
 ordinary value-or-reference policy; a target requiring stable native storage
@@ -76,13 +60,22 @@ a separate value before the call; non-owning contents in that copy retain their
 referents. Both representations obey the same access markers and Take-conflict
 checks.
 
-## Ownership transfer and mutation
+## Take and availability
 
 Runtime `let`, `var`, and `Take` parameters are owners. A `Take` parameter is an
 immutable owner and may itself be taken.
 `Read` and `Write` parameters, pattern and range bindings, closure state, and
 `const` are not Take sources. The initial Take operand must be a complete owner or a
 temporary; taking a member or element of a still-available owner is invalid.
+
+```carven run
+fn relay<T>(&&value: T) -> T => value;
+
+var values: Vector<i32> = [1, 2, 3];
+let moved = relay(&&values);
+values = [4, 5];
+println(moved.length(), values.length()); // 3 2
+```
 
 Tuple parameter and loop targets inherit these access rules. Named slots in a
 Take parameter are independent immutable owners; Read and Write targets remain
@@ -103,14 +96,7 @@ type. Taking a complete owner makes that binding unavailable, including for a
 copyable type. Analysis checks this state transition; the selected C++ operation
 must preserve its ownership and observable effects.
 
-Returning a name that denotes a complete local `let` or `var` owner or a `Take`
-parameter of the current function or lambda implicitly transfers that owner.
-Parentheses do not change this rule, and expression bodies follow the same rule
-as `return`. An active borrow that prevents Take also prevents this return.
-Other operands retain their ordinary access, including Read and Write parameters,
-captures, fields, and indexed elements. Result conversions retain their ordinary
-value or borrowing rules. To return a copy of an owner with type `T`, write
-`return owner as T;`; the type must support copying.
+Returning a name that denotes a complete local `let` or `var` owner or a Take parameter of the current function or lambda implicitly transfers that owner. Parentheses and expression bodies follow the same rule. An active borrow that prevents Take also prevents this return. Read and Write parameters, captures, fields, and indexed elements retain their ordinary access. To return an independent copy of a copyable owner with type `T`, write `return owner as T;`.
 
 Every use of an unavailable binding is invalid. A complete plain assignment to
 a `var` is the only operation that may restore it, and restoration happens only
@@ -149,7 +135,7 @@ result preserve that association. The capture ends with its actual holders,
 not with the expression that created it; its source cannot be taken while any
 such holder remains live.
 
-## Value ownership and lifetime
+## Assignment and lifetimes
 
 Initializing an owner from an existing value without `&&` copies that value;
 the source remains available. Initializing from `&&owner` transfers ownership
@@ -170,3 +156,19 @@ construct retains it, such as an owned match subject or a temporary range
 source. Delivering a result into a longer-lived owner does not prolong the
 lifetimes of that result's borrowed backing. Carven has no source destructor
 or general lifetime-extension syntax.
+
+## Project and transfer
+
+```carven run
+import std::core using swap;
+
+var items: Vector<i32> = [4, 8, 15];
+swap(&items.first(), &items.last());
+let removed = items.pop();
+items.truncate(1);
+println(items.first(), removed);
+```
+
+The program prints `15 4`. `first()` and `last()` select checked element locations. Check for an empty sequence first if it can be empty. A call such as `swap(&a[i], &a[j])` permits two Write arguments to the same element. Equal indices leave it unchanged. Existing borrows, overlapping owner changes and invalid indices still matter. `pop()` removes and returns the last value. `truncate(n)` discards the tail beyond the requested length.
+
+A named argument to a Take parameter uses `&&name`. A fresh result already supplies ownership. A method declared with `&&self` consumes its receiver, so `return page.finish();` can call it directly. Inside that method, `return (&&self).text;` consumes the whole receiver first and then projects `text`. Returning `self.text` alone uses ordinary field access.

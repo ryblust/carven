@@ -1,0 +1,118 @@
+import .plan using ResolvedPlan;
+import .schedule using Schedule;
+import .work using TestRequest;
+import std::build using { BuildError, BuildOutput }
+import std::collections using Lookup;
+
+private enum TestState {
+    Ready,
+    Discovering,
+    Cases(usize),
+    Submitted,
+}
+
+private const fn inputs_ready(request: TestRequest, complete: [bool]) -> bool {
+    if !complete[request.runner] => return false;
+    for index in request.inputs {
+        if !complete[index] => return false;
+    }
+    return true;
+}
+
+class TestQueue {
+    states: Vector<TestState>,
+    remaining: usize,
+
+    const fn new(tests: [TestRequest], &schedule: Schedule) -> TestQueue {
+        var states = Vector<TestState>::with_capacity(tests.length());
+        for request in tests {
+            schedule.register_suite(request.cases.length());
+            states.push(if request.cases.is_empty() { .Ready } else { .Cases(0) });
+        }
+        return {
+            states: &&states,
+            remaining: tests.length()
+        };
+    }
+
+    const fn pending(self) -> bool => self.remaining != 0;
+
+    private const fn submitted(&self, suite: usize) {
+        self.states[suite] = .Submitted;
+        self.remaining -= 1;
+    }
+
+    const fn complete(&self, schedule: Schedule, suite: usize) {
+        match self.states[suite] {
+            .Discovering => {},
+            _ => return,
+        }
+        if schedule.discovered(suite).is_empty() => self.submitted(suite);
+        else => self.states[suite] = .Cases(0);
+    }
+
+    const fn submit_ready(
+        &self,
+        plan: ResolvedPlan,
+        tests: [TestRequest],
+        complete: [bool],
+        outputs: [Lookup<BuildOutput>],
+        &schedule: Schedule
+    ) -> bool throw BuildError {
+        for suite in 0..tests.length() {
+            let request = tests[suite];
+            match self.states[suite] {
+                .Discovering | .Submitted => continue,
+                _ => {},
+            }
+            if !inputs_ready(request, complete) => continue;
+            let target = plan.targets[request.runner];
+            var finished = false;
+            match outputs[request.runner] {
+                .Missing => { finished = true; },
+                .Found(output) => {
+                    match self.states[suite] {
+                        .Ready => {
+                            let discover = match target.role {
+                                .Product => false,
+                                .TestTarget(_) => true,
+                            };
+                            schedule.submit(
+                                suite,
+                                target.name,
+                                output.path,
+                                request.arguments,
+                                target.layout.state,
+                                discover
+                            )?;
+                            if discover => self.states[suite] = .Discovering;
+                            else => finished = true;
+                        },
+                        .Cases(&next) => {
+                            let (name, count) = if request.cases.is_empty() {
+                                let names = schedule.discovered(suite);
+                                (names[next], names.length())
+                            } else { (request.cases[next], request.cases.length()) };
+                            next += 1;
+                            finished = next == count;
+                            var arguments = request.arguments;
+                            arguments.push(name);
+                            schedule.submit(
+                                suite,
+                                f"{target.name}/{name}",
+                                output.path,
+                                arguments,
+                                target.layout.state,
+                                false
+                            )?;
+                        },
+                        _ => assert(false, "only a ready test can enter the schedule"),
+                    }
+                },
+            }
+            if finished => self.submitted(suite);
+            return true;
+        }
+        return false;
+    }
+}

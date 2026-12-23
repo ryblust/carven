@@ -1,0 +1,1002 @@
+import .callable using adapt_callable;
+import .group using cold_group;
+import .model using {
+    require_effect,
+    ExecutionRequest,
+    Input,
+    ProgramView,
+    require_retained_value,
+    State,
+    Transfer,
+    unavailable_error,
+    admit_construction,
+    check_construction,
+    execution_state,
+    transfer_error,
+    selected
+}
+import evaluation.native.invoke using invoke;
+import evaluation.native.model using limited_input;
+import evaluation.native.request using { native_name, query_request }
+import evaluation.operation.display using display;
+import evaluation.operation.format using format;
+import evaluation.operation.integer using {
+    compare,
+    convert,
+    evaluate_binary,
+    evaluate_unary,
+    truncate_integer
+}
+import evaluation.operation.intrinsic using intrinsic;
+import evaluation.operation.lanes using { active_floats, binary_floats }
+import evaluation.operation.real using { binary_real, binary_real32, compare_real, compare_real32 }
+import evaluation.operation.simd using { binary_bytes, binary_mask, invert_bytes, invert_mask }
+import evaluation.value.access using {
+    default_value,
+    integer_type,
+    sequence_element,
+    sequence_index,
+    unit,
+}
+import evaluation.value.address using {
+    AddressError,
+    dereference,
+    equal_pointers,
+    pointer,
+    take_address
+}
+import evaluation.value.equal using equal_values;
+import evaluation.value.freeze using { FreezeError, Frozen, FrozenView, frozen_work, load }
+import evaluation.value.real using { real32_from_bits, real64_from_bits, }
+import evaluation.value.storage using {
+    ChildIDs,
+    Address,
+    own_storage,
+    Arguments,
+    Memory,
+    ObjectID,
+    ValueKind,
+    account_construction,
+    bits,
+    bytes,
+    floats,
+    element,
+    length,
+    mask,
+    store,
+    transfer_storage,
+    truth,
+    value_real,
+    value_real32,
+    value_view,
+    object_row,
+    object_type,
+}
+import output.capture using OutputStream;
+import semantic.program.model using { CheckedExpressionKind, OperandUse, ValueID }
+import semantic.type.canonical using {
+    BinaryOperation,
+    IntegerInfo,
+    UnaryOperation,
+    TypeID,
+    c_string_type,
+    integer_info,
+    same_type,
+    simd_layout,
+    is_comparison
+}
+import source.text using { CompileError, Span }
+
+private const fn c_string_address(
+    source: usize,
+    span: Span,
+    void_type: TypeID,
+    contents: str,
+    &state: State
+) -> Address throw Transfer {
+    for backing in state.result.memory.c_string_backings {
+        if backing.bytes == contents => return backing.address;
+    }
+    let bytes = contents.byte_length();
+    admit_construction(source, span, bytes, state)?;
+    // The literal owns character storage, distinct from every slot holding its pointer.
+    let object = store(
+        &state.result.memory,
+        {
+            value_type: void_type,
+            kind: .Unit
+        }
+    );
+    let address = own_storage(&state.result.memory, object);
+    state.result.memory.c_string_backings.push({
+        bytes: contents,
+        address: address
+    });
+    account_construction(&state.result.memory, bytes);
+    return address;
+}
+
+const fn integer_binary(
+    source: usize,
+    operation: BinaryOperation,
+    info: IntegerInfo,
+    left: u64,
+    right: u64,
+    span: Span
+) -> u64 throw Transfer =>
+    try {
+        evaluate_binary(operation, info, left, right, span)?
+    } catch {
+        CompileError(error) => throw .Error({
+            module: source,
+            error: error
+        }),
+    };
+
+const fn binary(
+    program: ProgramView,
+    source: usize,
+    operation: BinaryOperation,
+    result_type: TypeID,
+    left: ObjectID,
+    right: ObjectID,
+    span: Span,
+    &state: State
+) -> ObjectID throw Transfer {
+    match (
+        object_row(state.result.memory, left.index)[0].kind,
+        object_row(state.result.memory, right.index)[0].kind
+    ) {
+        (.Character(a), .Character(b)) => return store(
+            &state.result.memory,
+            {
+                value_type: result_type,
+                kind: .Boolean(
+                    compare(operation, integer_info(.U32), a as u32 as u64, b as u32 as u64)
+                )
+            }
+        ),
+        (.Native(_), _) | (_, .Native(_)) => throw unavailable_error(
+            source,
+            span,
+            "native operators need a registered execution contract"
+        ),
+        _ => {},
+    }
+    let left_type = object_type(state.result.memory, left.index);
+    let right_type = object_type(state.result.memory, right.index);
+    if c_string_type(program.types[left_type.index].kind)
+        || c_string_type(program.types[right_type.index].kind) =>
+        throw unavailable_error(
+            source,
+            span,
+            "native operators need a registered execution contract"
+        );
+    let info = integer_type(program, left_type);
+    let comparison = is_comparison(operation);
+    match object_row(state.result.memory, left.index)[0].kind {
+        .Real32(first) => {
+            let second = value_real32(value_view(state.result.memory.values), right);
+            let kind: ValueKind = if comparison {
+                .Boolean(compare_real32(operation, first, second))
+            } else {
+                .Real32(binary_real32(operation, first, second))
+            };
+            return store(
+                &state.result.memory,
+                {
+                    value_type: result_type,
+                    kind: &&kind
+                }
+            );
+        },
+        .Real(first) => {
+            let second = value_real(value_view(state.result.memory.values), right);
+            let kind: ValueKind = if comparison {
+                .Boolean(compare_real(operation, first, second))
+            } else {
+                .Real(binary_real(operation, first, second))
+            };
+            return store(
+                &state.result.memory,
+                {
+                    value_type: result_type,
+                    kind: &&kind,
+                }
+            );
+        },
+        _ => {},
+    }
+    if info.width != 0 {
+        if comparison => return store(
+            &state.result.memory,
+            {
+                value_type: result_type,
+                kind: .Boolean(
+                    compare(
+                        operation,
+                        info,
+                        bits(state.result.memory, left),
+                        bits(state.result.memory, right)
+                    )
+                ),
+            }
+        );
+        let result = integer_binary(
+            source,
+            operation,
+            info,
+            bits(state.result.memory, left),
+            bits(state.result.memory, right),
+            span
+        )?;
+        return store(
+            &state.result.memory,
+            {
+                value_type: result_type,
+                kind: .Integer(result)
+            }
+        );
+    }
+    match program.types[object_type(state.result.memory, left.index).index].kind {
+        .Builtin(kind) => {
+            match simd_layout(kind) {
+                .Present(layout) => {
+                    let result: ValueKind = if kind == layout.vector && layout.element == .F32 {
+                        binary_floats(
+                            operation,
+                            floats(state.result.memory, left),
+                            floats(state.result.memory, right),
+                            layout.lanes
+                        )
+                    } else if kind == layout.vector {
+                        binary_bytes(
+                            operation,
+                            bytes(state.result.memory, left),
+                            bytes(state.result.memory, right),
+                            layout.lanes
+                        )
+                    } else {
+                        .Mask(
+                            binary_mask(
+                                operation,
+                                mask(state.result.memory, left),
+                                mask(state.result.memory, right),
+                                layout.lanes
+                            )
+                        )
+                    };
+                    return store(
+                        &state.result.memory,
+                        {
+                            value_type: result_type,
+                            kind: &&result
+                        }
+                    );
+                },
+                .Absent => {},
+            }
+        },
+        _ => {},
+    }
+    if comparison {
+        let equal = equal_values(program, source, left, right, span, &state)?;
+        return store(
+            &state.result.memory,
+            {
+                value_type: result_type,
+                kind: .Boolean(if operation == .NotEqual { !equal } else { equal }),
+            }
+        );
+    }
+    throw transfer_error(source, span, "this operation is not executable yet");
+}
+
+private const fn unary(
+    program: ProgramView,
+    source: usize,
+    operation: UnaryOperation,
+    result_type: TypeID,
+    value: ObjectID,
+    span: Span,
+    &state: State
+) -> ObjectID throw Transfer {
+    match object_row(state.result.memory, value.index)[0].kind {
+        .Native(_) => throw unavailable_error(
+            source,
+            span,
+            "native operators need a registered execution contract"
+        ),
+        _ => {},
+    }
+    match object_row(state.result.memory, value.index)[0].kind {
+        .Real32(number) => {
+            assert(operation == .Negate, "floating unary operations use arithmetic negation");
+            return store(
+                &state.result.memory,
+                {
+                    value_type: result_type,
+                    kind: .Real32(-number),
+                }
+            );
+        },
+        .Real(number) => {
+            assert(operation == .Negate, "floating unary operations use arithmetic negation");
+            return store(
+                &state.result.memory,
+                {
+                    value_type: result_type,
+                    kind: .Real(-number),
+                }
+            );
+        },
+        _ => {},
+    }
+    if operation == .Not {
+        let result = !truth(state.result.memory, value);
+        return store(
+            &state.result.memory,
+            {
+                value_type: result_type,
+                kind: .Boolean(result)
+            }
+        );
+    }
+    match program.types[result_type.index].kind {
+        .Builtin(kind) => {
+            match simd_layout(kind) {
+                .Present(layout) => {
+                    let result: ValueKind = if kind == layout.vector && layout.element == .F32 {
+                        .Floats(active_floats(-floats(state.result.memory, value), layout.lanes))
+                    } else if kind == layout.vector {
+                        .Bytes(invert_bytes(bytes(state.result.memory, value), layout.lanes))
+                    } else {
+                        .Mask(invert_mask(mask(state.result.memory, value), layout.lanes))
+                    };
+                    return store(
+                        &state.result.memory,
+                        {
+                            value_type: result_type,
+                            kind: &&result
+                        }
+                    );
+                },
+                .Absent => {},
+            }
+        },
+        _ => {},
+    }
+    try {
+        let result = evaluate_unary(
+            operation,
+            integer_type(program, result_type),
+            bits(state.result.memory, value),
+            span
+        )?;
+        return store(
+            &state.result.memory,
+            {
+                value_type: result_type,
+                kind: .Integer(result)
+            }
+        );
+    } catch {
+        CompileError(error) => throw .Error({
+            module: source,
+            error: error
+        }),
+    }
+}
+
+// Operands have already executed in source order with their published use policy.
+// This function performs one operation; it cannot enter another source expression.
+const fn basic_value(
+    program: ProgramView,
+    source: usize,
+    operation: CheckedExpressionKind,
+    value_type: TypeID,
+    span: Span,
+    arguments: Arguments,
+    &state: State
+) -> ObjectID throw Transfer =>
+    match operation {
+        .Text(value) if c_string_type(program.types[value_type.index].kind) =>
+            store(
+                &state.result.memory,
+                {
+                    value_type: value_type,
+                    kind: .Text(value)
+                }
+            ),
+        .Text(value) => {
+            let backing = store(
+                &state.result.memory,
+                {
+                    value_type: value_type,
+                    kind: .Text(value)
+                }
+            );
+            store(
+                &state.result.memory,
+                {
+                    value_type: value_type,
+                    kind: .TextView({
+                        source: backing,
+                        start: 0,
+                        length: value.byte_length(),
+                        ...
+                    }),
+                }
+            )
+        },
+        .Tuple(elements) if elements.is_empty() => unit(program, &state),
+        .Tuple(_) | .Array(_) => {
+            let elements = arguments.objects();
+            store(
+                &state.result.memory,
+                {
+                    value_type: value_type,
+                    kind: .Elements(ChildIDs::listed(&&elements))
+                }
+            )
+        },
+        .Integer(value) => store(
+            &state.result.memory,
+            {
+                value_type: value_type,
+                kind: .Integer(value)
+            }
+        ),
+        .Floating(bits) => {
+            let kind: ValueKind = match program.types[value_type.index].kind {
+                .Builtin(.F32) => .Real32(real32_from_bits(bits as u32)),
+                _ => .Real(real64_from_bits(bits)),
+            };
+            store(
+                &state.result.memory,
+                {
+                    value_type: value_type,
+                    kind: &&kind
+                }
+            )
+        },
+        .Boolean(value) => store(
+            &state.result.memory,
+            {
+                value_type: value_type,
+                kind: .Boolean(value)
+            }
+        ),
+        .Character(value) => store(
+            &state.result.memory,
+            {
+                value_type: value_type,
+                kind: .Character(value)
+            }
+        ),
+        .Unary(operation, _) => unary(
+            program,
+            source,
+            operation,
+            value_type,
+            arguments.at(0),
+            span,
+            &state
+        )?,
+        .Binary(operation, _, _) => binary(
+            program,
+            source,
+            operation,
+            value_type,
+            arguments.at(0),
+            arguments.at(1),
+            span,
+            &state
+        )?,
+        _ => {
+            assert(false, "expected a basic expression");
+        },
+    };
+
+const fn apply(
+    input: Input,
+    id: ValueID,
+    arguments: Arguments,
+    use: OperandUse,
+    &state: State
+) -> ObjectID throw Transfer + ExecutionRequest {
+    let value_type = input.expressions[id.index].value_type;
+    let span = input.expressions[id.index].span;
+    for argument in arguments.held() {
+        selected(input.source, span, state.result.memory, argument)?;
+    }
+    match input.expressions[id.index].kind {
+        .Cast(_, _) => {
+            match input.program.types[value_type.index].kind {
+                .Builtin(.Void) => return unit(input.program, &state),
+                _ => {},
+            }
+            let operand = arguments.at(0);
+            let source_type = object_type(state.result.memory, operand.index);
+            if c_string_type(input.program.types[source_type.index].kind) {
+                match input.program.types[value_type.index].kind {
+                    .Pointer(target, .Read) => {
+                        match (
+                            input.program.types[target.index].kind,
+                            object_row(state.result.memory, operand.index)[0].kind
+                        ) {
+                            (.Builtin(.Void), .Text(contents)) => {
+                                let address = c_string_address(
+                                    input.source,
+                                    span,
+                                    target,
+                                    contents,
+                                    &state
+                                )?;
+                                return store(
+                                    &state.result.memory,
+                                    {
+                                        value_type: value_type,
+                                        kind: .Pointer(.Address(address, .Missing))
+                                    }
+                                );
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            let native = match (
+                input.program.types[source_type.index].kind,
+                input.program.types[value_type.index].kind
+            ) {
+                (.CppNamed(_) | .CppQuery(_), _) | (_, .CppNamed(_) | .CppQuery(_)) => true,
+                _ => false,
+            };
+            if native {
+                if same_type(source_type, value_type) => return arguments.at(0);
+                let target = match input.program.types[value_type.index].kind {
+                    .CppNamed(name) => native_name(name),
+                    _ => String {},
+                };
+                return invoke(
+                    input.program,
+                    {
+                        operation: .Conversion(target),
+                        parameters: [
+                            {
+                                value_type: source_type,
+                                access: .Read
+                            }
+                        ],
+                        result: value_type,
+                        failures: [],
+                        asynchronous: false,
+                        place: use == .Place,
+                    },
+                    arguments,
+                    input.source,
+                    span,
+                    &state
+                )?;
+            }
+        },
+        _ => {},
+    }
+    return match input.expressions[id.index].kind {
+        .Compose(policy, _) => {
+            admit_construction(input.source, span, arguments.length(), state)?;
+            cold_group(.Compose(policy), value_type, arguments.held(), &state)
+        },
+        .Timeout(call) => {
+            admit_construction(input.source, span, 1, state)?;
+            let delay = bits(state.result.memory, arguments.at(1)) as i64;
+            cold_group(
+                .Timeout(delay, call.timeout_failure, call.range_failure),
+                value_type,
+                arguments.held().slice(0, 1),
+                &state
+            )
+        },
+        .Null => store(
+            &state.result.memory,
+            {
+                value_type: value_type,
+                kind: .Pointer(.Null)
+            }
+        ),
+        .AddressOf(_) => {
+            try {
+                let address = take_address(
+                    input.program.types,
+                    &state.result.memory,
+                    arguments.at(0)
+                )?;
+                store(
+                    &state.result.memory,
+                    {
+                        value_type: value_type,
+                        kind: .Pointer(address)
+                    }
+                )
+            } catch {
+                AddressError(error) => throw transfer_error(input.source, span, error.message),
+            }
+        },
+        .Dereference(_) => {
+            try {
+                dereference(
+                    input.program.types,
+                    input.program.records,
+                    state.result.memory,
+                    pointer(state.result.memory, arguments.at(0)),
+                    value_type
+                )?
+            } catch {
+                AddressError(error) => throw transfer_error(input.source, span, error.message),
+            }
+        },
+        .Default => default_value(input.program, value_type, &state, input.source, span)?,
+        .FunctionValue(target) => store(
+            &state.result.memory,
+            {
+                value_type: value_type,
+                kind: .Callable(.Function(target)),
+            }
+        ),
+        .CallableWiden(_) => adapt_callable(
+            input.program.types,
+            &state.result.memory,
+            arguments.held()[0],
+            value_type,
+            .View
+        ),
+        .ClosureView(target, _, stateless) => adapt_callable(
+            input.program.types,
+            &state.result.memory,
+            arguments.held()[0],
+            value_type,
+            .Closure(target, stateless)
+        ),
+        .Text(_)
+            | .Tuple(_)
+            | .Array(_)
+            | .Integer(_)
+            | .Floating(_)
+            | .Boolean(_)
+            | .Character(_)
+            | .Unary(_, _)
+            | .Binary(_, _, _) => basic_value(
+            input.program,
+            input.source,
+            input.expressions[id.index].kind,
+            value_type,
+            span,
+            arguments,
+            &state
+        )?,
+        .Freeze(_) => {
+            let value = arguments.at(0);
+            require_retained_value(input.program, state.result.memory, value, input.source, span)?;
+            try {
+                let frozen = Frozen::freeze(state.result.memory, [value])?;
+                let view = FrozenView::of(frozen);
+                admit_construction(input.source, span, frozen_work(view), state)?;
+                let loaded = load(view, &state.result.memory);
+                check_construction(input.source, span, state)?;
+                loaded[0]
+            } catch {
+                FreezeError(error) => throw transfer_error(input.source, span, error.message),
+            }
+        },
+        .Range(_, _, inclusive) => store(
+            &state.result.memory,
+            {
+                value_type: value_type,
+                kind: .Range(arguments.at(0), arguments.at(1), inclusive),
+            }
+        ),
+        .Take(_) => {
+            transfer_storage(&state.result.memory, arguments.at(0));
+            arguments.at(0)
+        },
+        .Field(_, index) => element(state.result.memory, arguments.at(0), index),
+        .Index(_, position) => {
+            let size = length(state.result.memory, arguments.at(0));
+            let index = match position {
+                .At(_) => sequence_index(
+                    input.program,
+                    state.result.memory,
+                    arguments.at(1),
+                    size,
+                    input.source,
+                    span
+                )?,
+                .First | .Last if size == 0 => throw transfer_error(
+                    input.source,
+                    span,
+                    "sequence index is out of bounds"
+                ),
+                .First => 0usize,
+                .Last => size - 1,
+            };
+            sequence_element(input, arguments.at(0), index, span, &state)?
+        },
+        .VectorLiteral(_) => {
+            let elements = arguments.objects();
+            let count = elements.length();
+            store(
+                &state.result.memory,
+                {
+                    value_type: value_type,
+                    kind: .Vector({
+                        elements: &&elements,
+                        capacity: count
+                    })
+                }
+            )
+        },
+        .Construct(fields) => {
+            let count = match input.program.types[value_type.index].kind {
+                .Record(record) => input.program.records[record].fields.length(),
+                _ => {
+                    assert(false, "checked construction has a record type");
+                },
+            };
+            var elements = Vector<ObjectID>::with_capacity(count);
+            for index in 0..count {
+                var selected = 0usize;
+                while fields[selected].field != index {
+                    selected += 1;
+                }
+                elements.push(arguments.at(selected));
+            }
+            store(
+                &state.result.memory,
+                {
+                    value_type: value_type,
+                    kind: .Elements(ChildIDs::listed(&&elements))
+                }
+            )
+        },
+        .EnumCase(selected, _) => {
+            let elements = arguments.objects();
+            store(
+                &state.result.memory,
+                {
+                    value_type: value_type,
+                    kind: .Enum(selected, ChildIDs::listed(&&elements))
+                }
+            )
+        },
+        .Cpp(_) => match input.program.types[value_type.index].kind {
+            .CppQuery(query) => invoke(
+                input.program,
+                query_request(query, value_type, use == .Place),
+                arguments,
+                input.source,
+                span,
+                &state
+            )?,
+            _ => {
+                assert(false, "a checked C++ expression retains its query");
+            },
+        },
+        .Cast(_, .FloatToInteger) => {
+            let value = arguments.at(0);
+            let number = match object_row(state.result.memory, value.index)[0].kind {
+                .Real32(single) => single as f64,
+                _ => value_real(value_view(state.result.memory.values), value),
+            };
+            let result = truncate_integer(
+                number,
+                integer_type(input.program, value_type),
+                input.source,
+                span
+            )?;
+            store(
+                &state.result.memory,
+                {
+                    value_type: value_type,
+                    kind: .Integer(result)
+                }
+            )
+        },
+        .Cast(_, _) => match input.program.types[value_type.index].kind {
+            .Builtin(.Bool) => {
+                let value = arguments.at(0);
+                if same_type(object_type(state.result.memory, value.index), value_type) {
+                    value
+                } else {
+                    store(
+                        &state.result.memory,
+                        {
+                            value_type: value_type,
+                            kind: .Boolean(bits(state.result.memory, value) != 0)
+                        }
+                    )
+                }
+            },
+            .Builtin(.F32) => {
+                let value = arguments.at(0);
+                let actual = object_type(state.result.memory, value.index);
+                if same_type(actual, value_type) {
+                    value
+                } else {
+                    let info = integer_type(input.program, actual);
+                    let raw = bits(state.result.memory, value);
+                    let number = if info.signed {
+                        (convert(raw, info, integer_info(.I64)) as i64) as f32
+                    } else {
+                        raw as f32
+                    };
+                    store(
+                        &state.result.memory,
+                        {
+                            value_type: value_type,
+                            kind: .Real32(number)
+                        }
+                    )
+                }
+            },
+            .Builtin(.F64) => {
+                let value = arguments.at(0);
+                let info = integer_type(
+                    input.program,
+                    object_type(state.result.memory, value.index)
+                );
+                let number = if info.width != 0 {
+                    let raw = bits(state.result.memory, value);
+                    if info.signed {
+                        (convert(raw, info, integer_info(.I64)) as i64) as f64
+                    } else {
+                        raw as f64
+                    }
+                } else {
+                    match object_row(state.result.memory, value.index)[0].kind {
+                        .Real32(number) => number as f64,
+                        _ => value_real(value_view(state.result.memory.values), value),
+                    }
+                };
+                store(
+                    &state.result.memory,
+                    {
+                        value_type: value_type,
+                        kind: .Real(number),
+                    }
+                )
+            },
+            .Pointer(_, _) => {
+                let address = pointer(state.result.memory, arguments.at(0));
+                store(
+                    &state.result.memory,
+                    {
+                        value_type: value_type,
+                        kind: .Pointer(address)
+                    }
+                )
+            },
+            _ => {
+                let value = arguments.at(0);
+                if same_type(object_type(state.result.memory, value.index), value_type) {
+                    value
+                } else {
+                    let source_bits = match object_row(state.result.memory, value.index)[0].kind {
+                        .Boolean(bit) => if bit { 1u64 } else { 0u64 },
+                        .Character(scalar) => scalar as u32 as u64,
+                        .Integer(bits) => bits,
+                        .Enum(selected, _) => match input.program.types[
+                            object_type(state.result.memory, value.index).index
+                        ].kind {
+                            .Enum(index) => match input.program.enums[index].profile {
+                                .Numeric(profile) => profile.values[selected],
+                                .Payload => {
+                                    assert(false, "payload enums have no integer cast");
+                                },
+                            },
+                            _ => {
+                                assert(false, "enum values retain their enum type");
+                            },
+                        },
+                        _ => {
+                            assert(false, "checked cast requires a scalar");
+                        },
+                    };
+                    let info = match input.program.types[
+                        object_type(state.result.memory, value.index).index
+                    ].kind {
+                        .Builtin(.Bool) => integer_info(.U8),
+                        .Builtin(.Char) => integer_info(.U32),
+                        .Enum(index) => match input.program.enums[index].profile {
+                            .Numeric(profile) => integer_type(input.program, profile.underlying),
+                            .Payload => {
+                                assert(false, "payload enums have no integer cast");
+                            },
+                        },
+                        _ => integer_type(
+                            input.program,
+                            object_type(state.result.memory, value.index)
+                        ),
+                    };
+                    let result = convert(
+                        source_bits,
+                        info,
+                        integer_type(input.program, value_type)
+                    );
+                    store(
+                        &state.result.memory,
+                        {
+                            value_type: value_type,
+                            kind: .Integer(result)
+                        }
+                    )
+                }
+            },
+        },
+        .Intrinsic(operation, _) => intrinsic(
+            input,
+            operation,
+            value_type,
+            arguments,
+            span,
+            &state
+        )?,
+        .Print(_, mode) => {
+            require_effect(&state, .Print, input.source, span)?;
+            for index in 0..arguments.length() {
+                let content = display(input, state, arguments.at(index), span)?;
+                if (state.purpose == .Value || state.ordered_output) {
+                    if index != 0 {
+                        admit_construction(input.source, span, 1, state)?;
+                        account_construction(&state.result.memory, 1);
+                        write_part(&state, mode.stream, " ");
+                    }
+                    let bytes = content.byte_length();
+                    admit_construction(input.source, span, bytes, state)?;
+                    account_construction(&state.result.memory, bytes);
+                    write_part(&state, mode.stream, content);
+                }
+            }
+            if mode.newline && (state.purpose == .Value || state.ordered_output) {
+                admit_construction(input.source, span, 1, state)?;
+                account_construction(&state.result.memory, 1);
+                write_part(&state, mode.stream, "\n");
+            }
+            unit(input.program, &state)
+        },
+        .Format(source) => format(input, source, value_type, arguments, span, &state)?,
+        _ => {
+            assert(false, "source control and calls are handled by the execution machine");
+        },
+    };
+}
+
+const test "Execution: C string erasure admits repeated values within the construction budget" {
+    var state = execution_state(limited_input(16, .Empty), .Static);
+    state.construction_limit = .Limited(4);
+    let span = Span {};
+    let type = TypeID {};
+    try {
+        c_string_address(0, span, type, "é", &state)?;
+        c_string_address(0, span, type, "é", &state)?;
+        c_string_address(0, span, type, "ab", &state)?;
+    } catch {
+        Transfer(_) => fail("the exact byte budget should admit both strings"),
+    }
+
+    try {
+        c_string_address(0, span, type, "x", &state)?;
+        fail("new backing must be admitted before allocating");
+    } catch {
+        Transfer(interrupted) => match interrupted {
+            .Interrupted(details) => check(details.limit == .Construction),
+            _ => fail("the new backing must exceed the construction limit"),
+        },
+    }
+}
+
+private const fn write_part(&state: State, stream: OutputStream, bytes: str) {
+    if state.validation == .Block => state.block_output.write(stream, bytes);
+    else => state.result.output.write(stream, bytes);
+}

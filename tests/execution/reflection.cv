@@ -1,0 +1,1321 @@
+import compilation.analysis using {
+    analyze_product_project,
+    analyze_project,
+    analyze_workspace_project,
+    check_project
+}
+import compilation.report using CompilationFailure;
+import evaluation.execution.model using ExecutionStage;
+import evaluation.native.model using limited_input;
+import lint.project using entry_source;
+import project.model using ModuleError;
+import project.prepare using prepare_sources;
+import semantic.observation.field_names using FieldReview;
+import semantic.observation.values using ConstantReview;
+import semantic.program.analyze using WorkspaceDemand;
+import semantic.program.model using AnalysisError;
+import source.text using { SourceSnapshot, span_bytes }
+import tests.support.analysis using source_diagnostic;
+import tests.support.execution using execute_test;
+import std::utf using starts_with;
+
+private const descriptors = r"""
+    export enum ValueOperation { Default, Equality, Copy }
+    export enum TypeKind { Enum, Struct, Class, Function, Closure, SignedInteger, UnsignedInteger, Float, Bool, Char, Str, String, Chars, Void, Simd, Mask, Pointer, Slice, Array, Tuple, Vector, Range, Operation, Native }
+    export struct CaseInfo { name: str, index: usize, payload_count: usize }
+    export struct FieldInfo<T> { name: str, index: usize, type_name: str }
+    export struct TypeInfo<T> { name: str, kind: TypeKind, cases: [CaseInfo], fields: [FieldInfo<T>] }
+    """;
+
+private const fn inputs(source: str) -> Vector<SourceSnapshot> =>
+    [
+        {
+            path: "src/main.cv",
+            bytes: Vector<u8>::from_slice(source.bytes)
+        },
+        {
+            path: "crafts/carven/std/meta.cv",
+            bytes: Vector<u8>::from_slice(descriptors.bytes)
+        },
+    ];
+
+test "Reflection: struct metadata and typed operations share static and interpreted semantics" {
+    let source = r"""
+        import std::meta using { FieldInfo, TypeInfo, TypeKind, construct as assemble, field as member, meta }
+        struct Config { enabled: bool, count: i32, title: String }
+        struct Box<T> { value: T }
+        struct Empty {}
+        class Hidden { secret: i32 }
+        const fn description_of<T>() -> TypeInfo<T> => meta<T>();
+        const info = meta<Config>();
+        const last = 1usize + 1usize;
+        const fn description() -> TypeInfo<Config> => meta<Config>();
+        const fn members() -> [FieldInfo<Config>] => description().fields;
+        const fn tuple(&calls: i32) -> (bool, i32, String) {
+            calls += 1;
+            return (true, 7, "kept");
+        }
+        const fn bump(&value: i32) { value += 1; }
+        const fn first<T>(&&value: Box<T>) -> T => member(&&value, 0usize);
+        const fn main() {
+            println(info.name, info.kind == TypeKind::Struct, info.cases.length(), info.fields.length());
+            for item in members() { println(item.name, item.index, item.type_name); }
+            var calls = 0;
+            var config = assemble<Config>(tuple(&calls));
+            bump(&member(config, 1usize));
+            println(config.enabled, config.count, calls);
+            let moved = member(&&config, last);
+            println(moved, first<i32>({ value: 9 }));
+            let box = meta<Box<i32>>();
+            println(box.name, box.fields[0].type_name, meta<Empty>().fields.length());
+            assemble<Empty>(());
+            let original = (false, 11, "copy" as String);
+            let copied = assemble<Config>(original);
+            println(original.2, copied.title);
+            let taken = assemble<Config>(&&original);
+            println(taken.count, taken.title);
+            let hidden = description_of<Hidden>();
+            let signature = description_of<fn(str) -> bool>();
+            println(hidden.name, hidden.kind == .Class, hidden.fields.length());
+            println(signature.name, signature.kind == .Function);
+            println(description_of<i32>().kind == .SignedInteger, description_of<[u8; 8]>().kind == .Array);
+        }
+        """;
+    try {
+        let project = prepare_sources(inputs(source), "src/main.cv")?;
+        let analysis = analyze_project(project, limited_input(1000000, .Empty), .Tests)?;
+        check(analysis.output.is_empty());
+        let expected = "Config true 0 3\nenabled 0 bool\ncount 1 i32\ntitle 2 String\ntrue 8 1\nkept 9\nBox i32 0\ncopy copy\n11 copy\nHidden true 0\nfn(str) -> bool true\ntrue true\n";
+        check(execute_test(analysis.program, .Static, 100000)?.output.text(.Standard) == expected);
+        check(
+            execute_test(analysis.program, .Interpreted, 100000)?.output.text(.Standard) == expected
+        );
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Reflection: field count and case selection defer only the selected subject" {
+    let source = r"""
+        import std::meta using { meta, construct }
+        struct Pair { amount: i32, shown: bool }
+        enum Entry { Code(u64) }
+        const fn fields<T>() -> usize => meta<T>().fields.length();
+        const fn name<T>(type: [T; 0]) -> str => meta<T>().name;
+        const fn inspect<T>() -> str {
+            const n = fields<T>();
+            const if n == 2 {
+                let value = construct<T>((42, true));
+                return name(meta<T>(0));
+            }
+            const match meta<T>().kind {
+                .Enum => return name(meta<T>(0, 0)),
+                _ => return "empty",
+            }
+        }
+        const fn main() {
+            println(inspect<Entry>(), inspect<i32>(), inspect<Pair>());
+        }
+        """;
+    try {
+        let project = prepare_sources(inputs(source), "src/main.cv")?;
+        let analysis = analyze_project(project, limited_input(1000000, .Empty), .Tests)?;
+        check(analysis.output.is_empty());
+        check(
+            execute_test(analysis.program, .Static, 100000)?.output.text(
+                .Standard
+            ) == "u64 empty i32\n"
+        );
+        check(
+            execute_test(analysis.program, .Interpreted, 100000)?.output.text(
+                .Standard
+            ) == "u64 empty i32\n"
+        );
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Reflection: static selection preserves unrelated and selected projection errors" {
+    let prefix = "import std::meta using meta; struct Pair { a: i32, b: bool }";
+    let invalid = "type index outside reflected fields";
+    check_contract(
+        prefix,
+        "fn f<T,U>() { const if meta<T>().fields.length() == 2 { let x = meta<U>(0); } }",
+        invalid,
+        "meta<U>(0)"
+    );
+    let bad = "fn f<T>() { const if meta<T>().fields.length() == 2 { let x = meta<T>(2); } }";
+    check_contract(prefix, f"{bad} fn main() {{ f<i32>(); }}", "", "");
+    check_contract(prefix, f"{bad} fn main() {{ f<Pair>(); }}", invalid, "meta<T>(2)");
+}
+
+test "Reflection: construction and Take projection transfer cold operation owners" {
+    let source = r"""
+        import std::meta using { field, construct }
+        import std::async using Operation;
+        struct Work<T> { task: Operation<T>, count: i32 }
+        const async fn task() -> i32 throw () => 42;
+        const fn assemble<T>(&&values: (Operation<T>, i32)) -> Work<T> =>
+            construct<Work<T>>(&&values);
+        const fn take_task<T>(&&work: Work<T>) -> Operation<T> => field(&&work, 0);
+        const async fn main() {
+            let pair = (task(), 7);
+            let work = assemble<i32>(&&pair);
+            let pending = take_task<i32>(&&work);
+            println(await pending);
+        }
+        """;
+    try {
+        let project = prepare_sources(inputs(source), "src/main.cv")?;
+        let analysis = analyze_project(project, limited_input(1000000, .Empty), .Tests)?;
+        check(analysis.output.is_empty());
+        check(execute_test(analysis.program, .Static, 100000)?.output.text(.Standard) == "42\n");
+        check(
+            execute_test(analysis.program, .Interpreted, 100000)?.output.text(.Standard) == "42\n"
+        );
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Reflection: generic metadata binds concrete subjects and preserves frozen views" {
+    let source = r"""
+        import std::meta using { FieldInfo, TypeInfo, construct, field, meta }
+        import std::async using Operation;
+        struct Box<T> { value: T }
+        struct Layer<T> { box: Box<T>, items: [T; 2], pair: (T, bool) }
+        struct Problem {}
+        enum Signal { Off, Value(i32) }
+
+        const fn description<T>() -> TypeInfo<T> => meta<T>();
+        const fn box_description<T>() -> TypeInfo<Box<T>> => meta<Box<T>>();
+        const fn forwarded<U>() -> TypeInfo<Box<U>> => description<Box<U>>();
+        const fn forwarded_again<V>() -> TypeInfo<Box<V>> => forwarded<V>();
+        const fn nested<T>() -> TypeInfo<Layer<T>> => meta<Layer<T>>();
+        const fn members<T>() -> [FieldInfo<T>] => description<T>().fields;
+        const fn spelling<T>() -> str => members<T>()[0].type_name;
+        const fn local_name<T>() -> str {
+            const info = meta<T>();
+            return info.name;
+        }
+        private const async fn pending() -> i32 { throw Problem {}; }
+        const fn operation_name<T>(&&value: T) -> String =>
+            meta<Box<T>>().fields[0].type_name as String;
+        const fn rebuild<T>(&&input: Box<T>) -> Box<T> {
+            let value = field(&&input, 0);
+            let values = (&&value,);
+            return construct<Box<T>>(&&values);
+        }
+
+        const integer_fields = members<Box<i32>>();
+        const string_fields = members<Box<String>>();
+        const bool_name = spelling<Box<bool>>();
+        const forwarded_name = forwarded_again<i32>().fields[0].type_name;
+        const local_box_name = local_name<Box<i32>>();
+        const saved = rebuild<i32>({ value: 42 });
+
+        const fn main() {
+            println(integer_fields[0].type_name, string_fields[0].type_name, bool_name);
+            println(box_description<i32>().name, box_description<bool>().fields[0].type_name);
+            println(forwarded_name, forwarded_again<String>().fields[0].type_name);
+            let earlier = members<Box<i32>>();
+            let later = members<Box<bool>>();
+            let larger = members<Layer<String>>();
+            println(earlier[0].name, earlier[0].type_name, later[0].type_name, spelling<Box<String>>());
+            println(larger.length(), larger[0].type_name, larger[1].type_name, larger[2].type_name);
+            let concrete = nested<i32>();
+            for item in concrete.fields { println(item.name, item.index, item.type_name); }
+            let signal = description<Signal>();
+            println(signal.name, signal.fields.length(), signal.cases.length(), signal.cases[1].name);
+            println(local_box_name, local_name<Signal>());
+            println(spelling<Box<Operation<i32>>>(), spelling<Box<Operation<i32, throw ()>>>());
+            println(spelling<Box<Operation<i16, throw ()>>>(), spelling<Box<Operation<i16>>>());
+            println(spelling<Box<Operation<i32, throw Problem>>>());
+            println(operation_name(pending()));
+            let text = rebuild<String>({ value: "kept" });
+            println(saved.value, field(&&text, 0));
+        }
+        """;
+    try {
+        let project = prepare_sources(inputs(source), "src/main.cv")?;
+        let analysis = analyze_project(project, limited_input(1000000, .Empty), .Tests)?;
+        check(analysis.output.is_empty());
+        let expected = "i32 String bool\nBox bool\ni32 String\nvalue i32 bool String\n3 Box<String> [String; 2] (String, bool)\nbox 0 Box<i32>\nitems 1 [i32; 2]\npair 2 (i32, bool)\nSignal 0 2 Value\nBox Signal\nOperation<i32> Operation<i32>\nOperation<i16> Operation<i16>\nOperation<i32, throw Problem>\nOperation<i32, throw Problem>\n42 kept\n";
+        check(execute_test(analysis.program, .Static, 100000)?.output.text(.Standard) == expected);
+        check(
+            execute_test(analysis.program, .Interpreted, 100000)?.output.text(.Standard) == expected
+        );
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Reflection: metadata iteration selects heterogeneous field types and preserves places" {
+    let source = r"""
+        import std::meta using { field as member, meta as describe }
+
+        struct Row { enabled: bool, count: i32 }
+        struct Empty {}
+
+        const fn number<T>(value: T) -> i32 {
+            const if value is bool => return if value { 1 } else { 0 };
+            else => return value;
+        }
+        const fn change<T>(&value: T) {
+            const if value is bool { value = !value; }
+            else { value += 1; }
+        }
+        const fn report<T>(value: T) {
+            const for field in describe<T>().fields {
+                const i = field.index;
+                println(field.name, number(member(value, i)));
+            }
+        }
+        const fn change_record<T>(&value: T) {
+            const for field in describe<T>().fields {
+                change(&member(value, field));
+            }
+        }
+        const fn first<T>(&&value: T) -> i32 {
+            const for field in describe<T>().fields {
+                const { print(field.index); }
+                return number(member(&&value, field));
+            }
+            return -1;
+        }
+        const fn second<T>(value: T) -> i32 {
+            const for field in describe<T>().fields {
+                const chosen = field;
+                let selected = number(member(value, chosen));
+                const if field.index == 0 => continue;
+                return selected;
+            }
+            return -1;
+        }
+        const fn main() {
+            var row = Row { enabled: true, count: 42 };
+            report(row);
+            change_record(&row);
+            report(row);
+            report(Empty {});
+            report((true, 7));
+            println(second(row));
+            println(first(&&row));
+        }
+        """;
+    try {
+        let project = prepare_sources(inputs(source), "src/main.cv")?;
+        let analysis = analyze_project(project, limited_input(1000000, .Empty), .Tests)?;
+        check(analysis.output.text(.Standard) == "0");
+        let expected = "enabled 1\ncount 42\nenabled 0\ncount 43\n0 1\n1 7\n43\n0\n";
+        check(execute_test(analysis.program, .Static, 100000)?.output.text(.Standard) == expected);
+        check(
+            execute_test(analysis.program, .Interpreted, 100000)?.output.text(.Standard) == expected
+        );
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Reflection: payload tokens follow the instantiated case, including tuple payloads" {
+    let source = r"""
+        import std::meta using {construct,meta}
+        enum Packet<T> { End, Pair(T,bool), Single((T,bool)) }
+        const fn make<T>() -> T {
+            const if T is i32 => return 42;
+            else if T is bool => return true;
+            else if T is (i32,bool) => return (7,false);
+            else { assert(false); }
+        }
+        const fn load<T>(const i:usize) -> Packet<T> =>
+            construct<Packet<T>>(i,(make(),make()));
+        const fn main() {
+            let pair = load<i32>(1);
+            let single = construct<Packet<i32>>(2,(make(),));
+            let proof: [(i32,bool);0] = meta<Packet<i32>>(2,0);
+            const slot = 0usize;
+            let payload = make<meta<Packet<i32>>(2,slot)>();
+            assert(payload == (7,false));
+            println(pair == Packet<i32>::Pair(42,true),single == Packet<i32>::Single((7,false)));
+        }
+        """;
+    try {
+        let project = prepare_sources(inputs(source), "src/main.cv")?;
+        let analysis = analyze_project(project, limited_input(1000000, .Empty), .Tests)?;
+        const for stage in [ExecutionStage::Static, .Interpreted] {
+            check(
+                execute_test(analysis.program, stage, 100000)?.output.text(
+                    .Standard
+                ) == "true true\n"
+            );
+        }
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Reflection: static operands restore the destination through propagation" {
+    let source = r"""
+        import std::meta using construct;
+        enum E { N(i32) }
+        enum Bad { Invalid }
+        private const fn copy<T>(ns: [i32]) -> [i32] => ns;
+        private const fn ok<T>(flag: bool) -> bool => flag;
+        private const fn identity(n: i32) -> i32 => n;
+        private const fn sum<T>(x: T, const ns: [i32], const flag: bool, const f: fn(i32) -> i32) -> i32 {
+            const enabled = ok<T>(flag);
+            var total = 0;
+            const match ok<T>(enabled) {
+                true => { const for n in copy<T>(ns) { total += f(n); } },
+                false => {},
+            }
+            return total;
+        }
+        private const fn read<T>(n: i32) -> T throw Bad {
+            if n < 0 => throw .Invalid;
+            const if T is i32 => return n;
+            else { assert(false); }
+        }
+        private const fn load(const i: usize, n: i32) -> E {
+            return try { construct<E>(i, ((read(n))?,)) }
+                catch { Bad(_) => E::N(0), };
+        }
+        const ns = [1, 2];
+        const fn main() {
+            println(sum(1,ns,true,identity),sum(false,ns,false,identity),load(0,42) == E::N(42),load(0,-1) == E::N(0));
+        }
+        """;
+    try {
+        let project = prepare_sources(inputs(source), "src/main.cv")?;
+        let analysis = analyze_project(project, limited_input(1000000, .Empty), .Tests)?;
+        const for stage in [ExecutionStage::Static, .Interpreted] {
+            check(
+                execute_test(analysis.program, stage, 100000)?.output.text(
+                    .Standard
+                ) == "3 0 true true\n"
+            );
+        }
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Reflection: a local descriptor waits for the enclosing type arguments" {
+    let source = r"""
+        import std::meta using { field, meta }
+        struct Box<T> { value: T }
+        struct Config { first: i32, second: bool }
+        const fn select<T>(&&box: Box<T>) -> T {
+            const info = meta<Box<T>>();
+            return field(&&box, info.fields[0].index);
+        }
+        const fn width<T>() -> usize => meta<T>().fields.length();
+        const fn make<T>() -> [i32; width<T>()] => {};
+        const fn retain<T>(&&values: [T; 2]) -> [T; width<T>()] => &&values;
+        const fn length<T>(items: [i32; meta<T>().fields.length()]) -> usize => items.length();
+        const fn count<T>() -> usize {
+            const info = meta<T>();
+            let local: [i32; info.fields.length()] = {};
+            assert(local.length() == width<T>() + 0usize);
+            assert(local.length() == make<T>().length());
+            return length<T>({});
+        }
+        const fn main() {
+            let rows = retain<Config>([Config { 10, true }, Config { 20, false }]);
+            assert(rows[1].first == 20);
+            println(select<i32>({ value: 7 }), count<Config>(), count<Box<bool>>());
+        }
+        """;
+    try {
+        let project = prepare_sources(inputs(source), "src/main.cv")?;
+        let analysis = analyze_project(project, limited_input(1000000, .Empty), .Tests)?;
+        const for stage in [ExecutionStage::Static, .Interpreted] {
+            check(
+                execute_test(analysis.program, stage, 100000)?.output.text(.Standard) == "7 2 1\n"
+            );
+        }
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Reflection: generic queries preserve nominal and static index constraints" {
+    for (source, diagnostic_prefix) in [
+        (
+            "import std::meta using construct; enum E { N(i32,i32) } enum Bad { Broken } struct Other {} fn bad() -> i32 throw Bad { throw .Broken; } fn load(const i:usize) -> E throw Other => construct<E>(i,(1,bad()?,)); fn main() throw Other { load(0)?; }",
+            "function body propagates failures outside its throw contract"
+        ),
+        (
+            "import std::meta using construct; enum E { N(i32,i32) } enum Bad { Broken } struct Other {} fn bad() -> i32 throw Bad { throw .Broken; } fn load(const i:usize) -> E throw Other => construct<E>(i,(1,bad()?,)); fn main() {}",
+            "function body propagates failures outside its throw contract"
+        ),
+        (
+            "const fn ok<T>(b: bool) -> bool => b; fn missing<T>(v:T,const b:bool) -> i32 { const x = ok<T>(b); }",
+            "function can complete without returning its declared value"
+        ),
+        (
+            "const fn make<T>() -> T { assert(false); } fn f<T>(x:T) { const if T is bool { let y=make(); } }",
+            "generic arguments need explicit types"
+        ),
+        (
+            "import std::meta using meta; enum E { End } fn main() { meta<E>(0,0); }",
+            "payload index outside"
+        ),
+        (
+            "import std::meta using meta; enum E { A(i32) } fn f(i:usize) { meta<E>(0,i); }",
+            "type dependency requires a static value"
+        ),
+        (
+            "import std::meta using meta; enum E { A(i32) } fn f(const i:usize) { meta<E>(i,missing()); }",
+            "unknown function name 'missing'"
+        ),
+        (
+            "import std::meta using meta; enum E { A(i32) } fn main() { meta<E>(1,0); }",
+            "enum case index is outside"
+        ),
+        (
+            "import std::meta using construct; enum E { A(i32) } fn wrap(const i: usize) -> E => construct<E>(i, (missing(),)); fn main() {}",
+            "unknown function name 'missing'"
+        ),
+        (
+            "import std::meta using construct; enum E: i16 { A = -1, B = 17 } fn main() { construct<E>(17, ()); }",
+            "enum case index is outside"
+        ),
+        (
+            "import std::meta using construct; enum E { A } fn make(i: usize) -> E => construct<E>(i, ());",
+            "type dependency requires a static value"
+        ),
+        (
+            "import std::meta using field; struct Box<T> { value: T } fn first<T>(value: T) -> i32 => field(value, 0); fn main() { first<Box<i32>>({ value: 7 }); }",
+            "typed reflection requires"
+        ),
+        (
+            "import std::meta using construct; struct Box<T> { value: T } fn make<T>() -> T => construct<T>((7,)); fn main() { make<Box<i32>>(); }",
+            "typed reflection requires"
+        ),
+        (
+            "import std::meta using field; struct Config { first: i32, second: i32 } fn main() { let config = Config { first: 7, second: 9 }; let index = 0usize; field(config, index); }",
+            "a static initializer cannot capture"
+        ),
+        (
+            "import std::meta using field; struct Config { first: i32, second: i32 } fn selected(value: Config, index: usize) -> i32 => field(value, index); fn main() { selected({ first: 7, second: 9 }, 0usize); }",
+            "type dependency requires a static value, but 'index' is a runtime parameter"
+        ),
+        (
+            "import std::meta using { TypeInfo, field, meta as describe }\nstruct S { value: i32 } private const fn meta<T>() -> TypeInfo<T> => describe<T>(); fn main() { let value = S {}; for member in meta<S>().fields { field(value, member.index); } }",
+            "a static initializer cannot capture"
+        ),
+        (
+            "import std::meta using { field, meta } struct S { first: bool, second: i32 } fn main() { let value = S {}; const for member in meta<S>().fields { let selected: bool = field(value, member.index); } }",
+            "expected 'bool', found 'i32'"
+        ),
+        (
+            "import std::meta using { field, meta } struct S { first: bool, second: i32 } fn main() { let value = S {}; const for member in meta<S>().fields { let selected: bool = field(value, member); } }",
+            "expected 'bool', found 'i32'"
+        ),
+    ] {
+        try {
+            check_project(
+                prepare_sources(inputs(source), "src/main.cv")?,
+                limited_input(1000000, .Empty)
+            )?;
+            fail(f"invalid reflection source was accepted: {source}");
+        } catch {
+            ModuleError(error) => fail(error.message),
+            CompilationFailure(failure) => {
+                let diagnostic = source_diagnostic(failure);
+                check(diagnostic.path == "src/main.cv");
+                check(starts_with(diagnostic.message, diagnostic_prefix));
+            },
+        }
+    }
+}
+
+test "Reflection: type selection and ownership cannot bypass ordinary field rules" {
+    for source in [
+        "import std::meta using field; struct S { x: i32 } fn main() { let s = S {}; let i = 0usize; field(s, i); }",
+        "import std::meta using field; struct S { x: i32 } fn main() { field(S {}, 1); }",
+        "import std::meta using field; struct S { x: i32 } fn main() { field(S {}, -1); }",
+        "import std::meta using field; struct S { x: i32 } fn main() { field(S {}, true); }",
+        "import std::meta using field; struct S { x: String } fn main() { let s = S {}; &&field(s, 0); }",
+        "import std::meta using field; struct S { x: String } fn main() { let s = S {}; field(&&s, 0); println(s.x); }",
+        "import std::meta using field; struct S { x: i32 } fn change(&x: i32) { x = 1; } fn main() { let s = S {}; change(&field(s, 0)); }",
+        "import std::meta using field; struct S { x: i32 } fn select(value: S, const index: usize) -> i32 => field(value, index); fn main() { select(S {}, 1usize); }",
+        "import std::meta using construct; struct S { x: i32 } fn main() { construct<S>(()); }",
+        "import std::meta using construct; struct S { x: i32 } fn main() { construct<S>((true,)); }",
+        "import std::meta using construct; class S { x: i32 } fn main() { construct<S>((1,)); }",
+    ] {
+        try {
+            check_project(
+                prepare_sources(inputs(source), "src/main.cv")?,
+                limited_input(1000000, .Empty)
+            )?;
+            fail(f"invalid reflection source was accepted: {source}");
+        } catch {
+            ModuleError(error) => fail(error.message),
+            CompilationFailure(failure) => check(source_diagnostic(failure).path == "src/main.cv"),
+        }
+    }
+}
+
+test "Reflection: a descriptor must describe the selected owner's actual field" {
+    let prefix = r"""
+        import std::meta using { FieldInfo, field, meta }
+        struct S { value: i32 }
+        struct Other { value: i32 }
+        fn main() { let v = S { 1 }; println(field(v,
+        """;
+    for (selector, reason) in [
+        ("meta<Other>().fields[0]", "expected 'FieldInfo<S>', found 'FieldInfo<Other>'"),
+        ("FieldInfo<S>{\"wrong\",0usize,\"i32\"}", "FieldInfo name conflicts with field 0"),
+        ("FieldInfo<S>{\"value\",0usize,\"bool\"}", "FieldInfo type_name conflicts with field 0"),
+        ("FieldInfo<S>{\"value\",3usize,\"i32\"}", "FieldInfo index is outside the owner's fields"),
+    ] {
+        let source = f"{prefix}{selector})); }}";
+        try {
+            check_project(
+                prepare_sources(inputs(source), "src/main.cv")?,
+                limited_input(1000000, .Empty)
+            )?;
+            fail(f"invalid selector was accepted: {selector}");
+        } catch {
+            ModuleError(error) => fail(error.message),
+            CompilationFailure(failure) => {
+                let diagnostic = source_diagnostic(failure);
+                check(diagnostic.path == "src/main.cv");
+                check(starts_with(diagnostic.message, reason));
+            },
+        }
+    }
+}
+
+test "Reflection: deferred field iterations bind ordinary names before specialization" {
+    let prefix = r"""
+        import std::meta using { field, meta }
+        struct Empty {}
+        """;
+    let body = r"""
+        fn classify<T>(value: T) -> i32 => 1;
+        fn encode<T>(value: T) {
+            const for member in meta<T>().fields {
+                let selected = classify(field(value, member));
+                if true { let keep = selected; println(keep); }
+                println(selected);
+            }
+        }
+        fn main() { encode(Empty {}); }
+        """;
+    let native = r"""
+        fn main() {
+            let value = Empty {};
+            const for member in meta<Empty>().fields {
+                field(value, member.index);
+                native_call();
+            }
+        }
+        """;
+    for (imports, source) in [("", body), ("import \"opaque.hpp\" using evidence::*;\n", native)] {
+        let valid = f"{imports}{prefix}{source}";
+        try {
+            check_project(
+                prepare_sources(inputs(valid), "src/main.cv")?,
+                limited_input(1000000, .Empty)
+            )?;
+        } catch {
+            ModuleError(error) => fail(error.message),
+            CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        }
+    }
+
+    for (source, message) in [
+        (
+            "fn main() { let value = Empty {}; const for member in meta<Empty>().fields { field(value, member.index); missing; } }",
+            "unknown value name 'missing'"
+        ),
+        (
+            "fn encode<T>(value: T) { const for member in meta<T>().fields { field(value, member.index); if true { let missing = 1; } missing(); } } fn main() {}",
+            "unknown function name 'missing'"
+        ),
+        (
+            "fn main() { let value = Empty {}; const for member in meta<Empty>().fields { field(value, member.index); const { print(missing); } } }",
+            "unknown value name 'missing'"
+        ),
+        (
+            "fn main() { let value = Empty {}; const for member in meta<Empty>().fields { field(value, member.index); let extent: [u8; missing] = {}; } }",
+            "unknown value name 'missing'"
+        ),
+    ] {
+        let input = f"{prefix} {source}";
+        try {
+            check_project(
+                prepare_sources(inputs(input), "src/main.cv")?,
+                limited_input(1000000, .Empty)
+            )?;
+            fail(f"unbound name was accepted: {source}");
+        } catch {
+            ModuleError(error) => fail(error.message),
+            CompilationFailure(failure) => {
+                let diagnostic = source_diagnostic(failure);
+                check(diagnostic.path == "src/main.cv");
+                check(diagnostic.message == message);
+            },
+        }
+    }
+}
+
+test "Reflection: open type checks follow the first visited field through aliases" {
+    let prefix = r"""
+        import std::meta using meta;
+        const fn valid<T>() -> bool {
+            const if T is f64 => return false;
+            else {
+                const match meta<T>().kind {
+                    .Tuple => {
+                        const info = meta<T>();
+                        const fields = info.fields;
+                        const for item in fields {
+                            const i = item.index;
+                            if i == 0 { continue; }
+                            if !valid<meta<T>(i + 0usize)>() => return false;
+                            break;
+                        }
+                        return true;
+                    },
+                    _ => return true,
+                }
+            }
+        }
+        const fn accepts<T>() -> bool => valid<T>();
+        struct Box<T: accepts> { value: T }
+        """;
+    for (items, accepted) in [("(U, f64)", false), ("(f64, U)", true), ("(U, i32, f64)", true),] {
+        let source = f"{prefix} fn inspect<U>(item: Box<{items}>) {{}} fn main() {{}}";
+        try {
+            check_project(
+                prepare_sources(inputs(source), "src/main.cv")?,
+                limited_input(1000000, .Empty)
+            )?;
+            check(accepted);
+        } catch {
+            ModuleError(error) => fail(error.message),
+            CompilationFailure(failure) => {
+                let diagnostic = source_diagnostic(failure);
+                if accepted => fail(diagnostic.message);
+                check(diagnostic.message == "type argument does not satisfy accepts");
+            },
+        }
+    }
+}
+
+private const fn recursive_predicate(visit: str) -> String {
+    let head = r"""
+        import std::meta using meta;
+        const fn inspect<T>() -> bool {
+            const if T is i32 => return true;
+            else {
+                const match meta<T>().kind {
+                    .Array => return allowed<meta<T>(0)>(),
+                    .Tuple => {
+                        const for part in meta<T>().fields {
+        """;
+    let tail = r"""
+                        }
+                        return true;
+                    },
+                    _ => return false,
+                }
+            }
+        }
+        const fn allowed<T>() -> bool => inspect<T>();
+        const fn identity(flag: bool) -> bool => flag;
+        struct Slot<K: allowed> { value: K }
+        """;
+    return f"{head} {visit} {tail}";
+}
+
+private fn check_contract(prefix: str, body: str, reason: str, site: str) {
+    let source = f"{prefix} {body}";
+    try {
+        check_project(
+            prepare_sources(inputs(source), "src/main.cv")?,
+            limited_input(1000000, .Empty)
+        )?;
+        check(reason == "", f"expected {reason} in {source}");
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(failure) => {
+            let error = source_diagnostic(failure);
+            check(error.path == "src/main.cv");
+            check(error.message == reason, f"{error.message} in {source}");
+            match error.location {
+                .Source(span, _) => {
+                    check(span.start as usize >= prefix.byte_length());
+                    if !site.is_empty() {
+                        let actual = str::from_utf8_unchecked(span_bytes(source.bytes, span));
+                        check(actual == site, f"expected '{site}', found '{actual}' in {source}");
+                    }
+                },
+                .Path => fail("expected a diagnostic on the dependent use"),
+            }
+        },
+    }
+}
+
+private fn check_premise(prefix: str, body: str, reason: str) {
+    check_contract(prefix, body, reason, "");
+}
+
+test "Reflection: recursive predicates wait for the first unknown input" {
+    let prefix = recursive_predicate("if !allowed<meta<T>(part.index)>() => return false;");
+    let invalid = "type argument does not satisfy allowed";
+    for (items, result) in [
+        ("([T; 3], (T, f64))", invalid),
+        ("([T; 3], (T, i32))", ""),
+        ("[(T, f64); 0]", invalid),
+    ] {
+        let use = f"fn use<T: allowed>(x:T) {{ let keys: Vector<Slot<{items}>> = []; }}";
+        check_premise(prefix, f"{use} fn main() {{}}", "");
+        check_premise(prefix, f"{use} fn main() {{ use(1); }}", result);
+    }
+    check_premise(prefix, "fn use<T>(x: Slot<(f64, T)>) {} fn main() {}", invalid);
+}
+
+test "Reflection: equivalent recursive calls resume with the actual type" {
+    let p = "allowed<meta<T>(part.index)>()";
+    for visit in [
+        f"if !{p} => return false;",
+        f"let ok = {p}; if !ok => return false;",
+        f"let bad = !{p}; if bad => return false;",
+        f"if {p} == false => return false;",
+        f"if {p} => continue; return false;",
+        f"if !identity({p}) => return false;",
+        f"if !({p} && true) => return false;",
+        f"if !({p} || false) => return false;",
+    ] {
+        let prefix = recursive_predicate(visit);
+        let use = "fn use<U>(x:U) { let keys: Vector<Slot<(U, i32)>> = []; }";
+        check_premise(prefix, f"{use} fn main() {{}}", "");
+        check_premise(prefix, f"{use} fn main() {{ use(1); }}", "");
+        check_premise(
+            prefix,
+            f"{use} fn main() {{ use(1.5); }}",
+            "type argument does not satisfy allowed"
+        );
+    }
+}
+
+test "Reflection: only the final predicate result determines admission" {
+    let usage = "fn use<U>(x:U) { let keys: Vector<Slot<(U, i32)>> = []; }";
+    let p = "allowed<meta<T>(part.index)>()";
+    for (visit, result) in [
+        (f"return true || {p};", ""),
+        (f"return {p} || true;", ""),
+        (f"{p};", ""),
+        (f"return !{p};", ""),
+        (f"return !!{p};", "type argument does not satisfy allowed"),
+    ] {
+        let prefix = recursive_predicate(visit);
+        check_premise(prefix, f"{usage} fn main() {{}}", "");
+        check_premise(prefix, f"{usage} fn main() {{ use(1.5); }}", result);
+    }
+    check_premise(
+        recursive_predicate(f"return false && {p};"),
+        f"{usage} fn main() {{}}",
+        "type argument does not satisfy allowed"
+    );
+}
+
+test "Reflection: ordinary recursion waits for the actual input even with a predicate bound" {
+    let prefix = recursive_predicate("if !inspect<meta<T>(part.index)>() => return false;");
+    let usage = "fn use<U: allowed>(x: U) { let keys: Vector<Slot<(U, f64)>> = []; }";
+    check_premise(prefix, f"{usage} fn main() {{}}", "");
+    check_premise(
+        prefix,
+        f"{usage} fn main() {{ use(1); }}",
+        "type argument does not satisfy allowed"
+    );
+}
+
+test "Reflection: known local values and lazy assertion messages preserve the first failure" {
+    let usage = "fn use<U>(v: Slot<(U, i32)>) {} fn main() {}";
+    let progress = "if !allowed<meta<T>(part.index)>() => return false;";
+    let known = r"""
+        let pair = (1, 2);
+        let buffer: [i32; 2] = [1, 2];
+        let label = "key";
+        """;
+    check_premise(recursive_predicate(f"{known} assert(true, label); {progress}"), usage, "");
+    check_premise(
+        recursive_predicate(f"{known} assert(false, label); {progress}"),
+        usage,
+        "type condition failed: false"
+    );
+
+}
+
+test "Reflection: only a failed assertion requests its message and checks its effects" {
+    let usage = r"""
+        const fn label() -> str { println("effect"); return "key"; }
+        fn use<U>(v: Slot<(U, i32)>) {}
+        fn main() {}
+        """;
+    for (condition, reason) in [("true", ""), ("false", "signature predicate cannot print"),] {
+        let visit = f"assert({condition}, label()); if !allowed<meta<T>(part.index)>() => return false;";
+        check_premise(recursive_predicate(visit), usage, reason);
+    }
+}
+
+test "Reflection: an excluded copy points to its static condition and cannot be fixed automatically" {
+    let prefix = "import std::meta using supports as can; fn read<T>(x:T) {}";
+    for (body, count) in [
+        ("const if can<T>(.Copy) {} else { let c = a; }", 1usize),
+        ("const if !can<T>(.Copy) { let c = a; }", 1usize),
+        ("const if !can<T>(.Copy) { let c = (a, b); }", 1usize),
+        ("const if can<T>(.Copy) && can<U>(.Copy) {} else { let c = a; }", 0usize),
+        ("const if !can<T>(.Copy) { read(a); let c = b; }", 0usize),
+        ("const if can<T>(.Copy) { let c = a; }", 0usize),
+        ("const if !can<T>(.Default) { let c = a; }", 0usize),
+        ("const if !can<T>(.Copy) { const if false { let c = a; } }", 0usize),
+    ] {
+        let source = f"{prefix} fn probe<T,U>(a:T,b:U) {{ {body} }} fn main() {{}}";
+        try {
+            let project = prepare_sources(inputs(source), "src/main.cv")?;
+            var review = ConstantReview {
+                work: 4096,
+                ...
+            };
+            for demand in [
+                WorkspaceDemand::Lint(entry_source(project)),
+                WorkspaceDemand::Editor(addressof(&review))
+            ] {
+                let result = analyze_workspace_project(
+                    project,
+                    limited_input(1000000, .Empty),
+                    .Production,
+                    "src/main.cv",
+                    demand,
+                    {}
+                )?;
+                var seen = 0usize;
+                for finding in result.0.warnings {
+                    if finding.warning.code != .ExcludedCopy => continue;
+                    seen += 1;
+                    check(finding.edits.is_empty());
+                    check(
+                        str::from_utf8_unchecked(
+                            span_bytes(source.bytes, finding.warning.span)
+                        ) == "a"
+                    );
+                    let condition = str::from_utf8_unchecked(
+                        span_bytes(source.bytes, finding.condition)
+                    );
+                    check(condition == "can<T>(.Copy)" || condition == "!can<T>(.Copy)");
+                }
+                check(seen == count, body);
+            }
+        } catch {
+            ModuleError(error) => fail(error.message),
+            CompilationFailure(_) => fail(body),
+        }
+    }
+}
+
+test "Reflection: selected generic operations check their own operands" {
+    let prefix = r"""
+        import std::async using Operation;
+        import std::meta using supports;
+        struct Row { n:i32 }
+        """;
+    let copy = "this value cannot be copied";
+    let default_error = "this type does not have a supported default value";
+    let compare = "comparison operands are incompatible";
+    let op = "Operation<i32>";
+    for (body, skip, first, second, reason, site) in [
+        ("const if supports<T>(.Copy) { let c = b; }", op, "i32", op, copy, "b"),
+        ("const if supports<T>(.Equality) { let c = a; }", "Row", "", "", "", ""),
+        ("const if supports<T>(.Copy) {} else { let c = a; }", "i32", op, "i32", copy, "a"),
+        (
+            "const if supports<T>(.Copy) { let c: T = {}; }",
+            op,
+            "fn(i32) -> i32",
+            "i32",
+            default_error,
+            "{}"
+        ),
+        ("const if supports<T>(.Default) { let c: U = {}; }", op, "i32", op, default_error, "{}"),
+        ("const if supports<T>(.Copy) { let c = a == a; }", op, "Row", "i32", compare, "a == a"),
+    ] {
+        let probe = f"fn probe<T,U>(a:T,b:U) {{ {body} }}";
+        check_premise(prefix, f"{probe} fn main() {{}}", "");
+        check_premise(
+            prefix,
+            f"{probe} fn skip(a:{skip}, b:{skip}) {{probe(a,b);}} fn main() {{probe(1,2);}}",
+            ""
+        );
+        if !reason.is_empty() {
+            check_contract(
+                prefix,
+                f"{probe} fn client(a:{first}, b:{second}) {{probe(a,b);}} fn main() {{}}",
+                reason,
+                site
+            );
+        }
+    }
+    for body in ["let c = a;", "if false { let c = a; }"] {
+        let probe = f"fn probe<T>(a:T) {{ {body} }}";
+        check_premise(prefix, f"{probe} fn main() {{probe(1);}}", "");
+        check_contract(
+            prefix,
+            f"{probe} fn client(a:{op}) {{probe(a);}} fn main() {{}}",
+            copy,
+            "a"
+        );
+    }
+    check_contract(
+        prefix,
+        "fn probe<T>(a:Operation<i32>) { const if false { let c = a; } } fn main() {}",
+        copy,
+        "a"
+    );
+    check_contract(
+        prefix,
+        "fn probe<T>() -> T => {}; fn main() { let x=probe<Operation<i32>>(); }",
+        default_error,
+        "{}"
+    );
+}
+
+test "Reflection: explicit signature conditions precede dependent operation checks" {
+    let prefix = r"""
+        import std::meta using supports;
+        struct Row { n:i32 }
+        const fn comparable<T>() -> bool => supports<T>(.Equality);
+        """;
+    for use in [
+        "fn main() { println(equal(Row{1})); }",
+        "const result = equal(Row{1}); fn main() { println(result); }",
+        "const fn relay<U>(x:U) -> bool => equal(x); const result = relay(Row{1}); fn main() {}",
+    ] {
+        check_premise(
+            prefix,
+            f"const fn equal<T:comparable>(x:T) -> bool => x == x; {use}",
+            "type argument does not satisfy comparable"
+        );
+        check_contract(
+            prefix,
+            f"const fn equal<T>(x:T) -> bool => x == x; {use}",
+            "comparison operands are incompatible",
+            "x == x"
+        );
+    }
+    let simd = "import std::simd using { u8x16, mask16 }";
+    let client = "fn client(x:u8x16) { let result = equal(x); } fn main() {}";
+    check_premise(simd, f"fn equal<T>(x:T) -> mask16 => x == x; {client}", "");
+    check_contract(
+        simd,
+        f"fn equal<T>(x:T) -> bool => x == x; {client}",
+        "expected 'bool', found 'mask16'",
+        "x == x"
+    );
+}
+
+test "Reflection: predicates can reject a known member of an open type" {
+    let prefix = r"""
+        import std::meta using supports;
+        import std::async using Operation;
+        struct Bad { x: i32 }
+        """;
+    for (operation, argument) in [
+        ("Copy", "(U, Operation<i32>)"),
+        ("Default", "(Operation<i32>, U)"),
+        ("Equality", "(U, Bad)"),
+        ("Equality", "Vector<U>"),
+    ] {
+        for (body, rejected) in [
+            (f"return supports<T>(.{operation});", true),
+            (f"let ok = supports<T>(.{operation}); return ok;", true),
+            (f"return !supports<T>(.{operation});", false),
+            (f"return true || supports<T>(.{operation});", false),
+        ] {
+            let rule = f"{prefix} const fn allowed<T>() -> bool {{ {body} }}";
+            let source = f"{rule} struct Slot<T: allowed> {{ x:T }} fn unused<U>(x:Slot<{argument}>) {{}} fn main() {{}}";
+            try {
+                check_project(
+                    prepare_sources(inputs(source), "src/main.cv")?,
+                    limited_input(1000000, .Empty)
+                )?;
+                check(!rejected, source);
+            } catch {
+                ModuleError(error) => fail(error.message),
+                CompilationFailure(failure) => {
+                    let diagnostic = source_diagnostic(failure);
+                    check(rejected, source);
+                    check(diagnostic.path == "src/main.cv");
+                    check(
+                        diagnostic.message == "type argument does not satisfy allowed",
+                        diagnostic.message
+                    );
+                },
+            }
+        }
+    }
+}
+
+private const fn copy_inputs(source: str, member: str) -> Vector<SourceSnapshot> {
+    var files = inputs(source);
+    let record = f"import std::async using Operation; struct Box<T> {{ item:T, member:{member} }}";
+    files.push({
+        path: "src/data.cv",
+        bytes: Vector<u8>::from_slice(record.bytes)
+    });
+    return files;
+}
+
+test "Reflection: archived copy evidence follows the fields of an open application" {
+    let source = r"""
+        import .data using Box;
+        import std::meta using supports;
+        const fn allowed<T>() -> bool => supports<T>(.Copy);
+        struct Slot<T: allowed> { value:T }
+        fn unused<U>(item: Slot<Box<U>>) {}
+        fn one(x:Box<i32>) -> Box<i32> => x;
+        fn two(x:Box<i32>) -> Box<i32> => x;
+        fn main() {}
+        """;
+    try {
+        let seed = analyze_product_project(
+            prepare_sources(copy_inputs(source, "i32"), "src/main.cv")?,
+            limited_input(1000000, .Empty),
+            .Production,
+            {}
+        )?;
+        let warm = analyze_product_project(
+            prepare_sources(copy_inputs(source, "i32"), "src/main.cv")?,
+            limited_input(1000000, .Empty),
+            .Production,
+            seed.definitions
+        )?;
+        check(warm.work.reused > 0);
+        try {
+            let _ = analyze_product_project(
+                prepare_sources(copy_inputs(source, "Operation<i32>"), "src/main.cv")?,
+                limited_input(1000000, .Empty),
+                .Production,
+                warm.definitions
+            )?;
+            fail("changed field must invalidate the signature");
+        } catch {
+            CompilationFailure(failure) => {
+                let issue = source_diagnostic(failure);
+                check(issue.path == "src/main.cv");
+                check(issue.message == "type argument does not satisfy allowed", issue.message);
+            },
+        }
+        let restored = analyze_product_project(
+            prepare_sources(copy_inputs(source, "i32"), "src/main.cv")?,
+            limited_input(1000000, .Empty),
+            .Production,
+            warm.definitions
+        )?;
+        check(restored.work.reused > 0);
+    } catch {
+        ModuleError(issue) => fail(issue.message),
+        CompilationFailure(_) => fail("the original application is valid"),
+    }
+}
+
+test "Reflection: matching a returned operation query preserves the frozen result" {
+    let source = r"""
+        import std::meta using supports;
+        struct Row { id:i32 }
+        const fn comparable<T>() -> bool => supports<T>(.Equality);
+        const fn direct<T>() -> bool {
+            const match comparable<T>() { true => return true, false => return false, }
+        }
+        const fn forwarded<T>() -> bool {
+            const flag = comparable<T>();
+            const match flag { true => return true, false => return false, }
+        }
+        const { assert(direct<i32>() && !direct<Row>() && forwarded<i32>()); }
+        const fn main(){println(direct<i32>(),direct<i32>(),forwarded<Row>());}
+        """;
+    try {
+        let project = prepare_sources(inputs(source), "src/main.cv")?;
+        let analysis = analyze_project(project, limited_input(1000000, .Empty), .Tests)?;
+        check(analysis.output.is_empty());
+        const for stage in [ExecutionStage::Static, ExecutionStage::Interpreted] {
+            let result = execute_test(analysis.program, stage, 100000)?;
+            check(result.output.text(.Standard) == "true true false\n");
+        }
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Reflection: field review includes static selectors and record patterns" {
+    let prefix = "import std::meta using meta; struct Player { ";
+    for (body, risk) in [
+        ("const if meta<Player>().fields[0].name == \"health\" { println(1); }", true),
+        ("const match meta<Player>().fields[0].name { \"health\" => println(1), _ => {} }", true),
+        (
+            "const for m in meta<Player>().fields { const if m.name == \"health\" { println(1); } }",
+            true
+        ),
+        ("match meta<Player>().fields[0] { {name, ...} => println(name) }", true),
+        ("match meta<Player>().fields[0] { {index, ...} => println(index) }", false),
+        ("const if meta<Other>().fields[0].name == \"health\" { println(1); }", false),
+        ("println(\"health\");", false),
+    ] {
+        let source = f"{prefix}health:i32 }} struct Other {{health:i32}} fn main() {{ {body} }}";
+        try {
+            let project = prepare_sources(inputs(source), "src/main.cv")?;
+            var review = FieldReview {
+                path: "src/main.cv",
+                offset: prefix.byte_length(),
+                ...
+            };
+            analyze_workspace_project(
+                project,
+                limited_input(1000000, .Empty),
+                .Production,
+                "src/main.cv",
+                .Field(100000, addressof(&review)),
+                {}
+            )?;
+            check(review.found && !review.limited && !review.native, body);
+            check((review.uncertain || !review.reads.is_empty()) == risk, body);
+        } catch {
+            ModuleError(error) => fail(error.message),
+            CompilationFailure(_) => fail(body),
+        }
+    }
+}
+
+test "Reflection: value iteration distinguishes open sources from empty sources" {
+    let prefix = "import std::meta using meta;";
+    for (item, reason, site) in [
+        ("missing(1)", "unknown function name 'missing'", "missing"),
+        ("m.no_such_member", "unknown record field 'no_such_member'", "no_such_member"),
+        ("[0; 1 - 2]", "array extent cannot be negative", "1 - 2"),
+    ] {
+        check_contract(
+            prefix,
+            f"fn probe<T>() {{ let v = const for m in meta<T>().fields => {item}; }}",
+            reason,
+            site
+        );
+    }
+    check_contract(
+        prefix,
+        "fn probe<T>() { const if false { let v = const for m in meta<T>().cases => missing(1); } }",
+        "unknown function name 'missing'",
+        "missing"
+    );
+    check_premise(
+        prefix,
+        "fn probe<T>() { let a: [usize; 1] = const for m in meta<(T, i32)>().fields => m.index; }",
+        "array literal length differs from its expected extent"
+    );
+    let source = r"""
+        import std::meta using meta;
+        enum E { A, B }
+        const fn width<T>() -> usize => meta<T>().cases.length();
+        const fn fail_source() -> [usize; 2] { assert(false); }
+        const fn probe<T>() {
+            const if false { let skipped = const for i in fail_source() => i; }
+            let ids: [usize; 2] = const for m in meta<T>().cases => m.index;
+            let range = const for i in 0usize..width<T>() => i;
+            let fields: () = const for m in meta<i32>().fields => m.index;
+            println(ids[0], ids[1], range.0, range.1);
+        }
+        const fn main() { probe<E>(); }
+        """;
+    try {
+        let project = prepare_sources(inputs(source), "src/main.cv")?;
+        let analysis = analyze_project(project, limited_input(1000000, .Empty), .Tests)?;
+        check(analysis.output.is_empty());
+        check(
+            execute_test(analysis.program, .Static, 100000)?.output.text(.Standard) == "0 1 0 1\n"
+        );
+        check(
+            execute_test(analysis.program, .Interpreted, 100000)?.output.text(
+                .Standard
+            ) == "0 1 0 1\n"
+        );
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Reflection: open rows check ordinary members before requesting the descriptor" {
+    let prefix = r"""
+        import std::meta using { FieldInfo, meta, field }
+        struct Box<T> { enabled: bool, value: T }
+        const fn identity<T>(m: FieldInfo<T>) -> FieldInfo<T> => m;
+        """;
+    let fields = "meta<Box<T>>().fields";
+    for selector in ["identity(m).index", "meta<Box<T>>().fields[m.index]"] {
+        let projection = f"field(x, {selector})";
+        check_contract(
+            prefix,
+            f"fn show<T>(x: Box<T>) {{ const for m in {fields} {{ let bad: i32 = {projection}; }} }}",
+            "expected 'i32', found 'bool'",
+            projection
+        );
+    }
+    check_contract(
+        prefix,
+        f"fn show<T>() {{ let values = const for m in {fields} => m.abc; }}",
+        "unknown record field 'abc'",
+        "abc"
+    );
+    for member in ["m.name", "m.type_name"] {
+        check_contract(
+            prefix,
+            f"fn show<T>() {{ const for m in {fields} {{ let bad: i32 = {member}; }} }}",
+            "expected 'i32', found 'str'",
+            member
+        );
+    }
+}
+
+test "Reflection: each iteration resumes with its own selected element type" {
+    check_premise(
+        "",
+        r"""
+        const fn probe() {
+            let a = const for i in [1, 3, 1] => const match i { 1 => false, n => n + 2, };
+            let b = const for i in 0..2 => const for j in 0..2 =>
+                const if i == j { i } else { true };
+            let empty = const for i in 0..0 => const if i == 0 { i } else { true };
+            let unit: () = empty;
+            assert(!a.0 && a.1 == 5 && !a.2);
+            assert(b.0.0 == 0 && b.0.1 && b.1.0 && b.1.1 == 1);
+        }
+        const { probe(); }
+        fn main() { probe(); }
+        """,
+        ""
+    );
+}

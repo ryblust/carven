@@ -1,0 +1,1483 @@
+import compilation.analysis using { analyze_project, check_source, source_project }
+import compilation.execution using test_project;
+import compilation.report using CompilationFailure;
+import evaluation.execution.entry using execute;
+import evaluation.native.model using { ExecutionInput, limited_input }
+import output.capture using CapturedOutput;
+import project.model using ModuleError;
+import project.prepare using prepare_sources;
+import semantic.program.model using { AnalysisError, AnalysisFailure }
+import source.text using span_bytes;
+import tests.support.analysis using {
+    check_test_source,
+    expect_program_rejection,
+    expect_rejection,
+    expect_type_mismatch,
+    expect_source_error,
+    source_diagnostic
+}
+import tests.support.execution using { execute_test, interpret }
+import std::utf using ends_with;
+
+private const fn test_source(
+    bytes: [u8],
+    input: ExecutionInput
+) -> CapturedOutput throw CompilationFailure => test_project(source_project(bytes)?, input)?.0;
+
+test "Staging: script statements share static selection and execute in source order" {
+    let source = r"""
+        const count = 2;
+        var total = 0;
+        const if count > 0 { total += 1; }
+        const for index in 0..count { total += index; }
+        const match count { 2 => { println(total); }, _ => { println(0); }, }
+        println(total + 1);
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(10000, .Empty))?;
+        check(output.text(.Standard) == "2\n3\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Staging: static parameter instances preserve call effects and residual runtime calls" {
+    let source = r"""
+        const fn observed(value: i32) -> i32 { println(value); return value; }
+        const fn offset(value: i32, const amount: i32) -> i32 {
+            const saved = observed(amount);
+            return value + saved;
+        }
+        const first: i32 = offset(observed(10), observed(2));
+        const second: i32 = offset(observed(20), observed(1 + 1));
+        fn main() { println(first); println(second); println(offset(30, observed(2))); }
+        """;
+    try {
+        let analysis = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        check(analysis.output.text(.Standard) == "10\n2\n2\n20\n2\n2\n");
+        let result = execute(analysis.program, [], limited_input(10000, .Empty))?;
+        check(result.output.text(.Standard) == "12\n22\n32\n");
+    } catch {
+        CompilationFailure(_) => fail("static instance effects must complete"),
+        AnalysisFailure(_) => fail("residual runtime calls must complete"),
+    }
+    expect_program_rejection(
+        "fn offset(value: i32, const amount: i32) -> i32 => value + amount; fn choose(value: i32) -> i32 => offset(40, value); fn main() {}"
+    );
+}
+
+test "Staging: frozen generic expressions retain their selected region and lexical inputs" {
+    let source = r"""
+        fn read(const n: i32) -> i32 => n;
+        fn answer<T>() -> i32 {
+            const seed = 40;
+            const a: i32 = const if true { seed } else { 0 };
+            const for _ in [1] {}
+            const b = const if false { 0 } else { 1u8 as i32 };
+            return a + b + read(const match true { true => 1, false => 0 });
+        }
+        fn main() { println(answer<i32>()); }
+        """;
+    try {
+        check(interpret(source.bytes, [], limited_input(10000, .Empty))?.text(.Standard) == "42\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Staging: module and local constants share typed execution, inferred failures and frozen snapshots" {
+    let source = r"""
+        struct Trouble {}
+        struct Empty { values: [i32] }
+        private const fn attempt(fail: bool) -> i32 {
+            if fail { throw Trouble {}; }
+            return 41;
+        }
+        const next = answer + 1;
+        const answer = try { attempt(false)? } catch { Trouble(_) => 0 };
+        const empty = Empty {};
+        const fn local(value: i32) -> i32 {
+            const bias = 2;
+            const snapshot = if true {
+                const initial: Vector<i32> = [7, 11];
+                const saved: [i32] = initial;
+                var items = initial;
+                items[0] = 99;
+                assert(items[0] == 99);
+                saved[0]
+            } else { 0 };
+            return value + bias + snapshot;
+        }
+        fn main() { println(next); println(local(1)); println(empty.values.slice(0, 0).length()); }
+        """;
+    try {
+        check(
+            interpret(source.bytes, [], limited_input(10000, .Empty))?.text(
+                .Standard
+            ) == "42\n10\n0\n"
+        );
+    } catch {
+        CompilationFailure(_) => fail("typed static roots must complete"),
+    }
+}
+
+test "Staging: typed static values specialize CLI descriptions by contents" {
+    const source = r"""
+    enum Option { Help, Output }
+    enum Form { Flag, Value(str) }
+    struct Spec { name: str, form: Form, options: [Option] }
+    const options: [Option] = [.Help, .Output];
+    const fn argument(value: Spec) -> Spec { print("a"); return value; }
+    const fn body_note() -> i32 { print("b"); return 0; }
+    const fn byte_note() -> i32 { print("c"); return 0; }
+    fn size(const value: Spec) -> usize {
+        const note = body_note();
+        return value.name.byte_length() + value.options.length() + match value.form {
+            .Flag => 0usize,
+            .Value(text) => text.byte_length(),
+        };
+    }
+    fn byte_count(const value: [u8]) -> usize {
+        const note = byte_note();
+        return value.length();
+    }
+    fn main() {
+        println(size(argument(Spec {
+            name: "é\0", form: .Value("x"), options: options.slice(1, 2)
+        })));
+        println(size(argument(Spec {
+            options: [.Output], form: .Value("x"), name: "é\0"
+        })));
+        println(size(argument(Spec {
+            name: "é\0", form: .Value("xy"), options: [.Output]
+        })));
+        println(byte_count("a\0é".bytes));
+        println(byte_count([97u8, 0u8, 195u8, 169u8]));
+        println(byte_count([]));
+        println(byte_count("".bytes));
+    }
+    """;
+    try {
+        let captured = interpret(source.bytes, [], limited_input(100000, .Empty))?;
+        let output = captured.text(.Standard);
+        var arguments = 0;
+        var bodies = 0;
+        var byte_bodies = 0;
+        for byte in output.bytes {
+            if byte == 97 {
+                arguments += 1;
+            }
+            if byte == 98 {
+                bodies += 1;
+            }
+            if byte == 99 {
+                byte_bodies += 1;
+            }
+        }
+        check(arguments == 3 && bodies == 2 && byte_bodies == 2);
+        let expected = "5\n5\n6\n4\n4\n0\n0\n";
+        check(output.byte_length() == 7 + expected.byte_length());
+        check(ends_with(output, expected));
+    } catch {
+        CompilationFailure(_) => fail("typed static descriptions must specialize and execute"),
+    }
+    expect_program_rejection("fn use(const value: String) {} fn main() {}");
+    expect_program_rejection("fn use(const value: Vector<i32>) {} fn main() {}");
+    expect_program_rejection(
+        "struct Spec { name: str } fn use(const value: Spec) { value.name = \"changed\"; } fn main() {}"
+    );
+    expect_program_rejection(
+        "fn use(const values: [i32]) { var copy = values; copy[0] = 1; } fn main() {}"
+    );
+}
+
+test "Staging: test-only roots preserve lazy messages and execute static effects once" {
+    let source = r"""
+        fn ordinary() {}
+        fn runtime_message() -> str { print("ordinary message"); return ""; }
+        const fn message() -> str { print("message"); return ""; }
+        const test {
+            check(true, runtime_message());
+            require(true, message());
+            assert(true, message());
+            if false { ordinary(); }
+            print("s");
+        }
+        test {
+            check(true, message());
+            print("r");
+        }
+        """;
+    try {
+        check(test_source(source.bytes, limited_input(10000, .Empty))?.text(.Standard) == "sr");
+        check(
+            check_test_source(
+                r"""
+            const fn check(value: i32) -> i32 => value + 1;
+            const test { assert(check(41) == 42); }
+            """.bytes,
+                limited_input(1000000, .Empty)
+            )?.is_empty()
+        );
+    } catch {
+        CompilationFailure(_) => fail("test-only roots and shadowed report names must execute"),
+    }
+    expect_type_mismatch("test { let value: bool = ", "1", "; }");
+    for invalid in ["test \"same\" {} const test \"same\" {}", "test \"main\" {}",] {
+        expect_rejection(invalid);
+    }
+}
+
+test "Staging: static control selection preserves input effects and Read payloads" {
+    let source = r"""
+        struct Payload { number: i32 }
+        enum Selected { Empty, Data(Payload) }
+        const fn mark(label: str, value: i32) -> i32 { print(label); return value; }
+        const fn subject() -> Selected { print("s"); return .Data({ number: 4 }); }
+        const fn accepted(value: Payload) -> bool { print("g"); return value.number == 4; }
+        const fn sequence() -> [i32; 3] { print("f"); return [1, 2, 3]; }
+
+        const fn main() {
+            var chosen = 0;
+            const if mark("i", 1) == 1 {
+                const value = mark("a", 7);
+                chosen = value;
+            } else {
+                const value = mark("unselected-if", 9);
+                chosen = value;
+            }
+            let matched = const match subject() {
+                .Data(value) if accepted(value) => {
+                    const offset = mark("m", 2);
+                    value.number + offset
+                },
+                .Data(_) => {
+                    const unused = mark("unselected-match", 0);
+                    unused
+                },
+                .Empty => 0,
+            };
+            println(chosen, matched);
+            const for value in sequence() { println(value); }
+        }
+        """;
+    try {
+        let analysis = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        check(analysis.output.text(.Standard) == "iasgmf");
+        let program = (&&analysis).program;
+        let expected = "7 6\n1\n2\n3\n";
+        check(execute_test(program, .Static, 30000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 30000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Staging: static iterations preserve nested constants and loop transfer boundaries" {
+    let source = r"""
+        const fn nested() -> i32 {
+            var sum = 0;
+            const for outer in 0..3 {
+                const base = outer * 10;
+                const for inner in 0..3 {
+                    const value = base + inner;
+                    if inner == 1 => continue;
+                    sum += value;
+                }
+            }
+            return sum;
+        }
+
+        const fn stop_at(limit: i32) -> i32 {
+            var sum = 0;
+            const for value in 0..5 {
+                if value == 1 => continue;
+                if value == limit => break;
+                sum += value;
+            }
+            return sum;
+        }
+
+        const fn return_from_loop() -> i32 {
+            const for value in [0, 3, 4] {
+                if value > 0 => return value;
+            }
+            return 0;
+        }
+
+        const fn mixed_loops() -> i32 {
+            var count = 0;
+            const for _ in 0..2 {
+                var cursor = 0;
+                while cursor < 3 {
+                    cursor += 1;
+                    if cursor == 2 => continue;
+                    count += 1;
+                    if cursor == 3 => break;
+                }
+            }
+            var round = 0;
+            while round < 2 {
+                round += 1;
+                const for value in 0..3 {
+                    if value == 1 => continue;
+                    count += 1;
+                    if value == 2 => break;
+                }
+            }
+            return count;
+        }
+
+        const saved = nested();
+        const fn main() {
+            println(saved, nested(), stop_at(3), stop_at(9), return_from_loop(), mixed_loops());
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let expected = "66 66 2 9 3 8\n";
+        check(execute_test(program, .Static, 100000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 100000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Staging: static type tests check the selected generic branch with its applied types" {
+    let source = r"""
+        const fn identity<T>(&&value: T) -> T => value;
+
+        const fn classify<T>(value: T) -> i32 {
+            const if value is bool {
+                let source = value;
+                let answer: T = identity<T>(&&source);
+                return if answer { 1 } else { 0 };
+            } else if value is i32 {
+                return value + 20;
+            } else {
+                return -1;
+            }
+        }
+
+        const fn forward<T>(value: T) -> i32 => classify<T>(value);
+        const number = forward(22);
+        const fn main() { println(number, forward(true), forward(false), forward("other")); }
+        """;
+    try {
+        let analysis = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        let program = (&&analysis).program;
+        let expected = "42 1 0 -1\n";
+        check(execute_test(program, .Static, 100000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 100000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Staging: static type tests retain ordinary checks and diagnose invalid subjects" {
+    for (source, message) in [
+        (
+            "fn dispatch(value: i32) { if value is i32 {} } fn main() {}",
+            "a type test requires 'const if'"
+        ),
+        (
+            "fn dispatch(value: i32) { const if (value + 1) is i32 {} } fn main() {}",
+            "a static type test requires a named local, type parameter or function"
+        ),
+        (
+            "fn dispatch<T>(value: T) { const if value is bool {} const if false { let wrong: bool = 1; } } fn main() {}",
+            "expected 'bool', found 'i32'"
+        ),
+        (
+            "fn dispatch<T>(value: T) { const if value is bool { let wrong: i32 = value; } } fn main() { dispatch(true); }",
+            "expected 'i32', found 'bool'"
+        ),
+    ] {
+        try {
+            check_source(source.bytes, limited_input(1000000, .Empty))?;
+            fail("invalid static type test suite was accepted");
+        } catch {
+            CompilationFailure(failure) => check(source_diagnostic(failure).message == message),
+        }
+    }
+}
+
+test "Staging: reflected category selection checks the applied arm" {
+    let descriptor = r"""
+        export enum TypeKind { Enum, Struct, SignedInteger, Other }
+        export struct CaseInfo { name: str, index: usize, payload_count: usize }
+        export struct FieldInfo<T> { name: str, index: usize, type_name: str }
+        export struct TypeInfo<T> { name: str, kind: TypeKind, cases: [CaseInfo], fields: [FieldInfo<T>] }
+        """;
+    let source = r"""
+        import std::meta using { active_case, field, meta as describe }
+
+        enum Signal { Ready }
+        struct Box { message: str }
+
+        const fn classify<T>(value: T) -> str {
+            let selected = const match describe<T>().kind {
+                .Enum => active_case(value).name,
+                .Struct => field(value, 0),
+                .SignedInteger | .Other => "scalar",
+            };
+            return selected;
+        }
+
+        const label = classify(Signal::Ready);
+        const fn main() { println(label, classify(Box { message: "record" }), classify(7)); }
+        """;
+    try {
+        let project = prepare_sources(
+            [
+                {
+                    path: "src/main.cv",
+                    bytes: Vector<u8>::from_slice(source.bytes)
+                },
+                {
+                    path: "crafts/carven/std/meta.cv",
+                    bytes: Vector<u8>::from_slice(descriptor.bytes)
+                },
+            ],
+            "src/main.cv"
+        )?;
+        let analysis = analyze_project(project, limited_input(1000000, .Empty), .Tests)?;
+        let program = (&&analysis).program;
+        let expected = "Ready record scalar\n";
+        check(execute_test(program, .Static, 100000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 100000)?.output.text(.Standard) == expected);
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+
+    let lookalike = r"""
+        enum Category { Selected, Other }
+        struct Description { kind: Category }
+        const fn meta<T>() -> Description => { kind: .Selected };
+        fn main() {
+            const match meta<i32>().kind {
+                .Selected => {},
+                .Other => { let wrong: bool = 7; },
+            }
+        }
+        """;
+    try {
+        check_source(lookalike.bytes, limited_input(1000000, .Empty))?;
+        fail("an ordinary static match skipped an invalid arm");
+    } catch {
+        CompilationFailure(failure) => check(
+            source_diagnostic(failure).message == "expected 'bool', found 'i32'"
+        ),
+    }
+}
+
+test "Staging: each local uses the result of its own static selection" {
+    let source = r"""
+        enum Size { Small(usize), Large }
+        const fn length(const size: Size) -> usize {
+            let bytes = const match size {
+                .Small(n) if n == 2 => [0u8; n],
+                _ => [0u8; 4],
+            };
+            return bytes.length();
+        }
+        const large = length(Size::Large);
+        fn main() {
+            println(length(Size::Small(2)), large, length(Size::Small(3)));
+            const for i in 0..2 {
+                let item = const if i == 0 {
+                    let nested = const match i { 0 => 6, _ => false, };
+                    nested + 1
+                } else { true };
+                let value = const if i == 0 { item + 1 } else { !item };
+                println(value);
+            }
+        }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(100000, .Empty))?;
+        check(output.text(.Standard) == "2 4 4\n8\nfalse\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+    for invalid in [
+        "fn main() { let x = const if true { false } else { 1 }; println(x + 1); }",
+        "fn main() { let x = const match true { true => 1, _ => bad(), }; }",
+        "fn main() { const for i in 0..0 { let x = const if i == 0 { 1 } else { false }; let bad: bool = 1; } }",
+        "const { var b = true; for i in 0..2 { let x = if b { 1 } else { false }; b = !b; } } fn main() {}",
+        "const { var b = true; const if b { print(1); } } fn main() {}",
+        "const { var n = 2; const for i in 0..n { print(i); } } fn main() {}",
+    ] {
+        expect_program_rejection(invalid);
+    }
+}
+
+test "Staging: static control keeps definition checks and its original failure boundary" {
+    for invalid in [
+        "fn main() { let value: i32 = const if true { 1 } else { false }; }",
+        "fn main() { let value: i32 = const match true { true => 1, false => false, }; }",
+        "fn main() { const if false { let invalid: bool = 1; } else {} }",
+        "fn main() { const for _ in 0..0 { let invalid: bool = 1; } }",
+        "fn unused(values: [i32]) { const for _ in values {} } fn main() {}",
+        "enum Data { Value(i32) } fn main() { const match Data::Value(1) { .Value(value) => { value = 2; }, } }",
+    ] {
+        expect_program_rejection(invalid);
+    }
+    for failing_header in [
+        "enum Fault { Missing } const fn source() -> [i32; 0] throw Fault { throw Fault::Missing; } fn main() { try { const for _ in source()? {} } catch { Fault(_) => {}, } }",
+        "enum Fault { Missing } const fn source() -> [i32; 0] throw Fault { throw Fault::Missing; } const fn guarded() -> bool { try { const for _ in source()? {} return false; } catch { Fault(_) => return true, } } const answer = guarded(); fn main() {}",
+    ] {
+        try {
+            check_source(failing_header.bytes, limited_input(1000000, .Empty))?;
+            fail("a static input failure cannot enter its surrounding runtime catch");
+        } catch {
+            CompilationFailure(failure) => {
+                assert(
+                    failure.output.is_empty(),
+                    "this test helper expects no completed output before failure"
+                );
+                assert(failure.issues.length() == 1, "this test helper expects one source issue");
+                let span = match failure.issues[0] {
+                    .Source(error) => match error.location {
+                        .Source(span, _) => span,
+                        .Path => fail("the static header error must retain its source span"),
+                    },
+                    .Interrupted(_, _) | .Unavailable(_, _) | .Diagnostic(_) => fail(
+                        "a source-error test stopped before its diagnosis"
+                    ),
+                    .Report(_) => fail("a source-error test produced an execution report"),
+                };
+                check(
+                    str::from_utf8_unchecked(span_bytes(failing_header.bytes, span))
+                    == "throw Fault::Missing;"
+                );
+            },
+        }
+    }
+    let nested_failure = r"""
+        enum Fault { Missing }
+        const fn choose(label: str) -> bool { print(label); return true; }
+        const fn source() -> [i32; 0] throw Fault {
+            print("failure");
+            throw Fault::Missing;
+        }
+        fn main() {
+            const if choose("outer") {
+                const if choose("inner") {
+                    const for _ in source()? {}
+                }
+            }
+        }
+        """;
+    try {
+        check_source(nested_failure.bytes, limited_input(1000000, .Empty))?;
+        fail("a nested static input failure must leave preparation");
+    } catch {
+        CompilationFailure(failure) => {
+            check(failure.output.text(.Standard) == "outerinnerfailure");
+            require(failure.issues.length() == 1);
+            match failure.issues[0] {
+                .Source(error) => match error.location {
+                    .Source(span, _) => check(
+                        str::from_utf8_unchecked(span_bytes(nested_failure.bytes, span))
+                        == "throw Fault::Missing;"
+                    ),
+                    .Path => fail("a nested static failure retains its source location"),
+                },
+                .Interrupted(_, _) | .Unavailable(_, _) | .Diagnostic(_) | .Report(_) => fail(
+                    "a nested static input failure retains its source error"
+                ),
+            }
+        },
+    }
+
+    let recovered = r"""
+        enum Fault { Missing }
+        const fn source() -> [i32; 0] throw Fault { throw .Missing; }
+        const fn ordinary() -> bool {
+            try {
+                for _ in source()? {}
+                return false;
+            } catch {
+                Fault(_) => return true,
+            }
+        }
+        const fn observed() -> i32 { print("after"); return 7; }
+        const fn caught_nested() -> i32 {
+            try {
+                throw Fault::Missing;
+            } catch {
+                Fault(_) => {
+                    try { rethrow; } catch { Fault(_) => {}, }
+                    const value = observed();
+                    return value;
+                },
+            }
+        }
+        const recovered = ordinary();
+        const test "ordinary iteration keeps failure recovery during static execution" {
+            var caught = false;
+            try {
+                for _ in source()? {}
+            } catch {
+                Fault(_) => { caught = true; },
+            }
+            check(caught && recovered && caught_nested() == 7);
+            print("caught");
+        }
+        const fn main() { println(caught_nested()); }
+        """;
+    try {
+        let analysis = analyze_project(
+            source_project(recovered.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        check(analysis.output.text(.Standard) == "aftercaught");
+        let program = (&&analysis).program;
+        check(execute_test(program, .Static, 20000)?.output.text(.Standard) == "7\n");
+        check(execute_test(program, .Interpreted, 20000)?.output.text(.Standard) == "7\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Staging: known signature predicates apply without forwarding" {
+    let source = r"""
+        const fn accepts<T>() -> bool => true;
+        struct Box<T: accepts> { value: T }
+        struct Wrapper<T> { const {assert(accepts<T>());} item:Box<T> }
+        fn inspect<T>(x:Box<T>) {}
+        fn forward<T>(&&value: T) -> Box<T> => { value: &&value };
+        fn equal<T:accepts>(a:T, b:T) -> bool => a == b;
+        fn main() { println(equal(forward(7).value, 7)); }
+        """;
+    try {
+        check_source(source.bytes, limited_input(100000, .Empty))?;
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+    let never = "const fn no<T>() -> bool => false; struct S<T:no> {x:T}";
+    for use in [
+        "fn unused(x:S<i32>) {}",
+        "fn unused<T>(x:S<T>) {}",
+        "fn unused<T>(x:S<(T,i32)>) {}"
+    ] {
+        expect_source_error(f"{never} {use} fn main() {{}}", "type argument does not satisfy no");
+    }
+    for invalid in ["const fn bad<T>() -> i32 => 1;", "fn bad<T>() -> bool => true;"] {
+        expect_source_error(
+            f"{invalid} struct S<T:bad> {{x:T}} fn main() {{}}",
+            "predicate requires a synchronous const fn<T>() -> bool"
+        );
+    }
+    expect_source_error(
+        "const fn noisy<T>() -> bool {println(1);return true;} struct S<T:noisy>{} fn f(x:S<i32>){} fn main(){}",
+        "signature predicate cannot print"
+    );
+    expect_source_error(
+        "const fn yes<T>() -> bool => true; struct Row {x:i32} fn equal<T:yes>(a:T, b:T)->bool => a == b; fn main(){println(equal(Row{1},Row{2}));}",
+        "comparison operands are incompatible"
+    );
+}
+
+test "Staging: preparing a helper early cannot authorize its effects in a predicate" {
+    for setup in ["", "const first = loud();"] {
+        expect_source_error(
+            f"""
+            const fn loud() -> bool {{ const {{ println(42); }} return true; }}
+            {setup}
+            const fn valid<T>() -> bool => loud();
+            struct Box<T:valid> {{ x:T }}
+            fn main() {{ let x = Box<i32> {{x:1}}; }}
+            """,
+            "signature predicate cannot print"
+        );
+    }
+}
+
+test "Staging: type blocks execute once per instance, without granting a predicate" {
+    let source = r"""
+        const fn valid<T>() -> bool => true;
+        class Pair<K:valid,V> {
+            const { assert(valid<K>()); println("first"); }
+            const { for n in 0..2 { println(n); } }
+            key: K, value: V
+        }
+        fn uses(a: Pair<i32,u32>, b: Pair<i32,u32>, c: Pair<i32,bool>) {}
+        fn main() { println(42); }
+        """;
+    try {
+        let analysis = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        check(analysis.output.text(.Standard) == "first\n0\n1\nfirst\n0\n1\n");
+        let result = execute(analysis.program, [], limited_input(10000, .Empty))?;
+        check(result.output.text(.Standard) == "42\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisFailure(_) => fail("type validation must finish before runtime"),
+    }
+    expect_program_rejection(
+        "struct S<T>{const {assert(false);} x:T} fn unused(x:S<i32>){} fn main(){}"
+    );
+}
+
+test "Staging: discarded static alternatives require valid types without publishing their output" {
+    for (start, end) in [
+        ("const if false {", "}"),
+        ("const if x is f64 {", "}"),
+        ("const match true { true => {}, _ => {", "}, }"),
+        ("const for i in 0usize..0 {", "}"),
+        ("const for i in 0usize..2 { break;", "}"),
+        ("const for i in 0usize..2 { continue;", "}"),
+        ("const for i in 0usize..2 { const if i == 0 { break; }", "}"),
+    ] {
+        let source = f"""
+            struct A<T> {{ const {{ const {{ println(1); }} }} value:T }}
+            struct B<T> {{ const {{ println(2); }} value:T }}
+            struct C<T> {{ const {{ const {{ println(3); }} }} value:T }}
+            struct D<T> {{ const {{ println(4); }} value:T }}
+            const {{ const if false {{ let never:C<u8> = {{value:1}}; }} }}
+            fn probe<T>(x:T) {{
+                {start} let skipped:A<u8> = {{value:1}}; {end}
+                let first:B<u8> = {{value:2}};
+                const if true {{ const second:A<u8> = {{value:1}}; }}
+                const for i in 0usize..2 {{ let selected:D<u8> = {{value:1}}; }}
+            }}
+            fn main() {{probe(1);}}
+            """;
+        try {
+            let analysis = analyze_project(
+                source_project(source.bytes)?,
+                limited_input(1000000, .Empty),
+                .Tests
+            )?;
+            check(analysis.output.text(.Standard) == "2\n1\n4\n");
+        } catch {
+            CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+            AnalysisFailure(_) => fail("discarded output must not displace a selected use"),
+        }
+        expect_program_rejection(
+            f"struct A<T>{{const {{assert(false);}} v:T}} fn f<T>(x:T){{{start} let a:A<u8> = {{v:1}}; {end}}} fn main(){{f(1);}}"
+        );
+    }
+}
+
+private const constrained_type = r"""
+    import std::meta using meta;
+    const fn valid_key<T>() -> bool {
+        const if T is i32 => return true;
+        else => return false;
+    }
+    class Keyed<T: valid_key> {
+        count: usize,
+        const fn new() -> Keyed<T> => { count: 0 };
+    }
+    """;
+
+test "Staging: static selection checks only independent facts before substitution" {
+    for expression in [
+        "const if x is i32 { 1 } else { false }",
+        "const match meta<i32>().kind { .SignedInteger => 1, _ => false, }",
+    ] {
+        expect_program_rejection(
+            f"import std::meta using meta; fn pick(x:i32)->i32 {{return {expression};}} fn main(){{pick(1);}}"
+        );
+    }
+    for source in [
+        "fn f<T>(x:T){const if x is i32 {missing();}}",
+        "fn f<T>(x:T){const if x is i32 {let q=Keyed<(T,f64)>::new();}}",
+        "fn f<T>(x:T){const if x is i32 {let q=Vector<Keyed<T>>::with_capacity(missing());}}",
+        "fn f<T>(x:T){const match meta<T>().kind{.SignedInteger=>{let bad:bool=1;},_=>{},}}",
+        "fn f<T,U>(x:T,y:U){const match meta<T>().kind{.SignedInteger=>{let bad=y+1;},_=>{},}}",
+    ] {
+        expect_program_rejection(f"{constrained_type} {source} fn main(){{}}");
+    }
+}
+
+test "Staging: check dependent applications in selected branches and after the merge" {
+    for (function, valid, invalid) in [
+        (
+            "fn f<T>(x:T){const if x is f64 {} else {let q=Keyed<T>::new();}}",
+            "f(1); f(1.5);",
+            "f(true);"
+        ),
+        (
+            "fn f<T>(x:T){const if x is i32 {let a:Keyed<T> = Keyed<T>::new();} let b:Keyed<T> = Keyed<T>::new();}",
+            "f(1);",
+            "f(1.5);"
+        ),
+        (
+            "fn f<T,U>(x:T,y:U){const if x is i32 {let keys=Keyed<U>::new();}}",
+            "f(1,2); f(1.5,true);",
+            "f(1,true);"
+        ),
+    ] {
+        let prefix = f"{constrained_type} {function}";
+        try {
+            check_source(f"{prefix} fn main(){{{valid}}}".bytes, limited_input(100000, .Empty))?;
+        } catch {
+            CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        }
+        expect_source_error(
+            f"{prefix} fn main(){{{invalid}}}",
+            "type argument does not satisfy valid_key"
+        );
+    }
+}
+
+test "Staging: a selected type supports annotated and nested uses at the same site" {
+    let source = r"""
+        fn choose<T>(x: T) {
+            const if x is i32 {
+                let set: Keyed<T> = Keyed<T>::new();
+                let items = Vector<Keyed<T>>::new();
+                println(items.length());
+            }
+        }
+        fn main() { choose(1.0); choose(1); }
+        """;
+    try {
+        let program = f"{constrained_type} {source}";
+        let output = interpret(program.bytes, [], limited_input(100000, .Empty))?;
+        check(output.text(.Standard) == "0\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Staging: selected values form local types in their own lexical instance" {
+    let source = r"""
+        enum Size { Small(usize), Large }
+        fn pick(const extra: usize) {
+            const match Size::Small(3) {
+                .Small(n) => {
+                    const for i in [1usize, 0usize, 1usize] {
+                        const if i == 1 {
+                            const length = n + extra + i;
+                            let data = [0u8; length];
+                            println(data.length());
+                        }
+                    }
+                },
+                .Large => {},
+            }
+        }
+        fn main() { pick(0); pick(1); }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(100000, .Empty))?;
+        check(output.text(.Standard) == "4\n4\n5\n5\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Staging: missing static operands preserve independent diagnostics" {
+    for use in [
+        "let pair = (x, 1 + true);",
+        "let (a, (b, c)) = (x, (x, 1)); let wrong: bool = c;",
+        "if true { let y = x; } else { let wrong: bool = 1; }",
+        "match true { true if x => { let wrong: bool = 1; }, _ => {}, }",
+        "let value: u8 = x; let wrong: bool = value;",
+        "let z: i32 = if true { x } else { true };",
+        "let z: i32 = match true { true => true, false => x, };",
+        "accept(x, 1);",
+        "x.f(missing());",
+        "x.f([row](n) => row.x + true);",
+        "let t: [u8; i] = [true];",
+        "let t: [u8; i] = [true; i];",
+        "let t: [u8; i] = [1]; let b: bool = t[0];",
+        "match x { .A(t) | .B(_) => { println(t); }, }",
+        "match x { .A(t) | .B(u) => { println(t); }, }",
+        "match x { .A(t) | .B(&t) => { println(t); }, }",
+        "x.f([](q: i32) => q + true);",
+        "let value = [1 + true; i];",
+        "for item in x { let wrong: bool = 1; }",
+        "match x { y => { let pair = (y, missing()); }, }",
+        "if true { let x = 1; let wrong: bool = x; }",
+    ] {
+        let source = f"""
+            import std::meta using field;
+            struct Row {{ x: u8 }}
+            fn accept(a: u8, b: bool) {{}}
+            fn main() {{
+                let row = Row {{}};
+                const for i in 0usize..0 {{
+                    let x = field(row, i);
+                    {use}
+                }}
+            }}
+            """;
+        expect_program_rejection(source);
+    }
+}
+
+test "Staging: unavailable inputs leave contextual operands and bindings pending" {
+    let source = r"""
+        import std::meta using field;
+        struct Row { x: u8 }
+        fn main() {
+            let row = Row {};
+            let item = true;
+            const for i in 0usize..0 {
+                let x = field(row, i);
+                x.f([](n) => .Value(n), [], [x](n) => x(n));
+                x.f([row](n) => row.x + 1u8);
+                let data: [u8; i] = [1, 2];
+                let other: [u8; i] = [1; i];
+                match x { .A(t) | .B(t) => { println(t); }, }
+                for item in x { let local = item; }
+                let outer: bool = item;
+                const { println("discarded"); }
+            }
+        }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(100000, .Empty))?;
+        check(output.text(.Standard).is_empty());
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Staging: only reachable returns constrain a static instance" {
+    let source = r"""
+        private const fn choose(const flag: bool) {
+            const for i in 0usize..2 {
+                const if i == 0 {
+                    const if flag => return 42;
+                } else {
+                    return false;
+                }
+            }
+        }
+        private fn forward(const flag: bool) =>
+            const match flag {
+                true => choose(true),
+                false => choose(false),
+            };
+        const first = choose(false);
+        fn main() {
+            println(first);
+            println(forward(true));
+            println(forward(false));
+        }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(100000, .Empty))?;
+        check(output.text(.Standard) == "false\n42\nfalse\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+    expect_program_rejection(
+        "fn f(const n: bool, b: bool) { if b { return 1; } return false; } fn main() {}"
+    );
+    expect_program_rejection(
+        "fn f(const n: bool, b: bool) { const if n { if b { return 1; } } } fn main() { println(f(true, true)); }"
+    );
+}
+
+test "Staging: direct calls and function views share the inferred result" {
+    let source = r"""
+        private fn selected() => const if true { 42 } else { false };
+        private fn by_type<T>(x: T) => const if x is i32 { x } else { false };
+        fn main() {
+            let f: fn() -> i32 = selected;
+            println(by_type(f()));
+            println(by_type(true));
+        }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(100000, .Empty))?;
+        check(output.text(.Standard) == "42\nfalse\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Staging: absent static inputs preserve type errors and execution boundaries" {
+    for extent in ["n == 0", "if n == 0 { \"x\" } else { \"y\" }"] {
+        expect_source_error(
+            f"fn f<T>(const n: usize) -> [i32; {extent}] => {{}}; fn main() {{}}",
+            "array extent must complete with an integer"
+        );
+    }
+    for body in [
+        "var n = 1; const { const x = n; }",
+        "for i in [1, 2] { const x = i; }",
+        "var flag = true; const if flag {}",
+    ] {
+        expect_source_error(
+            f"const {{ {body} }} fn main() {{}}",
+            "static selection requires a constant input"
+        );
+    }
+}
+
+test "Staging: explicit selection prepares only the selected local constants" {
+    for (body, expected) in [
+        ("print(0); let x = mark(); print(x);", "0S1"),
+        ("print(0); const x = mark(); print(x);", "S01"),
+        ("if false { const x = mark(); print(x); }", "S"),
+        ("const if false { const x = mark(); print(x); }", ""),
+        ("const match false { true => { const x = mark(); print(x); }, false => {}, }", ""),
+        ("for i in 0..2 { const x = mark(); print(x); }", "S11"),
+        ("for i in 0..2 { let x = mark(); print(x); }", "S1S1"),
+        (
+            "const for i in [1,2] { const n = i + 1; var data: [u8;n] = {}; print(data.length()); }",
+            "23"
+        ),
+        ("var a=[1,2]; for &i in a {i+=1;} print(a[0]);", "2"),
+        ("const { let x = 3; var y = 1; const { y += x; } print(y); }", "4"),
+        ("const { const for i in [1,2] { const { print(i); } } }", "12"),
+        ("const { if false { const { const x = mark(); print(x); } } }", "S"),
+    ] {
+        for scope in [
+            f"const {{ {body} }}",
+            f"const fn run() {{ {body} }} const {{run();}}",
+            f"const test {{ {body} }}",
+        ] {
+            let source = f"const fn mark()->i32 {{print(\"S\");return 1;}} {scope} fn main(){{}}";
+            try {
+                let output = test_source(source.bytes, limited_input(1000000, .Empty))?;
+                check(output.text(.Standard) == expected, source);
+            } catch {
+                CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+            }
+        }
+    }
+}
+
+test "Staging: a selected static test prepares its iterator outside the body handler" {
+    let source = r"""
+        enum Fault { Missing }
+        const fn source() -> [i32; 0] throw Fault { throw .Missing; }
+        const test {
+            try { const for _ in source()? {} } catch { Fault(_) => print("caught"), }
+        }
+        fn main() {}
+        """;
+    try {
+        test_source(source.bytes, limited_input(1000000, .Empty))?;
+        fail("the caller cannot recover a failed expansion");
+    } catch {
+        CompilationFailure(failure) => {
+            check(failure.output.is_empty());
+            let diagnostic = source_diagnostic(failure);
+            match diagnostic.location {
+                .Source(span, _) => check(
+                    str::from_utf8_unchecked(span_bytes(source.bytes, span)) == "throw .Missing;"
+                ),
+                .Path => fail("iterator failure should have a source site"),
+            }
+        },
+    }
+}
+
+test "Staging: a selector may postpone a conversion but not its destination" {
+    let prefix = "const fn numeric<T>() -> bool {const if T is i32 => return true; else => return false;} ";
+    for condition in ["T is i32", "numeric<T>()"] {
+        expect_type_mismatch(
+            f"{prefix}fn run<T>(x:T) {{const if {condition} {{let bad:bool = ",
+            "x as u64",
+            ";}} fn main(){}"
+        );
+    }
+    expect_type_mismatch(
+        f"{prefix}fn run<T,U>(x:U) {{const if numeric<T>() {{let bad = ",
+        "x as u64",
+        ";}} fn main(){}"
+    );
+    expect_type_mismatch(
+        "const fn lie<T>()->bool => true; fn run<T>(x:T) {const if lie<T>() {let bad = ",
+        "x as u64",
+        ";}} fn main(){run(\"text\");}"
+    );
+}
+
+test "Staging: checked selectors resume a conversion without a contextual result" {
+    let source = r"""
+        enum Kind { Number, Other }
+        const fn classify<T>() -> Kind {
+            const if T is i32 => return .Number;
+            else => return .Other;
+        }
+        fn choose<T>(x:T) {
+            const key = classify<T>();
+            println(const match key { .Number => x as u64, _ => 0u64, });
+            println((const if classify<T>() == .Number {x as u64} else {0u64}) + 2u64);
+        }
+        fn main(){choose("s");choose(1);}
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(100000, .Empty))?;
+        check(output.text(.Standard) == "0\n2\n1\n3\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Staging: a named function contributes its signature without an invocation" {
+    let source = r"""
+        enum Fault { None }
+        fn action(&n:i32) -> bool throw Fault { assert(false); }
+        const fn inspect() -> bool {
+            const if action is fn(&i32) -> bool throw Fault => return true;
+            else => return false;
+        }
+        const { assert(inspect()); }
+        fn main(){
+            const if action is fn(i32) -> bool throw Fault => println(0);
+            const if action is fn(&i32) -> bool => println(0);
+            let action=1;
+            const if action is i32 => println(1);
+        }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(100000, .Empty))?;
+        check(output.text(.Standard) == "1\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+    expect_source_error(
+        "fn id<T>(&&x:T)->T => x; fn main(){const if id is fn(i32)->i32 {}}",
+        "a generic function value requires a concrete signature"
+    );
+}
+
+test "Staging: immediate ranges retain the current element, width and exit order" {
+    let source = r"""
+        const fn run() -> (i32,u8,i32) {
+            var signed = 2;
+            for i in -2..=2 { signed += i; signed *= 2; }
+            var byte = 0u8;
+            for i in 253u8..=255u8 { byte += i; }
+            for i in 1..1 { signed /= 0; }
+            var total = 0;
+            for i in 0..4 {
+                if i == 1 => continue;
+                for j in 0..2 { total += i+j; }
+                if i == 2 => break;
+            }
+            for i in 0..8 {
+                if i < 2 => continue;
+                else if i < 5 {
+                    if i == 3 => continue;
+                    total += i;
+                } else { break; }
+                total += 1;
+            }
+            for i in 254u8..=255u8 {
+                if i > 0u8 => continue;
+                byte /= 0u8;
+            }
+            return (signed,byte,total);
+        }
+        const saved = run();
+        fn main() {
+            let (a,b,c) = run();
+            println(a,b,c,saved.0,saved.1,saved.2);
+        }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(10000, .Empty))?;
+        check(output.text(.Standard) == "-8 250 14 -8 250 14\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Staging: range locals survive calls and expire on each transfer" {
+    let source = r"""
+        const fn add(&n: i32, a: i32, b: i32) { n += a + b; }
+        const fn run() -> i32 {
+            var sum = 0;
+            for i in 0..6 {
+                let y = i + 1;
+                if y == 3 { add(&sum, i, y); }
+                sum += y;
+            }
+            for i in 0..6 {
+                let y = i + 1;
+                if y > 1 {
+                    let z = y * 2;
+                    if z == 4 => continue;
+                    if z == 8 => break;
+                    sum += z;
+                }
+                sum += y;
+            }
+            return sum;
+        }
+        const saved = run();
+        fn main() { println(saved, run()); }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(10000, .Empty))?;
+        check(output.text(.Standard) == "36 36\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Staging: scalar iterations keep snapshots, ordered writes and closed endpoints" {
+    let source = r"""
+        const fn carry() -> (i32, i32, u8) {
+            var x = 3;
+            var y = 5;
+            for i in 0..21 {
+                let old = x;
+                x = y;
+                y = old;
+                y += i;
+            }
+            var b = 250u8;
+            for n in 230u8..=255u8 { b += 1u8; }
+            var t = 0;
+            while t < 5 {
+                let before = y;
+                y += x;
+                x = before;
+                t += 1;
+            }
+            return (x, y, b);
+        }
+        const saved = carry();
+        fn main() {
+            let (x, y, byte) = carry();
+            println(saved.0, saved.1, saved.2, x, y, byte);
+        }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(10000, .Empty))?;
+        check(output.text(.Standard) == "880 1429 20 880 1429 20\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Staging: integer reads keep the selected value across writes and indexed iteration" {
+    let source = r"""
+        const fn change(&values: Vector<i32>) -> i32 {
+            values[0] = 42;
+            return 3;
+        }
+        const fn example() -> (i32, usize, u8) {
+            let label = "abcd";
+            let bytes = label.bytes;
+            let offsets: Vector<usize> = [2, 1, 0];
+            var sum = 0u8;
+            for i in 0..offsets.length() {
+                let byte = bytes[offsets[i] + 1];
+                if byte > 98 => sum += byte - 98;
+            }
+            var numbers: Vector<i32> = [7, 3];
+            let old = numbers[0] + change(&numbers);
+            let retained = numbers[0];
+            numbers[0] = 5;
+            let n = label.byte_length() + bytes.length();
+            return (old + retained + numbers[0], n, sum);
+        }
+        const saved = example();
+        fn main() {
+            let (value, size, sum) = example();
+            println(saved.0, saved.1, saved.2, value, size, sum);
+        }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(10000, .Empty))?;
+        check(output.text(.Standard) == "57 8 3 57 8 3\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Staging: nested operands resume once at calls, short circuit and failure" {
+    let source = r"""
+        enum Fault { Bad }
+        const fn next(&n: i32) -> i32 { n += 1; return n; }
+        const fn fail_if(x: i32) -> i32 throw Fault {
+            if x == 3 => throw .Bad;
+            return x;
+        }
+        const fn run() -> (i32, i32) {
+            var n = 0;
+            let text = "abcd";
+            let sum = (text.bytes[next(&n) as usize] as i32) + (1 + (2 + (3 + (4 + next(&n)))));
+            if n == 2 || next(&n) == 3 {
+                try {
+                    let ignored = (sum + fail_if(next(&n))?) * next(&n);
+                } catch {
+                    Fault(_) => return (sum, n),
+                }
+            }
+            return (0, n);
+        }
+        const saved = run();
+        fn main() {
+            let (sum, n) = run();
+            println(saved.0, saved.1, sum, n);
+        }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(10000, .Empty))?;
+        check(output.text(.Standard) == "110 3 110 3\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Staging: control statements discard only the result of their own region" {
+    let source = r"""
+        enum Failure { Bad }
+        fn main() {
+            const { if 2 > 1 { assert(true); } else { assert(false); } }
+            var n = 0;
+            while n < 3 {
+                n += 1;
+                match n { 1 => continue, _ => {}, }
+            }
+            try { n += 1; throw Failure::Bad; } catch { Failure(_) => { n += 2; }, }
+            let result = if n == 6 { match n { 6 => 42, _ => 0, } } else { 0 };
+            println(result);
+        }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(1000, .Empty))?;
+        check(output.text(.Standard) == "42\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Staging: integer bindings acquire independent stable storage when addressed" {
+    let source = r"""
+        const fn restored(consume: bool) -> i32 {
+            var x = 21;
+            if consume { let moved = &&x; assert(moved == 21); }
+            x = 42;
+            return x;
+        }
+        const fn bump(&n: i32) { n += 1; }
+        const fn run() -> i32 {
+            var sum = 0;
+            for i in 0..4 {
+                var x = i;
+                x += i;
+                let saved = x;
+                let pointer = addressof(&x);
+                assert(addressof(saved) != pointer);
+                bump(&x);
+                assert(pointer == addressof(&x));
+                assert(*pointer == saved + 1);
+                x = x + 1;
+                assert(*pointer == saved + 2);
+                let old = &&x;
+                x = i + 2;
+                if i == 2 => continue;
+                sum += old + x + saved;
+            }
+            return sum;
+        }
+        const saved = run();
+        fn main() { println(run(), saved, restored(false), restored(true)); }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(10000, .Empty))?;
+        check(output.text(.Standard) == "32 32 42 42\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Staging: static values and iterations only require copies on selected paths" {
+    let header = r"""
+        import std::async using Operation;
+        const fn enabled<T>() -> bool => true;
+        const fn disabled<T>() -> bool => false;
+        fn select<T>(x: T) -> i32 {
+        """;
+    let tail = "} fn call(op: Operation<i32>) { select(op); } fn main() {}";
+    for (skipped, used) in [
+        (
+            "return const if enabled<T>() {0} else {let y=x;1};",
+            "return const if disabled<T>() {0} else {let y=x;1};"
+        ),
+        (
+            "return const match enabled<T>() { true=>0, false=>{let y=x;1}, };",
+            "return const match disabled<T>() { true=>0, false=>{let y=x;1}, };"
+        ),
+        (
+            "let v=const if enabled<T>() {0} else {let y=x;1};return v;",
+            "let v=const if disabled<T>() {0} else {let y=x;1};return v;"
+        ),
+        ("const for i in 0..0 {let y=x;} return 0;", "const for i in 0..1 {let y=x;} return 0;")
+    ] {
+        try {
+            let source = f"{header}{skipped}{tail}";
+            check_source(source.bytes, limited_input(100000, .Empty))?;
+        } catch {
+            CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        }
+        expect_source_error(f"{header}{used}{tail}", "this value cannot be copied");
+    }
+}
+
+test "Staging: nested arguments use the current failure equation before final admission" {
+    let source = r"""
+        enum Bad { Item }
+        const fn source() -> i32 => 42;
+        const fn make(token: i32) -> i32 throw Bad => token;
+        const fn row() -> i32 throw Bad => make(source())?;
+        const fn exercise() {
+            try { assert(row()? == 42); } catch { Bad(_) => assert(false), }
+        }
+        const { exercise(); }
+        fn main() { exercise(); }
+        """;
+    try {
+        interpret(source.bytes, [], limited_input(10000, .Empty))?;
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+    expect_source_error(
+        r"""
+        enum Bad { Item }
+        enum Other { Wrong }
+        const fn source() -> i32 => 42;
+        const fn make(token: i32) -> i32 throw Other { throw .Wrong; }
+        const fn row() -> i32 throw Bad => make(source())?;
+        const { try { row()?; } catch { Bad(_) => assert(false), } }
+        fn main() {}
+        """,
+        "function body propagates failures outside its throw contract"
+    );
+}

@@ -1,3 +1,5 @@
+import std::simd using { mask32, u8x16, u8x32 }
+
 // Bit n denotes byte n; matching plans are derived from this set at compilation.
 export struct ByteSet {
     words: [u64; 4],
@@ -11,35 +13,30 @@ export const fn one_of(values: [u8]) -> ByteSet {
     return set;
 }
 
+// Includes both endpoints. Requires `lower <= upper`.
 export const fn byte_range(lower: u8, upper: u8) -> ByteSet {
     assert(lower <= upper);
     var set = ByteSet {};
-    for value in (lower as u16)..=(upper as u16) {
-        let byte = value as u8;
-        set.words[(byte >> 6) as usize] |= 1u64 << ((byte & 63) as u64);
+    let first = (lower >> 6) as usize;
+    let last = (upper >> 6) as usize;
+    for word in first..=last {
+        let begin = if word == first { (lower & 63) as u64 } else { 0u64 };
+        let end = if word == last { (upper & 63) as u64 } else { 63u64 };
+        set.words[word] = (~0u64 << begin) & (~0u64 >> (63u64 - end));
     }
     return set;
 }
 
-export const fn set_union(left: ByteSet, right: ByteSet) -> ByteSet {
-    var result = ByteSet {};
-    for index in 0usize..4 {
-        result.words[index] = left.words[index] | right.words[index];
-    }
-    return result;
-}
+export const fn set_union(left: ByteSet, right: ByteSet) -> ByteSet => {
+    words: const for i in 0usize..4 => left.words[i] | right.words[i]
+};
 
-private const fn complement(set: ByteSet) -> ByteSet {
-    var result = ByteSet {};
-    for index in 0usize..4 {
-        result.words[index] = ~set.words[index];
-    }
-    return result;
-}
+private const fn complement(set: ByteSet) -> ByteSet => {
+    words: const for i in 0usize..4 => ~set.words[i]
+};
 
-private const fn contains(set: ByteSet, byte: u8) -> bool {
-    return (set.words[(byte >> 6) as usize] & (1u64 << ((byte & 63) as u64))) != 0;
-}
+private const fn contains(set: ByteSet, byte: u8) -> bool =>
+    (set.words[(byte >> 6) as usize] & (1u64 << ((byte & 63) as u64))) != 0;
 
 private struct ByteRun {
     lower: u8,
@@ -53,50 +50,54 @@ private struct BytePlan {
     inverted: bool,
 }
 
+// A transition is a set bit. Both halves use the same mask operation as the
+// byte scanner, including during static execution.
+private const fn first_transition(bits: u64) -> u64 {
+    let low = mask32::from_bits(bits as u32).first_or(32);
+    if low != 32 => return low as u64;
+    return 32u64 + (mask32::from_bits((bits >> 32) as u32).first_or(0) as u64);
+}
+
 private const fn plan_runs(set: ByteSet, inverted: bool) -> BytePlan {
     var plan = BytePlan {
         runs: {},
         count: 0,
         inverted: inverted
     };
-    var inside = false;
-    var value: u16 = 0;
+    var previous = 0u64;
+    var base = 0u64;
     for word in set.words {
-        var bits = word;
-        for _ in 0u8..64 {
-            let byte = value as u8;
-            if ((bits & 1u64) != 0) != inverted {
-                if inside == false {
-                    plan.count += 1;
-                    if plan.count == 5 => return plan;
-                    plan.runs[plan.count - 1].lower = byte;
-                    inside = true;
-                }
-            } else if inside {
+        let members = if inverted { ~word } else { word };
+        // Carry the final bit of the previous word into the transition test.
+        var changes = members ^ ((members << 1) | previous);
+        while changes != 0 {
+            let offset = first_transition(changes);
+            let byte = (base + offset) as u8;
+            if ((members >> offset) & 1u64) != 0 {
+                plan.count += 1;
+                if plan.count == 5 => return plan;
+                plan.runs[plan.count - 1].lower = byte;
+            } else {
                 plan.runs[plan.count - 1].upper = byte - 1;
-                inside = false;
             }
-            bits >>= 1;
-            value += 1;
+            changes &= changes - 1u64;
         }
+        previous = members >> 63;
+        base += 64;
     }
-    if inside => plan.runs[plan.count - 1].upper = 255;
+    if previous != 0 => plan.runs[plan.count - 1].upper = 255;
     return plan;
 }
 
-private const fn comparison_plan(set: ByteSet) -> BytePlan {
+private const fn comparison_plan(set: ByteSet) -> BytePlan =>
     // Runs alternate; the complement has fewer only when both endpoints are members.
-    return plan_runs(set, contains(set, 0) && contains(set, 255));
-}
+    plan_runs(set, contains(set, 0) && contains(set, 255));
 
-private const fn is_empty(set: ByteSet) -> bool {
-    return set.words == [0u64; 4];
-}
+private const fn is_empty(set: ByteSet) -> bool => set.words == [0u64; 4];
 
-private const fn is_complete(set: ByteSet) -> bool {
-    return set.words
-        == [0xffffffffffffffffu64, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff];
-}
+private const fn is_complete(set: ByteSet) -> bool =>
+    set.words
+    == [0xffffffffffffffffu64, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff];
 
 private struct GroupedTables {
     low: u8x16,
@@ -153,15 +154,7 @@ private const fn nibble_table(set: ByteSet, high: bool) -> u8x16 {
     return u8x16::from_array(table);
 }
 
-private const fn bit_table() -> u8x16 {
-    var bytes: [u8; 16] = {};
-    for index in 0usize..16 {
-        bytes[index] = 1u8 << ((index as u8) & 7);
-    }
-    return u8x16::from_array(bytes);
-}
-
-private const powers = bit_table();
+private const powers = u8x16::from_array(const for i in 0u8..16 => 1u8 << (i & 7));
 
 export const fn match_set(value: u8x32, const set: ByteSet) -> mask32 {
     const plan = comparison_plan(set);
@@ -238,14 +231,14 @@ export const fn count_where(bytes: [u8], const set: ByteSet) -> usize {
         let batch_end = offset + groups * group_bytes;
         let batch = bytes.slice(offset, batch_end);
         var accumulators = [u8x32::splat(0); chains];
-        for group in 0usize..groups {
-            const for chain in 0usize..chains {
+        for group in 0..groups {
+            const for chain in 0..chains {
                 let value = u8x32::load(batch, group * group_bytes + chain * 32);
                 accumulators[chain] += match_set(value, set).select(ones, zero);
             }
         }
         offset = batch_end;
-        const for chain in 0usize..chains {
+        const for chain in 0..chains {
             count += accumulators[chain].sum();
         }
     }
@@ -263,16 +256,22 @@ export const fn count_where(bytes: [u8], const set: ByteSet) -> usize {
     return count;
 }
 
-export const fn find_where(bytes: [u8], const set: ByteSet) -> usize {
-    return find_from(bytes, 0, set);
-}
+// Returns the first matching byte offset, or the input length if there is no match.
+export const fn find_where(bytes: [u8], const set: ByteSet) -> usize => find_from(bytes, 0, set);
 
-// Positions refer to the supplied input; its length denotes no match.
+// Searches from `start` inclusive. Returns an offset in the original slice, or its length on a miss.
 export const fn find_from(bytes: [u8], start: usize, const set: ByteSet) -> usize {
     assert(start <= bytes.length());
     const if is_empty(set) => return bytes.length();
     const if is_complete(set) => return start;
     var offset = start;
+    // Short prefixes need the position immediately. For longer runs, skip
+    // empty blocks with any() before locating the first matching lane.
+    if bytes.length() - offset >= 32 {
+        let lane = match_set(u8x32::load(bytes, offset), set).first_or(32);
+        if lane < 32 => return offset + lane;
+        offset += 32;
+    }
 
     while bytes.length() - offset >= 32 {
         let matched = match_set(u8x32::load(bytes, offset), set);
@@ -288,9 +287,9 @@ export const fn find_from(bytes: [u8], start: usize, const set: ByteSet) -> usiz
     return bytes.length();
 }
 
-export const fn prefix_where(bytes: [u8], const set: ByteSet) -> usize {
-    return prefix_end(bytes, 0, set);
-}
+// Returns the length of the longest prefix made up of bytes in the set.
+export const fn prefix_where(bytes: [u8], const set: ByteSet) -> usize => prefix_end(bytes, 0, set);
 
+// Returns the first offset at or after `start` whose byte is outside the set, or the input length.
 export const fn prefix_end(bytes: [u8], start: usize, const set: ByteSet) -> usize =>
     find_from(bytes, start, complement(set));

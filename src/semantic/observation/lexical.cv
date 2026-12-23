@@ -1,0 +1,298 @@
+import .description using binding_description;
+import .model using { DefinitionTarget, DocumentFacts, SourceOccurrence, SymbolKind }
+import frontend.parsing.tree using { BindingTargetID, LambdaCapture, TypeAnnotation }
+import project.model using ParsedModule;
+import semantic.body.context using SyntaxView;
+import semantic.body.receiver using ReceiverFamily;
+import semantic.name.lookup using NameLookup;
+import semantic.program.catalog using CatalogView;
+import semantic.program.model using { DeclID, LexicalOwner }
+import source.text using { Span, byte_span }
+import std::collections using { HashSet, Lookup }
+
+struct Binding {
+    available: bool,
+    kind: SymbolKind,
+    readonly: bool,
+    asynchronous: bool,
+    target: DefinitionTarget,
+}
+
+struct NamedBinding {
+    name: String,
+    value: Binding,
+    receiver: Lookup<ReceiverFamily>,
+}
+
+const fn find_local(bindings: [NamedBinding], name: str) -> usize {
+    var search = NameLookup::new(name, bindings.length());
+    while search.next() {
+        let index = search.index();
+        if search.matches(bindings[index].name) => return index;
+    }
+    return bindings.length();
+}
+
+struct Input {
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    module: usize,
+    syntax: SyntaxView,
+}
+
+struct ScopeName {
+    name: String,
+    binding: Binding,
+}
+
+struct CompletionScope {
+    target: Lookup<Span>,
+    reached: bool,
+    type_position: bool,
+    names: Vector<ScopeName>,
+    shadowed: Lookup<HashSet<String>>,
+}
+
+enum ObservationPurpose {
+    Document,
+    References,
+    Scope,
+    Constants
+}
+
+struct Observation {
+    output: DocumentFacts,
+    locals: Vector<NamedBinding>,
+    parameters: Vector<NamedBinding>,
+    capture_boundary: usize,
+    lexical: LexicalOwner,
+    remaining: usize,
+    result_type: TypeAnnotation,
+    member_descriptions: HashSet<(usize, u32, u32)>,
+    purpose: ObservationPurpose,
+    constants: Vector<(Span, DeclID)>,
+    scope: CompletionScope,
+}
+
+const fn incomplete(&state: Observation) {
+    if state.output.state != .Limited => state.output.state = .Partial;
+}
+
+const fn admit(&state: Observation) -> bool {
+    if state.scope.reached => return false;
+    if state.remaining == 0 {
+        state.output.state = .Limited;
+        return false;
+    }
+    state.remaining -= 1;
+    return true;
+}
+
+const fn scope_contains(state: Observation, span: Span) -> bool =>
+    match state.scope.target {
+        .Found(anchor) => span.start <= anchor.start && anchor.end <= span.end,
+        .Missing => true,
+    };
+
+const fn capture_completion_scope(&state: Observation, span: Span, type_position: bool) -> bool {
+    match state.scope.target {
+        .Found(target) if target.start == span.start && target.end == span.end => {},
+        _ => return false,
+    }
+    var shadowed = HashSet<String>::new();
+    if !type_position {
+        var index = state.locals.length();
+        while index != 0 {
+            index -= 1;
+            if !admit(&state) => break;
+            let local = state.locals[index];
+            let key = local.name;
+            if shadowed.insert(&&key) && accessible(state, index) => state.scope.names.push({
+                name: local.name,
+                binding: local.value,
+            });
+        }
+    }
+    var index = state.parameters.length();
+    while index != 0 {
+        index -= 1;
+        if !admit(&state) => break;
+        let parameter = state.parameters[index];
+        let key = parameter.name;
+        if shadowed.insert(&&key) && parameter.value.available => state.scope.names.push({
+            name: parameter.name,
+            binding: parameter.value,
+        });
+    }
+    state.scope.shadowed = .Found(&&shadowed);
+    state.scope.type_position = type_position;
+    state.scope.reached = true;
+    return true;
+}
+
+private const fn occurrence(
+    span: Span,
+    binding: Binding,
+    declaration: bool
+) -> SourceOccurrence => {
+    span: span,
+    kind: binding.kind,
+    declaration: declaration,
+    shared: false,
+    readonly: binding.readonly,
+    asynchronous: binding.asynchronous,
+    target: binding.target,
+};
+
+const fn publish(&state: Observation, span: Span, binding: Binding, declaration: bool) {
+    if span.start == span.end || state.purpose == .Scope || state.purpose == .Constants => return;
+    state.output.occurrences.push(occurrence(span, binding, declaration));
+}
+
+const fn source_binding(
+    path: str,
+    span: Span,
+    kind: SymbolKind,
+    readonly: bool,
+    asynchronous: bool
+) -> Binding => {
+    available: true,
+    kind: kind,
+    readonly: readonly,
+    asynchronous: asynchronous,
+    target: .Source(path, span),
+};
+
+const fn bind_local(
+    input: Input,
+    name: String,
+    span: Span,
+    kind: SymbolKind,
+    readonly: bool,
+    &state: Observation
+) {
+    if name == "_" => return;
+    let binding = source_binding(state.output.path, span, kind, readonly, false);
+    publish(&state, span, binding, true);
+    if state.purpose == .Document => state.output.descriptions.push(
+        binding_description(input.modules[input.module], span, span)
+    );
+    state.locals.push({
+        name: name,
+        value: binding,
+        ...
+    });
+}
+
+// A failed binding group masks the names it introduced. Later observations must
+// not reinterpret a failed local as an outer binding with the same spelling.
+const fn unavailable(&state: Observation, start: usize) {
+    for index in start..state.locals.length() {
+        state.locals[index].value.available = false;
+    }
+    incomplete(&state);
+}
+
+const fn valid_bindings(state: Observation, start: usize) -> bool {
+    for index in start..state.locals.length() {
+        if !state.locals[index].value.available => return false;
+    }
+    return true;
+}
+
+const fn describe_bindings(input: Input, start: usize, signature: Span, &state: Observation) {
+    if state.purpose != .Document => return;
+    // bind_local appends one description for each newly introduced named local.
+    let first = state.output.descriptions.length() - (state.locals.length() - start);
+    for index in start..state.locals.length() {
+        match state.locals[index].value.target {
+            .Source(_, span) => {
+                state.output.descriptions[first + index - start] = binding_description(
+                    input.modules[input.module],
+                    span,
+                    signature
+                );
+            },
+            .Provided(_, _) | .Intrinsic(_, _) | .External(_, _) => {},
+        }
+    }
+}
+
+struct BindingGroup {
+    start: usize,
+    kind: SymbolKind,
+    readonly: bool,
+}
+
+const fn introduce(
+    input: Input,
+    name: String,
+    span: Span,
+    group: BindingGroup,
+    &state: Observation
+) {
+    let found = find_local(state.locals, name);
+    let duplicate = name != "_" && found >= group.start && found != state.locals.length();
+    bind_local(input, name, span, group.kind, group.readonly, &state);
+    if duplicate => unavailable(&state, group.start);
+}
+
+const fn binding_target(
+    input: Input,
+    id: BindingTargetID,
+    group: BindingGroup,
+    &state: Observation
+) -> void {
+    if !admit(&state) => return;
+    let target = input.syntax.binding_targets[id.index];
+    match target.kind {
+        .Name(name) => introduce(input, name, target.span, group, &state),
+        .Tuple(children) => {
+            for child in children {
+                binding_target(input, child, group, &state);
+            }
+        },
+    }
+}
+
+const fn accessible(state: Observation, local: usize) -> bool =>
+    state.locals[local].value.available
+    && (local >= state.capture_boundary || state.locals[local].value.kind == .Constant);
+
+// A capture occurrence resolves against the enclosing scope. Inside the body,
+// only explicitly captured runtime bindings and visible constants cross the boundary.
+const fn capture_scope(captures: [LambdaCapture], &state: Observation) -> usize {
+    let scope = state.locals.length();
+    let outer = state.capture_boundary;
+    for capture in captures {
+        if !admit(&state) => break;
+        let selected = find_local(state.locals.slice(0, scope), capture.name);
+        if selected == scope
+            || !accessible(state, selected)
+            || state.locals[selected].value.kind == .Constant
+        {
+            incomplete(&state);
+            continue;
+        }
+        let span = byte_span(
+            capture.span.end as usize - capture.name.byte_length(),
+            capture.span.end as usize
+        );
+        var binding = state.locals[selected].value;
+        publish(&state, span, binding, false);
+        binding.available = capture.access == .Read || !binding.readonly;
+        binding.readonly = capture.access == .Read;
+        if find_local(state.locals.slice(scope, state.locals.length()), capture.name)
+        != state.locals.length() - scope =>
+            binding.available = false;
+        if !binding.available => incomplete(&state);
+        state.locals.push({
+            name: capture.name,
+            value: binding,
+            receiver: state.locals[selected].receiver,
+            ...
+        });
+    }
+    state.capture_boundary = scope;
+    return outer;
+}

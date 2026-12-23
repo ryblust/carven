@@ -1,0 +1,16 @@
+fn rows() {
+    let empty: [i32; 0] = [];
+    println([[1, -2], [3, 4]], empty);
+    println([true, false], ['\'', '"', '\0', '我']);
+}
+
+fn text_rows() {
+    let owner: String = "owned\t我";
+    println(["with\nline", "quote\"slash\\zero\0"], [owner]);
+    println([[c"我😀", c"a\n"], [c"", c"\"\\"]]);
+}
+
+private fn main() {
+    rows();
+    text_rows();
+}

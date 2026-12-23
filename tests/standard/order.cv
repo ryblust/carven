@@ -1,0 +1,138 @@
+import std::core using swap;
+import std::meta using field;
+import std::order using { sort, sort_by, sorted_indices, sorted_indices_by }
+import std::parallel using map;
+
+private struct Job {
+    priority: u8,
+    id: usize,
+}
+
+private const fn earlier(first: Job, second: Job) -> bool => first.priority < second.priority;
+
+private const fn higher(first: u8, second: u8) -> bool => first > second;
+
+private const fn queue(size: usize) {
+    var jobs: Vector<Job> = [];
+    var keys: Vector<u8> = [];
+    for i in 0..size {
+        let priority = if i % 3 == 0 { 255u8 } else { ((i * 11) % 7) as u8 };
+        keys.push(priority);
+        jobs.push({ priority, i });
+    }
+    let order = sorted_indices(keys);
+    let by_job = sorted_indices_by(jobs, earlier);
+    let reverse = sorted_indices_by(keys, higher);
+    sort_by(&jobs, earlier);
+    var sorted = keys;
+    sort(&sorted);
+    check(order.length() == size && by_job.length() == size && reverse.length() == size);
+    for i in 0..size {
+        let index = order[i];
+        check(by_job[i] == index && jobs[i].id == index && sorted[i] == keys[index]);
+        if i == 0 => continue;
+        let prev = order[i-1];
+        check(keys[prev] < keys[index] || (keys[prev] == keys[index] && prev < index));
+        let a = reverse[i-1];
+        let b = reverse[i];
+        check(keys[a] > keys[b] || (keys[a] == keys[b] && a < b));
+    }
+}
+
+const test "Order: equal priorities and maximum byte tails retain arrival order" {
+    queue(15);
+    queue(33);
+    let keys: [str; 4] = ["abcd", "abc", "abc", "abcde"];
+    let ids = sorted_indices(keys);
+    check(ids[0] == 1 && ids[1] == 2 && ids[2] == 0 && ids[3] == 3);
+}
+
+test "Order: byte permutation matches record sorting across algorithm boundaries" {
+    for size in [0usize, 1, 2, 11, 12, 15, 16, 17, 24, 31, 32, 33, 63, 257] {
+        queue(size);
+    }
+}
+
+private const fn next(&index: usize) -> usize {
+    let selected = index;
+    index += 1;
+    return selected;
+}
+
+private const fn shorter(a: Vector<i32>, b: Vector<i32>) -> bool => a.length() < b.length();
+
+private const fn rearrange() {
+    var rows: Vector<Vector<i32>> = [];
+    for size in [42usize, 67, 11] {
+        var row = Vector<i32>::with_capacity(size);
+        row.push(size as i32);
+        if size == 42 => row.push(0);
+        rows.push(&&row);
+    }
+    var calls = 0usize;
+    swap(&rows[next(&calls)], &rows[next(&calls)]);
+    check(calls == 2 && rows[0].capacity() == 67 && rows[1].capacity() == 42);
+    swap(&rows[1], &rows[1]);
+    check(rows[1].capacity() == 42);
+    let before = rows.capacity();
+    sort_by(&rows, shorter);
+    check(rows.capacity() == before);
+    check(rows[0][0] == 67 && rows[1][0] == 11 && rows[2][0] == 42);
+    check(rows[0].capacity() == 67 && rows[1].capacity() == 11 && rows[2].capacity() == 42);
+
+    var pair = Job { 1, 2 };
+    var other = Job { 3, 4 };
+    let address = addressof(pair.id);
+    swap(&pair, &other);
+    check(address == addressof(pair.id) && *address == 4);
+    swap(&field(pair, 0), &other.priority);
+    check(pair.priority == 1 && other.priority == 3);
+}
+
+const test "Order: static exchange keeps positions and owning allocations" {
+    rearrange();
+}
+
+test "Order: exchange keeps positions and owning allocations" {
+    rearrange();
+}
+
+private enum IndexError {
+    Rejected
+}
+
+private const fn rejected(&calls: usize) -> usize throw IndexError {
+    calls += 1;
+    throw .Rejected;
+}
+
+test "Order: a failing second address leaves both values intact" {
+    var ids = [42, 67];
+    var calls = 0usize;
+    try {
+        swap(&ids[next(&calls)], &ids[rejected(&calls)?]);
+        fail("the second address must fail");
+    } catch {
+        IndexError(.Rejected) => {},
+    }
+    check(calls == 2 && ids[0] == 42 && ids[1] == 67);
+}
+
+private const fn top(priority: u8) -> usize {
+    var jobs: Vector<Job> = [{ 9, 0 }, { priority, 1 }, { priority, 2 }];
+    sort_by(&jobs, earlier);
+    return jobs[0].id;
+}
+
+private const fn parallel_order() {
+    let ids = map([1u8, 9, 255], top, 2);
+    check(ids.length() == 3 && ids[0] == 1 && ids[1] == 0 && ids[2] == 0);
+}
+
+const test "Order: a worker uses a statically bound comparator" {
+    parallel_order();
+}
+
+test "Order: parallel sorting retains the first equal record" {
+    parallel_order();
+}

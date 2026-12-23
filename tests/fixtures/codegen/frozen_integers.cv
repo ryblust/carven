@@ -1,0 +1,47 @@
+private const narrow: i8 = -0x80;
+private const medium: i16 = -32768;
+private const ordinary: i32 = -2147483648;
+private const wide: i64 = -9223372036854775808;
+private const byte: u8 = 255;
+private const halfword: u16 = 65535;
+private const word: u32 = 4294967295;
+private const doubleword: u64 = 18446744073709551615;
+private const enabled = true;
+private const index: usize = 1;
+private const numbers = [10, 20, 30];
+private const window = numbers.slice(1, 3);
+
+private const label = "aé我";
+private const bytes = label.bytes;
+private const rest = bytes.slice(1, 3);
+private const values: Vector<i32> = [7, 11, 13];
+private const left = values.slice(0, 2);
+private const right = values.slice(1, 3);
+
+private fn minimum() -> i64 => wide;
+
+private fn observes_address(value: i32, expected: ptr<i32>) -> bool =>
+    addressof(value) == expected;
+
+private fn element_address(values: [i32]) -> ptr<i32> => addressof(values[index]);
+
+private fn main() {
+    var owned = values;
+    owned[1] = 99;
+    assert(left[1] == 11 && owned[1] == 99);
+    assert(addressof(left[1]) == addressof(right[0]));
+    assert(rest[0] == 195 && addressof(rest[0]) == addressof(bytes[1]));
+
+    println(narrow + 0i8, medium + 0i16, ordinary + 0i32, minimum());
+    println(byte ^ 0u8, halfword ^ 0u16, word ^ 0u32, doubleword ^ 0u64, enabled);
+
+    let copy = window[index];
+    let address = addressof(window[index]);
+    println(
+        copy,
+        address == addressof(window[index]),
+        address == addressof(copy),
+        observes_address(window[index], address),
+        element_address(window) == address
+    );
+}

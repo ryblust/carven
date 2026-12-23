@@ -1,0 +1,31 @@
+import std::fs using {
+    FileError,
+    copy_file_if_different,
+    create_directories,
+    filename,
+    files,
+    join
+}
+
+fn copy_fixture(name: str, work: str) throw FileError {
+    create_directories(work)?;
+    for path in files({
+        root: f"tests/fixtures/{name}",
+        recursive: false,
+        ...
+    })? {
+        copy_file_if_different(path, join(work, filename(path)))?;
+    }
+}
+
+// A Mach-O input read by the assembler, invisible to the preprocessor's depfile.
+// Split the directive so that a source text search cannot stand in for the probe.
+fn embedded_byte(path: str, consumer: str) -> String =>
+    f"""
+    extern "C" const char fixture_byte;
+    asm(".section __TEXT,__const\\n"
+        ".globl _fixture_byte\\n"
+        "_fixture_byte:\\n"
+        ".inc" "bin \\\"{path}\\\"\\n");
+    {consumer}
+    """;

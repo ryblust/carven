@@ -1,0 +1,679 @@
+import .inspect using selection_offset;
+import .location using indexed_range;
+import frontend.lexing.scan using lex_text;
+import frontend.lexing.unit using scan_gap;
+import source.file using { SourceLimit, read_source_bytes }
+import source.text using { CompileError, byte_span, source_info }
+import tools.workspace.project using project_root;
+import tools.workspace.uri using { contains_path, uri_from_path }
+import std::analysis using {
+    AnalysisError,
+    Diagnostics,
+    Document,
+    FieldReads,
+    EditConflict,
+    FileEdit,
+    Inspection,
+    Location,
+    Position,
+    Project,
+    Snapshot,
+    preview_edits,
+    review_plan,
+    source_impact
+}
+import std::build using BuildProfile;
+import std::collections using HashSet;
+import std::fs using { FileError, canonical, join, read_text }
+import std::json using { JSONValue, JSONValueError }
+import std::order using { lexical_less, sort_by }
+import std::simd.bytes using equal_bytes;
+import std::utf using { TextSliceError, substring }
+
+private const default_work = 16000000usize;
+
+private struct Conflict {
+    message: String,
+}
+
+private const fn identifier(name: str) -> bool {
+    try {
+        let source = lex_text(name)?;
+        return source.tokens.length() == 2
+            && source.tokens[0].kind == .Identifier
+            && source.tokens[0].span.start == 0
+            && source.tokens[0].span.end as usize == name.byte_length();
+    } catch {
+        CompileError(_) => return false,
+    }
+}
+
+private const fn select(scan: Snapshot, name: str) -> Position throw Conflict {
+    var target = Position {};
+    for file in scan.modules {
+        for item in file.functions {
+            if item.kind != "fn" || item.name != name => continue;
+            if !target.path.is_empty() =>
+                throw Conflict { f"ambiguous function '{name}' in {target.path} and {file.path}" };
+            target = { file.path, item.selection.start, true };
+        }
+    }
+    if target.path.is_empty() => throw Conflict { f"no project function named '{name}'" };
+    return target;
+}
+
+private const fn earlier(a: Location, b: Location) -> bool =>
+    if a.path == b.path {a.span.start < b.span.start} else {lexical_less(a.path, b.path)};
+
+// Compare the entire binding, including names introduced by an import alias.
+// Checking the edited tokens alone would miss callers captured by the new name.
+private const fn binding(result: Inspection, target: Position) -> Vector<Location> throw Conflict {
+    if result.coverage != .Complete
+        || !result.source_complete
+        || result.native_callers_excluded
+        || result.definitions.length() != 1
+    {
+        let detail: String = if result.issues.is_empty() { "" } else { f" — {result.issues.first()}" };
+        throw Conflict {
+            f"incomplete references for {target.path} at byte {target.offset}{detail}"
+        };
+    }
+    let declaration = result.definitions[0];
+    if declaration.path != target.path || declaration.span.start != target.offset =>
+        throw Conflict { "declaration changed" };
+    var sites = result.references;
+    sites.push(declaration);
+    sort_by(&sites, earlier);
+    return sites;
+}
+
+private const fn captured(site: Location) -> Conflict => {
+    f"new reference captured at {site.path}:{site.line}:{site.column} in preview"
+};
+
+private const fn same_sites(expected: [Location], actual: [Location]) throw Conflict {
+    for i in 0..expected.length() {
+        let site = addressof(expected[i]);
+        if i >= actual.length()
+            || site->path != actual[i].path
+            || site->span.start != actual[i].span.start
+            || site->span.end != actual[i].span.end
+        {
+            if i < actual.length() && earlier(actual[i], *site) => throw captured(actual[i]);
+            throw Conflict { f"reference lost at {site->path}:{site->line}:{site->column}" };
+        }
+    }
+    if actual.length() > expected.length() => throw captured(actual[expected.length()]);
+}
+
+private struct Request {
+    directory:String,
+    name:String,
+    focus: Position,
+    replacement:String,
+    prepare:bool,
+    opened:Vector<Document>,
+    work:usize,
+}
+
+private struct Preview {
+    selected:Location,
+    alias:bool,
+    field:bool,
+    reads:FieldReads,
+    files: Vector<FileEdit>,
+    expected: Vector<Location>,
+    target: Position,
+}
+
+// Import selectors and their local aliases are both bound sites. The only
+// token between those two names is 'as'. Read just that gap, including trivia.
+private const fn alias_gap(bytes: [u8], cursor: usize, start: usize) -> bool {
+    let at = scan_gap(bytes, cursor, true, nullptr);
+    return at + 2 <= start
+        && equal_bytes(bytes.slice(at, at + 2), "as".bytes)
+        && scan_gap(bytes, at + 2, true, nullptr) == start;
+}
+
+private const fn spelling(text: str, site: Location) -> str throw Conflict =>
+    try {
+        substring(text, site.span.start, site.span.end)?
+    } catch {
+        TextSliceError(_) => throw Conflict { f"stale reference in {site.path}" },
+    };
+
+private const fn plan(
+    request: Request,
+    target: Position,
+    sites: [Location],
+    source: Inspection
+) -> Preview throw Conflict + FileError {
+    let replacement = request.replacement;
+    var result = Preview {
+        target: target,
+        ...
+    };
+    var old = source.name;
+    var focused = String {};
+    if !request.focus.path.is_empty() {
+        for site in sites {
+            if site.path != request.focus.path
+                || request.focus.offset < site.span.start
+                || request.focus.offset >= site.span.end =>
+                continue;
+            focused = original_text(request.opened, site.path)?;
+            old = spelling(focused, site)?;
+            result.selected = site;
+            result.alias = old != source.name;
+            break;
+        }
+        if result.selected.path.is_empty() => throw Conflict { "select a function or field name" };
+        if result.alias
+            && (source.kind != "fn" || target.path == request.focus.path || replacement == old) =>
+            throw Conflict { "select a distinct function import alias" };
+    }
+    var start = 0usize;
+    var aliases = 0usize;
+    while start < sites.length() {
+        let path = sites[start].path;
+        if !contains_path(request.directory, path) || canonical(path)? != path =>
+            throw Conflict { f"outside the editable project: {path}" };
+        // An alias edits just one importer. All other sites still participate
+        // in the before/after binding check, at their original offsets.
+        if result.alias && path != request.focus.path {
+            while start < sites.length() && sites[start].path == path {
+                result.expected.push(sites[start]);
+                start += 1;
+            }
+            continue;
+        }
+        let text = if path == request.focus.path { focused } else { original_text(
+                request.opened,
+                path
+            )? };
+        var file = FileEdit { { path, &&text }, [] };
+        var cursor = 0usize;
+        var next = 0usize;
+        while start < sites.length() && sites[start].path == path {
+            var site = sites[start];
+            let span = site.span;
+            if span.start < cursor => throw Conflict { f"overlapping references in {path}" };
+            let name = spelling(file.original.text, site)?;
+            let change = name == old;
+            // Equal declaration identities cannot tell two local imports
+            // apart. Preserve their distinction in the proposed text too.
+            if (change || name == replacement)
+                && cursor != 0
+                && path != target.path
+                && alias_gap(file.original.text.bytes, cursor, span.start)
+                && spelling(file.original.text, sites[start - 1])? == source.name
+            {
+                if !result.alias => throw Conflict {
+                    f"same-spelling import alias at {path}:{site.line}:{site.column}"
+                };
+                if !change => throw Conflict {
+                    f"existing import alias '{name}' at {path}:{site.line}:{site.column}"
+                };
+                aliases += 1;
+            }
+            next += span.start - cursor;
+            if path == target.path && span.start == target.offset {
+                if !change => throw Conflict { "declaration no longer matches" };
+                result.target.offset = next;
+            }
+            if change => file.edits.push({ span, old, replacement });
+            site.span.start = next;
+            next += if change {replacement.byte_length()} else {span.end - span.start};
+            site.span.end = next;
+            result.expected.push(&&site);
+            cursor = span.end;
+            start += 1;
+        }
+        if !file.edits.is_empty() => result.files.push(&&file);
+    }
+    if result.alias && aliases != 1 => throw Conflict { "no unique function import alias" };
+    return result;
+}
+
+private const fn original_text(opened:[Document], path:str) -> String throw FileError {
+    for input in opened {
+        if input.path == path => return input.text;
+    }
+    return read_text(path)?;
+}
+
+private const fn require_clean(
+    result: Diagnostics,
+    scan: Snapshot,
+    paths: [String]
+) throw Conflict {
+    for issue in result.issues {
+        throw Conflict { f"{issue.path}: {issue.message}" };
+    }
+    if result.coverage != .Complete || !result.unavailable.is_empty() =>
+        throw Conflict { "could not validate every affected entry" };
+    var missing = HashSet<String>::new();
+    for path in paths {
+        let name = path;
+        missing.insert(&&name);
+    }
+    for row in result.reached {
+        for id in row {
+            if id >= scan.modules.length() => throw Conflict { "invalid module in coverage" };
+            if !missing.is_empty() => missing.remove(scan.modules[id].path);
+        }
+    }
+    if !missing.is_empty() => throw Conflict { "some edited files have no checked entry" };
+}
+
+// A rename preserves imports. The same union of paths can hide a lost
+// dependency in one entry and a new one in another. IDs belong to one scan.
+private const fn same_inputs(
+    scan: Snapshot,
+    before: Diagnostics,
+    trial: Snapshot,
+    after: Diagnostics
+) throw Conflict {
+    if before.reached.length() != after.reached.length() =>
+        throw Conflict { "the checked entry list changed" };
+    var pending = HashSet<String>::new();
+    for i in 0..before.reached.length() {
+        for id in before.reached[i] {
+            let path = scan.modules[id].path;
+            pending.insert(&&path);
+        }
+        for id in after.reached[i] {
+            match pending.remove(trial.modules[id].path) {
+                .Missing => throw Conflict { "a checked entry gained a dependency" },
+                .Found(_) => {},
+            }
+        }
+        if !pending.is_empty() => throw Conflict { "a checked entry lost a dependency" };
+    }
+}
+
+// The catalog selects names. Only the resolved declaration determines whether
+// the operation is supported, regardless of how the request reached it.
+private const fn declaration(scan: Snapshot, result: Inspection) -> Position throw Conflict {
+    if result.definitions.length() != 1 => throw Conflict { "no unique source declaration here" };
+    let source = result.definitions[0];
+    let target = Position { source.path, source.span.start, true };
+    if result.visibility == "export" || result.native_callers_excluded =>
+        throw Conflict { f"cannot verify external callers of '{result.name}'" };
+    if result.kind == "field" && (result.visibility == "bare" || result.visibility == "private") =>
+        return target;
+    if result.kind == "fn" && result.name != "main" {
+        for file in scan.modules {
+            if file.path != source.path => continue;
+            for item in file.functions {
+                if item.selection.start != target.offset => continue;
+                if item.cpp_import || item.cpp_export =>
+                    throw Conflict { f"cannot verify external callers of '{result.name}'" };
+                return target;
+            }
+        }
+    }
+    throw Conflict { "select an internal module function or a record field" };
+}
+
+private const fn verify_changes(
+    scan: Snapshot,
+    trial: Snapshot,
+    paths: [String]
+) throw AnalysisError {
+    let delta = source_impact(scan, trial)?;
+    if !delta.before.edges.is_empty()
+        || !delta.after.edges.is_empty()
+        || delta.before.changed.length() != paths.length()
+        || delta.after.changed.length() != paths.length() =>
+        throw .Stale;
+    for index in delta.after.changed {
+        if !paths.contains(trial.modules[index].path) => throw .Stale;
+    }
+}
+
+private const async fn preview(
+    &&request: Request
+) -> Preview throw Conflict + AnalysisError + FileError {
+    if !request.prepare && (!identifier(request.replacement) || request.replacement == "_") =>
+        throw Conflict { "rename requires distinct identifiers" };
+    let work = request.work;
+    var project = Project::open(request.directory)?;
+    var original: Vector<Location> = [];
+    var definition = Position {};
+    var paths: Vector<String> = [];
+    var change = Preview {};
+    var seen = HashSet<(String,usize,usize)>::new();
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        let opened = request.opened;
+        let scan = await project.scan_documents(profile, &&opened, work)?;
+        match scan.profile {
+            .Found(actual) if actual == profile && scan.root == request.directory => {},
+            _ => throw Conflict { "expected a project with Debug and Release configurations" },
+        }
+        if scan.coverage != .Complete => throw Conflict { "incomplete project inventory" };
+        let focus = if request.focus.path.is_empty() { select(
+                scan,
+                request.name
+            )? } else { request.focus };
+        let results = await project.inspect(scan.revision, [focus], work)?;
+        let source = addressof(results[0]);
+        let position = declaration(scan, *source)?;
+        if !request.name.is_empty()
+            && (source->name != request.name
+                || position.path != focus.path
+                || position.offset != focus.offset) =>
+            throw Conflict { "declaration changed" };
+        let sites = binding(*source, position)?;
+        if source->name == request.replacement
+            || (source->kind == "fn" && request.replacement == "main") =>
+            throw Conflict { "rename requires distinct identifiers and must preserve main" };
+        if profile == .Debug {
+            change = plan(request, position, sites, *source)?;
+            original = sites;
+            definition = position;
+            change.field = source->kind == "field";
+            change.reads.complete = true;
+            for file in change.files {
+                paths.push(file.original.path);
+            }
+        } else {
+            same_sites(original, sites)?;
+            if change.field != (source->kind == "field")
+                || definition.path != position.path
+                || definition.offset != position.offset =>
+                throw Conflict { "the selected declaration differs across configurations" };
+        }
+        var documents = try {
+            preview_edits(scan, change.files)?
+        } catch {
+            EditConflict(error) => throw Conflict { f"conflicting edits in {error.path}" },
+            _ => rethrow,
+        };
+        let review = review_plan(scan, [], paths)?;
+        if review.entries.is_empty() => throw Conflict { "no affected project entry" };
+        let roots = review.entries;
+        let baseline = if change.field {
+            await project.review_field(scan.revision, &&roots, source->definitions[0], work)?
+        } else {
+            await project.validate_entries(scan.revision, &&roots, [], work)?
+        };
+        require_clean(baseline, scan, paths)?;
+        match baseline.field_reads {
+            .Found(reads) => {
+                if !reads.complete => change.reads.complete = false;
+                if reads.native => change.reads.native = true;
+                for site in reads.sites {
+                    if seen.insert((site.path, site.span.start, site.span.end)) =>
+                        change.reads.sites.push(site);
+                }
+            },
+            .Missing if change.field => throw AnalysisError::Protocol,
+            _ => {},
+        }
+        if request.prepare => continue;
+        // scan_documents replaces all overlays. Retain every other editor buffer.
+        for input in request.opened {
+            if !paths.contains(input.path) => documents.push(input);
+        }
+        let trial = await project.scan_documents(profile, &&documents, work)?;
+        verify_changes(scan, trial, paths)?;
+        let entries = review.entries;
+        let checked = await project.validate_entries(trial.revision, &&entries, [], work)?;
+        require_clean(checked, trial, [])?;
+        same_inputs(scan, baseline, trial, checked)?;
+        let rebound = await project.inspect(trial.revision, [change.target], work)?;
+        let expected_name = if change.alias {source->name} else { request.replacement };
+        if rebound[0].name != expected_name || rebound[0].kind != source->kind =>
+            throw Conflict { "the changed declaration did not resolve" };
+        same_sites(change.expected, binding(rebound[0], change.target)?)?;
+    }
+    await project.close()?;
+    for file in change.files {
+        if original_text(request.opened, file.original.path)? != file.original.text =>
+            throw AnalysisError::Stale;
+    }
+    return change;
+}
+
+private const fn show(change:Preview) {
+    println("Rename preview  ·  Debug + Release  ·  no files changed");
+    println("Project sources only. Check external callers and string keys separately.");
+    if change.field {
+        println("Field names can be data. String keys will not be edited.");
+        if change.reads.native => println("  Native interface affected. Review ABI compatibility.");
+        if !change.reads.complete =>
+            println("  Incomplete field-name coverage. Manual review required.");
+        for read in change.reads.sites {
+            println(
+                f"  Reflected name read at {read.path} bytes [{read.span.start}, {read.span.end})"
+            );
+        }
+    }
+    for file in change.files {
+        println(file.original.path);
+        for edit in file.edits {
+            println(
+                f"  bytes [{edit.span.start}, {edit.span.end})  {edit.expected} -> {edit.replacement}"
+            );
+        }
+    }
+}
+
+const async fn rename(&&args: Vector<String>) -> i32 {
+    let usage = "Usage: carven rename <function> <new-name> --dry-run\n       carven rename <file.cv> --at <line:column> <new-name> --dry-run";
+    if args.length() == 2 && (args[1] == "--help" || args[1] == "-h") {
+        println(usage);
+        println("Preview an internal function, import alias or field rename in Debug and Release.");
+        println(
+            "Positions use one-based Unicode scalars. Review external callers and string keys separately."
+        );
+        return 0;
+    }
+    let located = args.length() == 6 && args[2] == "--at";
+    if (!located && args.length() != 4) || args.last() != "--dry-run" {
+        eprintln(usage);
+        return 2;
+    }
+    try {
+        var request = Request {
+            directory:project_root(canonical(".")?)?,
+            replacement:args[args.length()-2],
+            work:default_work,
+            ...
+        };
+        if located {
+            let path = canonical(args[1])?;
+            if !contains_path(request.directory, path) =>
+                throw Conflict { "outside the editable project" };
+            let text = read_text(path)?;
+            let offset = selection_offset(source_info(path, text.bytes, ""), text.bytes, args[3]);
+            if offset >= text.byte_length() => throw Conflict { "invalid position" };
+            request.focus = { path, offset, true };
+        } else {
+            if !identifier(args[1]) || args[1] == "_" || args[1] == "main" =>
+                throw Conflict { "rename requires distinct identifiers other than main or _" };
+            request.name = args[1];
+        }
+        let result = await preview(&&request)?;
+        show(result);
+        return 0;
+    } catch {
+        Conflict(error) => eprintln(f"rename blocked: {error.message}"),
+        AnalysisError(error) => eprintln("rename blocked by analysis: ", error),
+        FileError(error) => eprintln("rename could not read project: ", error),
+    }
+    return 2;
+}
+
+private const fn workspace_edit(
+    request:JSONValue,
+    change:Preview
+) -> JSONValue throw JSONValueError {
+    var result = JSONValue::object();
+    var changes = JSONValue::array();
+    let preparing = request.get("query")?.get_str("kind")? == "prepareRename";
+    for file in change.files {
+        let path = file.original.path;
+        let bytes = file.original.text.bytes;
+        if preparing && change.selected.path != path => continue;
+        let info = source_info(path, bytes, "");
+        var edits = JSONValue::array();
+        for edit in file.edits {
+            if preparing && change.selected.span.start != edit.span.start => continue;
+            var row = JSONValue::object();
+            let bounds = indexed_range(bytes, info, byte_span(edit.span.start, edit.span.end))?;
+            if bounds.kind() == .Null => throw .MissingKey;
+            row.set("range", &&bounds)?;
+            if preparing {
+                row.set("placeholder", JSONValue::string(edit.expected))?;
+                return row;
+            }
+            row.set("newText", JSONValue::string(edit.replacement))?;
+            edits.push(&&row)?;
+        }
+        var uri = uri_from_path(path);
+        var version = JSONValue::null();
+        for input in request.elements_at("overlays")? {
+            if input.get_str("path")? != path => continue;
+            uri = input.get_string("uri")?;
+            version = JSONValue::integer(input.get_i64("version")?);
+            break;
+        }
+        var document = JSONValue::object();
+        document.set("uri", JSONValue::string(uri))?;
+        document.set("version", &&version)?;
+        var group = JSONValue::object();
+        group.set("textDocument", &&document)?;
+        group.set("edits", &&edits)?;
+        changes.push(&&group)?;
+    }
+    if preparing => throw .MissingKey;
+    result.set("documentChanges", &&changes)?;
+    return result;
+}
+
+// The host reads the plan from disk. Only a matching editor buffer can
+// participate, and it is not one of the project's source overlays.
+private const fn verify_script(path: str, text: str) throw Conflict {
+    try {
+        if equal_bytes(read_source_bytes(path, text.byte_length())?, text.bytes) => return;
+    } catch {
+        FileError(_) | SourceLimit(_) => {},
+    }
+    throw Conflict { "save or reload build.cv before renaming" };
+}
+
+const async fn editor_rename(&&request:JSONValue) -> JSONValue throw JSONValueError {
+    let query = request.get("query")?;
+    let prepare = query.get_str("kind")? == "prepareRename";
+    var selection = Request {
+        directory: request.get_string("root")?,
+        focus: { request.get_string("path")?, query.get_u64("offset")? as usize, true },
+        prepare:prepare,
+        replacement: if prepare { String {} } else {query.get_string("new_name")?},
+        work: request.get_u64("work")? as usize,
+        ...
+    };
+    var response = JSONValue::object();
+    response.set("path", request.get("path")?)?;
+    response.set("snapshot", request.get("snapshot")?)?;
+    try {
+        let script = join(selection.directory, "build.cv");
+        var saved = String {};
+        for input in request.elements_at("overlays")? {
+            let path = input.get_string("path")?;
+            if path == script {
+                saved = input.get_string("text")?;
+                verify_script(script, saved)?;
+                continue;
+            }
+            selection.opened.push({ &&path, input.get_string("text")? });
+        }
+        let change = await preview(&&selection)?;
+        if !saved.is_empty() => verify_script(script, saved)?;
+        if change.reads.native =>
+            throw Conflict { "native interface affected; review the ABI before renaming" };
+        if !change.reads.complete || !change.reads.sites.is_empty() => throw Conflict {
+            "field names may be observed as data; review with carven rename --dry-run"
+        };
+        response.set("items", workspace_edit(request, change)?)?;
+        response.set("state", JSONValue::string("complete"))?;
+        return response;
+    } catch {
+        Conflict(error) => response.set("error", JSONValue::string(error.message))?,
+        AnalysisError(.Stale) => response.set(
+            "error",
+            JSONValue::string("project or editor inputs changed")
+        )?,
+        AnalysisError(_) => response.set(
+            "error",
+            JSONValue::string("incomplete project analysis")
+        )?,
+        FileError(_) => response.set("error", JSONValue::string("cannot read project sources"))?,
+        _ => rethrow,
+    }
+    response.set("state", JSONValue::string("partial"))?;
+    return response;
+}
+
+test "Analyzer: a rename preserves each entry's inputs across independent module numbering" {
+    let before = Snapshot {
+        modules: [
+            {
+                path: "a",
+                ...
+            },
+            {
+                path: "b",
+                ...
+            }
+        ],
+        ...
+    };
+    let after = Snapshot {
+        modules: [
+            {
+                path: "b",
+                ...
+            },
+            {
+                path: "a",
+                ...
+            }
+        ],
+        ...
+    };
+    let original = Diagnostics {
+        reached: [[0, 1], [1]],
+        ...
+    };
+    try {
+        same_inputs(
+            before,
+            original,
+            after,
+            {
+                reached: [[0, 1], [0]],
+                ...
+            }
+        )?;
+    } catch {
+        Conflict(issue) => fail(issue.message),
+    }
+    // The union is unchanged but the second entry now reaches a instead of b.
+    try {
+        same_inputs(
+            before,
+            original,
+            after,
+            {
+                reached: [[1, 0], [1]],
+                ...
+            }
+        )?;
+        fail("a different per-entry dependency must block the rename");
+    } catch {
+        Conflict(_) => {},
+    }
+}

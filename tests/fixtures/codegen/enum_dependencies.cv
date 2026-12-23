@@ -1,0 +1,13 @@
+import .enum_case_use using is_hot;
+import .enum_frozen using frozen;
+import .enum_layout using { NarrowTag, Packet, Reading, hot }
+
+fn identity<T>(&&value: T) -> T => value;
+
+private fn main() {
+    let empty: [Reading; 1] = {};
+    let readings: Vector<NarrowTag> = [empty[0].tag, frozen[0].tag, frozen[1].tag];
+    let tag = readings[1];
+    let packet = Packet::Sample({ tag: identity(&&tag) });
+    println(readings[0] as u8, readings[1] as u8, readings[2] as u8, is_hot(packet), is_hot(hot()));
+}

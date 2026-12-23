@@ -1,0 +1,353 @@
+import .request using ProductMode;
+import project.load using { SourceFiles, module_source }
+import project.model using LoadError;
+import std::collections using { ByteDigest, HashMap, Lookup }
+import std::compiler using NominalLayout;
+import std::compiler.installation using { compiler, installation_identity }
+import std::fs using {
+    FileError,
+    canonical,
+    content_revision,
+    join,
+    link_status,
+    read_bytes,
+    read_text,
+    resolve,
+    status
+}
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::meta using { field, meta }
+import std::process using ProcessError;
+import std::utf using starts_with;
+
+const manifest_path = "manifest.json";
+
+struct SourceEvidence {
+    name: String,
+    path: String,
+    digest: String,
+}
+
+struct ReuseEvidence {
+    key: String,
+    sources: Vector<SourceEvidence>,
+    headers: HashMap<String, String>,
+}
+
+private const fn finish(digest: ByteDigest) -> String {
+    let (first, second) = digest.value();
+    return f"{first:016x}{second:016x}";
+}
+
+const fn digest(bytes: [u8]) -> String {
+    var state = ByteDigest::new();
+    state.update(bytes);
+    return finish(state);
+}
+
+private const fn frame(&state: ByteDigest, value: str) {
+    state.update(f"{value.byte_length()}:".bytes);
+    state.update(value.bytes);
+}
+
+private const fn paths(&state: ByteDigest, values: [String]) {
+    frame(&state, f"{values.length()}");
+    for value in values {
+        frame(&state, value);
+    }
+}
+
+// The editor and driver are separate processes. Bind observations to the
+// selected compiler file and installation, never to the editor image.
+const fn workspace_key(workspace: str, sdk: str, directory: str, roots: [String]) -> String {
+    try {
+        let program = compiler()?;
+        let revision = revision_stamp(program);
+        if revision.is_empty() => return String {};
+        var state = ByteDigest::new();
+        frame(&state, program);
+        frame(&state, revision);
+        frame(&state, installation_identity(sdk)?);
+        frame(&state, workspace);
+        frame(&state, sdk);
+        frame(&state, directory);
+        paths(&state, roots);
+        return finish(state);
+    } catch {
+        FileError(_) | ProcessError(_) => return String {},
+    }
+}
+
+// Programs, archives, and test runners each have a distinct entry contract.
+const fn product_key(
+    compiler: str,
+    root: str,
+    sdk: str,
+    directory: str,
+    roots: [String],
+    includes: [String],
+    mode: ProductMode,
+    layouts: [NominalLayout],
+    implementations: Lookup<Vector<(String, String)>>
+) -> String {
+    if compiler.is_empty() => return String {};
+    var state = ByteDigest::new();
+    let domain = match mode {
+        .Tests(_) => "carven-test-product-v2",
+        .Library(_) => "carven-library-product-v2",
+        .Program(_) => "carven-program-product-v2",
+        .Executable(_) => "carven-executable-product-v2",
+    };
+    frame(&state, domain);
+    frame(&state, compiler);
+    frame(&state, root);
+    frame(&state, sdk);
+    frame(&state, directory);
+    paths(&state, roots);
+    paths(&state, includes);
+    if !layouts.is_empty() {
+        frame(&state, "archive-layouts");
+        frame(&state, f"{layouts.length()}");
+        for layout in layouts {
+            const for member in meta<NominalLayout>().fields {
+                frame(&state, field(layout, member));
+            }
+        }
+    }
+    match mode {
+        .Tests(.Found(plan)) => {
+            frame(&state, "test-plan");
+            paths(&state, plan.roots);
+            paths(&state, plan.excluded);
+            paths(&state, plan.checked);
+            frame(&state, if plan.independent { "suite" } else { "product" });
+        },
+        _ => {},
+    }
+    match implementations {
+        .Missing => {},
+        .Found(archives) => {
+            frame(&state, "implementations");
+            for (manifest, digest) in archives {
+                frame(&state, manifest);
+                frame(&state, digest);
+            }
+        },
+    }
+    return finish(state);
+}
+
+const fn header_path(path: str, includes: [String]) -> String throw FileError {
+    if starts_with(path, "/") || (path.byte_length() > 1 && path.bytes[1] == 0x3a) {
+        return resolve(path)?;
+    }
+    for include in includes {
+        let candidate = join(include, path);
+        if status(candidate)? == .File => return canonical(candidate)?;
+    }
+    return path;
+}
+
+const fn owned_path(path: str) -> bool {
+    if path == manifest_path || path == "program.cpp" => return true;
+    if !starts_with(path, "modules/") && !starts_with(path, "carven/") => return false;
+    var begin = 0usize;
+    for end in 0..path.byte_length() + 1 {
+        if end < path.byte_length() && path.bytes[end] != 0x2f {
+            if path.bytes[end] == 0x5c || path.bytes[end] == 0x3a => return false;
+            continue;
+        }
+        let component = str::from_utf8_unchecked(path.bytes.slice(begin, end));
+        if component.is_empty() || component == "." || component == ".." => return false;
+        begin = end + 1;
+    }
+    return true;
+}
+
+private const revision_prefix = "revision:";
+
+const fn revision_stamp(path: str) -> String =>
+    match content_revision(path) {
+        .Found(revision) => f"{revision_prefix}{revision}",
+        .Missing => String {},
+    };
+
+// A revision proves the exact physical path and regular file's contents.
+// A content digest remains valid on hosts with no such filesystem evidence.
+const fn output_current(directory: str, relative: str, stamp: str) -> bool throw FileError {
+    if !owned_path(relative) => return false;
+    let path = join(directory, relative);
+    if starts_with(stamp, revision_prefix) => return revision_stamp(path) == stamp;
+    return link_status(path)? == .File
+        && canonical(path)? == path
+        && digest(read_bytes(path)?) == stamp;
+}
+
+// A request can certify only the exact inventory it independently produced.
+// Carry one prior certification only across identical publications. An edit
+// drops it immediately, regardless of which requests produced the files.
+private const fn proof(key: str, seal: str) -> String => digest(f"{key}:{seal}".bytes);
+
+struct Certification {
+    seal: String,
+    proof: String,
+}
+
+const fn last_proof(manifest: JSONValue) -> Certification {
+    try {
+        let seal = manifest.get_string("reuse_digest")?;
+        let producers = manifest.elements_at("producers")?;
+        if producers.is_empty() => return {};
+        return {
+            seal: &&seal,
+            proof: producers[0].as_string()?
+        };
+    } catch {
+        JSONValueError(_) => return {},
+    }
+}
+
+// The seal covers the published inventory too, including all native-unit metadata.
+const fn record_reuse(
+    &manifest: JSONValue,
+    evidence: ReuseEvidence,
+    outputs: [(String, String)],
+    previous: Certification
+) throw JSONValueError {
+    var record = JSONValue::object();
+    var sources = JSONValue::array();
+    for source in evidence.sources {
+        var row = JSONValue::object();
+        row.set("module", JSONValue::string(source.name))?;
+        row.set("path", JSONValue::string(source.path))?;
+        row.set("digest", JSONValue::string(source.digest))?;
+        sources.push(&&row)?;
+    }
+    record.set("sources", &&sources)?;
+    var headers = JSONValue::object();
+    for observed in evidence.headers.entries() {
+        headers.append_member(observed.key, JSONValue::string(observed.value))?;
+    }
+    record.set("headers", &&headers)?;
+    var artifacts = JSONValue::object();
+    for (path, stamp) in outputs {
+        artifacts.append_member(path, JSONValue::string(stamp))?;
+    }
+    record.set("outputs", &&artifacts)?;
+    manifest.set("reuse", &&record)?;
+    let encoded = manifest.to_json()?;
+    let seal = digest(encoded.bytes);
+    let producer = proof(evidence.key, seal);
+    var proofs = JSONValue::array();
+    proofs.push(JSONValue::string(producer))?;
+    if previous.seal == seal && previous.proof != producer =>
+        proofs.push(JSONValue::string(previous.proof))?;
+    manifest.set("reuse_digest", JSONValue::string(seal))?;
+    manifest.set("producers", &&proofs)?;
+}
+
+private const fn certified(&manifest: JSONValue, key: str) -> bool throw JSONValueError {
+    let seal = manifest.get_string("reuse_digest")?;
+    let requested = proof(key, seal);
+    var found = false;
+    for producer in manifest.elements_at("producers")? {
+        if producer.as_str()? == requested => found = true;
+    }
+    if !found => return false;
+    manifest.erase("producers")?;
+    manifest.erase("reuse_digest")?;
+    let encoded = manifest.to_json()?;
+    return digest(encoded.bytes) == seal;
+}
+
+// Re-resolve the module and header spellings before trusting any old path.
+const fn product_current(
+    key: str,
+    directory: str,
+    root: str,
+    sdk: str,
+    includes: [String]
+) -> bool {
+    try {
+        if key.is_empty() => return false;
+        let path = join(directory, manifest_path);
+        if status(path)? != .File || canonical(path)? != path => return false;
+        let published = read_text(path)?;
+        var manifest = JSONValue::parse(published)?;
+        if !manifest.get_bool("cacheable")? => return false;
+        if !certified(&manifest, key)? => return false;
+        let record = manifest.get("reuse")?;
+        let files = SourceFiles {
+            root: root,
+            sdk: sdk,
+            overlays: [],
+        };
+        for source in record.elements_at("sources")? {
+            let snapshot = module_source(files, source.get_str("module")?, ~0usize)?;
+            if snapshot.path != source.get_str("path")?
+                || digest(snapshot.bytes) != source.get_str("digest")? =>
+                return false;
+        }
+        for (spelling, previous) in record.members_at("headers")? {
+            if header_path(spelling, includes)? != previous.as_str()? => return false;
+        }
+        for (relative, previous) in record.members_at("outputs")? {
+            if relative == manifest_path
+                || !output_current(directory, relative, previous.as_str()?)? =>
+                return false;
+        }
+        return read_text(path)? == published;
+    } catch {
+        FileError(_) | LoadError(_) | JSONParseError(_) | JSONValueError(_) => return false,
+    }
+}
+
+const test "Products: alternating producers must each have checked this exact product" {
+    try {
+        var product = JSONValue::object();
+        record_reuse(
+            &product,
+            {
+                key: "A",
+                headers: HashMap<String, String>::new(),
+                ...
+            },
+            [],
+            {}
+        )?;
+        let first = last_proof(product);
+        let request = ReuseEvidence {
+            key: "B",
+            headers: HashMap<String, String>::new(),
+            ...
+        };
+        var same = JSONValue::object();
+        record_reuse(&same, request, [], first)?;
+        check(!certified(&same, "C")?);
+        check(certified(&same, "A")?);
+        var changed = JSONValue::object();
+        record_reuse(&changed, request, [("program.cpp", "new")], first)?;
+        check(changed.elements_at("producers")?.length() == 1);
+        check(!certified(&changed, "A")?);
+        check(certified(&changed, "B")?);
+    } catch {
+        JSONValueError(_) => check(false),
+    }
+}
+
+const test "Products: incomplete producer lists cannot certify a prior result" {
+    try {
+        var product = JSONValue::object();
+        product.set("reuse_digest", JSONValue::string("seal"))?;
+        product.set("producers", JSONValue::array())?;
+        let empty = last_proof(product);
+        check(empty.seal.is_empty() && empty.proof.is_empty());
+        var producers = JSONValue::array();
+        producers.push(JSONValue::boolean(false))?;
+        product.set("producers", &&producers)?;
+        let invalid = last_proof(product);
+        check(invalid.seal.is_empty() && invalid.proof.is_empty());
+    } catch {
+        JSONValueError(_) => check(false),
+    }
+}

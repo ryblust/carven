@@ -1,0 +1,29 @@
+import std::build.project using ResolvedProject;
+
+// Run the same consumer against the installed Hosting SDK without building the compiler.
+let project = ResolvedProject::resolve(
+    {
+        build_directory: "build/tests/installed-hosting",
+        tests: [
+            {
+                name: "hosting-cpp",
+                sources: [
+                    "tests/hosting/main.cpp",
+                    "tests/hosting/pending.cv",
+                    "tests/hosting/compiled.cv"
+                ],
+                options: {
+                    settings: [.CppStandard(.Cpp23)],
+                    native: {
+                        libraries: [.Hosting],
+                        ...
+                    },
+                },
+                ...
+            }
+        ],
+        ...
+    },
+    {}
+)?;
+project.run_tests(.Automatic)?;

@@ -1,0 +1,8 @@
+import .even using is_even;
+
+fn is_odd(value: i32) -> bool {
+    if value == 0 {
+        return false;
+    }
+    return is_even(value - 1);
+}

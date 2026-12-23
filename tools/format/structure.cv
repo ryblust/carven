@@ -1,0 +1,587 @@
+import frontend.lexing.concrete using { absent, ending, starting }
+import frontend.lexing.token using TokenKind;
+import frontend.parsing.concrete using ConcreteSyntax;
+import frontend.parsing.tree using {
+    BranchBody,
+    ExprID,
+    OptionalExpr,
+    PatternID,
+    Statement,
+    TryForm
+}
+import source.text using Span;
+
+enum ContinuationKind {
+    Body,
+    AttachedBody,
+    Condition,
+    ArrowCondition,
+    IfBranch(usize),
+    Logical,
+    Pipeline,
+    Alternatives,
+}
+
+enum Gap {
+    Preserve,
+    Join,
+    Space,
+}
+
+struct Continuation {
+    kind: ContinuationKind,
+    end: usize,
+    separators: Vector<usize>,
+    previous: usize,
+}
+
+// Several syntax owners can begin at the same token (a && b || c). The
+// surrounding role wins until an operand asks for a smaller interval.
+const fn form_within(forms: [Continuation], first: usize, end: usize, logical_only: bool) -> usize {
+    var index = first;
+    while index != absent {
+        if forms[index].end <= end && (!logical_only || forms[index].kind == .Logical) =>
+            return index;
+        index = forms[index].previous;
+    }
+    return absent;
+}
+
+private const fn statement_value(statement: Statement) -> OptionalExpr =>
+    match statement.kind {
+        .Bind(_, _, _, value)
+            | .Assign(_, _, value)
+            | .Expression(value)
+            | .Return(value)
+            | .Throw(value) => .Value(value),
+        _ => .None,
+    };
+
+// These forms own breakable delimiters and can use their own layout when
+// they begin on the arrow line. A hanging form is still available if needed.
+private const fn owns_layout(source: ConcreteSyntax, value: ExprID) -> bool =>
+    match source.expressions[value.index].kind {
+        .Call(_, arguments)
+            | .Tuple(arguments)
+            | .Elements(arguments)
+            | .PositionalConstruct(_, arguments) => !arguments.is_empty(),
+        .Construct(_, fields, _) => !fields.is_empty(),
+        .If(_) | .Match(_) | .Try(_) => true,
+        .Group(inner) | .Await(inner) | .Propagate(inner) | .Cast(inner, _) | .Field(inner, _) =>
+            owns_layout(source, inner),
+        _ => false,
+    };
+
+// AST-owned boundaries supplement authored trivia. This table contains no text
+// and does not infer statement structure from punctuation or source lines.
+class Structure {
+    minimum: Vector<usize>,
+    import_gaps: Vector<bool>,
+    gaps: Vector<Gap>,
+    continuations: Vector<usize>,
+    forms: Vector<Continuation>,
+    openings: Vector<usize>,
+
+    private const fn mark(&self, index: usize, breaks: usize) {
+        if index != absent && index < self.minimum.length() && self.minimum[index] < breaks {
+            self.minimum[index] = breaks;
+        }
+    }
+
+    private const fn block(&self, open: usize, matching: [usize], empty: bool) {
+        if open == absent || matching[open] == absent => return;
+        let close = matching[open];
+        if close == open + 1 && !empty => return;
+        self.mark(open + 1, 1);
+        self.mark(close, 1);
+    }
+
+    private const fn loop_body(
+        &self,
+        source: ConcreteSyntax,
+        matching: [usize],
+        span: Span,
+        body: [Statement]
+    ) {
+        let close = ending(source.concrete.tokens, span.end as usize);
+        if close != absent && source.concrete.tokens[close].kind == .RightBrace {
+            self.block(matching[close], matching, true);
+        }
+        self.statements(source, matching, body);
+    }
+
+    private const fn statements(
+        &self,
+        source: ConcreteSyntax,
+        matching: [usize],
+        body: [Statement]
+    ) {
+        for statement in body {
+            self.mark(starting(source.concrete.tokens, statement.span.start as usize), 1);
+            match statement.kind {
+                .While(condition, nested) => {
+                    match condition {
+                        .Value(value) => self.condition(source, value),
+                        .None => {},
+                    }
+                    self.loop_body(source, matching, statement.span, nested);
+                },
+                .CFor(loop) => self.loop_body(source, matching, statement.span, loop.body),
+                .For(loop) => self.loop_body(source, matching, statement.span, loop.body),
+                _ => {},
+            }
+        }
+    }
+
+    private const fn branch(
+        &self,
+        source: ConcreteSyntax,
+        matching: [usize],
+        body: BranchBody,
+        compact: bool
+    ) {
+        if !body.braced => return;
+        var expand = body.statements.length() > (if compact { 1usize } else { 0usize });
+        match body.tail {
+            .Value(_) => {
+                if !body.statements.is_empty() => expand = true;
+            },
+            _ => {},
+        }
+        if compact && body.statements.length() == 1 {
+            match body.statements[0].kind {
+                .While(_, _)
+                    | .For(_)
+                    | .CFor(_)
+                    | .Control(_)
+                    | .ConstBlock(_, _) => { expand = true; },
+                _ => {},
+            }
+        }
+        if expand {
+            let open = starting(source.concrete.tokens, body.span.start as usize);
+            if open != absent && source.concrete.tokens[open].kind == .LeftBrace {
+                self.block(open, matching, false);
+                self.statements(source, matching, body.statements);
+            }
+        }
+    }
+
+    private const fn continuation(
+        &self,
+        first: usize,
+        end: usize,
+        kind: ContinuationKind,
+        &&separators: Vector<usize>
+    ) {
+        let indented = match kind {
+            .Body | .AttachedBody => first,
+            .Logical | .Pipeline | .IfBranch(_) => end,
+            .Condition | .ArrowCondition | .Alternatives => separators[0],
+        };
+        let limit = if kind == .Condition || kind == .ArrowCondition { end - 1 } else { end };
+        for index in indented..limit {
+            self.continuations[index] += 1;
+        }
+        let previous = self.openings[first];
+        self.openings[first] = self.forms.length();
+        self.forms.push({
+            kind: kind,
+            end: end,
+            separators: &&separators,
+            previous: previous,
+        });
+    }
+
+    private const fn logical_separators(
+        self,
+        source: ConcreteSyntax,
+        value: ExprID
+    ) -> Vector<usize> {
+        let expr = source.expressions[value.index];
+        match expr.kind {
+            .Binary(.AndAnd, _, _) | .Binary(.OrOr, _, _) => {},
+            _ => return [],
+        }
+        let first = starting(source.concrete.tokens, expr.span.start as usize);
+        let last = ending(source.concrete.tokens, expr.span.end as usize);
+        if first == absent || last == absent => return [];
+        let form = form_within(self.forms, self.openings[first], last + 1, true);
+        if form != absent && self.forms[form].end == last + 1 => return self.forms[form].separators;
+        return [];
+    }
+
+    private const fn chain_form(
+        &self,
+        source: ConcreteSyntax,
+        span: Span,
+        kind: TokenKind,
+        left: ExprID,
+        form: ContinuationKind
+    ) {
+        let tokens = source.concrete.tokens;
+        let first = starting(tokens, span.start as usize);
+        let last = ending(tokens, span.end as usize);
+        let left_end = ending(tokens, source.expressions[left.index].span.end as usize);
+        if first == absent || last == absent || left_end == absent => return;
+        let operator = left_end + 1;
+        if operator >= last || tokens[operator].kind != kind => return;
+        let previous = self.openings[first];
+        if previous != absent
+            && self.forms[previous].kind == form
+            && tokens[self.forms[previous].separators[0]].kind == kind
+            && (self.forms[previous].end == operator
+                || (form == .Pipeline
+                    && self.forms[previous].end + 1 == operator
+                    && tokens[left_end].kind == .Question))
+        {
+            self.forms[previous].end = last + 1;
+            self.forms[previous].separators.push(operator);
+        } else {
+            self.continuation(first, last + 1, form, [operator]);
+        }
+    }
+
+    // Parser expressions are published after their operands. Extend a chain
+    // before any surrounding statement assigns its own continuation layout.
+    private const fn chain_forms(&self, source: ConcreteSyntax) {
+        for expression in source.expressions {
+            match expression.kind {
+                .Binary(kind, left, _) if kind == .AndAnd || kind == .OrOr =>
+                    self.chain_form(source, expression.span, kind, left, .Logical),
+                .Pipeline(_, arguments) =>
+                    self.chain_form(source, expression.span, .PipeGreater, arguments[0], .Pipeline),
+                _ => {},
+            }
+        }
+    }
+
+    private const fn condition(&self, source: ConcreteSyntax, value: ExprID) {
+        let tokens = source.concrete.tokens;
+        let span = source.expressions[value.index].span;
+        let first = starting(tokens, span.start as usize);
+        let last = ending(tokens, span.end as usize);
+        if first == absent || last == absent || last + 1 >= tokens.length() => return;
+        // The branch opener belongs to the same fit decision as the condition.
+        let opener = last + 1;
+        if tokens[opener].kind != .LeftBrace && tokens[opener].kind != .FatArrow => return;
+        self.gaps[first] = .Space;
+        let separators = self.logical_separators(source, value);
+        if separators.is_empty() {
+            self.gaps[opener] = .Space;
+            return;
+        }
+        let kind = if tokens[opener].kind == .FatArrow {
+            ContinuationKind::ArrowCondition
+        } else {
+            ContinuationKind::Condition
+        };
+        self.continuation(first, opener + 1, kind, &&separators);
+    }
+
+    private const fn arrow_body(
+        &self,
+        source: ConcreteSyntax,
+        arrow: usize,
+        last: usize,
+        expression: OptionalExpr,
+        attach: bool
+    ) {
+        let first = arrow + 1;
+        if source.concrete.tokens[first].kind == .LeftBrace {
+            self.gaps[first] = .Space;
+            return;
+        }
+        let kind = match expression {
+            .Value(value) if attach && owns_layout(source, value) => ContinuationKind::AttachedBody,
+            _ => ContinuationKind::Body,
+        };
+        self.continuation(first, last + 1, kind, []);
+    }
+
+    // An arrow branch is a parser-owned header followed by one simple statement.
+    // The statement's expression keeps its ordinary list and operator rules.
+    private const fn if_branch(
+        &self,
+        source: ConcreteSyntax,
+        matching: [usize],
+        condition: OptionalExpr,
+        body: BranchBody
+    ) {
+        if body.braced {
+            match condition {
+                .Value(id) => self.condition(source, id),
+                .None => {},
+            }
+            self.branch(source, matching, body, false);
+            return;
+        }
+
+        let tokens = source.concrete.tokens;
+        let arrow = starting(tokens, body.span.start as usize);
+        let last = ending(tokens, body.span.end as usize);
+        if arrow == absent || arrow == 0 || last == absent || tokens[arrow].kind != .FatArrow =>
+            return;
+        let statement = starting(tokens, body.statements[0].span.start as usize);
+        if statement != arrow + 1 => return;
+        var first = arrow - 1;
+        var separators: Vector<usize> = [];
+        match condition {
+            .Value(id) => {
+                let predicate = starting(tokens, source.expressions[id.index].span.start as usize);
+                if predicate == absent || predicate == 0 || tokens[predicate - 1].kind != .If =>
+                    return;
+                first = predicate - 1;
+                self.gaps[predicate] = .Space;
+                separators = self.logical_separators(source, id);
+            },
+            .None => {
+                if tokens[first].kind != .Else => return;
+            },
+        }
+
+        self.gaps[arrow] = .Space;
+        self.continuation(first, last + 1, .IfBranch(arrow), &&separators);
+        if tokens[last + 1].kind == .Else => self.mark(last + 1, 1);
+    }
+
+    private const fn arm_body(
+        &self,
+        source: ConcreteSyntax,
+        matching: [usize],
+        guard: OptionalExpr,
+        body: BranchBody
+    ) {
+        match guard {
+            .Value(value) => self.condition(source, value),
+            .None => {},
+        }
+        let first = starting(source.concrete.tokens, body.span.start as usize);
+        let last = ending(source.concrete.tokens, body.span.end as usize);
+        if first == absent || first == 0 || last == absent => return;
+        self.gaps[first - 1] = .Space;
+        if body.braced {
+            self.gaps[first] = .Space;
+            self.branch(source, matching, body, true);
+        } else {
+            let value = if body.statements.is_empty() { body.tail } else {
+                statement_value(body.statements[0])
+            };
+            self.arrow_body(source, first - 1, last, value, true);
+        }
+    }
+
+    private const fn try_expression(
+        &self,
+        source: ConcreteSyntax,
+        matching: [usize],
+        form: TryForm
+    ) {
+        let tokens = source.concrete.tokens;
+        let open = starting(tokens, form.body.span.start as usize);
+        if open != absent {
+            self.gaps[open] = .Space;
+            self.block(open, matching, false);
+            self.statements(source, matching, form.body.statements);
+            match form.body.tail {
+                .Value(value) => self.mark(
+                    starting(tokens, source.expressions[value.index].span.start as usize),
+                    1
+                ),
+                .None => {},
+            }
+        }
+        let close = ending(tokens, form.span.end as usize);
+        if close != absent && tokens[close].kind == .RightBrace {
+            let handlers = matching[close];
+            if handlers != absent && handlers != 0 {
+                self.gaps[handlers - 1] = .Space;
+                self.gaps[handlers] = .Space;
+                self.block(handlers, matching, false);
+            }
+        }
+        for arm in form.arms {
+            self.mark(starting(tokens, arm.span.start as usize), 1);
+            self.arm_body(source, matching, arm.guard, arm.body);
+        }
+    }
+
+    private const fn alternatives(&self, source: ConcreteSyntax, value: PatternID) {
+        let pattern = source.patterns[value.index];
+        let first = starting(source.concrete.tokens, pattern.span.start as usize);
+        let last = ending(source.concrete.tokens, pattern.span.end as usize);
+        if first == absent || last == absent => return;
+        match pattern.kind {
+            .Or(items) => {
+                var separators: Vector<usize> = [];
+                for index in 1..items.length() {
+                    let start = starting(
+                        source.concrete.tokens,
+                        source.patterns[items[index].index].span.start as usize
+                    );
+                    if start == absent
+                        || start == 0
+                        || source.concrete.tokens[start - 1].kind != .Pipe =>
+                        return;
+                    separators.push(start - 1);
+                }
+                if !separators.is_empty() =>
+                    self.continuation(first, last + 1, .Alternatives, &&separators);
+            },
+            _ => {},
+        }
+    }
+
+    const fn scan(source: ConcreteSyntax, matching: [usize]) -> Structure {
+        let tokens = source.concrete.tokens;
+        var result = Structure {
+            minimum: [],
+            import_gaps: [],
+            gaps: [],
+            continuations: [],
+            forms: [],
+            openings: [],
+        };
+        var starts: Vector<bool> = [];
+        var ends: Vector<bool> = [];
+        for _ in tokens {
+            result.minimum.push(0);
+            result.import_gaps.push(false);
+            result.gaps.push(.Preserve);
+            result.continuations.push(0);
+            result.openings.push(absent);
+            starts.push(false);
+            ends.push(false);
+        }
+        result.chain_forms(source);
+        var imports: Vector<Span> = [];
+        for imported in source.imports {
+            imports.push(imported.span);
+        }
+        for imported in source.headers {
+            imports.push(imported.span);
+        }
+        for span in imports {
+            let first = starting(tokens, span.start as usize);
+            let last = ending(tokens, span.end as usize);
+            if first != absent {
+                starts[first] = true;
+            }
+            if last != absent {
+                ends[last] = true;
+            }
+        }
+        for index in 1..tokens.length() {
+            if ends[index - 1] {
+                if starts[index] {
+                    result.import_gaps[index] = true;
+                    result.mark(index, 1);
+                } else if index + 1 < tokens.length() {
+                    result.mark(index, 2);
+                }
+            }
+        }
+
+        for function in source.functions {
+            if function.role == .Entry {
+                match function.body {
+                    .Source(body) => result.statements(source, matching, body),
+                    _ => {},
+                }
+                continue;
+            }
+            let open = starting(tokens, function.signature_span.end as usize);
+            let first = starting(tokens, function.signature_span.start as usize);
+            if first != absent && open != absent {
+                for index in (first + 1)..(open + 1) {
+                    result.gaps[index] = .Join;
+                }
+            }
+            if open != absent && tokens[open].kind == .LeftBrace {
+                result.block(open, matching, false);
+                match function.body {
+                    .Source(body) => result.statements(source, matching, body),
+                    _ => {},
+                }
+            } else if open != absent && tokens[open].kind == .FatArrow {
+                let end = ending(tokens, function.span.end as usize);
+                if end == absent => continue;
+                let value = match function.body {
+                    .Source(body) if body.length() == 1 => statement_value(body[0]),
+                    _ => OptionalExpr::None,
+                };
+                result.arrow_body(source, open, end, value, false);
+            }
+        }
+        for record in source.records {
+            let open = starting(tokens, record.signature_span.end as usize);
+            result.block(open, matching, false);
+            for field in record.fields {
+                result.mark(starting(tokens, field.signature_span.start as usize), 1);
+            }
+        }
+        for declared in source.enums {
+            let open = starting(tokens, declared.signature_span.end as usize);
+            result.block(open, matching, false);
+            for item in declared.cases {
+                result.mark(starting(tokens, item.span.start as usize), 1);
+            }
+        }
+        for declared_test in source.tests {
+            let close = ending(tokens, declared_test.span.end as usize);
+            if close != absent && tokens[close].kind == .RightBrace {
+                result.block(matching[close], matching, false);
+                result.statements(source, matching, declared_test.body);
+            }
+        }
+
+        for expression in source.expressions {
+            match expression.kind {
+                .PositionalConstruct(.Explicit(_), _) => {
+                    let close = ending(tokens, expression.span.end as usize);
+                    if close != absent {
+                        let open = matching[close];
+                        if open != absent => result.gaps[open] = .Space;
+                    }
+                },
+                .If(form) => {
+                    for branch in form.branches {
+                        result.if_branch(source, matching, .Value(branch.condition), branch.body);
+                    }
+                    match form.otherwise {
+                        .Value(body) => result.if_branch(source, matching, .None, body),
+                        _ => {},
+                    }
+                },
+                .Match(form) => {
+                    let close = ending(tokens, form.span.end as usize);
+                    if close != absent && tokens[close].kind == .RightBrace {
+                        result.block(matching[close], matching, false);
+                    }
+                    for arm in form.arms {
+                        result.mark(starting(tokens, arm.span.start as usize), 1);
+                        result.alternatives(source, arm.pattern);
+                        result.arm_body(source, matching, arm.guard, arm.body);
+                    }
+                },
+                .Try(form) => result.try_expression(source, matching, form),
+                .ConstBlock(block) => {
+                    let close = ending(source.concrete.tokens, expression.span.end as usize);
+                    if close != absent && source.concrete.tokens[close].kind == .RightBrace {
+                        result.block(matching[close], matching, true);
+                    }
+                    result.statements(source, matching, block.body);
+                },
+                _ => {},
+            }
+        }
+        return result;
+    }
+
+    const fn breaks(self) -> [usize] => self.minimum;
+    const fn imports(self) -> [bool] => self.import_gaps;
+    const fn spacing(self) -> [Gap] => self.gaps;
+    const fn indentation(self) -> [usize] => self.continuations;
+    const fn entries(self) -> [Continuation] => self.forms;
+    const fn positions(self) -> [usize] => self.openings;
+}

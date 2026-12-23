@@ -1,0 +1,7 @@
+import .enum_layout using Packet;
+
+fn is_hot(packet: Packet) -> bool =>
+    match packet {
+        .Sample({ tag: .Hot }) => true,
+        _ => false,
+    };

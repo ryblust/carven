@@ -1,0 +1,106 @@
+import semantic.program.standard using { FactoryOwner, factories, factory_parameter }
+import semantic.type.canonical using {
+    BuiltinType,
+    SimdLayout,
+    SimdSlot,
+    builtin_name,
+    intrinsic_documentation,
+    simd_contracts,
+    simd_layout,
+    simd_matches
+}
+
+struct BuiltinMember {
+    name: String,
+    detail: String,
+    empty_arguments: bool,
+    property: bool,
+    parameters: Vector<String>,
+    note: String,
+    documentation: String,
+    declared_failures: i32,
+}
+
+const fn simd_parameter(layout: SimdLayout, slot: SimdSlot) -> String =>
+    match slot {
+        .Vector => builtin_name(layout.vector),
+        .Mask => builtin_name(layout.mask),
+        .Element => builtin_name(layout.element),
+        .Broadcast => f"{builtin_name(layout.element)} | {builtin_name(layout.vector)}",
+        .Bits => builtin_name(layout.bits),
+        .Index => "usize",
+        .Array => f"[{builtin_name(layout.element)}; {layout.lanes}]",
+        .Slice => f"[{builtin_name(layout.element)}]",
+        .Boolean => "bool",
+        .ByteVector => "byte vector",
+        .Indices => f"[u8; {layout.lanes}]",
+    };
+
+const fn factory_completions(
+    owner: FactoryOwner,
+    name: str,
+    element: str,
+    call: str
+) -> Vector<BuiltinMember> {
+    var result: Vector<BuiltinMember> = [];
+    let type = match owner {
+        .Vector => f"{name}<{element}>",
+        .Builtin(_) => String::from_str(name),
+    };
+    for factory in factories(owner) {
+        if !call.is_empty() && factory.name != call => continue;
+        let parameter = factory_parameter(factory.parameter, element);
+        var detail = f"fn {type}::{factory.name}({parameter}) -> {type}";
+        if !factory.failure.is_empty() => detail.append_format(f" throw {factory.failure}");
+        result.push({
+            name: factory.name,
+            detail: &&detail,
+            documentation: match (factory.operation, owner) {
+                (.SourceFunction(_), .Builtin(.Str)) if factory.parameter == .Bytes =>
+                    "Checks the bytes and borrows them as UTF-8 text.",
+                (.SourceFunction(_), .Builtin(.String)) if factory.parameter == .Bytes =>
+                    "Checks the bytes and copies them into an owned string.",
+                (.Intrinsic(.StrFromUtf8Unchecked), .Builtin(.String)) =>
+                    "Copies the bytes into an owned string. The input must already be valid UTF-8.",
+                (.Intrinsic(op), _) => intrinsic_documentation(op),
+                _ => "",
+            },
+            declared_failures: if factory.failure.is_empty() { 0 } else { 1 },
+            empty_arguments: factory.parameter == .None,
+            parameters: if call.is_empty() || parameter.is_empty() { [] } else { [parameter] },
+            ...
+        });
+    }
+    match owner {
+        .Vector => {},
+        .Builtin(kind) => {
+            match simd_layout(kind) {
+                .Present(layout) => {
+                    for contract in simd_contracts {
+                        if !call.is_empty() && contract.name != call => continue;
+                        if contract.factory && simd_matches(layout, kind, contract) {
+                            var inputs: Vector<String> = [];
+                            var parameters = String {};
+                            for slot in contract.inputs {
+                                if !parameters.is_empty() => parameters.append(", ");
+                                let input = simd_parameter(layout, slot);
+                                parameters.append(input);
+                                if !call.is_empty() => inputs.push(&&input);
+                            }
+                            result.push({
+                                name: contract.name,
+                                detail: f"fn {type}::{contract.name}({parameters}) -> {type}",
+                                documentation: intrinsic_documentation(.Simd(contract.operation)),
+                                empty_arguments: contract.inputs.is_empty(),
+                                parameters: &&inputs,
+                                ...
+                            });
+                        }
+                    }
+                },
+                .Absent => {},
+            }
+        },
+    }
+    return result;
+}

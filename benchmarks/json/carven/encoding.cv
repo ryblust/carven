@@ -1,0 +1,93 @@
+import .events using { Event, event_from_json, manual, reflected }
+import runner.arguments using { ArgumentError, report, sample_count, unknown_case }
+import std::fs using { FileError, read_text }
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::meta using active_case;
+import std::time using { TimePoint, TimeRangeError }
+
+private const fn encode_event(value: Event, const derive: bool) -> JSONValue throw JSONValueError {
+    const if derive {
+        return reflected(value)?;
+    }
+    else {
+        return manual(value)?;
+    }
+}
+
+private fn measure(
+    records: [Event],
+    iterations: u64,
+    const derive: bool,
+    const serialize: bool
+) throw JSONValueError + TimeRangeError {
+    var checksum = 0u64;
+    let started = TimePoint::now();
+    for _ in 0..iterations {
+        for record in records {
+            let encoded = encode_event(record, derive)?;
+            const if serialize {
+                checksum += encoded.to_json()?.byte_length() as u64;
+            }
+            else {
+                checksum += encoded.length()? as u64;
+            }
+        }
+    }
+    report(started, iterations, checksum)?;
+}
+
+private fn main(args) throw ArgumentError + FileError + JSONValueError + TimeRangeError {
+    if args.length() != 5 || args[3] != "1" => throw ArgumentError {
+        message: "expected a phase, iterations, input, batch 1, and encoder"
+    };
+    let provider = args[4].as_str();
+    if provider != "manual" && provider != "reflected" => throw unknown_case(provider);
+    let path = args[2].as_str();
+    var records: Vector<Event> = [];
+    try {
+        let document = JSONValue::parse(read_text(path)?)?;
+        for record in document.elements_at("records")? {
+            records.push(event_from_json(record)?);
+        }
+    } catch {
+        JSONParseError(error) => throw ArgumentError {
+            message: f"{path}: {active_case(error.kind).name} at byte {error.offset}"
+        },
+        JSONValueError(error) => throw ArgumentError {
+            message: f"invalid event data in {path}: {active_case(error).name}"
+        },
+    }
+    let phase = args[0].as_str();
+    let iterations = sample_count(args.slice(0, 2))?;
+    if phase == "verify" {
+        for record in records {
+            let result: JSONValue = if provider == "reflected" {
+                reflected(record)?
+            }
+            else {
+                manual(record)?
+            };
+            println(result.to_json()?);
+        }
+        return;
+    }
+    match phase {
+        "construct" => {
+            if provider == "reflected" {
+                measure(records, iterations, true, false)?;
+            }
+            else {
+                measure(records, iterations, false, false)?;
+            }
+        },
+        "serialize" => {
+            if provider == "reflected" {
+                measure(records, iterations, true, true)?;
+            }
+            else {
+                measure(records, iterations, false, true)?;
+            }
+        },
+        _ => throw unknown_case(phase),
+    }
+}

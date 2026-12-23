@@ -1,0 +1,43 @@
+import compilation.analysis using check_source;
+import compilation.report using CompilationFailure;
+import evaluation.native.model using limited_input;
+import tests.support.analysis using expect_source_error;
+
+test "C strings reject patterns, writable erasure and invalid static addresses" {
+    expect_source_error(
+        r#"fn main() { match 1 { c"no" => {}, _ => {} } }"#,
+        "not supported in patterns"
+    );
+    expect_source_error(r#"fn main() { let value = c"x" as ptr<&void>; }"#, "read-only C string");
+    expect_source_error(r#"const escaped = c"x" as ptr<void>; fn main() {}"#, "cannot be frozen");
+    expect_source_error(
+        r##"""
+        const fn restore<T>(address: ptr<void>, _: ptr<T>) -> ptr<T> => address as ptr<T>;
+
+        const {
+            let text = c"x";
+            let pointer = restore(text as ptr<void>, addressof(text));
+            if pointer != nullptr { println(*pointer); }
+        }
+
+        fn main() {}
+        """##,
+        "does not select a live object"
+    );
+}
+
+test "C strings: static pointer comparison reports unavailable execution" {
+    let source = r#"const same = c"x" == c"x"; fn main() {}"#;
+    try {
+        check_source(source.bytes, limited_input(1000000, .Empty))?;
+        fail("static pointer comparison unexpectedly became available");
+    } catch {
+        CompilationFailure(failure) => {
+            require(!failure.issues.is_empty());
+            match failure.issues[0] {
+                .Unavailable(_, _) => {},
+                _ => fail("an unavailable native operator is not a source error"),
+            }
+        },
+    }
+}

@@ -1,0 +1,367 @@
+import .model using limit_value;
+import .request using { NativeRequest, native_access, native_name }
+import .value using {
+    complete_provider_failure,
+    describe_operand,
+    describe_provider_failure,
+    describe_provider_result,
+    describe_source,
+    describe_tuple,
+    lift,
+    lift_source,
+    lower_completion,
+    lower_provider_completion,
+    provider_result_shape,
+    result_shape
+}
+import "execution.hpp" using carven::evaluation::native;
+import evaluation.execution.model using {
+    require_effect,
+    ExecutionRequest,
+    ProgramView,
+    State,
+    Transfer,
+    admit_construction,
+    check_construction,
+    construction_allowance,
+    selected,
+    unavailable_error
+}
+import evaluation.value.storage using {
+    Arguments,
+    ObjectID,
+    account_construction,
+    construction_sum,
+    object_row,
+    object_type,
+}
+import output.capture using OutputStream;
+import source.text using Span;
+import "completion.hpp";
+
+const fn invoke(
+    program: ProgramView,
+    request: NativeRequest,
+    arguments: Arguments,
+    source: usize,
+    span: Span,
+    &state: State
+) -> ObjectID throw Transfer + ExecutionRequest {
+    if request.asynchronous || request.place {
+        throw unavailable_error(
+            source,
+            span,
+            "native execution does not provide this async or reference ABI"
+        );
+    }
+
+    let (kind, name) = match request.operation {
+        .Function(name) => (0u8, name),
+        .Method(name) => (1u8, name),
+        .Field(name) => (2u8, name),
+        .Conversion(name) => (3u8, name),
+        .Provider(name, _) => (5u8, name),
+        .Unsupported => throw unavailable_error(
+            source,
+            span,
+            "native operation has no supported exact invocation identity"
+        ),
+    };
+    if kind != 0 && kind != 5 && !request.failures.is_empty() {
+        throw unavailable_error(
+            source,
+            span,
+            "native Source failures require a registered function"
+        );
+    }
+    if kind != 3 && name.is_empty() {
+        throw unavailable_error(
+            source,
+            span,
+            "native target needs a closed registered C++ identity"
+        );
+    }
+
+    match state.native {
+        .Empty => throw unavailable_error(
+            source,
+            span,
+            "native execution requires an execution provider"
+        ),
+        .Linked(catalog) => {
+            var inputs = native::arguments();
+            assert(
+                arguments.length() == request.parameters.length(),
+                "native operands retain checked parameter order"
+            );
+
+            var operand_slots = 0usize;
+            for index in 0..arguments.length() {
+                let object = selected(source, span, state.result.memory, arguments.held()[index])?;
+                let parameter = request.parameters[index];
+                match program.types[parameter.value_type.index].kind {
+                    .Record(_) | .Enum(_) => {
+                        if kind != 0 || parameter.access != .Read {
+                            throw unavailable_error(
+                                source,
+                                span,
+                                "native Source operands require a registered function and Read access"
+                            );
+                        }
+                        if object_type(state.result.memory, object.index).index
+                        != parameter.value_type.index {
+                            throw unavailable_error(
+                                source,
+                                span,
+                                "native Source operand has a different checked type"
+                            );
+                        }
+                        var proof: native::ResultTypes = native::result_types();
+                        operand_slots = construction_sum(
+                            operand_slots,
+                            describe_operand(program, parameter.value_type, source, span, &proof)?
+                        );
+                        (&inputs).add_source(&&proof);
+                        continue;
+                    },
+                    _ => {},
+                }
+                let is_native = match object_row(state.result.memory, object.index)[0].kind {
+                    .Native(_) => true,
+                    _ => false,
+                };
+                if parameter.access == .Write && !is_native {
+                    throw unavailable_error(
+                        source,
+                        span,
+                        "native Write needs an exact native receiver; source temporaries have no writeback contract"
+                    );
+                }
+
+                let value = lift(program, object, source, span, &state)?;
+                (&inputs).add(value, native_access(parameter.access), is_native);
+            }
+
+            let (result_kind, width, signed) = if kind == 5 {
+                provider_result_shape(program, request.result)
+            } else {
+                result_shape(program, request.result)
+            };
+            if kind == 3 && result_kind == 0 && name.is_empty() {
+                throw unavailable_error(
+                    source,
+                    span,
+                    "native conversion needs a closed registered destination carrier"
+                );
+            }
+            let result_name = match program.types[request.result.index].kind {
+                .CppNamed(name) => native_name(name),
+                _ => String {},
+            };
+            var results: native::ResultTypes = native::result_types();
+            let slots = match program.types[request.result.index].kind {
+                .Tuple(elements) => {
+                    describe_tuple(program, elements, false, source, span, &results)?;
+                    elements.length()
+                },
+                .Record(_) if kind == 5 => describe_provider_result(
+                    program,
+                    request.result,
+                    source,
+                    span,
+                    &results
+                )?,
+                .Record(_) | .Enum(_) | .Vector(_) if result_kind >= 10 => {
+                    if kind != 0 {
+                        throw unavailable_error(
+                            source,
+                            span,
+                            "native Source results require a registered function"
+                        );
+                    }
+                    describe_source(program, request.result, source, span, &results)?
+                },
+                _ => 0usize,
+            };
+            var failure_slots: Vector<usize> = [];
+            var output_slots = slots;
+            for failure in request.failures {
+                var proof: native::ResultTypes = native::result_types();
+                let bound = if kind == 5 {
+                    describe_provider_failure(program, failure, source, span, &proof)?
+                } else {
+                    describe_source(program, failure, source, span, &proof)?
+                };
+                if bound > output_slots => output_slots = bound;
+                failure_slots.push(bound);
+                (&results).add_failure(&&proof);
+            }
+            let operation = match request.operation {
+                .Provider(_, signature) => catalog.resolve_provider(
+                    name.as_str(),
+                    signature.as_str(),
+                    result_kind,
+                    width,
+                    signed,
+                    inputs,
+                    false
+                ),
+                _ => catalog.resolve(
+                    kind,
+                    name.as_str(),
+                    result_kind,
+                    width,
+                    signed,
+                    result_name.as_str(),
+                    results,
+                    inputs
+                ),
+            };
+
+            if !(operation.available() as bool) =>
+                throw unavailable_error(source, span, operation.message());
+            if state.stage == .Static && !(operation.static_execution() as bool) {
+                throw unavailable_error(
+                    source,
+                    span,
+                    "native binding is not enabled for static execution"
+                );
+            }
+            if operation.environment_effects() as bool {
+                require_effect(&state, .Environment, source, span)?;
+                if state.purpose == .TypeDependency => throw unavailable_error(
+                    source,
+                    span,
+                    "native environment effects are not permitted while resolving a type dependency"
+                );
+                if !(catalog.permits_environment_effects() as bool) => throw unavailable_error(
+                    source,
+                    span,
+                    "native environment effects are not permitted by this host"
+                );
+            }
+
+            if inputs.has_sources() as bool {
+                admit_construction(
+                    source,
+                    span,
+                    construction_sum(operand_slots, output_slots),
+                    state
+                )?;
+                for index in 0..arguments.length() {
+                    match program.types[request.parameters[index].value_type.index].kind {
+                        .Record(_) | .Enum(_) => {},
+                        _ => { continue; },
+                    }
+                    let object = selected(
+                        source,
+                        span,
+                        state.result.memory,
+                        arguments.held()[index]
+                    )?;
+                    let value = lift_source(
+                        program,
+                        object,
+                        operation.parameter(index),
+                        source,
+                        span,
+                        &state
+                    )?;
+                    (&inputs).fill_source(index, value);
+                }
+                if !(operation.inputs_ready(inputs) as bool) {
+                    throw unavailable_error(
+                        source,
+                        span,
+                        "native Source operands do not match the selected carriers"
+                    );
+                }
+            }
+
+            let input_work = operation.input_work(inputs) as usize;
+            admit_construction(source, span, construction_sum(input_work, output_slots), state)?;
+            account_construction(&state.result.memory, input_work);
+
+            // An ordinary provider result can depend on host state even when type resolution
+            // permits calling it. Diagnostic timing hooks observe no source value or dependency.
+            if !state.ran_native && operation.blocks_reuse() as bool => state.ran_native = true;
+            var completion: native::Completion = operation.invoke_captured(
+                &&inputs,
+                state.purpose == .Value,
+                state.stage == .Interpreted && state.result.output.is_live(),
+                limit_value(construction_allowance(state))
+            );
+            let printed = completion.output_bytes() as usize;
+            admit_construction(source, span, printed, state)?;
+            account_construction(&state.result.memory, printed);
+            for index in 0..(completion.output_count() as usize) {
+                let stream: OutputStream = if completion.output_error(index) as bool {
+                    .Error
+                } else { .Standard };
+                let text: String = (&completion).take_output(index);
+                state.result.output.write(stream, text.as_str());
+            }
+            if completion.output_limited() as bool || completion.construction_limited() as bool =>
+                throw Transfer::Interrupted({
+                    source: source,
+                    span: span,
+                    limit: .Construction,
+                });
+            if completion.is_stopped() as bool {
+                let fallback = "synchronous native execution stopped without a value";
+                let message: String = (&completion).take_stop_message(fallback);
+                throw unavailable_error(source, span, message.as_str());
+            }
+            let work = completion.work() as usize;
+            let failed = completion.failed() as bool;
+            if failed && kind == 5 => complete_provider_failure(
+                program,
+                request.failures,
+                &completion,
+                source,
+                span,
+                &state
+            )?;
+            let failure_index = if failed { completion.failure_index() as usize } else { 0usize };
+            let active_slots = if failed { failure_slots[failure_index] } else { slots };
+
+            // The provider has already run. Rejection releases its owned result;
+            // completed environment effects cannot be rolled back.
+            admit_construction(source, span, construction_sum(work, active_slots), state)?;
+            account_construction(&state.result.memory, work);
+            if failed {
+                let value = lower_completion(
+                    program,
+                    &completion,
+                    request.failures[failure_index],
+                    source,
+                    span,
+                    &state
+                )?;
+                check_construction(source, span, state)?;
+                throw Transfer::Failure({
+                    source: source,
+                    span: span,
+                    value: value,
+                    phase: .Pending,
+                    ...
+                });
+            }
+
+            let result = if kind == 5 {
+                lower_provider_completion(
+                    program,
+                    &completion,
+                    request.result,
+                    source,
+                    span,
+                    &state
+                )?
+            } else {
+                lower_completion(program, &completion, request.result, source, span, &state)?
+            };
+            check_construction(source, span, state)?;
+            return result;
+        },
+    }
+}

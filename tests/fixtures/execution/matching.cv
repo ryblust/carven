@@ -1,0 +1,416 @@
+import std::async using Operation;
+
+enum WriteSlots {
+    Pair(i32, i32),
+    Values(Vector<i32>),
+    Empty,
+}
+
+struct WritePoint {
+    x: i32,
+    y: i32,
+}
+
+struct WriteWindow {
+    view: str,
+}
+
+const fn write_index(&calls: usize) -> usize {
+    calls += 1;
+    return 0;
+}
+
+const fn reject_write_guard(&calls: i32) -> bool {
+    calls += 1;
+    return false;
+}
+
+const fn write_pair(&subject: WriteSlots) {
+    match subject {
+        .Pair(&value, 0) | .Pair(0, &value) => { value += 10; },
+        _ => {},
+    }
+}
+
+const fn write_aliases(&left: Vector<i32>, &right: Vector<i32>) {
+    match left {
+        &selected => {
+            right.push(2);
+            selected.push(3);
+        },
+    }
+}
+
+const fn write_examples() {
+    var scalar = 1;
+    match scalar {
+        &value => { value += 2; },
+    }
+    println(scalar);
+
+    var pair = (2, 3);
+    match pair {
+        (&first, &second) => {
+            first += second;
+            second = 7;
+        },
+    }
+    println(pair.0, pair.1);
+    var point = WritePoint {
+        x: 1,
+        y: 2
+    };
+    match point {
+        WritePoint { &x, y: &other } => {
+            x += other;
+            other = 7;
+        },
+    }
+    println(point.x, point.y);
+    var array: [i32; 2] = [4, 5];
+    match array {
+        [&first, &second] => {
+            first += second;
+            second += 1;
+        },
+    }
+    println(array[0], array[1]);
+
+    var selected: WriteSlots = .Pair(0, 4);
+    write_pair(&selected);
+    println(
+        match selected {
+            .Pair(first, second) => first + second,
+            _ => 0,
+        }
+    );
+    var values: WriteSlots = .Values([1, 2]);
+    match values {
+        .Values(&items) => {
+            items.push(3);
+            items[0] += 10;
+        },
+        _ => {},
+    }
+    println(
+        match values {
+            .Values(items) => items[0] + items[1] + items[2],
+            _ => 0,
+        }
+    );
+    values = .Empty;
+
+    var calls = 0;
+    var guarded: WriteSlots = .Pair(0, 4);
+    match guarded {
+        .Pair(&value, 0) | .Pair(0, &value) if reject_write_guard(&calls) => {
+            value = 90;
+        },
+        .Pair(&first, &second) => {
+            first += 2;
+            second += 3;
+        },
+        _ => {},
+    }
+    println(
+        calls,
+        match guarded {
+            .Pair(first, second) => first * 10 + second,
+            _ => 0,
+        }
+    );
+
+    var backing = String::from_str("loan");
+    var window = WriteWindow {};
+    match window {
+        { view: &view } => { view = backing.as_str(); },
+    }
+    println(window.view);
+    window = WriteWindow {};
+    backing.append("!");
+    println(backing);
+
+    var snapshot = (4, 5);
+    match snapshot {
+        (first, second) => {
+            snapshot.0 = 20;
+            println(first, second, snapshot.0);
+        },
+    }
+    var visits = 0usize;
+    var element: [i32; 1] = [1];
+    match element[write_index(&visits)] {
+        &value => { value += 4; },
+    }
+    println(element[0], visits);
+    var aliases: Vector<i32> = [1];
+    write_aliases(&aliases, &aliases);
+    println(aliases.length(), aliases[1], aliases[2]);
+}
+
+enum Event {
+    Idle,
+    Data((bool, i32)),
+    Text(String),
+}
+
+fn score(event: Event) -> i32 =>
+    match event {
+        .Idle => 0,
+        .Data((true, number)) if number > 0 => number,
+        .Data((_, number)) => -number,
+        .Text(text) => {
+            let length = text.byte_length();
+            length as i32
+        },
+    };
+
+fn next() -> Event {
+    println("subject");
+    return .Data((true, 7));
+}
+
+fn text_of(event: Event) -> str =>
+    match event {
+        .Text(text) => text.as_str(),
+        .Data(_) => "data",
+        .Idle => "idle",
+    };
+
+fn statement_result(event: Event) -> i32 {
+    match event {
+        .Data((_, number)) => return number,
+        .Text(_) => return -1,
+        .Idle => return 0,
+    }
+}
+
+fn inherited_statement(flag: bool) -> i32 {
+    match flag {
+        true => {
+            if flag {
+                return 1;
+            } else {
+                return 2;
+            }
+        },
+        false => {
+            match flag {
+                _ => return 3,
+            }
+        },
+    }
+}
+
+fn combine(first: i32, second: i32) -> i32 => first * 10 + second;
+
+fn view_with_tag(text: String, tag: i32) -> str {
+    if tag < 0 {
+        return "negative tag";
+    }
+    return text.as_str();
+}
+
+struct Interval {
+    start: usize,
+    end: usize,
+}
+
+struct Region {
+    interval: Interval,
+    enabled: bool,
+}
+
+struct Label {
+    text: String,
+    enabled: bool,
+}
+
+fn region_length(value: Region) -> usize =>
+    match value {
+        Region { enabled: true, interval: Interval { end, start } } if end >= start => end - start,
+        { enabled: false, ... } => 0usize,
+        Region { enabled: true, ... } => 1usize,
+    };
+
+fn label_view(value: Label) -> str =>
+    match value {
+        { text, ... } => text.as_str(),
+    };
+
+struct GenericBox<T> {
+    value: T,
+}
+
+enum GenericResult<T> {
+    Data(T),
+    End,
+}
+
+enum GenericTree<T> {
+    Empty,
+    Branch(T, Vector<GenericTree<T>>),
+}
+
+fn copy_tree(value: GenericTree<i32>) -> GenericTree<i32> => value;
+
+fn saved_tree() -> GenericTree<i32> {
+    let local: GenericTree<i32> = .Branch(3, [.Empty]);
+    return copy_tree(local);
+}
+
+const generic_frozen: GenericBox<GenericResult<GenericBox<i32>>> = GenericBox<GenericResult<GenericBox<i32>>> {
+    value: GenericResult<GenericBox<i32>>::Data(GenericBox<i32> { value: 23 })
+};
+
+fn generic_examples() {
+    let text = GenericBox<String> { value: "generic" };
+    println(
+        match generic_frozen.value {
+            .Data(value) => value.value,
+            .End => 0,
+        },
+        text.value
+    );
+}
+
+private async fn main() {
+    write_examples();
+    println(score(Event::Text("hello")));
+    println(score(Event::Data((true, 4))));
+    println(score(Event::Data((false, 4))));
+    println(
+        match next() {
+            .Data((true, number)) if number > 0 => number,
+            .Data(_) => 0,
+            .Text(_) => -1,
+            .Idle => -2,
+        }
+    );
+
+    var original = 12;
+    match original {
+        selected => {
+            original = 99;
+            println(selected);
+        },
+    }
+    println(original);
+
+    var first = 1;
+    println(
+        combine(
+            first,
+            match true {
+                _ => {
+                    first = 2;
+                    3
+                },
+            }
+        )
+    );
+
+    var index = 0;
+    while index < 5 {
+        index += 1;
+        match index {
+            1 => continue,
+            3 => break,
+            _ => { println(index); },
+        }
+    }
+
+    let owned = Event::Text("a payload view must retain its caller's original String backing");
+    println(text_of(owned));
+    let text = String::from_str("a literal scalar argument does not own returned view backing");
+    println(view_with_tag(text, 7));
+    println(statement_result(Event::Data((false, 42))));
+
+    println(
+        region_length(Region {
+            interval: Interval {
+                start: 2usize,
+                end: 7usize
+            },
+            enabled: true
+        })
+    );
+    println(
+        region_length(Region {
+            interval: Interval {
+                start: 2usize,
+                end: 7usize
+            },
+            enabled: false
+        })
+    );
+    println(
+        region_length(Region {
+            interval: Interval {
+                start: 9usize,
+                end: 2usize
+            },
+            enabled: true
+        })
+    );
+    let label = Label {
+        text: "a record pattern retains its caller's original String backing",
+        enabled: true
+    };
+    println(label_view(label));
+    println(inherited_statement(true), inherited_statement(false));
+    generic_examples();
+    println(
+        match saved_tree() {
+            .Empty => 0usize,
+            .Branch(_, children) => children.length(),
+        }
+    );
+    await cold_examples();
+}
+
+private struct ColdSlot {
+    pending: Operation<i32>
+}
+
+private async fn cold_value(&calls: i32, value: i32) -> i32 {
+    calls += 1;
+    return value;
+}
+
+private fn relay_cold(&&pending: Operation<i32>) -> Operation<i32> => pending;
+
+private async fn cold_examples() {
+    var calls = 0;
+    let pending = cold_value(&calls, 7);
+    println(calls);
+    let relayed = relay_cold(&&pending);
+    println(await relayed, calls);
+    if true {
+        let unused = cold_value(&calls, 99);
+    }
+    var slot = ColdSlot { pending: cold_value(&calls, 3) };
+    let replacement = ColdSlot { pending: cold_value(&calls, 5) };
+    slot = &&replacement;
+    println(await (&&slot).pending, calls);
+    let failed = cold_failure(&calls);
+    let recovered = try {
+        await failed?
+    } catch {
+        ColdError(.Failed(value)) => value,
+    };
+    println(recovered, calls);
+    let owned = "owned" as String;
+    println(await finish_cold_text(&&owned));
+}
+
+private enum ColdError {
+    Failed(i32)
+}
+
+private async fn cold_failure(&calls: i32) -> i32 {
+    calls += 1;
+    throw ColdError::Failed(calls);
+}
+
+private async fn finish_cold_text(&&value: String) -> String => value;

@@ -18,12 +18,27 @@ struct HostArgumentDecoder final {
     static auto value(
         const HostValue& source,
         HostLimits& limits,
-        std::span<const HostNativeType> native_types
+        std::span<const HostNativeType> native_types,
+        bool take
     ) noexcept -> std::expected<T, HostError> {
         if (!host_registered_value_supported<T>(native_types)) {
             return std::unexpected(
                 hosting_error(HostErrorKind::Signature, "native argument type is not registered")
             );
+        }
+        if (take) {
+            if (const auto* box = std::get_if<HostObjectRef>(&source)) {
+                auto* owned = box->template get<T>();
+                if (!owned) {
+                    return std::unexpected(hosting_error(
+                        HostErrorKind::Arguments,
+                        "native Take argument has the wrong carrier"
+                    ));
+                }
+                auto checked = host_check_native_value(*owned, limits, 0uz);
+                if (!checked) return std::unexpected(std::move(checked.error()));
+                return std::move(*owned);
+            }
         }
         auto decoded = host_decode_native<T>(source, limits, 0uz);
         if (!decoded) {
@@ -37,12 +52,18 @@ struct HostArgumentDecoder final {
         std::span<const HostValue> arguments,
         HostLimits limits,
         std::span<const HostNativeType> native_types,
+        std::span<const HostCallAccess> moved,
         std::index_sequence<Indices...>
     ) noexcept -> std::expected<Values, HostError> {
         // Nonempty argument tuples transfer their decoded values and errors.
         // NOLINTNEXTLINE(misc-const-correctness)
         auto decoded = std::tuple {
-            value<std::remove_cvref_t<Arguments>>(arguments[Indices], limits, native_types)...
+            value<std::remove_cvref_t<Arguments>>(
+                arguments[Indices],
+                limits,
+                native_types,
+                !moved.empty() && moved[Indices] == HostCallAccess::Take
+            )...
         };
         auto error = std::optional<HostError>();
         [[maybe_unused]] const auto check = [&](auto& argument) noexcept {
@@ -60,15 +81,17 @@ struct HostArgumentDecoder final {
     static auto decode(
         std::span<const HostValue> arguments,
         HostLimits limits,
-        std::span<const HostNativeType> native_types = {}
+        std::span<const HostNativeType> native_types = {},
+        std::span<const HostCallAccess> moved = {}
     ) noexcept -> std::expected<Values, HostError> {
-        if (arguments.size() != sizeof...(Arguments)) {
+        if (arguments.size() != sizeof...(Arguments)
+            || (!moved.empty() && moved.size() != arguments.size())) {
             return std::unexpected(hosting_error(
                 HostErrorKind::Arguments,
                 "call argument count does not match its contract"
             ));
         }
-        return decode(arguments, limits, native_types, std::index_sequence_for<Arguments...>());
+        return decode(arguments, limits, native_types, moved, std::index_sequence_for<Arguments...>());
     }
 
     static auto decode(

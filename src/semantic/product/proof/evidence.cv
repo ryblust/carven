@@ -1,0 +1,260 @@
+import project.model using ParsedModule;
+import semantic.constant.roots using { context_key, occurrence_key }
+import semantic.product.fingerprint.input using fingerprint_input;
+import semantic.product.fingerprint.query using { QueryEvidence, proof_result, property_result }
+import semantic.program.catalog using CatalogView;
+import semantic.program.inputs using {
+    InputEvidence,
+    InputSubject,
+    fixed_subject,
+    same_evidence,
+    same_input
+}
+import semantic.program.model using StaticValues;
+import semantic.type.forms using TypeRef;
+import semantic.type.identity using same_ref;
+import semantic.type.proof using stable_content;
+import std::collections using { HashMap, Lookup, hash_text }
+
+private const fn mix(first: u64, second: u64) -> u64 =>
+    (first ^ second) * 1099511628211u64;
+
+private const fn type_key(type: TypeRef) -> u64 =>
+    match type {
+        .Concrete(id) => mix(0, id.index as u64),
+        .Bound(id) => mix(1, id.index as u64),
+    };
+
+// Buckets only narrow the search. Full subject equality, including facets,
+// purpose and source context, decides whether a fact is the same question.
+const fn subject_key(subject: InputSubject) -> u64 =>
+    match subject {
+        .Declaration(id, _) => mix(0, id.index as u64),
+        .Callable(id, _) => mix(1, id.index as u64),
+        .Type(type, .CaseAt(item)) => mix(mix(2, type_key(type)), item as u64),
+        .Type(type, .NamedCase(name)) => mix(mix(2, type_key(type)), hash_text(name)),
+        .Type(type, .NamedField(name)) => mix(mix(12, type_key(type)), hash_text(name)),
+        .Type(type, _) => mix(2, type_key(type)),
+        .Property(type, _, context) => mix(
+            mix(3, type_key(type)),
+            context_key(context.environment, context.expansion)
+        ),
+        .Proof(type, _, context) => mix(
+            mix(4, type_key(type)),
+            context_key(context.environment, context.expansion)
+        ),
+        .Static(id, _) => mix(5, id.index as u64),
+        .RootType(id) => mix(6, id.index as u64),
+        .TypeSyntax(module, id, _) => mix(mix(7, module as u64), id.index as u64),
+        .RootLookup(occurrence, _) => occurrence_key(occurrence),
+        .Name(query) => mix(mix(9, query.module as u64), hash_text(query.name)),
+    };
+
+private const fn query_key(subject: InputSubject) -> u64 =>
+    match subject {
+        .Property(type, _, _) => mix(10, type_key(type)),
+        .Proof(type, _, _) => mix(11, type_key(type)),
+        _ => 0u64,
+    };
+
+private const fn same_query(left: InputSubject, right: InputSubject) -> bool =>
+    match (left, right) {
+        (.Property(first, property, _), .Property(second, other, _)) =>
+            same_ref(first, second) && property == other,
+        (.Proof(first, requirement, _), .Proof(second, other, _)) =>
+            same_ref(first, second) && (requirement == other),
+        _ => false,
+    };
+
+private struct Fact {
+    subject: InputSubject,
+    evidence: InputEvidence,
+    next: usize,
+}
+
+private class EvidenceFacts {
+    indices: HashMap<u64, usize>,
+    facts: Vector<Fact>,
+
+    const fn new() -> EvidenceFacts => {
+        indices: HashMap<u64, usize>::new(),
+        facts: [],
+    };
+
+    const fn entries(self) -> [Fact] => self.facts;
+
+    const fn find(
+        self,
+        key: u64,
+        subject: InputSubject,
+        const same: fn(InputSubject, InputSubject) -> bool
+    ) -> Lookup<InputEvidence> {
+        let first = self.indices.find(key);
+        if first == nullptr => return .Missing;
+        var index = *first;
+        while index != ~0usize {
+            let fact = addressof(self.facts[index]);
+            if same(fact->subject, subject) => return .Found(fact->evidence);
+            index = fact->next;
+        }
+        return .Missing;
+    }
+
+    const fn remember(&self, key: u64, subject: InputSubject, evidence: InputEvidence) {
+        let previous = self.indices.find_mut(key);
+        let index = self.facts.length();
+        self.facts.push({
+            subject: subject,
+            evidence: evidence,
+            next: if previous == nullptr { ~0usize } else { *previous },
+        });
+        if previous != nullptr {
+            *previous = index;
+        } else {
+            let stored_key = key;
+            let stored_index = index;
+            self.indices.insert(&&stored_key, &&stored_index);
+        }
+    }
+
+}
+
+// Share a type query across readers only when its result is known and
+// independent of the requesting environment for this session.
+class StructuralEvidence {
+    facts: EvidenceFacts,
+
+    const fn new() -> StructuralEvidence => { facts: EvidenceFacts::new() };
+
+    const fn find(self, subject: InputSubject) -> Lookup<InputEvidence> =>
+        self.facts.find(query_key(subject), subject, same_query);
+
+    const fn remember_query(&self, subject: InputSubject, result: QueryEvidence) -> bool {
+        if !stable_content(result.scope) => return false;
+        match result.evidence {
+            .Missing => return false,
+            .Known(_, _) => {},
+        }
+        self.facts.remember(query_key(subject), subject, result.evidence);
+        return true;
+    }
+
+}
+
+// Construction can test the same observation for several prepared members.
+class ConstructionWitness {
+    expected: EvidenceFacts,
+    consistent: bool,
+
+    const fn new() -> ConstructionWitness => {
+        expected: EvidenceFacts::new(),
+        consistent: true,
+    };
+
+    const fn retain(&self, subject: InputSubject, evidence: InputEvidence) {
+        let key = subject_key(subject);
+        match self.expected.find(key, subject, same_input) {
+            .Found(current) => {
+                if !same_evidence(current, evidence) => self.consistent = false;
+            },
+            .Missing => self.expected.remember(key, subject, evidence),
+        }
+    }
+
+    const fn current(self, evidence: EvidenceSnapshot) -> bool {
+        if !self.consistent => return false;
+        for fact in self.expected.entries() {
+            if !same_evidence(fact.evidence, evidence.fingerprint(fact.subject)) => return false;
+        }
+        return true;
+    }
+}
+
+// An answer can outlive its snapshot only when the observation is stable.
+// A consumer still compares its own expectation before accepting it.
+struct ResolvedEvidence {
+    evidence: InputEvidence,
+    structural: bool,
+}
+
+// This owner borrows one immutable semantic world. It must end before any
+// prerequisite execution, type completion or interface publication advances
+// that world. Dynamic answers are never carried into the next snapshot.
+class EvidenceSnapshot {
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    values: StaticValues,
+    published: ptr<&StructuralEvidence>,
+
+    const fn new(
+        modules: [ParsedModule],
+        catalog: CatalogView,
+        values: StaticValues
+    ) -> EvidenceSnapshot => {
+        modules: modules,
+        catalog: catalog,
+        values: values,
+        published: nullptr,
+    };
+
+    const fn sharing(
+        modules: [ParsedModule],
+        catalog: CatalogView,
+        values: StaticValues,
+        &published: StructuralEvidence
+    ) -> EvidenceSnapshot {
+        var result = EvidenceSnapshot::new(modules, catalog, values);
+        result.published = addressof(&published);
+        return result;
+    }
+
+    const fn fingerprint(self, subject: InputSubject) -> InputEvidence =>
+        self.resolve(subject).evidence;
+
+    const fn resolve(self, subject: InputSubject) -> ResolvedEvidence {
+        // Archive slots already share settled comparisons. Only type queries
+        // can also share an answer across distinct reader environments.
+        match subject {
+            .Property(_, _, _) | .Proof(_, _, _) => {},
+            _ => return {
+                evidence: fingerprint_input(subject, self.catalog, self.values, self.modules),
+                structural: fixed_subject(subject),
+            },
+        }
+        let published = self.published;
+        if published != nullptr {
+            match published->find(subject) {
+                .Found(evidence) => return {
+                    evidence: evidence,
+                    structural: true
+                },
+                .Missing => {},
+            }
+        }
+        let result = match subject {
+            .Property(type, property, context) => property_result(
+                self.catalog,
+                self.values,
+                type,
+                property,
+                context
+            ),
+            .Proof(type, requirement, context) => proof_result(
+                self.catalog,
+                self.values,
+                type,
+                requirement,
+                context
+            ),
+            _ => {
+                assert(false, "query fingerprints retain their type query");
+            },
+        };
+        let structural = published != nullptr && published->remember_query(subject, result);
+        return {
+            evidence: result.evidence,
+            structural: structural
+        };
+    }
+
+}

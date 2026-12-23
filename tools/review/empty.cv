@@ -1,0 +1,180 @@
+import std::analysis using {
+    AnalysisError,
+    EditConflict,
+    FileEdit,
+    Project,
+    SemanticReview,
+    SizeComparison,
+    SourceEdit,
+    preview_edits,
+    review_plan,
+    semantic_impact
+}
+import std::build using BuildProfile;
+import std::collections using { HashMap, HashSet, Lookup }
+import std::fs using { FileError, canonical, join, read_text }
+import std::order using sorted_indices;
+
+private const work = 16000000usize;
+
+private const fn complete(review: SemanticReview) throw AnalysisError {
+    let coverage = review.diagnostics.coverage;
+    if coverage != .Complete => throw .Incomplete(coverage);
+    if !review.diagnostics.issues.is_empty() || !review.diagnostics.unavailable.is_empty() =>
+        throw .Unavailable;
+}
+
+// Restrict the preview to spellings whose discarded bytes contain no
+// comments or grouping. Preserve the entire receiver, evaluated once.
+private const fn edit(source: str, test_size: SizeComparison) -> Lookup<SourceEdit> {
+    let span = test_size.span;
+    let receiver = test_size.receiver;
+    if receiver.start < span.start || receiver.end > span.end || span.end > source.byte_length() =>
+        return .Missing;
+    let text = str::from_utf8_unchecked(source.bytes.slice(span.start, span.end));
+    let value = str::from_utf8_unchecked(source.bytes.slice(receiver.start, receiver.end));
+    let member: str = if test_size.bytes { "byte_length" } else { "length" };
+    let op: str = if test_size.equal { "==" } else { "!=" };
+    let call = f"{value}.{member}()";
+    if text != f"{call} {op} 0" && text != f"0 {op} {call}" => return .Missing;
+    let replacement = if test_size.equal { f"{value}.is_empty()" } else { f"!{value}.is_empty()" };
+    return .Found({ span, String::from_str(text), &&replacement });
+}
+
+private const fn candidates(review: SemanticReview, &file: FileEdit) {
+    var seen = HashSet<(usize,usize)>::new();
+    var starts: Vector<usize> = [];
+    var changes: Vector<SourceEdit> = [];
+    for function in review.functions {
+        if function.path != file.original.path => continue;
+        for item in function.sizes {
+            if item.value != 0 => continue;
+            let key = (item.span.start, item.span.end);
+            if !seen.insert(&&key) => continue;
+            match edit(file.original.text, item) {
+                .Missing => {},
+                .Found(change) => {
+                    starts.push(item.span.start);
+                    changes.push(change);
+                },
+            }
+        }
+    }
+    for index in sorted_indices(starts) {
+        file.edits.push(changes[index]);
+    }
+}
+
+// Match the actual replacement, including the shift from preceding edits.
+// An unrelated is_empty elsewhere in the body cannot satisfy this test.
+private const fn verify(
+    before: SemanticReview,
+    after: SemanticReview,
+    files: [FileEdit]
+) throw AnalysisError {
+    let delta = semantic_impact(before, after)?;
+    if !delta.before.unique.is_empty() || !delta.after.unique.is_empty() => throw .Unavailable;
+    for change in delta.before.changes {
+        if change.bindings || change.signature => throw .Unavailable;
+    }
+    for file in files {
+        var methods = HashSet<(String,String,usize,usize)>::new();
+        for item in after.functions {
+            if item.path != file.original.path => continue;
+            for method in item.methods {
+                if method.name == "is_empty" && !method.writable {
+                    let key = (item.entry, item.identity, method.span.start, method.span.end);
+                    methods.insert(&&key);
+                }
+            }
+        }
+        var offsets = HashMap<(usize,usize),(usize,usize)>::new();
+        var consumed = 0usize;
+        var written = 0usize;
+        for change in file.edits {
+            let start = change.span.start - consumed + written;
+            written = start + change.replacement.byte_length();
+            consumed = change.span.end;
+            let key = (change.span.start, change.span.end);
+            let destination = (start, written);
+            offsets.insert(&&key, &&destination);
+        }
+        var witnessed = HashSet<usize>::new();
+        for item in before.functions {
+            if item.path != file.original.path => continue;
+            for size in item.sizes {
+                let mapped = offsets.find((size.span.start, size.span.end));
+                if mapped == nullptr => continue;
+                let (start,end) = *mapped;
+                let call = if size.equal {start} else {start+1};
+                if size.value != 0 || !methods.contains((item.entry, item.identity, call, end)) =>
+                    throw .Unavailable;
+                let location = size.span.start;
+                witnessed.insert(&&location);
+            }
+        }
+        if witnessed.length() != file.edits.length() => throw .Unavailable;
+    }
+}
+
+private async fn main(args) throw AnalysisError + EditConflict + FileError {
+    let preview = args.length() > 3 && args[2] == "--preview";
+    if args.length() != 2 && !preview {
+        eprintln("expected PROJECT ENTRY [--preview FILE...]");
+        return;
+    }
+    var project = Project::open(args[0])?;
+    if !preview {
+        let snapshot = await project.scan(work)?;
+        let review = await project.trace_entries(snapshot, [args[1]], [], work)?;
+        await project.close()?;
+        complete(review)?;
+        for function in review.functions {
+            for test_size in function.sizes {
+                if test_size.value != 0 => continue;
+                let suggestion: str = if test_size.equal { "is_empty()" } else { "!is_empty()" };
+                println(f"{function.path}@{test_size.span.start}  {function.name}  {suggestion}");
+            }
+        }
+        return;
+    }
+    let entry = canonical(join(args[0], args[1]))?;
+    var paths: Vector<String> = [];
+    var files: Vector<FileEdit> = [];
+    for i in 3..args.length() {
+        let path = canonical(join(args[0], args[i]))?;
+        files.push({ { path, read_text(path)? }, [] });
+        paths.push(&&path);
+    }
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        let scan = await project.scan_profile(profile, work)?;
+        match scan.profile {
+            .Found(selected) if selected == profile => {},
+            _ => throw AnalysisError::Unavailable,
+        }
+        let plan = review_plan(scan, [entry], paths)?;
+        let roots = plan.entries;
+        let before = await project.trace_entries(scan, &&roots, [], work)?;
+        complete(before)?;
+        if profile == .Debug {
+            for &file in files {
+                candidates(before, &file);
+            }
+        }
+        let overlays = preview_edits(scan, files)?;
+        let after = await project.trace_entries(scan, (&&plan).entries, &&overlays, work)?;
+        verify(before, after, files)?;
+        println(profile, "verified entries", before.entries.length());
+    }
+    await project.close()?;
+    for file in files {
+        if read_text(file.original.path)? != file.original.text => throw AnalysisError::Stale;
+    }
+    for file in files {
+        for change in file.edits {
+            println(
+                f"{file.original.path}@{change.span.start}  {change.expected} -> {change.replacement}"
+            );
+        }
+    }
+}

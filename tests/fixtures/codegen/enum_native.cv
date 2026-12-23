@@ -1,0 +1,27 @@
+import .enum_layout using NarrowTag;
+
+enum NativePacket {
+    Text(String),
+    Empty,
+}
+
+#[cpp] ---
+namespace enum_fixture {
+template<typename Tag>
+auto is_hot(Tag value) noexcept -> bool { return value == Tag::Hot; }
+
+template<typename Packet>
+auto text_size(const Packet& packet) noexcept -> ::std::size_t {
+    const auto* payload = ::std::get_if<0>(&packet.carven_data);
+    return payload == nullptr ? 0 : ::carven::runtime::tuple_get<0>(*payload).as_str().size();
+}
+}
+---
+
+private import(cpp) fn is_hot(value: NarrowTag) -> bool = ::enum_fixture::is_hot;
+private import(cpp) fn text_size(value: NativePacket) -> usize = ::enum_fixture::text_size;
+
+private fn main() {
+    println(is_hot(NarrowTag::Hot), is_hot(NarrowTag::Cold));
+    println(text_size(.Text("native")), text_size(.Empty));
+}

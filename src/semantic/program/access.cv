@@ -1,0 +1,309 @@
+import std::collections using Lookup;
+
+enum PlaceProjection {
+    Field(usize),
+    Element,
+    Payload(usize, usize),
+    Index(usize),
+}
+
+enum MutationKind {
+    Content,
+    Structural,
+}
+
+enum BorrowSourceKind {
+    Storage,
+    Contents,
+    Holds,
+}
+
+struct InputRef {
+    parameter: usize,
+    kind: BorrowSourceKind,
+    path: Vector<PlaceProjection>,
+}
+
+// Lookup borrows the caller's projection path; published selectors own theirs.
+struct InputView {
+    parameter: usize,
+    kind: BorrowSourceKind,
+    path: [PlaceProjection],
+}
+
+const fn input_view(input: InputRef) -> InputView => {
+    parameter: input.parameter,
+    kind: input.kind,
+    path: input.path,
+};
+
+const fn own_input(input: InputView) -> InputRef => {
+    parameter: input.parameter,
+    kind: input.kind,
+    path: Vector<PlaceProjection>::from_slice(input.path),
+};
+
+struct MutationEffect {
+    target: InputRef,
+    kind: MutationKind,
+}
+
+enum AliasRelation {
+    Overlap,
+    Ancestor,
+    StrictAncestor,
+}
+
+struct WriteBorrowEffect {
+    target: InputRef,
+    source: InputRef,
+    retention: BorrowRetention,
+}
+
+enum BorrowMapping {
+    // A retained loan covers its destination even after its structure is lost.
+    Whole,
+    // An input's contained references retain their relative destinations.
+    Subtree,
+}
+
+// Known Carven relationships only. An empty set does not establish the lifetime
+// of aliases returned across a native contract boundary.
+struct ReturnedBorrow {
+    destination: Vector<PlaceProjection>,
+    source: InputRef,
+    mapping: BorrowMapping,
+    retention: BorrowRetention,
+}
+
+enum BorrowRetention {
+    Contents,
+    Storage,
+}
+
+// IDs belong to one ConflictSet view, not another summary or an earlier reset.
+struct InputID {
+    index: usize
+}
+
+struct ConflictCheck {
+    target: InputID,
+    borrow: InputID,
+    relation: AliasRelation,
+}
+
+struct ConflictView {
+    inputs: [InputRef],
+    checks: [ConflictCheck],
+}
+
+const fn same_projection(left: PlaceProjection, right: PlaceProjection) -> bool =>
+    match left {
+        .Field(index) => match right {
+            .Field(selected) => index == selected,
+            _ => false,
+        },
+        .Element => match right {
+            .Element => true,
+            _ => false,
+        },
+        .Index(index) => match right {
+            .Index(selected) => index == selected,
+            _ => false,
+        },
+        .Payload(item, index) => match right {
+            .Payload(selected_item, selected_index) =>
+                item == selected_item && index == selected_index,
+            _ => false,
+        },
+    };
+
+// An Element projection may select any index of this particular sequence.
+private const fn covers_projection(first: PlaceProjection, second: PlaceProjection) -> bool =>
+    match (first, second) {
+        (.Element, .Index(_)) => true,
+        _ => same_projection(first, second),
+    };
+
+const fn projections_overlap(first: PlaceProjection, second: PlaceProjection) -> bool =>
+    covers_projection(first, second) || covers_projection(second, first);
+
+const fn path_may_contain(ancestor: [PlaceProjection], descendant: [PlaceProjection]) -> bool {
+    if ancestor.length() > descendant.length() => return false;
+    for index in 0..ancestor.length() {
+        if !projections_overlap(ancestor[index], descendant[index]) => return false;
+    }
+    return true;
+}
+
+const fn path_contains(ancestor: [PlaceProjection], descendant: [PlaceProjection]) -> bool {
+    if ancestor.length() > descendant.length() => return false;
+    for index in 0..ancestor.length() {
+        if !covers_projection(ancestor[index], descendant[index]) => return false;
+    }
+    return true;
+}
+
+const fn same_path(left: [PlaceProjection], right: [PlaceProjection]) -> bool {
+    if left.length() != right.length() => return false;
+    for index in 0..left.length() {
+        if !same_projection(left[index], right[index]) => return false;
+    }
+    return true;
+}
+
+private const fn relation_contains(ancestor: AliasRelation, descendant: AliasRelation) -> bool =>
+    match ancestor {
+        .Overlap => true,
+        .Ancestor => descendant != .Overlap,
+        .StrictAncestor => descendant == .StrictAncestor,
+    };
+
+private const fn same_input(left: InputRef, right: InputView) -> bool =>
+    left.parameter == right.parameter
+    && left.kind == right.kind
+    && same_path(left.path, right.path);
+
+// One owner publishes selectors and ordered checks together. Buckets are private
+// lookup state; consumers borrow only completed selector/check facts.
+class ConflictSet {
+    inputs: Vector<InputRef>,
+    checks: Vector<ConflictCheck>,
+    targets: Vector<Vector<usize>>,
+
+    const fn empty() -> ConflictSet => ConflictSet::from_parts([], []);
+
+    const fn from_parts(
+        &&inputs: Vector<InputRef>,
+        &&checks: Vector<ConflictCheck>
+    ) -> ConflictSet => {
+        inputs: &&inputs,
+        checks: &&checks,
+        targets: []
+    };
+
+    const fn view(self) -> ConflictView => {
+        inputs: self.inputs,
+        checks: self.checks
+    };
+
+    const fn is_empty(self) -> bool => self.checks.is_empty();
+
+    const fn copy(source: ConflictView) -> ConflictSet =>
+        ConflictSet::from_parts(
+            Vector<InputRef>::from_slice(source.inputs),
+            Vector<ConflictCheck>::from_slice(source.checks)
+        );
+
+    const fn find(self, input: InputView) -> Lookup<InputID> {
+        for index in 0..self.inputs.length() {
+            if same_input(self.inputs[index], input) => return .Found({ index: index });
+        }
+        return .Missing;
+    }
+
+    const fn intern(&self, input: InputView) -> InputID {
+        match self.find(input) {
+            .Found(id) => return id,
+            .Missing => {},
+        }
+        let index = self.inputs.length();
+        self.inputs.push(own_input(input));
+        return { index: index };
+    }
+
+    // Return the length of the unchanged prefix. Selectors never move,
+    // but a stronger relation may replace an earlier check in place.
+    const fn join(&self, target: InputID, borrow: InputID, relation: AliasRelation) -> usize {
+        // Published and decoded facts need no lookup rows until the first edit.
+        let rebuild = self.targets.is_empty();
+        while self.targets.length() < self.inputs.length() {
+            self.targets.push([]);
+        }
+        if rebuild {
+            for index in 0..self.checks.length() {
+                self.targets[self.checks[index].target.index].push(index);
+            }
+        }
+        for index in self.targets[target.index] {
+            if self.checks[index].borrow.index != borrow.index => continue;
+            if relation_contains(self.checks[index].relation, relation) =>
+                return self.checks.length();
+            self.checks[index].relation = relation;
+            return index;
+        }
+        let index = self.checks.length();
+        self.checks.push({
+            target: target,
+            borrow: borrow,
+            relation: relation
+        });
+        self.targets[target.index].push(index);
+        return index;
+    }
+
+    const fn merge(&self, &&source: ConflictSet) -> usize {
+        var prefix = self.checks.length();
+        if source.checks.is_empty() => return prefix;
+        // With no local identities the incoming numbering is already canonical.
+        if self.inputs.is_empty() {
+            self = &&source;
+            return 0;
+        }
+        let previous = self.inputs.length();
+        var mapping = Vector<InputID>::with_capacity(source.inputs.length());
+        for input in source.inputs {
+            mapping.push(self.intern(input_view(input)));
+        }
+        for check in source.checks {
+            let first = self.join(
+                mapping[check.target.index],
+                mapping[check.borrow.index],
+                check.relation
+            );
+            if first < prefix => prefix = first;
+        }
+        // An unchanged contract must not acquire unused input identities.
+        if prefix == self.checks.length() {
+            self.inputs.truncate(previous);
+        }
+        return prefix;
+    }
+}
+
+test "Access: strengthening a relation invalidates an earlier prefix even after an append" {
+    var contract = ConflictSet::empty();
+    let a = contract.intern({
+        parameter: 0,
+        kind: .Storage,
+        path: []
+    });
+    let b = contract.intern({
+        parameter: 1,
+        kind: .Storage,
+        path: []
+    });
+    contract.join(a, b, .StrictAncestor);
+
+    var restored = ConflictSet::empty();
+    check(restored.merge(ConflictSet::copy(contract.view())) == 0);
+    var incoming = ConflictSet::empty();
+    let y = incoming.intern({
+        parameter: 1,
+        kind: .Storage,
+        path: []
+    });
+    let x = incoming.intern({
+        parameter: 0,
+        kind: .Storage,
+        path: []
+    });
+    incoming.join(y, x, .Ancestor);
+    incoming.join(x, y, .Overlap);
+    let duplicate = incoming;
+    check(restored.merge(ConflictSet::copy(incoming.view())) == 0);
+    check(restored.view().checks[0].relation == .Overlap);
+    check(contract.merge(&&incoming) == 0);
+    check(contract.view().checks[0].relation == .Overlap);
+    check(contract.merge(&&duplicate) == 2);
+}

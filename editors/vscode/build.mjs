@@ -17,19 +17,6 @@ await build({
     outfile: 'dist/extension.cjs',
 });
 
-if (process.argv.includes('--tests')) {
-    await build({
-        absWorkingDir: root,
-        entryPoints: ['tests/integration.ts'],
-        bundle: true,
-        platform: 'node',
-        format: 'cjs',
-        external: ['vscode'],
-        outfile: 'dist/tests/integration.cjs',
-        sourcemap: true,
-    });
-}
-
 const require = createRequire(import.meta.url);
 
 const notices = [];
@@ -63,4 +50,4 @@ async function collectLicenses(name, resolver) {
 }
 
 await collectLicenses('vscode-languageclient', require);
-await writeFile(join(root, 'dist/THIRD_PARTY_NOTICES.txt'), notices.join('\n\n---\n\n'));
+await writeFile(join(root, 'dist/THIRD_PARTY_NOTICES.txt'), notices.sort().join('\n\n---\n\n'));

@@ -1,0 +1,220 @@
+import std::ascii using { is_digit, to_lower }
+import std::io using ByteLines;
+import std::simd.bytes using find_byte;
+import std::utf using UTF8Error;
+
+enum FrameError {
+    Invalid,
+    TooLarge,
+    Truncated,
+}
+
+const fn encode(body: str) -> String => f"Content-Length: {body.byte_length()}\r\n\r\n{body}";
+
+private const header_limit: usize = 8192;
+
+private const fn length_header(name: [u8]) -> bool {
+    const expected = "content-length";
+    if name.length() != expected.byte_length() => return false;
+    for index in 0..name.length() {
+        if to_lower(name[index]) != expected.bytes[index] => return false;
+    }
+    return true;
+}
+
+private const fn content_length(header: [u8], limit: usize) -> usize throw FrameError {
+    var lines = ByteLines::new();
+    var found = false;
+    var length: usize = 0;
+    while {
+        match lines.next(header) {
+            .End => break,
+            .Line(start, end, _) => {
+                let line = header.slice(start, end);
+                let colon = find_byte(line, 0x3a);
+                if colon == line.length() => throw .Invalid;
+                if length_header(line.slice(0, colon)) {
+                    if found => throw .Invalid;
+                    found = true;
+                    var digit_count: usize = 0;
+                    var value_start = colon + 1;
+                    var value_end = line.length();
+                    while value_start < value_end
+                        && (line[value_start] == 32 || line[value_start] == 9)
+                    {
+                        ++value_start;
+                    }
+                    while value_end > value_start
+                        && (line[value_end - 1] == 13
+                            || line[value_end - 1] == 32
+                            || line[value_end - 1] == 9)
+                    {
+                        --value_end;
+                    }
+                    for byte in line.slice(value_start, value_end) {
+                        if !is_digit(byte) => throw .Invalid;
+                        let digit = (byte - 48) as usize;
+                        if digit > limit || length > (limit - digit) / 10 => throw .TooLarge;
+                        length = length * 10 + digit;
+                        ++digit_count;
+                    }
+                    if digit_count == 0 => throw .Invalid;
+                }
+            },
+        }
+    }
+    if !found => throw .Invalid;
+    return length;
+}
+
+class FrameDecoder {
+    pending: Vector<u8>,
+    start: usize,
+    header_scan: usize,
+    header_size: usize,
+    body_size: usize,
+    limit: usize,
+
+    const fn new(limit: usize) -> FrameDecoder => {
+        pending: [],
+        start: 0,
+        header_scan: 0,
+        header_size: 0,
+        body_size: 0,
+        limit: limit,
+    };
+
+    const fn feed(&self, bytes: [u8]) -> Vector<String> throw FrameError + UTF8Error {
+        self.pending.append(bytes);
+        var messages: Vector<String> = [];
+        while {
+            if self.header_size == 0 {
+                let available = self.pending.length() - self.start;
+                if available < 4 => break;
+                let stop = if available - 3 < header_limit { available - 3 } else { header_limit };
+                while self.header_scan < stop {
+                    let candidates = self.pending.slice(
+                        self.start + self.header_scan,
+                        self.start + stop
+                    );
+                    self.header_scan += find_byte(candidates, 13);
+                    if self.header_scan == stop => break;
+                    let end = self.start + self.header_scan;
+                    if self.pending[end + 1] == 10
+                        && self.pending[end + 2] == 13
+                        && self.pending[end + 3] == 10 =>
+                        break;
+                    self.header_scan += 1;
+                }
+                if self.header_scan >= header_limit => throw FrameError::TooLarge;
+                if self.header_scan + 3 >= available => break;
+                self.body_size = content_length(
+                    self.pending.slice(self.start, self.start + self.header_scan + 2),
+                    self.limit
+                )?;
+                self.header_size = self.header_scan + 4;
+            }
+            let body = self.start + self.header_size;
+            if self.body_size > self.pending.length() - body => break;
+            let end = body + self.body_size;
+            let text = String::from_utf8(self.pending.slice(body, end))?;
+            messages.push(&&text);
+            self.start = end;
+            self.header_scan = 0;
+            self.header_size = 0;
+            self.body_size = 0;
+        }
+        // Keep only the unfinished frame for the next read. Complete frames in
+        // the same read share this buffer until the last one has been decoded.
+        if self.start != 0 {
+            self.pending = Vector<u8>::from_slice(
+                self.pending.slice(self.start, self.pending.length())
+            );
+            self.start = 0;
+        }
+        return messages;
+    }
+
+    const fn finish(self) throw FrameError {
+        if self.start != self.pending.length() => throw .Truncated;
+    }
+}
+
+test "Frame: Unicode messages survive every frame split and consecutive records" {
+    let body = r#"{"message":"中文😀"}"#;
+    let length = body.byte_length();
+    let header = f"Content-Length: {length}\r\nContent-Type: application/json\r\n\r\n";
+    let frame = f"{header}{body}";
+    let wire = f"{frame}{frame}";
+    try {
+        for split in 0..wire.byte_length() + 1 {
+            var decoder = FrameDecoder::new(16 * 1024 * 1024);
+            let first = decoder.feed(wire.bytes.slice(0, split))?;
+            let second = decoder.feed(wire.bytes.slice(split, wire.byte_length()))?;
+            check(first.length() + second.length() == 2);
+            for message in first {
+                check(message == body);
+            }
+            for message in second {
+                check(message == body);
+            }
+            decoder.finish()?;
+        }
+    } catch {
+        FrameError(_) => fail("valid split frame was rejected"),
+        UTF8Error(_) => fail("frame split must not split UTF-8 validation"),
+    }
+}
+
+test "Frame: invalid lengths and truncated frames are rejected" {
+    for wire in [
+        "Content-Length: 16777217\r\n\r\n",
+        "Content-Length: -1\r\n\r\n",
+        "Content-Length: 0\r\ncOnTeNt-LeNgTh: 0\r\n\r\n",
+        "Other: 2\r\n\r\n{}"
+    ] {
+        var decoder = FrameDecoder::new(16 * 1024 * 1024);
+        var rejected = false;
+        try {
+            decoder.feed(wire.bytes)?;
+        } catch {
+            FrameError(error) => { rejected = error == .Invalid || error == .TooLarge; },
+            UTF8Error(_) => fail("ASCII headers must not produce UTF errors"),
+        }
+        check(rejected);
+    }
+    var decoder = FrameDecoder::new(16 * 1024 * 1024);
+    var truncated = false;
+    try {
+        decoder.feed("Content-Length: 2\r\n\r\n{".bytes)?;
+        decoder.finish()?;
+    } catch {
+        FrameError(error) => { truncated = error == .Truncated; },
+        UTF8Error(_) => fail("incomplete message must not be decoded"),
+    }
+    check(truncated);
+}
+
+test "Frame: an unfinished header survives compaction and single-byte reads" {
+    let first = encode("first");
+    let second = encode("second");
+    let last = encode("😀");
+    let split = last.byte_length() - 6;
+    var wire = f"{first}{second}";
+    wire.append(str::from_utf8_unchecked(last.bytes.slice(0, split)));
+    var decoder = FrameDecoder::new(64);
+    try {
+        let messages = decoder.feed(wire.bytes)?;
+        check(messages.length() == 2);
+        check(messages[0] == "first");
+        check(messages[1] == "second");
+        for index in split..last.byte_length() - 1 {
+            check(decoder.feed(last.bytes.slice(index, index + 1))?.is_empty());
+        }
+        let complete = decoder.feed(last.bytes.slice(last.byte_length() - 1, last.byte_length()))?;
+        check(complete.length() == 1 && complete[0] == "😀");
+        decoder.finish()?;
+    } catch {
+        FrameError(_) | UTF8Error(_) => fail("compaction must preserve pending frame state"),
+    }
+}

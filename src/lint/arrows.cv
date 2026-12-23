@@ -1,0 +1,265 @@
+import frontend.lexing.concrete using {
+    ConcreteTokens,
+    ConcreteView,
+    Trivia,
+    absent,
+    ending,
+    gap,
+    starting
+}
+import frontend.lexing.scan using lex_concrete;
+import frontend.lexing.token using Token;
+import frontend.parsing.concrete using { ConcreteSyntax, syntax_view }
+import frontend.parsing.parse using parse;
+import frontend.parsing.tree using { Function, Statement }
+import source.display using source_column;
+import source.rewrite using { SourceEdit, SourceRewrite }
+import source.text using { CompileError, Span, byte_span }
+import std::simd.bytes using equal_bytes;
+import std::simd.scan using { find_where, one_of, prefix_end, prefix_where }
+
+private const horizontal = one_of(" \t".bytes);
+private const whitespace = one_of(" \t\r\n".bytes);
+private const endings = one_of("\r\n".bytes);
+private const line_width = 100usize;
+
+private const fn line_start(bytes: [u8], at: usize) -> usize {
+    var start = at;
+    while start != 0 && bytes[start - 1] != 0x0a && bytes[start - 1] != 0x0d {
+        start -= 1;
+    }
+    return start;
+}
+
+private const fn after_break(bytes: [u8], at: usize) -> usize {
+    if at == bytes.length() => return at;
+    if bytes[at] == 0x0d {
+        return if at + 1 < bytes.length() && bytes[at + 1] == 0x0a { at + 2 } else { at + 1 };
+    }
+    return if bytes[at] == 0x0a { at + 1 } else { at };
+}
+
+// Only one wrapper line can disappear. Comments and additional blank lines stay verbatim.
+private const fn simple_gap(parts: [Trivia]) -> bool {
+    var line = false;
+    for part in parts {
+        match part.kind {
+            .Horizontal => {},
+            .Break if !line => { line = true; },
+            _ => return false,
+        }
+    }
+    return true;
+}
+
+private const fn body_prefix(
+    concrete: ConcreteView,
+    function: Function,
+    open_index: usize,
+    close_index: usize,
+    keyword: Token,
+    value: Span,
+    terminator: usize,
+    close: usize,
+    &edits: Vector<SourceEdit>
+) {
+    let bytes = concrete.bytes;
+    let open = function.signature_span.end as usize;
+    let start = keyword.span.start as usize;
+    let end = keyword.span.end as usize;
+    let expression = value.start as usize;
+    let before = bytes.slice(open + 1, start);
+    let after = bytes.slice(end, expression);
+    var arrow: String = if open != 0 && prefix_where(bytes.slice(open - 1, open), whitespace) == 0 {
+        " =>"
+    } else { "=>" };
+    if !simple_gap(gap(concrete, open_index + 1)) || !simple_gap(gap(concrete, open_index + 2)) {
+        edits.push({
+            span: byte_span(open, open + 1),
+            replacement: &&arrow
+        });
+        let line = line_start(bytes, start);
+        let next = prefix_end(bytes, end, horizontal);
+        let following = after_break(bytes, next);
+        if line > open && prefix_end(bytes, line, horizontal) == start && following != next {
+            edits.push({
+                span: byte_span(line, following),
+                replacement: ""
+            });
+        } else {
+            let removed = if before.is_empty() || next == end { end }
+            else if simple_gap(gap(concrete, open_index + 2)) { next } else { end + 1 };
+            edits.push({
+                span: byte_span(start, removed),
+                replacement: ""
+            });
+        }
+        return;
+    }
+
+    let line = bytes.slice(expression, terminator + 1);
+    let column = source_column(
+        bytes.slice(line_start(bytes, open), open),
+        0
+    ) + arrow.byte_length() + 1;
+    let trailing = bytes.slice(close + 1, bytes.length());
+    if find_where(line, endings) == line.length()
+        && simple_gap(gap(concrete, close_index))
+        && source_column(
+            trailing.slice(0, find_where(trailing, endings)),
+            source_column(line, column)
+        ) <= line_width
+    {
+        arrow.push(' ');
+    } else if find_where(after, endings) < after.length() {
+        arrow.append(str::from_utf8_unchecked(after));
+    } else if find_where(before, endings) < before.length() {
+        arrow.append(str::from_utf8_unchecked(before));
+    } else {
+        let eol = find_where(bytes, endings);
+        let base = line_start(bytes, function.span.start as usize);
+        if eol == bytes.length() {
+            arrow.push('\n');
+        } else {
+            arrow.append(str::from_utf8_unchecked(bytes.slice(eol, after_break(bytes, eol))));
+        }
+        let indent = bytes.slice(base, prefix_end(bytes, base, horizontal));
+        arrow.append(str::from_utf8_unchecked(indent));
+        arrow.append("    ");
+    }
+    edits.push({
+        span: byte_span(open, expression),
+        replacement: &&arrow
+    });
+}
+
+private const fn closing_edit(
+    concrete: ConcreteView,
+    close_index: usize,
+    semicolon: usize,
+    close: usize
+) -> SourceEdit {
+    let bytes = concrete.bytes;
+    if simple_gap(gap(concrete, close_index)) => return {
+        span: byte_span(semicolon + 1, close + 1),
+        replacement: ""
+    };
+    let start = line_start(bytes, close);
+    let next = prefix_end(bytes, close + 1, horizontal);
+    let end = after_break(bytes, next);
+    if prefix_end(bytes, start, horizontal) == close && (end != next || next == bytes.length()) =>
+        return {
+            span: byte_span(start, end),
+            replacement: ""
+        };
+    return {
+        span: byte_span(close, close + 1),
+        replacement: ""
+    };
+}
+
+private const fn returned_value(
+    concrete: ConcreteView,
+    function: Function,
+    statement: Statement,
+    value: Span,
+    &changes: Vector<SourceRewrite>
+) {
+    let tokens = concrete.tokens;
+    let open = starting(tokens, function.signature_span.end as usize);
+    if open == absent || tokens[open].kind != .LeftBrace || open + 2 >= tokens.length() => return;
+    let keyword = tokens[open + 1];
+    if keyword.kind != .Return
+        || keyword.span.start != statement.span.start
+        || tokens[open + 2].span.start != value.start =>
+        return;
+    let semi = ending(tokens, statement.span.end as usize);
+    if semi == absent || tokens[semi].kind != .Semicolon || semi + 1 >= tokens.length() => return;
+    let close = tokens[semi + 1];
+    if close.kind != .RightBrace || close.span.end != function.span.end => return;
+    var edits: Vector<SourceEdit> = [];
+    body_prefix(
+        concrete,
+        function,
+        open,
+        semi + 1,
+        keyword,
+        value,
+        tokens[semi].span.start as usize,
+        close.span.start as usize,
+        &edits
+    );
+    edits.push(
+        closing_edit(
+            concrete,
+            semi + 1,
+            tokens[semi].span.start as usize,
+            close.span.start as usize
+        )
+    );
+    changes.push({
+        code: .ExpressionBody,
+        span: keyword.span,
+        edits: &&edits
+    });
+}
+
+const fn expression_body_edits(source: ConcreteSyntax) -> Vector<SourceRewrite> {
+    var changes: Vector<SourceRewrite> = [];
+    for function in source.functions {
+        if function.role != .Named => continue;
+        match function.body {
+            .Source(body) if body.length() == 1 => match body[0].kind {
+                .Return(value) => returned_value(
+                    source.concrete,
+                    function,
+                    body[0],
+                    source.expressions[value.index].span,
+                    &changes
+                ),
+                _ => {},
+            },
+            _ => {},
+        }
+    }
+    return changes;
+}
+
+const test "Lint: expression bodies edit explicit returns and retain expression spelling and trivia" {
+    let literal = "\"\"\"\r\n        文本\r\n          保留两空格\r\n        \"\"\"";
+    let tail = "fn h() => []() { return 1; };\nfn ignored() { invoke(); }\nreturn 3;";
+    var input: String = "fn f(){return 42;}\r\nfn g() { // head\r\n    return ";
+    input.append(literal);
+    input.append("; // tail\r\n}\r\n");
+    input.append(tail);
+    var expected: String = "fn f() => 42;\r\nfn g() => // head\r\n    ";
+    expected.append(literal);
+    expected.append("; // tail\r\n");
+    expected.append(tail);
+    try {
+        var source = ConcreteTokens {};
+        let scanned = lex_concrete(input.bytes, true, &source.trivia)?;
+        let syntax = parse(input.bytes, scanned)?;
+        source.tokens = (&&scanned).tokens;
+        let changes = expression_body_edits(syntax_view(input.bytes, source, syntax));
+        require(changes.length() == 2);
+        var result: Vector<u8> = [];
+        var cursor = 0usize;
+        for change in changes {
+            for edit in change.edits {
+                result.append(input.bytes.slice(cursor, edit.span.start as usize));
+                result.append(edit.replacement.bytes);
+                cursor = edit.span.end as usize;
+            }
+        }
+        result.append(input.bytes.slice(cursor, input.byte_length()));
+        check(equal_bytes(result, expected.bytes));
+        var fixed = ConcreteTokens {};
+        let rescanned = lex_concrete(result, true, &fixed.trivia)?;
+        let parsed = parse(result, rescanned)?;
+        fixed.tokens = (&&rescanned).tokens;
+        check(expression_body_edits(syntax_view(result, fixed, parsed)).is_empty());
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}

@@ -1,0 +1,238 @@
+import .parse using parse_recovering;
+import .tree using { SyntaxFile, TypeAnnotation }
+import frontend.lexing.scan using LexedSource;
+import frontend.lexing.token using Token;
+import source.text using { Span, byte_span, empty_span }
+import std::collections using Lookup;
+
+struct RecordCompletion {
+    owner: Span,
+    present: Vector<Span>,
+    insert_colon: bool,
+}
+
+enum InitializerCompletion {
+    Missing,
+    Unavailable,
+    Name(RecordCompletion),
+    Value,
+}
+
+private const fn ordinary_owner(syntax: SyntaxFile, span: Span) -> bool {
+    for function in syntax.functions {
+        if function.span.start <= span.start
+            && span.end <= function.span.end
+            && !function.generic_parameters.is_empty() =>
+            return false;
+    }
+    for record in syntax.records {
+        if record.span.start <= span.start
+            && span.end <= record.span.end
+            && !record.generic_parameters.is_empty() =>
+            return false;
+    }
+    return true;
+}
+
+// Count only separators owned by the innermost open delimiter.
+private const fn enclosing(tokens: [Token], index: usize) -> (usize, usize) {
+    var depth = 0usize;
+    var commas = 0usize;
+    var i = index;
+    while i != 0 {
+        --i;
+        match tokens[i].kind {
+            .RightBrace | .RightParen | .RightBracket => { ++depth; },
+            .LeftBrace | .LeftParen | .LeftBracket if depth == 0 => return (i, commas),
+            .LeftBrace | .LeftParen | .LeftBracket => { --depth; },
+            .Comma if depth == 0 => { ++commas; },
+            _ => {},
+        }
+    }
+    return (index, 0);
+}
+
+struct CallSite {
+    callee: usize,
+    argument: usize,
+    empty: bool,
+}
+
+const fn call_site(tokens: [Token], index: usize) -> Lookup<CallSite> {
+    let (open, argument) = enclosing(tokens, index);
+    if open == index
+        || open == 0
+        || tokens[open].kind != .LeftParen
+        || tokens[open - 1].kind != .Identifier =>
+        return .Missing;
+    if open >= 2 && tokens[open - 2].kind == .Fn => return .Missing;
+    return .Found({
+        callee: open - 1,
+        argument:argument,
+        empty:open + 1 == index
+    });
+}
+
+const fn possible_initializer(tokens: [Token], index: usize) -> bool {
+    if index == 0 => return false;
+    let prior = tokens[index - 1].kind;
+    if prior != .LeftBrace && prior != .Comma && prior != .Colon => return false;
+    let (open, _) = enclosing(tokens, index);
+    if open == 0 || open == index || tokens[open].kind != .LeftBrace => return false;
+    return match tokens[open - 1].kind {
+        .Identifier | .Greater | .Equal | .LeftParen | .Comma | .Return => true,
+        _ => false,
+    };
+}
+
+// Ask the ordinary parser which production owns this vacant token position.
+// The temporary tokens retain original source offsets and never enter the parse cache.
+const fn initializer_completion(
+    bytes: [u8],
+    source: LexedSource,
+    index: usize,
+    replacement: Span
+) -> InitializerCompletion {
+    let tokens = source.tokens;
+    let value = tokens[index - 1].kind == .Colon;
+    let next = index + (if replacement.start == replacement.end { 0usize } else { 1usize });
+    let colon = !value && tokens[next].kind != .Colon;
+    let probe = empty_span(replacement.start as usize);
+    var modified = Vector<Token>::from_slice(tokens.slice(0, index));
+    if !value => modified.push({
+        kind: .Identifier,
+        span: probe
+    });
+    if colon => modified.push({
+        kind: .Colon,
+        span: probe
+    });
+    if value || colon => modified.push({
+        kind: .Integer,
+        span: probe
+    });
+    modified.append(tokens.slice(next, tokens.length()));
+    let syntax = parse_recovering(
+        bytes,
+        {
+            tokens: &&modified,
+            interpolation: source.interpolation,
+        }
+    ).syntax;
+
+    for expression in syntax.expressions {
+        if expression.span.start >= probe.start || expression.span.end < probe.end => continue;
+        match expression.kind {
+            .Construct(annotation, fields, _) => {
+                var selected = fields.length();
+                for index in 0..fields.length() {
+                    let field = fields[index];
+                    if value {
+                        if syntax.expressions[field.value.index].span.start == probe.start =>
+                            return .Value;
+                    } else if field.span.start == probe.start && field.name.is_empty() {
+                        selected = index;
+                        break;
+                    }
+                }
+                if selected == fields.length() => continue;
+                let owner: Lookup<Span> = match annotation {
+                    .Explicit(type) => match syntax.types[type.index].kind {
+                        .Named(path) if !path.global
+                            && path.parts.length() == 1
+                            && path.parts[0].arguments.is_empty()
+                            && ordinary_owner(syntax, expression.span) =>
+                            .Found(path.parts[0].span),
+                        _ => .Missing,
+                    },
+                    .Inferred => .Missing,
+                };
+                match owner {
+                    .Found(span) => {
+                        var present: Vector<Span> = [];
+                        for index in 0..fields.length() {
+                            if index == selected => continue;
+                            let field = fields[index];
+                            let start = field.span.start as usize;
+                            present.push(byte_span(start, start + field.name.byte_length()));
+                        }
+                        return .Name({
+                            owner: span,
+                            present: &&present,
+                            insert_colon: colon,
+                        });
+                    },
+                    .Missing => return .Unavailable,
+                }
+            },
+            _ => {},
+        }
+    }
+    return .Missing;
+}
+
+// Replace the entire argument list, retaining declarations after the call.
+// At EOF the same recovery as an unfinished completion closes the open blocks.
+private const fn after_call(tokens: [Token], open: usize) -> usize {
+    var depth = 0usize;
+    for i in open..tokens.length() {
+        match tokens[i].kind {
+            .LeftParen => { ++depth; },
+            .RightParen => {
+                --depth;
+                if depth == 0 => return i + 1;
+            },
+            _ => {},
+        }
+    }
+    return tokens.length() - 1;
+}
+
+// Preserve original spans. A zero-width identifier marks a name slot for the
+// semantic query without selecting a real declaration.
+const fn completion_tokens(
+    source: LexedSource,
+    index: usize,
+    replacement: Span,
+    call: bool
+) -> LexedSource {
+    let tokens = source.tokens;
+    let next = if call { after_call(tokens, index + 1) }
+    else if replacement.start == replacement.end { index }
+    else { index + 1 };
+    let marker = empty_span(replacement.start as usize);
+    var modified = Vector<Token>::from_slice(tokens.slice(0, index));
+    modified.push({
+        kind: .Identifier,
+        span: marker
+    });
+    if tokens[next].kind == .End {
+        // Complete a statement still being typed at the end of a document.
+        // The synthetic forms are local to this parse and carry no source text.
+        let end = tokens[next].span;
+        modified.push({
+            kind: .Semicolon,
+            span: end
+        });
+        var blocks = 0usize;
+        for token in tokens.slice(0, index) {
+            if token.kind == .LeftBrace {
+                ++blocks;
+            }
+            else if token.kind == .RightBrace && blocks != 0 {
+                --blocks;
+            }
+        }
+        for _ in 0..blocks {
+            modified.push({
+                kind: .RightBrace,
+                span: end
+            });
+        }
+    }
+    modified.append(tokens.slice(next, tokens.length()));
+    return {
+        tokens: &&modified,
+        interpolation: source.interpolation
+    };
+}

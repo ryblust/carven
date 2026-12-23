@@ -1,0 +1,28 @@
+import .data using text;
+import .flow using { returned, resumed, matched, nested }
+import .left using { left, left_address }
+import .right using { right, right_address }
+
+private fn main() {
+    println(left(), right());
+    println(left_address() == right_address());
+    println(text());
+}
+
+test "module calls retain one native state and one frozen backing" {
+    check(left() == 41);
+    check(right() == 42);
+    check(left_address() == right_address());
+    check(text() == "retained constant");
+}
+
+test "protected success and failure transfers retain their selected exits" {
+    check(returned(false) == 11);
+    check(returned(true) == 7);
+    check(resumed(false) == 13);
+    check(resumed(true) == 9);
+    check(matched(false) == 11);
+    check(matched(true) == 7);
+    check(nested(false) == 11);
+    check(nested(true) == 10);
+}

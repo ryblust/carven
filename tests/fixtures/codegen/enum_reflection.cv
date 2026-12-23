@@ -1,0 +1,32 @@
+import std::meta using { CaseInfo, active_case as inspect }
+
+enum Envelope<T> {
+    Empty,
+    Value(T),
+    Pair(T, bool)
+}
+
+struct QueryFailure {
+    code: i32
+}
+
+const fn active<T>(value: T) -> CaseInfo => inspect(value);
+
+const fn forward_active<U>(value: U) -> CaseInfo => active(value);
+
+const fn active_name<V>(value: V) -> str => forward_active(value).name;
+
+const fn static_active<T>(const value: T) -> CaseInfo => inspect(value);
+
+const fn known_active<T>(value: Envelope<T>) -> CaseInfo => inspect(value);
+
+private const fn produce<T>(&calls: i32, &&value: T, fail: bool) -> T throw QueryFailure {
+    calls += 1;
+    if fail => throw QueryFailure { code: 9 };
+    return value;
+}
+
+const fn with_effect<T>(&calls: i32, &&value: T, fail: bool) -> CaseInfo throw QueryFailure =>
+    inspect(produce(&calls, &&value, fail)?);
+
+const async fn finish<T>(&&value: T) -> i32 throw () => 42;

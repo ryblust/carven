@@ -1,0 +1,106 @@
+import semantic.observation.extent_evidence using { ExtentInputs, ExtentWitness, extent_stamp }
+import semantic.type.forms using { ExtentEnvironment, ObservedExtent }
+import source.text using { Span, byte_span, source_byte_limit }
+import tools.workspace.observation using extent_evidence_budget;
+import std::collections using Lookup;
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+
+const fn capture_extents(
+    path: str,
+    inputs: ExtentInputs,
+    facts: [ObservedExtent]
+) -> String throw JSONValueError {
+    if facts.is_empty() => return "";
+    var selected = inputs.modules.length();
+    for index in 0..inputs.modules.length() {
+        if inputs.modules[index].source.path == path {
+            selected = index;
+            break;
+        }
+    }
+    if selected == inputs.modules.length() => return "";
+    let stamp = extent_stamp(inputs, selected, {});
+    var packet = JSONValue::array();
+    packet.push(JSONValue::unsigned_integer(stamp.0))?;
+    packet.push(JSONValue::unsigned_integer(stamp.1))?;
+    packet.push(
+        JSONValue::unsigned_integer(inputs.modules[selected].source.bytes.length() as u64)
+    )?;
+    for fact in facts {
+        var row = JSONValue::array();
+        let environment = match fact.binding.environment {
+            .Module => 0u64,
+            .Signature => 1u64,
+            .Body => 2u64
+        };
+        let fields: [u64; 7] = [
+            environment,
+            fact.binding.owner as u64,
+            fact.binding.span.start as u64,
+            fact.binding.span.end as u64,
+            fact.count as u64,
+            fact.editable_body.start as u64,
+            fact.editable_body.end as u64
+        ];
+        for n in fields {
+            row.push(JSONValue::unsigned_integer(n))?;
+        }
+        packet.push(&&row)?;
+    }
+    let encoded = packet.to_json()?;
+    return if encoded.byte_length() <= extent_evidence_budget { &&encoded } else { "" };
+}
+
+private const fn packet_span(first: u64, last: u64) -> Span throw JSONValueError {
+    if first > last || last > source_byte_limit as u64 => throw .NumberConversion;
+    return byte_span(first as usize, last as usize);
+}
+
+private const fn decode_rows(rows: [JSONValue]) -> Vector<ObservedExtent> throw JSONValueError {
+    var facts: Vector<ObservedExtent> = [];
+    for value in rows {
+        let row = value.elements()?;
+        if row.length() != 7 => return [];
+        let body = packet_span(row[5].as_u64()?, row[6].as_u64()?)?;
+        let environment = match row[0].as_u64()? {
+            0 => ExtentEnvironment::Module,
+            1 => ExtentEnvironment::Signature,
+            2 => ExtentEnvironment::Body,
+            _ => throw .NumberConversion,
+        };
+        let owner = row[1].as_u64()?;
+        let count = row[4].as_u64()?;
+        if owner > 0xffffffffu64 || (count as usize) as u64 != count => return [];
+        facts.push({
+            editable_body: body,
+            binding: {
+                environment: environment,
+                owner: owner as u32,
+                span: packet_span(row[2].as_u64()?, row[3].as_u64()?)?,
+            },
+            count: count as usize,
+        });
+    }
+    return facts;
+}
+
+// Decode bounded private data. Its values remain unusable until ExtentReader
+// verifies the compiler's actual inputs on the first matching semantic demand.
+const fn extent_witness(encoded: str, work: u64) -> Lookup<ExtentWitness> {
+    if encoded.is_empty() || encoded.byte_length() > extent_evidence_budget => return .Missing;
+    return try {
+        let packet = JSONValue::parse(encoded)?;
+        let fields = packet.elements()?;
+        if fields.length() < 4 || fields.length() - 3 > work as usize {
+            Lookup<ExtentWitness>::Missing
+        } else {
+            .Found({
+                stamp: (fields[0].as_u64()?, fields[1].as_u64()?),
+                length: fields[2].as_u64()? as usize,
+                facts: decode_rows(fields.slice(3, fields.length()))?,
+            })
+        }
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => .Missing
+    };
+}

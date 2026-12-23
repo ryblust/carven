@@ -1,0 +1,795 @@
+import .reach using {
+    Projection,
+    coverage_selected,
+    discover,
+    region_prefix,
+    retain_parameter,
+    stub_region
+}
+import semantic.program.model using {
+    CheckedBinding,
+    CheckedBody,
+    CheckedCatchAlternative,
+    CheckedCatchArm,
+    CheckedControlKind,
+    CatchID,
+    ExpansionStep,
+    PreparationTarget,
+    CheckedExpressionKind,
+    CheckedIfBranch,
+    CheckedInitializer,
+    CheckedMatchArm,
+    CheckedOptionalValue,
+    CheckedRegion,
+    CheckedPatternID,
+    CheckedPatternKind,
+    CheckedPatternField,
+    CheckedStatement,
+    CheckedStatementKind,
+    ControlID,
+    CoverageRequirement,
+    RegionID,
+    ValueID,
+}
+import semantic.type.forms using { FailureRef, TypeRef }
+
+private const fn compact(&mapping: Vector<usize>, first: usize) -> usize {
+    var count = first;
+    for index in 0..mapping.length() {
+        if mapping[index] == 0 => continue;
+        count += 1;
+        mapping[index] = count;
+    }
+    return count;
+}
+
+private const fn mapped(mapping: [usize], index: usize) -> usize {
+    assert(index < mapping.length() && mapping[index] != 0, "a projected reference was collected");
+    return mapping[index] - 1;
+}
+
+private const fn value_id(projection: Projection, id: ValueID) -> ValueID => {
+    index: mapped(projection.values, id.index)
+};
+
+private const fn pattern_id(projection: Projection, id: CheckedPatternID) -> CheckedPatternID => {
+    index: mapped(projection.patterns, id.index)
+};
+
+private const fn control_id(projection: Projection, id: ControlID) -> ControlID => {
+    index: mapped(projection.controls, id.index)
+};
+
+private const fn region_id(projection: Projection, id: RegionID) -> RegionID => {
+    index: mapped(projection.regions, id.index)
+};
+
+private const fn optional_value(
+    projection: Projection,
+    source: CheckedOptionalValue
+) -> CheckedOptionalValue =>
+    match source {
+        .Absent => .Absent,
+        .Present(id) => .Present(value_id(projection, id)),
+    };
+
+private const fn value_ids(projection: Projection, source: [ValueID]) -> Vector<ValueID> {
+    var result = Vector<ValueID>::with_capacity(source.length());
+    for id in source {
+        result.push(value_id(projection, id));
+    }
+    return result;
+}
+
+private const fn pattern_ids(
+    projection: Projection,
+    source: [CheckedPatternID]
+) -> Vector<CheckedPatternID> {
+    var result = Vector<CheckedPatternID>::with_capacity(source.length());
+    for id in source {
+        result.push(pattern_id(projection, id));
+    }
+    return result;
+}
+
+private const fn expanded_path(
+    first: [ExpansionStep],
+    suffix: [ExpansionStep]
+) -> Vector<ExpansionStep> {
+    var result = Vector<ExpansionStep>::from_slice(first);
+    result.append(suffix);
+    return result;
+}
+
+private const fn catch_id(projection: Projection, source: CatchID) -> CatchID {
+    for replacement in projection.catches {
+        if replacement.source.index == source.index => return replacement.target;
+    }
+    return source;
+}
+
+private const fn expression_kind(
+    projection: Projection,
+    bindings: [CheckedBinding<TypeRef>],
+    source: CheckedExpressionKind
+) -> CheckedExpressionKind =>
+    match source {
+        .Default
+            | .Null
+            | .Integer(_)
+            | .Floating(_)
+            | .Text(_)
+            | .Character(_)
+            | .Boolean(_)
+            | .FunctionValue(_)
+            | .Constant(_) => source,
+        .Local(id) => match bindings[id].storage {
+            .Constant(reference) if !retain_parameter(projection, bindings[id]) => .Constant(
+                reference
+            ),
+            _ => .Local(mapped(projection.bindings, id)),
+        },
+        .Freeze(frozen) => .Freeze({
+            value: value_id(projection, frozen.value),
+            source: frozen.source,
+            expansion: expanded_path(frozen.expansion, projection.expansion),
+            block_note: frozen.block_note,
+        }),
+        .Metadata(.Type(query)) => .Metadata(
+            .Type({
+                subject: query.subject,
+                source: query.source,
+                expansion: expanded_path(query.expansion, projection.expansion),
+                use: query.use,
+            })
+        ),
+        .Metadata(.Value(value)) => .Metadata(.Value(value_id(projection, value))),
+        .Format(form) => .Format({
+            receiver: optional_value(projection, form.receiver),
+            parts: form.parts,
+            arguments: value_ids(projection, form.arguments),
+        }),
+        .ClosureView(target, value, stateless) => .ClosureView(
+            target,
+            value_id(projection, value),
+            stateless
+        ),
+        .CallableWiden(value) => .CallableWiden(value_id(projection, value)),
+        .Invoke(target, arguments) => {
+            var operands = arguments;
+            for &operand in operands {
+                operand.value = value_id(projection, operand.value);
+            }
+            .Invoke(value_id(projection, target), &&operands)
+        },
+        .Call(target, arguments) => .Call(target, value_ids(projection, arguments)),
+        .Compose(policy, arguments) => .Compose(policy, value_ids(projection, arguments)),
+        .Timeout(timeout) => .Timeout({
+            operation: value_id(projection, timeout.operation),
+            duration: value_id(projection, timeout.duration),
+            timeout_failure: timeout.timeout_failure,
+            range_failure: timeout.range_failure,
+        }),
+        .Cpp(arguments) => .Cpp(value_ids(projection, arguments)),
+        .Print(arguments, mode) => .Print(value_ids(projection, arguments), mode),
+        .EnumCase(item, arguments) => .EnumCase(item, value_ids(projection, arguments)),
+        .Tuple(arguments) => .Tuple(value_ids(projection, arguments)),
+        .VectorLiteral(arguments) => .VectorLiteral(value_ids(projection, arguments)),
+        .Array(arguments) => .Array(value_ids(projection, arguments)),
+        .Intrinsic(operation, arguments) => .Intrinsic(operation, value_ids(projection, arguments)),
+        .Child(operation) => .Child(
+            match operation {
+                .Await(local) => .Await(mapped(projection.bindings, local)),
+                .Close(local) => .Close(mapped(projection.bindings, local)),
+                .Cancel(local) => .Cancel(mapped(projection.bindings, local)),
+                .Wait(children) => {
+                    var selected: Vector<usize> = [];
+                    for local in children {
+                        selected.push(mapped(projection.bindings, local));
+                    }
+                    .Wait(&&selected)
+                },
+            }
+        ),
+        .Await(value) => .Await(value_id(projection, value)),
+        .Take(value) => .Take(value_id(projection, value)),
+        .AddressOf(value) => .AddressOf(value_id(projection, value)),
+        .Dereference(value) => .Dereference(value_id(projection, value)),
+        .Unary(operation, value) => .Unary(operation, value_id(projection, value)),
+        .Field(value, field) => .Field(value_id(projection, value), field),
+        .Cast(value, kind) => .Cast(value_id(projection, value), kind),
+        .Propagate(value) => .Propagate(value_id(projection, value)),
+        .Binary(operation, first, second) => .Binary(
+            operation,
+            value_id(projection, first),
+            value_id(projection, second)
+        ),
+        .Range(first, second, inclusive) => .Range(
+            value_id(projection, first),
+            value_id(projection, second),
+            inclusive
+        ),
+        .Index(first, .At(second)) => .Index(
+            value_id(projection, first),
+            .At(value_id(projection, second))
+        ),
+        .Index(first, position) => .Index(value_id(projection, first), position),
+        .Report(report) => .Report({
+            kind: report.kind,
+            condition: optional_value(projection, report.condition),
+            message: optional_value(projection, report.message),
+            condition_source: report.condition_source,
+            operands: report.operands,
+            operation: report.operation,
+        }),
+        .Construct(fields) => {
+            var result: Vector<CheckedInitializer> = [];
+            for field in fields {
+                result.push({
+                    field: field.field,
+                    value: value_id(projection, field.value)
+                });
+            }
+            .Construct(&&result)
+        },
+        .Control(id) => .Control(control_id(projection, id)),
+    };
+
+private const fn pattern_kind(
+    projection: Projection,
+    source: CheckedPatternKind
+) -> CheckedPatternKind =>
+    match source {
+        .Wildcard | .Integer(_) | .Floating(_) | .Boolean(_) | .Text(_) | .Character(_) => source,
+        .Binding(local) => .Binding(mapped(projection.bindings, local)),
+        .Product(fields) => {
+            var result: Vector<CheckedPatternField> = [];
+            for field in fields {
+                result.push({
+                    index: field.index,
+                    pattern: pattern_id(projection, field.pattern)
+                });
+            }
+            .Product(&&result)
+        },
+        .EnumCase(item, children) => .EnumCase(item, pattern_ids(projection, children)),
+        .Or(children) => .Or(pattern_ids(projection, children)),
+        .Range(lower, upper, inclusive) => .Range(
+            optional_value(projection, lower),
+            optional_value(projection, upper),
+            inclusive
+        ),
+    };
+
+private const fn control_kind(
+    projection: Projection,
+    source: CheckedControlKind<TypeRef, Vector<FailureRef>>
+) -> CheckedControlKind<TypeRef, Vector<FailureRef>> =>
+    match source {
+        .Region(region) => .Region(region_id(projection, region)),
+        .If(branches, otherwise) => {
+            var result: Vector<CheckedIfBranch> = [];
+            for branch in branches {
+                result.push({
+                    condition: value_id(projection, branch.condition),
+                    body: region_id(projection, branch.body)
+                });
+            }
+            .If(
+                &&result,
+                match otherwise {
+                    .Absent => .Absent,
+                    .Present(id) => .Present(region_id(projection, id)),
+                }
+            )
+        },
+        .Match(subject, arms) => {
+            var result: Vector<CheckedMatchArm> = [];
+            for arm in arms {
+                result.push({
+                    pattern: pattern_id(projection, arm.pattern),
+                    guard: optional_value(projection, arm.guard),
+                    body: region_id(projection, arm.body),
+                });
+            }
+            .Match(value_id(projection, subject), &&result)
+        },
+        .Try(form) => {
+            var arms: Vector<CheckedCatchArm<TypeRef, Vector<FailureRef>>> = [];
+            for arm in form.arms {
+                var alternatives: Vector<CheckedCatchAlternative<TypeRef>> = [];
+                for alternative in arm.alternatives {
+                    alternatives.push({
+                        span: alternative.span,
+                        kind: match alternative.kind {
+                            .Wildcard => .Wildcard,
+                            .Typed(type, pattern) => .Typed(type, pattern_id(projection, pattern)),
+                        },
+                    });
+                }
+                arms.push({
+                    id: catch_id(projection, arm.id),
+                    accepted: arm.accepted,
+                    alternatives: &&alternatives,
+                    guard: optional_value(projection, arm.guard),
+                    body: region_id(projection, arm.body),
+                });
+            }
+            .Try({
+                body: region_id(projection, form.body),
+                failures: form.failures,
+                arms: &&arms,
+                remaining: form.remaining,
+            })
+        },
+    };
+
+private const fn statement_kind(
+    projection: Projection,
+    source: CheckedStatementKind
+) -> CheckedStatementKind =>
+    match source {
+        .Bind(target, value) => .Bind(
+            {
+                holder: mapped(projection.bindings, target.holder),
+                pattern: pattern_id(projection, target.pattern),
+            },
+            value_id(projection, value)
+        ),
+        .Assign(target, operation, value) => .Assign(
+            value_id(projection, target),
+            operation,
+            value_id(projection, value)
+        ),
+        .RestoreOwner(local, value) => .RestoreOwner(
+            mapped(projection.bindings, local),
+            value_id(projection, value)
+        ),
+        .Return(value) => .Return(value_id(projection, value)),
+        .Expression(value) => .Expression(value_id(projection, value)),
+        .Throw(value) => .Throw(value_id(projection, value)),
+        .While(condition, body, steps) => .While(
+            optional_value(projection, condition),
+            region_id(projection, body),
+            match steps {
+                .Present(id) => .Present(region_id(projection, id)),
+                .Absent => .Absent,
+            }
+        ),
+        .StartChild(local, value) => .StartChild(
+            mapped(projection.bindings, local),
+            value_id(projection, value)
+        ),
+        .For(form) => .For({
+            target: {
+                holder: mapped(projection.bindings, form.target.holder),
+                pattern: pattern_id(projection, form.target.pattern),
+            },
+            iterable: value_id(projection, form.iterable),
+            body: region_id(projection, form.body),
+            site: form.site,
+            needs_preparation: form.needs_preparation,
+        }),
+        .ExpandedLoop(regions) => {
+            var result: Vector<RegionID> = [];
+            for region in regions {
+                result.push(region_id(projection, region));
+            }
+            .ExpandedLoop(&&result)
+        },
+        .Control(id) => .Control(control_id(projection, id)),
+        .Rethrow(id) => .Rethrow(catch_id(projection, id)),
+        .ReturnVoid | .Break | .Continue => source,
+    };
+
+private const fn coverage_requirement(
+    projection: Projection,
+    source: CoverageRequirement
+) -> CoverageRequirement =>
+    match source {
+        .Useful(previous, id) => .Useful(
+            pattern_ids(projection, previous),
+            pattern_id(projection, id)
+        ),
+        .Exhaustive(patterns) => .Exhaustive(pattern_ids(projection, patterns)),
+        .Alternatives(patterns) => .Alternatives(pattern_ids(projection, patterns)),
+    };
+
+private const fn project(
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    bindings: [CheckedBinding<TypeRef>],
+    &projection: Projection,
+    const runtime: bool
+) -> CheckedBody<TypeRef, Vector<FailureRef>> {
+    var result = CheckedBody<TypeRef, Vector<FailureRef>> {
+        initializers: body.initializers,
+        ...
+    };
+    result.expressions.reserve(compact(&projection.values, 0));
+    result.bindings.reserve(compact(&projection.bindings, 0));
+    result.patterns.reserve(compact(&projection.patterns, 0));
+    result.controls.reserve(compact(&projection.controls, 0));
+    result.regions.reserve(compact(&projection.regions, 0));
+    append_rows(body, bindings, projection, runtime, !runtime, &result);
+    for take in body.redundant_take {
+        if projection.values[take.expression.index] == 0 => continue;
+        result.redundant_take.push({
+            expression: value_id(projection, take.expression),
+            marker: take.marker,
+        });
+    }
+    return result;
+}
+
+private const fn append_rows(
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    bindings: [CheckedBinding<TypeRef>],
+    projection: Projection,
+    const runtime: bool,
+    retain_backings: bool,
+    &result: CheckedBody<TypeRef, Vector<FailureRef>>
+) {
+    for index in 0..bindings.length() {
+        if projection.emitted_bindings[index] => result.bindings.push(bindings[index]);
+    }
+    for index in 0..body.expressions.length() {
+        if projection.values[index] == 0 => continue;
+        let source = body.expressions[index];
+        var backings: Vector<ValueID> = [];
+        if retain_backings => backings = value_ids(projection, source.temporary_backings);
+        result.expressions.push({
+            kind: expression_kind(projection, bindings, source.kind),
+            value_type: source.value_type,
+            span: source.span,
+            has_place: source.has_place,
+            exits: source.exits,
+            pending: source.pending,
+            dispatch: source.dispatch,
+            static_operand: source.static_operand,
+            temporary_backings: &&backings,
+        });
+    }
+    for index in 0..body.patterns.length() {
+        if projection.patterns[index] == 0 => continue;
+        let source = body.patterns[index];
+        result.patterns.push({
+            kind: pattern_kind(projection, source.kind),
+            value_type: source.value_type,
+        });
+    }
+    for index in 0..body.controls.length() {
+        if projection.controls[index] == 0 => continue;
+        let source = body.controls[index];
+        result.controls.push({
+            kind: control_kind(projection, source.kind),
+            role: match projection.purpose {
+                .Select(id) if id.index == index => .Statement,
+                _ => source.role,
+            },
+            span: source.span,
+            exits: source.exits,
+            needs_preparation: source.needs_preparation,
+            awaits_type: source.awaits_type,
+            enumerates_cases: source.enumerates_cases,
+            covered_arms: source.covered_arms,
+        });
+    }
+    for index in 0..body.regions.length() {
+        if projection.regions[index] == 0 => continue;
+        let source = body.regions[index];
+        if projection.stub_regions[index] {
+            result.regions.push(empty_header_region());
+            continue;
+        }
+        let prefix = region_prefix(source, runtime);
+        var statements = Vector<CheckedStatement>::with_capacity(prefix.statements);
+        for index in 0..prefix.statements {
+            let statement = source.statements[index];
+            statements.push({
+                kind: statement_kind(projection, statement.kind),
+                span: statement.span,
+                exits: statement.exits,
+            });
+        }
+        result.regions.push({
+            statements: &&statements,
+            result: optional_value(projection, prefix.result),
+            exits: source.exits,
+            unreachable: source.unreachable,
+        });
+    }
+    for query in body.coverage {
+        if !coverage_selected(projection, query.requirement) => continue;
+        result.coverage.push({
+            value_type: query.value_type,
+            requirement: coverage_requirement(projection, query.requirement),
+            span: query.span,
+            inherited: query.inherited,
+        });
+    }
+    for constraint in body.constraints {
+        let selected = match constraint.site {
+            .Expression(id) | .OperationSuccess(id) => projection.values[id.index] != 0,
+            .Pattern(id) => projection.patterns[id.index] != 0,
+        };
+        if !selected => continue;
+        result.constraints.push({
+            site: match constraint.site {
+                .Expression(id) => .Expression(value_id(projection, id)),
+                .OperationSuccess(id) => .OperationSuccess(value_id(projection, id)),
+                .Pattern(id) => .Pattern(pattern_id(projection, id)),
+            },
+            expected: constraint.expected,
+            span: constraint.span,
+            inherited: constraint.inherited,
+        });
+    }
+    for constraint in body.failure_constraints {
+        if projection.values[constraint.value.index] == 0 => continue;
+        result.failure_constraints.push({
+            value: value_id(projection, constraint.value),
+            requirement: constraint.requirement,
+            span: constraint.span,
+            inherited: constraint.inherited,
+        });
+    }
+}
+
+// The binding slice has the body's local-ID domain and may carry completed
+// static bindings without copying or rewriting any source operation table.
+const fn expression_body(
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    bindings: [CheckedBinding<TypeRef>],
+    value: ValueID
+) -> CheckedBody<TypeRef, Vector<FailureRef>> {
+    assert(
+        bindings.length() == body.bindings.length(),
+        "binding projections keep the source ID domain"
+    );
+    var projection = discover(body, bindings, [.Value(value)], false, .Body);
+    var result = project(body, bindings, &projection, false);
+    result.region = { index: result.regions.length() };
+    result.regions.push({
+        result: .Present(value_id(projection, value)),
+        exits: body.expressions[value.index].exits,
+        ...
+    });
+    return result;
+}
+
+const fn project_runtime(&body: CheckedBody<TypeRef, Vector<FailureRef>>) -> bool {
+    var projection = discover(body, body.bindings, [.Region(body.region)], true, .Body);
+    if projection.runtime_identity => return true;
+    var result = project(body, body.bindings, &projection, true);
+    result.region = region_id(projection, body.region);
+    body = &&result;
+    return false;
+}
+
+struct HeaderProjection {
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    target: PreparationTarget,
+    regions: Vector<RegionID>,
+    bindings: Vector<usize>,
+}
+
+struct RegionTemplate {
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    bindings: Vector<usize>,
+}
+
+// Snapshot one loop body's typed closure once, before appending its instances.
+// The compact binding domain records its original working-body identities.
+const fn region_body(
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    entry: RegionID
+) -> RegionTemplate {
+    var projection = discover(body, body.bindings, [.Region(entry)], false, .Iteration);
+    var fragment = project(body, body.bindings, &projection, false);
+    fragment.region = region_id(projection, entry);
+    fragment.initializers = [];
+    var bindings: Vector<usize> = [];
+    for index in 0..projection.bindings.length() {
+        if projection.bindings[index] != 0 => bindings.push(index);
+    }
+    return {
+        body: &&fragment,
+        bindings: &&bindings
+    };
+}
+
+private const fn empty_header_region() -> CheckedRegion => {
+    result: .Absent,
+    exits: {
+        normal: true,
+        ...
+    },
+    ...
+};
+
+const fn header_body(
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    bindings: [CheckedBinding<TypeRef>],
+    target: PreparationTarget
+) -> HeaderProjection {
+    var projection = match target {
+        .Control(id) => discover(body, bindings, [.Control(id)], false, .Select(id)),
+        .For(region, index) => match body.regions[region.index].statements[index].kind {
+            .For(form) => {
+                var selected = discover(
+                    body,
+                    bindings,
+                    [
+                        .Value(form.iterable),
+                        .Binding(form.target.holder),
+                        .Pattern(form.target.pattern),
+                    ],
+                    false,
+                    .Body
+                );
+                stub_region(&selected, form.body);
+                selected
+            },
+            _ => {
+                assert(false, "a loop preparation selects a checked for statement");
+            },
+        },
+    };
+    var projected = project(body, bindings, &projection, false);
+    projected.initializers = [];
+
+    let root = RegionID { index: projected.regions.length() };
+    let statement = match target {
+        .Control(id) => CheckedStatement {
+            kind: .Control(control_id(projection, id)),
+            span: body.controls[id.index].span,
+            exits: body.controls[id.index].exits,
+        },
+        .For(region, index) => {
+            let statement = body.regions[region.index].statements[index];
+            CheckedStatement {
+                kind: statement_kind(projection, statement.kind),
+                span: statement.span,
+                exits: statement.exits,
+            }
+        },
+    };
+    projected.regions.push({
+        statements: [statement],
+        result: .Absent,
+        exits: {
+            normal: true,
+            ...
+        },
+        ...
+    });
+    projected.region = root;
+
+    var regions: Vector<RegionID> = [];
+    for index in 0..projection.regions.length() {
+        if projection.regions[index] != 0 => regions.push({ index: index });
+    }
+    regions.push(
+        match target {
+            .Control(_) => body.region,
+            .For(region, _) => region
+        }
+    );
+    var locals: Vector<usize> = [];
+    for index in 0..projection.bindings.length() {
+        if projection.bindings[index] != 0 => locals.push(index);
+    }
+    return {
+        body: projected,
+        target: match target {
+            .Control(id) => .Control(control_id(projection, id)),
+            .For(_, _) => .For(root, 0),
+        },
+        regions: &&regions,
+        bindings: &&locals,
+    };
+}
+
+private const fn next_catch(body: CheckedBody<TypeRef, Vector<FailureRef>>) -> usize {
+    var result = 0usize;
+    for control in body.controls {
+        match control.kind {
+            .Try(form) => {
+                for arm in form.arms {
+                    if arm.id.index >= result => result = arm.id.index + 1;
+                }
+            },
+            _ => {},
+        }
+    }
+    return result;
+}
+
+// The template is independent of destination growth. Binding overlays have the
+// template's compact domain and may contain this iteration's frozen constants.
+private const fn append_template(
+    source: CheckedBody<TypeRef, Vector<FailureRef>>,
+    original_bindings: [usize],
+    bindings: [CheckedBinding<TypeRef>],
+    expansion: [ExpansionStep],
+    &destination: CheckedBody<TypeRef, Vector<FailureRef>>
+) -> RegionID {
+    let entry = source.region;
+    assert(
+        bindings.length() == source.bindings.length(),
+        "binding overlays retain the template domain"
+    );
+    var projection = discover(source, bindings, [.Region(entry)], false, .Iteration);
+    var declared: Vector<bool> = [];
+    for _ in bindings {
+        declared.push(false);
+    }
+    for index in 0..source.regions.length() {
+        if projection.regions[index] == 0 => continue;
+        for statement in source.regions[index].statements {
+            match statement.kind {
+                .Bind(target, _) => { declared[target.holder] = true; },
+                .StartChild(local, _) => { declared[local] = true; },
+                .For(form) => { declared[form.target.holder] = true; },
+                _ => {},
+            }
+        }
+    }
+    for index in 0..source.patterns.length() {
+        if projection.patterns[index] == 0 => continue;
+        match source.patterns[index].kind {
+            .Binding(local) => { declared[local] = true; },
+            _ => {},
+        }
+    }
+
+    var local = destination.bindings.length();
+    for index in 0..projection.bindings.length() {
+        projection.emitted_bindings[index] = projection.bindings[index] != 0 && declared[index];
+        if projection.bindings[index] == 0 => continue;
+        if declared[index] {
+            projection.bindings[index] = local + 1;
+            local += 1;
+        } else {
+            let original = original_bindings[index];
+            assert(
+                original < destination.bindings.length(),
+                "outer bindings retain their body domain"
+            );
+            projection.bindings[index] = original + 1;
+        }
+    }
+
+    compact(&projection.values, destination.expressions.length());
+    compact(&projection.patterns, destination.patterns.length());
+    compact(&projection.controls, destination.controls.length());
+    compact(&projection.regions, destination.regions.length());
+    var catch_index = next_catch(destination);
+    for index in 0..source.controls.length() {
+        if projection.controls[index] == 0 => continue;
+        match source.controls[index].kind {
+            .Try(form) => {
+                for arm in form.arms {
+                    projection.catches.push({
+                        source: arm.id,
+                        target: { index: catch_index }
+                    });
+                    catch_index += 1;
+                }
+            },
+            _ => {},
+        }
+    }
+
+    projection.expansion = Vector<ExpansionStep>::from_slice(expansion);
+    append_rows(source, bindings, projection, false, false, &destination);
+    return region_id(projection, entry);
+}
+
+const fn append_region(
+    template: RegionTemplate,
+    bindings: [CheckedBinding<TypeRef>],
+    expansion: [ExpansionStep],
+    &destination: CheckedBody<TypeRef, Vector<FailureRef>>
+) -> RegionID =>
+    append_template(template.body, template.bindings, bindings, expansion, &destination);

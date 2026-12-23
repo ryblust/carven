@@ -1,0 +1,681 @@
+import .canonical using { Type, TypeID, integer_info }
+import .equivalence using contains_equivalent;
+import .extent using completed_extent;
+import .forms using {
+    ArgumentRef,
+    BoundTypeID,
+    FailureRef,
+    Proof,
+    TypeFormView,
+    TypeRef,
+    TypeUseID,
+    failure_terms,
+    failure_term,
+    failure_term_count,
+    generic_parameters,
+    nominal_instance
+}
+import .graph using { identity_arguments, prepare_applications, append_use }
+import .identity using { application, same_ref, intern_bound }
+import .members using member_uses;
+import .proof using prove;
+import .query using type_model;
+import evaluation.value.storage using { Memory, store, value_view }
+import semantic.body.context using { contains_operation, copyable }
+import semantic.callable.contracts using definition_source;
+import semantic.failure.graph using intern_failures;
+import semantic.program.catalog using { Catalog, CatalogView, builtin, catalog_view }
+import semantic.program.heads using observe_catalog_heads;
+import semantic.program.inputs using ReadPort;
+import semantic.program.model using {
+    AnalysisError,
+    analysis_error,
+    CheckedEnum,
+    DeclID,
+    LoadedConstant,
+    StaticValues
+}
+import source.text using Span;
+import std::collections using { HashSet, Lookup }
+
+struct TypeOrigin {
+    module: usize,
+    span: Span
+}
+private struct ProofWork {
+    type: TypeRef,
+    origin: TypeOrigin
+}
+
+const fn definition_error(origin: TypeOrigin, message: str) -> AnalysisError =>
+    analysis_error(origin.module, origin.span, message);
+
+const fn use_origin(view: CatalogView, use: TypeUseID) -> TypeOrigin => {
+    module: view.type_forms.uses[use.index].module,
+    span: view.type_forms.uses[use.index].span,
+};
+
+const fn definition_origin(view: CatalogView, declaration: DeclID) -> TypeOrigin {
+    let source = definition_source(view.declarations, declaration);
+    return {
+        module: source.source,
+        span: source.span
+    };
+}
+
+private const fn contains_ref(values: [TypeRef], value: TypeRef) -> bool {
+    for previous in values {
+        if same_ref(previous, value) => return true;
+    }
+    return false;
+}
+
+private const fn range_element_proof(view: CatalogView, value: TypeRef) -> Proof =>
+    match value {
+        .Concrete(type) => match view.types[type.index].kind {
+            .Builtin(kind) => if integer_info(kind).width != 0 { .Yes } else { .No },
+            _ => .No,
+        },
+        .Bound(id) => match view.type_forms.nodes[id.index].kind {
+            .Parameter(_) => .Pending,
+            _ => .No,
+        },
+    };
+
+const fn range_element_supported(view: CatalogView, value: TypeID) -> bool =>
+    range_element_proof(view, .Concrete(value)) == .Yes;
+
+private const fn operation_presence(
+    view: CatalogView,
+    root: TypeRef,
+    skip_empty_arrays: bool,
+    values: StaticValues
+) -> Proof {
+    var pending: Vector<TypeRef> = [root];
+    var visited: Vector<TypeRef> = [];
+    var unresolved = false;
+    while !pending.is_empty() {
+        let value = pending.pop();
+        if contains_ref(visited, value) => continue;
+        visited.push(value);
+        let found = match value {
+            .Concrete(type) => if skip_empty_arrays {
+                !copyable(view.type_contents, type)
+            } else {
+                contains_operation(view.type_contents, type)
+            },
+            .Bound(id) => match view.type_forms.nodes[id.index].kind {
+                .Parameter(_) => {
+                    unresolved = true;
+                    false
+                },
+                .Array(child, extent) => {
+                    if skip_empty_arrays {
+                        match completed_extent(view.roots, values, extent) {
+                            .Unknown => { unresolved = true; },
+                            .Known(count) if count != 0 => pending.push(child),
+                            .Known(_) => {},
+                        }
+                    } else {
+                        pending.push(child);
+                    }
+                    false
+                },
+                .Tuple(children) => {
+                    pending.append(children);
+                    false
+                },
+                .Apply(application) => match view.declarations[application.definition.index].kind {
+                    .Operation => true,
+                    .Vector => {
+                        match application.arguments[0] {
+                            .Type(child) => pending.push(child),
+                            _ => assert(false, "a Vector argument retains its type domain"),
+                        }
+                        false
+                    },
+                    .Nominal(_) => {
+                        match application.members {
+                            .Record(fields) => pending.append(fields),
+                            .Enum(enumeration) => {
+                                for item in enumeration.cases {
+                                    pending.append(item);
+                                }
+                            },
+                            .Unprepared => assert(
+                                false,
+                                "content proof follows shared application preparation"
+                            ),
+                        }
+                        false
+                    },
+                    _ => false,
+                },
+                .Pointer(_, _) | .Slice(_) | .Cpp(_) | .CppQuery(_) | .Callable(_) => false,
+            },
+        };
+        if found => return .Yes;
+    }
+    return if unresolved { .Pending } else { .No };
+}
+
+private const fn validate_failure_argument(
+    view: CatalogView,
+    reference: FailureRef,
+    origin: TypeOrigin,
+    values: StaticValues
+) -> void throw AnalysisError {
+    var explicit: Vector<TypeRef> = [];
+    let failure_view = failure_terms(view.type_forms, reference);
+    for term_index in 0..failure_term_count(failure_view) {
+        let term = failure_term(failure_view, term_index);
+        match term.atom {
+            .Type(value) => {
+                if term.excluded.is_empty() {
+                    if contains_equivalent(view, values, explicit, value) => throw definition_error(
+                        origin,
+                        "failure set contains the same type more than once"
+                    );
+                    explicit.push(value);
+                }
+                if operation_presence(view, value, true, values) == .Yes => throw definition_error(
+                    origin,
+                    "operation-containing values require Take instead of copying"
+                );
+            },
+            .Parameter(_) | .Callable(_) => {},
+        }
+    }
+}
+
+private enum Requirement {
+    Failure(FailureRef),
+    VectorElement(TypeRef),
+    RangeElement(TypeRef),
+    Operation(TypeRef),
+}
+private struct Obligation {
+    kind: Requirement,
+    origin: TypeOrigin
+}
+
+private const fn append_argument_types(
+    view: CatalogView,
+    &pending: Vector<ProofWork>,
+    arguments: [ArgumentRef],
+    origin: TypeOrigin
+) {
+    for argument in arguments {
+        match argument {
+            .Type(value) => pending.push({
+                type: value,
+                origin: origin
+            }),
+            .Failures(reference) => {
+                let failure_view = failure_terms(view.type_forms, reference);
+                for term_index in 0..failure_term_count(failure_view) {
+                    let term = failure_term(failure_view, term_index);
+                    match term.atom {
+                        .Type(value) => pending.push({
+                            type: value,
+                            origin: origin
+                        }),
+                        .Parameter(_) | .Callable(_) => {},
+                    }
+                    for type in term.excluded {
+                        pending.push({
+                            type: type,
+                            origin: origin
+                        });
+                    }
+                }
+            },
+        }
+    }
+}
+
+private const fn append_proof_members(
+    view: CatalogView,
+    id: BoundTypeID,
+    &pending: Vector<ProofWork>
+) {
+    match view.type_forms.nodes[id.index].kind {
+        .Apply(application) => match view.declarations[application.definition.index].kind {
+            .Nominal(definition) => {
+                for (type, use) in member_uses(view.type_forms, id, definition) {
+                    pending.push({
+                        type: type,
+                        origin: use_origin(view, use)
+                    });
+                }
+            },
+            _ => {},
+        },
+        _ => assert(false, "nominal member traversal starts at an application"),
+    }
+}
+
+private const fn collect_obligations(view: CatalogView, roots: [TypeRef]) -> Vector<Obligation> {
+    var checks: Vector<Obligation> = [];
+    var pending: Vector<ProofWork> = [];
+    var visited = HashSet<usize>::new();
+    for root in roots {
+        match root {
+            .Bound(id) => match view.type_forms.nodes[id.index].kind {
+                .Apply(application) => pending.push({
+                    type: root,
+                    origin: definition_origin(view, application.definition)
+                }),
+                _ => assert(false, "a definition root retains its application"),
+            },
+            .Concrete(_) => assert(false, "a definition root retains its application"),
+        }
+    }
+    // Visit unconditional roots first. The same type recipe may be used
+    // both inside and outside a static selection.
+    var deferred: Vector<ProofWork> = [];
+    for use in view.type_forms.uses {
+        let entry = ProofWork {
+            type: use.type,
+            origin: {
+                module: use.module,
+                span: use.span
+            },
+        };
+        if use.conditional {
+            deferred.push(entry);
+        } else {
+            pending.push(entry);
+        }
+    }
+    var local = false;
+    while !pending.is_empty() || !deferred.is_empty() {
+        if pending.is_empty() {
+            local = true;
+            pending = &&deferred;
+            deferred = [];
+        }
+        let work = pending.pop();
+        match work.type {
+            .Concrete(_) => {},
+            .Bound(id) => {
+                let key = id.index;
+                if !visited.insert(&&key) => continue;
+                match view.type_forms.nodes[id.index].kind {
+                    .Apply(application) => {
+                        for argument in application.arguments {
+                            match argument {
+                                .Failures(parts) => checks.push({
+                                    kind: .Failure(parts),
+                                    origin: work.origin
+                                }),
+                                .Type(_) => {},
+                            }
+                        }
+                        match view.declarations[application.definition.index].kind {
+                            .Nominal(_) => {
+                                append_proof_members(view, id, &pending);
+                            },
+                            .Vector => match application.arguments[0] {
+                                .Type(type) => {
+                                    checks.push({
+                                        kind: .VectorElement(type),
+                                        origin: work.origin
+                                    });
+                                },
+                                _ => assert(false, "a Vector argument retains its type domain"),
+                            },
+                            .Range => match application.arguments[0] {
+                                .Type(type) => {
+                                    checks.push({
+                                        kind: .RangeElement(type),
+                                        origin: work.origin
+                                    });
+                                },
+                                _ => assert(false, "a Range argument retains its type domain"),
+                            },
+                            .Operation => match application.arguments[0] {
+                                .Type(type) => {
+                                    checks.push({
+                                        kind: .Operation(type),
+                                        origin: work.origin
+                                    });
+                                },
+                                _ => assert(false, "an Operation success retains its type domain"),
+                            },
+                            _ => {},
+                        }
+                        append_argument_types(view, &pending, application.arguments, work.origin);
+                    },
+                    .Pointer(child, _) | .Slice(child) | .Array(child, _) => pending.push({
+                        type: child,
+                        origin: work.origin
+                    }),
+                    .Tuple(children) => {
+                        for child in children {
+                            pending.push({
+                                type: child,
+                                origin: work.origin
+                            });
+                        }
+                    },
+                    .Callable(signature) => {
+                        for parameter in signature.parameters {
+                            pending.push({
+                                type: parameter.value_type,
+                                origin: work.origin
+                            });
+                        }
+                        pending.push({
+                            type: signature.result,
+                            origin: work.origin
+                        });
+                        checks.push({
+                            kind: .Failure(signature.failures),
+                            origin: work.origin
+                        });
+                        append_argument_types(
+                            view,
+                            &pending,
+                            [.Failures(signature.failures)],
+                            work.origin
+                        );
+                    },
+                    .Cpp(name) => {
+                        for part in name.parts {
+                            for child in part.arguments {
+                                pending.push({
+                                    type: child,
+                                    origin: work.origin
+                                });
+                            }
+                        }
+                    },
+                    .CppQuery(query) => {
+                        match query.operation {
+                            .Name(name) | .Call(name) | .Construct(name) => {
+                                for part in name.parts {
+                                    for child in part.arguments {
+                                        pending.push({
+                                            type: child,
+                                            origin: work.origin
+                                        });
+                                    }
+                                }
+                            },
+                            .Invoke | .Index | .Member(_) | .Method(_) => {},
+                        }
+                        for operand in query.operands {
+                            pending.push({
+                                type: operand.value_type,
+                                origin: work.origin
+                            });
+                        }
+                    },
+                    .Parameter(_) => {},
+                }
+            },
+        }
+    }
+    return checks;
+}
+
+const fn validate_source_failures(
+    view: CatalogView,
+    values: StaticValues
+) -> void throw AnalysisError {
+    for use in view.type_forms.uses {
+        match use.type {
+            .Concrete(_) => {},
+            .Bound(id) => match view.type_forms.nodes[id.index].kind {
+                .Apply(application) => {
+                    for argument in application.arguments {
+                        match argument {
+                            .Type(_) => {},
+                            .Failures(reference) => validate_failure_argument(
+                                view,
+                                reference,
+                                {
+                                    module: use.module,
+                                    span: use.span
+                                },
+                                values
+                            )?,
+                        }
+                    }
+                },
+                _ => {},
+            },
+        }
+    }
+}
+
+const fn definition_roots(&catalog: Catalog) -> Vector<TypeRef> {
+    var roots: Vector<TypeRef> = [];
+    for index in 0..catalog.output.type_forms.definitions.length() {
+        let definition = catalog.output.type_forms.definitions[index].declaration;
+        let arguments = identity_arguments(&catalog.output.type_forms, definition);
+        roots.push(application(&catalog.output.type_forms, definition, arguments));
+    }
+    prepare_applications(&catalog.output.type_forms);
+    return roots;
+}
+
+private const fn check_obligations(
+    view: CatalogView,
+    checks: [Obligation],
+    values: StaticValues
+) throw AnalysisError {
+    for check in checks {
+        match check.kind {
+            .Failure(reference) => validate_failure_argument(
+                view,
+                reference,
+                check.origin,
+                values
+            )?,
+            .VectorElement(type) => {
+                if prove(type_model(view, values), type, .VectorElement) == .No =>
+                    throw definition_error(
+                        check.origin,
+                        "Vector elements cannot contain borrowed storage or operations"
+                    );
+            },
+            .RangeElement(type) => {
+                if range_element_proof(view, type) == .No =>
+                    throw definition_error(check.origin, "Range elements must be builtin integers");
+            },
+            .Operation(type) => {
+                if operation_presence(view, type, false, values) == .Yes => throw definition_error(
+                    check.origin,
+                    "an operation success type cannot contain another operation"
+                );
+            },
+        }
+    }
+}
+
+private struct PreparedObligations {
+    definitions: usize,
+    uses: usize,
+    checks: Vector<Obligation>,
+}
+
+// Source bindings and formed member recipes are immutable. Appended source
+// uses extend the root inventory; current values and layout readiness do not.
+// This product owns questions and diagnostic sites, never their answers.
+class ApplicationObligations {
+    product: Lookup<PreparedObligations>,
+
+    const fn new() -> ApplicationObligations => { product: .Missing };
+
+    const fn from_roots(view: CatalogView, roots: [TypeRef]) -> ApplicationObligations => {
+        product: .Found({
+            definitions: view.type_forms.definitions.length(),
+            uses: view.type_forms.uses.length(),
+            checks: collect_obligations(view, roots),
+        }),
+    };
+
+    const fn prepare(&self, &catalog: Catalog) {
+        let changed = match self.product {
+            .Missing => true,
+            .Found(product) =>
+                product.definitions != catalog.output.type_forms.definitions.length()
+                || product.uses != catalog.output.type_forms.uses.length(),
+        };
+        if !changed => return;
+        let roots = definition_roots(&catalog);
+        self = ApplicationObligations::from_roots(catalog_view(catalog), roots);
+    }
+
+    const fn check(self, view: CatalogView, values: StaticValues) throw AnalysisError {
+        match self.product {
+            .Found(product) => {
+                assert(
+                    product.definitions == view.type_forms.definitions.length()
+                    && product.uses == view.type_forms.uses.length(),
+                    "application obligations cover the current source inventory"
+                );
+                check_obligations(view, product.checks, values)?;
+            },
+            .Missing => assert(false, "source application obligations are formed before checking"),
+        }
+    }
+}
+
+test "Types: prepared obligations recheck current values and appended source uses" {
+    try {
+        let heads = observe_catalog_heads([], 1000000)?;
+        var catalog = (&&heads).catalog;
+        let integer = builtin(catalog_view(catalog), .I32);
+        let size = builtin(catalog_view(catalog), .Usize);
+        var operation = DeclID {};
+        var range = DeclID {};
+        for index in 0..catalog.output.declarations.length() {
+            match catalog.output.declarations[index].kind {
+                .Operation => { operation = { index: index }; },
+                .Range => { range = { index: index }; },
+                _ => {},
+            }
+        }
+        let empty = intern_failures(&catalog.output.type_forms, { terms: [] });
+        let nested = application(
+            &catalog.output.type_forms,
+            operation,
+            [.Type(.Concrete(integer)), .Failures(empty)]
+        );
+        let array = intern_bound(
+            &catalog.output.type_forms,
+            .Array(
+                nested,
+                .Source({
+                    module: 0,
+                    expression: { index: 0 }
+                })
+            )
+        );
+        let failures = intern_failures(
+            &catalog.output.type_forms,
+            {
+                terms: [
+                    {
+                        atom: .Type(array),
+                        excluded: []
+                    }
+                ]
+            }
+        );
+        let holder = application(
+            &catalog.output.type_forms,
+            operation,
+            [.Type(.Concrete(integer)), .Failures(failures)]
+        );
+        append_use(&catalog.output.type_forms, holder, 0, {});
+        catalog.roots.register_root({
+            environment: .Module,
+            site: .Expression({
+                source: 0,
+                initializer: { index: 0 },
+                annotation: .Inferred
+            }),
+            expansion: [],
+        });
+        var memory = Memory {};
+        let zero = store(
+            &memory,
+            {
+                value_type: size,
+                kind: .Integer(0)
+            }
+        );
+        let one = store(
+            &memory,
+            {
+                value_type: size,
+                kind: .Integer(1)
+            }
+        );
+        var obligations = ApplicationObligations::new();
+        obligations.prepare(&catalog);
+        // Unknown extent is not a proof that the failure cannot contain an operation.
+        obligations.check(
+            catalog_view(catalog),
+            {
+                inputs: ReadPort::none(),
+                ...
+            }
+        )?;
+        for (value, valid) in [(zero, true), (one, false), (zero, true)] {
+            let loaded: Vector<LoadedConstant> = [.Value(value)];
+            let values = StaticValues {
+                inputs: ReadPort::none(),
+                objects: value_view(memory.values),
+                loaded: loaded,
+            };
+            let accepted = try {
+                obligations.check(catalog_view(catalog), values)?;
+                true
+            } catch {
+                AnalysisError(error) => {
+                    check(
+                        error.error.message == "operation-containing values require Take instead of copying"
+                    );
+                    false
+                },
+            };
+            check(accepted == valid);
+        }
+        // A new source use must enter the next product, with its own diagnostic.
+        let text = builtin(catalog_view(catalog), .Str);
+        let invalid = application(&catalog.output.type_forms, range, [.Type(.Concrete(text))]);
+        append_use(
+            &catalog.output.type_forms,
+            invalid,
+            0,
+            {
+                start: 7,
+                end: 9
+            }
+        );
+        obligations.prepare(&catalog);
+        let rejected = try {
+            obligations.check(
+                catalog_view(catalog),
+                {
+                    inputs: ReadPort::none(),
+                    ...
+                }
+            )?;
+            false
+        } catch {
+            AnalysisError(error) => {
+                check(error.error.span.start == 7 && error.error.span.end == 9);
+                error.error.message == "Range elements must be builtin integers"
+            },
+        };
+        check(rejected);
+    } catch {
+        AnalysisError(_) => fail("source obligation fixture must prepare its declaration facts"),
+    }
+}

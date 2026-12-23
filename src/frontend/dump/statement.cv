@@ -1,0 +1,104 @@
+import .type using annotation;
+import .writer using Writer;
+import frontend.parsing.tree using { BindingTarget, Statement }
+import std::meta using active_case;
+
+const fn statements(&out: Writer, label: str, body: [Statement]) {
+    out.list(label, body.length());
+    for item in body {
+        out.statement(item);
+    }
+    out.close();
+}
+
+const fn binding_target(&out: Writer, label: str, value: BindingTarget) {
+    match value.kind {
+        .Name(name) => {
+            out.node(label, "NameBindingTarget", value.span);
+            if name == "_" => out.line("discard");
+            else => out.value("name", name);
+        },
+        .Tuple(elements) => {
+            out.node(label, "TupleBindingTarget", value.span);
+            out.list("elements", elements.length());
+            for element in elements {
+                out.target("", element);
+            }
+            out.close();
+        },
+    }
+    out.close();
+}
+
+const fn statement_node(&out: Writer, value: Statement) {
+    let span = value.span;
+    match value.kind {
+        .ConstBlock(_, body) => {
+            out.expression("", body);
+            return;
+        },
+        .Bind(target, kind, type, initializer) => {
+            out.node("", "BindingStatement", span);
+            out.line(f"binding {active_case(kind).name}");
+            out.target("target", target);
+            annotation(&out, "type", type);
+            out.expression("initializer", initializer);
+        },
+        .Assign(target, operator, right) => {
+            out.node("", "AssignmentStatement", span);
+            out.line(f"operator {active_case(operator).name}");
+            out.expression("target", target);
+            out.expression("value", right);
+        },
+        .Update(target, operator) => {
+            out.node("", "UpdateStatement", span);
+            out.line(f"operator {active_case(operator).name}");
+            out.expression("target", target);
+        },
+        .Return(result) => {
+            out.node("", "ReturnStatement", span);
+            out.expression("value", result);
+        },
+        .ReturnVoid => {
+            out.node("", "ReturnStatement", span);
+            out.line("value <absent>");
+        },
+        .Throw(error) => {
+            out.node("", "ThrowStatement", span);
+            out.expression("value", error);
+        },
+        .Rethrow => out.node("", "RethrowStatement", span),
+        .Expression(expression) => {
+            out.node("", "ExpressionStatement", span);
+            out.expression("value", expression);
+        },
+        .Control(expression) => {
+            out.node("", "ControlStatement", span);
+            out.expression("value", expression);
+        },
+        .While(condition, body) => {
+            out.node("", "WhileStatement", span);
+            out.optional("condition", condition);
+            statements(&out, "body", body);
+        },
+        .For(form) => {
+            out.node("", "ForStatement", span);
+            out.line(f"stage {active_case(form.stage).name}");
+            if form.access == .Write => out.line("access Write");
+            out.target("target", form.target);
+            annotation(&out, "type", form.value_type);
+            out.expression("iterable", form.iterable);
+            statements(&out, "body", form.body);
+        },
+        .CFor(form) => {
+            out.node("", "ForStatement", span);
+            statements(&out, "initializer", form.initializer);
+            out.expression("condition", form.condition);
+            statements(&out, "steps", form.steps);
+            statements(&out, "body", form.body);
+        },
+        .Break => out.node("", "BreakStatement", span),
+        .Continue => out.node("", "ContinueStatement", span),
+    }
+    out.close();
+}

@@ -1,3 +1,4 @@
+storeDir: ../../build/editor-extension/pnpm-store
 allowBuilds:
   '@vscode/vsce-sign': true
   esbuild: true

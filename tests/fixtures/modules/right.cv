@@ -1,0 +1,10 @@
+import .bridge using next;
+import .common using identity;
+import .data using view;
+
+fn right() -> i32 {
+    let value = next();
+    return identity<i32>(&&value);
+}
+
+fn right_address() -> ptr<u8> => addressof(view.bytes[0]);

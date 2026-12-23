@@ -1,0 +1,92 @@
+import project.model using ModuleError;
+import source.text using Span;
+import std::collections using Lookup;
+
+enum SymbolKind {
+    Namespace,
+    Type,
+    Struct,
+    Class,
+    Enum,
+    EnumCase,
+    TypeParameter,
+    Function,
+    Method,
+    Parameter,
+    Variable,
+    Constant,
+    Property,
+}
+
+enum DefinitionTarget {
+    Source(String, Span),
+    Provided(String, String),
+    Intrinsic(String, Span),
+    External(String, Span),
+}
+
+struct SourceOccurrence {
+    span: Span,
+    kind: SymbolKind,
+    declaration: bool,
+    shared: bool,
+    readonly: bool,
+    asynchronous: bool,
+    target: DefinitionTarget,
+}
+
+enum ObservationQuery {
+    Bindings,
+    TypeAt(usize),
+}
+
+enum TypeFact {
+    Unrequested,
+    Known(String),
+    KnownLiteral(String, String),
+    Unavailable,
+    Limited,
+}
+
+enum DescriptionForm {
+    Declaration,
+    Provided,
+    Binding,
+    Intrinsic,
+    External,
+}
+
+struct SymbolDescription {
+    module: String,
+    form: DescriptionForm,
+    target: DefinitionTarget,
+    declaration: String,
+    documentation: String,
+    value_type: TypeFact,
+}
+
+// Completeness covers the supported source-binding observations, not type,
+// ownership, static-execution or publication admission for the document.
+enum ObservationState {
+    Complete,
+    Partial,
+    Limited,
+}
+
+struct MemberSite {
+    name: Span,
+    role: Lookup<SymbolKind>,
+    receiver_method: bool,
+    queried: bool,
+    end: usize,
+}
+
+struct DocumentFacts {
+    path: String,
+    occurrences: Vector<SourceOccurrence>,
+    descriptions: Vector<SymbolDescription>,
+    members: Vector<MemberSite>,
+    issues: Vector<ModuleError>,
+    inputs: Vector<String>,
+    state: ObservationState,
+}

@@ -1,59 +1,140 @@
 import .plan using ResolvedPlan;
-import std::build using BuildError;
-import std::json using { JSONValue, JSONValueError }
+import .settings using EffectiveSettings;
+import std::build using { BuildError, TestArgument }
+import std::json using { encode, JSONValue, JSONValueError }
+import std::meta using active_case;
 
-private const fn strings(values: [String]) -> JSONValue throw JSONValueError {
-    var result = JSONValue::array();
-    for value in values {
-        result.push(&&JSONValue::string(value))?;
-    }
+private const fn native_settings(settings: EffectiveSettings) -> JSONValue throw JSONValueError {
+    var result = JSONValue::object();
+    result.set("cpp_standard", JSONValue::string(active_case(settings.cpp_standard).name))?;
+    result.set("optimization", JSONValue::string(active_case(settings.optimization).name))?;
+    result.set("strip_symbols", JSONValue::boolean(settings.strip_symbols))?;
+    result.set("lto", JSONValue::string(active_case(settings.lto).name))?;
+    result.set("rtti", JSONValue::boolean(settings.rtti))?;
+    result.set("exceptions", JSONValue::boolean(settings.exceptions))?;
+    result.set("warnings", JSONValue::string(active_case(settings.warnings).name))?;
+    result.set("warnings_as_errors", JSONValue::boolean(settings.warnings_as_errors))?;
+    result.set("pch", JSONValue::boolean(settings.pch))?;
     return result;
 }
 
-private const fn describe(plan: ResolvedPlan) -> JSONValue throw JSONValueError {
+private const fn encode_plan(plan: ResolvedPlan) -> JSONValue throw JSONValueError {
     var targets = JSONValue::array();
 
     for target in plan.targets {
         var dependencies: Vector<String> = [];
+        var has_archive = false;
         for dependency in target.dependencies {
             dependencies.push(plan.targets[dependency].name);
+            if plan.targets[dependency].kind == .StaticLibrary => has_archive = true;
         }
-        var syslinks = JSONValue::array();
-        for links in target.native.syslinks {
+        var system_libraries = JSONValue::array();
+        for links in target.system_libraries {
             var group = JSONValue::object();
-            group.set("platform", &&JSONValue::string(links.platform))?;
-            group.set("libraries", &&strings(links.libraries)?)?;
-            syslinks.push(&&group)?;
+            group.set("platform", JSONValue::string(links.platform))?;
+            group.set("libraries", encode(links.libraries)?)?;
+            system_libraries.push(&&group)?;
         }
 
         var item = JSONValue::object();
-        item.set("name", &&JSONValue::string(target.name))?;
+        item.set("name", JSONValue::string(target.name))?;
+        item.set("groups", encode(target.groups)?)?;
+        item.set("product", JSONValue::string(target.layout.product))?;
+        item.set("output_path", JSONValue::string(target.output))?;
+        item.set("scope", JSONValue::string(target.layout.scope))?;
+        item.set("generated", JSONValue::string(target.layout.generated))?;
+        item.set("objects", JSONValue::string(target.layout.objects))?;
+        item.set("state", JSONValue::string(target.layout.state))?;
         let kind: str = match target.kind {
             .SourceLibrary => "source-library",
             .StaticLibrary => "static-library",
             .Executable => "executable",
         };
-        item.set("kind", &&JSONValue::string(kind))?;
-        item.set("default", &&JSONValue::boolean(true))?;
-        item.set("sources", &&strings(target.sources)?)?;
-        item.set("headers", &&strings(target.headers)?)?;
-        item.set("syslinks", &&syslinks)?;
-        item.set("dependencies", &&strings(dependencies)?)?;
+        item.set("kind", JSONValue::string(kind))?;
+        let disabled = match target.role {
+            .Product => !target.automatic_build,
+            .TestTarget(_) => !target.automatic_test,
+        };
+        item.set("disabled", JSONValue::boolean(disabled))?;
+        let role: str = match target.role {
+            .Product => "product",
+            .TestTarget(_) => "test"
+        };
+        item.set("role", JSONValue::string(role))?;
+        item.set("sources", encode(target.sources)?)?;
+        item.set("headers", encode(target.headers)?)?;
+        if !target.compile_inputs.is_empty() =>
+            item.set("compile_inputs", encode(target.compile_inputs)?)?;
+        item.set("system_libraries", &&system_libraries)?;
+        item.set("native_settings", native_settings(target.settings)?)?;
+        // Raw flags and dependency archives can add native search inputs that
+        // this declaration does not independently describe.
+        if !has_archive
+            && target.compile_flags.is_empty()
+            && target.defines.is_empty()
+            && target.kind != .SourceLibrary =>
+            item.set("native_include_dirs", encode(target.include_dirs)?)?;
+        if target.kind == .Executable {
+            item.set("link_lto", JSONValue::string(active_case(target.link_lto).name))?;
+        }
+        item.set("dependencies", encode(dependencies)?)?;
         targets.push(&&item)?;
     }
 
+    var tests = JSONValue::array();
+    for target in plan.targets {
+        var item = JSONValue::object();
+        item.set("name", JSONValue::string(target.name))?;
+        item.set("groups", encode(target.groups)?)?;
+        item.set("disabled", JSONValue::boolean(!target.automatic_test))?;
+        let (entry, inputs, cases) = match target.role {
+            .Product => ("inline", Vector<TestArgument> {}, Vector<String> {}),
+            .TestTarget(run) => ("source", run.arguments, run.cases),
+        };
+        item.set("entry", JSONValue::string(entry))?;
+        if !cases.is_empty() => item.set("cases", encode(cases)?)?;
+        var arguments = JSONValue::array();
+        for argument in inputs {
+            var value = JSONValue::object();
+            match argument {
+                .Text(text) => value.set("text", JSONValue::string(text))?,
+                .ExecutablePath(name) => value.set("executable_path", JSONValue::string(name))?,
+                .ArtifactPath(name) => value.set("artifact_path", JSONValue::string(name))?,
+            }
+            arguments.push(&&value)?;
+        }
+        item.set("arguments", &&arguments)?;
+        tests.push(&&item)?;
+    }
+
     var result = JSONValue::object();
-    result.set("root", &&JSONValue::string(plan.root))?;
+    result.set("tests", &&tests)?;
+    result.set("root", JSONValue::string(plan.root))?;
+    result.set("profile", JSONValue::string(active_case(plan.profile).name))?;
+    result.set("cxx", JSONValue::string(plan.cxx))?;
+    result.set("build_directory", JSONValue::string(plan.output_directory))?;
     result.set("targets", &&targets)?;
-    result.set("roots", &&strings([plan.root])?)?;
+    result.set("roots", encode([plan.root])?)?;
     return result;
 }
 
-const fn write_query(plan: ResolvedPlan) throw BuildError {
-    let text = try {
-        describe(plan)?.to_json()?
+const fn describe(plan: ResolvedPlan) -> JSONValue throw BuildError =>
+    try {
+        encode_plan(plan)?
     } catch {
-        JSONValueError(_) => throw BuildError { message: "cannot encode project declarations" },
+        JSONValueError(_) => throw BuildError {
+            message: "cannot encode project declarations",
+            ...
+        },
     };
-    println(text);
+
+const fn write_query(plan: ResolvedPlan) throw BuildError {
+    try {
+        println(describe(plan)?.to_json()?);
+    } catch {
+        JSONValueError(_) => throw BuildError {
+            message: "cannot encode project declarations",
+            ...
+        },
+    }
 }

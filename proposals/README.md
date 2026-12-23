@@ -1,125 +1,51 @@
 # Proposals
 
-This directory holds unfinished designs and accepted work awaiting implementation.
-Current contracts belong in `docs/`.
+Use the [documentation](../docs/README.md) to learn current behavior.
+The [roadmap](../docs/development/roadmap.md) sets priorities. Each proposal
+below owns an open decision and the evidence needed to resolve it.
 
-Each proposal owns a distinct unfinished contract or design question. Current
-mechanisms appear only where they explain that remaining scope.
+## Find a decision
 
-## Contents
-
-- [TEMPLATE.md](TEMPLATE.md): proposal structure and field guidance.
-- Other Markdown files: one design domain's unfinished work, keeping related
-  syntax, semantics, compiler representation, and lowering together.
-
-## Design ownership
-
-| Proposal | Decision owned here |
+| Language and libraries | Question |
 | --- | --- |
-| [Generic extensions](generic-extensions.md) | Source-defined static capabilities, associated types, and finite boundary extensions |
-| [Sequence views, methods, and pipeline calls](sequence-pipelines.md) | Shared sequence method/free-function contracts, explicit-access pipes, lazy Read views, traversal, static execution, and joint delivery scope |
-| [Synchronous generators](generators.md) | Generator production, suspension, ownership, failure, early destruction, const execution, and shared one-shot method/free-function composition |
-| [Operator capabilities](operator-capabilities.md) | Mapping existing tokens to checked operations, canonical evidence, and operand/result contracts |
-| [Dynamic values](dynamic-values.md) | Erased holding forms, nominal conformance, and dispatch |
-| [Dynamic ownership](dynamic-ownership.md) | Unique/shared and native resource owners, allocator policy, construction in owned storage, and move-only Vector capabilities |
-| [Semantic execution](semantic-execution.md) | Additional address observations and retained reference graphs |
-| [Project declaration freshness](project-builds.md) | File/environment dependencies, declaration refresh, and generated-input publication |
-| [Compiler optimization](compiler-optimization.md) | Compiler and workspace-reuse costs, C++ realization, and formatting/output experiments preserving source contracts |
-| [Frontend analysis](frontend-analysis.md) | Lossless damaged syntax, snapshot-owned partial semantics, query coordination, cancellation, and analysis fault isolation |
-| [Data representation](data-representation.md) | Record, tuple, and enum representations, native-layout boundaries, compact handles, and collection layouts |
-| [Uninitialized storage](uninitialized-storage.md) | Construction destinations, partial initialization, native lifetime, and library storage in constant execution |
-| [Concurrency](concurrency.md) | Cross-thread values, memory ordering, threads, and synchronization |
-| [Structured async](structured-async.md) | Finite runtime-sized operation composition and cleanup |
-| [Documentation comments](doc-comments.md) | Source attachment, retained content, and its artifact consumer |
+| [Generic boundaries](generic-extensions.md) | When do concrete native wrappers or value-dependent types need more language support? |
+| [Mixed equality](mixed-equality.md) | When should a library query whether two different types can be compared? |
+| [Lazy sequence views](lazy-views.md) | When can consumers request elements lazily while preserving access and evaluation order? |
+| [Generators](generators.md) | What state survives suspension and how does early exit release it? |
+| [Dynamic values](dynamic-values.md) | Which operations can a caller retain when the concrete type is hidden? |
+| [Dynamic ownership](dynamic-ownership.md) | How should a program own resources and choose an allocation policy? |
+| [Structured async](structured-async.md) | How should a runtime-sized group of operations finish or cancel? |
+| [Concurrency](concurrency.md) | What can cross a thread boundary beyond the checked parallel operations? |
 
-## Capability boundaries
-
-Separate public API ownership, semantic knowledge, and implementation when
-selecting a delivery:
-
-| Responsibility | Boundary |
+| Compiler and execution | Question |
 | --- | --- |
-| Builtins | Compiler-owned types or operations with bounded source contracts |
-| Compiler knowledge | Facts used to check and realize type, access, lifetime, failure, and execution contracts, including ordinary source operations |
-| Runtime Craft | Shared native representations and execution mechanisms needed by generated programs |
-| Standard Craft | Public source declarations, reusable source implementations, domain policy, and capability-specific native adapters |
+| [Compiler optimization](compiler-optimization.md) | Which checked facts remove work in the interpreter, build or generated C++? |
+| [Storage selection](storage-selection.md) | When can ordinary containers avoid allocations? |
+| [Data representation](data-representation.md) | Where may internal layout change while preserving native boundaries? |
+| [Constructing values](uninitialized-storage.md) | How can partial construction transfer ownership and clean up on failure? |
+| [Static execution](semantic-execution.md) | Which address observations can survive evaluation? |
+| [Project builds](project-builds.md) | Which external changes invalidate an existing plan? |
+| [Release PGO](release-pgo.md) | Does training the compiler pay for itself on a given host? |
 
-One capability can use all four. A standard-module API may be builtin; a native
-implementation may belong to its Craft. Internal capability facts need public
-syntax or source impl evidence only when an API requires users to express them.
-
-State the contract supplied by each prerequisite. Compare a bounded builtin
-with a general mechanism using concrete consumers and total language, compiler,
-library, and runtime costs. General source-language mechanisms need independent
-source uses; rewriting an existing builtin alone does not select them. Internal
-abstractions are evaluated against their compiler, runtime, or tooling consumers.
-Shared checking and publication retain one semantic authority.
-
-Select delivery slices separately from the design's expressiveness. Record
-which uses a slice supports and the evidence it needs. Keep unresolved and
-deferred directions with their decision criteria; a smaller delivery establishes
-neither a permanent restriction nor a commitment to a particular extension.
-
-## Status
-
-Design maturity and implementation progress are recorded separately.
-
-| Design status | Meaning |
+| Editing and learning | Question |
 | --- | --- |
-| Exploration | The problem and viable choices are being established. |
-| Draft | A design exists with required choices still open; slices may differ in maturity. |
-| Accepted | Required active decisions are closed and implementation can proceed. |
-| Deferred | Work is paused with a reason and reactivation condition. |
-| Superseded | A named proposal replaces the design. |
+| [Frontend analysis](frontend-analysis.md) | Which facts can survive an incomplete edit or an interrupted query? |
+| [Semantic tooling](semantic-tooling.md) | Which configurations and files have been checked before a change is applied? |
+| [Documentation comments](doc-comments.md) | How can tools share the explanation attached to a declaration? |
+| [Live replay](live-replay.md) | Which input first makes two versions of an example behave differently? |
 
-Record `Implementation` only for a selected delivery scope with a defined
-contract and completion evidence. Use `Not started`, `In progress`, `Partial`,
-or `Complete`, at the scope they describe. `Partial` means part of that same
-retained delivery is implemented; an implemented prerequisite or neighboring
-mechanism is context, not progress on a different contract.
+## Maintain a proposal
 
-An exploration without a selected delivery omits implementation status. Design
-acceptance does not establish implementation. Remove completed scope after its
-current contract is covered by permanent documentation.
+Start with the [template](TEMPLATE.md). Use only sections that clarify the
+decision. Keep related alternatives and counterexamples together. Identify
+the consumer of each new abstraction and compare it with ordinary library
+code. Record the scope of an experiment separately from the proposed rule.
 
-## Maintenance
+An **exploration** asks a question. A **draft** describes a candidate.
+**Accepted** identifies a selected design. **Deferred** work needs a reason
+to resume. Describe implementation progress only for a defined scope.
 
-- Use these second-level headings in this order: `Summary`, `Context`, `Design`,
-  `Decision record`, `Open decisions`, `Deferred work`, `Implementation`,
-  `Validation`, `References`. Always include `Summary` first, stating the problem,
-  intended outcome, and unresolved work from existing content. Include `Context`
-  only for necessary background beyond the summary; omit other sections without
-  substantive content. Keep the remaining names and order. Put specific topics at
-  level three or below; use sentence case for titles and headings. This structure
-  applies to proposals; this index retains its navigation and maintenance sections.
-- Describe current behavior factually. State design rules and implementation steps
-  directly; label candidates and provisional syntax. Keep explanations concise,
-  neutral, and specific to the decision or mechanism they explain.
-  Replace rhetorical defenses with the applicable rule, consequence, or evidence.
-- Preserve design reasoning, methods, practical guidance, and validation criteria
-  when condensing text. Keep accepted decisions and identifiers stable; a changed
-  decision explicitly supersedes its predecessor.
-- Keep each rule in its design section. Order open questions by dependency and
-  give independently deferred directions separate identifiers and reactivation
-  conditions. Omit empty sections, redundant fields, and personal task queues.
-- State each necessary dependency at the scope that consumes it and identify the
-  contract it supplies. Scope compatibility requirements to a named source or
-  native interface. Separate selected delivery requirements from candidate and
-  deferred directions. Retain their decision criteria; omit unrelated migration
-  obligations and delivery promises.
-- Make each proposal self-contained. State the required dependency contract
-  locally. Keep document navigation in this index; use cross-document references
-  only when essential detail cannot be stated concisely in place. Collect external
-  research sources under `References` at the end.
-- Retain useful reasoning, counterexamples, and source references. Omit completed
-  task lists, experiment logs, and superseded implementation detail.
-- Give distinct semantic domains separate owners. Related implementation
-  experiments can share a document with independent scopes, decisions, cost
-  measures, and validation; split them when a developed design needs its own owner.
-- Remove completed sections once implementation and permanent documentation are
-  complete; delete proposals with no unfinished scope. Keep only the current
-  constraints needed to understand remaining decisions.
-  Keep deferred constraints with the design that consumes them; omit speculative
-  feature inventories without a concrete problem or decision.
-  Update inbound links when moving or removing material.
-  Keep the remaining document self-contained.
+Move shipped behavior to the reference and its examples. Preserve unresolved
+issues with their acceptance criteria. Remove a proposal once all decisions
+are covered and update inbound links. Keep historical results only when they
+change the next experiment.

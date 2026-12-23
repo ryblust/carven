@@ -1,0 +1,13 @@
+import std::build using project;
+
+project({
+    build_directory: "../../../build/tests/process-project",
+    targets: [
+        {
+            name: "process-probe",
+            sources: ["process.cv"],
+            ...
+        }
+    ],
+    ...
+})?;

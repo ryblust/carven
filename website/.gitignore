@@ -1,0 +1,8 @@
+.pnpm-store/
+dist/
+.tanstack/
+src/generated/
+src/routeTree.gen.ts
+src/.content-*/
+*.log
+/public/playground-assets/

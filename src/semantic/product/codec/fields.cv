@@ -1,0 +1,168 @@
+import .atoms using { read_type_annotation, write_type_annotation }
+import .binary using { ProductError }
+import .body using {
+    read_declaration_scope,
+    read_lexical_owner,
+    write_declaration_scope,
+    write_lexical_owner
+}
+import .contracts using {
+    read_conflict_check,
+    read_input_ref,
+    write_conflict_check,
+    write_input_ref
+}
+import frontend.parsing.tree using { ExprID, SyntaxTypeID }
+import semantic.product.proof.observations using { read_expected_input, write_expected_input }
+import semantic.product.reference.context using {
+    Decoder,
+    Encoder,
+    read_expression_origin,
+    read_type_origin,
+    resolve_module,
+    write_expression_origin,
+    write_type_origin
+}
+import semantic.program.access using { ConflictCheck, ConflictSet, InputRef }
+import semantic.program.inputs using { ExpectedInput, Inputs, NameQuery }
+import semantic.program.model using { StaticExpression }
+import semantic.type.canonical using { CppScope }
+import semantic.type.forms using { ExtentSource }
+
+const fn write_expr_id(&encoder: Encoder, value: ExprID) =>
+    write_expression_origin(&encoder, value);
+
+const fn read_expr_id(&decoder: Decoder) -> ExprID throw ProductError =>
+    read_expression_origin(&decoder)?;
+
+const fn write_syntax_type_id(&encoder: Encoder, value: SyntaxTypeID) =>
+    write_type_origin(&encoder, value);
+
+const fn read_syntax_type_id(&decoder: Decoder) -> SyntaxTypeID throw ProductError =>
+    read_type_origin(&decoder)?;
+
+const fn write_module(&encoder: Encoder, source: usize) =>
+    encoder.output.text(encoder.modules[source].name);
+
+const fn read_module(&decoder: Decoder) -> usize throw ProductError =>
+    resolve_module(decoder, decoder.input.text()?)?;
+
+const fn write_cpp_scope(&encoder: Encoder, value: CppScope) {
+    match value {
+        .Global => encoder.output.byte(0),
+        .Module(source) => {
+            encoder.output.byte(1);
+            write_module(&encoder, source);
+        },
+    }
+}
+
+const fn read_cpp_scope(&decoder: Decoder) -> CppScope throw ProductError =>
+    match decoder.input.byte()? {
+        0 => .Global,
+        1 => .Module(read_module(&decoder)?),
+        _ => { throw ProductError { message: "invalid product C++ scope" }; },
+    };
+
+const fn write_static_expression(&encoder: Encoder, value: StaticExpression) {
+    write_module(&encoder, value.source);
+    let previous = encoder.source;
+    encoder.source = value.source;
+    write_expr_id(&encoder, value.initializer);
+    write_type_annotation(&encoder, value.annotation);
+    encoder.source = previous;
+}
+
+const fn read_static_expression(&decoder: Decoder) -> StaticExpression throw ProductError {
+    let source = read_module(&decoder)?;
+    let previous = decoder.source;
+    decoder.source = source;
+    let initializer = read_expr_id(&decoder)?;
+    let annotation = read_type_annotation(&decoder)?;
+    decoder.source = previous;
+    return {
+        source: source,
+        initializer: initializer,
+        annotation: annotation
+    };
+}
+
+const fn write_name_query(&encoder: Encoder, value: NameQuery) {
+    write_module(&encoder, value.module);
+    write_lexical_owner(&encoder, value.lexical);
+    write_declaration_scope(&encoder, value.scope);
+    encoder.output.text(value.name);
+}
+
+const fn read_name_query(&decoder: Decoder) -> NameQuery throw ProductError => {
+    module: read_module(&decoder)?,
+    lexical: read_lexical_owner(&decoder)?,
+    scope: read_declaration_scope(&decoder)?,
+    name: decoder.input.text()?,
+};
+
+const fn write_conflict_set(&encoder: Encoder, value: ConflictSet) {
+    let view = value.view();
+    encoder.output.count(view.inputs.length());
+    for input in view.inputs {
+        write_input_ref(&encoder, input);
+    }
+    encoder.output.count(view.checks.length());
+    for check in view.checks {
+        write_conflict_check(&encoder, check);
+    }
+}
+
+const fn read_conflict_set(&decoder: Decoder) -> ConflictSet throw ProductError {
+    let input_count = decoder.input.sequence()?;
+    var inputs: Vector<InputRef> = [];
+    for _ in 0..input_count {
+        inputs.push(read_input_ref(&decoder)?);
+    }
+    let check_count = decoder.input.sequence()?;
+    var checks: Vector<ConflictCheck> = [];
+    for _ in 0..check_count {
+        let check = read_conflict_check(&decoder)?;
+        if check.target.index >= inputs.length() || check.borrow.index >= inputs.length() {
+            throw ProductError { message: "invalid conflict selector in checked definition" };
+        }
+        checks.push(check);
+    }
+    return ConflictSet::from_parts(&&inputs, &&checks);
+}
+
+const fn write_extent_source(&encoder: Encoder, value: ExtentSource) {
+    write_module(&encoder, value.module);
+    let previous = encoder.source;
+    encoder.source = value.module;
+    write_expr_id(&encoder, value.expression);
+    encoder.source = previous;
+}
+
+const fn read_extent_source(&decoder: Decoder) -> ExtentSource throw ProductError {
+    let module = read_module(&decoder)?;
+    let previous = decoder.source;
+    decoder.source = module;
+    let expression = read_expr_id(&decoder)?;
+    decoder.source = previous;
+    return {
+        module: module,
+        expression: expression
+    };
+}
+
+const fn write_inputs(&encoder: Encoder, value: Inputs) {
+    encoder.output.count(value.view().length());
+    for input in value.view() {
+        write_expected_input(&encoder, input);
+    }
+}
+
+const fn read_inputs(&decoder: Decoder) -> Inputs throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<ExpectedInput> = [];
+    for _ in 0..count {
+        values.push(read_expected_input(&decoder)?);
+    }
+    return Inputs::from_reads(&&values);
+}

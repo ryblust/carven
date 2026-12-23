@@ -1,0 +1,103 @@
+import std::utf using {
+    decode_utf8_prefix,
+    encode_utf8,
+    encoded_bytes,
+    UTF8Error,
+    UnicodeScalarError,
+    validate_utf8,
+}
+
+const test "UTF-8: prefix decoding stops before later bytes" {
+    try {
+        let empty: [u8; 0] = [];
+        match decode_utf8_prefix(empty)? {
+            .End => {},
+            .Scalar(_, _) => fail("empty input must have no scalar"),
+        }
+        let prefix: [u8; 2] = [0x61, 0xff];
+        match decode_utf8_prefix(prefix)? {
+            .End => fail("nonempty input must have a scalar"),
+            .Scalar(value, width) => {
+                check(value == 'a');
+                check(width == 1);
+            },
+        }
+    } catch {
+        UTF8Error(_) => fail("valid encoding must be accepted"),
+    }
+}
+
+test "UTF-8 encodes and decodes scalar boundaries" {
+    let cases: [(u32, usize, [u8; 4]); 11] = [
+        (0, 1, [0, 0, 0, 0]),
+        (0x7f, 1, [0x7f, 0, 0, 0]),
+        (0x80, 2, [0xc2, 0x80, 0, 0]),
+        (0x7ff, 2, [0xdf, 0xbf, 0, 0]),
+        (0x800, 3, [0xe0, 0xa0, 0x80, 0]),
+        (0xd7ff, 3, [0xed, 0x9f, 0xbf, 0]),
+        (0xe000, 3, [0xee, 0x80, 0x80, 0]),
+        (0xffff, 3, [0xef, 0xbf, 0xbf, 0]),
+        (0x10000, 4, [0xf0, 0x90, 0x80, 0x80]),
+        (0x1f600, 4, [0xf0, 0x9f, 0x98, 0x80]),
+        (0x10ffff, 4, [0xf4, 0x8f, 0xbf, 0xbf]),
+    ];
+    for (scalar, width, expected) in cases {
+        try {
+            let character = char::from_u32(scalar)?;
+            let encoded = encode_utf8(character);
+            check(encoded.width == width && encoded.bytes == expected);
+            let bytes = encoded_bytes(encoded);
+            check(bytes.length() == width);
+            validate_utf8(bytes)?;
+            match decode_utf8_prefix(bytes)? {
+                .End => fail("a scalar has at least one byte"),
+                .Scalar(value, length) => check(value == character && length == width),
+            }
+        } catch {
+            UTF8Error(_) | UnicodeScalarError(_) => fail("expected a valid scalar"),
+        }
+    }
+}
+
+const test "UTF-8: encoded arrays freeze as constant slices" {
+    const encoded = encode_utf8('😀');
+    check(encoded.width == 4);
+    check(encoded.bytes == [0xf0, 0x9f, 0x98, 0x80]);
+    const padded: [u8] = encode_utf8('é').bytes;
+    check(padded.length() == 4);
+    check(padded[0] == 0xc3);
+    check(padded[1] == 0xa9);
+    check(padded[2] == 0);
+    check(padded[3] == 0);
+    const bytes = encoded_bytes(encoded);
+    check(bytes.length() == 4);
+    check(bytes[0] == 0xf0 && bytes[1] == 0x9f && bytes[2] == 0x98 && bytes[3] == 0x80);
+}
+
+const test "UTF-8: scalar and decoded results freeze as public constants" {
+    const character = char::from_u32(0x1f600)?;
+    check(character == '😀');
+    const decoded = decode_utf8_prefix([0xf0, 0x9f, 0x98, 0x80, 0xff])?;
+    match decoded {
+        .Scalar(value, width) => {
+            check(value == character);
+            check(width == 4);
+        },
+        .End => fail("nonempty prefix must produce a scalar"),
+    }
+}
+
+test "UTF-8: prefix errors use offsets relative to the selected input" {
+    let bytes = [0x61u8, 0xe2, 0x28, 0xa1];
+    var rejected = false;
+    try {
+        let _ = decode_utf8_prefix(bytes.slice(1, 4))?;
+    } catch {
+        UTF8Error(error) => {
+            rejected = error.kind == .InvalidContinuation
+                && error.offset == 1
+                && error.sequence_start == 0;
+        },
+    }
+    check(rejected);
+}

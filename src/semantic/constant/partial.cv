@@ -1,0 +1,577 @@
+import evaluation.execution.body using owner_location;
+import evaluation.execution.dispatch using {
+    assignment_place,
+    assignment_value,
+    continue_report,
+    schedule
+}
+import evaluation.execution.expr using basic_value;
+import evaluation.execution.loop using { expanded_item, finish_item }
+import evaluation.execution.model using {
+    ProgramView,
+    binding_address,
+    Transfer,
+    check_depth,
+    copy_operand,
+    require_effect,
+    selected,
+    step_at
+}
+import evaluation.execution.selection using { advance_if, stops }
+import evaluation.execution.stack using {
+    Machine,
+    Work,
+    bind_local,
+    close_activation,
+    enter_activation,
+    finish_activation,
+    frame_bindings,
+    region_tail,
+    region_use,
+    selected_region,
+    machine,
+    pop_value,
+    push,
+    push_unit,
+    push_value,
+    truncate_values
+}
+import evaluation.execution.unwind using unwind;
+import evaluation.native.model using ExecutionLimits;
+import evaluation.value.storage using { Address, Arguments, text, transfer_storage, truth }
+import semantic.body.operand using { OperandView, value_delivery }
+import semantic.callable.product using SourceContracts;
+import semantic.program.catalog using CatalogView;
+import semantic.program.model using {
+    CallableID,
+    CheckedBody,
+    CheckedExpression,
+    ReportIssue,
+    ReportMessage,
+    StaticValues,
+    ValueID
+}
+import semantic.type.forms using { FailureRef, TypeRef }
+import semantic.type.proof using { operation_requirement, prove }
+import semantic.type.query using type_model;
+import std::collections using Lookup;
+
+enum Decision {
+    // Both resume at specialization. Only Pending observed an unknown input.
+    Pending,
+    Unsupported,
+    Failed(ReportIssue),
+    Known(bool),
+}
+
+// A zero-length array has no runtime payload. Its type was bound at the
+// call site. Its producer still executes, even when its result uses no slot.
+private const fn erased(catalog: CatalogView, type: TypeRef) -> bool =>
+    match type {
+        .Concrete(id) => match catalog.types[id.index].kind {
+            .Array(_, 0) => true,
+            _ => false,
+        },
+        .Bound(id) => match catalog.type_forms.nodes[id.index].kind {
+            .Array(_, .Known(0)) => true,
+            _ => false,
+        },
+    };
+
+private const fn evaluate(
+    program: ProgramView,
+    expr: CheckedExpression<TypeRef, Vector<FailureRef>>,
+    owner: usize,
+    base: usize,
+    arity: usize,
+    &vm: Machine
+) -> Decision throw Transfer {
+    match expr.value_type {
+        .Bound(_) => return .Pending,
+        .Concrete(id) => {
+            let (source, _) = owner_location(program, vm.tasks[0].activations[owner].owner);
+            if vm.tasks[0].values.length() != base + arity => return .Unsupported;
+            for index in base..vm.tasks[0].values.length() {
+                selected(source, expr.span, vm.state.result.memory, vm.tasks[0].values[index])?;
+            }
+            let value = basic_value(
+                program,
+                source,
+                expr.kind,
+                id,
+                expr.span,
+                Arguments::of(vm.tasks[0].values.slice(base, vm.tasks[0].values.length())),
+                &vm.state
+            )?;
+            truncate_values(&vm, base);
+            push_value(&vm, value);
+            return .Known(true);
+        },
+    }
+}
+
+private const fn pop_flag(&vm: Machine) -> bool {
+    let address = pop_value(&vm);
+    return truth(vm.state.result.memory, address.object);
+}
+
+private const fn leave(&vm: Machine, owner: usize, stored: bool) {
+    while !vm.tasks[0].pending.is_empty() {
+        if vm.tasks[0].pending.last().activation != owner => break;
+        vm.tasks[0].pending.pop();
+    }
+    if stored {
+        let result = pop_value(&vm);
+        finish_activation(&vm, owner, vm.tasks[0].values.length(), result.object);
+    } else {
+        close_activation(&vm, owner, vm.tasks[0].values.length());
+    }
+}
+
+private const fn held(vm: Machine, owner: usize, slot: usize) -> Lookup<Address> {
+    let bindings = frame_bindings(vm.tasks[0], owner);
+    var index = bindings.length();
+    while index != 0 {
+        index -= 1;
+        if bindings[index].local == slot => return .Found(binding_address(bindings[index]));
+    }
+    return .Missing;
+}
+
+// Aliasing an unresolved descriptor or projecting a field has no effects.
+// Keep its slot absent. Reading the unknown value later suspends execution.
+private const fn symbolic(
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    id: ValueID,
+    vm: Machine,
+    owner: usize
+) -> bool {
+    var cursor = id;
+    while {
+        match body.expressions[cursor.index].kind {
+            .Freeze(item) => { cursor = item.value; },
+            .Field(value, _) => { cursor = value; },
+            .Metadata(.Type(query)) => {
+                return match query.use {
+                    .Supports(_) => false,
+                    _ => true,
+                };
+            },
+            .Local(slot) => {
+                return match held(vm, owner, slot) {
+                    .Found(_) => false,
+                    .Missing => true,
+                };
+            },
+            _ => return false,
+        }
+    }
+}
+
+private const fn answer(
+    program: ProgramView,
+    value: CheckedExpression<TypeRef, Vector<FailureRef>>,
+    result: bool,
+    owner: usize,
+    base: usize,
+    &vm: Machine
+) -> Decision throw Transfer =>
+    evaluate(
+        program,
+        {
+            kind: .Boolean(result),
+            value_type: value.value_type,
+            span: value.span,
+            ...
+        },
+        owner,
+        base,
+        0,
+        &vm
+    )?;
+
+private const fn step(
+    program: ProgramView,
+    catalog: CatalogView,
+    values: StaticValues,
+    contracts: SourceContracts,
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    work: Work,
+    &vm: Machine
+) -> Decision throw Transfer {
+    let owner = work.activation;
+    match work.kind {
+        .Region(region, role) => push(
+            &vm,
+            owner,
+            .Statements(region, 0, region_use(role, vm.tasks[vm.current].values.length()))
+        ),
+        .Statements(region, index, result) => {
+            let statements = body.regions[region.index].statements;
+            if index == statements.length() {
+                if region_tail(
+                    &vm,
+                    owner,
+                    result,
+                    body.regions[region.index].result
+                ) { match body.regions[region.index].result {
+                        .Present(arg) => push(&vm, owner, .Expression(arg, .Value)),
+                        .Absent => push_unit(program, &vm),
+                    }}
+            } else {
+                push(&vm, owner, .Statements(region, index + 1, result));
+                match statements[index].kind {
+                    .Bind(target, arg) => {
+                        if symbolic(body, arg, vm, owner) => return .Known(true);
+                        push(&vm, owner, .Bind(target, arg));
+                        push(&vm, owner, .Expression(arg, .Value));
+                    },
+                    .Expression(id) if erased(catalog, body.expressions[id.index].value_type) =>
+                        push(&vm, owner, .Expression(id, .Value)),
+                    .Assign(target, _, _) => {
+                        match body.expressions[target.index].kind {
+                            .Local(slot) if !erased(catalog, body.bindings[slot].value_type) =>
+                                schedule(&vm, owner, statements[index].kind),
+                            _ => return .Unsupported,
+                        }
+                    },
+                    .Return(_) | .Expression(_) | .Control(_) =>
+                        schedule(&vm, owner, statements[index].kind),
+                    .ReturnVoid => {
+                        push_unit(program, &vm);
+                        leave(&vm, owner, true);
+                    },
+                    .ExpandedLoop(_) => push(&vm, owner, .Expanded(region, index, 0)),
+                    .Break => unwind(program, &vm, .Break)?,
+                    .Continue => unwind(program, &vm, .Continue)?,
+                    _ => return .Unsupported,
+                }
+            }
+        },
+        .Expanded(region, statement, index) => expanded_item(
+            &vm,
+            owner,
+            region,
+            statement,
+            index,
+            body.regions[region.index].statements[statement]
+        ),
+        .ExpandedBody(region, statement, index) => finish_item(
+            &vm,
+            owner,
+            region,
+            statement,
+            index
+        ),
+        .Control(id) => {
+            if body.controls[id.index].awaits_type => return .Pending;
+            match body.controls[id.index].kind {
+                .Region(child) => push(&vm, owner, .Region(child, body.controls[id.index].role)),
+                .If(_, _) => push(&vm, owner, .If(id, 0)),
+                _ => return .Unsupported,
+            }
+        },
+        .Bind(target, _) => {
+            match body.patterns[target.pattern.index].kind {
+                .Binding(slot) => {
+                    if !erased(catalog, body.bindings[slot].value_type) {
+                        let held = pop_value(&vm);
+                        bind_local(&vm, slot, held, false);
+                    }
+                },
+                _ => return .Unsupported,
+            }
+        },
+        .If(id, index) | .IfSelected(id, index) => {
+            let result: Lookup<bool> = match work.kind {
+                .IfSelected(_, _) => .Found(pop_flag(&vm)),
+                _ => .Missing,
+            };
+            match body.controls[id.index].kind {
+                .If(arms, other) => match advance_if(
+                    &vm,
+                    owner,
+                    id,
+                    index,
+                    arms,
+                    other,
+                    result,
+                    false
+                ) {
+                    .Found(selected) => selected_region(
+                        program,
+                        &vm,
+                        owner,
+                        body.controls[id.index].role,
+                        selected
+                    ),
+                    _ => {},
+                },
+                _ => return .Unsupported,
+            }
+        },
+        .AssignmentPlace(target, operation, value) => {
+            let (source, _) = owner_location(program, vm.tasks[0].activations[owner].owner);
+            assignment_place(
+                &vm,
+                owner,
+                source,
+                body.expressions[target.index].span,
+                operation,
+                value
+            )?;
+        },
+        .AssignmentValue(place, previous, operation, _, span) => {
+            let (source, _) = owner_location(program, vm.tasks[0].activations[owner].owner);
+            assignment_value(program, &vm, source, span, place, previous, operation)?;
+        },
+        .Expression(id, use) => { match body.expressions[id.index].kind {
+                .Integer(_) | .Floating(_) | .Boolean(_) | .Character(_) | .Text(_) =>
+                    return evaluate(
+                        program,
+                        body.expressions[id.index],
+                        owner,
+                        vm.tasks[0].values.length(),
+                        0,
+                        &vm
+                    )?,
+
+                .Array(items) if items.is_empty()
+                    && erased(catalog, body.expressions[id.index].value_type) => {},
+                .Local(slot) if erased(catalog, body.bindings[slot].value_type) => {},
+                .Freeze(item) => push(&vm, owner, .Expression(item.value, use)),
+                .Local(slot) => {
+                    var value = Address {};
+                    match held(vm, owner, slot) {
+                        .Found(address) => { value = address; },
+                        .Missing => return .Pending,
+                    }
+                    let (source, _) = owner_location(program, vm.tasks[0].activations[owner].owner);
+                    let span = body.expressions[id.index].span;
+                    let object = selected(source, span, vm.state.result.memory, value)?;
+                    // Preserve a value snapshot for copies, including aggregate locals.
+                    match value_delivery(true, true, use) {
+                        .Copy => {
+                            let copy = copy_operand(source, span, object, &vm.state)?;
+                            push_value(&vm, copy);
+                        },
+                        _ => vm.tasks[0].values.push(value),
+                    }
+                },
+                .Report(report) if report.kind == .Assert => { match report.condition {
+                        .Present(arg) => {
+                            push(&vm, owner, .ReportCondition(id, {}));
+                            push(&vm, owner, .Expression(arg, .Value));
+                        },
+                        .Absent => return .Unsupported,
+                    } },
+                .Tuple(_)
+                    | .Array(_)
+                    | .Take(_)
+                    | .Unary(_, _)
+                    | .Binary(_, _, _)
+                    | .Print(_, _)
+                    | .Call(.Source(_), _) => push(
+                    &vm,
+                    owner,
+                    .Operands(id, 0, vm.tasks[0].values.length(), .Value, .Next)
+                ),
+                // Open types can already have a decisive structural answer.
+                // Ask only for an operation actually reached by this execution.
+                .Metadata(.Type(query)) => {
+                    match query.use {
+                        .Supports(operation) => {
+                            let result = prove(
+                                type_model(catalog, values),
+                                query.subject,
+                                operation_requirement(operation)
+                            );
+                            if result == .Pending => return .Pending;
+                            return answer(
+                                program,
+                                body.expressions[id.index],
+                                result == .Yes,
+                                owner,
+                                vm.tasks[0].values.length(),
+                                &vm
+                            )?;
+                        },
+                        _ => return .Pending,
+                    }
+                },
+                _ => return .Unsupported,
+            } },
+        .Operands(id, index, base, _, _) => {
+            let operands = OperandView<TypeRef>::of(
+                body.expressions[id.index].kind,
+                .Absent,
+                catalog.callables,
+                catalog.functions,
+                .Value
+            );
+            if index < operands.length() {
+                let child = operands.at(index);
+                if child.use == .Place {
+                    match body.expressions[child.value.index].kind {
+                        .Local(_) => {},
+                        _ => return .Unsupported,
+                    }
+                }
+                push(&vm, owner, .Operands(id, index + 1, base, .Value, .Next));
+                push(&vm, owner, .Expression(child.value, child.use));
+            } else {
+                match body.expressions[id.index].kind {
+                    .Take(_) => {
+                        if erased(catalog, body.expressions[id.index].value_type) {
+                            if vm.tasks[0].values.length() != base => return .Unsupported;
+                        } else {
+                            if vm.tasks[0].values.length() != base + 1 => return .Unsupported;
+                            let value = pop_value(&vm);
+                            transfer_storage(&vm.state.result.memory, value.object);
+                            push_value(&vm, value.object);
+                        }
+                    },
+                    .Print(_, _) => {
+                        // Check the effect after the arguments. A type block delivers
+                        // its output only when its complete instance executes.
+                        let (source, _) = owner_location(
+                            program,
+                            vm.tasks[0].activations[owner].owner
+                        );
+                        require_effect(&vm.state, .Print, source, body.expressions[id.index].span)?;
+                        return .Unsupported;
+                    },
+                    .Call(.Source(target), _) => {
+                        if !enter(catalog, contracts, &vm, target, base, index)? =>
+                            return .Unsupported;
+                    },
+                    .Binary(op, _, next) if op == .And || op == .Or => {
+                        let left = pop_value(&vm);
+                        if stops(op, truth(vm.state.result.memory, left.object)) =>
+                            push_value(&vm, left.object);
+                        else => push(&vm, owner, .Expression(next, .Value));
+                    },
+                    .Tuple(_) | .Array(_) | .Unary(_, _) | .Binary(_, _, _) =>
+                        return evaluate(
+                            program,
+                            body.expressions[id.index],
+                            owner,
+                            base,
+                            index,
+                            &vm
+                        )?,
+                    _ => return .Unsupported,
+                }
+            }
+        },
+        .ReportCondition(id, _) | .ReportMessage(id, _) => {
+            match body.expressions[id.index].kind {
+                .Report(report) => {
+                    var message = ReportMessage::Absent;
+                    match work.kind {
+                        .ReportCondition(_, _) => {
+                            let passed = pop_flag(&vm);
+                            if continue_report(program, &vm, owner, id, report, passed, {}) =>
+                                return .Known(true);
+                        },
+                        _ => {
+                            let value = pop_value(&vm);
+                            message = .Present(text(vm.state.result.memory, value.object));
+                        },
+                    }
+                    let (source, _) = owner_location(program, vm.tasks[0].activations[owner].owner);
+                    return .Failed({
+                        source: source,
+                        span: report.operation,
+                        condition: report.condition_source,
+                        message: &&message,
+                        kind: report.kind,
+                        ...
+                    });
+                },
+                _ => assert(false, "report continuation has a checked report operation"),
+            }
+        },
+        .Return(id) => leave(&vm, owner, !erased(catalog, body.expressions[id.index].value_type)),
+        .Discard => { pop_value(&vm); },
+        _ => return .Unsupported,
+    }
+    return .Known(true);
+}
+
+private const fn enter(
+    catalog: CatalogView,
+    contracts: SourceContracts,
+    &vm: Machine,
+    target: CallableID,
+    base: usize,
+    count: usize
+) -> bool throw Transfer {
+    if target.index >= contracts.products.length() => return false;
+    match contracts.products[target.index].implementation {
+        .Source(body) => {
+            check_depth(0, {}, vm.tasks[0].activations.length())?;
+            let owner = enter_activation(&vm.tasks[0], .Open(target), .Execute);
+            var next = base;
+            // Checked parameters are a prefix. Only values with storage consume stack slots.
+            if count > body.bindings.length() => return false;
+            for i in 0..count {
+                match body.bindings[i].origin {
+                    .Parameter(slot) if slot == i => {},
+                    _ => return false,
+                }
+                if erased(catalog, body.bindings[i].value_type) => continue;
+                if next >= vm.tasks[0].values.length() => return false;
+                let arg = vm.tasks[0].values[next];
+                next += 1;
+                bind_local(&vm, i, arg, false);
+            }
+            if next != vm.tasks[0].values.length() => return false;
+            truncate_values(&vm, base);
+            push(&vm, owner, .Region(body.region, .Value));
+            return true;
+        },
+        _ => return false,
+    }
+}
+
+const fn decide(
+    catalog: CatalogView,
+    values: StaticValues,
+    program: ProgramView,
+    contracts: SourceContracts,
+    target: CallableID,
+    predicate: bool,
+    limits: ExecutionLimits
+) -> Decision throw Transfer {
+    var vm = machine(
+        {
+            static_limits: limits,
+            ...
+        },
+        .Static
+    );
+    vm.state.validation = if predicate { .Predicate } else { .Block };
+    if !enter(catalog, contracts, &vm, target, 0, 0)? => return .Unsupported;
+    while !vm.tasks[0].pending.is_empty() {
+        step_at(0, {}, &vm.state)?;
+        let work = vm.tasks[0].pending.pop();
+        match vm.tasks[0].activations[work.activation].owner {
+            .Open(id) => { match contracts.products[id.index].implementation {
+                    .Source(body) => {
+                        let result = step(program, catalog, values, contracts, body, work, &vm)?;
+                        match result {
+                            .Known(_) => {},
+                            _ => return result,
+                        }
+                    },
+                    _ => return .Unsupported,
+                } },
+            _ => return .Unsupported,
+        }
+    }
+    if !predicate => return .Known(true);
+    if !vm.tasks[0].activations.is_empty() || vm.tasks[0].values.length() != 1 =>
+        return .Unsupported;
+    return .Known(pop_flag(&vm));
+}

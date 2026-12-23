@@ -1,0 +1,82 @@
+import std::async using yield_once;
+import std::simd using { f32x4, mask4 }
+import std::simd.floats using load_floats;
+
+private const rounded: f32 = 1.0000000596046448;
+private const lanes = f32x4::from_array([rounded, -0.0, 2.0, 4.0]);
+private const nan = (lanes / lanes).lane(1);
+
+private const async fn capture(value: f32x4, &destination: f32x4) -> mask4 {
+    await yield_once();
+    destination += value;
+    return destination > 1.0;
+}
+
+private const async fn exercise() -> bool {
+    var source = lanes;
+    var destination: f32x4 = {};
+    let pending = capture(source, &destination);
+    source = f32x4::splat(8.0);
+    let selected = await pending;
+    let tail = load_floats(source.to_array(), 2);
+    return rounded == 1.00000011920928955078125f32
+        && nan != nan
+        && 1.0 / lanes.lane(1) < 0.0
+        && selected.bits() == 13
+        && (destination == lanes).all()
+        && tail.active.bits() == 3
+        && tail.value.to_array() == [8.0, 8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+}
+
+private const fn truncate(value: f64) -> i32 => value as i32;
+
+private const fn conversions() -> bool =>
+    truncate(2.2) == 2
+    && truncate(-2.9) == -2
+    && (-0.75f32 as u8) == 0
+    && (255.99 as u8) == 255
+    && (-128.99 as i8) == -128
+    && (-0.0 as usize) == 0
+    && (-9223372036854775808.0 as i64) == -9223372036854775808i64
+    && (18446744073709549568.0 as u64) == 18446744073709549568u64;
+
+private const fn half() -> f64 => 1 / 2;
+
+private const fn contextual() -> bool {
+    let n = 3usize;
+    let left = (1 + 2) + n;
+    let right = n + (1 + 2);
+    let narrow = 4u8;
+    let wrapped = (254 + 2) / 2 + narrow;
+    let quarter = 0.25;
+    let fraction = (1 / 2) + quarter;
+    let exact: f32 = 16777218;
+    let wide: f64 = 9007199254740994;
+    let quotients: [f32; 2] = [1 / 2, 1 / 4];
+    return (1) + n == n + (1)
+        && left == 6
+        && right == 6
+        && wrapped == 4
+        && narrow + (254 + 2) / 2 == 4
+        && fraction == 0.75
+        && quarter + (1 / 2) == 0.75
+        && 1 / 2 == 0
+        && half() == 0.5
+        && (1 / 2) as f64 == 0.0
+        && 1 as f64 / 2 == 0.5
+        && 1.2 / 2 == 0.6
+        && 2 / 1.25 == 1.6
+        && 1.2 < 2
+        && 3.0.min(2) == 2
+        && exact == 0x1000002
+        && wide == 9007199254740994.0
+        && quotients[0] == 0.5
+        && quotients[1] == 0.25;
+}
+
+private const observed = await exercise() && conversions() && contextual();
+
+private async fn main() {
+    assert(observed && await exercise() && conversions() && contextual());
+    println("floating lanes verified");
+}

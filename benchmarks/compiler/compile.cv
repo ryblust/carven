@@ -1,0 +1,91 @@
+import .suite using { Benchmark, start, summarize }
+import runner.support using { BenchmarkError, expect_rejection, identify, launch_logged }
+import std::fs using { FileError, join, read_bytes, read_text, status, write_bytes, write_text }
+import std::json using { JSONValue, JSONValueError }
+import std::time using { TimePoint, TimeRangeError }
+
+private fn generated(path: str) -> bool throw FileError =>
+    status(join(path, "manifest.json"))? == .File
+    && !read_bytes(join(path, "modules/main.cpp"))?.is_empty();
+
+private fn measure(
+    &benchmark: Benchmark,
+    command: str,
+    sample: usize,
+    warmup: bool
+) throw FileError + BenchmarkError {
+    let label: String = if warmup { "warmup" } else { f"{sample}" };
+    let log = join(benchmark.output, f"{command}-{label}.log");
+    let artifact = join(benchmark.workspace, f"generated-{label}");
+    let args: Vector<String> = if command == "compile" {
+        ["compile", "main.cv", "-o", artifact]
+    } else { ["check", "main.cv"] };
+    let started = TimePoint::now();
+    let code = launch_logged(benchmark.compiler, args, benchmark.workspace, log)?;
+    let elapsed = try {
+        started.elapsed()?.nanoseconds
+    } catch {
+        TimeRangeError(error) => throw BenchmarkError::Time(log, error),
+    };
+    if code != 0 || (command == "compile" && !generated(artifact)?) =>
+        throw BenchmarkError::Failed(f"{command} did not complete (see {log}.stderr)");
+    if warmup => return;
+    let runs = join(benchmark.output, "runs.json");
+    try {
+        var row = JSONValue::object();
+        row.set("sample", JSONValue::unsigned_integer(sample as u64))?;
+        row.set("phase", JSONValue::string(command))?;
+        row.set("nanoseconds", JSONValue::integer(elapsed))?;
+        row.set("log", JSONValue::string(log))?;
+        if command == "compile" => row.set("artifact", JSONValue::string(artifact))?;
+        benchmark.report.push(&&row)?;
+        write_text(runs, benchmark.report.to_json()?)?;
+    } catch {
+        JSONValueError(error) => throw BenchmarkError::Evidence(runs, error),
+    }
+}
+
+fn run_compile(
+    project: str,
+    compiler: str,
+    output: str,
+    replay: str
+) throw FileError + BenchmarkError {
+    var benchmark = start("compile", compiler, output, replay, false)?;
+    let fixture = join(project, "compiler/fixtures/compile");
+    let workspace = benchmark.workspace.as_str();
+    write_bytes(join(workspace, "main.cv"), read_bytes(join(fixture, "main.cv"))?)?;
+    write_bytes(join(workspace, "invalid.cv"), read_bytes(join(fixture, "invalid.cv.fixture"))?)?;
+    let validation = join(benchmark.output, "interpret.log");
+    if launch_logged(compiler, ["interpret", "main.cv"], workspace, validation)? != 0
+        || read_text(validation)? != "118072920\n" =>
+        throw BenchmarkError::Failed(f"compile fixture result differs (see {validation})");
+    let rejected = join(workspace, "rejected");
+    expect_rejection(
+        compiler,
+        ["compile", "invalid.cv", "-o", rejected],
+        workspace,
+        join(benchmark.output, "rejected.log"),
+        "found 'bool'"
+    )?;
+    if status(rejected)? != .Missing =>
+        throw BenchmarkError::Failed("a rejected source published generated C++");
+
+    measure(&benchmark, "check", 0, true)?;
+    measure(&benchmark, "compile", 0, true)?;
+    identify(
+        "compile",
+        compiler,
+        fixture,
+        workspace,
+        benchmark.output,
+        "check main.cv / compile main.cv -o <fresh-output>",
+        "Standalone source"
+    )?;
+    for sample in 0usize..3 {
+        measure(&benchmark, "check", sample, false)?;
+        measure(&benchmark, "compile", sample, false)?;
+    }
+    summarize(benchmark, ["check", "compile"])?;
+    println(f"Results: {benchmark.output}/summary.json");
+}

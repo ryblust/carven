@@ -1,0 +1,115 @@
+import .command using { Command, find_project_command }
+import std::process.jobs using { is_jobs_option, read_job_count }
+import std::utf using { ends_with, starts_with }
+
+export struct BuildArgumentError {
+    message: String,
+    option: String,
+}
+
+export enum ParsedCommand {
+    Command(Command, String),
+    Help(String),
+}
+
+// Start with the command name. An empty list or unknown command selects the default build.
+// For `run` and `query`, the second result holds the optional source path.
+export const fn parse(arguments: [String]) -> ParsedCommand throw BuildArgumentError {
+    if arguments.is_empty() => return .Command({}, "");
+    let name = arguments[0].as_str();
+    var command = Command {};
+    match find_project_command(name) {
+        .Found(info) => { command.mode = info.mode; },
+        .Missing => return .Command({}, ""),
+    }
+    let mode = command.mode;
+    var selected = String {};
+    var index = 1usize;
+    while index < arguments.length() {
+        let value = arguments[index].as_str();
+        if mode == .Run && value == "--" {
+            command.arguments.append(arguments.slice(index + 1, arguments.length()));
+            break;
+        }
+        if value == "--help" || value == "-h" => return .Help(value);
+        if value == "--debug" || value == "--release" {
+            match command.profile {
+                .Override(_) => throw BuildArgumentError {
+                    message: "duplicate build profile",
+                    ...
+                },
+                .Project => {},
+            }
+            command.profile = .Override(if value == "--release" { .Release } else { .Debug });
+        } else if (mode == .Build || mode == .Test) && (value == "-g" || value == "--group") {
+            if !selected.is_empty() || !command.group.is_empty() => throw BuildArgumentError {
+                message: f"select one {name} target or one group",
+                ...
+            };
+            index += 1;
+            if index == arguments.length()
+                || arguments[index].is_empty()
+                || starts_with(arguments[index], "-") =>
+                throw BuildArgumentError {
+                    message: "--group requires a group name",
+                    ...
+                };
+            command.group = arguments[index];
+        } else if mode == .Query && value == "--sources" {
+            if command.sources => throw BuildArgumentError {
+                message: "duplicate --sources option",
+                ...
+            };
+            command.sources = true;
+        } else if value == "--timings" {
+            if command.timings && mode != .Query => throw BuildArgumentError {
+                message: "duplicate --timings option",
+                ...
+            };
+            command.timings = true;
+        } else if mode != .Query && mode != .Clean && is_jobs_option(value) {
+            if command.jobs != 0 => throw BuildArgumentError {
+                message: "duplicate jobs option",
+                ...
+            };
+            command.jobs = read_job_count(arguments, &index);
+            if command.jobs == 0 => throw BuildArgumentError {
+                message: "--jobs requires a positive integer",
+                ...
+            };
+        } else if starts_with(value, "-") {
+            throw BuildArgumentError {
+                message: f"unknown {name} option '{value}'",
+                option: value,
+            };
+        } else if mode == .Clean
+            || !selected.is_empty()
+            || !command.group.is_empty()
+            || value.is_empty()
+        {
+            throw BuildArgumentError {
+                message: f"unexpected {name} argument '{value}'",
+                ...
+            };
+        } else {
+            selected = value;
+        }
+        index += 1;
+    }
+
+    if mode == .Query && !selected.is_empty() && !ends_with(selected, ".cv") {
+        throw BuildArgumentError {
+            message: "query requires a source build script",
+            ...
+        };
+    }
+    if (mode == .Query || mode == .Run) && ends_with(selected, ".cv") {
+        if command.jobs != 0 => throw BuildArgumentError {
+            message: "--jobs requires a project target",
+            ...
+        };
+        return .Command(&&command, &&selected);
+    }
+    command.target = &&selected;
+    return .Command(&&command, "");
+}

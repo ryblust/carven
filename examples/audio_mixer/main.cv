@@ -1,67 +1,82 @@
-import .mix using { gains, mix, rms, MixError }
 import std::core using NumberParseError;
-import std::utf using { split_once, TextError }
+import std::simd.floats using { float_block_count, load_floats }
 
-enum MixerError {
-    UnknownArgument(String),
-    InvalidGain(NumberParseError),
-    InvalidOption(TextError),
-    Mixing(MixError)
+private enum MixError {
+    TrackLength,
+    InvalidGain,
+    NonFiniteSample
 }
 
-const usage = "Usage: audio-mixer [--logs] [--voice=NUMBER] [--music=NUMBER] [--help]";
+private struct Mix {
+    samples: Vector<f32>,
+    clipped: usize,
+}
 
-const voice: [f32; 10] = [0.5, -0.5, 1.0, -1.0, 0.0, 0.25, -0.25, 0.5, 0.75, -0.75];
-const music: [f32; 10] = [0.0, 0.0, 0.5, -0.5, 0.5, 0.5, -0.5, -0.5, 0.0, 0.0];
+private const fn mix(voice: [f32], backing: [f32], gain: f32) -> Mix throw MixError {
+    if voice.length() != backing.length() => throw .TrackLength;
+    if !gain.is_finite() || gain < 0 => throw .InvalidGain;
 
-fn main(args) throw MixerError {
-    try {
-        var requested = gains;
-        var logs = false;
-        for argument in args {
-            if argument == "--help" {
-                println(usage);
-                return;
-            }
-            if argument == "--logs" {
-                logs = true;
-                continue;
-            }
-            let option = split_once(argument, "=")?;
-            match option.before {
-                "--voice" if option.found => {
-                    requested.voice = f32::parse(option.after)?;
-                },
-                "--music" if option.found => {
-                    requested.music = f32::parse(option.after)?;
-                },
-                _ => {
-                    eprintln(usage);
-                    throw MixerError::UnknownArgument(argument as String);
-                },
-            }
-        }
-        let output = mix(voice, music, requested)?;
-        if logs {
-            println(f"WARN 37 mixer clipped={output.clipped} samples={output.samples.length()}");
-            println(f"INFO 12 mixer peak={output.peak:.2f} rms={rms(output):.3f}");
-        } else {
-            println(f"Mixed {output.samples.length()} samples; clipped: {output.clipped}");
-            println(f"Peak: {output.peak:.2f}; RMS: {rms(output):.3f}");
-            println(output.samples);
-        }
-    } catch {
-        NumberParseError(error) => {
-            eprintln(usage);
-            throw MixerError::InvalidGain(error);
-        },
-        TextError(error) => {
-            eprintln(usage);
-            throw MixerError::InvalidOption(error);
-        },
-        MixError(error) => {
-            if error == .Gain => eprintln(usage);
-            throw MixerError::Mixing(error);
-        },
+    var result: Mix = {};
+    result.samples.reserve(voice.length());
+
+    for index in 0..float_block_count(voice) {
+        // Only active lanes count. The ninth sample occupies one lane of the last block.
+        let lead = load_floats(voice, index * 8);
+        let music = load_floats(backing, lead.offset);
+        let sum = lead.value + music.value * gain;
+
+        if ((~sum.is_finite()) & lead.active).any() => throw .NonFiniteSample;
+
+        result.clipped += ((sum.abs() > 1) & lead.active).count();
+
+        let lanes = sum.clamp(-1, 1).to_array();
+        result.samples.append(lanes.slice(0, lead.length));
     }
+
+    return result;
+}
+
+private const voice: [f32; 9] = [0.5; 9];
+private const backing: [f32; 9] = [0.5, -0.5, 0, 0, 0, 0, 0, 0, 2];
+private const preset = mix(voice, backing, 0.5)?;
+
+private fn show(value: Mix) {
+    println(f"Mixed {value.samples.length()} samples; clipped: {value.clipped}");
+    println(value.samples);
+}
+
+private struct UsageError {}
+
+private fn main(args) throw NumberParseError + MixError + UsageError {
+    if args.is_empty() => return show(preset);
+    if args.length() != 1 {
+        eprintln("Usage: audio-mixer [backing-gain]");
+        throw UsageError {};
+    }
+    show(mix(voice, backing, f32::parse(args[0])?)?);
+}
+
+const test "Mixer: the partial block contributes one clipped sample" {
+    check(preset.samples.length() == 9 && preset.clipped == 1);
+    check(preset.samples[0] == 0.75 && preset.samples[8] == 1);
+}
+
+test "Mixer: reaching the ceiling exactly is not clipping" {
+    try {
+        let quieter = mix(voice, backing, 0.25)?;
+        check(quieter.clipped == 0 && quieter.samples[8] == 1);
+    } catch {
+        _ => fail("expected a valid backing gain"),
+    }
+}
+
+test "Mixer: mismatched tracks report a length error" {
+    check(
+        try {
+            mix([1], [], 0.5)?;
+            false
+        } catch {
+            MixError(error) => error == .TrackLength,
+        }
+    );
 }

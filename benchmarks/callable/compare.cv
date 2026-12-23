@@ -1,0 +1,295 @@
+import .options using { ComparisonError, Options, Program, parse, usage }
+import runner.order using CaseOrder;
+import runner.samples using { fields, median_and_mad }
+import std::ascii using { is_digit, is_whitespace }
+import std::core using NumberParseError;
+import std::fs using { FileError, create_directories, parent, resolve, write_text_atomic }
+import std::json using { JSONValue, JSONValueError }
+import std::process using { Process, ProcessError, find_executable }
+import std::utf using UTF8Error;
+
+private struct Sample {
+    elapsed: u64,
+    checksum: u64,
+}
+
+private struct Observation {
+    round: usize,
+    case_name: String,
+    program: usize,
+    sample: Sample,
+}
+
+private async fn capture(
+    &&program: String,
+    &&args: Vector<String>
+) -> String throw ComparisonError {
+    try {
+        let process = Process::spawn(program, args)?;
+        process.close_input()?;
+        var output: Vector<u8> = [];
+        while {
+            match await process.read(4096)? {
+                .Data(bytes) => output.append(bytes),
+                .End => break,
+            }
+        }
+        let status = await process.wait()?;
+        if status != 0 =>
+            throw ComparisonError { message: f"'{program}' exited with status {status}" };
+        return String::from_utf8(output)?;
+    } catch {
+        ProcessError(.System(code)) => throw ComparisonError {
+            message: f"running '{program}': system error {code}"
+        },
+        UTF8Error(error) => throw ComparisonError {
+            message: f"'{program}' returned invalid UTF-8 at byte {error.offset}"
+        },
+    }
+}
+
+private const fn checksum(count: u64, seed: u64) -> u64 {
+    var state = seed;
+    for _ in 0..count {
+        let mixed = state ^ 0xd1b54a32d192ed03u64;
+        state = (mixed ^ (mixed >> 23)) * 0x9e3779b185ebca87u64 + 0x632be59bd9b4e019u64;
+    }
+    return state;
+}
+
+private async fn sample(
+    &&program: Program,
+    &&case_name: String,
+    count: u64,
+    seed: u64
+) -> Sample throw ComparisonError {
+    let path = program.path;
+    let output = await capture(&&path, [case_name, f"{count}", f"{seed}"])?;
+    let parts = fields(output);
+    let invalid = ComparisonError {
+        message: f"'{program.path}' returned an invalid sample for {case_name}: {output}"
+    };
+    if parts.length() != 3 => throw invalid;
+    try {
+        let observed_count = u64::parse(parts[0])?;
+        let elapsed = u64::parse(parts[1])?;
+        let observed_checksum = u64::parse(parts[2])?;
+        if observed_count != count || elapsed == 0 => throw invalid;
+        return {
+            elapsed: elapsed,
+            checksum: observed_checksum
+        };
+    } catch {
+        NumberParseError(_) => throw invalid,
+    }
+}
+
+private const fn validate(
+    sample: Sample,
+    expected: u64,
+    program: str,
+    case_name: str
+) throw ComparisonError {
+    if sample.checksum != expected => throw ComparisonError {
+        message: f"{program} {case_name}: expected checksum {expected}, received {sample.checksum}"
+    };
+}
+
+private async fn verify(&&options: Options, count: u64, expected: u64) throw ComparisonError {
+    for program in options.programs {
+        for case_name in options.cases {
+            let selected = program;
+            let name = case_name;
+            let observed = await sample(&&selected, &&name, count, options.seed)?;
+            validate(observed, expected, program.label, case_name)?;
+        }
+    }
+}
+
+private async fn calibrate(
+    &&program: Program,
+    minimum_ms: u64,
+    seed: u64
+) -> (u64, u64) throw ComparisonError {
+    const maximum = 1u64 << 30;
+    var count = 1u64 << 18;
+    while {
+        let selected = program;
+        let name: String = "direct_named";
+        let measured = await sample(&&selected, &&name, count, seed)?;
+        if measured.elapsed / 1000000 >= minimum_ms => return (count, measured.checksum);
+        if count >= maximum => throw ComparisonError {
+            message: "the direct C++ case could not reach the calibration interval"
+        };
+        count *= 2;
+    }
+}
+
+private async fn observe(
+    &&options: Options,
+    count: u64,
+    expected: u64
+) -> Vector<Observation> throw ComparisonError {
+    var observations: Vector<Observation> = [];
+    var schedule = CaseOrder::new();
+    let programs = options.programs.length();
+    for round in 0..options.rounds {
+        let order = schedule.shuffled(options.cases.length());
+        for case_index in 0..order.length() {
+            let case_name = options.cases[order[case_index]];
+            let rotation = (round % programs + case_index % programs) % programs;
+            for offset in 0..programs {
+                let index = (rotation + offset) % programs;
+                let program = options.programs[index];
+                let selected = program;
+                let name = case_name;
+                let measured = await sample(&&selected, &&name, count, options.seed)?;
+                validate(measured, expected, program.label, case_name)?;
+                observations.push({
+                    round: round + 1,
+                    case_name: case_name,
+                    program: index,
+                    sample: measured
+                });
+            }
+        }
+    }
+    return observations;
+}
+
+private const fn timings(
+    rows: [Observation],
+    case_name: str,
+    program: usize,
+    count: u64
+) -> (f64, f64) {
+    var values: Vector<f64> = [];
+    for row in rows {
+        if row.case_name == case_name && row.program == program =>
+            values.push((row.sample.elapsed as f64) / (count as f64));
+    }
+    return median_and_mad(values);
+}
+
+private const fn summarize(
+    options: Options,
+    observations: [Observation],
+    count: u64,
+    &lines: Vector<String>
+) -> JSONValue throw JSONValueError {
+    var summary = JSONValue::object();
+    for case_name in options.cases {
+        if summary.has(case_name)? => continue;
+        let (baseline, _) = timings(observations, case_name, options.cpp, count);
+        var case_summary = JSONValue::object();
+        var line: String = f"{case_name}:";
+        for index in 0..options.programs.length() {
+            let (midpoint, deviation) = timings(observations, case_name, index, count);
+            let label = options.programs[index].label;
+            var stats = JSONValue::object();
+            stats.set("median_ns_per_call", JSONValue::real(midpoint)?)?;
+            stats.set("median_absolute_deviation_ns_per_call", JSONValue::real(deviation)?)?;
+            stats.set("ratio_to_cpp_median", JSONValue::real(midpoint / baseline)?)?;
+            case_summary.set(label, &&stats)?;
+            line.append_format(f" {label}={midpoint:.3f}");
+        }
+        summary.set(case_name, &&case_summary)?;
+        lines.push(f"{line} ns/call");
+    }
+    return summary;
+}
+
+private async fn identify(
+    &&programs: Vector<Program>
+) -> JSONValue throw ComparisonError + JSONValueError {
+    var arguments: Vector<String> = [];
+    let tool = try {
+        find_executable("sha256sum")?
+    } catch {
+        ProcessError(_) => {
+            arguments = ["-a", "256"];
+            try {
+                find_executable("shasum")?
+            } catch {
+                ProcessError(.System(code)) => throw ComparisonError {
+                    message: f"cannot find sha256sum or shasum (system error {code})"
+                },
+            }
+        },
+    };
+    arguments.push("--");
+    var identities = JSONValue::object();
+    for program in programs {
+        var invocation = arguments;
+        invocation.push(program.path);
+        let executable = tool;
+        let output = await capture(&&executable, &&invocation)?;
+        let start = if !output.is_empty() && output.bytes[0] == 0x5c { 1usize } else { 0usize };
+        if output.byte_length() <= start + 64 || !is_whitespace(output.bytes[start + 64]) =>
+            throw ComparisonError { message: f"invalid SHA-256 output for '{program.path}'" };
+        let digest = output.bytes.slice(start, start + 64);
+        for byte in digest {
+            if !is_digit(byte) && !(byte >= 0x61 && byte <= 0x66) =>
+                throw ComparisonError { message: f"invalid SHA-256 output for '{program.path}'" };
+        }
+        var identity = JSONValue::object();
+        identity.set("path", JSONValue::string(program.path))?;
+        identity.set("sha256", JSONValue::string(str::from_utf8_unchecked(digest)))?;
+        identities.set(program.label, &&identity)?;
+    }
+    return identities;
+}
+
+private const fn samples(
+    rows: [Observation],
+    programs: [Program]
+) -> JSONValue throw JSONValueError {
+    var output = JSONValue::array();
+    for row in rows {
+        var value = JSONValue::object();
+        value.set("round", JSONValue::unsigned_integer(row.round as u64))?;
+        value.set("case", JSONValue::string(row.case_name))?;
+        value.set("program", JSONValue::string(programs[row.program].label))?;
+        value.set("elapsed_ns", JSONValue::unsigned_integer(row.sample.elapsed))?;
+        value.set("checksum", JSONValue::unsigned_integer(row.sample.checksum))?;
+        output.push(&&value)?;
+    }
+    return output;
+}
+
+private async fn main(args) throw ComparisonError + FileError + JSONValueError {
+    for argument in args {
+        if argument == "--" => break;
+        if argument == "--help" || argument == "-h" {
+            println(usage);
+            return;
+        }
+    }
+    let options = parse(args)?;
+    let tiny = options;
+    await verify(&&tiny, 257, checksum(257, options.seed))?;
+    let cpp = options.programs[options.cpp];
+    let (count, expected) = await calibrate(&&cpp, options.minimum_ms, options.seed)?;
+    let warmup = options;
+    await verify(&&warmup, count, expected)?;
+    let measured = options;
+    let observations = await observe(&&measured, count, expected)?;
+
+    var report = JSONValue::object();
+    report.set("count", JSONValue::unsigned_integer(count))?;
+    report.set("seed", JSONValue::unsigned_integer(options.seed))?;
+    report.set("checksum", JSONValue::unsigned_integer(expected))?;
+    let programs = options.programs;
+    report.set("programs", await identify(&&programs)?)?;
+    var lines: Vector<String> = [];
+    report.set("summary", summarize(options, observations, count, &lines)?)?;
+    report.set("runs", samples(observations, options.programs)?)?;
+    let output = resolve(options.output)?;
+    create_directories(parent(output))?;
+    write_text_atomic(output, f"{report.to_json()?}\n")?;
+    for line in lines {
+        println(line);
+    }
+    println(f"{count} calls per sample, {options.rounds} rounds, checksum {expected}");
+    println(f"Results: {output}");
+}

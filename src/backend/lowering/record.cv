@@ -1,0 +1,14 @@
+import semantic.program.model using { CheckedField, CheckedInitializer }
+
+enum RecordForm {
+    Braced,
+    Prepared,
+    Backend,
+}
+
+struct RecordConstruction {
+    form: RecordForm,
+    inputs: [CheckedInitializer],
+    fields: [CheckedField],
+    order: Vector<usize>,
+}

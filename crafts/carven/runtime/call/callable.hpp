@@ -87,6 +87,16 @@ private:
         }
     }
 
+    template<auto Function, typename Object>
+    static auto invoke_bound(const Object& object, Arguments&... arguments) noexcept -> Result {
+        return invoke_adapted(
+            [&object](auto&&... values) noexcept -> decltype(auto) {
+                return std::invoke(Function, object, std::forward<decltype(values)>(values)...);
+            },
+            arguments...
+        );
+    }
+
     using ErasedFunctionPointer = void (*)();
 
     union Entity final {
@@ -118,6 +128,21 @@ private:
     template<typename Callable>
     static auto invoke_stateless(Entity, Arguments&... arguments) noexcept -> Result {
         return invoke_adapted(stateless_value<Callable>, arguments...);
+    }
+
+    template<auto Function>
+    static auto invoke_known(Entity, Arguments&... arguments) noexcept -> Result {
+        return invoke_adapted(Function, arguments...);
+    }
+
+    template<auto Function, typename Object>
+    static auto invoke_bound_object(Entity entity, Arguments&... arguments) noexcept -> Result {
+        return invoke_bound<Function>(*static_cast<const Object*>(entity.object), arguments...);
+    }
+
+    template<auto Function, typename Object>
+    static auto invoke_bound_stateless(Entity, Arguments&... arguments) noexcept -> Result {
+        return invoke_bound<Function>(stateless_value<Object>, arguments...);
     }
 
 public:
@@ -155,6 +180,31 @@ public:
     explicit FunctionRef(Callable& callable CARVEN_RUNTIME_LIFETIME_BOUND) noexcept
         : entity(static_cast<const void*>(std::addressof(callable))),
           thunk(&invoke_object<Callable>) {}
+
+    // The generated target may use stable Read storage for its own parameters.
+    template<auto Function>
+        requires (compatible<decltype(Function)>())
+    static auto from_function() noexcept -> FunctionRef {
+        return FunctionRef(Entity(static_cast<const void*>(nullptr)), &invoke_known<Function>);
+    }
+
+    // A generated closure body takes its selected environment before ordinary arguments.
+    template<auto Function, typename Object>
+    static auto from_object(Object& object CARVEN_RUNTIME_LIFETIME_BOUND) noexcept
+        -> FunctionRef {
+        return FunctionRef(
+            Entity(static_cast<const void*>(std::addressof(object))),
+            &invoke_bound_object<Function, Object>
+        );
+    }
+
+    template<auto Function, Stateless Object>
+    static auto from_stateless_function(const Object&) noexcept -> FunctionRef {
+        return FunctionRef(
+            Entity(static_cast<const void*>(nullptr)),
+            &invoke_bound_stateless<Function, Object>
+        );
+    }
 
     // The argument is evaluated; invocation uses its type's shared const value.
     template<Stateless Callable>

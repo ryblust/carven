@@ -1,0 +1,25 @@
+import .model using DriverError;
+import std::fs using { FileError, canonical, join, parent, status }
+import std::process using { OperatingSystem, ProcessError, executable, operating_system, run }
+import <cstdlib>;
+import <carven/std/compiler/installation.hpp>;
+
+import(cpp) fn finish(code: i32) -> void = ::std::exit;
+import(cpp) fn enter_compiler() -> void = ::carven::standard::toolchain::detail::enter_compiler;
+
+// Companion lookup follows the real compiler's fixed product layout.
+fn companion(name: str, arguments: [String]) throw DriverError {
+    try {
+        let directory = parent(canonical(executable()?)?);
+        let suffix = if operating_system() == OperatingSystem::Windows { ".exe" } else { "" };
+        let program = join(directory, f"carven-{name}{suffix}");
+        if status(program)? != .File => throw .Resources(
+            f"missing carven-{name} companion '{program}', reinstall the matching toolchain"
+        );
+        let code = run(program, arguments)?;
+        finish(code);
+    } catch {
+        FileError(error) => throw .Filesystem(error),
+        ProcessError(error) => throw .Toolchain(error),
+    }
+}

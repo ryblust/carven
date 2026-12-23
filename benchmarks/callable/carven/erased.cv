@@ -1,0 +1,7 @@
+fn erased(callback: fn(u64) -> u64, count: u64, seed: u64) -> u64 {
+    var state = seed;
+    for _ in 0..count {
+        state = callback(state);
+    }
+    return state;
+}

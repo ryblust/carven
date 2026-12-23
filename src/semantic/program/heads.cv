@@ -1,0 +1,913 @@
+import .access using ConflictSet;
+import .catalog using {
+    Catalog,
+    ExplicitBinding,
+    WildcardBinding,
+    append_callable_application,
+    append_type,
+    builtin,
+    catalog_view,
+    complete_type_contents,
+    intern,
+    publish_signature,
+    require_declaration_name
+}
+import .model using {
+    AnalysisError,
+    CallableOwner,
+    CallableID,
+    Declaration,
+    DeclarationKind,
+    DeclarationScope,
+    DeclID,
+    ParameterContract,
+    StaticRootType,
+    EntryPolicy,
+}
+import .resolution using require_cpp_identifier;
+import .standard using standard_exports;
+import .work using ConstructionLedger;
+import evaluation.value.freeze using Frozen;
+import frontend.parsing.tree using {
+    Function,
+    FunctionOwner,
+    ImportSelection,
+    SourcePath,
+    SyntaxFile,
+    SyntaxRecordID,
+}
+import project.model using ParsedModule;
+import project.path using { imported_module_name, quoted_header, visible_from }
+import semantic.callable.instances using InstanceRegistry;
+import semantic.constant.roots using { StaticRootRegistry, root_id }
+import semantic.type.binding using { bind_type_definitions, initialize_type_bindings }
+import semantic.type.canonical using {
+    CppName,
+    CppPart,
+    ProvidedFunction,
+    TypeID,
+    builtin_types,
+    same_cpp_name,
+}
+import semantic.type.forms using { TypeRef, type_forms }
+import semantic.type.graph using identity_arguments;
+import semantic.type.identity using application;
+import semantic.type.validation using validate_nominal_definitions;
+import source.text using { CompileError, Span, compile_error }
+import std::collections using { HashMap, HashSet }
+
+private const fn bind_callable_applications(modules: [ParsedModule], &catalog: Catalog) {
+    for index in 0..catalog.callables.length() {
+        let definition = catalog.callables[index].definition;
+        let arguments = identity_arguments(&catalog.output.type_forms, definition);
+        var owner = CallableOwner::Module;
+        match catalog.output.declarations[definition.index].scope {
+            .Module => {},
+            .Associated(owner_definition) | .Receiver(owner_definition) => {
+                let parameters = identity_arguments(&catalog.output.type_forms, owner_definition);
+                let type = application(&catalog.output.type_forms, owner_definition, parameters);
+                owner = .Type(type);
+            },
+        }
+        let id = append_callable_application(
+            &catalog,
+            {
+                definition: definition,
+                owner: owner,
+                arguments: arguments
+            }
+        );
+        assert(id.index == index, "source applications retain their registered callable identity");
+    }
+    for index in 0..catalog.callables.length() {
+        match catalog.callables[index].product {
+            .Ready(_) => publish_signature(modules, &catalog, { index: index }),
+            _ => break,
+        }
+    }
+}
+
+private const fn visible(symbol: Declaration, importer: str) -> bool =>
+    visible_from(symbol.visibility, symbol.module, importer);
+
+private const fn find_record_identity(
+    catalog: Catalog,
+    module: usize,
+    record: SyntaxRecordID
+) -> DeclID {
+    for definition in catalog.output.type_forms.definitions {
+        match definition.body {
+            .Unbound(.Record(source, index)) if source == module && index == record.index =>
+                return definition.declaration,
+            _ => {},
+        }
+    }
+    return { index: catalog.output.declarations.length() };
+}
+
+private const fn record_identity(
+    catalog: Catalog,
+    module: usize,
+    record: SyntaxRecordID
+) -> DeclID {
+    let identity = find_record_identity(catalog, module, record);
+    assert(
+        identity.index != catalog.output.declarations.length(),
+        "a class identity is registered before its operations"
+    );
+    return identity;
+}
+
+private const fn operation_scope(
+    catalog: Catalog,
+    module: usize,
+    owner: FunctionOwner
+) -> DeclarationScope =>
+    match owner {
+        .Module => .Module,
+        .Associated(record) => .Associated(record_identity(catalog, module, record)),
+        .Receiver(record) => .Receiver(record_identity(catalog, module, record)),
+    };
+
+private const fn register_declaration(
+    &catalog: Catalog,
+    module: usize,
+    declaration: Declaration
+) -> DeclID throw CompileError {
+    let id = DeclID { index: catalog.output.declarations.length() };
+    match declaration.scope {
+        .Module if !declaration.name.is_empty() => {
+            match declaration.origin {
+                .Source(location) => require_declaration_name(
+                    declaration.name,
+                    location.name_span
+                )?,
+                .Provided => {},
+            }
+            let key = declaration.name;
+            let binding = id;
+            if !catalog.scopes[module].declarations.insert(&&key, &&binding) {
+                // Declaration kinds are registered in batches, not source order.
+                let prior = catalog.scopes[module].declarations.find(declaration.name);
+                assert(prior != nullptr, "a duplicate retains the registered declaration");
+                let previous = catalog.output.declarations[prior->index].origin;
+                var issue = CompileError {
+                    code: .DuplicateDeclaration,
+                    message: f"duplicate declaration of '{declaration.name}'",
+                    ...
+                };
+                match (previous, declaration.origin) {
+                    (.Source(a), .Source(b)) => {
+                        let (first, second) = if a.name_span.start < b.name_span.start {
+                            (a.name_span, b.name_span)
+                        } else { (b.name_span, a.name_span) };
+                        issue.span = second;
+                        issue.related.push({
+                            role: "previous_declaration",
+                            span: first,
+                            message: "previous declaration here"
+                        });
+                    },
+                    (.Source(a), _) | (_, .Source(a)) => { issue.span = a.name_span; },
+                    _ => {},
+                }
+                throw issue;
+            }
+        },
+        _ => {},
+    }
+    catalog.output.declarations.push(declaration);
+    return id;
+}
+
+private const fn imported_cpp_name(
+    path: SourcePath,
+    span: Span
+) -> CppName<TypeID> throw CompileError {
+    if path.parts.is_empty() => throw compile_error(span, "a native selection requires a name");
+    var parts: Vector<CppPart<TypeID>> = [];
+    for part in path.parts {
+        require_cpp_identifier(part.name, span)?;
+        if !part.arguments.is_empty() =>
+            throw compile_error(span, "native import selections do not accept type arguments");
+        parts.push({
+            name: part.name,
+            arguments: []
+        });
+    }
+    return {
+        scope: .Global,
+        parts: &&parts
+    };
+}
+
+private const fn bind_cpp_imports(
+    syntax: SyntaxFile,
+    &catalog: Catalog,
+    module: usize
+) throw CompileError {
+    for header in syntax.headers {
+        match header.selection {
+            .None => {},
+            .Explicit(selections) => {
+                for selection in selections {
+                    require_declaration_name(selection.local_name, selection.local_span)?;
+                    if catalog.scopes[module].declarations.contains(selection.local_name) {
+                        throw compile_error(
+                            selection.span,
+                            "a native import conflicts with a module declaration"
+                        );
+                    }
+                    let name = imported_cpp_name(selection.path, selection.span)?;
+                    let previous = catalog.scopes[module].native_names.find(selection.local_name);
+                    if previous != nullptr {
+                        match catalog.output.declarations[previous->index].kind {
+                            .CppName(existing) => {
+                                if !same_cpp_name(existing, name) => throw compile_error(
+                                    selection.span,
+                                    "native imports bind one local name to different paths"
+                                );
+                            },
+                            _ => assert(false, "a native binding selects an external name"),
+                        }
+                        continue;
+                    }
+                    let id = DeclID { index: catalog.output.declarations.length() };
+                    catalog.output.declarations.push({
+                        name: selection.local_name,
+                        module: catalog.scopes[module].name,
+                        visibility: .Private,
+                        scope: .Module,
+                        origin: .Source({
+                            source: module,
+                            span: selection.span,
+                            name_span: selection.local_span,
+                            signature_span: header.span,
+                        }),
+                        kind: .CppName(&&name),
+                    });
+                    let key = selection.local_name;
+                    let value = id;
+                    catalog.scopes[module].native_names.insert(&&key, &&value);
+                }
+            },
+            .Open(path) => {
+                let selected = imported_cpp_name(path, header.span)?;
+                var name = String {};
+                for part in selected.parts {
+                    name.append("::");
+                    name.append(part.name);
+                }
+                var found = false;
+                for previous in catalog.output.cpp_namespaces[module] {
+                    if previous == name => found = true;
+                }
+                if !found => catalog.output.cpp_namespaces[module].push(&&name);
+            },
+        }
+    }
+}
+
+private const fn unavailable_import(&catalog: Catalog, module: usize, name: String) {
+    let binding = catalog.scopes[module].explicit_names.find_mut(name);
+    assert(binding != nullptr, "recovering imports retain their declared local name");
+    binding->state = .Unavailable;
+    var index = 0usize;
+    while index < catalog.output.imports.length() {
+        let prior = catalog.output.imports[index];
+        if prior.module == module && prior.name == name => catalog.output.imports.remove(index);
+        else => index += 1;
+    }
+}
+
+// Bound declarations limit the later handoff scan. The call itself still
+// needs a checked dispatch marker, even when the name is in scope.
+private const fn include_binding(&catalog: Catalog, module: usize, index: usize) {
+    match catalog.output.declarations[index].kind {
+        .Dispatch => { catalog.scopes[module].can_dispatch = true; },
+        _ => {},
+    }
+}
+
+private const fn bind_import_selection(
+    &catalog: Catalog,
+    module: usize,
+    target: usize,
+    selection: ImportSelection
+) throw CompileError {
+    require_declaration_name(selection.local_name, selection.local_span)?;
+    let found = catalog.scopes[target].declarations.find(selection.name);
+    if found == nullptr => throw CompileError {
+        span: selection.span,
+        message: "import selects a name not declared by its target module",
+        ...
+    };
+    let selected = *found;
+    if !visible(catalog.output.declarations[selected.index], catalog.scopes[module].name) =>
+        throw compile_error(
+            selection.span,
+            "import cannot select this private or craft-internal declaration"
+        );
+    if catalog.scopes[module].declarations.contains(selection.local_name) =>
+        throw compile_error(selection.span, "explicit import conflicts with a module declaration");
+    let previous = catalog.scopes[module].explicit_names.find_mut(selection.local_name);
+    if previous != nullptr {
+        if previous->origin.start != selection.local_span.start
+            || previous->origin.end != selection.local_span.end =>
+            throw compile_error(
+                selection.span,
+                "explicit imports select the same local name more than once"
+            );
+        previous->state = .Resolved(selected);
+    } else {
+        let key = selection.local_name;
+        let binding = ExplicitBinding {
+            origin: selection.local_span,
+            state: .Resolved(selected)
+        };
+        catalog.scopes[module].explicit_names.insert(&&key, &&binding);
+    }
+    include_binding(&catalog, module, selected.index);
+    catalog.output.imports.push({
+        module: module,
+        name: selection.local_name,
+        declaration: selected,
+        name_span: selection.name_span,
+        local_span: selection.local_span,
+    });
+}
+
+private const fn bind_imports(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    module: usize,
+    mode: HeadMode,
+    &issues: Vector<AnalysisError>
+) throw CompileError + AnalysisError {
+    var wildcard_modules = HashSet<usize>::new();
+    for imported in modules[module].syntax.imports {
+        if mode == .Recover {
+            for selection in imported.selections {
+                let key = selection.local_name;
+                let binding = ExplicitBinding {
+                    origin: selection.local_span,
+                    state: .Unavailable
+                };
+                catalog.scopes[module].explicit_names.insert(&&key, &&binding);
+            }
+        }
+        try {
+            let name = imported_module_name(modules[module].name, imported.reference);
+            let selected_module = catalog.modules.find(name);
+            if selected_module == nullptr {
+                throw CompileError {
+                    code: .UnresolvedImport,
+                    span: imported.span,
+                    message: "imported module was not supplied to semantic analysis",
+                    ...
+                };
+            }
+            let target = *selected_module;
+            if target == module =>
+                throw compile_error(imported.span, "a module cannot import itself");
+            if imported.wildcard {
+                let key = target;
+                if !wildcard_modules.insert(&&key) => throw compile_error(
+                    imported.span,
+                    "module is imported by wildcard more than once"
+                );
+                for entry in catalog.scopes[target].declarations.entries() {
+                    if !visible(
+                        catalog.output.declarations[entry.value.index],
+                        modules[module].name
+                    ) =>
+                        continue;
+                    include_binding(&catalog, module, entry.value.index);
+                    let previous = catalog.scopes[module].wildcard_names.find_mut(entry.key);
+                    if previous != nullptr {
+                        if previous->symbol.index
+                        != entry.value.index =>
+                            previous->ambiguous = true;
+                    } else {
+                        let key = entry.key;
+                        let binding = WildcardBinding {
+                            symbol: entry.value,
+                            ambiguous: false
+                        };
+                        catalog.scopes[module].wildcard_names.insert(&&key, &&binding);
+                    }
+                }
+                continue;
+            }
+            for selection in imported.selections {
+                try {
+                    bind_import_selection(&catalog, module, target, selection)?;
+                } catch {
+                    CompileError(error) => {
+                        if mode == .Recover =>
+                            unavailable_import(&catalog, module, selection.local_name);
+                        head_error(mode, module, error, &issues)?;
+                    },
+                }
+            }
+        } catch {
+            CompileError(error) => {
+                if mode == .Recover && imported.wildcard => catalog.scopes[
+                    module
+                ].wildcards_complete = false;
+                head_error(mode, module, error, &issues)?;
+            },
+        }
+    }
+}
+
+// Provided bodies enter with closed contracts and an executable identity. They
+// never enter source-body preparation or infer effects from an absent syntax body.
+private const fn provided_function(
+    &catalog: Catalog,
+    definition: DeclID,
+    function: ProvidedFunction
+) -> CallableID {
+    var parameters: Vector<ParameterContract<TypeID>> = [];
+    let result = match function {
+        .ReadInput => {
+            let byte = builtin(catalog_view(catalog), .U8);
+            let size = builtin(catalog_view(catalog), .Usize);
+            let boolean = builtin(catalog_view(catalog), .Bool);
+            let code = builtin(catalog_view(catalog), .I32);
+            let bytes = intern(&catalog, .Vector(byte));
+            parameters = [
+                {
+                    value_type: byte,
+                    access: .Read,
+                    stage: .Runtime
+                },
+                {
+                    value_type: size,
+                    access: .Read,
+                    stage: .Runtime
+                },
+            ];
+            let tuple = intern(&catalog, .Tuple([bytes, boolean, code, boolean]));
+            intern(&catalog, .Operation(tuple, []))
+        },
+        .CancelRequested => builtin(catalog_view(catalog), .Bool),
+        .MonotonicNow => builtin(catalog_view(catalog), .I64),
+        .WaitUntil => {
+            parameters.push({
+                value_type: builtin(catalog_view(catalog), .I64),
+                access: .Read,
+                stage: .Runtime,
+            });
+            let unit = builtin(catalog_view(catalog), .Void);
+            intern(&catalog, .Operation(unit, []))
+        },
+        .CancelPoint | .YieldOnce | .Checkpoint => {
+            let unit = builtin(catalog_view(catalog), .Void);
+            intern(&catalog, .Operation(unit, []))
+        },
+    };
+    var source_parameters: Vector<ParameterContract<TypeRef>> = [];
+    for parameter in parameters {
+        source_parameters.push({
+            value_type: .Concrete(parameter.value_type),
+            access: parameter.access,
+            stage: parameter.stage,
+        });
+    }
+    let callable = CallableID { index: catalog.callables.length() };
+    catalog.callables.push({
+        definition: definition,
+        product: .Ready({
+            state: .Closed,
+            conflicts: ConflictSet::empty(),
+            parameters: &&source_parameters,
+            result: .Concrete(result),
+            failure_explicit: true,
+            constant: true,
+            ...
+        }),
+    });
+    catalog.output.callables.push({
+        definition: definition,
+        product: .Ready({
+            state: .Closed,
+            conflicts: ConflictSet::empty(),
+            parameters: parameters,
+            result: result,
+            failure_explicit: true,
+            constant: true,
+            ...
+        }),
+    });
+    let instance = catalog.output.instances.reserve(
+        &catalog.output.functions,
+        callable,
+        parameters,
+        []
+    );
+    catalog.output.functions[instance.index].application = .Module([]);
+    catalog.output.functions[instance.index].body = .Provided(function);
+    return callable;
+}
+
+enum HeadMode {
+    Reject,
+    Recover,
+}
+
+struct ObservedHeads {
+    catalog: Catalog,
+    issues: Vector<AnalysisError>,
+}
+
+private const fn head_error(
+    mode: HeadMode,
+    module: usize,
+    error: CompileError,
+    &issues: Vector<AnalysisError>
+) throw AnalysisError {
+    let issue = AnalysisError {
+        module: module,
+        error: error
+    };
+    match mode {
+        .Reject => throw issue,
+        .Recover => issues.push(issue),
+    }
+}
+
+private const fn validate_cpp_export_head(syntax: Function) throw CompileError {
+    let authored = match syntax.body {
+        .Source(_) => true,
+        .Native(_) => false,
+    };
+    if !authored || !syntax.generic_parameters.is_empty() => throw compile_error(
+        syntax.signature_span,
+        "export(cpp) requires a non-generic source function"
+    );
+    for parameter in syntax.parameters {
+        if parameter.stage != .Runtime => throw compile_error(
+            parameter.signature_span,
+            "export(cpp) requires runtime parameters"
+        );
+    }
+}
+
+private const fn construct_catalog_heads(
+    modules: [ParsedModule],
+    budget: usize,
+    mode: HeadMode,
+    entries: EntryPolicy,
+    &issues: Vector<AnalysisError>
+) -> Catalog throw AnalysisError {
+    let roots = StaticRootRegistry::discover(modules);
+    var root_types: Vector<StaticRootType> = [];
+    for _ in roots.view().sources {
+        root_types.push(.Unresolved);
+    }
+    var catalog = Catalog {
+        entries: entries,
+        observation_budget: .Unbounded,
+        output: {
+            type_forms: type_forms(),
+            constants: Frozen::empty(),
+            instances: InstanceRegistry::new(),
+            entry: .Absent,
+            ...
+        },
+        modules: HashMap<String, usize>::new(),
+        requested: HashSet<(usize, bool, usize)>::new(),
+        closure_sites: HashMap<(usize, usize), usize>::new(),
+        roots: &&roots,
+        root_types: &&root_types,
+        work: ConstructionLedger::new(budget),
+        ...
+    };
+    for info in builtin_types() {
+        append_type(&catalog, .Builtin(info.kind));
+    }
+    complete_type_contents(&catalog, []);
+
+    for declaration in standard_exports() {
+        let id = DeclID { index: catalog.output.declarations.length() };
+        if declaration.default_available {
+            catalog.defaults.push(id);
+        }
+        let kind = match declaration.kind {
+            .Function(function) => DeclarationKind::Function(
+                provided_function(&catalog, id, function)
+            ),
+            .Type(value) => DeclarationKind::Type(builtin(catalog_view(catalog), value)),
+            .Vector => DeclarationKind::Vector,
+            .Range => DeclarationKind::Range,
+            .Operation => DeclarationKind::Operation,
+            .AddressOf => DeclarationKind::AddressOf,
+            .Swap => DeclarationKind::Swap,
+            .Meta => DeclarationKind::Meta,
+            .ActiveCase => DeclarationKind::ActiveCase,
+            .MetaField => DeclarationKind::MetaField,
+            .Supports => DeclarationKind::Supports,
+            .MetaConstruct => DeclarationKind::MetaConstruct,
+            .Dispatch => DeclarationKind::Dispatch,
+            .Async(operation) => DeclarationKind::Async(operation),
+            .Print(mode) => DeclarationKind::Print(mode),
+            .Report(kind) => DeclarationKind::Report(kind),
+        };
+        catalog.output.declarations.push({
+            name: declaration.name,
+            module: declaration.module.name,
+            visibility: declaration.visibility,
+            scope: .Module,
+            origin: .Provided,
+            kind: kind
+        });
+    }
+    complete_type_contents(&catalog, []);
+
+    let provided_count = catalog.output.declarations.length();
+
+    for module in 0..modules.length() {
+        try {
+            let key = modules[module].name;
+            let index = module;
+            if !catalog.modules.insert(&&key, &&index) =>
+                throw compile_error(Span {}, "duplicate logical module name");
+            catalog.scopes.push({
+                name: modules[module].name,
+                declarations: HashMap<String, DeclID>::new(),
+                implicit_entry: .Absent,
+                explicit_names: HashMap<String, ExplicitBinding>::new(),
+                wildcards_complete: true,
+                can_dispatch: false,
+                wildcard_names: HashMap<String, WildcardBinding>::new(),
+                native_names: HashMap<String, DeclID>::new(),
+                type_expressions: []
+            });
+            catalog.output.cpp_namespaces.push([]);
+            catalog.output.native_headers.push([]);
+            for id in 0..provided_count {
+                if catalog.output.declarations[id].module == modules[module].name {
+                    include_binding(&catalog, module, id);
+                    let key = catalog.output.declarations[id].name;
+                    let value = DeclID { index: id };
+                    catalog.scopes[module].declarations.insert(&&key, &&value);
+                }
+            }
+            for imported in modules[module].syntax.headers {
+                let header = match imported.path {
+                    .Angle(path) => f"<{path}>",
+                    .Quoted(path) => f"\"{quoted_header(modules[module].source.path, path)}\"",
+                };
+                // The module environment preserves every authored occurrence.
+                catalog.output.native_headers[module].push(header);
+            }
+            for index in 0..modules[module].syntax.records.length() {
+                try {
+                    let definition = catalog.output.type_forms.definitions.length();
+                    let identity = register_declaration(
+                        &catalog,
+                        module,
+                        {
+                            name: modules[module].syntax.records[index].name,
+                            module: modules[module].name,
+                            visibility: modules[module].syntax.records[index].visibility,
+                            scope: .Module,
+                            origin: .Source({
+                                source: module,
+                                span: modules[module].syntax.records[index].span,
+                                name_span: modules[module].syntax.records[index].name_span,
+                                signature_span: modules[module].syntax.records[
+                                    index
+                                ].signature_span,
+                            }),
+                            kind: .Nominal(definition)
+                        }
+                    )?;
+                    catalog.output.type_forms.definitions.push({
+                        declaration: identity,
+                        body: .Unbound(.Record(module, index)),
+                        ...
+                    });
+                } catch {
+                    CompileError(error) => head_error(mode, module, error, &issues)?,
+                }
+            }
+            for index in 0..modules[module].syntax.enums.length() {
+                try {
+                    let definition = catalog.output.type_forms.definitions.length();
+                    let identity = register_declaration(
+                        &catalog,
+                        module,
+                        {
+                            name: modules[module].syntax.enums[index].name,
+                            module: modules[module].name,
+                            visibility: modules[module].syntax.enums[index].visibility,
+                            scope: .Module,
+                            origin: .Source({
+                                source: module,
+                                span: modules[module].syntax.enums[index].span,
+                                name_span: modules[module].syntax.enums[index].name_span,
+                                signature_span: modules[module].syntax.enums[index].signature_span,
+                            }),
+                            kind: .Nominal(definition)
+                        }
+                    )?;
+                    catalog.output.type_forms.definitions.push({
+                        declaration: identity,
+                        body: .Unbound(.Enum(module, index)),
+                        ...
+                    });
+                } catch {
+                    CompileError(error) => head_error(mode, module, error, &issues)?,
+                }
+            }
+            for index in 0..modules[module].syntax.functions.length() {
+                try {
+                    let role = modules[module].syntax.functions[index].role;
+                    let cpp_export = modules[module].syntax.functions[index].cpp_export;
+                    if cpp_export =>
+                        validate_cpp_export_head(modules[module].syntax.functions[index])?;
+                    if role == .Entry {
+                        if entries == .CommandLine {
+                            let named = catalog.scopes[module].declarations.find("main");
+                            if named != nullptr {
+                                match catalog.output.declarations[named->index].kind {
+                                    .Function(_) => throw compile_error(
+                                        modules[module].syntax.functions[index].span,
+                                        "a module cannot combine main with top-level statements"
+                                    ),
+                                    _ => {},
+                                }
+                            }
+                        }
+                        match catalog.scopes[module].implicit_entry {
+                            .Absent => {},
+                            _ => throw compile_error(
+                                modules[module].syntax.functions[index].span,
+                                "a module cannot have multiple implicit entries"
+                            ),
+                        }
+                    }
+                    if entries == .CommandLine
+                        && modules[module].syntax.functions[index].name == "main"
+                    {
+                        match (
+                            modules[module].syntax.functions[index].owner,
+                            catalog.scopes[module].implicit_entry
+                        ) {
+                            (.Module, .Implicit(_)) => throw compile_error(
+                                modules[module].syntax.functions[index].span,
+                                "a module cannot combine main with top-level statements"
+                            ),
+                            _ => {},
+                        }
+                    }
+                    if mode == .Recover {
+                        let owner = modules[module].syntax.functions[index].owner;
+                        match owner {
+                            .Module => {},
+                            .Associated(record) | .Receiver(record) => {
+                                if find_record_identity(catalog, module, record).index
+                                == catalog.output.declarations.length() =>
+                                    continue;
+                            },
+                        }
+                    }
+                    let callable = CallableID { index: catalog.callables.length() };
+                    let identity = register_declaration(
+                        &catalog,
+                        module,
+                        {
+                            name: modules[module].syntax.functions[index].name,
+                            module: modules[module].name,
+                            visibility: modules[module].syntax.functions[index].visibility,
+                            scope: operation_scope(
+                                catalog,
+                                module,
+                                modules[module].syntax.functions[index].owner
+                            ),
+                            origin: .Source({
+                                source: module,
+                                span: modules[module].syntax.functions[index].span,
+                                name_span: modules[module].syntax.functions[index].name_span,
+                                signature_span: modules[module].syntax.functions[
+                                    index
+                                ].signature_span,
+                            }),
+                            kind: .Function(callable),
+                        }
+                    )?;
+                    match catalog.output.declarations[identity.index].scope {
+                        .Associated(owner) | .Receiver(owner) => {
+                            if role == .TypeBlock {
+                                while catalog.output.type_forms.blocks.length() <= owner.index {
+                                    catalog.output.type_forms.blocks.push([]);
+                                }
+                                catalog.output.type_forms.blocks[owner.index].push(identity);
+                            } else {
+                                while catalog.operations_by_owner.length() <= owner.index {
+                                    catalog.operations_by_owner.push([]);
+                                }
+                                catalog.operations_by_owner[owner.index].push(identity);
+                            }
+                        },
+                        .Module => {},
+                    }
+                    if role == .Entry =>
+                        catalog.scopes[module].implicit_entry = .Implicit(identity);
+                    catalog.callables.push({
+                        definition: identity,
+                        product: .Unavailable,
+                    });
+                    catalog.output.callables.push({
+                        definition: identity,
+                        product: .Unavailable
+                    });
+                    if cpp_export => catalog.cpp_exports.push(callable);
+                    catalog.function_sources.push({
+                        forwards: false,
+                        result_binding: .Shared,
+                        callable: callable,
+                        declaration: index,
+                    });
+                } catch {
+                    CompileError(error) => head_error(mode, module, error, &issues)?,
+                }
+            }
+            for declaration in modules[module].syntax.constants {
+                try {
+                    let root = root_id(catalog.roots.view(), module, declaration.initializer);
+                    register_declaration(
+                        &catalog,
+                        module,
+                        {
+                            name: declaration.name,
+                            module: modules[module].name,
+                            visibility: declaration.visibility,
+                            scope: .Module,
+                            origin: .Source({
+                                source: module,
+                                span: declaration.span,
+                                name_span: declaration.name_span,
+                                signature_span: declaration.signature_span,
+                            }),
+                            kind: .Constant(root),
+                        }
+                    )?;
+                } catch {
+                    CompileError(error) => head_error(mode, module, error, &issues)?,
+                }
+            }
+        } catch {
+            CompileError(error) => head_error(mode, module, error, &issues)?,
+        }
+    }
+    for module in 0..modules.length() {
+        try {
+            bind_imports(modules, &catalog, module, mode, &issues)?;
+            bind_cpp_imports(modules[module].syntax, &catalog, module)?;
+        } catch {
+            CompileError(error) => head_error(mode, module, error, &issues)?,
+        }
+    }
+    return catalog;
+}
+
+const fn bind_catalog_heads(
+    modules: [ParsedModule],
+    budget: usize,
+    entries: EntryPolicy
+) -> Catalog throw AnalysisError {
+    var issues: Vector<AnalysisError> = [];
+    return construct_catalog_heads(modules, budget, .Reject, entries, &issues)?;
+}
+
+const fn observe_catalog_heads(
+    modules: [ParsedModule],
+    budget: usize
+) -> ObservedHeads throw AnalysisError {
+    var issues: Vector<AnalysisError> = [];
+    let catalog = construct_catalog_heads(modules, budget, .Recover, .CommandLine, &issues)?;
+    return {
+        catalog: catalog,
+        issues: &&issues
+    };
+}
+
+const fn prepare_observation_types(modules: [ParsedModule], &catalog: Catalog) throw AnalysisError {
+    initialize_type_bindings(modules, &catalog)?;
+    bind_callable_applications(modules, &catalog);
+}
+
+const fn bind_catalog(
+    modules: [ParsedModule],
+    budget: usize,
+    entries: EntryPolicy
+) -> Catalog throw AnalysisError {
+    var catalog = bind_catalog_heads(modules, budget, entries)?;
+    bind_type_definitions(modules, &catalog)?;
+    bind_callable_applications(modules, &catalog);
+    validate_nominal_definitions(&catalog)?;
+    return catalog;
+}

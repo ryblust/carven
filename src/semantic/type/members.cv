@@ -1,0 +1,216 @@
+import .canonical using CppName;
+import .forms using {
+    ArgumentRef,
+    BoundKind,
+    BoundTypeID,
+    TypeFormView,
+    TypeForms,
+    TypeRef,
+    TypeUseID,
+    definition_row,
+    failure_term,
+    failure_term_count,
+    failure_terms,
+    type_form_view
+}
+import .graph using { prepare_application }
+import .identity using { application, intern_bound }
+import semantic.program.model using ConstructionRequest;
+import std::collections using HashSet;
+
+// Formed members retain their declaration's source use even after substitution.
+// Layout and application obligations consume this same projection.
+const fn member_uses(
+    forms: TypeFormView,
+    id: BoundTypeID,
+    definition: usize
+) -> Vector<(TypeRef, TypeUseID)> {
+    var result: Vector<(TypeRef, TypeUseID)> = [];
+    match forms.nodes[id.index].kind {
+        .Apply(application) => match application.members {
+            .Record(types) => match forms.definitions[definition].body {
+                .Record(_, fields) => {
+                    assert(
+                        types.length() == fields.length(),
+                        "formed record members match their declaration"
+                    );
+                    for index in 0..types.length() {
+                        result.push((types[index], fields[index].type));
+                    }
+                },
+                _ => assert(false, "a formed record retains its record declaration"),
+            },
+            .Enum(types) => match forms.definitions[definition].body {
+                .Enum(enumeration) => {
+                    for item in 0..types.cases.length() {
+                        for index in 0..types.cases[item].length() {
+                            result.push(
+                                (types.cases[item][index], enumeration.cases[item].payload[index])
+                            );
+                        }
+                    }
+                },
+                _ => assert(false, "a formed enum retains its enum declaration"),
+            },
+            .Unprepared => assert(false, "member projection follows application preparation"),
+        },
+        _ => assert(false, "nominal member traversal starts at an application"),
+    }
+    return result;
+}
+
+private const fn append_cpp(&pending: Vector<ArgumentRef>, name: CppName<TypeRef>) {
+    for part in name.parts {
+        for argument in part.arguments {
+            pending.push(.Type(argument));
+        }
+    }
+}
+
+// A local expansion can precede suspension in a descendant. Publish completion
+// for the entire visited graph only after all its member prerequisites finish.
+// The recipes and formed members are then fixed for this TypeForms lifetime;
+// static values, canonical layouts and semantic proofs have separate owners.
+const fn prepare_application_closure(
+    &forms: TypeForms,
+    roots: [ArgumentRef]
+) throw ConstructionRequest {
+    var pending: Vector<ArgumentRef> = [];
+    for root in roots {
+        match root {
+            .Type(.Bound(id)) if !forms.nodes[id.index].members_complete => pending.push(root),
+            .Failures(.Recipe(_)) => pending.push(root),
+            _ => {},
+        }
+    }
+    var types = HashSet<usize>::new();
+    var failures = HashSet<usize>::new();
+    while !pending.is_empty() {
+        match pending.pop() {
+            .Type(.Concrete(_)) => {},
+            .Type(.Bound(id)) => {
+                if forms.nodes[id.index].members_complete => continue;
+                let key = id.index;
+                if !types.insert(&&key) => continue;
+                match forms.nodes[id.index].kind {
+                    .Apply(_) => { prepare_application(&forms, id); },
+                    _ => {},
+                }
+                match forms.nodes[id.index].kind {
+                    .Parameter(_) => {},
+                    .Pointer(child, _) | .Slice(child) | .Array(child, _) => pending.push(
+                        .Type(child)
+                    ),
+                    .Tuple(children) => {
+                        for child in children {
+                            pending.push(.Type(child));
+                        }
+                    },
+                    .Apply(application) => {
+                        pending.append(application.arguments);
+                        match application.members {
+                            .Unprepared => {
+                                if definition_row(forms.definitions, application.definition)
+                                != forms.definitions.length() =>
+                                    throw .SourceNominal(application.definition);
+                            },
+                            .Record(fields) => {
+                                for field in fields {
+                                    pending.push(.Type(field));
+                                }
+                            },
+                            .Enum(enumeration) => {
+                                match enumeration.profile {
+                                    .Numeric(type) => pending.push(.Type(type)),
+                                    .Payload => {},
+                                }
+                                for item in enumeration.cases {
+                                    for type in item {
+                                        pending.push(.Type(type));
+                                    }
+                                }
+                            },
+                        }
+                    },
+                    .Callable(signature) => {
+                        for parameter in signature.parameters {
+                            pending.push(.Type(parameter.value_type));
+                        }
+                        pending.push(.Type(signature.result));
+                        pending.push(.Failures(signature.failures));
+                    },
+                    .Cpp(name) => append_cpp(&pending, name),
+                    .CppQuery(query) => {
+                        match query.operation {
+                            .Name(name) | .Call(name) | .Construct(name) => append_cpp(
+                                &pending,
+                                name
+                            ),
+                            .Invoke | .Index | .Member(_) | .Method(_) => {},
+                        }
+                        for operand in query.operands {
+                            pending.push(.Type(operand.value_type));
+                        }
+                    },
+                }
+            },
+            .Failures(reference) => {
+                match reference {
+                    .Callable(_) => continue,
+                    .Recipe(id) => {
+                        let key = id.index;
+                        if !failures.insert(&&key) => continue;
+                    },
+                }
+                let terms = failure_terms(type_form_view(forms), reference);
+                for index in 0..failure_term_count(terms) {
+                    let term = failure_term(terms, index);
+                    match term.atom {
+                        .Type(type) => pending.push(.Type(type)),
+                        .Callable(_) | .Parameter(_) => {},
+                    }
+                    for type in term.excluded {
+                        pending.push(.Type(type));
+                    }
+                }
+            },
+        }
+    }
+
+    for index in types.values() {
+        forms.nodes[index].members_complete = true;
+    }
+}
+
+test "Types: suspended member formation keeps descendant prerequisites" {
+    var forms = TypeForms {};
+    forms.definitions.push({
+        declaration: { index: 0 },
+        body: .Unbound(.Record(0, 0)),
+        ...
+    });
+    let child = application(&forms, { index: 0 }, []);
+    let recipe = BoundKind::Pointer(child, .Read);
+    let parent = intern_bound(&forms, &&recipe);
+    for _ in 0..2 {
+        var requested = false;
+        try {
+            prepare_application_closure(&forms, [.Type(parent)])?;
+        } catch {
+            ConstructionRequest(request) => match request {
+                .SourceNominal(owner) => {
+                    check(owner.index == 0);
+                    requested = true;
+                },
+                _ => fail("member formation requested an unrelated prerequisite"),
+            },
+        }
+        check(requested);
+    }
+    forms.definitions[0].body = .Record(.Struct, []);
+    try {
+        prepare_application_closure(&forms, [.Type(parent)])?;
+    } catch {
+        ConstructionRequest(_) => fail("the supplied member prerequisite was not consumed"),
+    }
+}

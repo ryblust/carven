@@ -1,0 +1,16 @@
+enum NarrowTag: u8 {
+    Zero,
+    Hot,
+    Cold,
+}
+
+struct Reading {
+    tag: NarrowTag,
+}
+
+enum Packet {
+    Sample(Reading),
+    Empty,
+}
+
+fn hot() -> Packet => .Sample({ tag: NarrowTag::Hot });

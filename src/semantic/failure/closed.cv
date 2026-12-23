@@ -1,0 +1,64 @@
+import semantic.body.context using require_copyable;
+import semantic.program.catalog using CatalogView;
+import semantic.type.canonical using { TypeID, same_type }
+import source.text using { CompileError, Span, compile_error }
+import std::core using swap;
+
+const fn require_nominal_failure(
+    catalog: CatalogView,
+    value: TypeID,
+    span: Span
+) -> void throw CompileError {
+    match catalog.types[value.index].kind {
+        .Record(_) | .Enum(_) => {},
+        _ => throw compile_error(span, "a failure payload must be a nominal struct or enum"),
+    }
+}
+
+const fn require_failure_type(
+    catalog: CatalogView,
+    value: TypeID,
+    span: Span
+) -> void throw CompileError {
+    require_nominal_failure(catalog, value, span)?;
+    require_copyable(catalog.type_contents, value, span)?;
+}
+
+const fn has_failure(failures: [TypeID], value: TypeID) -> bool {
+    for failure in failures {
+        if same_type(failure, value) => return true;
+    }
+    return false;
+}
+
+const fn add_failure(&failures: Vector<TypeID>, value: TypeID) {
+    if has_failure(failures, value) => return;
+    failures.push(value);
+    var index = failures.length() - 1;
+    while index != 0 && failures[index].index < failures[index - 1].index {
+        swap(&failures[index - 1], &failures[index]);
+        index -= 1;
+    }
+}
+
+const fn merge_failures(&failures: Vector<TypeID>, source: [TypeID]) {
+    for value in source {
+        add_failure(&failures, value);
+    }
+}
+
+const fn same_failures(left: [TypeID], right: [TypeID]) -> bool {
+    if left.length() != right.length() => return false;
+    for value in left {
+        if !has_failure(right, value) => return false;
+    }
+    return true;
+}
+
+const fn remaining_failures(source: [TypeID], handled: [TypeID]) -> Vector<TypeID> {
+    var remaining: Vector<TypeID> = [];
+    for value in source {
+        if !has_failure(handled, value) => remaining.push(value);
+    }
+    return remaining;
+}

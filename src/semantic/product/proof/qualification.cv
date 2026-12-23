@@ -1,0 +1,231 @@
+import .binding using { BoundObservations, ImportedProof, ProofScope, expected_input }
+import project.model using ParsedModule;
+import semantic.body.result using needs_result_inference;
+import semantic.callable.contracts using definition_source;
+import semantic.callable.product using SourceProduct;
+import semantic.program.catalog using { CatalogView, declared_callable, function_source_index }
+import semantic.program.closures using closure_source;
+import semantic.program.inputs using { InputSubject, TypeQueryContext }
+import semantic.program.model using { CallableContract, CallableID, DeclID }
+import semantic.program.resolution using lookup;
+import semantic.type.forms using { FailureRef, TypeRef, generic_parameters }
+import source.text using CompileError;
+
+private const fn intrinsic(catalog: CatalogView, type: TypeRef) -> bool =>
+    match type {
+        .Concrete(id) => match catalog.types[id.index].kind {
+            .Builtin(_) => true,
+            _ => false,
+        },
+        .Bound(_) => false,
+    };
+
+// These complete record recipes have no applications, extents or static
+// operands to bind. Other nominal proofs keep their individual observations.
+private const fn record_recipe(catalog: CatalogView, declaration: DeclID) -> bool {
+    if !generic_parameters(catalog.type_forms, declaration).is_empty() => return false;
+    match catalog.declarations[declaration.index].kind {
+        .Nominal(index) => {
+            match catalog.type_forms.definitions[index].body {
+                .Record(.Struct, fields) => {
+                    for field in fields {
+                        if !intrinsic(catalog, catalog.type_forms.uses[field.type.index].type) =>
+                            return false;
+                    }
+                    return true;
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+private const fn supported_type(catalog: CatalogView, type: TypeRef, scope: ProofScope) -> bool =>
+    match type {
+        .Concrete(id) => match catalog.types[id.index].kind {
+            .Builtin(_) => true,
+            .Record(index) if scope == .SourceClosure => record_recipe(
+                catalog,
+                catalog.records[index].declaration
+            ),
+            _ => false,
+        },
+        .Bound(id) if scope == .SourceClosure => match catalog.type_forms.nodes[id.index].kind {
+            .Apply(application) =>
+                application.arguments.is_empty() && record_recipe(catalog, application.definition),
+            _ => false,
+        },
+        _ => false,
+    };
+
+private const fn independent_signature(
+    catalog: CatalogView,
+    contract: CallableContract<TypeRef, FailureRef>,
+    scope: ProofScope
+) -> bool {
+    if !supported_type(catalog, contract.result, scope) => return false;
+    if contract.failure_explicit && !contract.failures.is_empty() => return false;
+    for parameter in contract.parameters {
+        if !supported_type(catalog, parameter.value_type, scope) => return false;
+    }
+    return true;
+}
+
+const fn declared(catalog: CatalogView, callable: CallableID) -> bool =>
+    declared_callable(
+        catalog,
+        catalog.callables[callable.index].definition
+    ).index == callable.index;
+
+private const fn portable_name(catalog: CatalogView, id: DeclID, scope: ProofScope) -> bool =>
+    match catalog.declarations[id.index].kind {
+        .Function(_) => true,
+        .Type(type) => supported_type(catalog, .Concrete(type), scope),
+        .Nominal(_) => scope == .SourceClosure && record_recipe(catalog, id),
+        .Constant(_) | .CppName(_) => false,
+        _ => true,
+    };
+
+private const fn local_context(context: TypeQueryContext, callable: CallableID) -> bool {
+    if !context.expansion.is_empty() => return false;
+    return match context.environment {
+        .Module => true,
+        .Callable(id) => id.index == callable.index,
+        _ => false,
+    };
+}
+
+// Keep nominal layout facts behind the source-closure guard. Callable edges
+// still require their producers to have been admitted under either guard.
+private const fn portable_input(
+    catalog: CatalogView,
+    module: usize,
+    callable: CallableID,
+    subject: InputSubject,
+    scope: ProofScope
+) -> bool =>
+    match subject {
+        .Declaration(id, .Identity) => portable_name(catalog, id, scope),
+        .Name(query) => {
+            match (query.scope, query.lexical) {
+                (.Module, .Module) if query.module == module => try {
+                    let found = lookup(catalog, module, query.name, {})?;
+                    found.index == catalog.declarations.length()
+                    || portable_name(catalog, found, scope)
+                } catch {
+                    CompileError(_) => false,
+                },
+                _ => false,
+            }
+        },
+        .Callable(id, facet) => {
+            if !declared(catalog, id) || facet == .Definition {
+                false
+            } else if facet == .Signature {
+                match catalog.callables[id.index].product {
+                    .Ready(contract) => independent_signature(catalog, contract, scope),
+                    _ => false,
+                }
+            } else { true }
+        },
+        .Type(type, _) => supported_type(catalog, type, scope),
+        .Property(type, _, context) | .Proof(type, _, context) =>
+            supported_type(catalog, type, scope) && local_context(context, callable),
+        .TypeSyntax(source, id, _) if source == module =>
+            match catalog.scopes[source].type_expressions[id.index] {
+                .Bound(use) => supported_type(
+                    catalog,
+                    catalog.type_forms.uses[use.index].type,
+                    scope
+                ),
+                _ => false,
+            },
+        _ => false,
+    };
+
+const fn interface_scope(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    callable: CallableID,
+    product: SourceProduct,
+    contract: CallableContract<TypeRef, FailureRef>
+) -> ProofScope {
+    if !declared(catalog, callable)
+        || product.demands.preparation
+        || !contract.failures.is_empty() =>
+        return .Observations;
+    let declaration = catalog.callables[callable.index].definition;
+    match closure_source(catalog, declaration) {
+        .Found(_) => return .Observations,
+        .Missing => {},
+    }
+    let origin = definition_source(catalog.declarations, declaration);
+    let source = catalog.function_sources[function_source_index(catalog, callable)];
+    let function = modules[origin.source].syntax.functions[source.declaration];
+    if function.cpp_export || function.role != .Named || !function.generic_parameters.is_empty() =>
+        return .Observations;
+    match (function.owner, function.body) {
+        (.Module, .Source(_)) => {},
+        _ => return .Observations,
+    }
+    for parameter in function.parameters {
+        if parameter.stage == .Static => return .Observations;
+    }
+    // Static calls and inferred results use body facts. Declaration-only
+    // evidence is sufficient for neither.
+    var scope = if contract.constant
+        || needs_result_inference(function, modules[origin.source].syntax.expressions)
+    {
+        ProofScope::SourceClosure
+    } else {
+        ProofScope::DeclarationSurface
+    };
+    if !independent_signature(catalog, contract, scope) {
+        scope = .SourceClosure;
+        if !independent_signature(catalog, contract, scope) => return .Observations;
+    }
+    for input in product.inputs.view() {
+        match input.expected {
+            .Known(_, _) => {},
+            .Missing => return .Observations,
+        }
+        if portable_input(catalog, origin.source, callable, input.read.subject, scope) => continue;
+        if scope == .SourceClosure => return .Observations;
+        scope = .SourceClosure;
+        if !portable_input(catalog, origin.source, callable, input.read.subject, scope) =>
+            return .Observations;
+    }
+    for callee in product.summary.callees {
+        if !declared(catalog, callee) => return .Observations;
+    }
+    return scope;
+}
+
+// A validated answer can survive a change of recipe. Before renewing a
+// source-closure certificate, establish that the current recipe is still covered.
+const fn current_scope(
+    catalog: CatalogView,
+    callable: CallableID,
+    proof: ImportedProof,
+    observations: BoundObservations
+) -> ProofScope {
+    if proof.scope != .SourceClosure => return proof.scope;
+    let head = catalog.callables[callable.index];
+    match head.product {
+        .Ready(contract) => {
+            if !independent_signature(catalog, contract, .SourceClosure) => return .Observations;
+        },
+        _ => return .Observations,
+    }
+    let module = definition_source(catalog.declarations, head.definition).source;
+    for phase in proof.inputs.phases {
+        for use in phase {
+            let input = expected_input(proof.inputs, observations, use, .Found(callable));
+            if !portable_input(catalog, module, callable, input.read.subject, .SourceClosure) =>
+                return .Observations;
+        }
+    }
+    return .SourceClosure;
+}

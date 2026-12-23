@@ -1,0 +1,82 @@
+import .kernel using { descriptor, qualified, search, search_pattern, short, short_pair }
+import runner.arguments using { ArgumentError, report, sample_count, unknown_case }
+import std::time using { TimePoint, TimeRangeError }
+
+private const scope = "carven::modules::semantic_product_archive_preparation";
+private const spelling = "::carven::modules::semantic_product_archive_preparation::SomeType";
+
+private fn search_input(name: str) -> String throw ArgumentError {
+    if name == "text_find_short" => return f"let x = {search_pattern};\n";
+    let unit: str = match name {
+        "text_find_sparse" => "x",
+        "text_find_dense" | "text_find_missing" => "runtime::trace::<Stryng> ",
+        _ => throw unknown_case(name),
+    };
+    let prefix = 65536 - search_pattern.byte_length();
+    var result = String {};
+    for _ in 0..prefix / unit.byte_length() {
+        result.append(unit);
+    }
+    result.append(str::from_utf8_unchecked(unit.bytes.slice(0, prefix % unit.byte_length())));
+    if name != "text_find_missing" => result.append(search_pattern);
+    return result;
+}
+
+private fn main(args) throw ArgumentError + TimeRangeError {
+    let identifier = String::from_str("IdentifierLongerThanSmallStringStorage");
+    if args.length() == 2 && args[0] == "verify" {
+        let name = args[1].as_str();
+        let text = match name {
+            "text_short" => short("x"),
+            "text_short_pair" => short_pair("a", "b"),
+            "text_qualified" => qualified(scope, identifier),
+            "text_descriptor" => descriptor("Read", spelling),
+            "text_find_short" | "text_find_sparse" | "text_find_dense" | "text_find_missing" =>
+                f"{search(search_input(name)?.as_str())}",
+            _ => throw unknown_case(name),
+        };
+        println(text);
+        return;
+    }
+    let iterations = sample_count(args)?;
+    let name = args[0].as_str();
+    match name {
+        "text_find_short" | "text_find_sparse" | "text_find_dense" | "text_find_missing" => {
+            let text = search_input(name)?;
+            var checksum = 0u64;
+            let started = TimePoint::now();
+            for _ in 0..iterations {
+                checksum += search(text.as_str());
+            }
+            report(started, iterations, checksum)?;
+            return;
+        },
+        _ => {},
+    }
+    var checksum = 0u64;
+    let started = TimePoint::now();
+    match name {
+        "text_short" => {
+            for _ in 0..iterations {
+                checksum += short("x").byte_length() as u64;
+            }
+        },
+        "text_short_pair" => {
+            for _ in 0..iterations {
+                checksum += short_pair("a", "b").byte_length() as u64;
+            }
+        },
+        "text_qualified" => {
+            for _ in 0..iterations {
+                checksum += qualified(scope, identifier).byte_length() as u64;
+            }
+        },
+        "text_descriptor" => {
+            for _ in 0..iterations {
+                checksum += descriptor("Read", spelling).byte_length() as u64;
+            }
+        },
+        _ => throw unknown_case(args[0]),
+    }
+    report(started, iterations, checksum)?;
+}

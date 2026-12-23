@@ -1,0 +1,32 @@
+import std::core using { NumberParseError, isize as SignedSize }
+
+private const maximum = (~0usize >> 1) as SignedSize;
+private const minimum = -maximum - 1;
+private const parsed_minimum = SignedSize::parse(f"{minimum}")?;
+
+private fn main() throw NumberParseError {
+    assert(parsed_minimum == minimum);
+    assert(SignedSize::parse(f"{maximum}")? == maximum);
+    assert(maximum + 1isize == minimum);
+    assert(minimum / -1isize == minimum);
+    assert((minimum >> 1) == minimum / 2);
+    assert((~0usize) as isize == -1);
+    assert(minimum as usize == (maximum as usize) + 1);
+    assert(SignedSize::parse("-123")? as f64 == -123);
+    let local = minimum;
+    let pointer: ptr<isize> = addressof(local);
+    assert(*pointer == minimum);
+
+    let above = (maximum as usize) + 1;
+    let below = above + 1;
+    for text in [f"{above}", f"-{below}", " +1"] {
+        let invalid = try {
+            SignedSize::parse(text)?;
+            false
+        } catch {
+            NumberParseError(error) => error == .Invalid,
+        };
+        assert(invalid);
+    }
+    println("signed native integers verified");
+}

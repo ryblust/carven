@@ -1,0 +1,22 @@
+// Local names are selected from the innermost active declaration outward.
+// Each phase supplies its own established binding names without copying them.
+class NameLookup {
+    name: str,
+    cursor: usize,
+
+    const fn new(name: str, count: usize) -> NameLookup => {
+        name: name,
+        cursor: count
+    };
+
+    const fn next(&self) -> bool {
+        if self.cursor == 0 => return false;
+        self.cursor -= 1;
+        return true;
+    }
+
+    // Read the candidate only after next() succeeds.
+    const fn index(self) -> usize => self.cursor;
+
+    const fn matches(self, name: str) -> bool => self.name == name;
+}

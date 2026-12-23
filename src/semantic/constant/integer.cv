@@ -1,0 +1,150 @@
+import evaluation.operation.integer using { convert, evaluate_binary, evaluate_unary }
+import evaluation.value.storage using { value_element, value_row }
+import semantic.program.inputs using read_value;
+import semantic.program.model using { CheckedExpression, StaticReference, StaticRootID, ValueID }
+import semantic.type.canonical using { IntegerInfo, integer_info }
+import semantic.type.forms using { TypeRef, FailureRef }
+import semantic.type.query using { TypeModel, shape }
+import source.text using CompileError;
+import std::collections using HashMap;
+
+enum KnownInteger {
+    Unknown,
+    Value(u64),
+    Pending(StaticRootID),
+}
+
+struct KnownIntegerInput {
+    model: TypeModel,
+    expressions: [CheckedExpression<TypeRef, Vector<FailureRef>>],
+}
+
+private const fn integer_type(input: KnownIntegerInput, id: TypeRef) -> IntegerInfo =>
+    match shape(input.model, id) {
+        .Builtin(kind) => integer_info(kind),
+        _ => integer_info(.Void),
+    };
+
+private const fn constant(input: KnownIntegerInput, reference: StaticReference) -> KnownInteger {
+    let root = reference.root;
+    // Only module declarations provide definition-time range coverage facts.
+    match input.model.roots.sources[root.index].key.environment {
+        .Module => {},
+        .Callable(_) | .Instance(_) | .Test(_) => return .Unknown,
+    }
+    match read_value(input.model.values, root, .Value, .Require) {
+        .Found(object) => {
+            var value = object;
+            for field in reference.projection {
+                value = value_element(input.model.values.objects, value, field);
+            }
+            return match value_row(input.model.values.objects, value.index)[0].kind {
+                .Integer(bits) => .Value(bits),
+                _ => .Unknown,
+            };
+        },
+        .Missing => {},
+    }
+    return .Pending(root);
+}
+
+// This is a query over checked scalar operations. Calls, locals and Freeze keep
+// their execution obligations and do not supply definition-time coverage facts.
+private const fn inspect(
+    input: KnownIntegerInput,
+    id: ValueID,
+    memo: ptr<&HashMap<usize, KnownInteger>>,
+    &remaining: usize
+) -> KnownInteger throw CompileError {
+    // An initializer may feed both operands. Charge its checked expression
+    // once per length request, independent of how often its name occurs.
+    if memo != nullptr {
+        let known = memo->find(id.index);
+        if known != nullptr => return *known;
+    }
+    if remaining == 0 => throw CompileError {
+        span: input.expressions[id.index].span,
+        message: "pattern coverage exceeded its work budget",
+        ...
+    };
+    remaining -= 1;
+    let info = integer_type(input, input.expressions[id.index].value_type);
+    if info.width == 0 => return .Unknown;
+    let result: KnownInteger = match input.expressions[id.index].kind {
+        .Integer(bits) => .Value(bits),
+        .Freeze(frozen) if memo != nullptr => inspect(input, frozen.value, memo, &remaining)?,
+        .Constant(root) => constant(input, root),
+        .Unary(operation, operand) => {
+            let value = inspect(input, operand, memo, &remaining)?;
+            match value {
+                .Value(bits) => try {
+                    .Value(evaluate_unary(operation, info, bits, input.expressions[id.index].span)?)
+                } catch {
+                    CompileError(_) => .Unknown,
+                },
+                _ => value,
+            }
+        },
+        .Binary(operation, left, right) => {
+            let first = inspect(input, left, memo, &remaining)?;
+            let second = inspect(input, right, memo, &remaining)?;
+            match first {
+                .Unknown => .Unknown,
+                .Pending(root) => match second {
+                    .Unknown => .Unknown,
+                    _ => .Pending(root),
+                },
+                .Value(a) => match second {
+                    .Unknown => .Unknown,
+                    .Pending(root) => .Pending(root),
+                    .Value(b) => try {
+                        .Value(
+                            evaluate_binary(
+                                operation,
+                                info,
+                                a,
+                                b,
+                                input.expressions[id.index].span
+                            )?
+                        )
+                    } catch {
+                        CompileError(_) => .Unknown,
+                    },
+                },
+            }
+        },
+        .Cast(operand, _) => {
+            let value = inspect(input, operand, memo, &remaining)?;
+            let source = integer_type(input, input.expressions[operand.index].value_type);
+            if source.width == 0 {
+                .Unknown
+            } else {
+                match value {
+                    .Value(bits) => .Value(convert(bits, source, info)),
+                    _ => value,
+                }
+            }
+        },
+        _ => .Unknown,
+    };
+    if memo != nullptr {
+        let key = id.index;
+        let saved = result;
+        memo->insert(&&key, &&saved);
+    }
+    return result;
+}
+
+const fn known_integer(
+    input: KnownIntegerInput,
+    id: ValueID,
+    &remaining: usize
+) -> KnownInteger throw CompileError => inspect(input, id, nullptr, &remaining)?;
+
+// Static selection already points a local use at its checked Freeze.
+// Only length queries follow these shared inputs, never a runtime Local.
+const fn extent_integer(input: KnownIntegerInput, id: ValueID) -> KnownInteger throw CompileError {
+    var remaining = input.expressions.length();
+    var memo = HashMap<usize, KnownInteger>::new();
+    return inspect(input, id, addressof(&memo), &remaining)?;
+}

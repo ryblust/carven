@@ -1,0 +1,70 @@
+// Native tools used by the x64 bootstrap and installer. Paths are passed
+// as process arguments or file data, never interpolated into shell source.
+import std::fs using { FileError, entries, join, link_status, read_text, remove, write_text_new }
+import std::process using { ProcessError, environment, run, run_with }
+
+const fn system_tool(name: str) -> String throw ProcessError {
+    let root = environment("SystemRoot")?;
+    if root.is_empty() => throw .System(203); // ERROR_ENVVAR_NOT_FOUND
+    return join(root, f"System32/{name}");
+}
+
+const fn copy_tree(source: str, destination: str) -> bool throw ProcessError {
+    // The destination is always fresh. 0 and 1 mean unchanged and copied.
+    let code = run(
+        system_tool("robocopy.exe")?,
+        [
+            source,
+            destination,
+            "/E",
+            "/COPY:DAT",
+            "/XJ",
+            "/R:0",
+            "/W:0",
+            "/NFL",
+            "/NDL",
+            "/NJH",
+            "/NJS",
+            "/NP"
+        ]
+    )?;
+    return code == 0 || code == 1;
+}
+
+const fn remove_tree(root: str) throw FileError {
+    if link_status(root)? == .Directory {
+        for item in entries(root)? {
+            remove_tree(item)?;
+        }
+    }
+    remove(root)?;
+}
+
+// Use one process per manifest. Read UTF-8 file names literally and
+// emit a deterministic, BOM-free checksum file even on PowerShell 5.
+private const hash_script = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); foreach ($p in [IO.File]::ReadAllLines((Join-Path $PWD.Path '.carven-hash-inputs'))) { $h=Get-FileHash -LiteralPath $p -Algorithm SHA256; if ($h.Hash.Length -ne 64) { exit 1 }; [Console]::Write($h.Hash.ToLowerInvariant()+'  '+$p+[char]10) }";
+
+const fn hashes(
+    paths: [String],
+    directory: str,
+    output: str
+) -> String throw FileError + ProcessError {
+    let list = join(directory, ".carven-hash-inputs");
+    var names = String {};
+    for path in paths {
+        names.append_format(f"{path}\n");
+    }
+    if !write_text_new(list, names)? => return "";
+    let code = run_with(
+        system_tool("WindowsPowerShell/v1.0/powershell.exe")?,
+        ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", hash_script],
+        {
+            directory: directory,
+            stdout: output,
+            ...
+        }
+    )?;
+    remove(list)?;
+    if code != 0 => return "";
+    return read_text(output)?;
+}

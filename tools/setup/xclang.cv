@@ -1,0 +1,277 @@
+import .windows using { copy_tree, hashes as windows_hashes, remove_tree, system_tool }
+import std::ascii using is_digit;
+import std::fs using {
+    FileError,
+    canonical,
+    copy_file_if_different,
+    create_directories,
+    create_directory_new,
+    join,
+    link_status,
+    read_text,
+    rename_new,
+    status,
+    write_text,
+}
+import std::process using {
+    ProcessError,
+    environment,
+    find_executable,
+    operating_system,
+    run,
+    run_with
+}
+import std::utf using starts_with;
+
+private const version = "23.1.7.1";
+private const marker_prefix = "carven-xclang-v1\n";
+private const xclang_marker = ".carven-xclang";
+const native_installation_prefix = "carven-toolchain-v2\n";
+const native_archive_name = "xclang.tar.xz";
+
+struct XclangError {
+    message: String,
+}
+
+private const fn command(program: str, arguments: [String]) throw ProcessError + XclangError {
+    let code = run(program, arguments)?;
+    if code != 0 => throw XclangError { message: f"{program} failed with status {code}" };
+}
+
+private const fn capture(
+    program: str,
+    arguments: [String],
+    output: str
+) -> String throw FileError + ProcessError + XclangError {
+    let code = run_with(
+        program,
+        arguments,
+        {
+            stdout: output,
+            ...
+        }
+    )?;
+    if code != 0 => throw XclangError { message: f"{program} failed with status {code}" };
+    return read_text(output)?;
+}
+
+private const fn host_sha256(work: str) -> String throw FileError + ProcessError + XclangError {
+    let pinned: String = default_sha256(work)?;
+    // CI resolves one release for the entire matrix and pins each host archive.
+    let selected = environment("CARVEN_XCLANG_SHA256")?;
+    if selected.is_empty() => return pinned;
+    if !digest_marker(stamp(selected), marker_prefix) =>
+        throw XclangError { message: "invalid CARVEN_XCLANG_SHA256" };
+    return selected;
+}
+
+private const fn default_sha256(work: str) -> String throw FileError + ProcessError + XclangError {
+    let host = operating_system();
+    if host == .Windows {
+        let machine = environment("PROCESSOR_ARCHITECTURE")?;
+        if machine == "AMD64" && environment("PROCESSOR_ARCHITEW6432")?.is_empty() =>
+            return "5b9c14f5b6a7c62b71e47f569c821ebf1d22186f5049e4bb0a611ecbb5c943a3";
+        throw XclangError { message: f"no xclang {version} package for Windows host '{machine}'" };
+    }
+    if host != .MacOS && host != .Linux =>
+        throw XclangError { message: "unsupported xclang host", };
+    let machine = capture("/usr/bin/uname", ["-m"], join(work, "xclang-host"))?;
+    if host == .Linux {
+        if machine == "x86_64\n" =>
+            return "ea62b4f6e3fc690e675bbe0eb02e8877cdb1265ab868855cedda01ac989659ac";
+        throw XclangError { message: f"no xclang {version} package for Linux host '{machine}'" };
+    }
+    return match machine {
+        "arm64\n" => "9839aca19e884d06a49fdc969da3280640efc554469bb2d401b3f3fc5d1a508a",
+        "x86_64\n" => "8c938e5677f7f0fb2aa0e3c794a6187474787a4a5a07b705a38871e5d9ccbc8a",
+        _ => throw XclangError {
+            message: f"no xclang {version} package for macOS host '{machine}'"
+        },
+    };
+}
+
+const fn digest_marker(text: str, prefix: str) -> bool {
+    let first = prefix.byte_length();
+    if text.byte_length() != first + 65
+        || !starts_with(text, prefix)
+        || text.bytes[first + 64] != 0x0a =>
+        return false;
+    for index in first..first + 64 {
+        let byte = text.bytes[index];
+        if !is_digit(byte) && !(byte >= 0x61 && byte <= 0x66) => return false;
+    }
+    return true;
+}
+
+private const fn stamp(digest: str) -> String => f"{marker_prefix}{digest}\n";
+
+private const fn check_tools(directory: str) throw XclangError {
+    let suffix = if operating_system() == .Windows { ".exe" } else { "" };
+    for tool in ["clang++", "llvm-ar"] {
+        let program = join(directory, f"xclang/bin/{tool}{suffix}");
+        try {
+            find_executable(program)?;
+        } catch {
+            ProcessError(_) => throw XclangError {
+                message: f"missing executable xclang tool: {program}"
+            },
+        }
+    }
+}
+
+const fn has_native_bundle(directory: str) -> bool throw FileError =>
+    status(join(directory, xclang_marker))? != .Missing
+    || status(join(directory, "xclang"))? != .Missing
+    || (status(join(directory, ".carven-toolchain"))? == .File
+        && starts_with(
+            read_text(join(directory, ".carven-toolchain"))?,
+            native_installation_prefix
+        ));
+
+private const fn verified_archive(
+    archive: str,
+    work: str,
+    digest: str
+) -> String throw FileError + ProcessError + XclangError {
+    // Verify the copy that tar will read, independently of the input file.
+    let input = join(work, native_archive_name);
+    copy_file_if_different(canonical(archive)?, input)?;
+    let output = join(work, "xclang-digest");
+    let actual = if operating_system() == .Windows {
+        windows_hashes([native_archive_name], work, output)?
+    } else if operating_system() == .Linux {
+        capture("/usr/bin/sha256sum", [input], output)?
+    } else {
+        capture("/usr/bin/shasum", ["-a", "256", input], output)?
+    };
+    if !starts_with(actual, f"{digest} ") =>
+        throw XclangError { message: f"xclang archive has an unexpected SHA-256: {archive}", };
+    return input;
+}
+
+const fn stage_native_archive(
+    archive: str,
+    work: str,
+    stage: str
+) -> String throw FileError + ProcessError + XclangError {
+    let digest = host_sha256(work)?;
+    let input = verified_archive(archive, work, digest)?;
+    let tar = if operating_system() == .Windows { system_tool("tar.exe")? } else { "/usr/bin/tar" };
+    command(tar, ["-xf", input, "-C", stage])?;
+    check_tools(stage)?;
+    write_text(join(stage, xclang_marker), stamp(digest))?;
+    return digest;
+}
+
+private const fn verify_bundle(
+    source: str,
+    work: str
+) -> String throw FileError + ProcessError + XclangError {
+    let digest = host_sha256(work)?;
+    if read_text(join(source, xclang_marker))? != stamp(digest) =>
+        throw XclangError { message: f"invalid xclang bundle identity: {source}", };
+    check_tools(source)?;
+    return digest;
+}
+
+const fn copy_native_bundle(
+    source: str,
+    work: str,
+    stage: str
+) -> String throw FileError + ProcessError + XclangError {
+    let digest = verify_bundle(source, work)?;
+    // Relative tool aliases and library links are part of the driver layout.
+    let from = join(source, "xclang");
+    let to = join(stage, "xclang");
+    if operating_system() == .Windows {
+        if !copy_tree(from, to)? =>
+            throw XclangError { message: f"cannot copy xclang from {from}" };
+    } else {
+        let flags = if operating_system() == .Linux { "-a" } else { "-cRp" };
+        command("/bin/cp", [flags, from, to])?;
+    }
+    check_tools(stage)?;
+    write_text(join(stage, xclang_marker), stamp(digest))?;
+    return digest;
+}
+
+const fn stage_development_bundle(
+    root: str,
+    archive: str,
+    inherited: str
+) throw FileError + ProcessError + XclangError {
+    let build = join(root, "build");
+    let destination = join(build, "native-toolchain");
+    if archive.is_empty() && (inherited.is_empty() || !has_native_bundle(inherited)?) {
+        if !has_native_bundle(destination)? => return;
+    }
+    create_directories(build)?;
+    let work = join(build, ".native-toolchain-stage");
+    if !create_directory_new(work)? =>
+        throw XclangError { message: f"xclang staging already exists: {work}", };
+    let previous = join(work, "previous");
+    var moved = false;
+    try {
+        let digest = host_sha256(work)?;
+        let present = link_status(destination)? != .Missing;
+        var current = false;
+        if present {
+            let marker = join(destination, xclang_marker);
+            if link_status(destination)? != .Directory || link_status(marker)? != .File =>
+                throw XclangError { message: f"unmanaged native toolchain: {destination}" };
+            let identity = read_text(marker)?;
+            if !digest_marker(identity, marker_prefix) => throw XclangError {
+                message: f"unrecognized native toolchain identity: {destination}"
+            };
+            current = identity == stamp(digest);
+        }
+
+        if current {
+            check_tools(destination)?;
+            if !archive.is_empty() {
+                let input = verified_archive(archive, work, digest)?;
+                copy_file_if_different(input, join(destination, native_archive_name))?;
+            }
+        } else {
+            let stage = join(work, "stage");
+            create_directories(stage)?;
+            if archive.is_empty() => copy_native_bundle(inherited, work, stage)?;
+            else {
+                stage_native_archive(archive, work, stage)?;
+                copy_file_if_different(
+                    join(work, native_archive_name),
+                    join(stage, native_archive_name)
+                )?;
+            }
+
+            if present {
+                if !rename_new(destination, previous)? => throw XclangError {
+                    message: f"cannot stage previous native toolchain: {previous}"
+                };
+                moved = true;
+            }
+            if !rename_new(stage, destination)? => throw XclangError {
+                message: f"xclang destination appeared during staging: {destination}",
+            };
+        }
+    } catch {
+        FileError(_) | ProcessError(_) | XclangError(_) => {
+            if moved && !rename_new(previous, destination)? => throw XclangError {
+                message: f"restore the previous native toolchain from {previous}"
+            };
+            if operating_system() == .Windows {
+                remove_tree(work)?;
+            }
+            else {
+                run("/bin/rm", ["-rf", work])?;
+            }
+            rethrow;
+        },
+    }
+    if operating_system() == .Windows {
+        remove_tree(work)?;
+    }
+    else {
+        command("/bin/rm", ["-rf", work])?;
+    }
+}

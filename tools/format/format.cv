@@ -1,0 +1,754 @@
+import .layout using layout;
+import frontend.lexing.concrete using ConcreteTokens;
+import frontend.lexing.scan using lex_concrete;
+import frontend.parsing.concrete using syntax_view;
+import frontend.parsing.parse using parse;
+import source.text using CompileError;
+
+// Source construction preserves token spelling, comment gaps and adjacency.
+// Formatting changes only whitespace, with no semantic analysis or execution.
+const fn format(&&input: String) -> String throw CompileError => format_text(input)?;
+
+// The CLI retains its one original for diagnostics and checked publication.
+const fn format_text(input: str) -> String throw CompileError {
+    var concrete = ConcreteTokens {};
+    let scanned = lex_concrete(input.bytes, true, &concrete.trivia)?;
+    let syntax = parse(input.bytes, scanned)?;
+    concrete.tokens = (&&scanned).tokens;
+    return layout(syntax_view(input.bytes, concrete, syntax));
+}
+
+test "Formatter: formatting preserves comments interpolation content and stable line layout" {
+    try {
+        let input: String = "fn main() {\r\n\tlet text = f\" a  { 1 + 2 } \"; // keep  this\r\n\tprintln(text);\r\n}\r\n";
+        let output = format(&&input)?;
+        check(
+            output == "fn main() {\n    let text = f\" a  { 1 + 2 } \"; // keep  this\n    println(text);\n}\n"
+        );
+        let repeated = output;
+        check(format(&&repeated)? == output);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: formatting preserves the complete fenced C++ token" {
+    try {
+        let cpp: String = "#[cpp] ---\n  // C++  text\nconst char* s = \" a  b \";\n---\nfn main() {}\n";
+        check(
+            format(
+                &&cpp
+            )? == "#[cpp] ---\n  // C++  text\nconst char* s = \" a  b \";\n---\nfn main() {}\n"
+        );
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: header names preserve opaque spelling beside executable syntax" {
+    try {
+        let input: String = r"""
+            import </private/tmp/header-7ujvvzv1/中文//8  .hpp>;
+            import "dir\literal\q {name}.hpp";
+            fn less(left: i32, right: i32) -> bool {
+            let text = "a\nb {x}";
+            return left < right;
+            }
+            """;
+        let expected = r"""
+            import </private/tmp/header-7ujvvzv1/中文//8  .hpp>;
+            import "dir\literal\q {name}.hpp";
+
+            fn less(left: i32, right: i32) -> bool {
+                let text = "a\nb {x}";
+                return left < right;
+            }
+            """;
+        let result = format(&&input)?;
+        check(result == f"{expected}\n", result);
+        let repeated = result;
+        check(format(&&repeated)? == result);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: enum case initializers preserve expression spacing" {
+    try {
+        let input: String = "enum Code: i16 { Zero, Negative = -(2 + 3), Later, }\n";
+        let result = format(&&input)?;
+        check(
+            result == "enum Code: i16 {\n    Zero,\n    Negative = -(2 + 3),\n    Later,\n}\n",
+            result
+        );
+        let copy = result;
+        check(format(&&copy)? == result);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: formatting preserves adjacent generic closers and shift operator bytes" {
+    try {
+        let input: String = "fn main() {\n\tlet values: Vector<Vector<i32>> = [];\n\tlet bits = 8 >> 1;\n}\n";
+        check(
+            format(
+                &&input
+            )? == "fn main() {\n    let values: Vector<Vector<i32>> = [];\n    let bits = 8 >> 1;\n}\n"
+        );
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: formatting wraps AST call arguments at one hundred display columns" {
+    try {
+        let input: String = "fn main() {\nlet value = collect(first_argument_with_a_long_descriptive_name, second_argument_with_a_long_descriptive_name);\n}\n";
+        let output = format(&&input)?;
+        check(
+            output == "fn main() {\n    let value = collect(\n        first_argument_with_a_long_descriptive_name,\n        second_argument_with_a_long_descriptive_name\n    );\n}\n"
+        );
+        let repeated = output;
+        check(format(&&repeated)? == output);
+        let short: String = "fn main() {\nlet value = collect(\n first,\n second,\n);\n}\n";
+        check(format(&&short)? == "fn main() {\n    let value = collect(first, second,);\n}\n");
+        let nested: String = "fn main() {\nlet value = collect(inner(first_argument_with_a_long_descriptive_name, second_argument_with_a_long_descriptive_name), last);\n}\n";
+        let nested_output = format(&&nested)?;
+        check(
+            nested_output == "fn main() {\n    let value = collect(\n        inner(\n            first_argument_with_a_long_descriptive_name,\n            second_argument_with_a_long_descriptive_name\n        ),\n        last\n    );\n}\n"
+        );
+        let repeated_nested = nested_output;
+        check(format(&&repeated_nested)? == nested_output);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: formatting leaves commented calls and opaque string contents intact" {
+    try {
+        let input: String = "fn main() {\nlet value = collect( // keep  this\n first,\n second\n);\nlet text = call(f\" a  { inner( 1,2 ) } \");\n}\n";
+        let output = format(&&input)?;
+        check(
+            output == "fn main() {\n    let value = collect( // keep  this\n        first,\n        second\n    );\n    let text = call(f\" a  { inner( 1,2 ) } \");\n}\n"
+        );
+        let repeated = output;
+        check(format(&&repeated)? == output);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: formatting follows AST blocks members lists and contiguous imports" {
+    try {
+        let input: String = "import .one using {A,B}\n\nimport .two using C;\nfn main() { let point = { x: 1, y: 2 }; for x in values { use(x); use(x); } }\n";
+        let output = format(&&input)?;
+        check(
+            output == "import .one using { A, B }\nimport .two using C;\n\nfn main() {\n    let point = {\n        x: 1,\n        y: 2\n    };\n    for x in values {\n        use(x);\n        use(x);\n    }\n}\n"
+        );
+        let repeated = output;
+        check(format(&&repeated)? == output);
+        let arrow: String = "fn main() { if ready => return; match value { .One => { use(value); }, _ => {}, } }\n";
+        check(
+            format(
+                &&arrow
+            )? == "fn main() {\n    if ready => return;\n    match value {\n        .One => { use(value); },\n        _ => {},\n    }\n}\n"
+        );
+        let imports_only: String = "import .one using A;\n";
+        check(format(&&imports_only)? == "import .one using A;\n");
+        let continuation: String = "class Box { const fn value(self) -> i32 =>\n  read(1);\n}\n";
+        check(
+            format(
+                &&continuation
+            )? == "class Box {\n    const fn value(self) -> i32 =>\n        read(1);\n}\n"
+        );
+        let wrapper: String = "fn main() { project({ first: 1, second: 2 }); }\n";
+        let wrapped = format(&&wrapper)?;
+        check(
+            wrapped == "fn main() {\n    project({\n        first: 1,\n        second: 2\n    });\n}\n"
+        );
+        let repeated_wrapper = wrapped;
+        check(format(&&repeated_wrapper)? == wrapped);
+        let members: String = "struct Pair { first: i32, second: i32 }\nenum Choice { One, Two(i32) }\n";
+        check(
+            format(
+                &&members
+            )? == "struct Pair {\n    first: i32,\n    second: i32\n}\nenum Choice {\n    One,\n    Two(i32)\n}\n"
+        );
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: adjacent function spacing follows final single or multiple lines" {
+    try {
+        let authored: String = "fn a() => 1;\n\nfn b() => 2;\n";
+        check(format(&&authored)? == "fn a() => 1;\n\nfn b() => 2;\n");
+        let same_line_arrows: String = "fn a() => 1; fn b() => 2;\n";
+        check(format(&&same_line_arrows)? == "fn a() => 1;\nfn b() => 2;\n");
+
+        let wide: String = "fn first(value_with_a_long_descriptive_name_that_pushes_the_signature_beyond_one_hundred_columns: usize) -> usize => value_with_a_long_descriptive_name_that_pushes_the_signature_beyond_one_hundred_columns;\nfn second() -> usize => 2usize;\n";
+        let wide_expected = "fn first(\n    value_with_a_long_descriptive_name_that_pushes_the_signature_beyond_one_hundred_columns: usize\n) -> usize =>\n    value_with_a_long_descriptive_name_that_pushes_the_signature_beyond_one_hundred_columns;\n\nfn second() -> usize => 2usize;\n";
+        check(format(&&wide)? == wide_expected);
+
+        let methods: String = r"""
+            class Box {
+                fn first(self) { work(); }
+                fn second(self) => 2;
+                fn third(self) => 3;
+            }
+            """;
+        var methods_expected: String = r"""
+            class Box {
+                fn first(self) {
+                    work();
+                }
+
+                fn second(self) => 2;
+                fn third(self) => 3;
+            }
+            """;
+        methods_expected.append("\n");
+        check(format(&&methods)? == methods_expected);
+
+        let reverse: String = r"""
+            class Box { fn first(self) => 1; fn second(self) { work(); } }
+            """;
+        var reverse_expected: String = r"""
+            class Box {
+                fn first(self) => 1;
+
+                fn second(self) {
+                    work();
+                }
+            }
+            """;
+        reverse_expected.append("\n");
+        let reverse_output = format(&&reverse)?;
+        check(reverse_output == reverse_expected);
+        let repeated_reverse: String = reverse_output;
+        check(format(&&repeated_reverse)? == reverse_expected);
+
+        let comments: String = "fn a() { work(); } // tail\n// next docs\nfn b() => 2;\n";
+        let comments_expected = "fn a() {\n    work();\n} // tail\n\n// next docs\nfn b() => 2;\n";
+        check(format(&&comments)? == comments_expected);
+
+        let same_line: String = "fn first() { return 1; } fn second() => 2;\n";
+        let same_line_expected = "fn first() {\n    return 1;\n}\n\nfn second() => 2;\n";
+        check(format(&&same_line)? == same_line_expected);
+
+        let near_100: String = "class Box { fn a(self) { work(); } fn read_a_long_but_still_flat_property_name_with_repeated_words(self) -> usize => 1usize; }\n";
+        let near_100_expected = "class Box {\n    fn a(self) {\n        work();\n    }\n\n    fn read_a_long_but_still_flat_property_name_with_repeated_words(self) -> usize => 1usize;\n}\n";
+        let near_100_output = format(&&near_100)?;
+        check(near_100_output == near_100_expected);
+        let repeated_near_100: String = near_100_output;
+        check(format(&&repeated_near_100)? == near_100_expected);
+
+        let text: String = "fn label(value: str) -> str { return f\" {value} \"; }\nfn next() => 1;\n";
+        let text_expected = "fn label(value: str) -> str {\n    return f\" {value} \";\n}\n\nfn next() => 1;\n";
+        check(format(&&text)? == text_expected);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: expression bodies wrap after the arrow and at outer logical operators" {
+    try {
+        let inline: String = "private const fn ends_line(bytes: [u8], index: usize) -> bool => bytes[index] == 0x0a || (bytes[index] == 0x0d && (index + 1 == bytes.length() || bytes[index + 1] != 0x0a));\n";
+        let wrapped: String = "private const fn ends_line(bytes: [u8], index: usize) -> bool => bytes[index] == 0x0a\n|| (bytes[index] == 0x0d && (index + 1 == bytes.length() || bytes[index + 1] != 0x0a));\n";
+        let expected = "private const fn ends_line(bytes: [u8], index: usize) -> bool =>\n    bytes[index] == 0x0a\n    || (bytes[index] == 0x0d && (index + 1 == bytes.length() || bytes[index + 1] != 0x0a));\n";
+        let output = format(&&inline)?;
+        check(output == expected);
+        check(format(&&wrapped)? == expected);
+        check(format(&&output)? == expected);
+        let short: String = "fn ready() -> bool => left && right;\n";
+        check(format(&&short)? == "fn ready() -> bool => left && right;\n");
+        let nested: String = "fn ready() -> bool => (first_condition_with_a_long_descriptive_name || second_condition_with_a_long_descriptive_name || third_condition_with_a_long_descriptive_name);\n";
+        let nested_output = format(&&nested)?;
+        check(
+            nested_output == "fn ready() -> bool =>\n    (first_condition_with_a_long_descriptive_name\n        || second_condition_with_a_long_descriptive_name\n        || third_condition_with_a_long_descriptive_name);\n"
+        );
+        check(
+            format(
+                &&nested_output
+            )? == "fn ready() -> bool =>\n    (first_condition_with_a_long_descriptive_name\n        || second_condition_with_a_long_descriptive_name\n        || third_condition_with_a_long_descriptive_name);\n"
+        );
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: long arrow conditions keep the arrow with the last predicate" {
+    try {
+        let inline: String = "fn valid(text: str, first: usize, prefix: str) -> bool { if text.byte_length() != first + 65 || !starts_with(text, prefix) || text.bytes[first + 64] != 0x0a => return false; return true; }\n";
+        let wrapped: String = "fn valid(text: str, first: usize, prefix: str) -> bool { if text.byte_length() != first + 65 || !starts_with(text, prefix)\n|| text.bytes[first + 64] != 0x0a => return false; return true; }\n";
+        let expected = "fn valid(text: str, first: usize, prefix: str) -> bool {\n    if text.byte_length() != first + 65\n        || !starts_with(text, prefix)\n        || text.bytes[first + 64] != 0x0a =>\n        return false;\n    return true;\n}\n";
+        check(format(&&inline)? == expected);
+        check(format(&&wrapped)? == expected);
+        let repeated: String = expected;
+        check(format(&&repeated)? == expected);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: braced function results align with the declaration and keep call layout" {
+    try {
+        let input: String = "class Box {\nfn make() -> Box =>\n{ first: 1, second: 2, ... };\nfn empty() -> Box =>{...};\n}\nfn run() { let result = setup(input, { first: 1, second: 2 }, output); let also = setup({ first: 1, second: 2 }); }\n";
+        let expected = "class Box {\n    fn make() -> Box => {\n        first: 1,\n        second: 2,\n        ...\n    };\n\n    fn empty() -> Box => {...};\n}\nfn run() {\n    let result = setup(\n        input,\n        {\n            first: 1,\n            second: 2\n        },\n        output\n    );\n    let also = setup({\n        first: 1,\n        second: 2\n    });\n}\n";
+        let output = format(&&input)?;
+        check(output == expected);
+        let repeated = output;
+        check(format(&&repeated)? == expected);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: positional lists preserve conditional and match bodies" {
+    try {
+        let input: String = r"""
+            fn choose(ready: bool) -> Point { return if ready { Point{1,2} } else { {...} }; }
+            fn select(number: i32) -> Point { return match number { 0 => ({}), 1 => Point{3,4}, _ => { x: 1,... }, }; }
+            fn wide() -> Point => Point{first_argument_with_a_long_descriptive_name,second_argument_with_a_long_descriptive_name};
+            """;
+        var expected: String = r"""
+            fn choose(ready: bool) -> Point {
+                return if ready { Point { 1, 2 } } else { {...} };
+            }
+
+            fn select(number: i32) -> Point {
+                return match number {
+                    0 => ({}),
+                    1 => Point { 3, 4 },
+                    _ => {
+                        x: 1,
+                        ...
+                    },
+                };
+            }
+
+            fn wide() -> Point =>
+                Point {
+                    first_argument_with_a_long_descriptive_name,
+                    second_argument_with_a_long_descriptive_name
+                };
+            """;
+        expected.append("\n");
+        let output = format(&&input)?;
+        check(output == expected);
+        check(format(&&output)? == expected);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: a match inside a list indents arms beneath its opening line" {
+    try {
+        let input: String = "fn verify(x: Choice) { check([match x { .First => true, _ => false }], true); }";
+        let expected = r"""
+            fn verify(x: Choice) {
+                check(
+                    [
+                        match x {
+                            .First => true,
+                            _ => false
+                        }
+                    ],
+                    true
+                );
+            }
+
+            """;
+        let output = format(&&input)?;
+        check(output == expected);
+        check(format(&&output)? == expected);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: wrapped match alternatives indent their leading pipes and preserve comments" {
+    try {
+        let input: String = "fn main() { match value { .StringNew | .StringFromStr | .StringAsStr | .StringAppend | .StringClear | .SequenceLength | .SequenceIsEmpty | .StringByteLength => {}, .One |\n.Two // keep  this\n| .Three => {}, .Four | .Five => {}, } }\n";
+        let expected = "fn main() {\n    match value {\n        .StringNew\n            | .StringFromStr\n            | .StringAsStr\n            | .StringAppend\n            | .StringClear\n            | .SequenceLength\n            | .SequenceIsEmpty\n            | .StringByteLength => {},\n        .One\n            | .Two // keep  this\n            | .Three => {},\n        .Four | .Five => {},\n    }\n}\n";
+        let output = format(&&input)?;
+        check(output == expected);
+        check(format(&&output)? == expected);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: parameter layout includes return and failure clauses" {
+    try {
+        for (input, expected) in [
+            (
+                "private fn invoke(program: str, arguments: [String], directory: str)\nthrow ProcessError + BootstrapError {}\n",
+                "private fn invoke(\n    program: str,\n    arguments: [String],\n    directory: str\n) throw ProcessError + BootstrapError {}\n"
+            ),
+            (
+                "fn read(value: i32)\n-> i32\nthrow Failure {}\n",
+                "fn read(value: i32) -> i32 throw Failure {}\n"
+            ),
+            (
+                "fn prepare(first_argument: FirstArgument, second_argument: SecondArgument)\n-> PreparedResult\nthrow PreparationFailure {}\n",
+                "fn prepare(\n    first_argument: FirstArgument,\n    second_argument: SecondArgument\n) -> PreparedResult throw PreparationFailure {}\n"
+            ),
+            ("fn read()\nthrow Failure {}\n", "fn read() throw Failure {}\n"),
+        ] {
+            let source: String = input;
+            let output = format(&&source)?;
+            check(output == expected);
+            check(format(&&output)? == expected);
+        }
+        let commented: String = "fn read(value: i32) // retained\nthrow Failure {}\n";
+        let output = format(&&commented)?;
+        check(output == "fn read(value: i32) // retained\nthrow Failure {}\n");
+        check(format(&&output)? == "fn read(value: i32) // retained\nthrow Failure {}\n");
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: arrow statements share one hanging continuation and preserve comments" {
+    try {
+        let input: String = r"""
+            fn flow() {
+                if ready
+                    => commit();
+                if ready =>
+                commit();
+                if ready && enabled => handle_operation_with_a_long_name(first_argument_with_a_long_name, second_argument_with_a_long_name);
+                if ready => publish(); else if retry => recover(); else =>
+                fail();
+                if ready => report_the_current_value_to_the_operation_with_a_long_name_for_the_only_active_bench_case(data);
+                if ready => // explain the operation
+                commit();
+                if first_condition_with_a_long_name && second_condition_with_a_long_name // preserve predicate comment
+                => commit();
+                if check(first_argument_with_a_long_descriptive_name, second_argument_with_a_long_descriptive_name) => return;
+                if first_condition_with_a_long_descriptive_name && second_condition_with_a_long_descriptive_name && last_condition { preserve(); }
+            }
+            """;
+        let expected = r"""
+            fn flow() {
+                if ready => commit();
+                if ready => commit();
+                if ready && enabled => handle_operation_with_a_long_name(
+                    first_argument_with_a_long_name,
+                    second_argument_with_a_long_name
+                );
+                if ready => publish();
+                else if retry => recover();
+                else => fail();
+                if ready =>
+                    report_the_current_value_to_the_operation_with_a_long_name_for_the_only_active_bench_case(
+                        data
+                    );
+                if ready => // explain the operation
+                    commit();
+                if first_condition_with_a_long_name
+                    && second_condition_with_a_long_name // preserve predicate comment
+                =>
+                    commit();
+                if check(
+                    first_argument_with_a_long_descriptive_name,
+                    second_argument_with_a_long_descriptive_name
+                ) =>
+                    return;
+                if first_condition_with_a_long_descriptive_name
+                    && second_condition_with_a_long_descriptive_name
+                    && last_condition
+                {
+                    preserve();
+                }
+            }
+
+            """;
+        let output = format(&&input)?;
+        check(output == expected);
+        check(format(&&output)? == expected);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: guarded match and catch arms use the same arrow body layout as if" {
+    try {
+        let input: String = r"""
+            fn choose() {
+                match choice {
+                    .Write =>
+                    commit(),
+                    .Fallback => value_from_first_expensive_condition || value_from_second_expensive_condition || value_from_third_expensive_condition,
+                    .One | .Two if first_condition_with_a_long_descriptive_name && second_condition_with_a_long_descriptive_name && last_condition => commit(first, second),
+                    .Edit =>
+                    { edit(); restore(); },
+                    .Build =>
+                    { first: a, second: b },
+                    _ => (),
+                }
+                try { run()?; } catch {
+                    Error(error) if first_condition_with_a_long_descriptive_name || second_condition_with_a_long_descriptive_name || last_condition => rethrow,
+                    _ =>
+                    other(),
+                }
+            }
+            """;
+        let expected = r"""
+            fn choose() {
+                match choice {
+                    .Write =>
+                        commit(),
+                    .Fallback =>
+                        value_from_first_expensive_condition
+                        || value_from_second_expensive_condition
+                        || value_from_third_expensive_condition,
+                    .One | .Two if first_condition_with_a_long_descriptive_name
+                        && second_condition_with_a_long_descriptive_name
+                        && last_condition =>
+                        commit(first, second),
+                    .Edit => {
+                        edit();
+                        restore();
+                    },
+                    .Build => {
+                        first: a,
+                        second: b
+                    },
+                    _ => (),
+                }
+                try {
+                    run()?;
+                } catch {
+                    Error(error) if first_condition_with_a_long_descriptive_name
+                        || second_condition_with_a_long_descriptive_name
+                        || last_condition =>
+                        rethrow,
+                    _ =>
+                        other(),
+                }
+            }
+
+            """;
+        let output = format(&&input)?;
+        check(output == expected);
+        check(format(&&output)? == expected);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: try expressions align protected work and catch arms" {
+    try {
+        let input: String = r"""
+            fn sample() {
+                let selected = try { choose()? } catch { Failure(_) => 0 };
+                let handled = try { make()?; choose()? } catch { Failure(_) => 0, };
+                return try
+                { choose()? }
+                catch
+                { Failure(error) | Other(error) if limit => error.code };
+            }
+            fn commented() {
+                let selected = try // describe protected work
+                { choose()? } // boundary
+                catch { // describe recovery
+                    Failure(_) => 0, // use the safe default
+                };
+            }
+            """;
+        let expected = r"""
+            fn sample() {
+                let selected = try {
+                    choose()?
+                } catch {
+                    Failure(_) => 0
+                };
+                let handled = try {
+                    make()?;
+                    choose()?
+                } catch {
+                    Failure(_) => 0,
+                };
+                return try {
+                    choose()?
+                } catch {
+                    Failure(error) | Other(error) if limit => error.code
+                };
+            }
+
+            fn commented() {
+                let selected = try // describe protected work
+                {
+                    choose()?
+                } // boundary
+                catch { // describe recovery
+                    Failure(_) => 0, // use the safe default
+                };
+            }
+
+            """;
+        let output = format(&&input)?;
+        check(output == expected);
+        check(format(&&output)? == expected);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: positional fields and signed duration literals round trip" {
+    try {
+        let input: String = "const words: [Keyword] = [{\"fn\",.Fn}];\nconst delay = (-2s);\n";
+        let expected = "const words: [Keyword] = [{ \"fn\", .Fn }];\nconst delay = (-2s);\n";
+        let output = format(&&input)?;
+        check(output == expected);
+        check(format(&&output)? == expected);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: arrow branches choose a whole child statement before breaking its expression" {
+    try {
+        let input: String = r"""
+            fn f() {
+                if regular && revision.is_empty() && canonical(path)? != path => throw ProductError::Invalid(
+                    f"generated output has a path alias '{path}'"
+                );
+                if eligible_for_the_operation && has_verified_the_manifest => value = choose(first_argument, second_argument);
+                if ready =>
+                    return visible(first, second);
+                if ready => // reason
+                throw Fault( // opening
+                  f" status  { code }", // argument
+                );
+            }
+            """;
+        let expected = r"""
+            fn f() {
+                if regular && revision.is_empty() && canonical(path)? != path =>
+                    throw ProductError::Invalid(f"generated output has a path alias '{path}'");
+                if eligible_for_the_operation && has_verified_the_manifest =>
+                    value = choose(first_argument, second_argument);
+                if ready => return visible(first, second);
+                if ready => // reason
+                    throw Fault( // opening
+                        f" status  { code }", // argument
+                    );
+            }
+
+            """;
+        let output = format(&&input)?;
+        check(output == expected);
+        check(format(&&output)? == expected);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: a guarded CJK literal fitting in 84 columns stays on one line" {
+    try {
+        let input: String = r"""
+            fn f() {
+                if ready =>
+                    throw Fault(
+                        "中中中中中中中中中中中中中中中中中中中中中中中中中中"
+                    );
+            }
+            """;
+        let expected = r"""
+            fn f() {
+                if ready => throw Fault("中中中中中中中中中中中中中中中中中中中中中中中中中中");
+            }
+
+            """;
+        let output = format(&&input)?;
+        check(output == expected);
+        check(format(&&output)? == expected);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: logical chains group by precedence in both operands, arguments and returns" {
+    try {
+        let input: String = r"""
+            fn f() {
+            check(updates[0].kind == .PlusPlus && updates[0].span.start as usize == 0 && updates[0].span.end as usize == 2);
+            if cache_is_fresh || request.has_the_expected_package_name && request.has_the_expected_package_revision && request.has_the_expected_package_digest => return false;
+            if request.has_the_expected_package_name && request.has_the_expected_package_revision && request.has_the_expected_package_digest || cache_is_fresh => return true;
+            return updates[0].kind == .PlusPlus && updates[0].span.start as usize == 0 && updates[0].span.end as usize == 2;
+            }
+            """;
+        let expected = r"""
+            fn f() {
+                check(
+                    updates[0].kind == .PlusPlus
+                    && updates[0].span.start as usize == 0
+                    && updates[0].span.end as usize == 2
+                );
+                if cache_is_fresh
+                    || request.has_the_expected_package_name
+                        && request.has_the_expected_package_revision
+                        && request.has_the_expected_package_digest =>
+                    return false;
+                if request.has_the_expected_package_name
+                    && request.has_the_expected_package_revision
+                    && request.has_the_expected_package_digest
+                    || cache_is_fresh =>
+                    return true;
+                return updates[0].kind == .PlusPlus
+                    && updates[0].span.start as usize == 0
+                    && updates[0].span.end as usize == 2;
+            }
+
+            """;
+        let output = format(&&input)?;
+        check(output == expected, output);
+        check(format(&&output)? == expected);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: short guard heads fit before comments and braced predicates join their keyword" {
+    try {
+        let input: String = "fn f() { if ready && enabled => // reason\ncommit(); if\nready{ publish(); } }";
+        let expected = r"""
+            fn f() {
+                if ready && enabled => // reason
+                    commit();
+                if ready {
+                    publish();
+                }
+            }
+
+            """;
+        let output = format(&&input)?;
+        check(output == expected, output);
+        check(format(&&output)? == expected);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Formatter: pipeline keeps staged breaks, comments and explicit access" {
+    try {
+        let input = "fn run() {\nlet total = 1|>sum(2)|>add(3);\nlet saved = (&state)\n |> update(2)? // keep\n   |> count();\nlet result = (&&value)|>use_it();\n}\n";
+        let expected = r"""
+            fn run() {
+                let total = 1 |> sum(2) |> add(3);
+                let saved = (&state)
+                    |> update(2)? // keep
+                    |> count();
+                let result = (&&value) |> use_it();
+            }
+            """;
+        let result = format_text(input)?;
+        check(result == f"{expected}\n", result);
+        check(format_text(result)? == result);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}

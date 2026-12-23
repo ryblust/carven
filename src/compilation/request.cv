@@ -1,0 +1,36 @@
+import std::collections using Lookup;
+import std::compiler using NominalLayout;
+
+enum Destination {
+    Default,
+    Directory(String),
+    Selected,
+    All,
+}
+
+struct TestSelection {
+    roots: Vector<String>,
+    excluded: Vector<String>,
+    checked: Vector<String>,
+    independent: bool,
+}
+
+// Only program and library builds maintain a semantic archive. A CLI test
+// without a supplied selection uses the default discovery rules.
+enum ProductMode {
+    Program(String),
+    Executable(String),
+    Library(String),
+    Tests(Lookup<TestSelection>),
+}
+
+struct ProductRequest {
+    root: String,
+    sources: Vector<String>,
+    destination: Destination,
+    mode: ProductMode,
+    layouts: Vector<NominalLayout>,
+    // An explicit empty list allows a single-source archive to own its implementation.
+    implementations: Lookup<Vector<(String, String)>>,
+    reachability: bool,
+}

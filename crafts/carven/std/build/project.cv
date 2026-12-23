@@ -1,0 +1,55 @@
+import .plan using { ResolvedPlan, resolve_plan }
+import .query using describe;
+import std::build using {
+    ActionSelection,
+    BuildError,
+    BuildOutput,
+    BuildPlan,
+    ResolveOptions,
+    RunRequest,
+}
+import std::json using JSONValue;
+
+private import(cpp) const fn build_selected(
+    plan: ResolvedPlan,
+    selection: ActionSelection
+) -> Vector<BuildOutput> throw BuildError = ::carven::api::crafts::carven::std::build::actions::build_selected;
+
+private import(cpp) const fn run_selected(
+    plan: ResolvedPlan,
+    request: RunRequest
+) -> i32 throw BuildError = ::carven::api::crafts::carven::std::build::actions::run_selected;
+
+private import(cpp) const fn test_selected(
+    plan: ResolvedPlan,
+    selection: ActionSelection
+) throw BuildError = ::carven::api::crafts::carven::std::build::actions::test_selected;
+
+// A resolved project anchors source paths and one effective configuration.
+// Its actions do not read argv and share the same validated declaration graph.
+export class ResolvedProject {
+    plan: ResolvedPlan,
+
+    // Resolve paths from the current directory and validate the plan without building anything.
+    const fn resolve(
+        plan: BuildPlan,
+        request: ResolveOptions
+    ) -> ResolvedProject throw BuildError => { plan: resolve_plan(plan, request, ".")? };
+
+    const fn build(self, selection: ActionSelection) -> Vector<BuildOutput> throw BuildError =>
+        build_selected(self.plan, selection)?;
+
+    // Select products by name for their inline tests, or name independent test targets directly.
+    const fn run_tests(self, selection: ActionSelection) throw BuildError =>
+        test_selected(self.plan, selection)?;
+
+    // Build the selected program and return its exit status, including nonzero values.
+    const fn run(self, request: RunRequest) -> i32 throw BuildError =>
+        run_selected(self.plan, request)?;
+
+    const fn query(self) -> JSONValue throw BuildError => describe(self.plan)?;
+}
+
+// An explicit build uses the declared profile and does not inspect process arguments.
+export const fn build(plan: BuildPlan) -> Vector<BuildOutput> throw BuildError =>
+    ResolvedProject::resolve(plan, {})?.build(.Automatic)?;

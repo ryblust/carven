@@ -1,0 +1,500 @@
+import .artifact using {
+    EmissionKind,
+    enum_first_key,
+    enum_member_key,
+    enum_metadata_policy_key,
+    enum_profile_key,
+    frozen_boolean_key,
+    frozen_integer_key,
+    shares_enum_metadata,
+}
+import .partition using nominal_owners;
+import backend.cpp.native using { native_owner, native_provider_namespace }
+import backend.cpp.provider using provider_boundaries;
+import backend.lowering.comparison using tag_comparison_enums;
+import backend.lowering.delivery using scalar_data;
+import backend.target.constant using { constant_plan, constant_view, frozen_scalar, pool_plan }
+import backend.target.name using { TargetNamePlan, TargetNamePlanView, stored_name_spelling }
+import backend.target.plan using { enum_equalities, hosted_layouts }
+import backend.target.type using { cpp_type_policies, native_type_name }
+import evaluation.value.storage using { value_children, dense_values }
+import semantic.callable.contracts using function_contract;
+import semantic.program.identity using type_identity;
+import semantic.program.model using { CheckedProgramView, crosses_module }
+import semantic.program.structure using { atom, finish, frozen_node }
+import semantic.type.canonical using TypeID;
+import semantic.type.contents using { ContentProperty, can_store_inline, content_fact }
+import semantic.type.forms using nominal_instance;
+import semantic.type.graph using application_arguments;
+import source.order using later_first;
+import std::collections using { ByteDigest, HashMap, HashSet }
+import std::order using sorted_indices;
+
+// Names belong to one assembly. A new source snapshot starts a new table.
+class RequirementIdentities {
+    target: TargetNamePlan,
+    types: Vector<String>,
+
+    const fn new() -> RequirementIdentities => {
+        target: TargetNamePlan::requirements(),
+        types: [],
+    };
+
+    const fn names(&self, program: CheckedProgramView) -> TargetNamePlanView {
+        self.target.extend_requirements(program);
+        self.types.reserve(program.types.length());
+        while self.types.length() < program.types.length() {
+            self.types.push("");
+        }
+        return self.target.view();
+    }
+
+    const fn identity(&self, program: CheckedProgramView, id: TypeID) -> str {
+        if self.types[id.index].is_empty() {
+            self.types[id.index] = type_identity(program, id);
+        }
+        return self.types[id.index].as_str();
+    }
+
+    const fn write(&self, program: CheckedProgramView, &digest: ByteDigest, id: TypeID) {
+        atom(&digest, self.identity(program, id));
+        for property in [
+            ContentProperty::View,
+            .Storage,
+            .Operation,
+            .MoveOnly,
+            .Pointer,
+            .WritePointer,
+            .NativeRead
+        ] {
+            let enabled = content_fact(program.type_contents, id, property).value;
+            // The persisted atom for either one-byte value includes its length.
+            digest.update(if enabled { "1:1".bytes } else { "1:0".bytes });
+        }
+        digest.update(
+            if can_store_inline(program.type_contents, id) { "1:1".bytes } else { "1:0".bytes }
+        );
+    }
+}
+
+// Local contents select their owner. Only changes visible to other modules
+// propagate along the artifact graph. Embedded values verify their own reads.
+struct ModuleRequirements {
+    placements: Vector<usize>,
+    modules: Vector<String>,
+    interfaces: Vector<String>,
+    values: HashMap<String, String>,
+}
+
+// The implementation set is a product requirement, not an observed body cache.
+// All identities survive changes to session-local allocation order.
+const fn module_requirements(
+    program: CheckedProgramView,
+    kind: EmissionKind
+) -> ModuleRequirements {
+    var identities = RequirementIdentities::new();
+    return plan_module_requirements(program, kind, &identities, []);
+}
+
+private const fn specialized(program: CheckedProgramView, index: usize) -> bool =>
+    match program.functions[index].application {
+        .Module(arguments) => !arguments.is_empty(),
+        .Type(receiver, arguments) => {
+            let instance = nominal_instance(program.type_forms, receiver);
+            !arguments.is_empty()
+            || (instance != nullptr
+                && !application_arguments(program.type_forms, instance->application).is_empty())
+        },
+        .Unformed => false,
+    };
+
+// Put the scalar computation where the caller's value range is visible.
+private const fn scalar_call(program: CheckedProgramView, index: usize) -> bool {
+    let contract = function_contract(program.callables, program.functions[index]);
+    if contract.parameters.is_empty()
+        || contract.asynchronous
+        || !contract.failures.is_empty()
+        || !scalar_data(program, contract.result) =>
+        return false;
+    for parameter in contract.parameters {
+        if parameter.access != .Read || !scalar_data(program, parameter.value_type) => return false;
+    }
+    for root in program.functions[index].constant_reads {
+        if !program.frozen_roots[root.index].materialized => return false;
+        match frozen_scalar(program, root) {
+            .Other => return false,
+            _ => {},
+        }
+    }
+    return true;
+}
+
+private struct LocalDemand {
+    remaining: usize,
+    unit: usize,
+}
+
+private const fn implementation_units(
+    program: CheckedProgramView,
+    candidates: [String],
+    pinned: [bool]
+) -> Vector<usize> {
+    let count = program.functions.length();
+    var units = Vector<usize>::with_capacity(count);
+    var demands: Vector<LocalDemand> = [];
+    if !candidates.is_empty() => demands.reserve(count);
+    var moved: Vector<usize> = [];
+    for index in 0..count {
+        let owner = native_owner(program, { index: index });
+        units.push(owner);
+        if candidates.is_empty() => continue;
+        demands.push({
+            unit: owner,
+            ...
+        });
+        if owner >= pinned.length()
+            || pinned[owner]
+            || !program.instance_arguments[index].is_empty() =>
+            continue;
+        match program.functions[index].body {
+            .Source(_) | .Reserved => {},
+            _ => continue,
+        }
+        match program.functions[index].readers {
+            .One(reader) if program.functions[index].constant_reads.is_empty()
+                && !candidates[reader].is_empty()
+                && specialized(program, index) => {
+                units[index] = reader;
+                moved.push(index);
+            },
+            .Local(edges) => { demands[index].remaining = edges; },
+            _ => {},
+        }
+    }
+
+    // Count only edges from callers already placed together. A reader at
+    // home, a disagreement or a cycle leaves at least one edge outstanding.
+    while !moved.is_empty() {
+        let caller = moved.pop();
+        let unit = units[caller];
+        for target in program.functions[caller].calls {
+            let index = target.index;
+            let demand = addressof(&demands[index]);
+            if demand->remaining == 0 => continue;
+            if demand->unit == units[index] => demand->unit = unit;
+            if demand->unit != unit => continue;
+            demand->remaining -= 1;
+            if demand->remaining == 0 && scalar_call(program, index) {
+                units[index] = unit;
+                moved.push(index);
+            }
+        }
+    }
+    return units;
+}
+
+const fn plan_module_requirements(
+    program: CheckedProgramView,
+    kind: EmissionKind,
+    &identities: RequirementIdentities,
+    candidates: [String]
+) -> ModuleRequirements {
+    var values = HashMap<String, String>::new();
+    let policy: String = enum_metadata_policy_key;
+    let placement: String = if shares_enum_metadata(
+        kind,
+        program.entry
+    ) { "shared" } else { "local" };
+    values.insert(&&policy, &&placement);
+    let (_, hosted_enums) = hosted_layouts(program, provider_boundaries(program));
+    let policies = cpp_type_policies(program, hosted_enums);
+    let view = identities.names(program);
+    var entries: Vector<Vector<String>> = [];
+    var digests: Vector<ByteDigest> = [];
+    var tables: Vector<Vector<String>> = [];
+    for source in program.sources {
+        entries.push([]);
+        tables.push([]);
+        var digest = ByteDigest::new();
+        atom(&digest, source.module);
+        digests.push(&&digest);
+    }
+    // Native context constrains the entire unit.
+    var pinned = Vector<bool>::with_capacity(program.sources.length());
+    for source in 0..program.sources.length() {
+        pinned.push(
+            candidates.is_empty()
+            || candidates[source].is_empty()
+            || !program.native_headers[source].is_empty()
+        );
+    }
+    for boundary in program.cpp_exports {
+        let owner = native_owner(program, boundary);
+        if owner < pinned.length() => pinned[owner] = true;
+    }
+    let placements = implementation_units(program, candidates, pinned);
+    for index in 0..program.functions.length() {
+        let owner = native_owner(program, { index: index });
+        if owner >= entries.length() => continue;
+        let unit = placements[index];
+        var digest = ByteDigest::new();
+        // A private instance can acquire a header declaration without changing its signature.
+        let callable = program.functions[index].callable;
+        let definition = program.callables[callable.index].definition;
+        let shared = crosses_module(program.functions[index].readers)
+            && program.declarations[definition.index].visibility == .Private;
+        atom(&digest, if shared { "shared-function" } else { "function" });
+        atom(&digest, stored_name_spelling(view, view.functions[index]));
+        let signature = function_contract(program.callables, program.functions[index]);
+        identities.write(program, &digest, signature.result);
+        for parameter in program.functions[index].parameters {
+            let contract = signature.parameters[parameter.source_index];
+            identities.write(program, &digest, contract.value_type);
+            atom(
+                &digest,
+                match contract.access {
+                    .Read => "read",
+                    .Write => "write",
+                    .Take => "take"
+                }
+            );
+        }
+        for failure in signature.failures {
+            identities.write(program, &digest, failure);
+        }
+        for enabled in signature.stable_reads {
+            atom(&digest, if enabled { "stable" } else { "adaptive" });
+        }
+        atom(&digest, if signature.asynchronous { "async" } else { "sync" });
+        atom(&digest, if signature.stops_test { "stops" } else { "continues" });
+        match program.functions[index].body {
+            .Native(native) => match native.link {
+                .Symbol => atom(
+                    &digest,
+                    native_type_name(program, view, policies.adaptive_read, native.target)
+                ),
+                .Provider(owner) => atom(&digest, native_provider_namespace(program, owner)),
+            },
+            .Source(_) | .Reserved | .Provided(_) => {},
+        }
+        let key = finish(digest);
+        if unit != owner {
+            // The declaration changes the local header. Only the implementation
+            // unit provides a link edge, including after a move back home.
+            tables[owner].push(f"declared:{key}");
+            tables[unit].push(f"{key}:{candidates[owner]}");
+        }
+        // Same signature and static arguments can select different code after
+        // an imported const function changes. Only the physical owner reads it.
+        let selections = program.functions[index].selections;
+        if !selections.is_empty() {
+            var path = ByteDigest::new();
+            atom(&path, key);
+            for selection in selections {
+                atom(&path, f"{selection}");
+            }
+            tables[unit].push(f"selection:{finish(path)}");
+        }
+        entries[unit].push(key);
+    }
+
+    // Frozen storage may still depend on a record layout outside any function.
+    for root in program.frozen_roots {
+        if root.source < pinned.length() => pinned[root.source] = true;
+    }
+    let layout_owners = nominal_owners(program, view);
+    for index in 0..program.records.length() {
+        let declaration = program.declarations[program.records[index].declaration.index];
+        match declaration.origin {
+            .Source(origin) => {
+                var digest = ByteDigest::new();
+                atom(&digest, stored_name_spelling(view, view.records[index]));
+                atom(
+                    &digest,
+                    match program.records[index].kind {
+                        .Struct => "struct",
+                        .Class => "class"
+                    }
+                );
+                for field in program.records[index].fields {
+                    atom(&digest, field.name);
+                    identities.write(program, &digest, field.value_type);
+                }
+                let key = finish(digest);
+                let name: String = stored_name_spelling(view, view.records[index]);
+                let owner = layout_owners[index];
+                // Readers record the concrete shape. A sibling application
+                // cannot change it and must not invalidate the whole module.
+                if view.specialized_records[index]
+                    && !pinned[origin.source]
+                    && owner == origin.source
+                {
+                    tables[owner].push(key);
+                } else => entries[origin.source].push(key);
+                if owner != origin.source && owner < entries.length() {
+                    entries[owner].push(key);
+                }
+                values.insert(&&name, &&key);
+            },
+            .Provided => {},
+        }
+    }
+    let equalities = enum_equalities(program);
+    let tags = tag_comparison_enums(program, policies.native_values);
+    for index in 0..program.enums.length() {
+        let declaration = program.declarations[program.enums[index].declaration.index];
+        match declaration.origin {
+            .Source(origin) => {
+                var digest = ByteDigest::new();
+                let name = stored_name_spelling(view, view.enums[index]);
+                atom(&digest, name);
+                atom(&digest, if equalities[index] { "equal" } else { "not-equal" });
+                atom(
+                    &digest,
+                    if equalities[index] && tags[index] {
+                        "tag-comparison"
+                    } else { "value-comparison" }
+                );
+                atom(
+                    &digest,
+                    if policies.outlined_enums[index] { "owned-operations" } else { "inline-operations" }
+                );
+                atom(&digest, if policies.tagged_enums[index] { "tagged" } else { "variant" });
+                // A forward declaration reads the representation, never the case table.
+                let profile_key = enum_profile_key(name);
+                let representation: String = match program.enums[index].profile {
+                    .Payload => "payload",
+                    .Numeric(profile) => String::from_str(
+                        identities.identity(program, profile.underlying)
+                    ),
+                };
+                values.insert(&&profile_key, &&representation);
+                var shape = String {};
+                match program.enums[index].profile {
+                    .Payload => atom(&digest, "payload"),
+                    .Numeric(profile) => {
+                        atom(&digest, "numeric");
+                        identities.write(program, &digest, profile.underlying);
+                        // Member names and values change the definition text, while its
+                        // dependency graph depends only on the fixed representation.
+                        shape = finish(digest);
+                        if !profile.values.is_empty() {
+                            let first_key = enum_first_key(name);
+                            let first_bits = f"{profile.values[0]}";
+                            values.insert(&&first_key, &&first_bits);
+                        }
+                        for item in 0..profile.values.length() {
+                            let bits = f"{profile.values[item]}";
+                            atom(&digest, bits);
+                            let key = enum_member_key(name, program.enums[index].cases[item].name);
+                            values.insert(&&key, &&bits);
+                        }
+                    },
+                }
+                for item in program.enums[index].cases {
+                    atom(&digest, item.name);
+                    for value in item.payload {
+                        identities.write(program, &digest, value);
+                    }
+                }
+                let key = finish(digest);
+                let table: String = name;
+                let stamp = key;
+                values.insert(&&table, &&stamp);
+                let owner = layout_owners[program.records.length() + index];
+                let shared = owner != origin.source && owner < entries.length();
+                if shape.is_empty() {
+                    shape = key;
+                } else {
+                    tables[origin.source].push(key);
+                    if shared => tables[owner].push(key);
+                }
+                entries[origin.source].push(shape);
+                if shared => entries[owner].push(shape);
+            },
+            .Provided => {},
+        }
+    }
+
+    for source in 0..entries.length() {
+        for index in sorted_indices(entries[source]) {
+            atom(&digests[source], entries[source][index]);
+        }
+    }
+
+    let constants = constant_plan(program);
+    let pools = pool_plan(program, constant_view(constants), placements);
+    var interfaces = digests;
+    var exported: Vector<bool> = [];
+    var pool_types: Vector<HashSet<String>> = [];
+    for _ in program.sources {
+        exported.push(false);
+        pool_types.push(HashSet<String>::new());
+    }
+    for root in constants.root_order {
+        let identity = program.frozen_roots[root].key;
+        let value = program.constants.roots()[root];
+        match frozen_scalar(program, { index: root }) {
+            .Integer(value_type, bits) => {
+                let key = frozen_integer_key(identity);
+                let entry = f"{identities.identity(program, value_type)}:{bits}";
+                values.insert(&&key, &&entry);
+            },
+            .Boolean(_, bit) => {
+                let key = frozen_boolean_key(identity);
+                let entry: String = if bit { "true" } else { "false" };
+                values.insert(&&key, &&entry);
+            },
+            .Other => {},
+        }
+        let owner = constants.owners[value.index];
+        if owner >= digests.length() => continue;
+        if pools.external_roots[root] => exported[owner] = true;
+        atom(&digests[owner], identity);
+        atom(&digests[owner], constants.names[value.index]);
+        atom(&digests[owner], if pools.external_roots[root] { "published" } else { "private" });
+    }
+    for index in later_first(constants.names) {
+        let owner = constants.owners[index];
+        if owner >= digests.length() => continue;
+        let value = program.constants.values()[index];
+        atom(&digests[owner], constants.names[index]);
+        if constants.dynamic[index] => atom(&digests[owner], "dynamic");
+        let type_name: String = identities.identity(program, value.value_type);
+        atom(&digests[owner], type_name);
+        if !exported[owner] {
+            pool_types[owner].insert(&&type_name);
+        }
+        frozen_node(&digests[owner], program, value, constants.names);
+        let children = value_children(dense_values(program.constants.values()), { index: index });
+        for item in 0..children.length() {
+            let child = children.at(item);
+            atom(&digests[owner], constants.names[child.index]);
+        }
+    }
+    var result: Vector<String> = [];
+    var graph: Vector<String> = [];
+    for source in 0..digests.length() {
+        // Foreign pool projections can depend on the selected payload. A private
+        // pool contributes only its layout roots to the rest of the product.
+        if exported[source] {
+            graph.push(finish(digests[source]));
+        } else {
+            let names = pool_types[source].values();
+            for index in sorted_indices(names) {
+                atom(&interfaces[source], names[index]);
+            }
+            graph.push(finish(interfaces[source]));
+        }
+        for index in sorted_indices(tables[source]) {
+            atom(&digests[source], tables[source][index]);
+        }
+        result.push(finish(digests[source]));
+    }
+    return {
+        placements: &&placements,
+        modules: &&result,
+        interfaces: &&graph,
+        values: &&values
+    };
+}

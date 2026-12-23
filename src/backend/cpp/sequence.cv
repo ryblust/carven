@@ -1,0 +1,42 @@
+import .context using BodyView;
+import .output using BodyOutput;
+import .spelling using { begin_stage, finish_stage, stage_break }
+import .value using ValueEmitter;
+import semantic.program.model using ValueID;
+import semantic.type.canonical using Intrinsic;
+
+const fn search_sequence(
+    renderer: ValueEmitter,
+    &output: BodyOutput,
+    context: BodyView,
+    id: ValueID,
+    operation: Intrinsic,
+    args: [ValueID]
+) {
+    output.dependencies.runtime("carven/runtime/collection/search.hpp");
+    let contains = operation == .SequenceContains;
+    let depth = if contains { 0usize } else { begin_stage(&output.text, 2) };
+    if !contains {
+        stage_break(&output.text, depth);
+        output.text.append("const auto cv_position = ");
+    }
+    output.text.append("::carven::runtime::SequenceSearch{");
+    renderer.observe_operand(&output, context, args[0]);
+    output.text.append(", ");
+    renderer.read_reference(
+        &output,
+        context,
+        args[1],
+        context.expressions[args[1].index].value_type
+    );
+    output.text.append("}.find()");
+    if contains {
+        output.text.append(".has_value()");
+    } else {
+        output.text.push(';');
+        stage_break(&output.text, depth);
+        output.text.append("return cv_position ? ");
+        renderer.write_lookup(&output.text, context.expressions[id.index].value_type);
+        finish_stage(&output.text, depth);
+    }
+}

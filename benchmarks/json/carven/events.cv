@@ -1,0 +1,47 @@
+import std::json using { JSONValue, JSONValueError, encode }
+
+struct Request {
+    id: u64,
+    path: String,
+}
+
+struct Event {
+    timestamp: String,
+    level: String,
+    request: Request,
+    elapsed_ms: f64,
+    message: String,
+    warning: bool,
+}
+
+const fn manual(value: Event) -> JSONValue throw JSONValueError {
+    var event = JSONValue::object();
+    event.set("timestamp", JSONValue::string(value.timestamp.as_str()))?;
+    event.set("level", JSONValue::string(value.level.as_str()))?;
+    var request = JSONValue::object();
+    request.set("id", JSONValue::unsigned_integer(value.request.id))?;
+    request.set("path", JSONValue::string(value.request.path.as_str()))?;
+    event.set("request", &&request)?;
+    event.set("elapsed_ms", JSONValue::real(value.elapsed_ms)?)?;
+    event.set("message", JSONValue::string(value.message.as_str()))?;
+    event.set("warning", JSONValue::boolean(value.warning))?;
+    return event;
+}
+
+const fn reflected(value: Event) -> JSONValue throw JSONValueError => encode(value)?;
+
+const fn event_from_json(value: JSONValue) -> Event throw JSONValueError {
+    let level = value.get_string("level")?;
+    let warning = level == "warn";
+    return {
+        timestamp: value.get_string("timestamp")?,
+        level: &&level,
+        request: {
+            id: value.get_u64("request_id")?,
+            path: value.get_string("path")?,
+        },
+        elapsed_ms: value.get("elapsed_ms")?.as_f64()?,
+        message: value.get_string("message")?,
+        warning: warning,
+    };
+}

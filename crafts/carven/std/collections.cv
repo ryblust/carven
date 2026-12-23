@@ -1,25 +1,103 @@
-import <carven/std/collections/native.hpp> using carven::standard::collections;
+import std::meta using { field, meta, supports }
 
-export const fn hash_bytes(bytes: [u8]) -> u64 => collections::hash_bytes(bytes);
+// Computes the 64-bit FNV-1a hash.
+export const fn hash_bytes(bytes: [u8]) -> u64 {
+    var state = 14695981039346656037u64;
+    for byte in bytes {
+        state = (state ^ (byte as u64)) * 1099511628211u64;
+    }
+    return state;
+}
 
+// Hashes the exact UTF-8 bytes of the text.
 export const fn hash_text(text: str) -> u64 => hash_bytes(text.bytes);
 
+// Accepts integers, `bool`, `char`, `str`, `String` and arrays or tuples of valid keys.
+// A single unsupported component makes the result false.
+export const fn valid_key<T>() -> bool {
+    const match meta<T>().kind {
+        .Array => return valid_key<meta<T>(0)>(),
+        .Tuple => {
+            const for part in meta<T>().fields {
+                if !valid_key<meta<T>(part.index)>() => return false;
+            }
+            return true;
+        },
+        .SignedInteger | .UnsignedInteger | .Bool | .Char | .Str | .String => return true,
+        _ => return false,
+    }
+}
+
+private const seed = 14695981039346656037u64;
+
+private const fn word(state: u64, value: u64) -> u64 {
+    var hash = state;
+    var bits = value;
+    for _ in 0..8 {
+        hash = (hash ^ (bits & 255u64)) * 1099511628211u64;
+        bits >>= 8;
+    }
+    return hash;
+}
+
+// Mix integer words and component digests in declaration order. Text
+// keys hash their UTF-8 bytes, so a String and its str view agree.
+export const fn digest<T:valid_key>(value: T) -> u64 {
+    const match meta<T>().kind {
+        .Str => return hash_text(value),
+        .String => return hash_text(value.as_str()),
+        .Bool => return word(seed, if value { 1u64 } else { 0u64 }),
+        .Char => return word(seed, (value as u32) as u64),
+        .SignedInteger | .UnsignedInteger => return word(seed, value as u64),
+        .Array => {
+            var hash = seed;
+            for item in value {
+                hash = word(hash, digest(item));
+            }
+            return hash;
+        },
+        .Tuple => {
+            var hash = seed;
+            const for part in meta<T>().fields {
+                hash = word(hash, digest(field(value, part)));
+            }
+            return hash;
+        },
+        _ => {
+            const {
+                assert(false, "unsupported key type");
+            }
+        },
+    }
+}
+
+// Uses `==` on two values of the same type. The type must support equality.
+export const fn same<T>(first: T, second: T) -> bool {
+    const if supports<T>(.Equality) => return first == second;
+    else {
+        const {
+            assert(false, "values do not support equality");
+        }
+    }
+}
+
+// Feeding chunks in order produces the same pair as feeding their concatenation once.
 export class ByteDigest {
     first: u64,
     second: u64,
 
-    const fn new() -> ByteDigest {
-        let state = collections::digest();
-        return {
-            first: state.first as u64,
-            second: state.second as u64
-        };
-    }
+    const fn new() -> ByteDigest => {
+        first: 14695981039346656037u64,
+        second: 0x6c62272e07bb0142u64,
+    };
 
     const fn update(&self, bytes: [u8]) {
-        let state = collections::update_digest(self.first, self.second, bytes);
-        self.first = state.first as u64;
-        self.second = state.second as u64;
+        for item in bytes {
+            let byte = item as u64;
+            self.first = (self.first ^ byte) * 1099511628211u64;
+            let mixed = self.second ^ byte;
+            self.second = ((mixed << 11) | (mixed >> 53)) * 0x9e3779b185ebca87u64;
+        }
     }
 
     const fn value(self) -> (u64, u64) => (self.first, self.second);
@@ -30,7 +108,12 @@ private struct HashBucket {
     record: usize
 }
 
-// Zero marks an empty bucket; occupied buckets hold a one-based dense position.
+// A zero record marks the bucket where this key can be inserted.
+private struct HashProbe {
+    bucket: usize,
+    record: usize
+}
+
 private class HashIndex {
     buckets: Vector<HashBucket>,
 
@@ -50,14 +133,25 @@ private class HashIndex {
         return index;
     }
 
-    private const fn probe(self, hash: u64, start: usize) -> usize {
-        if self.buckets.is_empty() => return 0;
-        var position = start & (self.buckets.length() - 1);
+    const fn probe(self, hash: u64, start: usize) -> HashProbe {
+        if self.buckets.is_empty() => return {};
+        let mask = self.buckets.length() - 1;
+        var position = start & mask;
         while self.buckets[position].record != 0 {
-            if self.buckets[position].hash == hash => return position;
-            position = (position + 1) & (self.buckets.length() - 1);
+            if self.buckets[position].hash == hash =>
+                return { position, self.buckets[position].record };
+            position = (position + 1) & mask;
         }
-        return self.buckets.length();
+        return { position, 0 };
+    }
+
+    private const fn vacant(buckets: [HashBucket], hash: u64) -> usize {
+        let mask = buckets.length() - 1;
+        var position = (hash as usize) & mask;
+        while buckets[position].record != 0 {
+            position = (position + 1) & mask;
+        }
+        return position;
     }
 
     private const fn grow(&self, capacity: usize) {
@@ -68,28 +162,21 @@ private class HashIndex {
 
         for bucket in self.buckets {
             if bucket.record == 0 => continue;
-            var position = (bucket.hash as usize) & (capacity - 1);
-            while buckets[position].record != 0 {
-                position = (position + 1) & (capacity - 1);
-            }
+            let position = HashIndex::vacant(buckets, bucket.hash);
             buckets[position] = bucket;
         }
 
         self.buckets = &&buckets;
     }
 
-    const fn insert(&self, hash: u64, record: usize) {
-        if self.buckets.is_empty() {
-            self.grow(8);
-        } else if record + 1 > self.buckets.length() - self.buckets.length() / 4 {
-            let capacity = self.buckets.length() * 2;
-            assert(capacity > self.buckets.length());
-            self.grow(capacity);
-        }
-
-        var position = (hash as usize) & (self.buckets.length() - 1);
-        while self.buckets[position].record != 0 {
-            position = (position + 1) & (self.buckets.length() - 1);
+    const fn insert(&self, hash: u64, record: usize, vacancy: usize) {
+        let capacity = self.buckets.length();
+        var position = vacancy;
+        if record + 1 > capacity - capacity / 4 {
+            let grown = if capacity == 0 { 8usize } else { capacity * 2 };
+            assert(grown > capacity);
+            self.grow(grown);
+            position = HashIndex::vacant(self.buckets, hash);
         }
         self.buckets[position] = {
             hash: hash,
@@ -97,24 +184,28 @@ private class HashIndex {
         };
     }
 
-    const fn remove(&self, record: usize) {
-        let removed = record + 1;
-        for position in 0..self.buckets.length() {
-            if self.buckets[position].record == removed {
-                self.buckets[position].record = 0;
-            } else if self.buckets[position].record > removed {
-                self.buckets[position].record -= 1;
-            }
-        }
-
+    const fn remove(&self, removed: HashProbe, remaining: usize) {
+        // Close only the probe paths that cross the hole, including wraparound.
         let capacity = self.buckets.length();
-        self.grow(capacity);
-    }
+        let mask = capacity - 1;
+        var hole = removed.bucket;
+        var scan = (hole + 1) & mask;
+        while self.buckets[scan].record != 0 {
+            let home = (self.buckets[scan].hash as usize) & mask;
+            if ((hole + capacity - home) & mask) < ((scan + capacity - home) & mask) {
+                self.buckets[hole] = self.buckets[scan];
+                hole = scan;
+            }
+            scan = (scan + 1) & mask;
+        }
+        self.buckets[hole] = {};
 
-    const fn end(self) -> usize => self.buckets.length();
-    const fn first(self, hash: u64) -> usize => self.probe(hash, hash as usize);
-    const fn next(self, hash: u64, bucket: usize) -> usize => self.probe(hash, bucket + 1);
-    const fn record(self, bucket: usize) -> usize => self.buckets[bucket].record - 1;
+        // Records are one-based. Removing the last item leaves every index intact.
+        if removed.record > remaining => return;
+        for position in 0..capacity {
+            if self.buckets[position].record > removed.record => self.buckets[position].record -= 1;
+        }
+    }
 }
 
 export enum Lookup<T> {
@@ -127,7 +218,7 @@ export struct MapEntry<K, V> {
     value: V
 }
 
-export class HashMap<K: Hash + Equal, V> {
+export class HashMap<K: valid_key, V> {
     hashes: HashIndex,
     items: Vector<MapEntry<K, V>>,
 
@@ -143,39 +234,42 @@ export class HashMap<K: Hash + Equal, V> {
 
     const fn length(self) -> usize => self.items.length();
     const fn is_empty(self) -> bool => self.items.is_empty();
+    // Borrows the entries in insertion order.
     const fn entries(self) -> [MapEntry<K, V>] => self.items;
 
-    private const fn find_position(self, key: K, hash: u64) -> usize {
-        var bucket = self.hashes.first(hash);
-        while bucket != self.hashes.end() {
-            let position = self.hashes.record(bucket);
-            if Equal::equal(self.items[position].key, key) => return position;
-            bucket = self.hashes.next(hash, bucket);
+    private const fn locate(self, key: K, hash: u64) -> HashProbe {
+        var probe = self.hashes.probe(hash, hash as usize);
+        while probe.record != 0 {
+            if same(self.items[probe.record - 1].key, key) => break;
+            probe = self.hashes.probe(hash, probe.bucket + 1);
         }
-        return self.items.length();
+        return probe;
     }
 
+    // Returns `nullptr` for a missing key. Finish using the pointer before adding or removing keys.
     const fn find(self, key: K) -> ptr<V> {
-        let position = self.find_position(key, Hash::hash(key));
-        if position == self.items.length() => return nullptr;
-        return addressof(self.items[position].value);
+        let record = self.locate(key, digest(key)).record;
+        if record == 0 => return nullptr;
+        return addressof(self.items[record - 1].value);
     }
 
+    // Returns `nullptr` for a missing key. Finish using the pointer before adding or removing keys.
     const fn find_mut(&self, key: K) -> ptr<&V> {
-        let position = self.find_position(key, Hash::hash(key));
-        if position == self.items.length() => return nullptr;
-        return addressof(&self.items[position].value);
+        let record = self.locate(key, digest(key)).record;
+        if record == 0 => return nullptr;
+        return addressof(&self.items[record - 1].value);
     }
 
     const fn contains(self, key: K) -> bool =>
-        self.find_position(key, Hash::hash(key)) != self.items.length();
+        self.locate(key, digest(key)).record != 0;
 
-    // Insertion preserves the first value associated with a key.
+    // A duplicate key returns false and keeps the original value. Both arguments are consumed.
     const fn insert(&self, &&key: K, &&value: V) -> bool {
-        let hash = Hash::hash(key);
-        if self.find_position(key, hash) != self.items.length() => return false;
+        let hash = digest(key);
+        let probe = self.locate(key, hash);
+        if probe.record != 0 => return false;
 
-        self.hashes.insert(hash, self.items.length());
+        self.hashes.insert(hash, self.items.length(), probe.bucket);
         self.items.push({
             key: &&key,
             value: &&value
@@ -183,11 +277,12 @@ export class HashMap<K: Hash + Equal, V> {
         return true;
     }
 
+    // Preserves the order of the remaining entries. Removing a middle entry takes linear time.
     const fn remove(&self, key: K) -> Lookup<V> {
-        let position = self.find_position(key, Hash::hash(key));
-        if position == self.items.length() => return .Missing;
-        let item = self.items.remove(position);
-        self.hashes.remove(position);
+        let probe = self.locate(key, digest(key));
+        if probe.record == 0 => return .Missing;
+        let item = self.items.remove(probe.record - 1);
+        self.hashes.remove(probe, self.items.length());
         return .Found((&&item).value);
     }
 
@@ -197,7 +292,7 @@ export class HashMap<K: Hash + Equal, V> {
     }
 }
 
-export class HashSet<T: Hash + Equal> {
+export class HashSet<T: valid_key> {
     hashes: HashIndex,
     items: Vector<T>,
 
@@ -213,34 +308,40 @@ export class HashSet<T: Hash + Equal> {
 
     const fn length(self) -> usize => self.items.length();
     const fn is_empty(self) -> bool => self.items.is_empty();
+    // Borrows the elements in insertion order.
     const fn values(self) -> [T] => self.items;
 
-    private const fn find_position(self, key: T, hash: u64) -> usize {
-        var bucket = self.hashes.first(hash);
-        while bucket != self.hashes.end() {
-            let position = self.hashes.record(bucket);
-            if Equal::equal(self.items[position], key) => return position;
-            bucket = self.hashes.next(hash, bucket);
+    // Transfer the elements in the same order as values(), discarding the index.
+    const fn into_values(&&self) -> Vector<T> => (&&self).items;
+
+    private const fn locate(self, key: T, hash: u64) -> HashProbe {
+        var probe = self.hashes.probe(hash, hash as usize);
+        while probe.record != 0 {
+            if same(self.items[probe.record - 1], key) => break;
+            probe = self.hashes.probe(hash, probe.bucket + 1);
         }
-        return self.items.length();
+        return probe;
     }
 
     const fn contains(self, key: T) -> bool =>
-        self.find_position(key, Hash::hash(key)) != self.items.length();
+        self.locate(key, digest(key)).record != 0;
 
+    // Returns false if the element already exists. The argument is consumed either way.
     const fn insert(&self, &&key: T) -> bool {
-        let hash = Hash::hash(key);
-        if self.find_position(key, hash) != self.items.length() => return false;
-        self.hashes.insert(hash, self.items.length());
+        let hash = digest(key);
+        let probe = self.locate(key, hash);
+        if probe.record != 0 => return false;
+        self.hashes.insert(hash, self.items.length(), probe.bucket);
         self.items.push(&&key);
         return true;
     }
 
+    // Preserves the order of the remaining entries. Removing a middle entry takes linear time.
     const fn remove(&self, key: T) -> Lookup<T> {
-        let position = self.find_position(key, Hash::hash(key));
-        if position == self.items.length() => return .Missing;
-        let item = self.items.remove(position);
-        self.hashes.remove(position);
+        let probe = self.locate(key, digest(key));
+        if probe.record == 0 => return .Missing;
+        let item = self.items.remove(probe.record - 1);
+        self.hashes.remove(probe, self.items.length());
         return .Found(&&item);
     }
 
@@ -248,4 +349,134 @@ export class HashSet<T: Hash + Equal> {
         self.items.clear();
         self.hashes = HashIndex::new();
     }
+}
+
+// The immutable index returns positions in the original declaration order.
+export class StaticIndex<K: valid_key> {
+    keys: [K],
+    slots: Vector<u32>,
+    seed: u64,
+    probes: usize,
+    shortest: usize,
+    longest: usize,
+
+    // Borrows the keys for the lifetime of the index. Duplicate keys trigger an assertion.
+    const fn new(keys: [K]) -> StaticIndex<K> {
+        assert(keys.length() <= 0xffffffffu64 as usize, "static index exceeds its slot range");
+        var hashes = Vector<u64>::with_capacity(keys.length());
+        var shortest = ~0usize;
+        var longest = 0usize;
+        for key in keys {
+            hashes.push(digest(key));
+            const if keys is [str] {
+                let size = key.byte_length();
+                if size < shortest => shortest = size;
+                if size > longest => longest = size;
+            }
+        }
+
+        var capacity = 8usize;
+        while capacity / 4 < keys.length() {
+            let grown = capacity * 2;
+            assert(grown > capacity, "static index capacity overflow");
+            capacity = grown;
+        }
+
+        for scale in 1usize..=2 {
+            let trial_capacity = capacity * scale;
+            assert(trial_capacity >= capacity, "static index capacity overflow");
+            var slots = empty_slots(trial_capacity);
+            for seed in 1u64..=32u64 {
+                if place_perfect(&slots, hashes, seed) => return {
+                    keys: keys,
+                    slots: &&slots,
+                    seed: seed,
+                    probes: 1,
+                    shortest: shortest,
+                    longest: longest
+                };
+            }
+        }
+
+        // Distinct keys can share a hash fingerprint. Bound probing by the
+        // longest insertion rather than giving those keys a separate lookup.
+        var slots = empty_slots(capacity);
+        var probes = 0usize;
+        let mask = capacity - 1;
+        for index in 0..keys.length() {
+            var slot = position(hashes[index], 1, mask);
+            var distance = 1usize;
+            while slots[slot] != 0 {
+                assert(
+                    !same(keys[(slots[slot] - 1) as usize], keys[index]),
+                    "static index keys must be unique"
+                );
+                slot = (slot + 1) & mask;
+                distance += 1;
+            }
+            slots[slot] = (index + 1) as u32;
+            if distance > probes => probes = distance;
+        }
+
+        return {
+            keys: keys,
+            slots: &&slots,
+            seed: 1,
+            probes: probes,
+            shortest: shortest,
+            longest: longest
+        };
+    }
+
+    const fn find(self, key: K) -> Lookup<usize> {
+        const if key is str {
+            let size = key.byte_length();
+            if size < self.shortest || size > self.longest => return .Missing;
+        }
+        let mask = self.slots.length() - 1;
+        var slot = position(digest(key), self.seed, mask);
+        for _ in 0..self.probes {
+            let entry = self.slots[slot] as usize;
+            if entry == 0 => return .Missing;
+            if same(self.keys[entry - 1], key) => return .Found(entry - 1);
+            slot = (slot + 1) & mask;
+        }
+        return .Missing;
+    }
+
+    const fn contains(self, key: K) -> bool =>
+        match self.find(key) {
+            .Found(_) => true,
+            .Missing => false,
+        };
+}
+
+private const fn position(hash: u64, seed: u64, mask: usize) -> usize {
+    var value = hash ^ (seed * 0x9e3779b185ebca87u64);
+    value ^= value >> 33;
+    value *= 0xff51afd7ed558ccdu64;
+    return (value ^ (value >> 33)) as usize & mask;
+}
+
+private const fn empty_slots(capacity: usize) -> Vector<u32> {
+    var slots = Vector<u32>::with_capacity(capacity);
+    for _ in 0..capacity {
+        slots.push(0);
+    }
+    return slots;
+}
+
+private const fn place_perfect(&slots: Vector<u32>, hashes: [u64], seed: u64) -> bool {
+    let mask = slots.length() - 1;
+    for index in 0..hashes.length() {
+        let slot = position(hashes[index], seed, mask);
+        if slots[slot] != 0 {
+            for previous in 0..index {
+                slots[position(hashes[previous], seed, mask)] = 0;
+            }
+            return false;
+        }
+        slots[slot] = (index + 1) as u32;
+    }
+    return true;
 }

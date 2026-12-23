@@ -1,0 +1,1050 @@
+import .canonical using {
+    c_string_type,
+    is_c_string_name,
+    BuiltinType,
+    builtin_id,
+    CallableShape,
+    CppName,
+    Type,
+    TypeID,
+    integer_info,
+    SimdLayoutResult,
+    simd_layout,
+    cpp_projection,
+    factory_operation,
+}
+import .contents using { BoundContents, TypeContents }
+import .extent using { read_extent, declared_extent }
+import .forms using {
+    ArrayExtent,
+    ExtentSource,
+    ArgumentRef,
+    BoundTypeID,
+    FailureDemand,
+    FailureRef,
+    FailureTerm,
+    Proof,
+    proof_and,
+    TypeFormView,
+    TypeParameter,
+    TypeRef,
+    nominal_instance,
+}
+import .graph using { application_arguments }
+import .identity using { require_application, same_parameter, same_ref }
+import frontend.parsing.tree using { ParameterAccess, RecordKind }
+import semantic.body.context using BodyInput;
+import semantic.body.operand using CppOperandSource;
+import semantic.constant.roots using StaticRootView;
+import semantic.failure.graph using {
+    read_terms,
+    compare_failures,
+    compare_failure_terms,
+    subset_failures,
+    empty_failures,
+    require_failures,
+}
+import semantic.observation.extent_evidence using ExtentReader;
+import semantic.program.catalog using CatalogView;
+import semantic.program.inputs using { ReadPort, TypeQueryContext, read_root, read_value }
+import semantic.program.model using {
+    CheckedProgramView,
+    CallableHead,
+    ParameterContract,
+    ConstructionRequest,
+    CheckedEnum,
+    CheckedExpressionKind,
+    CheckedRecord,
+    Declaration,
+    LexicalOwner,
+    DeclID,
+    StaticValues,
+    StaticEnvironment,
+    ExpansionStep,
+}
+import source.text using { CompileError, Span }
+import std::collections using Lookup;
+
+enum ExpectedType {
+    Infer,
+    Type(TypeRef),
+}
+
+enum TypeShape {
+    Builtin(BuiltinType),
+    Parameter(TypeParameter),
+    Pointer(TypeRef, ParameterAccess),
+    Slice(TypeRef),
+    Array(TypeRef, ArrayExtent),
+    Tuple(usize),
+    Record(DeclID, RecordKind, usize),
+    Enum(DeclID),
+    Vector(TypeRef),
+    Range(TypeRef),
+    Operation(TypeRef),
+    Callable,
+    CppNamed,
+    CppQuery,
+}
+
+enum ExtentKnowledge {
+    Pending,
+    Known(usize),
+}
+
+// A serial client lends its graph-local answers and optional extent reader.
+// Detached and parallel consumers have no mutable query state.
+struct TypeQueries {
+    properties: Vector<BoundContents>,
+    extent_reader: ptr<&ExtentReader>,
+}
+
+// A synchronous type reader borrows the authoritative stores and completed
+// value evidence. It does not own a graph or cache speculative content flags.
+struct TypeModel {
+    queries: ptr<&TypeQueries>,
+    inputs: ReadPort,
+    types: [Type],
+    records: [CheckedRecord],
+    enums: [CheckedEnum],
+    forms: TypeFormView,
+    contents: [TypeContents],
+    declarations: [Declaration],
+    callables: [CallableHead<TypeRef, FailureRef>],
+    roots: StaticRootView,
+    values: StaticValues,
+    environment: StaticEnvironment,
+    expansion: [ExpansionStep],
+}
+
+const fn query_ready(model: TypeModel, type: TypeRef) -> bool {
+    match type {
+        .Bound(id) => {
+            match model.forms.nodes[id.index].kind {
+                .Apply(application) => {
+                    match model.declarations[application.definition.index].kind {
+                        .Nominal(_) => {
+                            match application.members {
+                                .Unprepared => return false,
+                                _ => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+        },
+        .Concrete(id) => {
+            match model.types[id.index].kind {
+                .Record(_) | .Enum(_) => {
+                    let instance = nominal_instance(model.forms, id);
+                    return instance != nullptr && instance->state == .Ready;
+                },
+                _ => {},
+            }
+        },
+    }
+    return true;
+}
+
+const fn query_context(model: TypeModel) -> TypeQueryContext => {
+    environment: model.environment,
+    expansion: Vector<ExpansionStep>::from_slice(model.expansion),
+};
+
+// An aggregate query owns its answer. Its private type traversal is not a
+// second set of inputs, while actual static-value prerequisites remain reads.
+const fn query_model(model: TypeModel) -> TypeModel {
+    var result = model;
+    result.inputs = ReadPort::none();
+    return result;
+}
+
+// A property or proof records its answer in the calling context. The extent
+// lookups used to compute it can change even when that answer stays the same.
+const fn proof_model(model: TypeModel) -> TypeModel {
+    var result = model;
+    result.inputs = ReadPort::none();
+    result.values.inputs = ReadPort::none();
+    return result;
+}
+
+const fn type_model(catalog: CatalogView, values: StaticValues) -> TypeModel => {
+    queries: catalog.queries,
+    inputs: catalog.inputs,
+    types: catalog.types,
+    records: catalog.records,
+    enums: catalog.enums,
+    forms: catalog.type_forms,
+    contents: catalog.type_contents,
+    declarations: catalog.declarations,
+    callables: catalog.callables,
+    roots: catalog.roots,
+    values: values,
+    environment: .Module,
+    expansion: [],
+};
+
+// A published program already has concrete types and no pending catalog reads.
+const fn program_type_model(program: CheckedProgramView) -> TypeModel => {
+    types: program.types,
+    forms: program.type_forms,
+    enums: program.enums,
+    records: program.records,
+    declarations: program.declarations,
+    contents: program.type_contents,
+    inputs: ReadPort::none(),
+    values: {
+        inputs: ReadPort::none(),
+        ...
+    },
+    ...
+};
+
+const fn body_type_model(input: BodyInput) -> TypeModel {
+    var model = type_model(input.catalog, input.values);
+    model.environment = match input.environment {
+        .Module => .Module,
+        .Callable(id) => .Callable(id),
+        .Instance(id) => .Instance(id),
+        .Test(id) => .Test(id),
+    };
+    model.expansion = input.expansion;
+    return model;
+}
+
+const fn builtin_type(model: TypeModel, builtin: BuiltinType) -> TypeRef =>
+    .Concrete(builtin_id(model.types, builtin));
+
+enum ProvidedType {
+    Vector,
+    Range,
+    Operation
+}
+
+// Select the provided declaration identity; application interning remains in the
+// shared graph and aliases do not introduce a second constructor identity.
+const fn provided_type(
+    model: TypeModel,
+    constructor: ProvidedType,
+    arguments: [ArgumentRef]
+) -> TypeRef throw ConstructionRequest {
+    for index in 0..model.declarations.length() {
+        let selected = match model.declarations[index].kind {
+            .Vector => constructor == .Vector,
+            .Range => constructor == .Range,
+            .Operation => constructor == .Operation,
+            _ => false,
+        };
+        if selected =>
+            return .Bound(require_application(model.forms, { index: index }, arguments)?);
+    }
+    assert(false, "a provided constructor has one declaration identity");
+}
+
+const fn record_definition(model: TypeModel, type: TypeRef) -> DeclID =>
+    match shape(model, type) {
+        .Record(definition, _, _) => definition,
+        _ => {
+            assert(false, "record operations require a nominal record");
+        },
+    };
+
+const fn representation_allowed(model: TypeModel, lexical: LexicalOwner, type: TypeRef) -> bool =>
+    match shape(model, type) {
+        .Record(owner, .Class, _) => match lexical {
+            .Class(selected) => selected.index == owner.index,
+            .Module => false,
+        },
+        _ => true,
+    };
+
+const fn shape(model: TypeModel, type: TypeRef) -> TypeShape {
+    let result: TypeShape = match type {
+        .Concrete(id) => match model.types[id.index].kind {
+            .Builtin(kind) => .Builtin(kind),
+            .Pointer(child, access) => .Pointer(.Concrete(child), access),
+            .Slice(child) => .Slice(.Concrete(child)),
+            .Array(child, count) => .Array(.Concrete(child), .Known(count)),
+            .Tuple(children) => .Tuple(children.length()),
+            .Record(record) => .Record(
+                model.records[record].declaration,
+                model.records[record].kind,
+                model.records[record].fields.length()
+            ),
+            .Enum(enumeration) => .Enum(model.enums[enumeration].declaration),
+            .Vector(child) => .Vector(.Concrete(child)),
+            .Range(child) => .Range(.Concrete(child)),
+            .Operation(success, _) => .Operation(.Concrete(success)),
+            .Callable(_) => .Callable,
+            .CppNamed(_) => .CppNamed,
+            .CppQuery(_) => .CppQuery,
+        },
+        .Bound(id) => match model.forms.nodes[id.index].kind {
+            .Parameter(parameter) => .Parameter(parameter),
+            .Pointer(child, access) => .Pointer(child, access),
+            .Slice(child) => .Slice(child),
+            .Array(child, extent) => .Array(child, extent),
+            .Tuple(children) => .Tuple(children.length()),
+            .Callable(_) => .Callable,
+            .Cpp(_) => .CppNamed,
+            .CppQuery(_) => .CppQuery,
+            .Apply(application) => match model.declarations[application.definition.index].kind {
+                .Nominal(index) => match application.members {
+                    .Record(fields) => match model.forms.definitions[index].body {
+                        .Record(kind, _) => .Record(application.definition, kind, fields.length()),
+                        _ => {
+                            assert(false, "record members retain their declaration kind");
+                        },
+                    },
+                    .Enum(_) => .Enum(application.definition),
+                    .Unprepared => {
+                        assert(false, "body type readers require formed application members");
+                    },
+                },
+                .Vector | .Range | .Operation => {
+                    let child = match application.arguments[0] {
+                        .Type(value) => value,
+                        _ => {
+                            assert(false, "a provided constructor retains its type argument");
+                        },
+                    };
+                    match model.declarations[application.definition.index].kind {
+                        .Vector => TypeShape::Vector(child),
+                        .Range => .Range(child),
+                        .Operation => .Operation(child),
+                        _ => {
+                            assert(false, "a provided constructor retains its declaration");
+                        },
+                    }
+                },
+                _ => {
+                    assert(false, "a bound application retains a type constructor");
+                },
+            },
+        },
+    };
+    // Structural forms are the type value already supplied by the caller.
+    // Nominal shape additionally reads a declaration's completed members.
+    match result {
+        .Record(_, _, _) | .Enum(_) => model.inputs.read(.Type(type, .Shape), .Observe),
+        _ => {},
+    }
+    return result;
+}
+
+const fn callable_view(
+    model: TypeModel,
+    type: TypeRef
+) -> Lookup<CallableShape<TypeRef, Vector<FailureTerm>>> =>
+    match type {
+        .Bound(id) => match model.forms.nodes[id.index].kind {
+            .Callable(signature) => .Found({
+                parameters: signature.parameters,
+                result: signature.result,
+                failures: read_terms(
+                    model.forms,
+                    model.callables,
+                    [signature.failures],
+                    .Closed,
+                    model.inputs
+                ),
+            }),
+            _ => .Missing,
+        },
+        .Concrete(id) => match model.types[id.index].kind {
+            .Callable(signature) => .Found(lift_callable(signature)),
+            _ => .Missing,
+        },
+    };
+
+private const fn lift_callable(
+    signature: CallableShape<TypeID, Vector<TypeID>>
+) -> CallableShape<TypeRef, Vector<FailureTerm>> {
+    var parameters: Vector<ParameterContract<TypeRef>> = [];
+    for parameter in signature.parameters {
+        parameters.push({
+            value_type: .Concrete(parameter.value_type),
+            stage: parameter.stage,
+            access: parameter.access,
+        });
+    }
+    var terms: Vector<FailureTerm> = [];
+    for failure in signature.failures {
+        terms.push({
+            atom: .Type(.Concrete(failure)),
+            ...
+        });
+    }
+    return {
+        parameters: &&parameters,
+        result: .Concrete(signature.result),
+        failures: &&terms,
+    };
+}
+
+// Only fixed arrays adopt their elements as callable views. This structural
+// test needs neither the fields of a record nor a solved failure set.
+const fn callable_destination(model: TypeModel, type: TypeRef) -> bool =>
+    match type {
+        .Bound(id) => match model.forms.nodes[id.index].kind {
+            .Callable(_) => true,
+            .Array(element, _) => callable_destination(model, element),
+            _ => false,
+        },
+        .Concrete(id) => match model.types[id.index].kind {
+            .Callable(_) => true,
+            .Array(element, _) => callable_destination(model, .Concrete(element)),
+            _ => false,
+        },
+    };
+
+const fn callable_shape(
+    model: TypeModel,
+    type: TypeRef
+) -> Lookup<CallableShape<TypeRef, FailureRef>> throw ConstructionRequest =>
+    match type {
+        .Bound(id) => match model.forms.nodes[id.index].kind {
+            .Callable(signature) => .Found(signature),
+            _ => .Missing,
+        },
+        .Concrete(id) => match model.types[id.index].kind {
+            .Callable(signature) => {
+                let lifted = lift_callable(signature);
+                let failures = require_failures(model.forms, { terms: lifted.failures })?;
+                let result = lifted.result;
+                .Found({
+                    parameters: (&&lifted).parameters,
+                    result: result,
+                    failures: failures,
+                })
+            },
+            _ => .Missing,
+        },
+    };
+
+const fn element_type(model: TypeModel, type: TypeRef) -> TypeRef =>
+    match shape(model, type) {
+        .Pointer(child, _)
+            | .Slice(child)
+            | .Array(child, _)
+            | .Vector(child)
+            | .Range(child) => child,
+        _ => {
+            assert(false, "element type selection requires an element-bearing shape");
+        },
+    };
+
+const fn field_type(model: TypeModel, type: TypeRef, index: usize) -> TypeRef =>
+    match type {
+        .Concrete(id) => match model.types[id.index].kind {
+            .Tuple(children) => .Concrete(children[index]),
+            .Record(record) => {
+                model.inputs.read(.Type(type, .Members), .Observe);
+                .Concrete(model.records[record].fields[index].value_type)
+            },
+            _ => {
+                assert(false, "a field projection selects a tuple or record");
+            },
+        },
+        .Bound(id) => match model.forms.nodes[id.index].kind {
+            .Tuple(children) => children[index],
+            .Apply(application) => match application.members {
+                .Record(fields) => {
+                    model.inputs.read(.Type(type, .Members), .Observe);
+                    fields[index]
+                },
+                _ => {
+                    assert(false, "a record field has prepared application members");
+                },
+            },
+            _ => {
+                assert(false, "a field projection selects a tuple or record");
+            },
+        },
+    };
+
+const fn field_name(model: TypeModel, type: TypeRef, index: usize) -> str {
+    model.inputs.read(.Type(type, .Members), .Observe);
+    return match type {
+        .Concrete(id) => match model.types[id.index].kind {
+            .Record(record) => model.records[record].fields[index].name.as_str(),
+            _ => {
+                assert(false, "named fields belong to records");
+            },
+        },
+        .Bound(id) => match model.forms.nodes[id.index].kind {
+            .Apply(application) => match model.declarations[application.definition.index].kind {
+                .Nominal(definition) => match model.forms.definitions[definition].body {
+                    .Record(_, fields) => fields[index].name.as_str(),
+                    _ => {
+                        assert(false, "named fields belong to record declarations");
+                    },
+                },
+                _ => {
+                    assert(false, "named fields belong to nominal applications");
+                },
+            },
+            _ => {
+                assert(false, "named fields belong to record applications");
+            },
+        },
+    };
+}
+
+// A name selects one field. Its position is also used by checked expressions
+// and access paths, so name and type alone cannot qualify a retained selection.
+const fn find_field(model: TypeModel, type: TypeRef, name: str) -> Lookup<(usize, TypeRef)> {
+    let members = query_model(model);
+    match shape(members, type) {
+        .Record(_, _, count) => {
+            if model.inputs.active() => model.inputs.read(.Type(type, .NamedField(name)), .Observe);
+            for index in 0..count {
+                if field_name(members, type, index) == name =>
+                    return .Found((index, field_type(members, type, index)));
+            }
+        },
+        _ => {},
+    }
+    return .Missing;
+}
+
+private const fn extent_at(
+    model: TypeModel,
+    source: ExtentSource,
+    environment: StaticEnvironment,
+    expansion: [ExpansionStep]
+) -> ExtentKnowledge {
+    match read_root(
+        model.roots,
+        model.values,
+        {
+            environment: environment,
+            site: .Expression({
+                source: source.module,
+                initializer: source.expression,
+                annotation: .Inferred
+            }),
+            expansion: Vector<ExpansionStep>::from_slice(expansion),
+        },
+        .TypeDependency,
+        .Observe
+    ) {
+        .Found(root) => {
+            match read_value(model.values, root, .TypeDependency, .Observe) {
+                .Found(value) => { match read_extent(model.types, model.values.objects, value) {
+                        .Value(count) => return .Known(count),
+                        _ => {},
+                    } },
+                .Missing => {},
+            }
+        },
+        .Missing => {},
+    }
+    return .Pending;
+}
+
+const fn extent_value(model: TypeModel, extent: ArrayExtent) -> ExtentKnowledge {
+    match extent {
+        .Known(count) => return .Known(count),
+        .Source(source) => {
+            let current = extent_at(model, source, model.environment, model.expansion);
+            match current {
+                .Known(_) => return current,
+                .Pending => {}
+            }
+            let same_scope = match model.environment {
+                .Module => model.expansion.is_empty(),
+                _ => false,
+            };
+            if !same_scope && declared_extent(model.forms, source) {
+                match extent_at(model, source, .Module, []) {
+                    .Known(count) => return .Known(count),
+                    .Pending => {},
+                }
+            }
+            let reader: ptr<&ExtentReader> = if model.queries == nullptr { nullptr } else { model.queries->extent_reader };
+            if reader != nullptr && model.expansion.is_empty() {
+                match reader->value_at(source) {
+                    .Found(count) => return .Known(count),
+                    .Missing => {},
+                }
+            }
+        },
+    }
+    return .Pending;
+}
+
+// Classification consumes the supplied type value, not nominal layout. A
+// record's fields cannot change whether that value is an integer or C++ type.
+private const fn builtin_kind(model: TypeModel, type: TypeRef) -> Lookup<BuiltinType> =>
+    match type {
+        .Concrete(id) => match model.types[id.index].kind {
+            .Builtin(kind) => .Found(kind),
+            _ => .Missing,
+        },
+        .Bound(_) => .Missing,
+    };
+
+const fn is_builtin(model: TypeModel, type: TypeRef, builtin: BuiltinType) -> bool =>
+    match builtin_kind(model, type) {
+        .Found(value) => value == builtin,
+        .Missing => false,
+    };
+
+const fn simd_type_layout(model: TypeModel, type: TypeRef) -> SimdLayoutResult =>
+    match builtin_kind(model, type) {
+        .Found(kind) => simd_layout(kind),
+        .Missing => .Absent,
+    };
+
+const fn integer(model: TypeModel, type: TypeRef) -> bool =>
+    match builtin_kind(model, type) {
+        .Found(value) => integer_info(value).width != 0,
+        .Missing => false,
+    };
+
+const fn floating(model: TypeModel, type: TypeRef) -> bool =>
+    is_builtin(model, type, .F32) || is_builtin(model, type, .F64);
+
+const fn numeric(model: TypeModel, type: TypeRef) -> bool =>
+    integer(model, type) || floating(model, type);
+
+const fn is_cpp(model: TypeModel, type: TypeRef) -> bool =>
+    match type {
+        .Concrete(id) => match model.types[id.index].kind {
+            .CppNamed(_) | .CppQuery(_) => true,
+            _ => false,
+        },
+        .Bound(id) => match model.forms.nodes[id.index].kind {
+            .Cpp(_) | .CppQuery(_) => true,
+            _ => false,
+        },
+    };
+
+const fn is_c_string(model: TypeModel, type: TypeRef) -> bool =>
+    match type {
+        .Concrete(id) => c_string_type(model.types[id.index].kind),
+        .Bound(id) => match model.forms.nodes[id.index].kind {
+            .Cpp(name) => is_c_string_name(name),
+            _ => false,
+        },
+    };
+
+const fn cpp_type_name(model: TypeModel, type: TypeRef) -> CppName<TypeRef> =>
+    match type {
+        .Bound(id) => match model.forms.nodes[id.index].kind {
+            .Cpp(name) => name,
+            _ => {
+                assert(false, "a named C++ type retains its selected name");
+            },
+        },
+        .Concrete(id) => match model.types[id.index].kind {
+            .CppNamed(name) => {
+                var result = CppName<TypeRef> {
+                    scope: name.scope,
+                    parts: []
+                };
+                for part in name.parts {
+                    var arguments: Vector<TypeRef> = [];
+                    for argument in part.arguments {
+                        arguments.push(.Concrete(argument));
+                    }
+                    result.parts.push({
+                        name: part.name,
+                        arguments: &&arguments,
+                    });
+                }
+                result
+            },
+            _ => {
+                assert(false, "a named C++ type retains its selected name");
+            },
+        },
+    };
+
+const fn source_cpp_operands(
+    kind: CheckedExpressionKind,
+    model: TypeModel,
+    type: TypeRef
+) -> CppOperandSource<TypeRef> {
+    match kind {
+        .Cpp(_) => {},
+        _ => return .Absent
+    }
+    return match type {
+        .Bound(id) => match model.forms.nodes[id.index].kind {
+            .CppQuery(query) => .Query(cpp_projection(query.operation), query.operands),
+            _ => {
+                assert(false, "a delegated operation has a bound query type");
+            },
+        },
+        .Concrete(_) => {
+            assert(false, "source delegated operations retain bound query types");
+        },
+    };
+}
+
+const fn cpp_factory(model: TypeModel, type: TypeRef) -> bool =>
+    match type {
+        .Concrete(id) => match model.types[id.index].kind {
+            .CppQuery(query) => factory_operation(query.operation),
+            _ => false,
+        },
+        .Bound(id) => match model.forms.nodes[id.index].kind {
+            .CppQuery(query) => factory_operation(query.operation),
+            _ => false,
+        },
+    };
+
+private const fn bound_operation_failures(model: TypeModel, id: BoundTypeID) -> FailureRef =>
+    match model.forms.nodes[id.index].kind {
+        .Apply(application) => {
+            match model.declarations[application.definition.index].kind {
+                .Operation => {},
+                _ => assert(false, "completion failure selection requires an Operation"),
+            }
+            if application.arguments.length() == 1 {
+                empty_failures()
+            } else {
+                match application.arguments[1] {
+                    .Failures(reference) => reference,
+                    _ => {
+                        assert(false, "an Operation failure argument retains its domain");
+                    },
+                }
+            }
+        },
+        _ => {
+            assert(false, "completion failure selection requires an Operation");
+        },
+    };
+
+private const fn operation_terms(
+    model: TypeModel,
+    type: TypeRef,
+    demand: FailureDemand
+) -> Vector<FailureTerm> =>
+    match type {
+        .Concrete(id) => match model.types[id.index].kind {
+            .Operation(_, failures) => {
+                var terms: Vector<FailureTerm> = [];
+                for failure in failures {
+                    terms.push({
+                        atom: .Type(.Concrete(failure)),
+                        ...
+                    });
+                }
+                &&terms
+            },
+            _ => {
+                assert(false, "completion failure selection requires an Operation");
+            },
+        },
+        .Bound(id) => read_terms(
+            model.forms,
+            model.callables,
+            [bound_operation_failures(model, id)],
+            demand,
+            model.inputs
+        ),
+    };
+
+// Flow consumers read terms without interning a recipe for temporary paths.
+const fn operation_failure_terms(model: TypeModel, type: TypeRef) -> Vector<FailureTerm> =>
+    operation_terms(model, type, .Current);
+
+const fn operation_failures(
+    model: TypeModel,
+    type: TypeRef
+) -> FailureRef throw ConstructionRequest =>
+    match type {
+        .Concrete(_) => require_failures(
+            model.forms,
+            { terms: operation_failure_terms(model, type) }
+        )?,
+        .Bound(id) => bound_operation_failures(model, id),
+    };
+
+private const fn nominal_application(model: TypeModel, type: TypeRef) -> BoundTypeID {
+    match type {
+        .Bound(id) => return id,
+        .Concrete(id) => {
+            let instance = nominal_instance(model.forms, id);
+            if instance != nullptr => return instance->application;
+            assert(false, "a concrete source nominal has an application identity");
+        },
+    }
+}
+
+const fn nominal_arguments(model: TypeModel, type: TypeRef) -> [ArgumentRef] =>
+    application_arguments(model.forms, nominal_application(model, type));
+
+private const fn same_arguments(
+    model: TypeModel,
+    left: [ArgumentRef],
+    right: [ArgumentRef]
+) -> Proof {
+    if left.length() != right.length() => return .No;
+    var result = Proof::Yes;
+    for index in 0..left.length() {
+        let current = match left[index] {
+            .Type(type) => match right[index] {
+                .Type(other) => prove_same_type(model, type, other),
+                _ => Proof::No,
+            },
+            .Failures(reference) => match right[index] {
+                .Failures(other) => compare_failures(model, reference, other),
+                _ => Proof::No,
+            },
+        };
+        result = proof_and(result, current);
+        if result == .No => return result;
+    }
+    return result;
+}
+
+private const fn same_extent(model: TypeModel, left: ArrayExtent, right: ArrayExtent) -> Proof {
+    let same_source = match left {
+        .Source(source) => match right {
+            .Source(other) =>
+                source.module == other.module && source.expression.index == other.expression.index,
+            _ => false,
+        },
+        _ => false,
+    };
+    if same_source => return .Yes;
+    return match extent_value(model, left) {
+        .Known(first) => match extent_value(model, right) {
+            .Known(second) => if first == second { .Yes } else { .No },
+            .Pending => .Pending,
+        },
+        .Pending => .Pending,
+    };
+}
+
+// Structural recipe identity is a sufficient proof. Distinct recipes additionally
+// compare their semantic shape and completed extent/failure evidence.
+private const fn same_callable_inputs<F>(
+    model: TypeModel,
+    first: CallableShape<TypeRef, F>,
+    second: CallableShape<TypeRef, F>
+) -> Proof {
+    if first.parameters.length() != second.parameters.length() => return .No;
+    var result = prove_same_type(model, first.result, second.result);
+    for index in 0..first.parameters.length() {
+        let parameter = first.parameters[index];
+        let other = second.parameters[index];
+        if parameter.stage != other.stage || parameter.access != other.access => return .No;
+        result = proof_and(result, prove_same_type(model, parameter.value_type, other.value_type));
+        if result == .No => return .No;
+    }
+    return result;
+}
+
+private const fn same_callable_shape(model: TypeModel, left: TypeRef, right: TypeRef) -> Proof =>
+    match (callable_view(model, left), callable_view(model, right)) {
+        (.Found(first), .Found(second)) => proof_and(
+            same_callable_inputs(model, first, second),
+            compare_failure_terms(model, first.failures, second.failures)
+        ),
+        _ => .No,
+    };
+
+enum CallableAdaptation {
+    Incompatible,
+    Exact,
+    Widening,
+    Pending,
+}
+
+private const fn callable_contract_adaptation(
+    model: TypeModel,
+    source: CallableShape<TypeRef, FailureRef>,
+    target: CallableShape<TypeRef, FailureRef>
+) -> CallableAdaptation {
+    let types = same_callable_inputs(model, source, target);
+    if types == .No => return .Incompatible;
+    let failures = subset_failures(model, [source.failures], [target.failures]);
+    match proof_and(types, failures) {
+        .No => return .Incompatible,
+        .Pending => return .Pending,
+        .Yes => {},
+    }
+    return match subset_failures(model, [target.failures], [source.failures]) {
+        .Yes => .Exact,
+        .No => .Widening,
+        .Pending => .Pending,
+    };
+}
+
+const fn callable_adaptation(
+    model: TypeModel,
+    source: TypeRef,
+    target: TypeRef
+) -> CallableAdaptation throw ConstructionRequest =>
+    match (shape(model, source), shape(model, target)) {
+        (.Array(first, source_extent), .Array(second, target_extent)) =>
+            match same_extent(model, source_extent, target_extent) {
+                .No => .Incompatible,
+                .Yes => callable_adaptation(model, first, second)?,
+                .Pending => match callable_adaptation(model, first, second)? {
+                    .Incompatible => .Incompatible,
+                    _ => .Pending,
+                },
+            },
+        (.Callable, .Callable) => match (
+            callable_shape(model, source)?,
+            callable_shape(model, target)?
+        ) {
+            (.Found(first), .Found(second)) => callable_contract_adaptation(model, first, second),
+            _ => .Incompatible,
+        },
+        _ => .Incompatible,
+    };
+
+const fn prove_same_type(model: TypeModel, left: TypeRef, right: TypeRef) -> Proof =>
+    compare_types(model, false, left, right);
+
+// Substitution may change a parameter, but cannot change an enclosing
+// constructor. Only a definite mismatch rules out a branch before binding.
+const fn may_match_type(model: TypeModel, left: TypeRef, right: TypeRef) -> bool =>
+    compare_types(model, true, left, right) != .No;
+
+private const fn compare_types(
+    model: TypeModel,
+    open: bool,
+    left: TypeRef,
+    right: TypeRef
+) -> Proof {
+    if same_ref(left, right) => return .Yes;
+    let closed: Proof = match (left, right) {
+        (.Concrete(first), .Concrete(second)) => if first.index == second.index {
+            .Yes
+        } else {
+            .No
+        },
+        _ => .Pending,
+    };
+    if closed != .Pending => return closed;
+    let first = shape(model, left);
+    let second = shape(model, right);
+    if open {
+        match (first, second) {
+            (.Parameter(_), _) | (_, .Parameter(_)) => return .Pending,
+            (.Record(a, _, _), .Record(b, _, _)) | (.Enum(a), .Enum(b)) if a.index == b.index =>
+                return .Pending,
+            (.Operation(_), .Operation(_)) | (.Callable, .Callable) => return .Pending,
+            _ => {},
+        }
+    }
+    return match first {
+        .Builtin(kind) => match second {
+            .Builtin(other) => if kind == other { .Yes } else { .No },
+            _ => .No,
+        },
+        .Parameter(parameter) => match second {
+            .Parameter(other) => if same_parameter(parameter, other) { .Yes } else { .No },
+            _ => .No,
+        },
+        .Pointer(child, access) => match second {
+            .Pointer(other, mode) => if access == mode {
+                compare_types(model, open, child, other)
+            } else {
+                .No
+            },
+            _ => .No,
+        },
+        .Slice(child) => match second {
+            .Slice(other) => compare_types(model, open, child, other),
+            _ => .No,
+        },
+        .Vector(child) => match second {
+            .Vector(other) => compare_types(model, open, child, other),
+            _ => .No,
+        },
+        .Range(child) => match second {
+            .Range(other) => compare_types(model, open, child, other),
+            _ => .No,
+        },
+        .Array(child, extent) => match second {
+            .Array(other, count) => proof_and(
+                compare_types(model, open, child, other),
+                same_extent(model, extent, count)
+            ),
+            _ => .No,
+        },
+        .Tuple(count) => match second {
+            .Tuple(width) => {
+                var result = if count == width { Proof::Yes } else { Proof::No };
+                if result == .Yes {
+                    for index in 0..count {
+                        result = proof_and(
+                            result,
+                            compare_types(
+                                model,
+                                open,
+                                field_type(model, left, index),
+                                field_type(model, right, index)
+                            )
+                        );
+                        if result == .No => break;
+                    }
+                }
+                result
+            },
+            _ => .No,
+        },
+        .Record(owner, _, _) => match second {
+            .Record(other, _, _) => if owner.index != other.index {
+                .No
+            } else {
+                same_arguments(
+                    model,
+                    application_arguments(model.forms, nominal_application(model, left)),
+                    application_arguments(model.forms, nominal_application(model, right))
+                )
+            },
+            _ => .No,
+        },
+        .Enum(owner) => match second {
+            .Enum(other) => if owner.index != other.index {
+                .No
+            } else {
+                same_arguments(
+                    model,
+                    application_arguments(model.forms, nominal_application(model, left)),
+                    application_arguments(model.forms, nominal_application(model, right))
+                )
+            },
+            _ => .No,
+        },
+        .Operation(success) => match second {
+            .Operation(other) => {
+                let success_proof = compare_types(model, open, success, other);
+                if success_proof == .No {
+                    .No
+                } else {
+                    proof_and(
+                        success_proof,
+                        compare_failure_terms(
+                            model,
+                            operation_terms(model, left, .Closed),
+                            operation_terms(model, right, .Closed)
+                        )
+                    )
+                }
+            },
+            _ => .No,
+        },
+        .Callable => match second {
+            .Callable => same_callable_shape(model, left, right),
+            _ => .No,
+        },
+        .CppNamed | .CppQuery => match second {
+            .CppNamed | .CppQuery => .Pending,
+            _ => .No,
+        },
+    };
+}

@@ -1,0 +1,83 @@
+import runner.support using { BenchmarkError, executable, launch, launch_logged, native_driver }
+import std::compiler.installation using { ToolchainLayoutError, root }
+import std::fs using { FileError, canonical, copy_file_if_different, join }
+import std::process using operating_system;
+import std::utf using starts_with;
+
+fn run_callable(
+    project: str,
+    host: str,
+    output: str,
+    args: [String]
+) throw FileError + BenchmarkError {
+    let explicit = !args.is_empty() && !starts_with(args[0], "-");
+    let producer = canonical(executable(if explicit { args[0] } else { "carven" })?)?;
+    let sdk = try {
+        join(root(producer)?, "crafts")
+    } catch {
+        ToolchainLayoutError(error) => throw BenchmarkError::SDK(error),
+    };
+    let suffix = if operating_system() == .Windows { ".exe" } else { "" };
+    let build_log = join(output, "carven-build.log");
+    if launch_logged(
+        producer,
+        ["build", "--release", "bench-callable"],
+        project,
+        build_log
+    )? != 0 =>
+        throw BenchmarkError::Failed(f"cannot build bench-callable; see {build_log}.stderr");
+    let binary = join(output, f"bench-callable{suffix}");
+    copy_file_if_different(join(project, f"build/release/bin/bench-callable{suffix}"), binary)?;
+
+    let cpp = join(output, f"cpp-bench{suffix}");
+    let cxx = native_driver(producer)?;
+    let cpp_log = join(output, "cpp-build.log");
+    if launch_logged(
+        cxx,
+        [
+            "-std=c++23",
+            "-O3",
+            "-DNDEBUG",
+            "-fno-lto",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-fvisibility=hidden",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            sdk,
+            "callable/cpp/main.cpp",
+            "callable/cpp/erased.cpp",
+            "-o",
+            cpp
+        ],
+        project,
+        cpp_log
+    )? != 0 =>
+        throw BenchmarkError::Failed(f"C++ build failed; see {cpp_log}.stderr");
+
+    let report = join(output, "comparison.json");
+    var command: Vector<String> = [
+        "interpret",
+        "callable/compare.cv",
+        "--",
+        f"cpp={cpp}",
+        f"carven={binary}",
+        "--output",
+        report
+    ];
+    let start = if explicit { 1usize } else { 0usize };
+    for index in start..args.length() {
+        command.push(args[index]);
+    }
+    if launch(
+        host,
+        command,
+        {
+            directory: project,
+            ...
+        }
+    )? != 0 =>
+        throw BenchmarkError::Failed("callable comparison failed");
+}

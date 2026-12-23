@@ -1,0 +1,263 @@
+import .model using { Compilation, ModuleError, ParsedModule, module_error }
+import .path using imported_module_name;
+import .publication using PublishedProject;
+import frontend.parsing.tree using Import;
+import semantic.program.dependencies using { observation_dependencies, standard_dependencies }
+import semantic.program.model using { AnalysisError, EntryPolicy }
+import semantic.program.standard using provided_import;
+import source.text using { SourceSnapshot, Span }
+import std::collections using HashMap;
+
+enum RequestOrigin {
+    Entry,
+    Dependency(usize, Span),
+}
+
+struct ModuleRequest {
+    name: String,
+    source_required: bool,
+    origin: RequestOrigin,
+}
+
+enum DiscoveryStep {
+    Load(ModuleRequest),
+    Complete,
+}
+
+private struct SourceRequirement {
+    name: String,
+    span: Span,
+    source_required: bool,
+}
+
+private const fn import_requirement(name: str, imported: Import) -> SourceRequirement {
+    let target = imported_module_name(name, imported.reference);
+    let source_required = !provided_import(target, imported);
+    return {
+        name: &&target,
+        span: imported.span,
+        source_required: source_required,
+    };
+}
+
+// A supplied declaration can later need a real source. Keep its row during that upgrade.
+private struct ModuleSlot {
+    source_required: bool,
+    loaded: bool,
+    index: usize,
+}
+
+// The host supplies one immutable file result per request. Discovery owns the
+// selection and its dependency edges; it performs no filesystem operations.
+class Discovery {
+    output: Compilation,
+    entries: EntryPolicy,
+    modules: HashMap<String, ModuleSlot>,
+    edges: HashMap<(usize, String, u32, u32), usize>,
+    pending: Vector<ModuleRequest>,
+    cursor: usize,
+
+    const fn new(entry: String) -> Discovery =>
+        Discovery::with_entries(entry, .CommandLine);
+
+    const fn with_entries(entry: String, entries: EntryPolicy) -> Discovery {
+        var result = Discovery {
+            output: {
+                entry: entry,
+                ...
+            },
+            entries: entries,
+            modules: HashMap<String, ModuleSlot>::new(),
+            edges: HashMap<(usize, String, u32, u32), usize>::new(),
+            ...
+        };
+        result.request(entry, true, .Entry);
+        return result;
+    }
+
+    private const fn loaded_index(self, name: String) -> ptr<usize> {
+        let slot = self.modules.find(name);
+        if slot == nullptr || !slot->loaded => return nullptr;
+        return addressof(slot->index);
+    }
+
+    const fn loaded_module(self, name: String) -> ptr<ParsedModule> {
+        let index = self.loaded_index(name);
+        if index == nullptr => return nullptr;
+        return addressof(self.output.modules[*index]);
+    }
+
+    const fn include_root(&self, name: String) {
+        self.request(name, true, .Entry);
+    }
+
+    private const fn request(&self, name: String, source_required: bool, origin: RequestOrigin) {
+        let prior = self.modules.find_mut(name);
+        if prior != nullptr {
+            if prior->source_required || !source_required => return;
+            prior->source_required = true;
+        } else {
+            let key = name;
+            let slot = ModuleSlot {
+                source_required: source_required,
+                ...
+            };
+            self.modules.insert(&&key, &&slot);
+        }
+        self.pending.push({
+            name: name,
+            source_required: source_required,
+            origin: origin,
+        });
+    }
+
+    private const fn dependency(&self, module: usize, required: SourceRequirement) {
+        let site = (module, required.name, required.span.start, required.span.end);
+        let found = self.edges.find(site);
+        if found == nullptr {
+            let index = self.output.dependencies.length();
+            self.edges.insert(&&site, &&index);
+            self.output.dependencies.push({
+                importer: self.output.modules[module].name,
+                imported: required.name,
+                span: required.span,
+                source_required: required.source_required,
+            });
+        } else if required.source_required {
+            self.output.dependencies[*found].source_required = true;
+        }
+        self.request(required.name, required.source_required, .Dependency(module, required.span));
+    }
+
+    private const fn next_complete(
+        &self,
+        const recovering: bool
+    ) -> DiscoveryStep throw ModuleError {
+        if self.cursor == self.pending.length() {
+            let dependencies = try {
+                const if recovering {
+                    observation_dependencies(self.output.modules)?
+                } else {
+                    standard_dependencies(self.output.modules, self.entries)?
+                }
+            } catch {
+                AnalysisError(error) => throw module_error(
+                    self.output.modules[error.module].source,
+                    error.error
+                ),
+            };
+            for dependency in dependencies {
+                let module = self.loaded_index(dependency.importer);
+                assert(module != nullptr, "a source dependency refers to one supplied importer");
+                self.dependency(
+                    *module,
+                    {
+                        name: dependency.imported,
+                        span: dependency.span,
+                        source_required: dependency.source_required,
+                    }
+                );
+            }
+            if self.cursor == self.pending.length() => return .Complete;
+        }
+        return self.next_import();
+    }
+
+    const fn next(&self) -> DiscoveryStep throw ModuleError => self.next_complete(false)?;
+
+    const fn next_observation(&self) -> DiscoveryStep throw ModuleError =>
+        self.next_complete(true)?;
+
+    // Source preparation can consume explicit imports before requesting semantic
+    // dependencies. Full compilation continues through next().
+    const fn next_import(&self) -> DiscoveryStep {
+        if self.cursor == self.pending.length() => return .Complete;
+        let request = self.pending[self.cursor];
+        self.cursor += 1;
+        return .Load(&&request);
+    }
+
+    const fn attach(self, request: ModuleRequest, error: ModuleError) -> ModuleError =>
+        match request.origin {
+            .Entry => error,
+            .Dependency(module, span) => module_error(
+                self.output.modules[module].source,
+                {
+                    span: span,
+                    message: error.message,
+                    help: error.help,
+                    code: error.code,
+                    ...
+                }
+            ),
+        };
+
+    private const fn publish_module(&self, &&module: ParsedModule) -> usize {
+        let slot = self.modules.find_mut(module.name);
+        assert(slot != nullptr, "a supplied module was requested");
+        if slot->loaded {
+            self.output.modules[slot->index] = &&module;
+        } else {
+            slot->index = self.output.modules.length();
+            slot->loaded = true;
+            self.output.modules.push(&&module);
+        }
+        return slot->index;
+    }
+
+    private const fn discover_imports(&self, index: usize) {
+        let name = self.output.modules[index].name;
+        let import_count = self.output.modules[index].syntax.imports.length();
+        for import_index in 0..import_count {
+            let imported = import_requirement(
+                name,
+                self.output.modules[index].syntax.imports[import_index]
+            );
+            self.dependency(index, imported);
+        }
+    }
+
+    const fn supply(&self, &&module: ParsedModule) {
+        let index = self.publish_module(&&module);
+        self.discover_imports(index);
+    }
+
+    // Name completion only needs declarations from directly imported modules.
+    const fn supply_scope(&self, &&module: ParsedModule) {
+        let index = self.publish_module(&&module);
+        if self.output.modules[index].name == self.output.entry => self.discover_imports(index);
+    }
+
+    const fn finish(&&self) -> Compilation => self.publish().take();
+
+    // Recovery can supply only part of the declared source set.
+    const fn finish_observation(&&self) -> Compilation => self.publish_roots(true).take();
+
+    const fn publish(&&self) -> PublishedProject => self.publish_roots(false);
+
+    private const fn publish_roots(&&self, const recovering: bool) -> PublishedProject {
+        var completed = &&self;
+        for request in completed.pending {
+            match request.origin {
+                .Entry => {
+                    let index = completed.loaded_index(request.name);
+                    const if recovering {
+                        if index == nullptr => continue;
+                    } else {
+                        assert(index != nullptr, "a requested root was loaded");
+                    }
+
+                    completed.output.modules[*index].explicit_root = true;
+                    completed.output.modules[*index].test_owned = true;
+                },
+                .Dependency(_, _) => {},
+            }
+        }
+        return PublishedProject::publish((&&completed).output);
+    }
+}
+
+const fn provided_source(name: str) -> SourceSnapshot => {
+    path: f"<{name}>",
+    bytes: [],
+};

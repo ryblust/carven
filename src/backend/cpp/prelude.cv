@@ -1,0 +1,51 @@
+const system_headers: [String] = [
+    "bit",
+    "cmath",
+    "cstddef",
+    "cstdint",
+    "cstdio",
+    "cstdlib",
+    "memory",
+    "optional",
+    "string_view",
+    "tuple",
+    "type_traits",
+    "utility",
+    "variant",
+];
+
+const support = r"""
+    constexpr ::std::string_view cv_text(::std::string_view text) { return text; }
+    constexpr ::std::string_view cv_text(const ::carven::runtime::String& text) { return text.as_str(); }
+    inline void cv_show(::std::FILE* stream, bool value) { ::carven::runtime::detail::print_bytes(stream, value ? "true" : "false"); }
+    inline void cv_show(::std::FILE* stream, ::carven::runtime::Void) { ::carven::runtime::detail::print_bytes(stream, "()"); }
+    inline void cv_show(::std::FILE* stream, ::std::string_view value) { ::carven::runtime::detail::print_bytes(stream, value); }
+    inline void cv_show(::std::FILE* stream, const char* value) { ::carven::runtime::detail::print_bytes(stream, value); }
+    inline void cv_show(::std::FILE* stream, const ::carven::runtime::String& value) { (::carven::generated::cv_show)(stream, value.as_str()); }
+    inline void cv_show(::std::FILE* stream, float value) {
+        ::carven::runtime::detail::write_shortest_real(value, [stream](::std::string_view text) {
+            ::carven::runtime::detail::print_bytes(stream, text);
+        });
+    }
+    inline void cv_show(::std::FILE* stream, double value) {
+        ::carven::runtime::detail::print_real(stream, value);
+    }
+    inline void cv_show(::std::FILE* stream, char32_t value) {
+        const auto encoded = ::carven::runtime::encode_valid_utf8(value);
+        ::carven::runtime::detail::print_bytes(stream, ::std::string_view(encoded.bytes.data(), encoded.width));
+    }
+    template<class T> requires (::std::is_integral_v<T> && !::std::is_same_v<T, bool>)
+    inline void cv_show(::std::FILE* stream, T value) {
+        char bytes[32];
+        const auto size = [&]() {
+            if constexpr (::std::is_signed_v<T>) return ::std::snprintf(bytes, sizeof(bytes), "%lld", static_cast<long long>(value));
+            else return ::std::snprintf(bytes, sizeof(bytes), "%llu", static_cast<unsigned long long>(value));
+        }();
+        if (size > 0 && static_cast<::std::size_t>(size) < sizeof(bytes)) {
+            ::carven::runtime::detail::print_bytes(stream, ::std::string_view(bytes, static_cast<::std::size_t>(size)));
+        }
+    }
+    template<class T> requires ::std::is_enum_v<T>
+    inline void cv_show(::std::FILE* stream, T value) { (::carven::generated::cv_show)(stream, static_cast<::std::underlying_type_t<T>>(value)); }
+    """;
+

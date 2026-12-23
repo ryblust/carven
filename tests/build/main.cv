@@ -1,0 +1,752 @@
+import .authored_objects using { AuthoredFailure, verify_authored_objects }
+import .commands using { VerificationError, command_failure, expect, invoke, query, target }
+import .registration using { verify_registration, verify_coverage, verify_library }
+import .test_extension using { ExtensionFailure, verify_test_extension }
+import tests.support.native using { ProcessFailure, invoke_with, test_workspace }
+import tests.support.product using { ProductError, product_shape, read_product }
+import std::fs using {
+    FileError,
+    canonical,
+    copy_file_if_different,
+    create_directories,
+    files,
+    join,
+    parent,
+    read_text,
+    remove,
+    resolve,
+    signature,
+    status,
+    write_text
+}
+import std::json using { JSONValue, JSONValueError }
+import std::process using { ProcessError, RunOptions, image_identity }
+import std::testing using { CaseReportError, run_cases }
+import std::utf using { contains, starts_with }
+
+private fn verify_timing_route(
+    compiler: str,
+    directory: str,
+    linked: bool
+) throw FileError + VerificationError {
+    let route = if linked { "linked" } else { "interpreted" };
+    let work = join(directory, route);
+    create_directories(work)?;
+    let script = r"""
+        import std::build using { BuildError, BuildPlan, project }
+
+        const plan: BuildPlan = {
+            targets: [
+                { name: "default-app", sources: ["default_app.cv"], ... },
+                {
+                    name: "app",
+                    sources: ["main.cv"],
+                    disabled: true,
+                    ...
+                },
+            ],
+            ...
+        };
+        """;
+    let dispatch = if linked { "project(plan)?;\n" } else { r"""
+            fn launch(value: BuildPlan) throw BuildError => project(value)?;
+            launch(plan)?;
+            """ };
+    write_text(join(work, "build.cv"), f"{script}\n{dispatch}")?;
+    write_text(join(work, "default_app.cv"), "fn main(\n")?;
+    let source = join(work, "main.cv");
+    write_text(
+        source,
+        r"""
+        fn main(args) {
+            println("selected app");
+            for argument in args { println(f"[{argument}]"); }
+        }
+
+        test "Build: an explicit selection runs a disabled suite" { println("selected test"); }
+        """
+    )?;
+
+    let report = join(directory, f"timings-{route}.log");
+    expect(
+        invoke(compiler, work, ["build", "--timings", "--release", "app"], report)? == 0,
+        f"timed {route} build failed"
+    )?;
+    expect(
+        status(join(work, "build/release/bin/app"))? == .File,
+        f"{route} build ignored the requested target or profile"
+    )?;
+    expect(read_text(report)?.is_empty(), "timed build wrote to stdout")?;
+    let log = read_text(f"{report}.error")?;
+    for stage in [
+        "carven: build finished in ",
+        "Load build script",
+        "Evaluate build script",
+        "Resolve build plan",
+        "Prepare Carven product",
+        "Compile C++",
+        "Link executable"
+    ] {
+        expect(contains(log, stage), f"timed {route} build omitted '{stage}'")?;
+    }
+    let manifest = join(work, "build/release/generated/app/manifest.json");
+    let inventory = read_text(manifest)?;
+    expect(
+        invoke(compiler, work, ["build", "app", "--release", "--timings"], report)? == 0,
+        f"warm timed {route} build failed"
+    )?;
+    expect(read_text(manifest)? == inventory, "timings changed the product manifest")?;
+    expect(read_text(report)?.is_empty(), "warm timed build wrote to stdout")?;
+    let warm = read_text(f"{report}.error")?;
+    expect(contains(warm, "Prepare Carven product"), "warm build omitted the producer check")?;
+    let executable = join(work, "build/release/bin/app");
+    let prior = signature(executable)?;
+    expect(invoke(compiler, work, ["build", "--release", "app"], report)? == 0, "build failed")?;
+    let plain = read_text(f"{report}.error")?;
+    let action = if signature(executable)? == prior { "Up to date" } else { "Built" };
+    expect(
+        read_text(report)?.is_empty()
+        && contains(plain, f"{action} build/release/bin/app")
+        && contains(plain, "carven: build finished in ")
+        && !contains(plain, "% of total"),
+        f"{route} build must report the artifact and overall duration on stderr"
+    )?;
+    if linked {
+        write_text(
+            join(work, "timed_script.cv"),
+            r"""
+            import std::build using project;
+            project({
+                profile: .Release,
+                targets: [{ name: "app", sources: ["main.cv"], ... }],
+                ...
+            })?;
+            """
+        )?;
+        expect(
+            invoke(compiler, work, ["interpret", "--timings", "timed_script.cv"], report)? == 0,
+            "timed interpretation of an ordinary build script failed"
+        )?;
+        let script_log = read_text(f"{report}.error")?;
+        expect(
+            contains(script_log, "\n  Execution ")
+            && contains(script_log, "\n    Resolve build plan ")
+            && contains(script_log, "\n    Prepare Carven product "),
+            "build stages did not retain their interpreted execution parent"
+        )?;
+    }
+    expect(
+        invoke(
+            compiler,
+            work,
+            ["run", "--release", "app", "--", "", "--timings", "--debug"],
+            report
+        )? == 0,
+        f"{route} run could not run the requested target"
+    )?;
+    expect(
+        read_text(report)? == "selected app\n[]\n[--timings]\n[--debug]\n",
+        f"{route} run changed the application arguments or stdout"
+    )?;
+    expect(
+        status(join(work, "build/debug"))? == .Missing,
+        f"{route} run ignored the requested profile"
+    )?;
+    expect(read_text(manifest)? == inventory, "switching timing modes changed the manifest")?;
+    expect(
+        !contains(read_text(f"{report}.error")?, "% of total"),
+        "an untimed run emitted a timing report"
+    )?;
+    expect(
+        invoke(
+            compiler,
+            work,
+            ["run", "--release", "app", "--timings", "--", "", "--timings", "--debug"],
+            report
+        )? == 0,
+        f"timed {route} run failed"
+    )?;
+    let run_log = read_text(f"{report}.error")?;
+    expect(
+        read_text(report)? == "selected app\n[]\n[--timings]\n[--debug]\n"
+        && contains(run_log, "carven: run finished in ")
+        && contains(run_log, "Run executable"),
+        f"timed {route} run changed program arguments or omitted execution"
+    )?;
+    let tested = join(directory, f"tests-{route}.log");
+    expect(
+        invoke(compiler, work, ["test", "--timings", "--release", "app"], tested)? == 0,
+        f"{route} could not test the requested target"
+    )?;
+    expect(
+        contains(read_text(tested)?, "selected test\n")
+        && status(join(work, "build/release/bin/app.test"))? == .File
+        && status(join(work, "build/debug"))? == .Missing,
+        f"{route} test ignored the requested target or profile"
+    )?;
+    let test_log = read_text(f"{tested}.error")?;
+    expect(
+        contains(test_log, "carven: test finished in ")
+        && contains(test_log, "Wait for tests (no C++ jobs)")
+        && contains(test_log, "Test app  passed"),
+        f"timed {route} test omitted execution"
+    )?;
+
+    write_text(source, "fn main(\n")?;
+    expect(
+        invoke(compiler, work, ["build", "app", "--timings", "--release"], report)? != 0,
+        f"timed {route} build with a syntax error succeeded"
+    )?;
+    let failed = read_text(f"{report}.error")?;
+    expect(contains(failed, "carven: build failed in "), "failed build omitted timings")?;
+    expect(contains(failed, "Prepare Carven product"), "failed build omitted work attempted")?;
+    expect(!contains(failed, "Compile C++"), "failed build reported unattempted C++ work")?;
+    expect(!contains(failed, "Link executable"), "failed build reported unattempted link work")?;
+}
+
+private fn verify_timing_failures(
+    compiler: str,
+    directory: str
+) throw FileError + VerificationError {
+    let missing = join(directory, "missing-script");
+    create_directories(missing)?;
+    let report = join(directory, "timings-missing.log");
+    expect(
+        invoke(compiler, missing, ["build", "--timings"], report)? != 0,
+        "missing script succeeded"
+    )?;
+    let failed = read_text(f"{report}.error")?;
+    expect(contains(failed, "carven: build failed in "), "missing script omitted timings")?;
+    expect(contains(failed, "Load build script"), "script loading was omitted")?;
+    expect(!contains(failed, "Evaluate build script"), "missing script reported evaluation")?;
+    expect(
+        invoke(compiler, missing, ["build", "--timings", "--timings"], report)? != 0,
+        "duplicate timing flag was accepted"
+    )?;
+    let invalid = read_text(f"{report}.error")?;
+    expect(contains(invalid, "duplicate --timings"), "invalid invocation omitted its diagnostic")?;
+    expect(!contains(invalid, "Load build script"), "invalid invocation started a timing session")?;
+}
+
+private fn verify_script_arguments(
+    compiler: str,
+    directory: str
+) throw FileError + ProductError + VerificationError {
+    let work = join(directory, "script-arguments");
+    let products = join(directory, "alternate-build");
+    create_directories(work)?;
+    write_text(join(work, "build.cv"), "println(\"unexpected default script\");\n")?;
+    let fixture = "tests/fixtures/build/arguments";
+    let script = read_text(join(fixture, "alternate.cv"))?;
+    write_text(join(work, "alternate.cv"), script)?;
+    write_text(join(work, "alternate_app.cv"), read_text(join(fixture, "alternate_app.cv"))?)?;
+
+    let selected = join(directory, "query.log");
+    expect(
+        invoke(compiler, work, ["query", "alternate.cv", "--sources", "--debug"], selected)? == 0,
+        "query could not select an alternate script"
+    )?;
+    try {
+        let response = read_product(selected)?;
+        let description = response.get("project")?;
+        expect(description.get_str("profile")? == "Debug", "query lost the explicit profile")?;
+        let selected_target = target(description, "alternate")?;
+        expect(
+            selected_target.get_str("kind")? == "executable",
+            "query lost the alternate target"
+        )?;
+        let script_path = canonical(join(work, "alternate.cv"))?;
+        let app_path = canonical(join(work, "alternate_app.cv"))?;
+        var has_script = false;
+        var has_app = false;
+        for source in response.elements_at("sources")? {
+            let path = source.as_str()?;
+            if path == script_path => has_script = true;
+            if path == app_path => has_app = true;
+        }
+        expect(
+            has_script && has_app,
+            "query --sources did not find the selected script and target"
+        )?;
+    } catch {
+        JSONValueError(error) => throw product_shape(selected, error),
+    }
+    expect(
+        read_text(f"{selected}.error")? == "script arguments: 0\n",
+        "query passed the driver arguments to the script main"
+    )?;
+    expect(status(products)? == .Missing, "query built the alternate target")?;
+
+    let interpreted = join(directory, "interpret.log");
+    let run_arguments: Vector<String> = ["run", "on-demand", "--debug", "--", "", "--release"];
+    var interpret_arguments: Vector<String> = ["interpret", "alternate.cv", "--"];
+    interpret_arguments.append(run_arguments);
+    expect(
+        invoke(compiler, work, interpret_arguments, interpreted)? == 0,
+        "interpreting an independent build script failed"
+    )?;
+    expect(
+        contains(
+            read_text(f"{interpreted}.error")?,
+            "script arguments: 6\n[run]\n[on-demand]\n[--debug]\n[--]\n[]\n[--release]\n"
+        ),
+        "interpret changed the arguments supplied to the script main"
+    )?;
+    expect(
+        read_text(interpreted)?.is_empty()
+        && status(join(products, "release/bin/alternate"))? == .File
+        && status(join(products, "debug"))? == .Missing,
+        "the independent interpreted script treated its main arguments as project options"
+    )?;
+
+    for name in ["project_arguments.cv", "entry_arguments.cv"] {
+        copy_file_if_different(join("tests/fixtures/execution", name), join(work, name))?;
+    }
+    let rejected = join(directory, "missing-host.log");
+    expect(
+        invoke(compiler, work, ["compile", "project_arguments.cv"], rejected)? != 0
+        && contains(read_text(f"{rejected}.error")?, "requires a build host"),
+        "native build action was accepted without a host"
+    )?;
+    let forwarded = join(directory, "forwarded.log");
+    let output = join(work, "script-build");
+    expect(
+        invoke(
+            compiler,
+            work,
+            ["interpret", "project_arguments.cv", "--", "", "--release", output],
+            forwarded
+        )? == 0,
+        "the build host could not run the selected target"
+    )?;
+    expect(
+        read_text(forwarded)? == f"3\n[]\n[--release]\n[{output}]\n"
+        && status(join(output, "debug/bin/on-demand"))? == .File
+        && status(join(output, "release"))? == .Missing,
+        "the build host lost the target, profile, or program arguments"
+    )?;
+
+    write_text(join(work, "build.cv"), script)?;
+    let project_run = join(directory, "project-run.log");
+    expect(
+        invoke(compiler, work, run_arguments, project_run)? == 0,
+        "project run with an explicit script main failed"
+    )?;
+    expect(
+        contains(read_text(f"{project_run}.error")?, "script arguments: 0\n")
+        && read_text(project_run)? == "alternate app\n[]\n[--release]\n"
+        && status(join(products, "release/bin/on-demand"))? == .Missing,
+        "project run changed script arguments, program arguments, or profile"
+    )?;
+}
+
+private const fn lists_path(value: JSONValue, group: str, path: str) -> bool throw JSONValueError {
+    for input in value.elements_at(group)? {
+        if input.as_str()? == path => return true;
+    }
+    return false;
+}
+
+private fn verify_query_capabilities(
+    compiler: str,
+    directory: str
+) throw FileError + ProductError + VerificationError {
+    let work = join(directory, "query-capabilities");
+    create_directories(join(work, "code"))?;
+    write_text(join(work, "code/main.cv"), "private fn main() {}\n")?;
+    write_text(join(work, "target.txt"), "discovered")?;
+    let readable = r"""
+        import std::build using { BuildPlan, project, source_files }
+        import std::fs using read_text;
+
+        const plan = BuildPlan {
+            targets: [
+                {
+                    name: read_text("target.txt")?,
+                    sources: source_files({ trees: ["code"], ... })?,
+                    ...
+                },
+            ],
+            ...
+        };
+        project(plan)?;
+        """;
+    write_text(join(work, "build.cv"), readable)?;
+    let output = join(work, "query.json");
+    try {
+        let result = query(compiler, work, ["query", "--sources", "--dependencies"], output)?;
+        let project = result.get("project")?;
+        expect(
+            target(project, "discovered")?.get_str("kind")? == "executable",
+            "query must permit regular file reads and directory-based source discovery"
+        )?;
+        let inputs = result.get("dependencies")?;
+        expect(
+            inputs.get_bool("complete")?
+            && lists_path(inputs, "files", join(work, "target.txt"))?
+            && lists_path(inputs, "directories", join(work, "code"))?,
+            "query must publish the file read and the directory enumerated"
+        )?;
+        write_text(
+            join(work, "required.cv"),
+            "import std::fs using read_text;\nlet _ = read_text(\"required.toml\")?;\n"
+        )?;
+        expect(
+            invoke(compiler, work, ["query", "--dependencies", "required.cv"], output)? != 0,
+            "a required missing file must still fail the query"
+        )?;
+        let failed = read_product(output)?;
+        expect(
+            !failed.has("project")?
+            && lists_path(failed.get("dependencies")?, "missing", join(work, "required.toml"))?,
+            "a failed query must publish its missing inputs without a replacement plan"
+        )?;
+    } catch {
+        JSONValueError(error) => throw product_shape(output, error),
+    }
+
+    let denied = "native operation is not permitted in a project query";
+    let cases = [
+        (
+            "runtime_write",
+            r"""
+            import std::fs using write_text;
+            write_text("runtime-marker", "written")?;
+            """,
+            denied
+        ),
+        (
+            "const_write",
+            r"""
+            import std::fs using { FileError, write_text }
+            private const fn mutate() -> bool throw FileError {
+                write_text("const-marker", "written")?;
+                return true;
+            }
+            private const written = mutate()?;
+            println(written);
+            """,
+            denied
+        ),
+        (
+            "process",
+            r"""
+            import std::process using Process;
+            let _ = Process::spawn("/usr/bin/touch", ["process-marker"])?;
+            """,
+            denied
+        ),
+        (
+            "raw_stdout",
+            r"""
+            import std::io using write_stdout;
+            write_stdout("unframed output")?;
+            """,
+            denied
+        ),
+        (
+            "compiler_process",
+            r"""
+            import std::compiler.installation using compiler;
+            let _ = compiler()?;
+            """,
+            denied
+        ),
+        (
+            "timer",
+            r"""
+            import std::time using sleep;
+            const { await sleep(1ns)?; }
+            """,
+            "native environment effects are not permitted by this host"
+        ),
+        (
+            "input",
+            r"""
+            import std::io using stdin;
+            const { let _ = await stdin().read(1)?; }
+            """,
+            "native environment effects are not permitted by this host"
+        ),
+        (
+            "device",
+            r"""
+            import std::fs using read_text;
+            println(read_text("/dev/null")?);
+            """,
+            "cannot open '/dev/null'"
+        ),
+    ];
+    for (name, script, diagnostic) in cases {
+        let path = f"{name}.cv";
+        write_text(join(work, path), script)?;
+        let log = join(work, f"{name}.log");
+        expect(invoke(compiler, work, ["query", path], log)? != 0, f"query accepted {name}")?;
+        expect(
+            contains(read_text(f"{log}.error")?, diagnostic),
+            f"query did not report the expected capability failure for {name}"
+        )?;
+        expect(read_text(log)?.is_empty(), f"a rejected query leaked output for {name}")?;
+    }
+    for marker in ["runtime-marker", "const-marker", "process-marker"] {
+        expect(status(join(work, marker))? == .Missing, "a query caused a host side effect")?;
+    }
+    expect(
+        invoke(compiler, work, ["interpret", "runtime_write.cv"], join(work, "interpret.log"))? == 0
+        && read_text(join(work, "runtime-marker"))? == "written",
+        "direct interpretation lost its ordinary write capability"
+    )?;
+}
+
+private fn verify_case_discovery(
+    compiler: str,
+    directory: str
+) throw FileError + VerificationError {
+    // The outer test owns the input. Nested runners have their own scratch directories.
+    let work = resolve("tests/fixtures/build/discovery")?;
+    let mode = join(parent(directory), "discovery-mode");
+    write_text(mode, "named")?;
+    let success = join(directory, "case-discovery.log");
+    if invoke(compiler, work, ["test", "-j1"], success)? != 0 => throw VerificationError {
+        message: read_text(f"{success}.error")?,
+        ...
+    };
+    expect(
+        read_text(
+            success
+        )? == "nested\nlisted named\nnamed z\nnamed a space 我\nordinary\nlegacy z\nlegacy a\n",
+        "case discovery changed arguments, order or execution count"
+    )?;
+    let suites = read_text(f"{success}.error")?;
+    expect(
+        contains(suites, "Test named  passed  2 cases")
+        && contains(suites, "Test ordinary  passed")
+        && contains(suites, "Test legacy  passed  2 cases")
+        && contains(suites, "Suites  3 passed  0 failed"),
+        "case discovery must count suites separately from their named cases"
+    )?;
+    let failures = [
+        ("empty", "empty case list", "listed empty\n"),
+        ("blank", "empty case name", "listed blank\n"),
+        ("duplicate", "duplicate case 'same'", "listed duplicate\n"),
+        ("discovery-error", "failed with exit code 7", "listed discovery-error\n"),
+        (
+            "case-error",
+            "test 'named/z' failed with exit code 9",
+            "listed case-error\ncase-error z\n"
+        ),
+    ];
+    for (suite, diagnostic, output) in failures {
+        write_text(mode, suite)?;
+        let log = join(directory, f"case-discovery-{suite}.log");
+        expect(
+            invoke(compiler, work, ["test", "-j1", "named"], log)? == 1,
+            f"test '{suite}' did not return a failing status"
+        )?;
+        let details = read_text(f"{log}.error")?;
+        expect(
+            read_text(log)? == output
+            && contains(details, diagnostic)
+            && contains(details, "carven test --debug named"),
+            f"test '{suite}' lost its process output or failure diagnostic"
+        )?;
+    }
+    remove(mode)?;
+}
+
+private fn invoke_script_archive(
+    compiler: str,
+    cache: str,
+    profile: str,
+    request: RunOptions
+) throw VerificationError {
+    try {
+        invoke_with(
+            "/usr/bin/env",
+            [
+                f"XDG_CACHE_HOME={cache}",
+                "CARVEN_BUILD_SCRIPT_CACHE=1",
+                compiler,
+                "build",
+                profile,
+                "--timings"
+            ],
+            request
+        )?;
+    } catch {
+        ProcessFailure(error) => throw command_failure(error),
+    }
+}
+
+private fn verify_script_archive(
+    compiler: str,
+    directory: str
+) throw FileError + VerificationError {
+    if image_identity().is_empty() => return;
+    let work = join(directory, "script-archive");
+    let cache = join(directory, "script-cache");
+    create_directories(work)?;
+    let source = join(work, "build.cv");
+    let effects = join(work, "effects.txt");
+    let output = join(directory, "script-archive.log");
+    let diagnostics = f"{output}.error";
+    write_text(effects, "")?;
+    write_text(join(work, "app.cv"), "fn main() {}\n")?;
+    write_text(
+        source,
+        r"""
+        import std::build using project;
+        import std::fs using { read_text, write_text }
+        import std::process using arguments;
+        let before = read_text("effects.txt")?;
+        let current = arguments()?;
+        write_text("effects.txt", f"{before}x")?;
+        println(f"{before}/{current[0]}/{current[1]}");
+        project({ targets: [{ name: "app", sources: ["app.cv"], disabled: true, ... }], ... })?;
+        """
+    )?;
+    let request = RunOptions {
+        directory: work,
+        stdout: output,
+        stderr: diagnostics,
+        ...
+    };
+    invoke_script_archive(compiler, cache, "--debug", request)?;
+    expect(
+        contains(read_text(diagnostics)?, "Publish script archive"),
+        "script archive was not published"
+    )?;
+    invoke_script_archive(compiler, cache, "--release", request)?;
+    expect(
+        read_text(output)? == "x/build/--release\n"
+        && read_text(effects)? == "xx"
+        && contains(read_text(diagnostics)?, "Restore checked interfaces"),
+        "replaying the archive changed the current arguments or runtime effects"
+    )?;
+
+    let slots = files({
+        root: join(cache, "carven/build-script-v1"),
+        ...
+    })?;
+    expect(slots.length() == 1, "script archive must occupy one file")?;
+    write_text(slots[0], "truncated")?;
+    invoke_script_archive(compiler, cache, "--debug", request)?;
+    expect(
+        read_text(output)? == "xx/build/--debug\n"
+        && read_text(effects)? == "xxx"
+        && contains(read_text(diagnostics)?, "Publish script archive"),
+        "damaged archive did not recheck and execute exactly once"
+    )?;
+
+    write_text(
+        source,
+        r"""
+        import std::build using project;
+        const { println("static script output"); }
+        project({ targets: [{ name: "app", sources: ["app.cv"], disabled: true, ... }], ... })?;
+        """
+    )?;
+    for _ in 0..2 {
+        invoke_script_archive(compiler, cache, "--debug", request)?;
+        expect(
+            read_text(output)? == "static script output\n"
+            && !contains(read_text(diagnostics)?, "Publish script archive"),
+            "script with static output must execute the output each time"
+        )?;
+    }
+}
+
+private const build_cases: [String; 12] = [
+    "timings-linked",
+    "timings-interpreted",
+    "timings-invalid",
+    "script-arguments",
+    "script-archive",
+    "query-capabilities",
+    "case-discovery",
+    "registration-selection",
+    "registration-coverage",
+    "registration-library",
+    "test-extension",
+    "authored-objects",
+];
+
+private fn verify_case(
+    compiler: str,
+    directory: str,
+    name: str
+) throw FileError + ProductError + VerificationError {
+    match name {
+        "timings-linked" => verify_timing_route(compiler, directory, true)?,
+        "timings-interpreted" => verify_timing_route(compiler, directory, false)?,
+        "timings-invalid" => verify_timing_failures(compiler, directory)?,
+        "script-arguments" => verify_script_arguments(compiler, directory)?,
+        "script-archive" => verify_script_archive(compiler, directory)?,
+        "query-capabilities" => verify_query_capabilities(compiler, directory)?,
+        "case-discovery" => verify_case_discovery(compiler, directory)?,
+        "registration-selection" => verify_registration(compiler, directory)?,
+        "registration-coverage" => verify_coverage(compiler, directory)?,
+        "registration-library" => verify_library(compiler, directory)?,
+        "test-extension" => try {
+            verify_test_extension(compiler, join(directory, name))?;
+        } catch {
+            ExtensionFailure(error) => throw VerificationError {
+                message: error.message,
+                ...
+            },
+            ProcessFailure(error) => throw command_failure(error),
+        },
+        "authored-objects" => try {
+            verify_authored_objects(compiler, join(directory, name))?;
+        } catch {
+            AuthoredFailure(error) => throw VerificationError {
+                message: error.message,
+                ...
+            },
+            ProcessFailure(error) => throw command_failure(error),
+        },
+        _ => assert(false, "the registered build fixture has a handler"),
+    }
+}
+
+private fn main(
+    args
+) throw FileError + ProductError + VerificationError + ProcessError + CaseReportError {
+    if run_cases(build_cases)? => return;
+    expect(
+        args.length() == 1 || args.length() == 2,
+        "expected the compiler executable path and an optional build fixture name"
+    )?;
+    let compiler = canonical(args[0])?;
+    let selected: str = if args.length() == 2 { args[1] } else { "" };
+    let registration = selected == "registration";
+    if args.length() == 2 => expect(
+        registration || build_cases.contains(selected),
+        f"unknown build fixture '{selected}'"
+    )?;
+    let workspace = try {
+        test_workspace("build/tests")?
+    } catch {
+        ProcessFailure(error) => throw command_failure(error),
+    };
+    let name: String = if selected.is_empty() { "build-registration" } else {
+        f"build-registration-{selected}"
+    };
+    let directory = resolve(join(workspace, name))?;
+    if workspace == "build/tests" {
+        try {
+            invoke_with("/bin/rm", ["-rf", directory], {})?;
+        } catch {
+            ProcessFailure(error) => throw command_failure(error),
+        }
+    }
+    create_directories(directory)?;
+    for name in build_cases {
+        if selected.is_empty()
+            || selected == name
+            || (registration && starts_with(name, "registration-")) =>
+            verify_case(compiler, directory, name)?;
+    }
+    if selected.is_empty() => println("build plan: passed");
+    else => println(f"build fixture {selected} passed");
+}

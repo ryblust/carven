@@ -1,0 +1,36 @@
+private enum PublicTag: u8 {
+    Empty,
+    Ready,
+}
+
+private export(cpp) const fn public_tag() -> PublicTag => .Ready;
+
+private struct ScalarPair {
+    left: i32,
+    right: i32,
+}
+
+private export(cpp) const fn public_pair(value: i32) -> ScalarPair throw PublicTag {
+    if value < 0 => throw .Empty;
+    return { value, value };
+}
+
+private export(cpp) fn signed_offset(offset: isize) -> isize => offset - 1isize;
+
+private export(cpp) fn apply_tag(tag: PublicTag, visit: fn(PublicTag) -> i32) -> i32 => visit(tag);
+
+private enum SignedCode: i8 {
+    Minimum = -128,
+    Next,
+    Answer = 42,
+}
+
+private export(cpp) const fn signed_code() -> SignedCode => .Next;
+
+private enum PublicPayload {
+    Value(String),
+    Empty,
+}
+
+private export(cpp) fn public_payload(present: bool) -> PublicPayload =>
+    if present { .Value("public") } else { .Empty };

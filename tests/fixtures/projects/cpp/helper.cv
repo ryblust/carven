@@ -1,0 +1,3 @@
+import "provider.hpp" using carven::testing::fixtures::interop::*;
+
+fn answer() -> i32 => number() as i32;

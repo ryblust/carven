@@ -1,0 +1,29 @@
+import std::core using NumberParseError;
+import std::time using { TimePoint, TimeRangeError }
+
+struct ArgumentError {
+    message: String,
+}
+
+fn sample_count(args: [String]) -> u64 throw ArgumentError {
+    if args.length() != 2 =>
+        throw ArgumentError { message: "expected a case and an iteration count" };
+    let text = args[1].as_str();
+    let count = try {
+        u64::parse(text)?
+    } catch {
+        NumberParseError(_) => throw ArgumentError { message: f"invalid iteration count '{text}'" },
+    };
+    // A single workload iteration contributes at most two 20-bit inputs.
+    const maximum = 0xffffffffffffffffu64 / 2097152u64;
+    if count == 0 || count > maximum =>
+        throw ArgumentError { message: f"iteration count must be in 1..={maximum}" };
+    return count;
+}
+
+fn unknown_case(name: str) -> ArgumentError => { message: f"unknown benchmark case '{name}'" };
+
+fn report(started: TimePoint, iterations: u64, checksum: u64) throw TimeRangeError {
+    let elapsed_ns = started.elapsed()?.nanoseconds;
+    println(f"{iterations} {elapsed_ns} {checksum}");
+}

@@ -1,0 +1,77 @@
+import semantic.program.model using { CheckedEnum, CheckedProgramView, CheckedRecord, Declaration, }
+import semantic.type.canonical using { builtin_name, CppName, Type, TypeID }
+import semantic.type.forms using TypeParameterContract;
+import source.text using SourceInfo;
+
+struct CarrierNames {
+    sources: [SourceInfo],
+    types: [Type],
+    declarations: [Declaration],
+    records: [CheckedRecord],
+    enums: [CheckedEnum],
+    parameters: [Vector<TypeParameterContract>],
+}
+
+const fn carrier_names(program: CheckedProgramView) -> CarrierNames => {
+    sources: program.sources,
+    types: program.types,
+    declarations: program.declarations,
+    records: program.records,
+    enums: program.enums,
+    parameters: program.type_forms.parameters,
+};
+
+private const fn carrier_argument(names: CarrierNames, type: TypeID) -> String {
+    match names.types[type.index].kind {
+        .CppNamed(name) => {
+            let identity = native_carrier_name(name, names);
+            return if identity.is_empty() { String {} } else { f"::{identity}" };
+        },
+        .Builtin(kind) => return builtin_name(kind),
+        .Record(index) | .Enum(index) => {
+            let declaration = match names.types[type.index].kind {
+                .Record(_) => names.records[index].declaration,
+                _ => names.enums[index].declaration,
+            };
+            if !names.parameters[declaration.index].is_empty() => return {};
+            let item = names.declarations[declaration.index];
+            return f"{item.module}.{item.name}";
+        },
+        .Vector(element) | .Slice(element) | .Range(element) | .Array(element, _) => {
+            let child = carrier_argument(names, element);
+            if child.is_empty() => return {};
+            return match names.types[type.index].kind {
+                .Vector(_) => f"Vector<{child}>",
+                .Slice(_) => f"[{child}]",
+                .Range(_) => f"Range<{child}>",
+                .Array(_, count) => f"[{child};{count}]",
+                _ => String {},
+            };
+        },
+        _ => {},
+    }
+    return {};
+}
+
+const fn native_carrier_name(name: CppName<TypeID>, names: CarrierNames) -> String {
+    var identity = String {};
+    match name.scope {
+        .Global => {},
+        .Module(source) => identity.append_format(f"[{names.sources[source].module}]::"),
+    }
+    for index in 0..name.parts.length() {
+        let part = name.parts[index];
+        if index != 0 => identity.append("::");
+        identity.append(part.name);
+        if part.arguments.is_empty() => continue;
+        identity.push('<');
+        for argument in 0..part.arguments.length() {
+            if argument != 0 => identity.push(',');
+            let child = carrier_argument(names, part.arguments[argument]);
+            if child.is_empty() => return {};
+            identity.append(child);
+        }
+        identity.push('>');
+    }
+    return identity;
+}

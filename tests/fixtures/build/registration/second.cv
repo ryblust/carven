@@ -1,0 +1,6 @@
+const fn answer() -> i32 => 42;
+
+test "Build: a declared test target owns its source" {
+    check(answer() == 42);
+    println("second source: passed");
+}

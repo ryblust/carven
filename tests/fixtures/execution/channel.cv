@@ -1,0 +1,53 @@
+import std::channel using ByteChannel;
+
+private const async fn produce(queue: ByteChannel) {
+    for value in [12u8, 18u8, 30u8] {
+        if !await queue.send(&&[value]) => return;
+    }
+    queue.close();
+}
+
+private const async fn total() -> i32 {
+    let queue = ByteChannel::new(1);
+    async let producer = produce(queue);
+    var sum = 0;
+    while {
+        match await queue.receive() {
+            .End => break,
+            .Data(bytes) => { sum += bytes[0] as i32; },
+        }
+    }
+    await producer;
+    return sum;
+}
+
+const expected = await total();
+
+private async fn main(args) {
+    if !args.is_empty() {
+        let idle = ByteChannel::new(1);
+        let blocked = await idle.receive();
+        assert(false, "a stalled receive cannot return a value");
+    }
+    assert(expected == 60);
+    assert(await total() == expected);
+    let queue = ByteChannel::new(1);
+    var first = Vector<u8>::with_capacity(64);
+    first.push(42);
+    assert(queue.try_send(&&first));
+    let sending = queue.send(&&Vector<u8>::with_capacity(65));
+    match queue.try_receive() {
+        .Data(bytes) => assert(bytes.capacity() == 64 && bytes[0] == 42),
+        _ => assert(false),
+    }
+    assert(await sending);
+    queue.close();
+    match await queue.receive() {
+        .Data(bytes) => assert(bytes.capacity() == 65 && bytes.is_empty()),
+        .End => assert(false),
+    }
+    match await queue.receive() {
+        .End => println(expected),
+        .Data(_) => assert(false),
+    }
+}

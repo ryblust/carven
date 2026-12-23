@@ -1,0 +1,161 @@
+import frontend.lexing.interpolation using InterpolationScan;
+import frontend.lexing.scan using inspect_tokens;
+import frontend.lexing.text using { decode_character, decode_text, scan_character, token_at }
+import frontend.lexing.token using TokenKind;
+import source.text using { CompileError, byte_span }
+
+private const fn decode_literal(text: str) -> String throw CompileError =>
+    decode_text(text.bytes, byte_span(0, text.byte_length()))?;
+
+private const fn character_literal(text: str) -> char throw CompileError =>
+    decode_character(text.bytes, byte_span(0, text.byte_length()))?;
+
+private const fn check_literals() {
+    try {
+        check(character_literal("'a'")? == 'a');
+        check(character_literal("'é'")? == 'é');
+        check(character_literal("'😀'")? == '😀');
+        check(character_literal("'\\''")? == '\'');
+        check(character_literal("'\\\\'")? == '\\');
+        check(character_literal("'\\n'")? == '\n');
+        check(character_literal("'\\0'")? == '\0');
+        check(character_literal("'\\u{1F600}'")? == '😀');
+        let characters = "  '😀' tail";
+        let end = scan_character(characters.bytes, 2)?;
+        check(end == 8);
+        check(decode_character(characters.bytes, byte_span(2, end))? == '😀');
+
+        check(decode_literal("\"hello\\n\\t\\'\\\"\\\\\\0\\u{1F600}\"")? == "hello\n\t'\"\\\0😀");
+        check(decode_literal(r###"r#"quote " and \n {}"#"###)? == r#"quote " and \n {}"#);
+        check(decode_literal("r\"C:\\tools\\bin\\\"")? == "C:\\tools\\bin\\");
+        check(
+            decode_literal("\"\"\"\r\n    one\r\n      two\r\n    three\r\n\t\"\"\"")?
+            == "one\n  two\nthree"
+        );
+        check(
+            decode_literal("r#\"\"\"\n    \\n\n      \"\"\" inside\n    {}\n \"\"\"#")?
+            == "\\n\n  \"\"\" inside\n{}"
+        );
+        check(decode_literal("\"\"\"\n \t\n  \n\t\"\"\"")? == "\n");
+        check(decode_literal("\"\"\"\n\t a\n\t b\n\"\"\"")? == "a\nb");
+        check(decode_literal("\"\"\"\n  a\n   \n  b\n\"\"\"")? == "a\n \nb");
+        check(decode_literal("\"\"\"\n\"\"\"")?.is_empty());
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Lexer: ordinary raw multiline and character literals share source rules" {
+    check_literals();
+}
+
+test "Lexer: native quoted literals preserve escapes Unicode and multiline layout" {
+    check_literals();
+}
+
+test "Lexer: quoted literals reject invalid escapes delimiters and scalar counts" {
+    for text in [
+        "\"bad\\q\"",
+        "\"\\u{}\"",
+        "\"\\u{1234567}\"",
+        "\"\\u{d800}\"",
+        "\"\\u{110000}\"",
+        "\"\\u1234\"",
+        "\"\"\" body\n\"\"\"",
+        "\"\"\"\n  body\"\"\"",
+        "\"\"\"\nbody\r\"\"\"",
+        "r#\"unterminated\"",
+    ] {
+        let rejected = try {
+            decode_literal(text)?;
+            false
+        } catch {
+            CompileError(error) => !error.message.is_empty(),
+        };
+        check(rejected);
+    }
+
+    for text in ["''", "'ab'", "'é中'", "'\n'", "'", "'a", "'\\q'"] {
+        let rejected = try {
+            character_literal(text)?;
+            false
+        } catch {
+            CompileError(_) => true,
+        };
+        check(rejected);
+    }
+
+    let extra_scalar = " 'é中'";
+    try {
+        scan_character(extra_scalar.bytes, 1)?;
+        fail("a character literal accepted two Unicode scalars");
+    } catch {
+        CompileError(error) => {
+            check(error.span.start as usize == 4);
+            check(error.span.end as usize == 7);
+        },
+    }
+}
+
+private const fn check_c_string_lexing(const simd: bool) {
+    try {
+        let source = r#"c"我\u{1f600}\n\"\\""#;
+        var scan = InterpolationScan {};
+        let token = token_at(source.bytes, 0, .End, simd, false, false, &scan)?;
+        check(token.kind == .CStringLiteral);
+        check(token.span.end as usize == source.byte_length());
+        check(decode_literal(source)? == "我😀\n\"\\");
+        check(decode_literal(r#"c"""#)?.is_empty());
+        let separated = token_at(r#"c "ordinary""#.bytes, 0, .End, simd, false, false, &scan)?;
+        check(separated.kind == .Identifier);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+
+    for input in [
+        (r#"c"1234567890123456789012345678901234567890\0x""#, 42u32, 44u32),
+        (r#"c"a\u{0}b""#, 3u32, 8u32),
+        ("c\"a\0b\"", 3u32, 4u32),
+    ] {
+        var scan = InterpolationScan {};
+        try {
+            token_at(input.0.bytes, 0, .End, simd, false, false, &scan)?;
+            fail("embedded NUL must be rejected");
+        } catch {
+            CompileError(error) => {
+                check(error.span.start == input.1);
+                check(error.span.end == input.2);
+                check(error.message == "C string literals cannot contain a NUL byte");
+            },
+        }
+    }
+}
+
+const test "Lexer: C strings obey the same scalar and SIMD boundaries" {
+    check_c_string_lexing(false);
+    check_c_string_lexing(true);
+}
+
+const test "Lexer: recovering from an unterminated header clears the header context" {
+    let source = "import <unfinished\n< 3; import <7ujvvzv1/file.hpp>; let smaller = 2 < 3;";
+    let scanned = inspect_tokens(source.bytes, true);
+    require(scanned.errors.length() == 1);
+    check(scanned.errors[0].message == "unterminated C++ header name");
+    let expected: [(TokenKind, str); 4] = [
+        (.Invalid, "<unfinished"),
+        (.Less, "<"),
+        (.CppAngleHeaderName, "<7ujvvzv1/file.hpp>"),
+        (.Less, "<"),
+    ];
+    var index = 0usize;
+    for token in scanned.source.tokens {
+        if token.kind != .Invalid && token.kind != .Less && token.kind != .CppAngleHeaderName =>
+            continue;
+        require(index < expected.length());
+        check(token.kind == expected[index].0);
+        let spelling = source.bytes.slice(token.span.start as usize, token.span.end as usize);
+        check(str::from_utf8_unchecked(spelling) == expected[index].1);
+        index += 1;
+    }
+    check(index == expected.length());
+}

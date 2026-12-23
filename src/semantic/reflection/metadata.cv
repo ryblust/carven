@@ -1,0 +1,1134 @@
+import evaluation.value.storage using { value_element, value_row, value_text }
+import frontend.parsing.tree using ExprID;
+import semantic.body.call using source_argument;
+import semantic.body.context using {
+    BodyInput,
+    BodyState,
+    local_id_index,
+    ValueFact,
+    append_value,
+    body_state,
+    publish_region,
+    register_binding,
+    require_resolved,
+    storage_fact,
+    take_value
+}
+import semantic.body.control using { complete_control, selected_type }
+import semantic.body.conversion using coerce;
+import semantic.body.expr using { check_expression, independent, known_row }
+import semantic.body.projection using { append_region, RegionTemplate }
+import semantic.constant.request using { check_static_index, static_operand, integer_index }
+import semantic.program.model using {
+    CheckedInitializer,
+    CheckedMatchArm,
+    CheckedPatternID,
+    CheckedPatternField,
+    CheckedBody,
+    CheckedExpression,
+    CheckedExpressionKind,
+    ConstructionRequest,
+    ControlID,
+    ExpansionStep,
+    MetadataQuery,
+    StaticFreeze,
+    TypeMetadataQuery,
+    TypeMetadataUse,
+    ValueID,
+}
+import semantic.program.resolution using standard_nominal;
+import semantic.program.standard using meta_module;
+import semantic.type.canonical using { BuiltinType, builtin_category }
+import semantic.type.codes using require_enum_codes;
+import semantic.type.display using { metadata_type_name, type_mismatch }
+import semantic.type.enumeration using {
+    case_count,
+    case_name,
+    has_case,
+    payload_count,
+    payload_type
+}
+import semantic.type.extent using bound_extent;
+import semantic.type.forms using { FailureRef, TypeRef }
+import semantic.type.graph using parameter_dependent;
+import semantic.type.identity using require_bound;
+import semantic.type.proof using { operation_requirement, prove, record_origin }
+import semantic.type.query using {
+    TypeModel,
+    query_model,
+    body_type_model,
+    builtin_type,
+    field_name,
+    field_type,
+    is_builtin,
+    find_field,
+    prove_same_type,
+    shape
+}
+import source.text using { CompileError, Span, compile_error }
+import std::collections using Lookup;
+
+private const fn sequence_metadata(
+    input: BodyInput,
+    element: TypeRef,
+    &&values: Vector<ValueID>,
+    destination: TypeRef,
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let count = values.length();
+    let array_type = require_bound(input.catalog.type_forms, .Array(element, .Known(count)))?;
+    let array = append_value(&state, .Array(&&values), array_type, span, ValueFact {});
+    return coerce(input, &state, array, .Type(destination), span)?;
+}
+
+const fn type_metadata(
+    input: BodyInput,
+    subject: TypeRef,
+    source: ExprID,
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    require_enum_codes(input.catalog, subject, input.module, span)?;
+    let query = MetadataQuery::Type({
+        subject: subject,
+        source: {
+            source: input.module,
+            initializer: source,
+            annotation: .Inferred,
+        },
+        expansion: Vector<ExpansionStep>::from_slice(input.expansion),
+        use: .Descriptor,
+    });
+    validate_metadata(input, query, state.output.expressions, span)?;
+    if input.purpose == .TypeDependency && parameter_dependent(input.catalog.type_forms, subject) =>
+        state.demand = .Incomplete;
+    let descriptor = standard_nominal(input, [.Type(subject)], meta_module, "TypeInfo", span)?;
+    let model = body_type_model(input);
+    let element = standard_nominal(input, [.Type(subject)], meta_module, "FieldInfo", span)?;
+    let valid = match find_field(model, descriptor, "fields") {
+        .Found(pair) => match shape(model, pair.1) {
+            .Slice(type) => prove_same_type(model, type, element) == .Yes,
+            _ => false,
+        },
+        .Missing => false,
+    };
+    if !valid => throw compile_error(
+        span,
+        "TypeInfo<T>.fields requires [FieldInfo<T>] for the reflected owner"
+    );
+    return append_value(
+        &state,
+        .Metadata(query),
+        descriptor,
+        span,
+        {
+            has_place: true,
+            ...
+        }
+    );
+}
+
+// An opaque parameter retains this requirement in the source operation. Every
+// applied body checks it again; a successful source proof cannot erase it.
+const fn validate_metadata(
+    input: BodyInput,
+    query: MetadataQuery,
+    expressions: [CheckedExpression<TypeRef, Vector<FailureRef>>],
+    span: Span
+) throw CompileError {
+    match query {
+        .Type(_) => {},
+        .Value(value) => match shape(body_type_model(input), expressions[value.index].value_type) {
+            .Enum(_) | .Parameter(_) => {},
+            _ => throw compile_error(span, "active_case(value) requires an enum"),
+        },
+    }
+}
+
+const fn reflected_type_kind(model: TypeModel, subject: TypeRef) -> str =>
+    match shape(model, subject) {
+        .Enum(_) => "Enum",
+        .Record(owner, _, _) if record_origin(model, subject, owner) != .Declared => "Closure",
+        .Record(_, .Struct, _) => "Struct",
+        .Record(_, .Class, _) => "Class",
+        .Builtin(kind) => builtin_category(kind),
+        .Callable => "Function",
+        .Pointer(_, _) => "Pointer",
+        .Slice(_) => "Slice",
+        .Array(_, _) => "Array",
+        .Tuple(_) => "Tuple",
+        .Vector(_) => "Vector",
+        .Range(_) => "Range",
+        .Operation(_) => "Operation",
+        .CppNamed | .CppQuery => "Native",
+        .Parameter(_) => {
+            assert(false, "a type category requires a concrete subject");
+        },
+    };
+
+const fn reflected_field_count(model: TypeModel, subject: TypeRef) -> usize =>
+    match shape(model, subject) {
+        .Tuple(count) => count,
+        .Record(owner, .Struct, count) if record_origin(model, subject, owner) == .Declared =>
+            count,
+        _ => 0usize,
+    };
+
+// Follow checked immutable sources only. The identity of a local is scoped
+// to this body, so an outer occurrence cannot bind a shadowing declaration.
+private const fn origin(state: BodyState, value: ValueID) -> ValueID {
+    var cursor = value;
+    while {
+        match state.output.expressions[cursor.index].kind {
+            .Freeze(item) => { cursor = item.value; },
+            .Local(slot) => {
+                let index = local_id_index(state, slot);
+                if index == state.locals.length() => break;
+                match state.locals[index].source {
+                    .Constant(info) => {
+                        match info.checked {
+                            .Present(id) => { cursor = id; },
+                            .Absent => break,
+                        }
+                    },
+                    _ => break,
+                }
+            },
+            _ => break,
+        }
+    }
+    return cursor;
+}
+
+struct OpenFields {
+    count: usize,
+    index_slot: usize,
+}
+
+// Only open descriptors need a partial binding. Closed sources use the
+// ordinary preparation cursor, including empty and homogeneously typed loops.
+const fn open_fields(input: BodyInput, state: BodyState, source: ValueID) -> Lookup<OpenFields> {
+    let value = origin(state, source);
+    let model = body_type_model(input);
+    match state.output.expressions[value.index].kind {
+        .Field(owner, index) => {
+            let descriptor = origin(state, owner);
+            let base = addressof(state.output.expressions[descriptor.index]);
+            return match base->kind {
+                .Metadata(.Type(query)) if parameter_dependent(model.forms, query.subject)
+                    && match metadata_count_use(model, base->value_type, index) {
+                        .Found(.FieldCount) => true,
+                        _ => false,
+                    } =>
+                    match shape(model, query.subject) {
+                        .Parameter(_) => .Missing,
+                        // metadata_count_use validated the index slot and its type.
+                        _ => .Found({
+                            count:reflected_field_count(model, query.subject),
+                            index_slot:1
+                        }),
+                    },
+                _ => .Missing,
+            };
+        },
+        _ => return .Missing,
+    }
+}
+
+private const fn metadata_table(
+    model: TypeModel,
+    table: TypeRef,
+    name: str,
+    fields: [str],
+    types: [BuiltinType]
+) -> bool {
+    match shape(model, table) {
+        .Slice(element) => {
+            match shape(model, element) {
+                .Record(owner, .Struct, count) => {
+                    if count != fields.length()
+                        || model.declarations[owner.index].module != meta_module
+                        || model.declarations[owner.index].name != name =>
+                        return false;
+                },
+                _ => return false,
+            }
+            for index in 0..fields.length() {
+                if field_name(model, element, index) != fields[index]
+                    || !is_builtin(model, field_type(model, element, index), types[index]) =>
+                    return false;
+            }
+            return true;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Keep the full descriptor path for alternate SDK layouts, including their
+// ordinary type checking and preparation diagnostics.
+const fn metadata_count_use(
+    model: TypeModel,
+    descriptor: TypeRef,
+    field: usize
+) -> Lookup<TypeMetadataUse> {
+    if field != 2 && field != 3 => return .Missing;
+    match shape(model, descriptor) {
+        .Record(_, .Struct, 4) => {},
+        _ => return .Missing,
+    }
+    if field_name(model, descriptor, 0) != "name"
+        || field_name(model, descriptor, 1) != "kind"
+        || field_name(model, descriptor, 2) != "cases"
+        || field_name(model, descriptor, 3) != "fields"
+        || !is_builtin(model, field_type(model, descriptor, 0), .Str) =>
+        return .Missing;
+    let kind = field_type(model, descriptor, 1);
+    match shape(model, kind) {
+        .Enum(_) => {},
+        _ => return .Missing,
+    }
+    for index in 0..case_count(model, kind) {
+        if payload_count(model, kind, index) != 0 => return .Missing;
+    }
+    if !metadata_table(
+        model,
+        field_type(model, descriptor, 2),
+        "CaseInfo",
+        ["name", "index", "payload_count"],
+        [.Str, .Usize, .Usize]
+    )
+        || !metadata_table(
+            model,
+            field_type(model, descriptor, 3),
+            "FieldInfo",
+            ["name", "index", "type_name"],
+            [.Str, .Usize, .Str]
+        ) =>
+        return .Missing;
+    return .Found(if field == 2 { .CaseCount } else { .FieldCount });
+}
+
+private const fn metadata_kind_case(
+    model: TypeModel,
+    destination: TypeRef,
+    kind: str,
+    span: Span
+) -> usize throw CompileError {
+    let count = match shape(model, destination) {
+        .Enum(_) => case_count(model, destination),
+        _ => throw compile_error(span, "the standard TypeInfo kind must be an enum"),
+    };
+    var item = 0usize;
+    while item < count && case_name(model, destination, item) != kind {
+        item += 1;
+    }
+    if item == count => throw compile_error(span, f"the standard TypeInfo kind has no {kind} case");
+    if payload_count(model, destination, item) != 0 => throw compile_error(
+        span,
+        f"the standard TypeInfo kind requires a payload-free {kind} case"
+    );
+    return item;
+}
+
+private const fn require_metadata_subject(
+    input: BodyInput,
+    subject: TypeRef,
+    span: Span
+) throw CompileError {
+    if parameter_dependent(input.catalog.type_forms, subject) =>
+        throw compile_error(span, "metadata requires a concrete type during static preparation");
+}
+
+private const fn metadata_count(
+    input: BodyInput,
+    query: TypeMetadataQuery,
+    span: Span
+) -> usize throw CompileError + ConstructionRequest {
+    require_metadata_subject(input, query.subject, span)?;
+    let model = body_type_model(input);
+    let kind = reflected_type_kind(model, query.subject);
+    let descriptor = standard_nominal(
+        input,
+        [.Type(query.subject)],
+        meta_module,
+        "TypeInfo",
+        span
+    )?;
+    metadata_kind_case(model, field_type(model, descriptor, 1), kind, span)?;
+    return match query.use {
+        .CaseCount => if kind == "Enum" { case_count(model, query.subject) } else { 0usize },
+        .FieldCount => reflected_field_count(model, query.subject),
+        .Descriptor | .Supports(_) => {
+            assert(false, "descriptor queries use descriptor preparation");
+        },
+    };
+}
+
+private const fn materialize_metadata(
+    input: BodyInput,
+    query: TypeMetadataQuery,
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let subject = query.subject;
+    require_metadata_subject(input, subject, span)?;
+    let model = body_type_model(input);
+    let kind = reflected_type_kind(model, subject);
+    let cases = if kind == "Enum" { case_count(model, subject) } else { 0usize };
+    let members = reflected_field_count(model, subject);
+    let name = match shape(model, subject) {
+        .Record(owner, _, _) | .Enum(owner) => if kind == "Closure" {
+            String {}
+        } else { model.declarations[owner.index].name },
+        _ => match metadata_type_name(model, subject)? {
+            .Known(spelling) => spelling,
+            .Unavailable => String {},
+            .Limited => throw compile_error(
+                span,
+                "reflected type description exceeds the work limit"
+            ),
+        },
+    };
+    let descriptor = standard_nominal(
+        input,
+        [.Type(query.subject)],
+        meta_module,
+        "TypeInfo",
+        span
+    )?;
+    let fields = match shape(model, descriptor) {
+        .Record(_, .Struct, count) => count,
+        _ => throw compile_error(span, "the standard TypeInfo must be an ordinary structure"),
+    };
+    let case_type = standard_nominal(input, [], meta_module, "CaseInfo", span)?;
+    let case_fields = match shape(model, case_type) {
+        .Record(_, .Struct, count) => count,
+        _ => throw compile_error(span, "the standard CaseInfo must be an ordinary structure"),
+    };
+
+    var initializers: Vector<CheckedInitializer> = [];
+    for field in 0..fields {
+        let destination = field_type(model, descriptor, field);
+        let selected = field_name(model, descriptor, field);
+        let value = if selected == "name" {
+            append_value(&state, .Text(name), builtin_type(model, .Str), span, ValueFact {})
+        } else if selected == "kind" {
+            let item = metadata_kind_case(model, destination, kind, span)?;
+            append_value(&state, .EnumCase(item, []), destination, span, ValueFact {})
+        } else if selected == "cases" {
+            var values: Vector<ValueID> = [];
+            for item in 0..cases {
+                values.push(
+                    case_descriptor(input, subject, item, case_type, case_fields, span, &state)?
+                );
+            }
+            sequence_metadata(input, case_type, &&values, destination, span, &state)?
+        } else if selected == "fields" {
+            let field_descriptor = standard_nominal(
+                input,
+                [.Type(subject)],
+                meta_module,
+                "FieldInfo",
+                span
+            )?;
+            var values: Vector<ValueID> = [];
+            for index in 0..members {
+                values.push(
+                    member_descriptor(input, subject, index, field_descriptor, span, &state)?
+                );
+            }
+            sequence_metadata(input, field_descriptor, &&values, destination, span, &state)?
+        } else {
+            throw compile_error(span, "the standard TypeInfo has an unsupported field");
+        };
+        initializers.push({
+            field: field,
+            value: coerce(input, &state, value, .Type(destination), span)?,
+        });
+    }
+    let value = append_value(&state, .Construct(&&initializers), descriptor, span, ValueFact {});
+    // Metadata views borrow from a frozen descriptor, including when the
+    // caller returns a projection without declaring a separate const owner.
+    return freeze_metadata(query, value, descriptor, span, &state);
+}
+
+private const fn freeze_metadata(
+    query: TypeMetadataQuery,
+    value: ValueID,
+    value_type: TypeRef,
+    span: Span,
+    &state: BodyState
+) -> ValueID =>
+    append_value(
+        &state,
+        .Freeze({
+            value: value,
+            source: query.source,
+            expansion: query.expansion,
+            ...
+        }),
+        value_type,
+        span,
+        {
+            has_place: true,
+            ...
+        }
+    );
+
+private const fn prepare_type_metadata(
+    input: BodyInput,
+    query: TypeMetadataQuery,
+    span: Span,
+    &body: CheckedBody<TypeRef, Vector<FailureRef>>
+) -> StaticFreeze throw CompileError + ConstructionRequest {
+    var generated = body_state(false);
+    let value = match query.use {
+        .Supports(operation) => {
+            let model = body_type_model(input);
+            let result = prove(model, query.subject, operation_requirement(operation));
+            if result == .Pending =>
+                throw ConstructionRequest::StaticBinding(input.module, span, []);
+            let type = builtin_type(model, .Bool);
+            let answer=append_value(&generated, .Boolean(result == .Yes), type, span, {});
+            freeze_metadata(query, answer, type, span, &generated)
+        },
+        .Descriptor => materialize_metadata(input, query, span, &generated)?,
+        .FieldCount | .CaseCount => {
+            let count = metadata_count(input, query, span)?;
+            let value_type = builtin_type(body_type_model(input), .Usize);
+            let integer = append_value(
+                &generated,
+                .Integer(count as u64),
+                value_type,
+                span,
+                ValueFact {}
+            );
+            // The scalar root preserves the input of native artifacts even
+            // when emission folds it to integer bits and drops all layouts.
+            freeze_metadata(query, integer, value_type, span, &generated)
+        },
+    };
+    generated.output.region = publish_region(
+        &generated,
+        {
+            result: .Present(value),
+            exits: {
+                normal: true,
+                ...
+            },
+            ...
+        }
+    );
+    let region = append_region(
+        RegionTemplate {
+            body: (&&generated).output,
+            bindings: []
+        },
+        [],
+        [],
+        &body
+    );
+    let result = match body.regions[region.index].result {
+        .Present(value) => value,
+        .Absent => {
+            assert(false, "metadata construction produces one value");
+        },
+    };
+    return match body.expressions[result.index].kind {
+        .Freeze(frozen) => frozen,
+        _ => {
+            assert(false, "metadata construction retains static backing");
+        },
+    };
+}
+
+private const fn case_descriptor(
+    input: BodyInput,
+    subject: TypeRef,
+    item: usize,
+    descriptor: TypeRef,
+    fields: usize,
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    var initializers: Vector<CheckedInitializer> = [];
+    for field in 0..fields {
+        let name = field_name(model, descriptor, field);
+        let value = if name == "name" {
+            append_value(
+                &state,
+                .Text(case_name(model, subject, item)),
+                builtin_type(model, .Str),
+                span,
+                ValueFact {}
+            )
+        } else {
+            let number = if name == "index" {
+                item
+            } else if name == "payload_count" {
+                payload_count(model, subject, item)
+            } else {
+                throw compile_error(span, "the standard CaseInfo has an unsupported field");
+            };
+            append_value(
+                &state,
+                .Integer(number as u64),
+                builtin_type(model, .Usize),
+                span,
+                ValueFact {}
+            )
+        };
+        initializers.push({
+            field: field,
+            value: coerce(input, &state, value, .Type(field_type(model, descriptor, field)), span)?,
+        });
+    }
+    return append_value(&state, .Construct(&&initializers), descriptor, span, ValueFact {});
+}
+
+private const fn member_text(
+    model: TypeModel,
+    subject: TypeRef,
+    member: usize,
+    name: str,
+    span: Span
+) -> String throw CompileError + ConstructionRequest =>
+    if name == "name" {
+        match shape(model, subject) {
+            .Tuple(_) => f"{member}",
+            _ => String::from_str(field_name(model, subject, member)),
+        }
+    } else if name == "type_name" {
+        let type = field_type(model, subject, member);
+        if parameter_dependent(model.forms, type) =>
+            throw compile_error(span, "reflected field type depends on an unbound type parameter");
+        match metadata_type_name(model, type)? {
+            .Known(text) => text,
+            .Unavailable => throw compile_error(
+                span,
+                "reflected field type has no completed source description"
+            ),
+            .Limited => throw compile_error(
+                span,
+                "reflected field type description exceeds the work limit"
+            ),
+        }
+    } else {
+        throw compile_error(span, "the standard FieldInfo has an unsupported field");
+    };
+
+private const fn member_descriptor(
+    input: BodyInput,
+    subject: TypeRef,
+    member: usize,
+    descriptor: TypeRef,
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    let count = match shape(model, descriptor) {
+        .Record(_, .Struct, count) => count,
+        _ => throw compile_error(span, "the standard FieldInfo must be an ordinary structure"),
+    };
+    var initializers: Vector<CheckedInitializer> = [];
+    for index in 0..count {
+        let name = field_name(model, descriptor, index);
+        let value = if name == "index" {
+            append_value(&state, .Integer(member as u64), builtin_type(model, .Usize), span, {})
+        } else {
+            let text = member_text(model, subject, member, name, span)?;
+            append_value(&state, .Text(text), builtin_type(model, .Str), span, {})
+        };
+        initializers.push({
+            field: index,
+            value: coerce(input, &state, value, .Type(field_type(model, descriptor, index)), span)?,
+        });
+    }
+    return append_value(&state, .Construct(&&initializers), descriptor, span, {});
+}
+
+private const fn struct_fields(
+    input: BodyInput,
+    subject: TypeRef,
+    span: Span
+) -> usize throw CompileError {
+    let model = body_type_model(input);
+    return match shape(model, subject) {
+        .Record(owner, .Struct, count) if record_origin(model, subject, owner) == .Declared =>
+            count,
+        _ => throw compile_error(
+            span,
+            "typed reflection requires an ordinary struct with known fields"
+        ),
+    };
+}
+
+// Construction and projection select a declaration by position, never by discriminant.
+private const fn case_index(
+    input: BodyInput,
+    subject: TypeRef,
+    arguments: [ExprID],
+    &state: BodyState
+) -> usize throw CompileError + ConstructionRequest {
+    let subscript = source_argument(input, arguments[0])?;
+    let site = input.syntax.expressions[arguments[0].index].span;
+    if subscript.access != .Read =>
+        throw compile_error(site, "an enum case index requires Read access");
+    let item = try {
+        check_static_index(input, subscript.expression, "enum case index", &state)?
+    } catch {
+        ConstructionRequest(request) => match request {
+            .StaticBinding(_, _, _) => {
+                state.construction = .CheckOnly;
+                independent(input, source_argument(input, arguments[1])?.expression, &state)?;
+                rethrow;
+            },
+            _ => rethrow,
+        },
+    };
+    if !has_case(body_type_model(input), subject, item) =>
+        throw compile_error(site, "enum case index is outside the enum's declared cases");
+    return item;
+}
+
+const fn projected_type(
+    input: BodyInput,
+    subject: TypeRef,
+    arguments: [ExprID],
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let child = projection_type(input, subject, arguments, span, &state)?;
+    let token = require_bound(input.catalog.type_forms, .Array(child, .Known(0)))?;
+    return append_value(&state, .Array([]), token, span, ValueFact {});
+}
+
+const fn projection_type(
+    input: BodyInput,
+    subject: TypeRef,
+    arguments: [ExprID],
+    span: Span,
+    &state: BodyState
+) -> TypeRef throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    let child = if arguments.length() == 2 {
+        match shape(model, subject) {
+            .Parameter(_) if selected_type(input, state, subject) => {
+                state.construction = .CheckOnly;
+                for argument in arguments {
+                    independent(input, source_argument(input, argument)?.expression, &state)?;
+                }
+                throw ConstructionRequest::StaticBinding(input.module, span, []);
+            },
+            .Enum(_) => {},
+            _ => throw compile_error(span, "two type indices require an enum"),
+        }
+        let item = case_index(input, subject, arguments, &state)?;
+        let slot = source_argument(input, arguments[1])?;
+        let site = input.syntax.expressions[arguments[1].index].span;
+        if slot.access != .Read =>
+            throw compile_error(site, "a payload index requires Read access");
+        let position = check_static_index(input, slot.expression, "payload index", &state)?;
+        let members = query_model(model);
+        if position >= payload_count(members, subject, item) =>
+            throw compile_error(site, "payload index outside selected case");
+        payload_type(members, subject, item, position)
+    } else {
+        let operand = source_argument(input, arguments[0])?;
+        if operand.access != .Read => throw compile_error(span, "expected a static type index");
+        let index = check_static_index(input, operand.expression, "type index", &state)?;
+        match shape(model, subject) {
+            .Parameter(_) if selected_type(input, state, subject) =>
+                throw ConstructionRequest::StaticBinding(input.module, span, []),
+            .Enum(_) => throw compile_error(
+                span,
+                "meta<E>(case, payload) requires two static indices"
+            ),
+            .Array(element, _) if index == 0 => element,
+            _ => {
+                if index >= reflected_field_count(model, subject) =>
+                    throw compile_error(span, "type index outside reflected fields");
+                field_type(model, subject, index)
+            },
+        }
+    };
+    return child;
+}
+
+private const fn require_field_owner(
+    input: BodyInput,
+    owner: TypeRef,
+    actual: TypeRef,
+    site: Span
+) throw CompileError + ConstructionRequest {
+    let expected = standard_nominal(input, [.Type(owner)], meta_module, "FieldInfo", site)?;
+    match prove_same_type(body_type_model(input), expected, actual) {
+        .No => throw type_mismatch(site, body_type_model(input), expected, actual),
+        .Pending => throw ConstructionRequest::StaticBinding(input.module, site, []),
+        .Yes => {},
+    }
+}
+
+// Keep the selector's static root intact. Only explicit integer projections
+// discard the descriptor owner before this point.
+private const fn field_selection(
+    input: BodyInput,
+    owner: TypeRef,
+    expression: ExprID,
+    &state: BodyState
+) -> usize throw CompileError + ConstructionRequest {
+    match bound_extent(input.syntax.expressions, input.module, expression) {
+        .Known(index) => return index,
+        _ => {},
+    }
+    // The iteration source is a validated TypeInfo<T>.fields view. Its row
+    // identity is already known even if the rendered field type still depends on T.
+    let site = input.syntax.expressions[expression.index].span;
+    match known_row(input, &state, expression, site)? {
+        .Found(row) => {
+            require_field_owner(input, owner, row.type, site)?;
+            return row.value;
+        },
+        .Missing => {},
+    }
+    let object = static_operand(input, expression, &state)?;
+    let values = input.values.objects;
+    let actual = TypeRef::Concrete(value_row(values, object.index)[0].value_type);
+    let model = body_type_model(input);
+    match shape(model, actual) {
+        .Record(_, .Struct, _) => {},
+        _ => return integer_index(input, expression, object, "reflection field index")?,
+    }
+    require_field_owner(input, owner, actual, site)?;
+    let selector = match find_field(model, actual, "index") {
+        .Found(pair) if is_builtin(model, pair.1, .Usize) => pair.0,
+        _ => throw compile_error(site, "FieldInfo requires a usize index"),
+    };
+    let index = integer_index(
+        input,
+        expression,
+        value_element(values, object, selector),
+        "reflection field index"
+    )?;
+    if index >= reflected_field_count(model, owner) =>
+        throw compile_error(site, "FieldInfo index is outside the owner's fields");
+    for key in ["name", "type_name"] {
+        let slot = match find_field(model, actual, key) {
+            .Found(pair) if is_builtin(model, pair.1, .Str) => pair.0,
+            _ => throw compile_error(site, f"FieldInfo requires a str {key}"),
+        };
+        let text = member_text(model, owner, index, key, site)?;
+        if value_text(values, value_element(values, object, slot)) != text => throw compile_error(
+            site,
+            f"FieldInfo {key} conflicts with field {index}, expected '{text}'"
+        );
+    }
+    return index;
+}
+
+const fn reflect_field(
+    input: BodyInput,
+    arguments: [ExprID],
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    if arguments.length() != 2 =>
+        throw compile_error(span, "field(value, index) requires two arguments");
+    let operand = source_argument(input, arguments[0])?;
+    if operand.access == .Write =>
+        throw compile_error(span, "use Write on the projected field, not its owner");
+    var value = check_expression(input, operand.expression, &state, .Infer)?;
+    require_resolved(&state, value, span);
+    if operand.access == .Take => value = take_value(&state, value, span)?;
+    let owner = state.output.expressions[value.index].value_type;
+    let index_operand = source_argument(input, arguments[1])?;
+    if index_operand.access != .Read =>
+        throw compile_error(span, "a reflection field index requires Read access");
+    let index = field_selection(input, owner, index_operand.expression, &state)?;
+    match shape(body_type_model(input), owner) {
+        .Tuple(width) => {
+            if index >= width =>
+                throw compile_error(span, "reflection field index is outside the tuple's elements");
+        },
+        _ => {
+            if index >= struct_fields(input, owner, span)? =>
+                throw compile_error(span, "reflection field index is outside the struct's fields");
+        },
+    }
+    return append_value(
+        &state,
+        .Field(value, index),
+        field_type(body_type_model(input), owner, index),
+        span,
+        storage_fact(state, value)
+    );
+}
+
+private const fn constructed(
+    &state: BodyState,
+    subject: TypeRef,
+    branch: Lookup<usize>,
+    &&values: Vector<ValueID>,
+    span: Span
+) -> ValueID {
+    match branch {
+        .Found(item) => return append_value(&state, .EnumCase(item, &&values), subject, span, {}),
+        .Missing => {},
+    }
+    var fields = Vector<CheckedInitializer>::with_capacity(values.length());
+    for i in 0..values.length() {
+        fields.push({
+            field: i,
+            value: values[i]
+        });
+    }
+    return append_value(&state, .Construct(&&fields), subject, span, {});
+}
+
+const fn reflect_construct(
+    input: BodyInput,
+    subject: TypeRef,
+    arguments: [ExprID],
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    var branch: Lookup<usize> = .Missing;
+    var types: Vector<TypeRef> = [];
+    match shape(model, subject) {
+        .Parameter(_) if selected_type(input, state, subject) => {
+            state.construction = .CheckOnly;
+            for argument in arguments {
+                independent(input, source_argument(input, argument)?.expression, &state)?;
+            }
+            throw ConstructionRequest::StaticBinding(input.module, span, []);
+        },
+        .Enum(_) => {
+            if arguments.length() != 2 => throw compile_error(
+                span,
+                "construct<E>(index, values) requires a static case index and a payload tuple"
+            );
+            let item = case_index(input, subject, arguments, &state)?;
+            require_enum_codes(
+                input.catalog,
+                subject,
+                input.module,
+                input.syntax.expressions[arguments[0].index].span
+            )?;
+            branch = .Found(item);
+            // CaseAt records the selected name, payload and discriminant together.
+            let members = query_model(model);
+            for i in 0..payload_count(members, subject, item) {
+                types.push(payload_type(members, subject, item, i));
+            }
+        },
+        _ => {
+            let count = struct_fields(input, subject, span)?;
+            if arguments.length() != 1 =>
+                throw compile_error(span, "construct<T>(values) requires one type and one tuple");
+            for i in 0..count {
+                types.push(field_type(model, subject, i));
+            }
+        },
+    }
+    let count = types.length();
+    let tuple_type = if count == 0 {
+        builtin_type(model, .Void)
+    } else {
+        require_bound(input.catalog.type_forms, .Tuple(&&types))?
+    };
+    let argument = arguments.last();
+    let site = input.syntax.expressions[argument.index].span;
+    let operand = source_argument(input, argument)?;
+    if operand.access == .Write =>
+        throw compile_error(site, "construct requires a Read or Take tuple");
+    var value = check_expression(input, operand.expression, &state, .Type(tuple_type))?;
+    require_resolved(&state, value, site);
+    if operand.access == .Take => value = take_value(&state, value, site)?;
+
+    var values: Vector<ValueID> = [];
+    let direct = match state.output.expressions[value.index].kind {
+        .Tuple(elements) => {
+            values = elements;
+            true
+        },
+        _ => false,
+    };
+    if direct => return constructed(&state, subject, branch, &&values, span);
+
+    // An ordinary tuple binding evaluates once and owns its delivered fields.
+    // Moving each resulting local then uses the existing construction rules.
+    let holder = register_binding(&state, "", span, tuple_type, .Local(false));
+    var patterns: Vector<CheckedPatternField> = [];
+    for index in 0..count {
+        let type = field_type(model, tuple_type, index);
+        let binding = register_binding(&state, "", span, type, .Local(false));
+        let pattern = CheckedPatternID { index: state.output.patterns.length() };
+        state.output.patterns.push({
+            kind: .Binding(binding),
+            value_type: type
+        });
+        patterns.push({
+            index: index,
+            pattern: pattern
+        });
+        let local = append_value(
+            &state,
+            .Local(binding),
+            type,
+            span,
+            {
+                has_place: true,
+                ...
+            }
+        );
+        values.push(take_value(&state, local, span)?);
+    }
+    let pattern = CheckedPatternID { index: state.output.patterns.length() };
+    state.output.patterns.push({
+        kind: .Product(&&patterns),
+        value_type: tuple_type
+    });
+    let result = constructed(&state, subject, branch, &&values, span);
+    let region = publish_region(
+        &state,
+        {
+            statements: [
+                {
+                    kind: if count == 0 { .Expression(value) } else { .Bind(
+                            {
+                                holder: holder,
+                                pattern: pattern
+                            },
+                            value
+                        ) },
+                    span: span,
+                    exits: state.output.expressions[value.index].exits,
+                }
+            ],
+            result: .Present(result),
+            exits: state.output.expressions[value.index].exits,
+            ...
+        }
+    );
+    let control = ControlID { index: state.output.controls.length() };
+    state.output.controls.push({
+        role: .Value,
+        kind: .Region(region),
+        span: span,
+        ...
+    });
+    let completed = complete_control(input, &state, control, subject, span)?;
+    return append_value(&state, .Control(control), subject, span, completed.fact);
+}
+
+const fn enum_metadata(
+    input: BodyInput,
+    subject: ValueID,
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let query = MetadataQuery::Value(subject);
+    validate_metadata(input, query, state.output.expressions, span)?;
+    let descriptor = standard_nominal(input, [], meta_module, "CaseInfo", span)?;
+    return append_value(&state, .Metadata(query), descriptor, span, {});
+}
+
+private const fn prepare_enum_metadata(
+    input: BodyInput,
+    subject: ValueID,
+    span: Span,
+    &body: CheckedBody<TypeRef, Vector<FailureRef>>
+) -> ControlID throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    let value_type = body.expressions[subject.index].value_type;
+    let cases = match shape(model, value_type) {
+        .Enum(_) => case_count(model, value_type),
+        _ => throw compile_error(
+            span,
+            "active_case(value) requires a concrete enum during preparation"
+        ),
+    };
+    let descriptor = standard_nominal(input, [], meta_module, "CaseInfo", span)?;
+    let fields = match shape(model, descriptor) {
+        .Record(_, .Struct, count) => count,
+        _ => throw compile_error(span, "the standard CaseInfo must be an ordinary structure"),
+    };
+    var descriptors: Vector<CheckedBody<TypeRef, Vector<FailureRef>>> = [];
+    for item in 0..cases {
+        var generated = body_state(false);
+        let value = case_descriptor(input, value_type, item, descriptor, fields, span, &generated)?;
+        generated.output.region = publish_region(
+            &generated,
+            {
+                result: .Present(value),
+                exits: {
+                    normal: true,
+                    ...
+                },
+                ...
+            }
+        );
+        descriptors.push((&&generated).output);
+    }
+
+    // Complete every operation that can request semantic work before changing
+    // the working body. Appending these ordinary regions cannot suspend.
+    var arms: Vector<CheckedMatchArm> = [];
+    for item in 0..cases {
+        let region = append_region(
+            RegionTemplate {
+                body: descriptors[item],
+                bindings: []
+            },
+            [],
+            [],
+            &body
+        );
+        var payload: Vector<CheckedPatternID> = [];
+        for index in 0..payload_count(model, value_type, item) {
+            let id = CheckedPatternID { index: body.patterns.length() };
+            body.patterns.push({
+                kind: .Wildcard,
+                value_type: payload_type(model, value_type, item, index),
+            });
+            payload.push(id);
+        }
+        let pattern = CheckedPatternID { index: body.patterns.length() };
+        body.patterns.push({
+            kind: .EnumCase(item, &&payload),
+            value_type: value_type,
+        });
+        arms.push({
+            pattern: pattern,
+            guard: .Absent,
+            body: region,
+        });
+    }
+    let id = ControlID { index: body.controls.length() };
+    body.controls.push({
+        role: .Value,
+        kind: .Match(subject, &&arms),
+        enumerates_cases: true,
+        span: span,
+        exits: body.expressions[subject.index].exits,
+        ...
+    });
+    return id;
+}
+
+// Type metadata is a frozen value; active-case metadata observes its operand
+// when the surrounding body executes. Both use the same instance preparation.
+const fn prepare_metadata(
+    input: BodyInput,
+    query: MetadataQuery,
+    span: Span,
+    &body: CheckedBody<TypeRef, Vector<FailureRef>>
+) -> CheckedExpressionKind throw CompileError + ConstructionRequest =>
+    match query {
+        .Type(query) => .Freeze(prepare_type_metadata(input, query, span, &body)?),
+        .Value(subject) => .Control(prepare_enum_metadata(input, subject, span, &body)?),
+    };

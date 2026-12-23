@@ -1,0 +1,161 @@
+import .literal using source_site;
+import backend.target.name using write_declarator;
+import backend.target.plan using {
+    TargetPlanView,
+    function_declaration,
+    function_namespace,
+    function_signature,
+    name_spelling,
+    type_spelling,
+}
+import backend.target.type using native_type_name;
+import semantic.callable.contracts using { function_contract, function_source }
+import semantic.program.boundary using { cpp_namespace, public_identifier }
+import semantic.program.model using { CheckedProgramView, DeclID, FunctionID }
+
+// An evaluator-only call needs no native symbol. Tests have their own
+// roots outside the production call graph and may also call the same body.
+private const fn test_reader(program: CheckedProgramView, id: FunctionID) -> bool {
+    for test_case in program.tests {
+        if test_case.stage != .Runtime => continue;
+        for expression in test_case.body.expressions {
+            if expression.dispatch => continue;
+            match expression.kind {
+                .Call(.Instance(target), _)
+                    | .FunctionValue(.Instance(target))
+                    | .ClosureView(.Instance(target), _, _) if target.index == id.index =>
+                    return true,
+                _ => {},
+            }
+        }
+    }
+    return false;
+}
+
+// The source-count sentinel denotes no emitted owner.
+const fn native_owner(program: CheckedProgramView, id: FunctionID) -> usize {
+    if program.functions[id.index].evaluation_only => return program.sources.length();
+    let callable = program.functions[id.index].callable;
+    let declaration = program.callables[callable.index].definition;
+    match program.functions[id.index].readers {
+        .Evaluation if program.declarations[declaration.index].visibility == .Private
+            && !test_reader(program, id) =>
+            return program.sources.length(),
+        _ => {},
+    }
+    return match program.declarations[declaration.index].origin {
+        .Source(origin) => origin.source,
+        .Provided => program.sources.length(),
+    };
+}
+
+const fn native_provider_namespace(program: CheckedProgramView, owner: DeclID) -> String {
+    let declaration = program.declarations[owner.index];
+    let scope = cpp_namespace("carven::providers", declaration.module);
+    let name = public_identifier(declaration.name);
+    return f"{scope}::{name}";
+}
+
+// Emit after this owner's raw fragments. Its public declaration is the same
+// planned signature as an ordinary source function; the native target stays local.
+// The modular plan must retain that source function name instead of redirecting it.
+const fn native_bridge(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    id: FunctionID
+) -> String {
+    var output = String {};
+    match program.functions[id.index].body {
+        .Native(native) => {
+            let function = program.functions[id.index];
+            let signature = function_signature(plan, id);
+            let contract = function_contract(program.callables, function);
+            let outcome = !contract.asynchronous
+                && (contract.stops_test || !contract.failures.is_empty());
+            let target = match native.link {
+                .Symbol => native_type_name(
+                    program,
+                    plan.names,
+                    plan.types.adaptive_read,
+                    native.target
+                ),
+                .Provider(owner) => {
+                    let scope = native_provider_namespace(program, owner);
+                    output.append_format(f"namespace {scope} {{\n\nauto (invoke)(");
+                    for index in 0..signature.parameters.length() {
+                        if index != 0 => output.append(", ");
+                        output.append(type_spelling(plan, signature.parameters[index]));
+                    }
+                    output.append_format(
+                        f") noexcept -> {type_spelling(plan, signature.result)};\n\n}}\n"
+                    );
+                    f"::{scope}::invoke"
+                },
+            };
+            output.append("namespace ");
+            output.append(name_spelling(plan, function_namespace(plan, id)));
+            output.append(" {\n\n");
+            output.append(type_spelling(plan, signature.result));
+            output.push(' ');
+            write_declarator(&output, name_spelling(plan, function_declaration(plan, id)));
+            output.push('(');
+            for index in 0..signature.parameters.length() {
+                if index != 0 => output.append(", ");
+                output.append(type_spelling(plan, signature.parameters[index]));
+                output.append_format(f" cv_arg{index}");
+            }
+            let scalar = match program.types[contract.result.index].kind {
+                .Builtin(.Char) => !contract.asynchronous,
+                _ => false,
+            };
+            output.append(") noexcept {\n    ");
+            if scalar && outcome {
+                output.append("auto cv_outcome = ");
+            } else {
+                output.append("return ");
+                if scalar => output.append("::carven::runtime::checked_unicode_scalar(");
+            }
+            if outcome {
+                output.append(type_spelling(plan, signature.result));
+                output.append("::invoke([&]() { return ");
+            }
+            output.append("(");
+            output.append(target);
+            output.append(")(");
+            for index in 0..signature.parameters.length() {
+                if index != 0 => output.append(", ");
+                let source = function.parameters[index].source_index;
+                let parameter = contract.parameters[source];
+                if parameter.access == .Take {
+                    output.append("::carven::runtime::deliver_argument<");
+                    output.append(type_spelling(plan, signature.parameters[index]));
+                    output.append_format(f">(cv_arg{index})");
+                } else {
+                    output.append_format(f"cv_arg{index}");
+                }
+            }
+            if outcome {
+                output.append("); });\n");
+            } else if !scalar {
+                output.append(");\n");
+            }
+            if scalar {
+                if outcome {
+                    output.append("    if (auto* cv_scalar = cv_outcome.success_if()) {\n");
+                    output.append(
+                        "        ::carven::runtime::checked_unicode_scalar(cv_scalar->value, "
+                    );
+                } else {
+                    output.append("), ");
+                }
+                let location = function_source(program.declarations, program.callables, function);
+                source_site(&output, program.sources[location.source], location.span);
+                output.append(");\n");
+                if outcome => output.append("    }\n    return cv_outcome;\n");
+            }
+            output.append("}\n\n}\n");
+        },
+        _ => assert(false, "native bridges require an imported native function"),
+    }
+    return output;
+}

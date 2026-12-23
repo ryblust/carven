@@ -1,0 +1,28 @@
+import .command using FormatError;
+import tools.workspace.files using { Selection, add, walk }
+import std::collections using HashSet;
+import std::fs using { FileError, canonical, status }
+
+const fn select(inputs: [String]) -> Vector<String> throw FileError + FormatError {
+    var selection = Selection {
+        seen: HashSet<String>::new(),
+        paths: []
+    };
+    for input in inputs {
+        match status(input)? {
+            .File => add(&selection, canonical(input)?),
+            .Directory => walk(&selection, canonical(input)?, [], [])?,
+            .Missing => throw FormatError {
+                message: "file or directory not found",
+                path: input,
+                ...
+            },
+            .Other => throw FormatError {
+                message: "expected a regular file or directory",
+                path: input,
+                ...
+            },
+        }
+    }
+    return (&&selection).paths;
+}

@@ -1,0 +1,93 @@
+import std::core using swap;
+
+// Retain the seeded MT19937 shuffle used by the Python driver so that
+// reports from the two drivers pair by round, case, and program.
+private const state_size = 624usize;
+
+class CaseOrder {
+    state: [u32; state_size],
+    cursor: usize,
+
+    const fn new() -> CaseOrder => CaseOrder::seeded(537);
+
+    const fn seeded(seed: u32) -> CaseOrder {
+        var state: [u32; state_size] = [0; state_size];
+        state[0] = 19650218u32;
+        for index in 1..state_size {
+            let previous = state[index - 1];
+            state[index] = (previous ^ (previous >> 30)) * 1812433253u32 + index as u32;
+        }
+
+        var index = 1usize;
+        for _ in 0..state_size {
+            let previous = state[index - 1];
+            state[index] = (state[index] ^ ((previous ^ (previous >> 30)) * 1664525u32)) + seed;
+            index += 1;
+            if index == state_size {
+                state[0] = state[state_size - 1];
+                index = 1;
+            }
+        }
+        for _ in 1..state_size {
+            let previous = state[index - 1];
+            state[index] = (state[index] ^ ((previous ^ (previous >> 30)) * 1566083941u32))
+            - index as u32;
+            index += 1;
+            if index == state_size {
+                state[0] = state[state_size - 1];
+                index = 1;
+            }
+        }
+        state[0] = 0x80000000u32;
+        return {
+            state: state,
+            cursor: state_size
+        };
+    }
+
+    private const fn next(&self) -> u32 {
+        if self.cursor == state_size {
+            for index in 0..state_size {
+                let upper = self.state[index] & 0x80000000u32;
+                let lower = self.state[(index + 1) % state_size] & 0x7fffffffu32;
+                let mixed = upper | lower;
+                let twist = if (mixed & 1u32) == 0 { 0u32 } else { 0x9908b0dfu32 };
+                self.state[index] = self.state[(index + 397) % state_size] ^ (mixed >> 1) ^ twist;
+            }
+            self.cursor = 0;
+        }
+        var value = self.state[self.cursor];
+        self.cursor += 1;
+        value ^= value >> 11;
+        value ^= (value << 7) & 0x9d2c5680u32;
+        value ^= (value << 15) & 0xefc60000u32;
+        return value ^ (value >> 18);
+    }
+
+    private const fn below(&self, upper: usize) -> usize {
+        var bits = 0u32;
+        var remaining = upper;
+        while remaining > 0 {
+            bits += 1;
+            remaining >>= 1;
+        }
+        while {
+            let value = (self.next() >> (32u32 - bits)) as usize;
+            if value < upper => return value;
+        }
+    }
+
+    const fn shuffled(&self, count: usize) -> Vector<usize> {
+        var order: Vector<usize> = [];
+        for index in 0..count {
+            order.push(index);
+        }
+        var end = count;
+        while end > 1 {
+            let other = self.below(end);
+            end -= 1;
+            swap(&order[end], &order[other]);
+        }
+        return order;
+    }
+}

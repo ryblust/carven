@@ -1,0 +1,224 @@
+import .types using { write_type, write_callable }
+import evaluation.value.real using { real_bits, real32_bits }
+import evaluation.value.storage using { ObjectID, ValueView, value_row, has_value }
+import project.model using ParsedModule;
+import semantic.constant.roots using lookup_root;
+import semantic.product.codec.binary using Writer;
+import semantic.program.catalog using CatalogView;
+import semantic.program.inputs using { InputEvidence, read_value }
+import semantic.program.model using {
+    SourceOccurrence,
+    StaticPurpose,
+    StaticRootID,
+    StaticValues,
+    loaded_constant
+}
+import std::collections using Lookup;
+
+const fn finish(output: Writer) -> InputEvidence {
+    let (first, second) = output.digest();
+    return .Known(first, second);
+}
+
+// Graph positions are local to this value observation, never execution ObjectIDs.
+// Keeping sharing also distinguishes values whose views alias the same backing.
+private const fn object(
+    &output: Writer,
+    &seen: Vector<ObjectID>,
+    catalog: CatalogView,
+    modules: [ParsedModule],
+    values: ValueView,
+    id: ObjectID
+) -> bool {
+    if !has_value(values, id) => return false;
+
+    for index in 0..seen.length() {
+        if seen[index].index == id.index {
+            output.byte(0);
+            output.count(index);
+            return true;
+        }
+    }
+    output.byte(1);
+    seen.push(id);
+    write_type(&output, catalog, modules, .Concrete(value_row(values, id.index)[0].value_type));
+    match value_row(values, id.index)[0].kind {
+        .Unit => output.byte(0),
+        .Integer(bits) => {
+            output.byte(1);
+            output.integer(bits);
+        },
+        .Real(number) => {
+            output.byte(2);
+            output.integer(real_bits(number));
+        },
+        .Real32(number) => {
+            output.byte(16);
+            output.integer(real32_bits(number) as u64);
+        },
+        .Boolean(truth) => {
+            output.byte(3);
+            output.boolean(truth);
+        },
+        .Character(character) => {
+            output.byte(4);
+            output.integer(character as u32 as u64);
+        },
+        .Text(text) => {
+            output.byte(5);
+            output.text(text);
+        },
+        .Elements(children) => {
+            output.byte(6);
+            output.count(children.length());
+            match catalog.types[value_row(values, id.index)[0].value_type.index].kind {
+                .Record(record) => {
+                    output.byte(1);
+                    for field in catalog.records[record].fields {
+                        output.text(field.name);
+                    }
+                },
+                _ => output.byte(0),
+            }
+            for index in 0..children.length() {
+                let child = children.at(index);
+                if !object(&output, &seen, catalog, modules, values, child) => return false;
+            }
+        },
+        .Vector(vector) => {
+            output.byte(7);
+            output.count(vector.capacity);
+            output.count(vector.elements.length());
+            for child in vector.elements {
+                if !object(&output, &seen, catalog, modules, values, child) => return false;
+            }
+        },
+        .Enum(selected, children) => {
+            output.byte(8);
+            let enumeration = match catalog.types[value_row(
+                    values,
+                    id.index
+                )[0].value_type.index].kind {
+                .Enum(index) => index,
+                _ => {
+                    assert(false, "enum storage has a nominal enum type");
+                },
+            };
+            output.text(catalog.enums[enumeration].cases[selected].name);
+            match catalog.enums[enumeration].profile {
+                .Payload => output.byte(0),
+                .Numeric(profile) => {
+                    if selected >= profile.values.length() => return false;
+                    output.byte(1);
+                    write_type(&output, catalog, modules, .Concrete(profile.underlying));
+                    output.integer(profile.values[selected]);
+                },
+            }
+            output.count(children.length());
+            for index in 0..children.length() {
+                let child = children.at(index);
+                if !object(&output, &seen, catalog, modules, values, child) => return false;
+            }
+        },
+        .EmptySlice => output.byte(9),
+        .Slice(view) => {
+            output.byte(10);
+            output.count(view.start);
+            output.count(view.length);
+            if !object(&output, &seen, catalog, modules, values, view.source) => return false;
+        },
+        .TextView(view) => {
+            output.byte(11);
+            output.count(view.start);
+            output.count(view.length);
+            if !object(&output, &seen, catalog, modules, values, view.source) => return false;
+        },
+        .Range(first, last, inclusive) => {
+            output.byte(12);
+            output.boolean(inclusive);
+            if !object(&output, &seen, catalog, modules, values, first) => return false;
+            if !object(&output, &seen, catalog, modules, values, last) => return false;
+        },
+        .Bytes(bytes) => {
+            output.byte(13);
+            for index in 0usize..32 {
+                output.byte(bytes.lane(index));
+            }
+        },
+        .Floats(lanes) => {
+            output.byte(17);
+            for lane in lanes.to_array() {
+                output.integer(real32_bits(lane) as u64);
+            }
+        },
+        .Mask(mask) => {
+            output.byte(14);
+            output.integer(mask.bits() as u64);
+        },
+        .Pointer(.Null) => output.byte(15),
+        .Callable(.Function(.Source(target))) => {
+            output.byte(16);
+            write_callable(&output, catalog, modules, target);
+        },
+        .Callable(.Function(.Instance(target))) => {
+            output.byte(16);
+            write_callable(&output, catalog, modules, catalog.functions[target.index].callable);
+        },
+        .Pointer(.Address(_, _))
+            | .Callable(_)
+            | .Operation(_)
+            | .Pending(_)
+            | .Native(_) => return false,
+    }
+    return true;
+}
+
+const fn fingerprint_static(
+    catalog: CatalogView,
+    values: StaticValues,
+    modules: [ParsedModule],
+    root: StaticRootID,
+    purpose: StaticPurpose
+) -> InputEvidence {
+    match loaded_constant(values.loaded, root, purpose) {
+        .Found(value) => {
+            var output = Writer::fingerprint();
+            output.boolean(purpose == .Value);
+            var seen: Vector<ObjectID> = [];
+            if !object(&output, &seen, catalog, modules, values.objects, value) => return .Missing;
+            return finish(output);
+        },
+        .Missing => return .Missing,
+    }
+}
+
+// Instance witnesses compare these complete bytes. The relocated storage graph
+// records actual loaded arguments, including aggregate contents and type identity.
+// A zero count witnesses a staged caller with no static parameters of its own.
+const fn static_arguments(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    values: StaticValues,
+    arguments: [StaticRootID]
+) -> Lookup<Vector<u8>> {
+    var output = Writer::archive();
+    var seen: Vector<ObjectID> = [];
+    output.count(arguments.length());
+    for argument in arguments {
+        match read_value(values, argument, .Value, .Require) {
+            .Found(id) => {
+                if !object(&output, &seen, catalog, modules, values.objects, id) => return .Missing;
+            },
+            .Missing => return .Missing,
+        }
+    }
+    return .Found(output.finish());
+}
+
+const fn fingerprint_lookup(catalog: CatalogView, occurrence: SourceOccurrence) -> InputEvidence =>
+    // The subject owns the stable occurrence and purpose. This observation is
+    // registry presence only; the subsequent Static read observes actual content.
+    match lookup_root(catalog.roots, occurrence) {
+        .Missing => .Missing,
+        .Found(_) => .Known(0, 1),
+    };

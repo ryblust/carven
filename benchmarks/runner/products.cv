@@ -1,0 +1,86 @@
+import .measure using { measure_products, verify_products }
+import .options using { parse_products, product_cases, product_usage }
+import .prepare using { build_products, prepare_products }
+import .process using Digests;
+import .support using BenchmarkError;
+import .workspace using new_report;
+import std::fs using {
+    FileError,
+    create_directories,
+    join,
+    parent,
+    read_text,
+    resolve,
+    write_text_atomic
+}
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+
+fn run_products(project: str, arguments: [String], suite: str) throw FileError + BenchmarkError {
+    for arg in arguments {
+        if arg == "--help" || arg == "-h" {
+            println(f"usage: carven interpret run.cv -- {suite} {product_usage}");
+            println("Cases");
+            for name in product_cases(suite) {
+                println(f"  {name}");
+            }
+            return;
+        }
+    }
+    var options = parse_products(arguments, suite)?;
+    if options.work.is_empty() {
+        if options.mode == .Measure =>
+            throw BenchmarkError::Failed("--measure-only requires --work");
+        let report = new_report(project, suite)?;
+        options.work = join(report, "work");
+        if options.output.is_empty() => options.output = join(report, "comparison.json");
+    }
+    let work = resolve(options.work)?;
+    let manifest = join(work, "prepared.json");
+    let output = if options.output.is_empty() { join(work, "comparison.json") }
+    else { resolve(options.output)? };
+    let mode = options.mode;
+    try {
+        var prepared = JSONValue::object();
+        if mode == .Measure {
+            prepared = JSONValue::parse(read_text(manifest)?)?;
+        } else {
+            var build = prepare_products(project, work, options)?;
+            let digests = Digests::new(build.logs)?;
+            let identity = build_products(&build, digests)?;
+            let admission = verify_products(work, build.root, build.binaries, digests)?;
+            prepared.set("identity", &&identity)?;
+            let commands = build.commands;
+            prepared.set("commands", &&commands)?;
+            prepared.set("admission", &&admission)?;
+            prepared.set("binaries", (&&build).binaries)?;
+            write_text_atomic(manifest, prepared.to_json()?)?;
+        }
+        if mode == .Prepare {
+            println(f"Verified products in {work}");
+            return;
+        }
+        let logs = join(work, "logs");
+        create_directories(logs)?;
+        let digests = Digests::new(logs)?;
+        let results = measure_products(
+            work,
+            prepared,
+            options.cases,
+            suite,
+            options.rounds,
+            options.minimum_ms,
+            digests
+        )?;
+        var report = JSONValue::object();
+        report.set("prepared", &&prepared)?;
+        report.set("rounds", JSONValue::unsigned_integer(options.rounds as u64))?;
+        report.set("minimum_ms", JSONValue::unsigned_integer(options.minimum_ms))?;
+        report.set("results", &&results)?;
+        create_directories(parent(output))?;
+        write_text_atomic(output, report.to_json()?)?;
+        println(f"Results: {output}");
+    } catch {
+        JSONParseError(error) => throw BenchmarkError::ParseEvidence(manifest, error),
+        JSONValueError(error) => throw BenchmarkError::Evidence(manifest, error),
+    }
+}

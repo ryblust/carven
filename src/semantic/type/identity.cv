@@ -1,0 +1,637 @@
+import .canonical using { CallableShape, CppName, CppOperation, CppQuery, CppScope }
+import .forms using {
+    same_failure_ref,
+    definition_row,
+    ArrayExtent,
+    ArgumentRef,
+    BoundKind,
+    BoundTypeID,
+    FailureRef,
+    TypeForms,
+    TypeFormView,
+    TypeParameter,
+    TypeRef,
+    type_form_view
+}
+import frontend.parsing.tree using ParameterAccess;
+import semantic.program.model using { ConstructionRequest, DeclID }
+import std::collections using { hash_text, digest }
+
+const fn same_ref(left: TypeRef, right: TypeRef) -> bool =>
+    match left {
+        .Concrete(value) => match right {
+            .Concrete(other) => value.index == other.index,
+            .Bound(_) => false,
+        },
+        .Bound(value) => match right {
+            .Bound(other) => value.index == other.index,
+            .Concrete(_) => false,
+        },
+    };
+
+const fn same_parameter(left: TypeParameter, right: TypeParameter) -> bool =>
+    left.owner.index == right.owner.index && left.index == right.index;
+
+private const fn same_refs(left: [TypeRef], right: [TypeRef]) -> bool {
+    if left.length() != right.length() => return false;
+    for index in 0..left.length() {
+        if !same_ref(left[index], right[index]) => return false;
+    }
+    return true;
+}
+
+const fn same_argument(left: ArgumentRef, right: ArgumentRef) -> bool =>
+    match left {
+        .Type(value) => match right {
+            .Type(other) => same_ref(value, other),
+            .Failures(_) => false,
+        },
+        .Failures(values) => match right {
+            .Failures(others) => same_failure_ref(values, others),
+            .Type(_) => false,
+        },
+    };
+
+private const fn same_arguments(left: [ArgumentRef], right: [ArgumentRef]) -> bool {
+    if left.length() != right.length() => return false;
+    for index in 0..left.length() {
+        if !same_argument(left[index], right[index]) => return false;
+    }
+    return true;
+}
+
+private const fn same_scope(left: CppScope, right: CppScope) -> bool =>
+    match left {
+        .Global => match right {
+            .Global => true,
+            .Module(_) => false,
+        },
+        .Module(value) => match right {
+            .Module(other) => value == other,
+            .Global => false,
+        },
+    };
+
+private const fn same_cpp(left: CppName<TypeRef>, right: CppName<TypeRef>) -> bool {
+    if !same_scope(left.scope, right.scope) || left.parts.length() != right.parts.length() {
+        return false;
+    }
+    for index in 0..left.parts.length() {
+        if left.parts[index].name != right.parts[index].name
+            || !same_refs(left.parts[index].arguments, right.parts[index].arguments) =>
+            return false;
+    }
+    return true;
+}
+
+private const fn same_cpp_operation(
+    left: CppOperation<CppName<TypeRef>>,
+    right: CppOperation<CppName<TypeRef>>
+) -> bool =>
+    match left {
+        .Name(name) => match right {
+            .Name(other) => same_cpp(name, other),
+            _ => false,
+        },
+        .Call(name) => match right {
+            .Call(other) => same_cpp(name, other),
+            _ => false,
+        },
+        .Construct(name) => match right {
+            .Construct(other) => same_cpp(name, other),
+            _ => false,
+        },
+        .Index => match right {
+            .Index => true,
+            _ => false,
+        },
+        .Invoke => match right {
+            .Invoke => true,
+            _ => false,
+        },
+        .Member(name) => match right {
+            .Member(other) => name == other,
+            _ => false,
+        },
+        .Method(name) => match right {
+            .Method(other) => name == other,
+            _ => false,
+        },
+    };
+
+private const fn same_cpp_query(left: CppQuery<TypeRef>, right: CppQuery<TypeRef>) -> bool {
+    if !same_cpp_operation(left.operation, right.operation)
+        || left.operands.length() != right.operands.length() =>
+        return false;
+    for index in 0..left.operands.length() {
+        if left.operands[index].access != right.operands[index].access
+            || !same_ref(left.operands[index].value_type, right.operands[index].value_type)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+private const fn same_extent(left: ArrayExtent, right: ArrayExtent) -> bool =>
+    match left {
+        .Known(value) => match right {
+            .Known(other) => value == other,
+            _ => false,
+        },
+        .Source(value) => match right {
+            .Source(other) =>
+                value.module == other.module && value.expression.index == other.expression.index,
+            _ => false,
+        },
+    };
+
+private const fn same_callable(
+    left: CallableShape<TypeRef, FailureRef>,
+    right: CallableShape<TypeRef, FailureRef>
+) -> bool {
+    if !same_ref(left.result, right.result)
+        || !same_failure_ref(left.failures, right.failures)
+        || left.parameters.length() != right.parameters.length() =>
+        return false;
+    for index in 0..left.parameters.length() {
+        let first = left.parameters[index];
+        let second = right.parameters[index];
+        if first.stage != second.stage
+            || first.access != second.access
+            || !same_ref(first.value_type, second.value_type) =>
+            return false;
+    }
+    return true;
+}
+
+private const fn same_kind(left: BoundKind, right: BoundKind) -> bool =>
+    match left {
+        .Parameter(value) => match right {
+            .Parameter(other) => same_parameter(value, other),
+            _ => false,
+        },
+        .Apply(value) => match right {
+            .Apply(other) =>
+                value.definition.index == other.definition.index
+                && same_arguments(value.arguments, other.arguments),
+            _ => false,
+        },
+        .Pointer(value, access) => match right {
+            .Pointer(other, mode) => access == mode && same_ref(value, other),
+            _ => false,
+        },
+        .Slice(value) => match right {
+            .Slice(other) => same_ref(value, other),
+            _ => false,
+        },
+        .Array(value, source) => match right {
+            .Array(other, target) => same_ref(value, other) && same_extent(source, target),
+            _ => false,
+        },
+        .Tuple(values) => match right {
+            .Tuple(others) => same_refs(values, others),
+            _ => false,
+        },
+        .Callable(shape) => match right {
+            .Callable(other) => same_callable(shape, other),
+            _ => false,
+        },
+        .Cpp(value) => match right {
+            .Cpp(other) => same_cpp(value, other),
+            _ => false,
+        },
+        .CppQuery(value) => match right {
+            .CppQuery(other) => same_cpp_query(value, other),
+            _ => false,
+        },
+    };
+
+// Hashes select candidates only. Identity is the complete, immutable recipe;
+// member preparation and completion never participate in the key.
+private const fn mix(hash: u64, word: u64) -> u64 => (hash ^ word) * 1099511628211u64;
+
+private const fn reference_hash(type: TypeRef) -> u64 =>
+    match type {
+        .Concrete(id) => digest((0usize, id.index)),
+        .Bound(id) => digest((1usize, id.index)),
+    };
+
+private const fn access_hash(access: ParameterAccess) -> u64 =>
+    match access {
+        .Read => 0,
+        .Write => 1,
+        .Take => 2,
+    };
+
+private const fn arguments_hash(definition: DeclID, arguments: [ArgumentRef]) -> u64 {
+    var hash = digest((1usize, definition.index, arguments.length()));
+    for argument in arguments {
+        hash = mix(
+            hash,
+            match argument {
+                .Type(type) => mix(0, reference_hash(type)),
+                .Failures(reference) => match reference {
+                    .Recipe(id) => digest((1usize, id.index)),
+                    .Callable(id) => digest((2usize, id.index)),
+                },
+            }
+        );
+    }
+    return hash;
+}
+
+private const fn cpp_hash(name: CppName<TypeRef>) -> u64 {
+    var hash = match name.scope {
+        .Global => 0u64,
+        .Module(id) => digest((1usize, id)),
+    };
+    hash = mix(hash, name.parts.length() as u64);
+    for part in name.parts {
+        hash = mix(hash, hash_text(part.name));
+        hash = mix(hash, part.arguments.length() as u64);
+        for type in part.arguments {
+            hash = mix(hash, reference_hash(type));
+        }
+    }
+    return hash;
+}
+
+private const fn query_hash(query: CppQuery<TypeRef>) -> u64 {
+    var hash = match query.operation {
+        .Name(name) => mix(0, cpp_hash(name)),
+        .Call(name) => mix(1, cpp_hash(name)),
+        .Construct(name) => mix(2, cpp_hash(name)),
+        .Invoke => 3u64,
+        .Index => 6u64,
+        .Member(name) => mix(4, hash_text(name)),
+        .Method(name) => mix(5, hash_text(name)),
+    };
+    hash = mix(hash, query.operands.length() as u64);
+    for operand in query.operands {
+        hash = mix(mix(hash, reference_hash(operand.value_type)), access_hash(operand.access));
+    }
+    return hash;
+}
+
+private const fn recipe_hash(kind: BoundKind) -> u64 =>
+    match kind {
+        .Parameter(value) => digest((0usize, value.owner.index, value.index)),
+        .Apply(value) => arguments_hash(value.definition, value.arguments),
+        .Pointer(type, access) => mix(mix(2, reference_hash(type)), access_hash(access)),
+        .Slice(type) => mix(3, reference_hash(type)),
+        .Array(type, extent) => mix(
+            mix(4, reference_hash(type)),
+            match extent {
+                .Known(count) => digest((0usize, count, 0usize)),
+                .Source(value) => digest((1usize, value.module, value.expression.index)),
+            }
+        ),
+        .Tuple(types) => {
+            var hash = mix(5, types.length() as u64);
+            for type in types {
+                hash = mix(hash, reference_hash(type));
+            }
+            hash
+        },
+        .Cpp(name) => mix(6, cpp_hash(name)),
+        .CppQuery(query) => mix(7, query_hash(query)),
+        .Callable(shape) => {
+            var hash = mix(8, reference_hash(shape.result));
+            hash = mix(hash, shape.parameters.length() as u64);
+            for parameter in shape.parameters {
+                hash = mix(hash, reference_hash(parameter.value_type));
+                hash = mix(hash, access_hash(parameter.access));
+                hash = mix(hash, parameter.stage as u64);
+            }
+            mix(
+                hash,
+                match shape.failures {
+                    .Recipe(id) => digest((0usize, id.index)),
+                    .Callable(id) => digest((1usize, id.index)),
+                }
+            )
+        },
+    };
+
+private const fn find_bound(forms: TypeFormView, kind: BoundKind, hash: u64) -> usize {
+    if forms.nodes.is_empty() => return 0;
+    let bucket = (hash as usize) & (forms.bound_buckets.length() - 1);
+    for index in forms.bound_buckets[bucket] {
+        if forms.bound_hashes[index] == hash && same_kind(forms.nodes[index].kind, kind) {
+            return index;
+        }
+    }
+    return forms.nodes.length();
+}
+
+private const fn grow_index(&forms: TypeForms, capacity: usize) {
+    var buckets: Vector<Vector<usize>> = [];
+    for _ in 0..capacity {
+        buckets.push([]);
+    }
+    for index in 0..forms.bound_hashes.length() {
+        let bucket = (forms.bound_hashes[index] as usize) & (capacity - 1);
+        buckets[bucket].push(index);
+    }
+    forms.bound_buckets = &&buckets;
+}
+
+private const fn insert_bound(&forms: TypeForms, &&kind: BoundKind, hash: u64) -> TypeRef {
+    let capacity = forms.bound_buckets.length();
+    if capacity == 0 => grow_index(&forms, 8);
+    else if forms.nodes.length() + 1 > capacity - capacity / 4 {
+        let grown = capacity * 2;
+        assert(grown > capacity, "type recipe index capacity grows");
+        grow_index(&forms, grown);
+    }
+    let id = BoundTypeID { index: forms.nodes.length() };
+    match kind {
+        .Apply(_) => forms.pending_applications.push(id),
+        _ => {},
+    }
+    forms.nodes.push({
+        kind: &&kind,
+        members_complete: false
+    });
+    forms.bound_hashes.push(hash);
+    let bucket = (hash as usize) & (forms.bound_buckets.length() - 1);
+    forms.bound_buckets[bucket].push(id.index);
+    return .Bound(id);
+}
+
+const fn intern_bound(&forms: TypeForms, &&kind: BoundKind) -> TypeRef {
+    match kind {
+        .Tuple(values) => assert(!values.is_empty(), "Unit uses its concrete builtin type"),
+        _ => {},
+    }
+    let hash = recipe_hash(kind);
+    let found = find_bound(type_form_view(forms), kind, hash);
+    if found != forms.nodes.length() => return .Bound({ index: found });
+    return insert_bound(&forms, &&kind, hash);
+}
+
+const fn require_bound(
+    forms: TypeFormView,
+    &&kind: BoundKind
+) -> TypeRef throw ConstructionRequest {
+    let found = find_bound(forms, kind, recipe_hash(kind));
+    if found != forms.nodes.length() => return .Bound({ index: found });
+    throw .Bound(&&kind);
+}
+
+private const fn find_application(
+    forms: TypeFormView,
+    definition: DeclID,
+    arguments: [ArgumentRef]
+) -> usize {
+    if forms.nodes.is_empty() => return 0;
+    let hash = arguments_hash(definition, arguments);
+    let bucket = (hash as usize) & (forms.bound_buckets.length() - 1);
+    for index in forms.bound_buckets[bucket] {
+        if forms.bound_hashes[index] != hash => continue;
+        match forms.nodes[index].kind {
+            .Apply(value) if value.definition.index == definition.index
+                && same_arguments(value.arguments, arguments) =>
+                return index,
+            _ => {},
+        }
+    }
+    return forms.nodes.length();
+}
+
+const fn application(&forms: TypeForms, definition: DeclID, arguments: [ArgumentRef]) -> TypeRef {
+    let found = find_application(type_form_view(forms), definition, arguments);
+    if found != forms.nodes.length() => return .Bound({ index: found });
+    let hash = arguments_hash(definition, arguments);
+    let values = Vector<ArgumentRef>::from_slice(arguments);
+    return insert_bound(
+        &forms,
+        BoundKind::Apply({
+            definition: definition,
+            arguments: &&values,
+            members: .Unprepared,
+        }),
+        hash
+    );
+}
+
+const fn require_application(
+    forms: TypeFormView,
+    definition: DeclID,
+    arguments: [ArgumentRef]
+) -> BoundTypeID throw ConstructionRequest {
+    let found = find_application(forms, definition, arguments);
+    if found != forms.nodes.length() {
+        let prepared = match forms.nodes[found].kind {
+            .Apply(value) => match value.members {
+                .Unprepared => false,
+                _ => true
+            },
+            _ => false,
+        };
+        if prepared => return { index: found };
+    }
+    let row = definition_row(forms.definitions, definition);
+    if row != forms.definitions.length() {
+        match forms.definitions[row].body {
+            .Unbound(_) => throw .SourceNominal(definition),
+            _ => {},
+        }
+    }
+    if found != forms.nodes.length() => return { index: found };
+    let values = Vector<ArgumentRef>::from_slice(arguments);
+    throw .Bound(
+        .Apply({
+            definition: definition,
+            arguments: &&values,
+            members: .Unprepared,
+        })
+    );
+}
+
+test "Types: recipe identity survives growth and member preparation" {
+    try {
+        var forms = TypeForms {};
+        let first = application(&forms, { index: 2 }, [.Type(.Concrete({ index: 0 }))]);
+        for index in 0usize..256 {
+            intern_bound(
+                &forms,
+                BoundKind::Parameter({
+                    owner: { index: 3 },
+                    index: index,
+                })
+            );
+        }
+        match first {
+            .Bound(id) => {
+                match forms.nodes[id.index].kind {
+                    .Apply(&value) => { value.members = .Record([.Concrete({ index: 1 })]); },
+                    _ => fail("an application retains its recipe"),
+                }
+                forms.nodes[id.index].members_complete = true;
+            },
+            _ => fail("an application has bound identity"),
+        }
+        check(same_ref(first, application(&forms, { index: 2 }, [.Type(.Concrete({ index: 0 }))])));
+        check(
+            same_ref(
+                first,
+                require_bound(
+                    type_form_view(forms),
+                    BoundKind::Apply({
+                        definition: { index: 2 },
+                        arguments: [.Type(.Concrete({ index: 0 }))],
+                        members: .Unprepared,
+                    })
+                )?
+            )
+        );
+        for index in 0usize..256 {
+            let kind = BoundKind::Parameter({
+                owner: { index: 3 },
+                index: index
+            });
+            let copy = kind;
+            let previous = require_bound(type_form_view(forms), &&kind)?;
+            let repeated = intern_bound(&forms, &&copy);
+            check(same_ref(previous, repeated));
+        }
+    } catch {
+        ConstructionRequest(_) => fail("an interned recipe remains available"),
+    }
+}
+
+test "Types: recipe identity distinguishes domains and complete structural keys" {
+    try {
+        let concrete = TypeRef::Concrete({ index: 0 });
+        let bound = TypeRef::Bound({ index: 0 });
+        let keys: Vector<BoundKind> = [
+            .Pointer(concrete, .Read),
+            .Pointer(concrete, .Write),
+            .Pointer(concrete, .Take),
+            .Pointer(bound, .Read),
+            .Slice(concrete),
+            .Slice(bound),
+            .Array(concrete, .Known(2)),
+            .Array(
+                concrete,
+                .Source({
+                    module: 0,
+                    expression: { index: 2 }
+                })
+            ),
+            .Array(
+                concrete,
+                .Source({
+                    module: 1,
+                    expression: { index: 2 }
+                })
+            ),
+            .Tuple([concrete, bound]),
+            .Tuple([bound, concrete]),
+            .Apply({
+                definition: { index: 1 },
+                arguments: [.Type(concrete)],
+                members: .Unprepared,
+                ...
+            }),
+            .Apply({
+                definition: { index: 1 },
+                arguments: [.Failures(.Recipe({ index: 0 }))],
+                members: .Unprepared,
+                ...
+            }),
+            .Apply({
+                definition: { index: 1 },
+                arguments: [.Failures(.Callable({ index: 0 }))],
+                members: .Unprepared,
+                ...
+            }),
+            .Cpp({
+                scope: .Global,
+                parts: [
+                    {
+                        name: "Box",
+                        arguments: [concrete]
+                    }
+                ]
+            }),
+            .Cpp({
+                scope: .Module(0),
+                parts: [
+                    {
+                        name: "Box",
+                        arguments: [concrete]
+                    }
+                ]
+            }),
+            .Cpp({
+                scope: .Global,
+                parts: [
+                    {
+                        name: "Box",
+                        arguments: [bound]
+                    }
+                ]
+            }),
+            .CppQuery({
+                operation: .Member("value"),
+                operands: [
+                    {
+                        value_type: concrete,
+                        access: .Read
+                    }
+                ]
+            }),
+            .CppQuery({
+                operation: .Method("value"),
+                operands: [
+                    {
+                        value_type: concrete,
+                        access: .Read
+                    }
+                ]
+            }),
+            .CppQuery({
+                operation: .Method("value"),
+                operands: [
+                    {
+                        value_type: concrete,
+                        access: .Write
+                    }
+                ]
+            }),
+        ];
+        var forms = TypeForms {};
+        var identities: Vector<TypeRef> = [];
+        for kind in keys {
+            let owned = kind;
+            let identity = intern_bound(&forms, &&owned);
+            for previous in identities {
+                check(!same_ref(previous, identity));
+            }
+            identities.push(identity);
+        }
+        for index in 0..keys.length() {
+            let kind = keys[index];
+            check(same_ref(identities[index], require_bound(type_form_view(forms), &&kind)?));
+        }
+    } catch {
+        ConstructionRequest(_) => fail("an interned recipe remains available"),
+    }
+}
+
+test "Types: missing recipe retains its construction obligation" {
+    let forms = TypeForms {};
+    try {
+        require_bound(type_form_view(forms), BoundKind::Slice(.Concrete({ index: 7 })))?;
+        fail("an unknown recipe must be formed by its owner");
+    } catch {
+        ConstructionRequest(request) => match request {
+            .Bound(kind) => check(same_kind(kind, .Slice(.Concrete({ index: 7 })))),
+            _ => fail("the original recipe is requested"),
+        },
+    }
+}
+

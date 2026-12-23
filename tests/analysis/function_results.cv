@@ -1,0 +1,149 @@
+import compilation.report using CompilationFailure;
+import evaluation.native.model using limited_input;
+import source.text using CompileError;
+import tests.support.analysis using { check_tests, source_diagnostic }
+import tests.support.execution using interpret;
+import std::utf using contains;
+
+test "Function results: form before calls, static evaluation and await" {
+    try {
+        let output = interpret(
+            r"""
+            const fn forward() => select(7);
+            const fn select(value: i32) {
+                match value {
+                    1.. => return value + 1,
+                    _ => return 0,
+                }
+            }
+            const fn even(n: i32) -> bool {
+                if n == 0 => return true;
+                return odd(n - 1);
+            }
+            const fn odd(n: i32) {
+                if n == 0 => return false;
+                return even(n - 1);
+            }
+            const fn retain<T>(&&value: T) => value;
+            const answer = forward();
+            fn unit() { return; }
+            fn unit_expression() => unit();
+            async fn number() => 11;
+            async fn later() => await number();
+            fn choose(flag: bool) {
+                if flag => return number();
+                return later();
+            }
+            async fn main() {
+                unit_expression();
+                println(answer, odd(5), retain(3), await choose(false));
+            }
+            """.bytes,
+            [],
+            limited_input(1000000, .Empty)
+        )?;
+        check(output.text(.Standard) == "8 true 3 11\n");
+    } catch {
+        CompilationFailure(error) => fail(source_diagnostic(error).message),
+    }
+}
+
+test "Function results: failed operands do not constrain successful returns" {
+    try {
+        let output = interpret(
+            r"""
+            struct Fault {}
+            private fn fail_first(flag: bool) {
+                if flag {
+                    return if true { throw Fault {}; } else { throw Fault {}; };
+                }
+                return 7;
+            }
+            private fn fail_last(flag: bool) {
+                if !flag => return 9;
+                return if true { throw Fault {}; } else { throw Fault {}; };
+            }
+            private fn fail_only() throw Fault => if true { throw {}; } else { throw {}; };
+            fn main() throw Fault {
+                println(fail_first(false)?, fail_last(false)?);
+                try {
+                    fail_only()?;
+                } catch {
+                    Fault(_) => println("unit failure"),
+                }
+            }
+            """.bytes,
+            [],
+            limited_input(1000000, .Empty)
+        )?;
+        check(output.text(.Standard) == "7 9\nunit failure\n");
+    } catch {
+        CompilationFailure(error) => fail(source_diagnostic(error).message),
+    }
+}
+
+test "Function results: only successful branches supply a value" {
+    try {
+        let output = interpret(
+            r"""
+            struct Fault {}
+            private const fn choose(flag: bool) -> i32 => match flag {
+                true => 42,
+                false => assert(false, "no value"),
+            };
+            private const fn select(flag: bool) => if flag { choose(flag) } else { assert(false); };
+            private const fn recover(flag: bool) -> i32 throw Fault {
+                if !flag => throw Fault {};
+                return select(flag);
+            }
+            private const fn blocked(flag: bool) -> i32 {
+                return try { recover(flag)? } catch { Fault(_) => assert(false, "blocked"), };
+            }
+            private fn impossible(flag: bool) -> i32 {
+                if flag => assert(false);
+                assert(false);
+            }
+            const result = blocked(true);
+            fn main() { println(result, blocked(true)); }
+            """.bytes,
+            [],
+            limited_input(1000000, .Empty)
+        )?;
+        check(output.text(.Standard) == "42 42\n");
+    } catch {
+        CompilationFailure(error) => fail(source_diagnostic(error).message),
+    }
+}
+
+test "Function results: report cycles, conflicts and missing returns" {
+    for (source, message) in [
+        (
+            "fn first() => second(); fn second() { return first(); }",
+            "result inference forms a cycle"
+        ),
+        (
+            "fn value(flag: bool) -> i32 { return if flag { 7 } else { assert(flag); }; }",
+            "value-control branch requires a result"
+        ),
+        (
+            "fn assert(v: bool) {} fn value() -> i32 { assert(false); }",
+            "complete without returning"
+        ),
+        (
+            "fn value(flag: bool) -> i32 { return if flag { 7 } else { assert(false); missing(); }; }",
+            "unknown function name 'missing'"
+        ),
+        ("fn repeat() { return repeat(); }", "result inference forms a cycle"),
+        ("fn value(flag: bool) { if flag => return 1u8; return 2; }", "i32"),
+        ("fn value(flag: bool) { if flag => return 2; return 1u8; }", "u8"),
+        ("fn value(flag: bool) { if flag => return 2; return; }", "requires a return operand"),
+        ("fn value(flag: bool) { if flag => return 2; }", "complete without returning"),
+    ] {
+        try {
+            check_tests(source.bytes)?;
+            fail("invalid inferred function result was accepted");
+        } catch {
+            CompileError(error) => check(contains(error.message, message), error.message),
+        }
+    }
+}

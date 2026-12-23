@@ -1,0 +1,1 @@
+import(cpp) fn pair() -> (i32, i32) = ::provider_fixture::pair;

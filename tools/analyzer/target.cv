@@ -1,0 +1,66 @@
+import compilation.reuse using { digest, workspace_key }
+import compilation.store using archive_source;
+import semantic.product.archive.storage using ArchiveSource;
+import source.file using { SourceLimit, read_source_bytes }
+import std::fs using { FileError, canonical, join }
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::utf using UTF8Error;
+
+const fn selected_target(configuration: JSONValue) -> JSONValue throw JSONValueError {
+    if !configuration.has("declaration")? => return JSONValue::null();
+    let declaration = configuration.get("declaration")?;
+    if !configuration.get_str("target")?.is_empty() => return declaration;
+
+    var selected = JSONValue::null();
+    for target in declaration.elements_at("targets")? {
+        if target.get_str("role")? != "product"
+            || target.get_bool("disabled")?
+            || target.get_str("kind")? == "source-library" =>
+            continue;
+        if selected.kind() != .Null => return JSONValue::null();
+        selected = target;
+    }
+    return selected;
+}
+
+// Reuse only an unambiguous successful executable build. Current overlays
+// still have to discharge each interface's ordinary semantic observations.
+const fn workspace_archive(request: JSONValue) -> ArchiveSource {
+    try {
+        let configuration = request.get("configuration")?;
+        let target = selected_target(configuration)?;
+        let name = configuration.get_str("target")?;
+        if target.kind() == .Null
+            || target.get_str("role")? != "product"
+            || target.get_bool("disabled")?
+            || target.get_str("kind")? != "executable"
+            || (!name.is_empty() && name != target.get_str("name")?) =>
+            return {};
+        let root = canonical(request.get_str("root")?)?;
+        let state = canonical(join(root, target.get_str("state")?))?;
+        let directory = join(state, "semantic");
+        let path = join(directory, "interfaces.json");
+        if canonical(path)? != path => return {};
+        let bytes = read_source_bytes(path, 256 * 1024)?;
+        var index = JSONValue::parse(str::from_utf8(bytes)?)?;
+        if index.get_str("target")? != target.get_str("name")?
+            || index.get_str("profile")? != configuration.get_str("profile")? =>
+            return {};
+        index.erase("target")?;
+        index.erase("profile")?;
+        let seal = index.get_string("seal")?;
+        if index.erase("seal")? != 1 || digest(index.to_json()?.bytes) != seal => return {};
+        let sdk = canonical(request.get_str("sdk")?)?;
+        let generated = canonical(join(root, target.get_str("generated")?))?;
+        var roots: Vector<String> = [];
+        for item in target.elements_at("sources")? {
+            roots.push(canonical(join(root, item.as_str()?))?);
+        }
+        let scope = workspace_key(root, sdk, generated, roots);
+        if scope.is_empty() || scope != index.get_str("scope")? => return {};
+        return archive_source(directory, index)?;
+    } catch {
+        FileError(_) | SourceLimit(_) | UTF8Error(_) | JSONParseError(_) | JSONValueError(_) =>
+            return {},
+    }
+}

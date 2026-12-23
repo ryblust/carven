@@ -1,0 +1,1120 @@
+import .binary using { binary_type, normalize_simd_operand, binary_operand_context }
+import .binding using {
+    local_value,
+    check_binding,
+    check_iteration_binding,
+    pending_target,
+    postpone
+}
+import .branches using { ControlType, region_context, generic_selection, check_inactive }
+import .context using {
+    missing_return,
+    append_value,
+    return_type,
+    return_value,
+    check_write_access,
+    BodyInput,
+    BodyState,
+    local_id_index,
+    expanded_input,
+    ExitKind,
+    FlowExit,
+    RegionResult,
+    ValueFact,
+    exit_index,
+    flow_exits,
+    merge_flow,
+    publish_region,
+    query_step,
+    record_failures,
+    require_resolved,
+    single_flow,
+    same_exit,
+}
+import .control using { check_condition, check_control, defer_result }
+import .draft using { attempt, checkpoint, restore, rollback, scope }
+import .expr using {
+    check_expression,
+    needs_destination,
+    independent,
+    component,
+    construct_expression,
+    contextual_literal,
+}
+import .iteration using { check_iterable, enter_step, iteration_cursor }
+import .result using record_return_type;
+import .scope using awaits_value;
+import frontend.lexing.token using TokenKind;
+import frontend.parsing.tree using { BranchBody, CForForm, ExprID, OptionalExpr, Statement }
+import semantic.failure.graph using { single_failure, type_failures }
+import semantic.program.catalog using application_is_rigid;
+import semantic.program.model using {
+    ConstructionRequest,
+    RegionID,
+    CheckedOptionalRegion,
+    CheckedOptionalValue,
+    CheckedStatement,
+    CheckedStatementKind,
+    ControlID,
+    ControlRole,
+    ValueID
+}
+import semantic.reflection.metadata using { OpenFields, open_fields }
+import semantic.type.canonical using { AssignmentOperation, assignment_binary }
+import semantic.type.forms using TypeRef;
+import semantic.type.graph using RecipeWalk;
+import semantic.type.proof using require_failure_payload;
+import semantic.type.query using {
+    ExpectedType,
+    TypeModel,
+    body_type_model,
+    shape,
+    builtin_type,
+    integer,
+    prove_same_type,
+    simd_type_layout,
+    is_builtin,
+}
+import source.text using { CompileError, Span, byte_span, compile_error, span_text }
+import std::core using swap;
+
+private const fn require_discardable(
+    model: TypeModel,
+    value: TypeRef,
+    span: Span
+) -> void throw CompileError {
+    match shape(model, value) {
+        .Operation(_) => throw compile_error(span, "a discarded cold operation never executes"),
+        _ => {}
+    }
+}
+
+private const fn assignment(token: TokenKind) -> AssignmentOperation =>
+    match token {
+        .Equal => .Set,
+        .PlusEqual => .Add,
+        .MinusEqual => .Subtract,
+        .StarEqual => .Multiply,
+        .SlashEqual => .Divide,
+        .PercentEqual => .Remainder,
+        .ShiftLeftEqual => .ShiftLeft,
+        .ShiftRightEqual => .ShiftRight,
+        .AmpersandEqual => .BitAnd,
+        .PipeEqual => .BitOr,
+        .CaretEqual => .BitXor,
+        _ => {
+            assert(false, "unexpected assignment operation");
+        },
+    };
+
+private const fn finish_loop(body: [FlowExit], conditional: bool) -> Vector<FlowExit> {
+    var flow: Vector<FlowExit> = [];
+    if conditional => flow = single_flow(.Normal);
+    for exit in body {
+        if same_exit(exit.kind, .Normal) || same_exit(exit.kind, .Continue) {
+            if conditional => merge_flow(&flow, single_flow(.Normal));
+        } else if same_exit(exit.kind, .Break) {
+            merge_flow(&flow, single_flow(.Normal));
+        } else {
+            merge_flow(&flow, [exit]);
+        }
+    }
+    return flow;
+}
+
+private enum StatementProduct {
+    None,
+    Some(CheckedStatementKind),
+}
+
+private const fn check_while(
+    input: BodyInput,
+    source: OptionalExpr,
+    body_source: [Statement],
+    step_source: [Statement],
+    span: Span,
+    &state: BodyState
+) -> (CheckedStatementKind, Vector<FlowExit>) throw CompileError + ConstructionRequest {
+    let condition = check_condition(input, source, &state, false, span)?;
+    var completes = true;
+    var effects: Vector<FlowExit> = [];
+    match condition {
+        .Absent => {},
+        .Present(value) => {
+            record_failures(state, value, &effects);
+            completes = state.output.expressions[value.index].exits.normal;
+        },
+    }
+    state.loop_depth += 1;
+    let body = check_block(input, body_source, &state)?;
+    state.loop_depth -= 1;
+    var steps = CheckedOptionalRegion::Absent;
+    let conditional = match source {
+        .Value(_) => true,
+        .None => false
+    };
+    if completes => merge_flow(&effects, finish_loop(body.flow, conditional));
+    if !step_source.is_empty() {
+        let step = check_block(input, step_source, &state)?;
+        if completes
+            && (exit_index(body.flow, .Normal) != body.flow.length()
+                || exit_index(body.flow, .Continue) != body.flow.length())
+        {
+            for exit in step.flow {
+                if !same_exit(exit.kind, .Normal) => merge_flow(&effects, [exit]);
+            }
+        }
+        let region = (&&step).region;
+        steps = .Present(publish_region(&state, &&region));
+    }
+    let region = (&&body).region;
+    let body_id = publish_region(&state, &&region);
+    return (.While(condition, body_id, steps), &&effects);
+}
+
+private const fn check_c_for(
+    input: BodyInput,
+    source: CForForm,
+    span: Span,
+    &state: BodyState
+) -> (CheckedStatementKind, Vector<FlowExit>) throw CompileError + ConstructionRequest {
+    let before = scope(state);
+    var initializer = check_statements(input, source.initializer, &state)?;
+    let (kind, loop_flow) = check_while(
+        input,
+        .Value(source.condition),
+        source.body,
+        source.steps,
+        span,
+        &state
+    )?;
+    let normal = exit_index(initializer.flow, .Normal);
+    if normal < initializer.flow.length() {
+        initializer.flow.remove(normal);
+        merge_flow(&initializer.flow, loop_flow);
+    }
+    initializer.region.statements.push({ kind, span, flow_exits(loop_flow) });
+    initializer.region.exits = flow_exits(initializer.flow);
+    restore(&state, before);
+    let flow = initializer.flow;
+    let scope = (&&initializer).region;
+    let region = publish_region(&state, &&scope);
+    let id = ControlID { index: state.output.controls.length() };
+    state.output.controls.push({
+        role: .Statement,
+        kind: .Region(region),
+        span: span,
+        exits: flow_exits(flow),
+        ...
+    });
+    return (.Control(id), &&flow);
+}
+
+private const fn check_statement(
+    input: BodyInput,
+    statement: Statement,
+    start: usize,
+    &state: BodyState,
+    &checked: Vector<CheckedStatement>
+) -> Vector<FlowExit> throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    var product = StatementProduct::None;
+    var effects: Vector<FlowExit> = [];
+    var direct_exit = ExitKind::Normal;
+    var nested_flow: Vector<FlowExit> = [];
+    var nested = false;
+    match statement.kind {
+        .Bind(_, _, _, _) | .ConstBlock(_, _) => {
+            let child = match statement.kind {
+                .Bind(_, .Async, _, _) => true,
+                _ => false,
+            };
+            let binding = check_binding(input, statement, start, &state)?;
+            match binding.value {
+                .Absent => {},
+                .Present(value) => {
+                    record_failures(state, value, &effects);
+                    product = .Some(
+                        if child {
+                            CheckedStatementKind::StartChild(binding.target.holder, value)
+                        } else {
+                            .Bind(binding.target, value)
+                        }
+                    );
+                    if !state.output.expressions[value.index].exits.normal => nested = true;
+                },
+            }
+        },
+        .Assign(target_source, _, _) | .Update(target_source, _) => {
+            var target = ValueID {};
+            match component(input, target_source, &state, .Infer)? {
+                .Found(value) => { target = value; },
+                .Missing(_) => {
+                    match statement.kind {
+                        .Assign(_, _, source) => independent(input, source, &state)?,
+                        _ => {},
+                    }
+                    throw ConstructionRequest::StaticBinding(input.module, statement.span, []);
+                },
+            }
+            let expected = state.output.expressions[target.index].value_type;
+            require_resolved(&state, target, statement.span);
+            record_failures(state, target, &effects);
+            let (selected, value) = match statement.kind {
+                .Assign(_, operation, source) => {
+                    let selected = assignment(operation);
+                    let simd = match simd_type_layout(model, expected) {
+                        .Present(layout) => is_builtin(model, expected, layout.vector),
+                        .Absent => false,
+                    };
+                    let value = if selected != .Set && simd {
+                        let value = construct_expression(
+                            input,
+                            source,
+                            &state,
+                            binary_operand_context(model, expected),
+                            false
+                        )?;
+                        normalize_simd_operand(input, value, expected, &state, statement.span)?
+                    } else {
+                        check_expression(input, source, &state, .Type(expected))?
+                    };
+                    (selected, value)
+                },
+                .Update(_, operation) => {
+                    if !integer(model, expected) => throw compile_error(
+                        statement.span,
+                        "updates currently require a builtin integer target"
+                    );
+                    let value = append_value(
+                        &state,
+                        .Integer(1),
+                        expected,
+                        byte_span(statement.span.start as usize, statement.span.start as usize + 2),
+                        ValueFact {}
+                    );
+                    (
+                        if operation == .PlusPlus {
+                            AssignmentOperation::Add
+                        } else {
+                            .Subtract
+                        },
+                        value
+                    )
+                },
+                _ => {
+                    assert(false, "assignment construction has an assignment or update source");
+                },
+            };
+            require_resolved(&state, value, statement.span);
+            if state.output.expressions[target.index].exits.normal =>
+                record_failures(state, value, &effects);
+            check_write_access(state, target, statement.span)?;
+            if selected == .Set {
+                match state.output.expressions[target.index].kind {
+                    .Local(destination) => match state.output.expressions[value.index].kind {
+                        .Take(original) => match state.output.expressions[original.index].kind {
+                            .Local(owner) if owner == destination => throw compile_error(
+                                statement.span,
+                                "an owner cannot be assigned directly from its own Take"
+                            ),
+                            _ => {},
+                        },
+                        _ => {},
+                    },
+                    _ => {},
+                }
+            }
+            if selected != .Set {
+                let result = binary_type(
+                    model,
+                    assignment_binary(selected),
+                    expected,
+                    state.output.expressions[value.index].value_type,
+                    statement.span
+                )?;
+                if prove_same_type(model, result, expected) == .No => throw compile_error(
+                    statement.span,
+                    "compound assignment changes its target type"
+                );
+            }
+            product = .Some(.Assign(target, selected, value));
+            if !state.output.expressions[target.index].exits.normal
+                || !state.output.expressions[value.index].exits.normal =>
+                nested = true;
+        },
+        .Return(source) => {
+            let result_type = return_type(input, statement.span)?;
+            if !state.value_boundaries.is_empty() =>
+                throw compile_error(statement.span, "return cannot leave a value control region");
+            let expected: ExpectedType = match state.function_result {
+                .Declared if !state.conditional.is_empty()
+                    && RecipeWalk::depends_on(model.forms, result_type, state.conditional) =>
+                    .Infer,
+                .Declared => .Type(result_type),
+                .Inferred(_) | .Instance => .Infer,
+            };
+            if state.closure_body
+                && state.demand != .None
+                && match state.function_result {
+                    .Inferred(.Infer) => needs_destination(input, source),
+                    _ => false,
+                }
+            {
+                independent(input, source, &state)?;
+                throw ConstructionRequest::StaticBinding(input.module, statement.span, []);
+            }
+            var source_value = ValueID {};
+            match state.function_result {
+                .Inferred(_) | .Instance => { match local_value(input, source, expected, &state)? {
+                        .Present(id) => { source_value = id; },
+                        .Absent => return single_flow(.Normal),
+                    } },
+                _ => { source_value = check_expression(input, source, &state, expected)?; },
+            }
+            let value = return_value(&state, source_value, statement.span)?;
+            require_resolved(&state, value, statement.span);
+            record_failures(state, value, &effects);
+            product = .Some(.Return(value));
+            direct_exit = .Return;
+            if state.output.expressions[value.index].exits.normal {
+                let value_type = state.output.expressions[value.index].value_type;
+                record_return_type(
+                    model,
+                    &state.function_result,
+                    value_type,
+                    input.syntax.expressions[source.index].span
+                )?;
+            } else {
+                nested = true;
+            }
+        },
+        .ReturnVoid => {
+            let result_type = return_type(input, statement.span)?;
+            if !state.value_boundaries.is_empty() =>
+                throw compile_error(statement.span, "return cannot leave a value control region");
+            let unit = builtin_type(model, .Void);
+            match state.function_result {
+                .Inferred(.Type(expected)) if prove_same_type(model, expected, unit) != .Yes =>
+                    throw CompileError {
+                        code: .MissingReturn,
+                        span: statement.span,
+                        message: "a value-returning function requires a return operand",
+                        ...
+                    },
+                .Inferred(_) => record_return_type(
+                    model,
+                    &state.function_result,
+                    unit,
+                    statement.span
+                )?,
+                .Declared if prove_same_type(model, result_type, unit) != .Yes =>
+                    throw CompileError {
+                        code:.MissingReturn,
+                        span:statement.span,
+                        message:"a value-returning function requires a return operand",
+                        ...
+                    },
+                .Declared | .Instance => {},
+            }
+            product = .Some(.ReturnVoid);
+            direct_exit = .Return;
+        },
+        .Expression(source) => {
+            let value = check_expression(input, source, &state, .Infer)?;
+            require_resolved(&state, value, statement.span);
+            require_discardable(
+                model,
+                state.output.expressions[value.index].value_type,
+                statement.span
+            )?;
+            record_failures(state, value, &effects);
+            product = .Some(.Expression(value));
+            if !state.output.expressions[value.index].exits.normal => nested = true;
+        },
+        .Control(source) => {
+            let control = check_control(input, source, &state, .Infer, .Statement, false)?;
+            product = .Some(.Control(control.id));
+            nested_flow = (&&control).flow;
+            nested = true;
+        },
+        .While(condition, body) => {
+            let loop = check_while(input, condition, body, [], statement.span, &state)?;
+            product = .Some(loop.0);
+            nested_flow = (&&loop).1;
+            nested = true;
+        },
+        .CFor(form) => {
+            let loop = check_c_for(input, form, statement.span, &state)?;
+            product = .Some(loop.0);
+            nested_flow = (&&loop).1;
+            nested = true;
+        },
+        .For(form) => {
+            let needs_preparation = form.stage == .Static;
+            if needs_preparation => defer_result(input, &state);
+            let header = match check_iterable(input, form, statement.span, &state)? {
+                .Found(result) => result,
+                .Missing => {
+                    pending_target(input, form.target, &state);
+                    state.loop_depth += 1;
+                    check_block(input, form.body, &state)?;
+                    throw ConstructionRequest::StaticBinding(input.module, statement.span, []);
+                },
+            };
+            let iterable = header.iterable;
+            if !needs_preparation => record_failures(state, iterable, &effects);
+            let before = scope(state);
+            let target = check_iteration_binding(
+                input,
+                form.target,
+                header.element,
+                form.stage,
+                form.access,
+                .Runtime,
+                &state
+            )?;
+            state.loop_depth += 1;
+            let view = if needs_preparation { match open_fields(input, state, iterable) {
+                    .Found(fields) => fields,
+                    .Missing => OpenFields {},
+                } } else { OpenFields {} };
+            let count = view.count;
+            if count != 0 {
+                let local = local_id_index(state, target.holder);
+                // A known ordinal can be enough to check this open iteration.
+                // When a consumer needs the complete value, preserve the source
+                // loop for ordinary per-instance preparation.
+                let mark = checkpoint(state);
+                let original = state.locals[local].source;
+                var regions: Vector<RegionID> = [];
+                var flow: Vector<FlowExit> = [];
+                var cursor = iteration_cursor(input, form.iterable);
+                for ordinal in 0..count {
+                    enter_step(
+                        input,
+                        &state,
+                        local,
+                        .Elements(.Position(view.index_slot)),
+                        &cursor,
+                        ordinal,
+                        form.body.length() + 1,
+                        statement.span
+                    )?;
+                    let context = expanded_input(input, cursor.path);
+                    let start = scope(state);
+                    let item = check_group(context, form.body, &state, .Conditional)?;
+                    restore(&state, start);
+                    merge_flow(&flow, item.flow);
+                    regions.push(publish_region(&state, (&&item).region));
+                }
+                if state.suspended.length() == mark.suspended {
+                    state.loop_depth -= 1;
+                    restore(&state, before);
+                    let finished = finish_loop(flow, true);
+                    checked.push({
+                        kind: .ExpandedLoop(&&regions),
+                        span: statement.span,
+                        exits: flow_exits(finished)
+                    });
+                    return finished;
+                }
+                rollback(&state, mark);
+                state.locals[local].source = original;
+            }
+            let body = if needs_preparation && !state.resuming && generic_selection(input) {
+                check_inactive(
+                    input,
+                    {
+                        statements: form.body,
+                        tail: .None,
+                        span: statement.span,
+                        braced: true
+                    },
+                    &state,
+                    .Infer,
+                    .Statement,
+                    false
+                )?;
+                suspend_group(form.body, &state)
+            } else {
+                check_group(
+                    input,
+                    form.body,
+                    &state,
+                    if needs_preparation { .Selected } else { .Immediate }
+                )?
+            };
+            state.loop_depth -= 1;
+            if needs_preparation || state.output.expressions[iterable.index].exits.normal =>
+                nested_flow = finish_loop(body.flow, true);
+            restore(&state, before);
+
+            let region = (&&body).region;
+            let body_id = publish_region(&state, &&region);
+            product = .Some(
+                .For({
+                    target: target,
+                    iterable: iterable,
+                    body: body_id,
+                    site: form.iterable,
+                    needs_preparation: needs_preparation,
+                })
+            );
+            nested = true;
+        },
+        .Throw(source) => {
+            let expected = if contextual_literal(input, source) {
+                single_failure(
+                    input.catalog.type_forms,
+                    input.catalog.callables,
+                    input.failures,
+                    input.catalog.inputs
+                )
+            } else {
+                ExpectedType::Infer
+            };
+            let value = check_expression(input, source, &state, expected)?;
+            require_resolved(&state, value, statement.span);
+            record_failures(state, value, &effects);
+            let value_type = state.output.expressions[value.index].value_type;
+            require_failure_payload(model, value_type, statement.span)?;
+            if state.output.expressions[value.index].exits.normal => nested_flow = single_flow(
+                .Failure(type_failures(input.catalog.type_forms, value_type)?, statement.span)
+            );
+            product = .Some(.Throw(value));
+            nested = true;
+        },
+        .Rethrow => {
+            if state.handlers.is_empty() =>
+                throw compile_error(statement.span, "rethrow requires an enclosing catch handler");
+            for original in state.handlers.last().failures {
+                match original.kind {
+                    .Failure(value_type, _) => merge_flow(
+                        &nested_flow,
+                        single_flow(.Failure(value_type, statement.span))
+                    ),
+                    _ => {},
+                }
+            }
+            product = .Some(.Rethrow(state.handlers.last().id));
+            nested = true;
+        },
+        .Break => {
+            if !state.value_boundaries.is_empty()
+                && state.loop_depth
+                <= state.value_boundaries.last() =>
+                throw compile_error(statement.span, "break cannot leave a value control region");
+            if state.loop_depth == 0 =>
+                throw compile_error(statement.span, "break requires an enclosing loop");
+            product = .Some(.Break);
+            direct_exit = .Break;
+        },
+        .Continue => {
+            if !state.value_boundaries.is_empty()
+                && state.loop_depth
+                <= state.value_boundaries.last() =>
+                throw compile_error(statement.span, "continue cannot leave a value control region");
+            if state.loop_depth == 0 =>
+                throw compile_error(statement.span, "continue requires an enclosing loop");
+            product = .Some(.Continue);
+            direct_exit = .Continue;
+        },
+    }
+    var completion = if nested { nested_flow } else { single_flow(direct_exit) };
+    merge_flow(&completion, effects);
+    match product {
+        .None => {},
+        .Some(kind) => checked.push({
+            kind: kind,
+            span: statement.span,
+            exits: flow_exits(completion),
+        }),
+    }
+    return completion;
+}
+
+// Only a single cursor query can recover an independent prefix. A collected
+// reference set and an ordinary body still stop at the original failure.
+private const fn query_prefix(state: BodyState, statement: Statement) -> bool {
+    let before = match state.query {
+        .Requested(.Completion(site, _), _)
+            | .Requested(.Member(site), _)
+            | .Requested(.Binding(site), _) => statement.span.end <= site.start,
+        _ => false,
+    };
+    if !before => return false;
+    return match statement.kind {
+        .Bind(_, _, _, _) | .Expression(_) => true,
+        _ => false,
+    };
+}
+
+// Reserving a new generic application checks its declared requirements.
+// A completion must not execute a predicate to get past an unrelated call.
+private const fn blocked_prefix(
+    input: BodyInput,
+    state: BodyState,
+    request: ConstructionRequest
+) -> bool {
+    let completion = match state.query {
+        .Requested(.Completion(_, _), _) => true,
+        _ => false,
+    };
+    match request {
+        .StaticBinding(module, span, _) if module == input.module => {
+            for pending in state.unresolved {
+                if pending.name == span_text(input.syntax.bytes, span) => return true;
+            }
+        },
+        .Callable(_, .Predicate(_, _)) => return completion,
+        .Callable(key, .Signature(_, _)) if completion => {
+            let forms = input.catalog.type_forms;
+            if key.definition.index < forms.parameters.length() {
+                for parameter in forms.parameters[key.definition.index] {
+                    if !parameter.predicates.is_empty() => return true;
+                }
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+private const fn inspect_prefix(
+    input: BodyInput,
+    statement: Statement,
+    start: usize,
+    &state: BodyState,
+    &checked: Vector<CheckedStatement>
+) -> Vector<FlowExit> throw CompileError + ConstructionRequest {
+    let mark = checkpoint(state);
+    let refinements = state.refined.length();
+    let covered = state.covered.length();
+    try {
+        return check_statement(input, statement, start, &state, &checked)?;
+    } catch {
+        CompileError(_) => {
+            if state.unresolved.length() > mark.scope.unresolved => rethrow;
+        },
+        ConstructionRequest(request) => {
+            if state.unresolved.length() > mark.scope.unresolved
+                || !blocked_prefix(input, state, request) =>
+                rethrow;
+        },
+    }
+    rollback(&state, mark);
+    state.initializer = .Ordinary;
+    state.refined.truncate(refinements);
+    state.covered.truncate(covered);
+    match statement.kind {
+        .Bind(target, _, _, _) => pending_target(input, target, &state),
+        _ => {},
+    }
+    return single_flow(.Normal);
+}
+
+private const fn pending_statement(
+    input: BodyInput,
+    statement: Statement,
+    start: usize,
+    &state: BodyState,
+    &checked: Vector<CheckedStatement>
+) -> Vector<FlowExit> throw CompileError + ConstructionRequest {
+    let mark = checkpoint(state);
+    return try {
+        check_statement(input, statement, start, &state, &checked)?
+    } catch {
+        ConstructionRequest(request) => match request {
+            .StaticBinding(_, _, facts) => {
+                rollback(&state, mark);
+                state.construction = .CheckOnly;
+                postpone(input, statement, facts, &state)?;
+                state.demand = .Incomplete;
+                single_flow(.Normal)
+            },
+            _ => rethrow,
+        },
+    };
+}
+
+// The first unresolved local checks its suffix once. Later resumptions
+// only need to finish uses of the selected value.
+private const fn suspend_binding(
+    input: BodyInput,
+    remaining: [Statement],
+    start: usize,
+    &state: BodyState,
+    &checked: Vector<CheckedStatement>
+) throw CompileError + ConstructionRequest {
+    let statement = remaining[0];
+    match &state.initializer {
+        .Waiting(id, &arms, &sequences) => {
+            state.deferred_type_branch = true;
+            if !state.output.controls[id.index].awaits_type {
+                state.suspended.push({
+                    site: id.index,
+                    point: .Binding,
+                    destination: .Statement,
+                    arms: [],
+                    copies: [],
+                    frames: [
+                        {
+                            locals: state.locals,
+                            statements: Vector<Statement>::from_slice(remaining),
+                            depth: state.depth - 1,
+                            loops: state.loop_depth,
+                            ...
+                        }
+                    ]
+                });
+                swap(&state.suspended.last().arms, &arms);
+                swap(&state.suspended.last().frames.last().sequences, &sequences);
+            }
+            checked.push({
+                kind: .Control(id),
+                span: statement.span,
+                exits: {
+                    normal: true,
+                    ...
+                }
+            });
+        },
+        _ => assert(false),
+    }
+    state.initializer = .Ordinary;
+    if state.resuming => return;
+    let before = checkpoint(state);
+    state.demand = .Checking;
+    state.construction = .CheckOnly;
+    postpone(input, statement, [], &state)?;
+    var discarded: Vector<CheckedStatement> = [];
+    for index in 1..remaining.length() {
+        pending_statement(input, remaining[index], start, &state, &discarded)?;
+    }
+    rollback(&state, before);
+}
+
+private const fn check_statements(
+    input: BodyInput,
+    statements: [Statement],
+    &state: BodyState
+) -> RegionResult throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    let start = state.locals.length();
+    var checked: Vector<CheckedStatement> = [];
+    var flow: Vector<FlowExit> = [];
+    var reachable = true;
+    var unreachable = Span {};
+    state.depth += 1;
+    if state.depth >= 64 => throw compile_error(
+        if statements.is_empty() { Span {} } else { statements.first().span },
+        "block nesting exceeds the supported limit"
+    );
+
+    let outer = state.waiting_local;
+    var ordinal = 0usize;
+    for statement in statements {
+        query_step(&state)?;
+        if !reachable && unreachable.start == unreachable.end && state.construction != .CheckOnly =>
+            unreachable = statement.span;
+        if !reachable && state.demand == .Outward => state.demand = .Checking;
+        var exits: Vector<FlowExit> = [];
+        if state.demand != .None {
+            exits = pending_statement(input, statement, start, &state, &checked)?;
+        } else if state.waiting_local {
+            // Finish the prefix before forming a type that needs a new value.
+            // The suffix is checked once, then resumes in the original scope.
+            let mark = checkpoint(state);
+            exits = pending_statement(input, statement, start, &state, &checked)?;
+            if state.demand == .Incomplete {
+                if !state.resuming {
+                    var discarded: Vector<CheckedStatement> = [];
+                    for i in ordinal + 1..statements.length() {
+                        pending_statement(input, statements[i], start, &state, &discarded)?;
+                    }
+                }
+                rollback(&state, mark);
+                let body = suspend_group(statements.slice(ordinal, statements.length()), &state);
+                state.suspended.last().destination = .Suffix;
+                state.suspended.last().frames[0].depth = state.depth - 1;
+                let target = publish_region(&state, (&&body).region);
+                let id = ControlID { index: state.output.controls.length() };
+                let normal = flow_exits(single_flow(.Normal));
+                state.output.controls.push({
+                    role: .Statement,
+                    kind: .Region(target),
+                    span: statement.span,
+                    exits: normal,
+                    ...
+                });
+                checked.push({
+                    kind: .Control(id),
+                    span: statement.span,
+                    exits: normal
+                });
+                break;
+            }
+        } else if query_prefix(state, statement) {
+            exits = inspect_prefix(input, statement, start, &state, &checked)?;
+        } else {
+            exits = check_statement(input, statement, start, &state, &checked)?;
+        }
+        if !state.waiting_local && state.locals.length() > start {
+            let last = addressof(state.locals.last());
+            state.waiting_local = match (last->source, state.output.bindings[last->id].storage) {
+                (.Constant(_), .Runtime) => true,
+                _ => false,
+            };
+        }
+        match state.initializer {
+            .Waiting(_, _, _) => {
+                suspend_binding(
+                    input,
+                    statements.slice(ordinal, statements.length()),
+                    start,
+                    &state,
+                    &checked
+                )?;
+                break;
+            },
+            _ => {},
+        }
+        ordinal += 1;
+        if reachable {
+            let normal = exit_index(exits, .Normal);
+            reachable = normal != exits.length();
+            if reachable => exits.remove(normal);
+            merge_flow(&flow, exits);
+        }
+    }
+    state.waiting_local = outer;
+    state.depth -= 1;
+    if reachable => merge_flow(&flow, single_flow(.Normal));
+    return {
+        region: {
+            statements: &&checked,
+            result: .Absent,
+            exits: flow_exits(flow),
+            unreachable: unreachable,
+        },
+        flow: &&flow,
+        value_type: builtin_type(model, .Void),
+        fact: {}
+    };
+}
+
+private const fn has_pending_input(state: BodyState) -> bool {
+    for local in state.locals {
+        if awaits_value(local, state.output.bindings[local.id]) => return true;
+    }
+    return false;
+}
+
+enum GroupScope {
+    Immediate,
+    Conditional,
+    Selected,
+    Result(Span),
+}
+
+const fn check_group(
+    input: BodyInput,
+    statements: [Statement],
+    &state: BodyState,
+    scope: GroupScope
+) -> RegionResult throw CompileError + ConstructionRequest {
+    if match scope {
+        .Immediate => true,
+        _ => false
+    }
+        || state.demand != .None =>
+        return check_statements(input, statements, &state)?;
+    let pending = match scope {
+        .Selected => true,
+        _ => has_pending_input(state)
+    };
+    if !pending
+        && (state.depth != 0
+            || !match input.environment {
+            .Callable(id) => application_is_rigid(input.catalog, id),
+            _ => false,
+            }) =>
+        return check_statements(input, statements, &state)?;
+    let before = checkpoint(state);
+    // Only the entry region can establish an unconditional outward failure.
+    state.demand = if state.depth == 0 { .Outward } else { .Checking };
+    let result = check_statements(input, statements, &state)?;
+    if !pending && state.demand != .Incomplete {
+        state.demand = .None;
+        return result;
+    }
+    if state.demand == .Checking || state.demand == .Outward {
+        match scope {
+            .Result(span) => {
+                if result.region.exits.normal && !state.deferred_type_branch =>
+                    throw missing_return(span);
+            },
+            _ => {
+                state.demand = .None;
+                return result;
+            },
+        }
+    }
+    rollback(&state, before);
+    return suspend_group(statements, &state);
+}
+
+const fn suspend_group(statements: [Statement], &state: BodyState) -> RegionResult {
+    // The discarded region no longer contributes its calls to the summary.
+    // A shared signature must carry a stop from any resumed instance.
+    state.direct_stop = true;
+    state.deferred_type_branch = true;
+    state.suspended.push({
+        site: state.output.regions.length(),
+        frames: [
+            {
+                locals: state.locals,
+                statements: Vector<Statement>::from_slice(statements),
+                depth: state.depth,
+                loops: state.loop_depth,
+                ...
+            }
+        ],
+        ...
+    });
+    return {
+        region: {
+            exits: {
+                normal: true,
+                ...
+            },
+            ...
+        },
+        flow: [{ kind: .Normal }],
+        ...
+    };
+}
+
+const fn check_block(
+    input: BodyInput,
+    statements: [Statement],
+    &state: BodyState
+) -> RegionResult throw CompileError + ConstructionRequest {
+    let start = scope(state);
+    let result = check_statements(input, statements, &state)?;
+    restore(&state, start);
+
+    return result;
+}
+
+private const fn branch_result(
+    input: BodyInput,
+    source: (ExprID, bool),
+    &state: BodyState,
+    expected: ExpectedType
+) -> ValueID throw CompileError + ConstructionRequest =>
+    construct_expression(input, source.0, &state, expected, source.1)?;
+
+const fn branch_statements(input: BodyInput, source: BranchBody) -> Vector<Statement> {
+    var statements = source.statements;
+    match source.tail {
+        .None => {},
+        .Value(tail) => statements.push({
+            span: source.span,
+            kind: match input.syntax.expressions[tail.index].kind {
+                .If(_) | .Match(_) | .Try(_) if source.braced => .Control(tail),
+                _ => .Expression(tail),
+            },
+        }),
+    }
+    return statements;
+}
+
+const fn check_region(
+    input: BodyInput,
+    source: BranchBody,
+    &state: BodyState,
+    role: ControlRole,
+    &selected: ControlType
+) -> RegionResult throw CompileError + ConstructionRequest {
+    let start = scope(state);
+    // A discarded tail is a statement. Let it share the same scope, flow and
+    // resumption point as the statements that precede it.
+    if role == .Statement {
+        let result = match source.tail {
+            .None => check_group(
+                input,
+                source.statements,
+                &state,
+                if source.braced { .Conditional } else { .Immediate }
+            )?,
+            .Value(_) => check_group(
+                input,
+                branch_statements(input, source),
+                &state,
+                if source.braced { .Conditional } else { .Immediate }
+            )?,
+        };
+        restore(&state, start);
+        return result;
+    }
+
+    let first = state.suspended.length();
+    var result = check_statements(input, source.statements, &state)?;
+    if state.suspended.length() > first && !result.region.statements.is_empty() {
+        match result.region.statements.last().kind {
+            .Control(id) if state.suspended.last().site == id.index
+                && state.suspended.last().point == .Binding => {
+                state.suspended.last().point = .Tail;
+                state.suspended.last().frames[0].tail = source.tail;
+                let selection = result.region.statements.pop();
+                state.suspended.last().frames[0].prefix = result.region.statements;
+                result.region.statements = [selection];
+                restore(&state, start);
+                return result;
+            },
+            _ => {},
+        }
+    }
+    match source.tail {
+        .None => {},
+        .Value(tail) => {
+            let expected = region_context(selected);
+            let contextual = selected.incomplete
+                && match expected {
+                    .Infer => needs_destination(input, tail),
+                    .Type(_) => false,
+                };
+            if contextual {
+                independent(input, tail, &state)?;
+            } else {
+                match attempt(
+                    input,
+                    (tail, selected.allow_pointer_narrowing),
+                    &state,
+                    expected,
+                    branch_result
+                )? {
+                    .Missing(_) => { selected.incomplete = true; },
+                    .Found(value) => {
+                        result.value_type = state.output.expressions[value.index].value_type;
+                        merge_flow(&result.fact.pending, state.facts[value.index].pending);
+                        result.region.result = .Present(value);
+                        let normal = exit_index(result.flow, .Normal);
+                        if normal != result.flow.length() {
+                            record_failures(state, value, &result.flow);
+                            result.flow.remove(normal);
+                            if state.output.expressions[value.index].exits.normal =>
+                                merge_flow(&result.flow, single_flow(.Normal));
+                        }
+                    },
+                }
+            }
+        },
+    }
+    restore(&state, start);
+    result.region.exits = flow_exits(result.flow);
+
+    return result;
+}

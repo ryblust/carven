@@ -1,0 +1,798 @@
+import .canonical using {
+    CppName,
+    CppOperation,
+    EnumProfile,
+    CppOperand,
+    CppQuery,
+    TypeArgument,
+    TypeID
+}
+import .forms using {
+    constrain_type,
+    failure_terms,
+    failure_term_count,
+    failure_term,
+    ApplicationMembers,
+    ArgumentRef,
+    BoundKind,
+    BoundTypeID,
+    FailureRef,
+    FailureTerm,
+    TypeForms,
+    TypeFormView,
+    TypeParameter,
+    TypeRef,
+    TypeUseID,
+    definition_row,
+    generic_parameters,
+    type_form_view
+}
+import .identity using { application, intern_bound, same_ref }
+import semantic.failure.graph using { append_term, intern_failures, own_term, require_failures }
+import semantic.program.model using { CallableID, ConstructionRequest, DeclID, ParameterContract }
+import source.text using Span;
+
+struct ParameterArguments {
+    owner: DeclID,
+    arguments: Vector<ArgumentRef>,
+}
+
+struct CallableReplacement {
+    source: CallableID,
+    target: CallableID,
+}
+
+struct Substitution {
+    parameters: [ParameterArguments],
+    callables: [CallableReplacement],
+}
+
+private enum ParameterArgument {
+    Absent,
+    Present(ArgumentRef),
+}
+
+private const fn parameter_argument(
+    substitution: Substitution,
+    parameter: TypeParameter
+) -> ParameterArgument {
+    for binding in substitution.parameters {
+        if binding.owner.index == parameter.owner.index {
+            assert(
+                parameter.index < binding.arguments.length(),
+                "substitution retains parameter arity"
+            );
+            return .Present(binding.arguments[parameter.index]);
+        }
+    }
+    return .Absent;
+}
+
+private const fn substituted_callable(
+    substitution: Substitution,
+    source: CallableID
+) -> CallableID {
+    for replacement in substitution.callables {
+        if replacement.source.index == source.index => return replacement.target;
+    }
+    return source;
+}
+
+const fn append_use(&forms: TypeForms, type: TypeRef, module: usize, span: Span) -> TypeUseID {
+    constrain_type(&forms, type, module, span, false);
+    let id = TypeUseID { index: forms.uses.length() };
+    forms.uses.push({
+        type: type,
+        module: module,
+        span: span,
+        resolved: .Unresolved,
+        conditional: false,
+    });
+    return id;
+}
+
+const fn type_ref(forms: TypeFormView, use: TypeUseID) -> TypeRef => forms.uses[use.index].type;
+
+private const fn failures_dependent(forms: TypeFormView, reference: FailureRef) -> bool {
+    let failure_view = failure_terms(forms, reference);
+    for term_index in 0..failure_term_count(failure_view) {
+        let term = failure_term(failure_view, term_index);
+        let pending = match term.atom {
+            .Type(type) => dependent(forms, type),
+            .Parameter(_) | .Callable(_) => true,
+        };
+        if pending => return true;
+        for excluded in term.excluded {
+            if dependent(forms, excluded) => return true;
+        }
+    }
+    return false;
+}
+
+private const fn arguments_dependent(forms: TypeFormView, arguments: [ArgumentRef]) -> bool {
+    for argument in arguments {
+        let found = match argument {
+            .Type(value) => dependent(forms, value),
+            .Failures(parts) => failures_dependent(forms, parts),
+        };
+        if found => return true;
+    }
+    return false;
+}
+
+private const fn refs_dependent(forms: TypeFormView, types: [TypeRef]) -> bool {
+    for type in types {
+        if dependent(forms, type) => return true;
+    }
+    return false;
+}
+
+private const fn cpp_dependent(forms: TypeFormView, name: CppName<TypeRef>) -> bool {
+    for part in name.parts {
+        if refs_dependent(forms, part.arguments) => return true;
+    }
+    return false;
+}
+
+private const fn query_dependent(forms: TypeFormView, query: CppQuery<TypeRef>) -> bool {
+    let named = match query.operation {
+        .Name(name) | .Call(name) | .Construct(name) => cpp_dependent(forms, name),
+        .Invoke | .Index | .Member(_) | .Method(_) => false,
+    };
+    if named => return true;
+    for operand in query.operands {
+        if dependent(forms, operand.value_type) => return true;
+    }
+    return false;
+}
+
+const fn dependent(forms: TypeFormView, type: TypeRef) -> bool =>
+    match type {
+        .Concrete(_) => false,
+        .Bound(id) => match forms.nodes[id.index].kind {
+            .Parameter(_) => true,
+            .Apply(value) => arguments_dependent(forms, value.arguments),
+            .Pointer(value, _) | .Slice(value) | .Array(value, _) => dependent(forms, value),
+            .Tuple(values) => refs_dependent(forms, values),
+            .Callable(shape) => {
+                var result = dependent(forms, shape.result)
+                    || failures_dependent(forms, shape.failures);
+                for parameter in shape.parameters {
+                    if dependent(forms, parameter.value_type) => result = true;
+                }
+                result
+            },
+            .Cpp(name) => cpp_dependent(forms, name),
+            .CppQuery(query) => query_dependent(forms, query),
+        },
+    };
+
+private const fn append_exclusions(&term: FailureTerm, excluded: [TypeRef]) {
+    for value in excluded {
+        var found = false;
+        for previous in term.excluded {
+            if same_ref(previous, value) => found = true;
+        }
+        if !found => term.excluded.push(value);
+    }
+}
+
+const fn substitute_failures(
+    &forms: TypeForms,
+    reference: FailureRef,
+    substitution: Substitution
+) -> FailureRef {
+    if !failures_dependent(type_form_view(forms), reference) => return reference;
+    // Substitution grows forms; retain owned terms before borrowing it mutably.
+    let source: Vector<FailureTerm> = match reference {
+        .Recipe(id) => forms.failure_sets[id.index].terms,
+        .Callable(callable) => [
+            {
+                atom: .Callable(callable),
+                ...
+            }
+        ],
+    };
+    var terms: Vector<FailureTerm> = [];
+    for term in source {
+        var excluded: Vector<TypeRef> = [];
+        for value in term.excluded {
+            excluded.push(substitute(&forms, value, substitution));
+        }
+        match term.atom {
+            .Parameter(parameter) => match parameter_argument(substitution, parameter) {
+                .Present(.Failures(replacement)) => {
+                    let replacement_terms = failure_terms(type_form_view(forms), replacement);
+                    for index in 0..failure_term_count(replacement_terms) {
+                        var incoming = own_term(failure_term(replacement_terms, index));
+                        append_exclusions(&incoming, excluded);
+                        append_term(&terms, incoming);
+                    }
+                },
+                .Present(.Type(_)) => assert(
+                    false,
+                    "a failure parameter has failure-set arguments"
+                ),
+                .Absent => append_term(
+                    &terms,
+                    {
+                        atom: .Parameter(parameter),
+                        excluded: &&excluded
+                    }
+                ),
+            },
+            .Callable(callable) => append_term(
+                &terms,
+                {
+                    atom: .Callable(substituted_callable(substitution, callable)),
+                    excluded: &&excluded
+                }
+            ),
+            .Type(value) => {
+                let selected = substitute(&forms, value, substitution);
+                append_term(
+                    &terms,
+                    {
+                        atom: .Type(selected),
+                        excluded: &&excluded
+                    }
+                );
+            },
+        }
+    }
+    return intern_failures(&forms, { terms: &&terms });
+}
+
+const fn substitute_argument(
+    &forms: TypeForms,
+    argument: ArgumentRef,
+    substitution: Substitution
+) -> ArgumentRef =>
+    match argument {
+        .Type(value) => .Type(substitute(&forms, value, substitution)),
+        .Failures(reference) => .Failures(substitute_failures(&forms, reference, substitution)),
+    };
+
+// Copy only the recipe before graph growth; formed member products stay owned
+// by their node and do not participate in another node's key.
+private const fn recipe(forms: TypeForms, id: BoundTypeID) -> BoundKind =>
+    match forms.nodes[id.index].kind {
+        .Apply(value) => .Apply({
+            definition: value.definition,
+            arguments: value.arguments,
+            members: .Unprepared,
+        }),
+        _ => forms.nodes[id.index].kind,
+    };
+
+const fn substitute_cpp_name(
+    &forms: TypeForms,
+    name: CppName<TypeRef>,
+    substitution: Substitution
+) -> CppName<TypeRef> {
+    var parts = name.parts;
+    for index in 0..parts.length() {
+        for argument in 0..parts[index].arguments.length() {
+            let child = substitute(&forms, parts[index].arguments[argument], substitution);
+            parts[index].arguments[argument] = child;
+        }
+    }
+    return {
+        scope: name.scope,
+        parts: &&parts,
+    };
+}
+
+private const fn substitute_cpp_operation(
+    &forms: TypeForms,
+    operation: CppOperation<CppName<TypeRef>>,
+    substitution: Substitution
+) -> CppOperation<CppName<TypeRef>> =>
+    match operation {
+        .Name(name) => .Name(substitute_cpp_name(&forms, name, substitution)),
+        .Call(name) => .Call(substitute_cpp_name(&forms, name, substitution)),
+        .Construct(name) => .Construct(substitute_cpp_name(&forms, name, substitution)),
+        .Invoke | .Index | .Member(_) | .Method(_) => operation,
+    };
+
+const fn substitute(&forms: TypeForms, source: TypeRef, substitution: Substitution) -> TypeRef {
+    if !dependent(type_form_view(forms), source) => return source;
+    let id = match source {
+        .Bound(id) => id,
+        .Concrete(_) => {
+            assert(false, "a dependent type has a bound recipe");
+        },
+    };
+    match recipe(forms, id) {
+        .Parameter(parameter) => return match parameter_argument(substitution, parameter) {
+            .Present(.Type(value)) => value,
+            .Present(.Failures(_)) => {
+                assert(false, "a type parameter has object-type arguments");
+            },
+            .Absent => source,
+        },
+        .Apply(value) => {
+            var values: Vector<ArgumentRef> = [];
+            for argument in value.arguments {
+                values.push(substitute_argument(&forms, argument, substitution));
+            }
+            return application(&forms, value.definition, values);
+        },
+        .Pointer(value, access) => {
+            let child = substitute(&forms, value, substitution);
+            return intern_bound(&forms, BoundKind::Pointer(child, access));
+        },
+        .Slice(value) => {
+            let child = substitute(&forms, value, substitution);
+            return intern_bound(&forms, BoundKind::Slice(child));
+        },
+        .Array(value, extent) => {
+            let child = substitute(&forms, value, substitution);
+            return intern_bound(&forms, BoundKind::Array(child, extent));
+        },
+        .Tuple(values) => {
+            var children: Vector<TypeRef> = [];
+            for value in values {
+                children.push(substitute(&forms, value, substitution));
+            }
+            return intern_bound(&forms, BoundKind::Tuple(&&children));
+        },
+        .Callable(shape) => {
+            var parameters: Vector<ParameterContract<TypeRef>> = [];
+            for parameter in shape.parameters {
+                parameters.push({
+                    value_type: substitute(&forms, parameter.value_type, substitution),
+                    access: parameter.access,
+                    stage: parameter.stage,
+                });
+            }
+            let result = substitute(&forms, shape.result, substitution);
+            let failures = substitute_failures(&forms, shape.failures, substitution);
+            return intern_bound(
+                &forms,
+                .Callable({
+                    parameters: &&parameters,
+                    result: result,
+                    failures: failures
+                })
+            );
+        },
+        .Cpp(name) => {
+            let substituted = substitute_cpp_name(&forms, name, substitution);
+            return intern_bound(&forms, BoundKind::Cpp(&&substituted));
+        },
+        .CppQuery(query) => {
+            let operation = substitute_cpp_operation(&forms, query.operation, substitution);
+            var operands: Vector<CppOperand<TypeRef>> = [];
+            for operand in query.operands {
+                operands.push({
+                    value_type: substitute(&forms, operand.value_type, substitution),
+                    access: operand.access,
+                });
+            }
+            return intern_bound(
+                &forms,
+                BoundKind::CppQuery({
+                    operation: &&operation,
+                    operands: &&operands,
+                })
+            );
+        },
+    }
+}
+
+const fn identity_arguments(&forms: TypeForms, definition: DeclID) -> Vector<ArgumentRef> {
+    var values: Vector<ArgumentRef> = [];
+    let count = generic_parameters(type_form_view(forms), definition).length();
+    for index in 0..count {
+        let parameter = TypeParameter {
+            owner: definition,
+            index: index
+        };
+        let kind = generic_parameters(type_form_view(forms), definition)[index].kind;
+        match kind {
+            .Type => {
+                let value = intern_bound(&forms, BoundKind::Parameter(parameter));
+                values.push(.Type(value));
+            },
+            .Failures => {
+                let failure = intern_failures(
+                    &forms,
+                    {
+                        terms: [
+                            {
+                                atom: .Parameter(parameter),
+                                ...
+                            }
+                        ]
+                    }
+                );
+                values.push(.Failures(failure));
+            },
+        }
+    }
+    return values;
+}
+
+private const fn callable_dependency(&callables: Vector<CallableID>, value: CallableID) {
+    for previous in callables {
+        if previous.index == value.index => return;
+    }
+    callables.push(value);
+}
+
+private const fn cpp_dependencies(&pending: Vector<ArgumentRef>, name: CppName<TypeRef>) {
+    for part in name.parts {
+        for argument in part.arguments {
+            pending.push(.Type(argument));
+        }
+    }
+}
+
+struct RecipeDependencies {
+    source_extent: bool,
+    parameters: bool,
+    callables: Vector<CallableID>,
+}
+
+private const fn first_visit(&seen: Vector<usize>, id: usize) -> bool {
+    if seen.contains(id) => return false;
+    seen.push(id);
+    return true;
+}
+
+// A single dependency consumer may read several roots of the same typed recipe.
+class RecipeWalk {
+    pending: Vector<ArgumentRef>,
+    types: Vector<usize>,
+    failures: Vector<usize>,
+    result: RecipeDependencies,
+
+    const fn new() -> RecipeWalk => {
+        pending: [],
+        types: [],
+        failures: [],
+        result: {},
+    };
+
+    const fn add_type(&self, forms: TypeFormView, reference: TypeRef) {
+        match reference {
+            .Concrete(_) => {},
+            .Bound(_) => self.visit(forms, .Type(reference)),
+        }
+    }
+
+    const fn has_parameters(self) -> bool => self.result.parameters;
+
+    // Parameter recipes are interned. Keep only the identities that this
+    // selection can refine, not every generic in the surrounding function.
+    const fn parameters(self, forms: TypeFormView, &slots: Vector<(usize,bool)>) {
+        for id in self.types {
+            match forms.nodes[id].kind {
+                .Parameter(_) => slots.push((id, true)),
+                _ => {},
+            }
+        }
+    }
+
+    const fn shares_parameter(self, forms: TypeFormView, other: RecipeWalk) -> bool {
+        for id in self.types {
+            match forms.nodes[id].kind {
+                .Parameter(_) if other.types.contains(id) => return true,
+                _ => {},
+            }
+        }
+        return false;
+    }
+
+    const fn depends_on(forms: TypeFormView, type: TypeRef, slots: [(usize, bool)]) -> bool {
+        if slots.is_empty() => return false;
+        var walk = RecipeWalk::new();
+        walk.add_type(forms, type);
+        for (id, _) in slots {
+            if walk.types.contains(id) => return true;
+        }
+        return false;
+    }
+
+    const fn add_failures(&self, forms: TypeFormView, references: [FailureRef]) {
+        for reference in references {
+            self.visit(forms, .Failures(reference));
+        }
+    }
+
+    const fn add_callable(&self, callable: CallableID) {
+        callable_dependency(&self.result.callables, callable);
+    }
+
+    const fn finish(&&self) -> RecipeDependencies => (&&self).result;
+
+    const fn once(forms: TypeFormView, entry: ArgumentRef) -> RecipeDependencies {
+        match entry {
+            .Type(.Concrete(_)) => return {},
+            _ => {},
+        }
+        var walk = RecipeWalk::new();
+        walk.visit(forms, entry);
+        return (&&walk).result;
+    }
+
+    private const fn visit(&self, forms: TypeFormView, entry: ArgumentRef) {
+        self.pending.push(entry);
+        while !self.pending.is_empty() {
+            match self.pending.pop() {
+                .Type(.Concrete(_)) => {},
+                .Type(.Bound(id)) => {
+                    if !first_visit(&self.types, id.index) => continue;
+                    match forms.nodes[id.index].kind {
+                        .Parameter(_) => {
+                            self.result.parameters = true;
+                        },
+                        .Array(child, .Source(_)) => {
+                            self.result.source_extent = true;
+                            self.pending.push(.Type(child));
+                        },
+                        .Pointer(child, _) | .Slice(child) | .Array(child, .Known(_)) =>
+                            self.pending.push(.Type(child)),
+                        .Tuple(children) => {
+                            for child in children {
+                                self.pending.push(.Type(child));
+                            }
+                        },
+                        .Apply(application) => {
+                            for argument in application.arguments {
+                                self.pending.push(
+                                    match argument {
+                                        .Type(type) => ArgumentRef::Type(type),
+                                        .Failures(value) => ArgumentRef::Failures(value),
+                                    }
+                                );
+                            }
+                        },
+                        .Callable(shape) => {
+                            for parameter in shape.parameters {
+                                self.pending.push(.Type(parameter.value_type));
+                            }
+                            self.pending.push(.Type(shape.result));
+                            self.pending.push(.Failures(shape.failures));
+                        },
+                        .Cpp(name) => cpp_dependencies(&self.pending, name),
+                        .CppQuery(query) => {
+                            match query.operation {
+                                .Name(name) | .Call(name) | .Construct(name) => cpp_dependencies(
+                                    &self.pending,
+                                    name
+                                ),
+                                .Invoke | .Index | .Member(_) | .Method(_) => {},
+                            }
+                            for operand in query.operands {
+                                self.pending.push(.Type(operand.value_type));
+                            }
+                        },
+                    }
+                },
+                .Failures(reference) => {
+                    match reference {
+                        .Callable(callable) => {
+                            self.add_callable(callable);
+                            continue;
+                        },
+                        .Recipe(id) => {
+                            if !first_visit(&self.failures, id.index) => continue;
+                        },
+                    }
+                    let failure_view = failure_terms(forms, reference);
+                    for term_index in 0..failure_term_count(failure_view) {
+                        let term = failure_term(failure_view, term_index);
+                        match term.atom {
+                            .Type(type) => self.pending.push(.Type(type)),
+                            .Parameter(_) => { self.result.parameters = true; },
+                            .Callable(callable) => self.add_callable(callable),
+                        }
+                        for excluded in term.excluded {
+                            self.pending.push(.Type(excluded));
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+const fn type_callables(forms: TypeFormView, reference: TypeRef) -> Vector<CallableID> =>
+    (&&RecipeWalk::once(forms, .Type(reference))).callables;
+
+const fn failure_callables(forms: TypeFormView, reference: FailureRef) -> Vector<CallableID> =>
+    (&&RecipeWalk::once(forms, .Failures(reference))).callables;
+
+const fn parameter_dependent(forms: TypeFormView, reference: TypeRef) -> bool =>
+    RecipeWalk::once(forms, .Type(reference)).parameters;
+
+const fn failure_parameter_dependent(forms: TypeFormView, reference: FailureRef) -> bool =>
+    RecipeWalk::once(forms, .Failures(reference)).parameters;
+
+const fn application_definition(forms: TypeFormView, id: BoundTypeID) -> DeclID =>
+    match forms.nodes[id.index].kind {
+        .Apply(value) => value.definition,
+        _ => {
+            assert(false, "an application key names a bound application");
+        },
+    };
+
+const fn application_arguments(forms: TypeFormView, id: BoundTypeID) -> [ArgumentRef] =>
+    match forms.nodes[id.index].kind {
+        .Apply(value) => value.arguments,
+        _ => {
+            assert(false, "an application key has argument rows");
+        },
+    };
+
+const fn prepare_application(&forms: TypeForms, id: BoundTypeID) -> bool {
+    let prepared = match forms.nodes[id.index].kind {
+        .Apply(value) => match value.members {
+            .Unprepared => false,
+            _ => true,
+        },
+        _ => {
+            assert(false, "an application key retains its kind");
+        },
+    };
+    if prepared => return true;
+    let owner = application_definition(type_form_view(forms), id);
+    let selected = definition_row(forms.definitions, owner);
+    if selected == forms.definitions.length() => return false;
+    match forms.definitions[selected].body {
+        .Unbound(_) => return false,
+        _ => {},
+    }
+
+    let arguments = Vector<ArgumentRef>::from_slice(
+        application_arguments(type_form_view(forms), id)
+    );
+    let parameters: [ParameterArguments; 1] = [
+        {
+            owner: owner,
+            arguments: &&arguments
+        }
+    ];
+    let substitution = Substitution {
+        parameters: parameters,
+        ...
+    };
+    let members: ApplicationMembers = match forms.definitions[selected].body {
+        .Record(_, fields) => {
+            var values: Vector<TypeRef> = [];
+            let count = fields.length();
+            for index in 0..count {
+                let use = match forms.definitions[selected].body {
+                    .Record(_, fields) => fields[index].type,
+                    _ => {
+                        assert(false, "record descriptor retains its kind");
+                    },
+                };
+                let type = type_ref(type_form_view(forms), use);
+                values.push(substitute(&forms, type, substitution));
+            }
+            ApplicationMembers::Record(&&values)
+        },
+        .Enum(enumeration) => {
+            let profile = match enumeration.profile {
+                .Numeric(use) => EnumProfile<TypeRef>::Numeric(
+                    substitute(&forms, type_ref(type_form_view(forms), use), substitution)
+                ),
+                .Payload => EnumProfile<TypeRef>::Payload,
+            };
+            var values: Vector<Vector<TypeRef>> = [];
+            let count = enumeration.cases.length();
+            for index in 0..count {
+                let width = match forms.definitions[selected].body {
+                    .Enum(enumeration) => enumeration.cases[index].payload.length(),
+                    _ => {
+                        assert(false, "enum descriptor retains its kind");
+                    },
+                };
+                var payload: Vector<TypeRef> = [];
+                for slot in 0..width {
+                    let use = match forms.definitions[selected].body {
+                        .Enum(enumeration) => enumeration.cases[index].payload[slot],
+                        _ => {
+                            assert(false, "enum descriptor retains its kind");
+                        },
+                    };
+                    let type = type_ref(type_form_view(forms), use);
+                    payload.push(substitute(&forms, type, substitution));
+                }
+                values.push(&&payload);
+            }
+            ApplicationMembers::Enum({
+                profile: profile,
+                cases: &&values
+            })
+        },
+        .Unbound(_) => {
+            assert(false, "application members follow definition binding");
+        },
+    };
+    match forms.nodes[id.index].kind {
+        .Apply(&value) => { value.members = &&members; },
+        _ => assert(false, "the application key retains its kind"),
+    }
+    return true;
+}
+
+const fn prepare_applications(&forms: TypeForms) {
+    var deferred: Vector<BoundTypeID> = [];
+    var index = 0usize;
+    // Substituting a field can intern more applications during this pass.
+    while index < forms.pending_applications.length() {
+        let id = forms.pending_applications[index];
+        if !prepare_application(&forms, id) => deferred.push(id);
+        index += 1;
+    }
+    forms.pending_applications = &&deferred;
+}
+
+const fn lift_arguments(
+    forms: TypeFormView,
+    arguments: [TypeArgument]
+) -> Vector<ArgumentRef> throw ConstructionRequest {
+    var values: Vector<ArgumentRef> = [];
+    for argument in arguments {
+        values.push(
+            match argument {
+                .Type(value) => ArgumentRef::Type(.Concrete(value)),
+                .Failures(types) => {
+                    var terms: Vector<FailureTerm> = [];
+                    for type in types {
+                        append_term(
+                            &terms,
+                            {
+                                atom: .Type(.Concrete(type)),
+                                ...
+                            }
+                        );
+                    }
+                    let reference = require_failures(forms, { terms: &&terms })?;
+                    ArgumentRef::Failures(reference)
+                },
+            }
+        );
+    }
+    return values;
+}
+
+const fn closed_arguments(forms: TypeFormView, id: BoundTypeID) -> Vector<TypeArgument> {
+    var values: Vector<TypeArgument> = [];
+    for argument in application_arguments(forms, id) {
+        values.push(
+            match argument {
+                .Type(value) => match value {
+                    .Concrete(type) => TypeArgument::Type(type),
+                    .Bound(_) => {
+                        assert(false, "canonical instance keys have concrete type arguments");
+                    },
+                },
+                .Failures(reference) => {
+                    var failures: Vector<TypeID> = [];
+                    let failure_view = failure_terms(forms, reference);
+                    for term_index in 0..failure_term_count(failure_view) {
+                        let term = failure_term(failure_view, term_index);
+                        assert(
+                            term.excluded.is_empty(),
+                            "canonical instance keys have closed failures"
+                        );
+                        match term.atom {
+                            .Type(.Concrete(type)) => failures.push(type),
+                            _ => assert(
+                                false,
+                                "canonical instance keys have closed failure arguments"
+                            ),
+                        }
+                    }
+                    TypeArgument::Failures(&&failures)
+                },
+            }
+        );
+    }
+    return values;
+}

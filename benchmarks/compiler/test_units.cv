@@ -1,0 +1,243 @@
+import .shared_receipts using { absolute, compiled_source }
+import runner.support using { BenchmarkError, digest_bytes, parse_evidence, read_evidence }
+import runner.workspace using new_report;
+import std::collections using { HashMap, HashSet }
+import std::fs using {
+    FileError,
+    canonical,
+    entries,
+    filename,
+    join,
+    parent,
+    read_bytes,
+    read_text,
+    write_text
+}
+import std::json using { JSONValue, JSONValueError }
+import std::simd.bytes using equal_bytes;
+import std::utf using { ends_with, starts_with }
+
+private struct Observation {
+    runtime: JSONValue,
+    roots: String,
+    sources: String,
+}
+
+private fn load(
+    directory: str,
+    kind: str
+) -> Observation throw FileError + BenchmarkError + JSONValueError {
+    let product = join(directory, "carven");
+    let manifest_path = join(directory, "manifest.json");
+    let text = read_text(manifest_path)?;
+    let manifest = parse_evidence(manifest_path, text)?;
+    let runtime = read_evidence(join(product, "reachability.json"))?;
+    let roots = manifest.get("roots")?.to_json()?;
+    if runtime.get_u64("schema")? != 1
+        || runtime.get_str("product_kind")? != kind
+        || runtime.get_str("manifest_digest")? != digest_bytes(text.bytes)
+        || runtime.get("product_roots")?.to_json()? != roots =>
+        throw BenchmarkError::Failed(
+            f"{directory}: expected a {kind} reachability report paired with its own manifest"
+        );
+    let sources = manifest.get("reuse")?.get("sources")?.to_json()?;
+    return {
+        runtime: &&runtime,
+        roots: &&roots,
+        sources: &&sources
+    };
+}
+
+private fn increment(&counts: JSONValue, name: str) throw JSONValueError {
+    let previous = if counts.has(name)? { counts.get_u64(name)? } else { 0u64 };
+    counts.set(name, JSONValue::unsigned_integer(previous + 1))?;
+}
+
+private fn support_key(row: JSONValue) -> String throw JSONValueError {
+    var fields = JSONValue::array();
+    for field in ["kind", "unit", "owner_unit", "target"] {
+        fields.push(JSONValue::string(row.get_str(field)?))?;
+    }
+    return fields.to_json()?;
+}
+
+private fn compare(base: JSONValue, tests: JSONValue) -> JSONValue throw JSONValueError {
+    var emitted = HashSet<String>::new();
+    for row in base.elements_at("instances")? {
+        if row.get_bool("emitted")? => emitted.insert(row.get_string("id")?);
+    }
+    var owners = JSONValue::object();
+    var additional = JSONValue::array();
+    var units = HashSet<String>::new();
+    for row in tests.elements_at("tests")? {
+        if !row.get_bool("emitted")? => continue;
+        increment(&owners, row.get_str("unit")?)?;
+        units.insert(row.get_string("unit")?);
+    }
+    for row in tests.elements_at("instances")? {
+        if !row.get_bool("emitted")? || emitted.contains(row.get_string("id")?) => continue;
+        units.insert(row.get_string("unit")?);
+        var entry = JSONValue::object();
+        for key in ["id", "name", "unit", "target"] {
+            entry.set(key, JSONValue::string(row.get_str(key)?))?;
+        }
+        additional.push(&&entry)?;
+    }
+    var supports = HashSet<String>::new();
+    for row in base.elements_at("support")? {
+        supports.insert(support_key(row)?) ;
+    }
+    var requirements = JSONValue::object();
+    for row in tests.elements_at("support")? {
+        if !supports.contains(support_key(row)?) => increment(&requirements, row.get_str("kind")?)?;
+    }
+    var candidates = JSONValue::array();
+    for unit in units.values() {
+        candidates.push(JSONValue::string(unit))?;
+    }
+    var result = JSONValue::object();
+    result.set("ordinary_manifest_digest", JSONValue::string(base.get_str("manifest_digest")?))?;
+    result.set("test_manifest_digest", JSONValue::string(tests.get_str("manifest_digest")?))?;
+    result.set("runtime_tests_per_unit", &&owners)?;
+    result.set("additional_instances", &&additional)?;
+    result.set("test_and_additional_instance_units", &&candidates)?;
+    result.set("additional_support_edges_by_kind", &&requirements)?;
+    return result;
+}
+
+// Object equality is an observation about these two builds. The compiler and
+// builder decide whether a future action can be skipped before the object exists.
+private fn object_inventory(
+    directory: str,
+    workspace: str
+) -> HashMap<String, String> throw FileError + BenchmarkError {
+    let prefix = f"{directory}/";
+    let state = join(parent(parent(directory)), f"state/{filename(directory)}/objects");
+    var result = HashMap<String, String>::new();
+    for receipt in entries(state)? {
+        if !ends_with(receipt, ".state") => continue;
+        let (source, output) = compiled_source(receipt)?;
+        let physical = absolute(workspace, source)?;
+        if !starts_with(physical, prefix) => continue;
+        let unit: String = str::from_utf8_unchecked(
+            physical.bytes.slice(prefix.byte_length(), physical.byte_length())
+        );
+        if !result.insert(&&unit, absolute(workspace, output)?) =>
+            throw BenchmarkError::Failed(f"multiple object receipts for '{physical}'");
+    }
+    return result;
+}
+
+private fn compare_objects(
+    ordinary: str,
+    tests: str
+) -> JSONValue throw FileError + BenchmarkError + JSONValueError {
+    let base = read_evidence(join(ordinary, "manifest.json"))?;
+    let runner = read_evidence(join(tests, "manifest.json"))?;
+    let workspace = base.get("workspace")?.get_string("root")?;
+    if ordinary == tests
+        || (base.has("test_runner")? && base.get_bool("test_runner")?)
+        || workspace != runner.get("workspace")?.get_str("root")?
+        || base.get("roots")?.to_json()? != runner.get("roots")?.to_json()?
+        || base.get("reuse")?.get("sources")?.to_json()? != runner.get("reuse")?.get(
+            "sources"
+        )?.to_json()?
+        || !runner.get_bool("test_runner")? =>
+        throw BenchmarkError::Failed(
+            "expected ordinary and test products from the same project inputs"
+        );
+    let first = object_inventory(ordinary, workspace)?;
+    let last = object_inventory(tests, workspace)?;
+    var base_units = HashSet<String>::new();
+    for row in base.elements_at("native_units")? {
+        base_units.insert(row.get_string("path")?);
+    }
+    var results = JSONValue::object();
+    var compared = 0u64;
+    var equal_source = 0u64;
+    var equal_object = 0u64;
+    var equal_both = 0u64;
+    var unpaired = 0u64;
+    for row in runner.elements_at("native_units")? {
+        let path = row.get_string("path")?;
+        if starts_with(path, "/") || !ends_with(path, ".cpp") || !base_units.contains(path) =>
+            continue;
+        let a = first.find(path);
+        let b = last.find(path);
+        let source_equal = read_text(join(ordinary, path))? == read_text(join(tests, path))?;
+        var pair = JSONValue::object();
+        pair.set("source_equal", JSONValue::boolean(source_equal))?;
+        if source_equal => equal_source += 1;
+        if a == nullptr || b == nullptr {
+            unpaired += 1;
+        } else {
+            compared += 1;
+            let same = equal_bytes(read_bytes(*a)?, read_bytes(*b)?);
+            pair.set("object_equal", JSONValue::boolean(same))?;
+            pair.set("ordinary_object", JSONValue::string(*a))?;
+            pair.set("test_object", JSONValue::string(*b))?;
+            if same => equal_object += 1;
+            if same && source_equal => equal_both += 1;
+        }
+        results.set(path, &&pair)?;
+    }
+    if compared == 0 && unpaired == 0 =>
+        throw BenchmarkError::Failed("manifests have no common generated C++ unit");
+    var result = JSONValue::object();
+    result.set("ordinary", JSONValue::string(ordinary))?;
+    result.set("tests", JSONValue::string(tests))?;
+    result.set("object_pairs", JSONValue::unsigned_integer(compared))?;
+    result.set("same_source", JSONValue::unsigned_integer(equal_source))?;
+    result.set("same_object", JSONValue::unsigned_integer(equal_object))?;
+    result.set("same_source_and_object", JSONValue::unsigned_integer(equal_both))?;
+    result.set("missing_object_pair", JSONValue::unsigned_integer(unpaired))?;
+    result.set("units", &&results)?;
+    println(
+        "Identical generated sources",
+        equal_source,
+        "identical objects",
+        equal_object,
+        "both",
+        equal_both,
+        "unpaired",
+        unpaired
+    );
+    return result;
+}
+
+private fn main(args) throw BenchmarkError + FileError {
+    if args.length() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        println("carven interpret run.cv -- test-units ORDINARY_GENERATED TEST_GENERATED");
+        println(
+            "carven interpret run.cv -- test-units --objects ORDINARY_GENERATED TEST_GENERATED"
+        );
+        println("Compare compiler --reachability observations of the same library sources.");
+        return;
+    }
+    let objects = args.length() == 3 && args[0] == "--objects";
+    if !objects && args.length() != 2 =>
+        throw BenchmarkError::Failed("expected two generated product directories");
+    try {
+        if objects {
+            let result = compare_objects(canonical(args[1])?, canonical(args[2])?)?;
+            let path = join(new_report(canonical(".")?, "test-objects")?, "comparison.json");
+            write_text(path, result.to_json()?)?;
+            println("Native object comparison:", path);
+            return;
+        }
+        let base = load(args[0], "library")?;
+        let tests = load(args[1], "tests")?;
+        if base.roots != tests.roots || base.sources != tests.sources =>
+            throw BenchmarkError::Failed("product roots or recorded Carven source digests differ");
+        let result = compare(base.runtime, tests.runtime)?;
+        let path = join(new_report(canonical(".")?, "test-units")?, "comparison.json");
+        write_text(path, result.to_json()?)?;
+        println("Semantic unit comparison:", path);
+    } catch {
+        JSONValueError(error) => throw BenchmarkError::Evidence("reachability or manifest", error),
+        BenchmarkError(.Failed(message)) => {
+            eprintln(message);
+            throw BenchmarkError::Failed(message);
+        },
+    }
+}

@@ -1,0 +1,139 @@
+private const lifetime = "22 1\n0\ndiscarded 2 1 42 true\n11 true\n11 11 true false\n0\n29 true\n29 29 true false\n0\n";
+
+private const scalar_encoding = "false -42 \"a\\\"b\"\ntrue -42 \"a\\\"b\"\n{\"value\":{\"enabled\":false,\"count\":-42,\"label\":\"a\\\"b\"}}\n{\"value\":{\"enabled\":true,\"count\":-42,\"label\":\"a\\\"b\"}} {}\ntrue 18446744073709551615 1.5\n1 2\n";
+private const sequence_encoding = "{\"rows\":[[7,2],[3,4]],\"selected\":[7,9]}\n{\"rows\":[[5,2],[3,4]],\"selected\":[5,9]}\n[] [] [] []\ntrue true\n";
+
+enum Execution {
+    Native,
+    Both
+}
+
+struct Sample {
+    name: str,
+    expected: str,
+    execution: Execution,
+}
+
+const samples: [Sample] = [
+    { "lifetime", lifetime, .Native },
+    { "registry", "registry cleanup verified\n", .Native },
+    {
+        "branch_return",
+        "native cleanup\n1 12\n2 134\n3 135\n17\nrejected\n7 1\nrejected 12\n",
+        .Native
+    },
+    { "match_return", "native cleanup\n15 12345\n25 123467\n30 12368\n30 18\n", .Native },
+    {
+        "outcome_match",
+        "10 123456\n30 12347\n30 1237\nfailure 9 1\nfailure 1 1\nfailure 2 12\nfailure 3 123\nfailure 4 1234\n20 123456\nfailure 6 123456\n108 60 70 88\n",
+        .Native
+    },
+    {
+        "logical_fusion",
+        "true false true true\ntrue true\ntrue false\nfalse 0\ntrue 1\ntrue 2\nfalse 3\nfalse 3\nrejected 4\ntrue 5\ncomparison rejected 6\n",
+        .Both
+    },
+    { "pipeline", "one path one write take one callback -1\n", .Both },
+    { "collection_mapping", "collection mapping verified\n", .Both },
+    { "observed_operands", "observed operands verified\n", .Both },
+    { "tuple_transfer", "tuple transfer verified\n", .Both },
+    { "aggregate_order", "1 2 21\n3 4 2134\n5 6 213456\n", .Native },
+    {
+        "declarations",
+        "interface ready 53 7 true\nenum ready ready frozen\ndefault true\n",
+        .Native
+    },
+    { "unit", "() () 5\n5\n", .Native },
+    { "calls", "2 13 18 18 borrowed\n7 9 11 13\n", .Native },
+    { "json_encoding", f"{scalar_encoding}{sequence_encoding}", .Both },
+    { "callables", "7 14\n6 7\n-9\n", .Both },
+    { "native_callables", "6 42 7 -3\n", .Native },
+    { "native_observation", "native comparison and formatting verified\n", .Native },
+    { "c_style_for", "three-clause loops verified\n", .Both },
+    {
+        "c_style_for_cleanup",
+        "native cleanup\nstep\nnative cleanup\nsource cleanup\nnative cleanup\nfailed step\nsource cleanup\ncaught\n",
+        .Native
+    },
+    {
+        "cstring",
+        "ordinary identifier old true\nbefore 1 after\nconst@nonnull/const@null\n<   ab>//我😀\n[\n    \"a\\n\",\n    \"\\\"\\\\\",\n    \"\",\n]\ntrue\n\n",
+        .Both
+    },
+    {
+        "aggregate_display",
+        "Entry::Data(\n    Row {\n        label: \"a\\nb\",\n        fields: (\n            2,\n            \"x\",\n        ),\n        secret: Secret,\n    },\n)\nEntry::Empty Code::Mark 1..=3\n[\n    65,\n    195,\n    169,\n]\n",
+        .Both
+    },
+    { "cstring_native", "true true true true\ntrue\n", .Native },
+    {
+        "array_display_values",
+        "[\n    [\n        1,\n        -2,\n    ],\n    [\n        3,\n        4,\n    ],\n] []\n[\n    true,\n    false,\n] [\n    '\\'',\n    '\"',\n    '\\0',\n    '我',\n]\n[\n    \"with\\nline\",\n    \"quote\\\"slash\\\\zero\\0\",\n] [\n    \"owned\\t我\",\n]\n[\n    [\n        \"我😀\",\n        \"a\\n\",\n    ],\n    [\n        \"\",\n        \"\\\"\\\\\",\n    ],\n]\n",
+        .Native
+    },
+    { "generic_record_pattern", "42 true false\n", .Both },
+    { "pattern_parameters", "type constraints and tuple parameters verified\n", .Both },
+    { "terminating_arguments", "terminating arguments verified\n", .Both },
+    { "bindings", "true 7 normal 1\n", .Native },
+    { "floating", "floating lanes verified\n", .Both },
+    { "isize", "signed native integers verified\n", .Both },
+    {
+        "contextual_literals",
+        "fn Fn is Reserved\n12 1 2 1\n1000000 -2000000000 7000 1 -9223372036854775808 9223372036854775807\n",
+        .Both
+    },
+    {
+        "frozen_integers",
+        "-128 -32768 -2147483648 -9223372036854775808\n255 65535 4294967295 18446744073709551615 true\n30 true false false true\n",
+        .Native
+    },
+    {
+        "await_leaf",
+        "243 8 77 10 12\n22 12\n13 13\n4\n14 14\nbefore failed await\n5\n12\n34\n",
+        .Both
+    },
+    { "async_scheduling", "async scheduling verified\n", .Both },
+    { "async_composition", "async composition verified\n", .Both },
+    { "async_timeout", "async timeout verified\n", .Both },
+    { "staging", "42\n", .Native },
+    { "fragments", "plain owner 7 11 41 42\n", .Native },
+    { "fragment_error", "", .Native },
+    { "enum_dependencies", "0 2 0 false true\n", .Native },
+    { "payload_storage", "42\n-7 false 8 Values\n29 11\n31\n-1\n47 Values\n47 Values\n", .Both },
+    { "enum_native", "true false\n6 0\n", .Native },
+    {
+        "explicit_enum",
+        "-5 -5 251 42\nSecond 1 Jump 2\nSigned::First Signed::First Signed::Last 251 301\n18446744073709551615 -1 2 0 1\n-9223372036854775808 -9223372036854775807 9223372036854775807\n-6 -6 -6\n",
+        .Both
+    },
+    {
+        "active_reflection",
+        "Two 2 0 Text\nOne 1 Two 2\nEmpty Pair 2\nValue Pair 2 Pair\nPair 2 2 1\n9 2\nValue 3\nHold 0 1 Hold\n42\n",
+        .Native
+    },
+    {
+        "reflection",
+        "Config true 0 3\nenabled 0 bool\ncount 1 i32\ntitle 2 String\ntrue 8 1 kept\ncopy copy 11 0\ngeneric i32 String i32 0\nbound i32 String Box<String>\nowned 41 2 moved 2\noperation Operation<i32> Operation<i32> Operation<i32, throw Problem>\n",
+        .Native
+    },
+    {
+        "comparison",
+        "cases true false true false true true true false\npayload true true false true true true\neffects true true 2\nchecked 3\nfailed 4\n",
+        .Native
+    },
+];
+
+const enum_api_case = "enum-api";
+const receiver_case = "failure-receiver";
+const interop_case = "interop";
+
+private const fn case_names() -> Vector<String> {
+    var names: Vector<String> = [];
+    for sample in samples {
+        names.push(String::from_str(sample.name));
+    }
+    names.append([enum_api_case, receiver_case, interop_case]);
+    return names;
+}
+
+const codegen_cases: Vector<String> = case_names();

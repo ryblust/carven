@@ -1,0 +1,271 @@
+import evaluation.execution.model using PreparationBody;
+import evaluation.value.storage using { ObjectID, dense_values, value_element, value_length }
+import project.model using ParsedModule;
+import semantic.program.boundary using boundary_types;
+import semantic.program.edges using frozen_object;
+import semantic.program.initializers using Initializers;
+import semantic.program.model using { CheckedBody, CheckedProgramView, FunctionID, ValueID }
+import semantic.program.standard using meta_module;
+import semantic.type.canonical using TypeID;
+import semantic.type.forms using TypeRef;
+import semantic.type.query using {
+    TypeModel,
+    field_name,
+    find_field,
+    nominal_arguments,
+    program_type_model,
+    shape
+}
+import source.text using Span;
+import std::collections using Lookup;
+
+struct FieldRead {
+    path: String,
+    span: Span,
+}
+
+struct FieldReview {
+    path: String,
+    offset: usize,
+    found: bool,
+    uncertain: bool,
+    native: bool,
+    limited: bool,
+    reads: Vector<FieldRead>,
+}
+
+private struct Target {
+    source: usize,
+    owner: Span,
+    index: usize,
+}
+
+private const fn same_owner(model: TypeModel, target: Target, type: TypeRef) -> bool =>
+    match shape(model, type) {
+        .Record(id, _, _) => match model.declarations[id.index].origin {
+            .Source(site) =>
+                site.source == target.source && site.name_span.start == target.owner.start,
+            _ => false,
+        },
+        _ => false,
+    };
+
+private const fn crosses_boundary(
+    program: CheckedProgramView,
+    model: TypeModel,
+    target: Target,
+    id: FunctionID
+) -> bool {
+    for type in boundary_types(program, id) {
+        if same_owner(model, target, .Concrete(type)) => return true;
+    }
+    return false;
+}
+
+// A direct metadata subscript can select a frozen row without running a
+// selector. An out-of-range or runtime index supplies no such evidence.
+private const fn descriptor(
+    program: CheckedProgramView,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    receiver: ValueID
+) -> Lookup<ObjectID> =>
+    match body.expressions[receiver.index].kind {
+        .Index(sequence, position) => match frozen_object(program, body, sequence) {
+            .Found(table) => {
+                let values = dense_values(program.constants.values());
+                let size = value_length(values, table);
+                let i = match position {
+                    .At(index) => match body.expressions[index.index].kind {
+                        .Integer(bits) => bits,
+                        _ => size as u64,
+                    },
+                    .First => 0u64,
+                    .Last if size > 0 => (size - 1) as u64,
+                    _ => size as u64,
+                };
+                if i < size as u64 { .Found(
+                        value_element(values, table, i as usize)
+                    ) } else { .Missing }
+            },
+            _ => .Missing,
+        },
+        _ => frozen_object(program, body, receiver),
+    };
+
+// Compare declarations, including the concrete owner behind a generic descriptor.
+private const fn name_projection(
+    model: TypeModel,
+    target: Target,
+    type: TypeRef,
+    field: usize,
+    &review: FieldReview
+) -> bool {
+    match shape(model, type) {
+        .Record(id, .Struct, _) => {
+            let decl = addressof(model.declarations[id.index]);
+            if decl->module != meta_module
+                || decl->name != "FieldInfo"
+                || field_name(model, type, field) != "name" =>
+                return false;
+        },
+        _ => return false,
+    }
+    let arguments = nominal_arguments(model, type);
+    if arguments.length() != 1 {
+        review.uncertain = true;
+        return false;
+    }
+    return match arguments[0] {
+        .Type(owner) => same_owner(model, target, owner),
+        _ => false,
+    };
+}
+
+private const fn inspect(
+    program: CheckedProgramView,
+    model: TypeModel,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    target: Target,
+    receiver: ValueID,
+    field: usize,
+    path: str,
+    span: Span,
+    &review: FieldReview
+) {
+    let type = TypeRef::Concrete(body.expressions[receiver.index].value_type);
+    if !name_projection(model, target, type, field, &review) => return;
+    match (descriptor(program, body, receiver), find_field(model, type, "index")) {
+        (.Found(object), .Found(index)) => {
+            let values = program.constants.values();
+            let selected = value_element(dense_values(values), object, index.0);
+            match values[selected.index].kind {
+                .Integer(bits) if bits == target.index as u64 => review.reads.push(
+                    { String::from_str(path), span }
+                ),
+                .Integer(_) => {},
+                _ => { review.uncertain = true; },
+            }
+        },
+        _ => { review.uncertain = true; },
+    }
+}
+
+private const fn scan(
+    program: CheckedProgramView,
+    model: TypeModel,
+    target: Target,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    path: str,
+    &remaining: usize,
+    &review: FieldReview
+) -> bool {
+    if remaining < body.expressions.length() => return false;
+    remaining -= body.expressions.length();
+    if remaining < body.patterns.length() => return false;
+    remaining -= body.patterns.length();
+    // Record patterns project directly from the subject without a Field
+    // expression. They retain the owner but not the row or the read span.
+    for pattern in body.patterns {
+        match pattern.kind {
+            .Product(fields) => {
+                for field in fields {
+                    if name_projection(
+                        model,
+                        target,
+                        .Concrete(pattern.value_type),
+                        field.index,
+                        &review
+                    ) =>
+                        review.uncertain = true;
+                }
+            },
+            _ => {},
+        }
+    }
+    for expression in body.expressions {
+        match expression.kind {
+            .Field(receiver, index) => inspect(
+                program,
+                model,
+                body,
+                target,
+                receiver,
+                index,
+                path,
+                expression.span,
+                &review
+            ),
+            _ => {},
+        }
+    }
+    return true;
+}
+
+const fn capture_field_reads(
+    program: CheckedProgramView,
+    modules: [ParsedModule],
+    initializers: Initializers,
+    preparations: [PreparationBody],
+    work: usize,
+    &review: FieldReview
+) -> bool {
+    var target = Target {
+        source:modules.length(),
+        ...
+    };
+    for i in 0..modules.length() {
+        let file = addressof(modules[i]);
+        if file->source.path != review.path => continue;
+        for record in file->syntax.records {
+            for index in 0..record.fields.length() {
+                if record.fields[index].span.start as usize == review.offset {
+                    target = { i, record.name_span, index };
+                    review.found = true;
+                }
+            }
+        }
+        break;
+    }
+    if target.source == modules.length() => return true;
+    let model = program_type_model(program);
+    if work < program.functions.length() => return false;
+    var remaining = work - program.functions.length();
+    for id in program.cpp_exports {
+        if crosses_boundary(program, model, target, id) {
+            review.native = true;
+            break;
+        }
+    }
+    for i in 0..program.functions.length() {
+        let function = addressof(program.functions[i]);
+        let definition = program.callables[function->callable.index].definition;
+        let path = match program.declarations[definition.index].origin {
+            .Source(site) => program.sources[site.source].path.as_str(),
+            .Provided => "",
+        };
+        if path.is_empty() => continue;
+        match function->body {
+            .Native(_) if !review.native => {
+                review.native = crosses_boundary(program, model, target, FunctionID { i });
+            },
+            .Source(body) => {
+                if !scan(program, model, target, body, path, &remaining, &review) => return false;
+            },
+            _ => {},
+        }
+    }
+    // Static selectors and loop sources leave the runtime body after
+    // preparation. Inspect their checked operands without re-evaluating them.
+    for header in preparations {
+        let path = program.sources[header.source].path.as_str();
+        if !scan(program, model, target, header.body, path, &remaining, &review) => return false;
+    }
+    // Static initializers are still available here, before publication
+    // replaces the root expression with its frozen result.
+    for definition in initializers.definitions() {
+        let path = program.sources[definition.root.source].path.as_str();
+        if !scan(program, model, target, definition.root.body, path, &remaining, &review) =>
+            return false;
+    }
+    return true;
+}

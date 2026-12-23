@@ -1,0 +1,475 @@
+import frontend.parsing.tree using ParameterAccess;
+import project.model using ParsedModule;
+import semantic.product.codec.binary using Writer;
+import semantic.product.reference.context using { ReferenceTable, Encoder, write_expression_origin }
+import semantic.product.reference.identity using write_definition_key;
+import semantic.program.catalog using CatalogView;
+import semantic.program.model using { CallableID, DeclID }
+import semantic.type.canonical using { CppName, CppQuery, TypeID }
+import semantic.type.forms using {
+    ArgumentRef,
+    FailureRef,
+    FailureTermView,
+    TypeRef,
+    failure_term,
+    failure_term_count,
+    failure_terms,
+    nominal_instance
+}
+import source.text using span_bytes;
+
+const fn write_access(&output: Writer, access: ParameterAccess) {
+    output.byte(
+        match access {
+            .Read => 0u8,
+            .Write => 1u8,
+            .Take => 2u8
+        }
+    );
+}
+
+const fn write_parameters(&output: Writer, catalog: CatalogView, owner: DeclID) {
+    let parameters = catalog.type_forms.parameters[owner.index];
+    output.count(parameters.length());
+    for parameter in parameters {
+        output.text(parameter.name);
+        output.byte(
+            match parameter.kind {
+                .Type => 0u8,
+                .Failures => 1u8
+            }
+        );
+        output.count(parameter.predicates.length());
+        for predicate in parameter.predicates {
+            output.byte(2);
+            write_definition_key(&output, catalog.declarations, predicate);
+        }
+    }
+}
+
+const fn write_callable(
+    &output: Writer,
+    catalog: CatalogView,
+    modules: [ParsedModule],
+    callable: CallableID
+) {
+    let key = catalog.callable_applications[callable.index];
+    write_definition_key(&output, catalog.declarations, key.definition);
+    match key.owner {
+        .Module => output.byte(0),
+        .Type(type) => {
+            output.byte(1);
+            write_type(&output, catalog, modules, type);
+        },
+    }
+    write_arguments(&output, catalog, modules, key.arguments);
+}
+
+const fn write_arguments(
+    &output: Writer,
+    catalog: CatalogView,
+    modules: [ParsedModule],
+    arguments: [ArgumentRef]
+) {
+    output.count(arguments.length());
+    for argument in arguments {
+        match argument {
+            .Type(type) => {
+                output.byte(0);
+                write_type(&output, catalog, modules, type);
+            },
+            .Failures(failures) => {
+                output.byte(1);
+                write_failures(&output, catalog, modules, failures);
+            },
+        }
+    }
+}
+
+const fn write_failures(
+    &output: Writer,
+    catalog: CatalogView,
+    modules: [ParsedModule],
+    failures: FailureRef
+) {
+    let terms = failure_terms(catalog.type_forms, failures);
+    output.count(failure_term_count(terms));
+    for index in 0..failure_term_count(terms) {
+        let term = failure_term(terms, index);
+        write_failure_term(&output, catalog, modules, term);
+    }
+}
+
+const fn write_failure_term(
+    &output: Writer,
+    catalog: CatalogView,
+    modules: [ParsedModule],
+    term: FailureTermView
+) {
+    match term.atom {
+        .Type(type) => {
+            output.byte(0);
+            write_type(&output, catalog, modules, type);
+        },
+        .Parameter(parameter) => {
+            output.byte(1);
+            write_definition_key(&output, catalog.declarations, parameter.owner);
+            output.count(parameter.index);
+        },
+        .Callable(callable) => {
+            output.byte(2);
+            write_callable(&output, catalog, modules, callable);
+        },
+    }
+    output.count(term.excluded.length());
+    for type in term.excluded {
+        write_type(&output, catalog, modules, type);
+    }
+}
+
+private const fn cpp_name_ref(
+    &output: Writer,
+    catalog: CatalogView,
+    modules: [ParsedModule],
+    name: CppName<TypeRef>
+) {
+    match name.scope {
+        .Global => output.byte(0),
+        .Module(module) => {
+            output.byte(1);
+            output.text(modules[module].name);
+            output.count(catalog.cpp_namespaces[module].length());
+            for path in catalog.cpp_namespaces[module] {
+                output.text(path);
+            }
+        },
+    }
+    output.count(name.parts.length());
+    for part in name.parts {
+        output.text(part.name);
+        output.count(part.arguments.length());
+        for argument in part.arguments {
+            write_type(&output, catalog, modules, argument);
+        }
+    }
+}
+
+private const fn cpp_query_ref(
+    &output: Writer,
+    catalog: CatalogView,
+    modules: [ParsedModule],
+    query: CppQuery<TypeRef>
+) {
+    match query.operation {
+        .Name(name) => {
+            output.byte(0);
+            cpp_name_ref(&output, catalog, modules, name);
+        },
+        .Call(name) => {
+            output.byte(1);
+            cpp_name_ref(&output, catalog, modules, name);
+        },
+        .Invoke => output.byte(2),
+        .Index => output.byte(6),
+        .Member(name) => {
+            output.byte(3);
+            output.text(name);
+        },
+        .Method(name) => {
+            output.byte(4);
+            output.text(name);
+        },
+        .Construct(name) => {
+            output.byte(5);
+            cpp_name_ref(&output, catalog, modules, name);
+        },
+    }
+    output.count(query.operands.length());
+    for operand in query.operands {
+        write_access(&output, operand.access);
+        write_type(&output, catalog, modules, operand.value_type);
+    }
+}
+
+const fn cpp_name_id(
+    &output: Writer,
+    catalog: CatalogView,
+    modules: [ParsedModule],
+    name: CppName<TypeID>
+) {
+    match name.scope {
+        .Global => output.byte(0),
+        .Module(module) => {
+            output.byte(1);
+            output.text(modules[module].name);
+            output.count(catalog.cpp_namespaces[module].length());
+            for path in catalog.cpp_namespaces[module] {
+                output.text(path);
+            }
+        },
+    }
+    output.count(name.parts.length());
+    for part in name.parts {
+        output.text(part.name);
+        output.count(part.arguments.length());
+        for argument in part.arguments {
+            write_type(&output, catalog, modules, .Concrete(argument));
+        }
+    }
+}
+
+private const fn cpp_query_id(
+    &output: Writer,
+    catalog: CatalogView,
+    modules: [ParsedModule],
+    query: CppQuery<TypeID>
+) {
+    match query.operation {
+        .Name(name) => {
+            output.byte(0);
+            cpp_name_id(&output, catalog, modules, name);
+        },
+        .Call(name) => {
+            output.byte(1);
+            cpp_name_id(&output, catalog, modules, name);
+        },
+        .Invoke => output.byte(2),
+        .Index => output.byte(6),
+        .Member(name) => {
+            output.byte(3);
+            output.text(name);
+        },
+        .Method(name) => {
+            output.byte(4);
+            output.text(name);
+        },
+        .Construct(name) => {
+            output.byte(5);
+            cpp_name_id(&output, catalog, modules, name);
+        },
+    }
+    output.count(query.operands.length());
+    for operand in query.operands {
+        write_access(&output, operand.access);
+        write_type(&output, catalog, modules, .Concrete(operand.value_type));
+    }
+}
+
+// Nominal references encode their declaration and application, never their arena
+// position or recursively expanded fields. Members are a separate observation.
+const fn write_type(&output: Writer, catalog: CatalogView, modules: [ParsedModule], type: TypeRef) {
+    match type {
+        .Bound(id) => match catalog.type_forms.nodes[id.index].kind {
+            .Parameter(parameter) => {
+                output.byte(20);
+                write_definition_key(&output, catalog.declarations, parameter.owner);
+                output.count(parameter.index);
+                write_parameters(&output, catalog, parameter.owner);
+            },
+            .Apply(application) => {
+                output.byte(21);
+                write_definition_key(&output, catalog.declarations, application.definition);
+                write_arguments(&output, catalog, modules, application.arguments);
+            },
+            .Pointer(child, access) => {
+                output.byte(2);
+                write_access(&output, access);
+                write_type(&output, catalog, modules, child);
+            },
+            .Slice(child) => {
+                output.byte(5);
+                write_type(&output, catalog, modules, child);
+            },
+            .Array(child, extent) => {
+                output.byte(6);
+                write_type(&output, catalog, modules, child);
+                match extent {
+                    .Known(count) => {
+                        output.byte(0);
+                        output.count(count);
+                    },
+                    .Source(source) => {
+                        output.byte(1);
+                        output.text(modules[source.module].name);
+                        var site = Encoder {
+                            output: Writer::new(),
+                            references: ReferenceTable::new(),
+                            modules: modules,
+                            declarations: catalog.declarations,
+                            source: source.module,
+                            ...
+                        };
+                        write_expression_origin(&site, source.expression);
+                        let stream = (&&site).output;
+                        let identity = stream.finish();
+                        output.count(identity.length());
+                        output.append(identity);
+                        let span = modules[source.module].syntax.expressions[source.expression.index].span;
+                        let bytes = span_bytes(modules[source.module].source.bytes, span);
+                        output.count(bytes.length());
+                        output.append(bytes);
+                    },
+                }
+            },
+            .Tuple(children) => {
+                output.byte(7);
+                output.count(children.length());
+                for child in children {
+                    write_type(&output, catalog, modules, child);
+                }
+            },
+            .Callable(signature) => {
+                output.byte(12);
+                output.count(signature.parameters.length());
+                for parameter in signature.parameters {
+                    output.byte(parameter.stage as u8);
+                    write_access(&output, parameter.access);
+                    write_type(&output, catalog, modules, parameter.value_type);
+                }
+                write_type(&output, catalog, modules, signature.result);
+                write_failures(&output, catalog, modules, signature.failures);
+            },
+            .Cpp(name) => {
+                output.byte(10);
+                cpp_name_ref(&output, catalog, modules, name);
+            },
+            .CppQuery(query) => {
+                output.byte(11);
+                cpp_query_ref(&output, catalog, modules, query);
+            },
+        },
+        .Concrete(id) => {
+            match catalog.types[id.index].kind {
+                .Record(_) | .Enum(_) => {
+                    let instance = nominal_instance(catalog.type_forms, id);
+                    if instance != nullptr {
+                        write_type(&output, catalog, modules, .Bound(instance->application));
+                        return;
+                    }
+                },
+                _ => {},
+            }
+            match catalog.types[id.index].kind {
+                .Builtin(kind) => {
+                    output.byte(0);
+                    output.byte(
+                        match kind {
+                            .I8 => 0u8,
+                            .I16 => 1u8,
+                            .I32 => 2u8,
+                            .I64 => 3u8,
+                            .U8 => 4u8,
+                            .U16 => 5u8,
+                            .U32 => 6u8,
+                            .U64 => 7u8,
+                            .Usize => 8u8,
+                            .F64 => 9u8,
+                            .F32 => 20u8,
+                            .Bool => 10u8,
+                            .Char => 11u8,
+                            .Void => 12u8,
+                            .Str => 13u8,
+                            .StrCharsView => 14u8,
+                            .String => 15u8,
+                            .U8x16 => 16u8,
+                            .Mask16 => 17u8,
+                            .U8x32 => 18u8,
+                            .Mask32 => 19u8,
+                            .F32x4 => 21u8,
+                            .F32x8 => 22u8,
+                            .Mask4 => 23u8,
+                            .Mask8 => 24u8,
+                            .Isize => 25u8,
+                        }
+                    );
+                },
+                .Operation(success, failures) => {
+                    output.byte(1);
+                    write_type(&output, catalog, modules, .Concrete(success));
+                    output.count(failures.length());
+                    for failure in failures {
+                        write_type(&output, catalog, modules, .Concrete(failure));
+                    }
+                },
+                .Pointer(child, access) => {
+                    output.byte(2);
+                    write_access(&output, access);
+                    write_type(&output, catalog, modules, .Concrete(child));
+                },
+                .Vector(child) => {
+                    output.byte(3);
+                    write_type(&output, catalog, modules, .Concrete(child));
+                },
+                .Range(child) => {
+                    output.byte(4);
+                    write_type(&output, catalog, modules, .Concrete(child));
+                },
+                .Slice(child) => {
+                    output.byte(5);
+                    write_type(&output, catalog, modules, .Concrete(child));
+                },
+                .Array(child, count) => {
+                    output.byte(6);
+                    write_type(&output, catalog, modules, .Concrete(child));
+                    output.byte(0);
+                    output.count(count);
+                },
+                .Tuple(children) => {
+                    output.byte(7);
+                    output.count(children.length());
+                    for child in children {
+                        write_type(&output, catalog, modules, .Concrete(child));
+                    }
+                },
+                .Record(index) => {
+                    output.byte(21);
+                    write_definition_key(
+                        &output,
+                        catalog.declarations,
+                        catalog.records[index].declaration
+                    );
+                    output.count(0);
+                },
+                .Enum(index) => {
+                    output.byte(21);
+                    write_definition_key(
+                        &output,
+                        catalog.declarations,
+                        catalog.enums[index].declaration
+                    );
+                    output.count(0);
+                },
+                .Callable(signature) => {
+                    output.byte(12);
+                    output.count(signature.parameters.length());
+                    for parameter in signature.parameters {
+                        output.byte(parameter.stage as u8);
+                        write_access(&output, parameter.access);
+                        write_type(&output, catalog, modules, .Concrete(parameter.value_type));
+                    }
+                    write_type(&output, catalog, modules, .Concrete(signature.result));
+                    output.count(signature.failures.length());
+                    for failure in signature.failures {
+                        write_failure_term(
+                            &output,
+                            catalog,
+                            modules,
+                            {
+                                atom: .Type(.Concrete(failure)),
+                                excluded: [],
+                            }
+                        );
+                    }
+                },
+                .CppNamed(name) => {
+                    output.byte(10);
+                    cpp_name_id(&output, catalog, modules, name);
+                },
+                .CppQuery(query) => {
+                    output.byte(11);
+                    cpp_query_id(&output, catalog, modules, query);
+                },
+            }
+        },
+    }
+}

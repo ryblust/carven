@@ -1,0 +1,50 @@
+import .payload_model using {
+    Payload,
+    Rejected,
+    Scalar,
+    copy,
+    frozen,
+    make,
+    refer,
+    total,
+    transfer,
+    tree
+}
+import std::meta using active_case;
+
+fn first(value: Payload) -> i32 =>
+    match value {
+        .Initial(.Code(code)) => code as i32,
+        .Initial(.Number(number)) | .Initial(.Other(number)) => number,
+        .Values(values, _) | .Other(values) => values[0],
+        .Empty => -1,
+    };
+
+private fn main() {
+    println(total(tree()));
+    let defaulted: Payload = {};
+    let selected = Scalar::Number(10);
+    let repeated = Scalar::Other(10);
+    println(first(defaulted), selected == repeated, first(frozen), active_case(frozen).name);
+
+    var payload = make(11);
+    let cloned = copy(payload);
+    assert(addressof(refer(payload)[0]) != addressof(refer(cloned)[0]));
+    assert(addressof(refer(payload)[0]) == addressof(refer(payload)[0]));
+    payload = make(29);
+    println(first(payload), first(cloned));
+    payload = .Other([31]);
+    println(first(payload));
+    payload = .Empty;
+    println(first(payload));
+
+    for reject in [false, true] {
+        let moved = make(47);
+        let received = try {
+            transfer(&&moved, reject)?
+        } catch {
+            Rejected({ value }) => value,
+        };
+        println(first(received), active_case(received).name);
+    }
+}

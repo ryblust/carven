@@ -1,0 +1,143 @@
+import std::fs using { FileError, read_bytes }
+import std::order using { sorted_indices, sorted_indices_by }
+import std::time using { TimePoint, TimeRangeError }
+
+private const fn earlier(a: u8, b: u8) -> bool => a < b;
+
+// A periodic input may decode correctly even if some rows were never reached.
+// Strict order by (byte, row) and the original length prove a stable permutation.
+private const fn check_rows(column: [u8], rows: [usize]) {
+    assert(rows.length() == column.length());
+    for i in 0..rows.length() {
+        let current = rows[i];
+        assert(current < column.length());
+        if i == 0 => continue;
+        let previous = rows[i - 1];
+        assert(
+            column[previous] < column[current]
+            || (column[previous] == column[current] && previous < current)
+        );
+    }
+}
+
+// Each block contains a one-byte length, the original rotation's row and
+// the last column of the sorted rotations. Equal bytes must keep row order.
+private const fn inverse(
+    encoded: [u8],
+    const adaptive: bool,
+    const verify: bool,
+    &output: Vector<u8>
+) {
+    output.clear();
+    var start = 0usize;
+    while start < encoded.length() {
+        let size = encoded[start] as usize;
+        var row = encoded[start + 1] as usize;
+        assert(row < size);
+        start += 2;
+        let column = encoded.slice(start, start + size);
+        let next = const if adaptive {
+            sorted_indices(column)
+        } else {
+            sorted_indices_by(column, earlier)
+        };
+        const if verify => check_rows(column, next);
+        for _ in 0..size {
+            row = next[row];
+            output.push(column[row]);
+        }
+        start += size;
+    }
+}
+
+private fn sample(encoded: [u8], original: [u8], const adaptive: bool) throw TimeRangeError {
+    var output = Vector<u8>::with_capacity(original.length());
+    let start = TimePoint::now();
+    inverse(encoded, adaptive, false, &output);
+    let elapsed = start.elapsed()?.nanoseconds;
+    check_bytes(output, original);
+    println(elapsed);
+}
+
+private const fn check_bytes(output: [u8], original: [u8]) {
+    assert(output.length() == original.length());
+    for i in 0..original.length() {
+        assert(output[i] == original[i], f"first differing byte {i}");
+    }
+}
+
+private fn main(args) throw FileError + TimeRangeError {
+    let original = read_bytes(args[0])?;
+    let encoded = read_bytes(args[1])?;
+    if args.length() == 2 {
+        sample(encoded, original, true)?;
+        sample(encoded, original, false)?;
+    } else if args[2] == "adaptive" {
+        sample(encoded, original, true)?;
+    } else if args[2] == "verify" {
+        check_output(encoded, original);
+    } else {
+        sample(encoded, original, false)?;
+        sample(encoded, original, true)?;
+    }
+}
+
+private const fn check_output(encoded: [u8], original: [u8]) {
+    var output = Vector<u8>::with_capacity(original.length());
+    const for adaptive in [true, false] {
+        inverse(encoded, adaptive, true, &output);
+        check_bytes(output, original);
+    }
+}
+
+private const fn check_blocks() {
+    // Frozen last columns from lexicographically sorted cyclic rotations.
+    // The first block contains real 255s that must precede any padding.
+    var encoded: Vector<u8> = [15, 2, 3, 1, 255, 0, 255, 0, 2, 3, 255, 255, 255, 0, 1, 0, 1];
+    encoded.append([31, 9]);
+    encoded.append("ee:ntcta nltvptbreoi ea suyamrb".bytes);
+    encoded.append([33, 10]);
+    encoded.append("ee:sntcta !ltvptbreoi ean suyamrb".bytes);
+    encoded.append([1, 0, 120]);
+
+    var original: Vector<u8> = [0, 255, 1, 0, 1, 255, 3, 0, 0, 255, 3, 2, 1, 255, 255];
+    original.append("carven: stable byte permutation".bytes);
+    original.append("carven: stable byte permutations!".bytes);
+    original.push(120);
+    check_output(encoded, original);
+}
+
+const test "Inverse: restore mixed blocks during static execution" {
+    check_blocks();
+}
+
+test "Inverse: preserve equal rows across blocks and a short tail" {
+    check_blocks();
+}
+
+test "Inverse: restore repeated bytes and source lines across full blocks" {
+    // A periodic column, a monotone first half and scattered bytes exercise
+    // different paths even for blocks of the same size.
+    var encoded: Vector<u8> = [];
+    var original: Vector<u8> = [];
+    for (row, column, text) in [
+        (9u8, "nnbnnbbaaaaaaa", "bananabananaba"),
+        (11u8, "nbnbnnbbaaaaaaaa", "bananabananababa"),
+        (5u8, "cccccbaaaaaabbbbb", "abcabcabcabcabcab"),
+        (0u8, "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzza", "azzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+        (0u8, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
+        (0u8, "bbcdeeffffgghhhhbdaaaebdacaceeda", "aeahdfbaeehdafbdhdeagcaehcgcfbfb"),
+        (19u8, "w=t0f>  d=  =.viitl; aiIrnhu pno", "if input == 0 => throw .Invalid;"),
+        (
+            30u8,
+            ")al>,<>nt::r88 uubab  =- (e   ; i lorfoocbeans  ",
+            "const fn earlier(a: u8, b: u8) -> bool => a < b;"
+        ),
+    ] {
+        encoded.push(column.byte_length() as u8);
+        encoded.push(row);
+        encoded.append(column.bytes);
+        original.append(text.bytes);
+    }
+    check_output(encoded, original);
+}

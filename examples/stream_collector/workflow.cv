@@ -1,32 +1,48 @@
 import std::collections using HashSet;
-import "stream.hpp" using collector::Stream;
+import "stream.hpp" using std::istream;
 
-private import(cpp) fn next_record(&stream: Stream) -> str = ::next_record;
+private import(cpp) fn next_record(&stream: istream) -> String = ::collector::next_record;
 
-struct Report {
+private struct Report {
     records: Vector<String>,
     total: usize,
     duplicates: usize
 }
 
-private fn collect_stream(&stream: Stream, &records: HashSet<String>) -> usize {
+private struct RecordTooLong {
+    bytes: usize,
+    limit: usize,
+}
+
+private const limit = 16usize;
+
+private fn collect_stream(
+    &stream: istream,
+    &records: HashSet<String>
+) -> usize throw RecordTooLong {
     var total = 0usize;
     while {
         let record = next_record(&stream);
         if record.is_empty() => break;
+        let bytes = record.byte_length();
+        if bytes > limit => throw RecordTooLong {
+            bytes: bytes,
+            limit: limit
+        };
         ++total;
-        records.insert(&&(record as String));
+        records.insert(&&record);
     }
     return total;
 }
 
-export(cpp) fn collect(&first: Stream, &second: Stream) -> Report {
+private export(cpp) fn collect(&first: istream, &second: istream) -> Report throw RecordTooLong {
     var records = HashSet<String>::new();
-    let first_count = collect_stream(&first, &records);
-    let total = first_count + collect_stream(&second, &records);
+    let first_count = collect_stream(&first, &records)?;
+    let total = first_count + collect_stream(&second, &records)?;
+    let duplicates = total - records.length();
     return {
-        records: Vector<String>::from_slice(records.values()),
+        records: records.into_values(),
         total: total,
-        duplicates: total - records.length()
+        duplicates: duplicates
     };
 }

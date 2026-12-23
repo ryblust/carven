@@ -1,0 +1,87 @@
+import evaluation.execution.model using { Input, Transfer, transfer_error }
+import evaluation.value.storage using {
+    Arguments,
+    Memory,
+    ObjectID,
+    ValueKind,
+    element,
+    floats,
+    value_real32,
+    value_view,
+}
+import semantic.type.canonical using { BinaryOperation, SimdOperation }
+import source.text using Span;
+import std::simd using { f32x8, mask32, mask8 }
+
+// The VM uses one carrier per element type. Clear padding before a value can be frozen.
+const fn active_floats(value: f32x8, lanes: usize) -> f32x8 =>
+    mask8::prefix(lanes).select(value, f32x8 {});
+
+private const fn comparison(value: mask8, lanes: usize) -> ValueKind =>
+    .Mask(mask32::from_bits((value & mask8::prefix(lanes)).bits() as u32));
+
+const fn load_floats(
+    memory: Memory,
+    source: ObjectID,
+    offset: usize,
+    count: usize,
+    fill: f32,
+    lanes: usize
+) -> f32x8 {
+    var result = f32x8::splat(fill).to_array();
+    for index in 0..count {
+        let item = element(memory, source, offset + index);
+        result[index] = value_real32(value_view(memory.values), item);
+    }
+    return active_floats(f32x8::from_array(result), lanes);
+}
+
+const fn binary_floats(
+    operation: BinaryOperation,
+    left: f32x8,
+    right: f32x8,
+    lanes: usize
+) -> ValueKind =>
+    match operation {
+        .Add => .Floats(active_floats(left + right, lanes)),
+        .Subtract => .Floats(active_floats(left - right, lanes)),
+        .Multiply => .Floats(active_floats(left * right, lanes)),
+        .Divide => .Floats(active_floats(left / right, lanes)),
+        .Equal => comparison(left == right, lanes),
+        .NotEqual => comparison(left != right, lanes),
+        .Less => comparison(left < right, lanes),
+        .LessEqual => comparison(left <= right, lanes),
+        .Greater => comparison(left > right, lanes),
+        .GreaterEqual => comparison(left >= right, lanes),
+        _ => {
+            assert(false, "expected a floating SIMD operator");
+        },
+    };
+
+const fn float_method(
+    input: Input,
+    operation: SimdOperation,
+    memory: Memory,
+    args: Arguments,
+    lanes: usize,
+    span: Span
+) -> ValueKind throw Transfer {
+    let values = floats(memory, args.at(0));
+    return match operation {
+        .IsFinite => comparison(values.is_finite(), lanes),
+        .Abs => .Floats(values.abs()),
+        .Sqrt => .Floats(values.sqrt()),
+        .Min => .Floats(values.min(floats(memory, args.at(1)))),
+        .Max => .Floats(values.max(floats(memory, args.at(1)))),
+        .Clamp => {
+            let lower = floats(memory, args.at(1));
+            let upper = floats(memory, args.at(2));
+            if !(lower <= upper).all() =>
+                throw transfer_error(input.source, span, "floating clamp requires ordered bounds");
+            .Floats(values.clamp(lower, upper))
+        },
+        _ => {
+            assert(false, "expected a floating SIMD method");
+        },
+    };
+}

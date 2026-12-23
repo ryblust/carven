@@ -1,0 +1,269 @@
+import semantic.program.access using {
+    BorrowMapping,
+    PlaceProjection,
+    path_contains,
+    path_may_contain,
+    same_path,
+}
+import semantic.program.model using { StaticRootID, ValueID }
+
+struct PlaceOrigin {
+    root: PlaceRoot,
+    path: Vector<PlaceProjection>
+}
+
+struct ContainedReference {
+    destination: Vector<PlaceProjection>,
+    source: PlaceOrigin,
+    mapping: BorrowMapping,
+}
+
+enum PlaceRoot {
+    Local(usize),
+    ParameterReferent(usize),
+    ParameterHold(usize),
+    Temporary(ValueID),
+    Constant(StaticRootID),
+    Frozen(ValueID),
+}
+
+const fn is_local_root(root: PlaceRoot, id: usize) -> bool =>
+    match root {
+        .Local(value) => value == id,
+        .Temporary(_)
+            | .Constant(_)
+            | .Frozen(_)
+            | .ParameterReferent(_)
+            | .ParameterHold(_) => false,
+    };
+
+const fn same_root(left: PlaceRoot, right: PlaceRoot) -> bool =>
+    match left {
+        .Local(id) => is_local_root(right, id),
+        .ParameterReferent(index) => match right {
+            .ParameterReferent(other) => index == other,
+            _ => false,
+        },
+        .ParameterHold(index) => match right {
+            .ParameterHold(other) => index == other,
+            _ => false,
+        },
+        .Temporary(id) => match right {
+            .Temporary(other) => id.index == other.index,
+            _ => false,
+        },
+        .Constant(id) => match right {
+            .Constant(other) => id.index == other.index,
+            _ => false,
+        },
+        .Frozen(id) => match right {
+            .Frozen(other) => id.index == other.index,
+            _ => false,
+        },
+    };
+
+const fn origin_contains(ancestor: PlaceOrigin, descendant: PlaceOrigin) -> bool =>
+    same_root(ancestor.root, descendant.root) && path_may_contain(ancestor.path, descendant.path);
+
+const fn origins_overlap(left: PlaceOrigin, right: PlaceOrigin) -> bool =>
+    origin_contains(left, right) || origin_contains(right, left);
+
+const fn same_origin(left: PlaceOrigin, right: PlaceOrigin) -> bool =>
+    same_root(left.root, right.root) && same_path(left.path, right.path);
+
+const fn project_origins(
+    origins: [PlaceOrigin],
+    projection: PlaceProjection
+) -> Vector<PlaceOrigin> {
+    var projected: Vector<PlaceOrigin> = [];
+    for origin in origins {
+        var selected = origin;
+        selected.path.push(projection);
+        projected.push(&&selected);
+    }
+    return projected;
+}
+
+private const fn merge_origin(&origins: Vector<PlaceOrigin>, origin: PlaceOrigin) {
+    for previous in origins {
+        if same_origin(previous, origin) => return;
+    }
+    origins.push(origin);
+}
+
+const fn merge_origins(&origins: Vector<PlaceOrigin>, source: [PlaceOrigin]) {
+    for origin in source {
+        merge_origin(&origins, origin);
+    }
+}
+
+const fn same_reference(left: ContainedReference, right: ContainedReference) -> bool =>
+    left.mapping == right.mapping
+    && same_path(left.destination, right.destination)
+    && same_origin(left.source, right.source);
+
+private const fn merge_reference(
+    &references: Vector<ContainedReference>,
+    reference: ContainedReference
+) {
+    for previous in references {
+        if same_reference(previous, reference) => return;
+    }
+    references.push(reference);
+}
+
+const fn merge_references(&references: Vector<ContainedReference>, incoming: [ContainedReference]) {
+    for reference in incoming {
+        merge_reference(&references, reference);
+    }
+}
+
+const fn reference_sources(references: [ContainedReference]) -> Vector<PlaceOrigin> {
+    var origins: Vector<PlaceOrigin> = [];
+    for reference in references {
+        merge_origin(&origins, reference.source);
+    }
+    return origins;
+}
+
+// An empty destination conservatively covers the whole value. Known products
+// add their destination prefixes before later selection strips them again.
+const fn merge_reference_sources(&references: Vector<ContainedReference>, sources: [PlaceOrigin]) {
+    for source in sources {
+        merge_reference(
+            &references,
+            {
+                destination: [],
+                source: source,
+                mapping: .Whole
+            }
+        );
+    }
+}
+
+const fn references_from_sources(sources: [PlaceOrigin]) -> Vector<ContainedReference> {
+    var result: Vector<ContainedReference> = [];
+    merge_reference_sources(&result, sources);
+    return result;
+}
+
+private enum ProjectionKind {
+    Origins,
+    References
+}
+
+// Consume the matching destination prefix. Only Subtree projects the remaining
+// input path onto the source. Each surviving input contributes in original order.
+private const fn project(
+    references: [ContainedReference],
+    path: [PlaceProjection],
+    const kind: ProjectionKind
+) {
+    var result = const if kind == .Origins {
+        Vector<PlaceOrigin> {}
+    } else {
+        Vector<ContainedReference> {}
+    };
+    for reference in references {
+        let depth = if path.length() < reference.destination.length() {
+            path.length()
+        } else {
+            reference.destination.length()
+        };
+        if !path_may_contain(path.slice(0, depth), reference.destination) => continue;
+        var source = reference.source;
+        if reference.mapping == .Subtree => source.path.append(path.slice(depth, path.length()));
+        const if kind == .Origins {
+            merge_origin(&result, source);
+        } else {
+            merge_reference(
+                &result,
+                {
+                    destination: Vector<PlaceProjection>::from_slice(
+                        reference.destination.slice(depth, reference.destination.length())
+                    ),
+                    source: &&source,
+                    mapping: reference.mapping,
+                }
+            );
+        }
+    }
+    return result;
+}
+
+const fn projected_sources(
+    references: [ContainedReference],
+    path: [PlaceProjection]
+) -> Vector<PlaceOrigin> => project(references, path, .Origins);
+
+const fn references_at(
+    references: [ContainedReference],
+    path: [PlaceProjection]
+) -> Vector<ContainedReference> {
+    if path.is_empty() => return Vector<ContainedReference>::from_slice(references);
+    return project(references, path, .References);
+}
+
+const fn project_references(
+    references: [ContainedReference],
+    projection: PlaceProjection
+) -> Vector<ContainedReference> => references_at(references, [projection]);
+
+const fn merge_mapped_references(
+    &result: Vector<ContainedReference>,
+    references: [ContainedReference],
+    path: [PlaceProjection],
+    mapping: BorrowMapping
+) {
+    for reference in references {
+        var destination = Vector<PlaceProjection>::from_slice(path);
+        if mapping == .Subtree => destination.append(reference.destination);
+        merge_reference(
+            &result,
+            {
+                destination: &&destination,
+                source: reference.source,
+                mapping: if mapping == .Whole { .Whole } else { reference.mapping },
+            }
+        );
+    }
+}
+
+const fn nest_references(
+    references: [ContainedReference],
+    path: [PlaceProjection]
+) -> Vector<ContainedReference> {
+    var result: Vector<ContainedReference> = [];
+    merge_mapped_references(&result, references, path, .Subtree);
+    return result;
+}
+
+const fn store_references(
+    &destination: Vector<ContainedReference>,
+    path: [PlaceProjection],
+    sources: [ContainedReference],
+    replace: bool
+) {
+    if replace {
+        var index = 0usize;
+        while index < destination.length() {
+            if path_contains(path, destination[index].destination) => destination.remove(index);
+            else => index += 1;
+        }
+    }
+    merge_references(&destination, nest_references(sources, path));
+}
+
+enum ProtectionMode {
+    Read,
+    Structural,
+    // Selected storage may be updated, but its enclosing carriers must survive.
+    Selected,
+    Stable,
+    Consume
+}
+
+struct Protection {
+    origin: PlaceOrigin,
+    mode: ProtectionMode
+}

@@ -1,0 +1,233 @@
+import .catalog using catalog_view;
+import .heads using bind_catalog;
+import .model using { AnalysisError, AnalysisFailure, AnalysisPurpose, entry_policy }
+import .product using { Analysis, ProductAnalysis, present_warnings }
+import .resolution using entry_declaration;
+import .session using { AnalysisAssembly, RetryWithoutArchive }
+import evaluation.native.model using { ExecutionInput, limit_value }
+import output.capture using CapturedOutput;
+import project.model using ParsedModule;
+import project.publication using ModuleNames;
+import semantic.callable.contracts using definition_source;
+import semantic.callable.product using prepare_sources;
+import semantic.observation.copy using excluded_copies;
+import semantic.observation.field_names using FieldReview;
+import semantic.observation.observe using { ConstantTargets, observe_constants }
+import semantic.observation.values using { ConstantReview, review_byte_limit }
+import semantic.product.archive.model using { DefinitionArchive, InterfaceReuse }
+import semantic.product.archive.storage using ArchiveSource;
+import source.text using { CompileError, compile_error }
+import std::collections using Lookup;
+import std::compiler.timing using { begin_phase, end_phase }
+
+const fn assemble_product(
+    modules: [ParsedModule],
+    entry: str,
+    input: ExecutionInput,
+    purpose: AnalysisPurpose,
+    prior: DefinitionArchive,
+    publish_definitions: bool,
+    reuse: InterfaceReuse
+) -> AnalysisAssembly throw AnalysisError + AnalysisFailure =>
+    assemble(
+        modules,
+        entry,
+        input,
+        purpose,
+        prior,
+        publish_definitions,
+        reuse,
+        {},
+        .Missing,
+        nullptr
+    )?;
+
+private const fn assemble(
+    modules: [ParsedModule],
+    entry: str,
+    input: ExecutionInput,
+    purpose: AnalysisPurpose,
+    prior: DefinitionArchive,
+    publish_definitions: bool,
+    reuse: InterfaceReuse,
+    &&archive: ArchiveSource,
+    focus: Lookup<usize>,
+    review: ptr<&ConstantReview>
+) -> AnalysisAssembly throw AnalysisError + AnalysisFailure {
+    begin_phase("Catalog");
+    var catalog = try {
+        bind_catalog(modules, limit_value(input.static_limits.steps), entry_policy(purpose))?
+    } catch {
+        AnalysisError(_) => {
+            end_phase("Catalog");
+            rethrow;
+        },
+    };
+    end_phase("Catalog");
+    let entry_module = catalog.modules.find(entry);
+    assert(entry_module != nullptr, "the compilation must contain its entry module");
+    let root = *entry_module;
+    let selected_entry = entry_declaration(catalog_view(catalog), root);
+    try {
+        match selected_entry {
+            .Absent => {},
+            .Present(selected)
+                | .Implicit(selected) => match catalog.output.declarations[selected.index].kind {
+                .Function(_) => {},
+                _ => throw compile_error(
+                    definition_source(catalog.output.declarations, selected).name_span,
+                    "main must be a function"
+                ),
+            },
+        }
+    } catch {
+        CompileError(error) => throw AnalysisError {
+            module: root,
+            error: error
+        },
+    }
+
+    let contracts = prepare_sources(catalog_view(catalog));
+    try {
+        return AnalysisAssembly::begin(
+            modules,
+            &&catalog,
+            &&contracts,
+            selected_entry,
+            input,
+            purpose,
+            prior,
+            publish_definitions,
+            reuse,
+            &&archive,
+            focus,
+            review
+        )?;
+    } catch {
+        RetryWithoutArchive(_) => {
+            assert(!prior.bytes.is_empty(), "a fresh assembly has no archive to retry");
+            return assemble_product(
+                modules,
+                entry,
+                input,
+                purpose,
+                {},
+                publish_definitions,
+                reuse
+            )?;
+        },
+    }
+}
+
+const fn analyze(
+    modules: [ParsedModule],
+    entry: str,
+    input: ExecutionInput,
+    purpose: AnalysisPurpose
+) -> Analysis throw AnalysisFailure {
+    var result = analyze_workspace(modules, entry, input, purpose, "", .Program, {})?.0;
+    present_warnings(&result, modules);
+    return result;
+}
+
+// Diagnostic priority belongs to the source path. The requested product
+// independently determines whether to lower bodies or collect editor facts.
+enum WorkspaceDemand {
+    Program,
+    Field(usize, ptr<&FieldReview>),
+    Lint(usize),
+    Diagnostics,
+    Editor(ptr<&ConstantReview>),
+}
+
+const fn analyze_workspace(
+    modules: [ParsedModule],
+    entry: str,
+    input: ExecutionInput,
+    purpose: AnalysisPurpose,
+    document: str,
+    demand: WorkspaceDemand,
+    &&archive: ArchiveSource
+) -> (Analysis, ConstantTargets) throw AnalysisFailure {
+    try {
+        var focus: Lookup<usize> = .Missing;
+        if !document.is_empty() {
+            for source in 0..modules.length() {
+                if modules[source].source.path == document {
+                    focus = .Found(source);
+                    break;
+                }
+            }
+        }
+        let review: ptr<&ConstantReview> = match (focus, demand) {
+            (.Found(_), .Editor(output)) => output,
+            _ => nullptr,
+        };
+        var assembly = assemble(
+            modules,
+            entry,
+            input,
+            purpose,
+            {},
+            false,
+            {},
+            &&archive,
+            focus,
+            review
+        )?;
+        assembly.materialize(
+            modules,
+            match demand {
+                .Program | .Field(_, _) | .Lint(_) => .All,
+                .Diagnostics | .Editor(_) => .Diagnostics,
+            }
+        )?;
+        var bindings = ConstantTargets {};
+        match (focus, demand) {
+            (_, .Field(work, review)) => {
+                assert(review != nullptr);
+                assembly.observed_fields(modules, work, &*review);
+            },
+            (.Found(source), .Editor(_)) if review != nullptr
+                && modules[source].source.bytes.length() <= review_byte_limit => {
+                let work = review->work;
+                let catalog = assembly.binding_catalog();
+                bindings = observe_constants(modules, catalog, source, work);
+                bindings.extents = assembly.observed_extents(modules[source].syntax, source, work);
+            },
+            _ => {},
+        }
+        let warnings = match (focus, demand) {
+            (_, .Lint(source)) | (.Found(source), .Editor(_)) =>
+                excluded_copies(assembly.binding_catalog(), assembly.source_products(), source),
+            _ => [],
+        };
+        var result = assembly.finish_observing(ModuleNames::unverified(modules), [])?;
+        result.analysis.warnings.append(warnings);
+        return ((&&result).analysis, &&bindings);
+    } catch {
+        AnalysisError(error) => throw AnalysisFailure {
+            issues: [.Source(error)],
+            output: CapturedOutput::new(),
+        },
+    }
+}
+
+const fn analyze_product(
+    modules: [ParsedModule],
+    entry: str,
+    input: ExecutionInput,
+    purpose: AnalysisPurpose,
+    prior: DefinitionArchive
+) -> ProductAnalysis throw AnalysisFailure {
+    try {
+        var assembly = assemble_product(modules, entry, input, purpose, prior, true, {})?;
+        assembly.materialize(modules, .All)?;
+        return assembly.finish(modules)?;
+    } catch {
+        AnalysisError(error) => throw AnalysisFailure {
+            issues: [.Source(error)],
+            output: CapturedOutput::new(),
+        },
+    }
+}

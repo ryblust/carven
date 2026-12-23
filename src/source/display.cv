@@ -1,0 +1,251 @@
+import std::utf using { UTF8Error, decode_utf8_prefix }
+
+struct DisplayRange {
+    start: usize,
+    end: usize,
+}
+
+struct DisplayUnit {
+    source: DisplayRange,
+    text: DisplayRange,
+    column: usize,
+    width: usize,
+}
+
+struct DisplayLine {
+    text: String,
+    units: Vector<DisplayUnit>,
+    columns: usize,
+}
+
+private const fn between(value: u32, first: u32, last: u32) -> bool =>
+    first <= value && value <= last;
+
+private const fn combining(value: u32) -> bool =>
+    between(value, 0x0300, 0x036f)
+    || between(value, 0x0483, 0x0489)
+    || between(value, 0x0591, 0x05bd)
+    || value == 0x05bf
+    || between(value, 0x05c1, 0x05c2)
+    || between(value, 0x05c4, 0x05c5)
+    || value == 0x05c7
+    || between(value, 0x0610, 0x061a)
+    || between(value, 0x064b, 0x065f)
+    || value == 0x0670
+    || between(value, 0x1ab0, 0x1aff)
+    || between(value, 0x1dc0, 0x1dff)
+    || between(value, 0x20d0, 0x20ff)
+    || between(value, 0x302a, 0x302f)
+    || between(value, 0x3099, 0x309a)
+    || between(value, 0xfe00, 0xfe0f)
+    || between(value, 0xfe20, 0xfe2f)
+    || between(value, 0xe0100, 0xe01ef);
+
+private const fn emoji_base(value: u32) -> bool =>
+    between(value, 0x1f300, 0x1faff)
+    || between(value, 0x2600, 0x27bf)
+    || value == 0x00a9
+    || value == 0x00ae
+    || value == 0x2122;
+
+private const fn regional(value: u32) -> bool => between(value, 0x1f1e6, 0x1f1ff);
+
+private const fn scalar_width(value: u32) -> usize {
+    if combining(value) => return 0;
+    if between(value, 0x1100, 0x115f)
+        || between(value, 0x2329, 0x232a)
+        || between(value, 0x2e80, 0xa4cf)
+        || between(value, 0xac00, 0xd7a3)
+        || between(value, 0xf900, 0xfaff)
+        || between(value, 0xfe10, 0xfe19)
+        || between(value, 0xfe30, 0xfe6f)
+        || between(value, 0xff01, 0xff60)
+        || between(value, 0xffe0, 0xffe6)
+        || between(value, 0x1f300, 0x1faff)
+        || between(value, 0x20000, 0x3fffd) =>
+        return 2;
+    return 1;
+}
+
+private const fn invisible(value: u32) -> bool =>
+    between(value, 0x007f, 0x009f)
+    || value == 0x00ad
+    || value == 0x061c
+    || between(value, 0x200b, 0x200f)
+    || between(value, 0x2028, 0x202e)
+    || between(value, 0x2060, 0x206f)
+    || value == 0xfeff
+    || between(value, 0xfff9, 0xfffb);
+
+private struct Scalar {
+    value: char,
+    bytes: usize,
+}
+
+private const fn read(bytes: [u8], offset: usize) -> Scalar {
+    try {
+        match decode_utf8_prefix(bytes.slice(offset, bytes.length()))? {
+            .Scalar(value, count) => return {
+                value: value,
+                bytes: count
+            },
+            .End => {},
+        }
+    } catch {
+        UTF8Error(_) => {},
+    }
+    return {};
+}
+
+// Join sequences terminals commonly draw in a single cell cluster, keeping the
+// underlying byte extent available for source ranges inside the cluster.
+private const fn cluster(bytes: [u8], first: Scalar, start: usize) -> (usize, usize) {
+    let base = first.value as u32;
+    var stop = start + first.bytes;
+    var width = scalar_width(base);
+    if regional(base) && stop < bytes.length() {
+        let next = read(bytes, stop);
+        if regional(next.value as u32) => return (stop + next.bytes, 2usize);
+    }
+    while stop < bytes.length() {
+        let next = read(bytes, stop);
+        let value = next.value as u32;
+        if next.bytes == 0 => break;
+        if combining(value) {
+            if value == 0xfe0f && emoji_base(base) => width = 2;
+            if value == 0x20e3 && (between(base, 0x30, 0x39) || base == 0x23 || base == 0x2a) =>
+                width = 2;
+            stop += next.bytes;
+        } else if emoji_base(base) && between(value, 0x1f3fb, 0x1f3ff) {
+            stop += next.bytes;
+        } else if emoji_base(base) && value == 0x200d && stop + next.bytes < bytes.length() {
+            let joined = read(bytes, stop + next.bytes);
+            if !emoji_base(joined.value as u32) => break;
+            width = 2;
+            stop += next.bytes + joined.bytes;
+        } else => break;
+    }
+    return (stop, width);
+}
+
+const fn tab_advance(column: usize) -> usize => 4 - column % 4;
+
+// Measure one physical line of unchanged source from its actual starting column.
+const fn source_column(bytes: [u8], start_column: usize) -> usize {
+    var column = start_column;
+    var index = 0usize;
+    while index < bytes.length() {
+        let byte = bytes[index];
+        if byte == 0x09 {
+            column += tab_advance(column);
+            index += 1;
+        } else if byte < 0x80 && (index + 1 == bytes.length() || bytes[index + 1] < 0x80) {
+            if byte >= 0x20 && byte != 0x7f => column += 1;
+            index += 1;
+        } else {
+            let scalar = read(bytes, index);
+            let value = scalar.value as u32;
+            if scalar.bytes == 0 {
+                column += 1;
+                index += 1;
+            } else if value < 0x20 || invisible(value) {
+                index += scalar.bytes;
+            } else {
+                let (end, cells) = cluster(bytes, scalar, index);
+                column += cells;
+                index = end;
+            }
+        }
+    }
+    return column;
+}
+
+const fn display_line(bytes: [u8]) -> DisplayLine {
+    var result = DisplayLine {};
+    var index = 0usize;
+    while index < bytes.length() {
+        let start = index;
+        let text_start = result.text.byte_length();
+        let column = result.columns;
+        let byte = bytes[index];
+        var width = 1usize;
+        if byte == 0x09 {
+            width = tab_advance(column);
+            for _ in 0..width {
+                result.text.push(' ');
+            }
+            index += 1;
+        } else {
+            let scalar = read(bytes, index);
+            let value = scalar.value as u32;
+            if scalar.bytes == 0 || value < 0x20 || value == 0x7f {
+                result.text.append_format(f"\\x{byte:02x}");
+                width = 4;
+                index += 1;
+            } else if invisible(value) {
+                result.text.append("\\u{");
+                result.text.append_format(f"{value:x}");
+                result.text.push('}');
+                width = result.text.byte_length() - text_start;
+                index += scalar.bytes;
+            } else {
+                let displayed = cluster(bytes, scalar, index);
+                result.text.append(str::from_utf8_unchecked(bytes.slice(index, displayed.0)));
+                index = displayed.0;
+                width = displayed.1;
+            }
+        }
+        result.units.push({
+            source: {
+                start: start,
+                end: index
+            },
+            text: {
+                start: text_start,
+                end: result.text.byte_length()
+            },
+            column: column,
+            width: width,
+        });
+        result.columns += width;
+    }
+    return result;
+}
+
+const fn append_words(&output: String, input: [u8], width: usize, indent: str) {
+    let visible = display_line(input);
+    let margin = indent.byte_length();
+    if visible.columns + margin <= width {
+        output.append(visible.text);
+        return;
+    }
+    let bytes = visible.text.bytes;
+    let units = visible.units;
+    var column = margin;
+    var cursor = 0usize;
+    while cursor < units.length() {
+        while cursor < units.length() && bytes[units[cursor].text.start] == 0x20 {
+            cursor += 1;
+        }
+        if cursor == units.length() => break;
+        let first = cursor;
+        while cursor < units.length() && bytes[units[cursor].text.start] != 0x20 {
+            cursor += 1;
+        }
+        let last = cursor - 1;
+        let columns = units[last].column + units[last].width - units[first].column;
+        if column != margin {
+            if column + columns + 1 > width {
+                output.push('\n');
+                output.append(indent);
+                column = margin;
+            } else {
+                output.push(' ');
+                column += 1;
+            }
+        }
+        let word = bytes.slice(units[first].text.start, units[last].text.end);
+        output.append(str::from_utf8_unchecked(word));
+        column += columns;
+    }
+}

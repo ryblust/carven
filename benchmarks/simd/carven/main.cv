@@ -1,0 +1,52 @@
+import .kernel using { count_above, count_digits }
+import runner.arguments using { ArgumentError, report, sample_count, unknown_case }
+import std::time using { TimePoint, TimeRangeError }
+
+private fn input(length: usize) -> Vector<u8> {
+    var backing = Vector<u8>::with_capacity(length + 1);
+    // Start the view one byte into its backing storage to exercise unaligned loads.
+    backing.push(0);
+    var state = 1729u32;
+    for _ in 0..length {
+        state = state * 1664525u32 + 1013904223u32;
+        backing.push((state >> 24) as u8);
+    }
+    return backing;
+}
+
+private fn main(args) throw ArgumentError + TimeRangeError {
+    let iterations = sample_count(args)?;
+    let name = args[0].as_str();
+    if name == "count_floats_4099" {
+        var samples = Vector<f32>::with_capacity(4100);
+        samples.push(-1);
+        for index in 0usize..4099 {
+            samples.push(((index * 17 + 5) % 101) as f32);
+        }
+        let values = samples.slice(1, samples.length());
+        assert(count_above(values, 50.5) == 2029);
+        var checksum = 0u64;
+        let started = TimePoint::now();
+        for _ in 0..iterations {
+            checksum += count_above(values, 50.5) as u64;
+        }
+        report(started, iterations, checksum)?;
+        return;
+    }
+    let length: usize = match name {
+        "count_digits_33" => 33,
+        "count_digits_65536" => 65536,
+        _ => throw unknown_case(name),
+    };
+    let backing = input(length);
+    let bytes = backing.slice(1, backing.length());
+    let expected: u64 = if length == 33 { 1 } else { 2561 };
+    assert(count_digits(bytes) == expected, "SIMD count check failed");
+
+    var checksum = 0u64;
+    let started = TimePoint::now();
+    for _ in 0..iterations {
+        checksum += count_digits(bytes);
+    }
+    report(started, iterations, checksum)?;
+}

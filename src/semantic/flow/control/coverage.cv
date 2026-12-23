@@ -1,0 +1,1020 @@
+import .domain using { Cell, CoverageBudget, CoverageInput, cell, charge }
+import .range using {
+    IntegerInterval,
+    add_interval_cuts,
+    contains,
+    integer_max,
+    integer_type,
+    interval
+}
+import semantic.program.inputs using ReadPort;
+import semantic.program.model using {
+    CheckedEnum,
+    CheckedExpression,
+    CheckedPattern,
+    CheckedPatternField,
+    CheckedPatternID,
+    CoverageQuery,
+    StaticRootID,
+}
+import semantic.type.canonical using { Type, TypeID, integer_info }
+import semantic.type.enumeration using {
+    case_count,
+    more_unit_cases_than,
+    multiple_cases,
+    pattern_members,
+    payload_count,
+    payload_type
+}
+import semantic.type.forms using { TypeRef, FailureRef }
+import semantic.type.proof using prove;
+import semantic.type.query using {
+    query_model,
+    TypeModel,
+    type_model,
+    prove_same_type,
+    shape,
+    field_type,
+    extent_value
+}
+import source.text using { CompileError, Span, compile_error }
+
+private struct CoverageRow {
+    cells: Vector<Cell>,
+}
+
+enum CoverageAnswer {
+    Yes,
+    No,
+    Pending(StaticRootID),
+    Deferred,
+}
+
+struct PatternOutcomes {
+    accepted: bool,
+    rejected: bool,
+}
+
+private enum ConstructorKind {
+    Boolean(bool),
+    EnumCase(usize),
+    Product,
+    Integer(u64),
+    Floating(u64),
+    Character(char),
+    Text(String),
+}
+
+private struct Constructor {
+    kind: ConstructorKind,
+    fields: Vector<TypeRef>,
+}
+
+private enum ConstructorSpace {
+    Open,
+    Finite(Vector<Constructor>),
+}
+
+private struct CoverageProblem {
+    rows: Vector<CoverageRow>,
+    types: Vector<TypeRef>,
+    candidate: Vector<Cell>,
+    column: usize,
+}
+
+private const fn split_integer(
+    input: CoverageInput,
+    source: CoverageProblem,
+    &pending: Vector<CoverageProblem>,
+    &budget: CoverageBudget
+) throw CompileError {
+    let type = source.types[source.column];
+    let maximum = integer_max(integer_type(input, type));
+    let query = interval(input, source.candidate[source.column], type, &budget)?;
+    var cuts: Vector<u64> = [0];
+    add_interval_cuts(input, &cuts, query, maximum, &budget)?;
+    var ranges: Vector<IntegerInterval> = [];
+    for row in source.rows {
+        charge(input, &budget, 1)?;
+        let range = interval(input, row.cells[source.column], type, &budget)?;
+        add_interval_cuts(input, &cuts, range, maximum, &budget)?;
+        ranges.push(range);
+    }
+    let start = source.column + 1;
+    let end = source.types.length();
+    for point in cuts {
+        charge(input, &budget, 1)?;
+        if !contains(query, point, true) => continue;
+        var rows: Vector<CoverageRow> = [];
+        for index in 0..source.rows.length() {
+            charge(input, &budget, 1)?;
+            if !contains(ranges[index], point, false) => continue;
+            charge(input, &budget, end - start)?;
+            let cells = Vector<Cell>::from_slice(source.rows[index].cells.slice(start, end));
+            rows.push({ cells: &&cells });
+        }
+        charge(input, &budget, end - start)?;
+        let candidate = Vector<Cell>::from_slice(source.candidate.slice(start, end));
+        let types = Vector<TypeRef>::from_slice(source.types.slice(start, end));
+        pending.push({
+            rows: &&rows,
+            types: &&types,
+            candidate: &&candidate,
+            column: 0
+        });
+    }
+}
+
+private const fn product_types(
+    input: CoverageInput,
+    type: TypeRef,
+    &budget: CoverageBudget
+) -> Vector<TypeRef> throw CompileError {
+    var fields: Vector<TypeRef> = [];
+    match shape(input.model, type) {
+        .Tuple(count) | .Record(_, _, count) => {
+            charge(input, &budget, count)?;
+            for index in 0..count {
+                fields.push(field_type(input.model, type, index));
+            }
+        },
+        .Array(element, extent) => match extent_value(input.model, extent) {
+            .Known(count) => {
+                charge(input, &budget, count)?;
+                for _ in 0..count {
+                    fields.push(element);
+                }
+            },
+            .Pending => assert(
+                false,
+                "an incomplete array column defers before product projection"
+            ),
+        },
+        _ => {},
+    }
+    return fields;
+}
+
+private const fn children(
+    input: CoverageInput,
+    id: CheckedPatternID,
+    field_count: usize,
+    &budget: CoverageBudget
+) -> Vector<Cell> throw CompileError {
+    var result: Vector<Cell> = [];
+    charge(input, &budget, field_count)?;
+    match input.patterns[id.index].kind {
+        .Product(fields) => {
+            for _ in 0..field_count {
+                result.push(.Any);
+            }
+            for field in fields {
+                result[field.index] = .Pattern(field.pattern);
+            }
+        },
+        .EnumCase(_, values) => {
+            for value in values {
+                result.push(.Pattern(value));
+            }
+        },
+        _ => {},
+    }
+    return result;
+}
+
+private const fn constructor_kind(input: CoverageInput, id: CheckedPatternID) -> ConstructorKind =>
+    match input.patterns[id.index].kind {
+        .Boolean(value) => .Boolean(value),
+        .Integer(bits) => .Integer(bits),
+        .Floating(bits) => .Floating(bits),
+        .Character(value) => .Character(value),
+        .Text(value) => .Text(value),
+        .EnumCase(item, _) => .EnumCase(item),
+        _ => .Product,
+    };
+
+private const fn selected_constructor(
+    input: CoverageInput,
+    id: CheckedPatternID,
+    &budget: CoverageBudget
+) -> Constructor throw CompileError {
+    var fields: Vector<TypeRef> = [];
+    match input.patterns[id.index].kind {
+        .Product(_) => {
+            fields = product_types(input, input.patterns[id.index].value_type, &budget)?;
+        },
+        .EnumCase(item, _) => {
+            let owner = input.patterns[id.index].value_type;
+            let members = pattern_members(input.model, owner, item);
+            let count = payload_count(members, owner, item);
+            charge(input, &budget, count)?;
+            for index in 0..count {
+                fields.push(payload_type(members, owner, item, index));
+            }
+        },
+        _ => {},
+    }
+    return {
+        kind: constructor_kind(input, id),
+        fields: &&fields
+    };
+}
+
+private const fn constructor_space(
+    input: CoverageInput,
+    problem: CoverageProblem,
+    &budget: CoverageBudget
+) -> ConstructorSpace throw CompileError {
+    let type = problem.types[problem.column];
+    var values: Vector<Constructor> = [];
+    match shape(input.model, type) {
+        .Builtin(.Bool) => {
+            values = [
+                {
+                    kind: .Boolean(false),
+                    fields: []
+                },
+                {
+                    kind: .Boolean(true),
+                    fields: []
+                }
+            ];
+        },
+        .Builtin(.Void) => {
+            values = [
+                {
+                    kind: .Product,
+                    fields: []
+                }
+            ];
+        },
+        .Enum(_) => {
+            var listed = 0usize;
+            for row in problem.rows {
+                charge(input, &budget, 1)?;
+                match cell(input, row.cells[problem.column]) {
+                    .Any => {},
+                    .Pattern(_) => { listed += 1; },
+                }
+            }
+            // An unlisted unit case accepts exactly the wildcard rows. If those
+            // rows cover the tail, they already cover it for every other case.
+            if more_unit_cases_than(input.model, type, listed) => return .Open;
+            for item in 0..case_count(input.model, type) {
+                let width = payload_count(input.model, type, item);
+                charge(input, &budget, width)?;
+                var payload: Vector<TypeRef> = [];
+                for index in 0..width {
+                    payload.push(payload_type(input.model, type, item, index));
+                }
+                values.push({
+                    kind: .EnumCase(item),
+                    fields: &&payload
+                });
+            }
+        },
+        .Tuple(_) | .Record(_, _, _) | .Array(_, _) => {
+            values.push({
+                kind: .Product,
+                fields: product_types(input, type, &budget)?
+            });
+        },
+        _ => return .Open,
+    }
+    charge(input, &budget, values.length())?;
+    return .Finite(&&values);
+}
+
+private const fn same_constructor(left: ConstructorKind, right: ConstructorKind) -> bool =>
+    match left {
+        .Product => match right {
+            .Product => true,
+            _ => false
+        },
+        .Boolean(a) => match right {
+            .Boolean(b) => a == b,
+            _ => false
+        },
+        .EnumCase(a) => match right {
+            .EnumCase(b) => a == b,
+            _ => false
+        },
+        .Floating(a) => match right {
+            .Floating(b) => a == b,
+            _ => false,
+        },
+        .Integer(a) => match right {
+            .Integer(b) => a == b,
+            _ => false
+        },
+        .Character(a) => match right {
+            .Character(b) => a == b,
+            _ => false,
+        },
+        .Text(a) => match right {
+            .Text(b) => a == b,
+            _ => false
+        },
+    };
+
+private const fn specialize(
+    input: CoverageInput,
+    source: CoverageProblem,
+    selected: Constructor,
+    &budget: CoverageBudget
+) -> CoverageProblem throw CompileError {
+    let tail = source.types.length() - source.column - 1;
+    charge(input, &budget, selected.fields.length())?;
+    charge(input, &budget, tail)?;
+    var types = selected.fields;
+    types.append(source.types.slice(source.column + 1, source.types.length()));
+
+    var candidate: Vector<Cell> = [];
+    match cell(input, source.candidate[source.column]) {
+        .Any => {
+            charge(input, &budget, selected.fields.length())?;
+            for _ in selected.fields {
+                candidate.push(.Any);
+            }
+        },
+        .Pattern(id) => {
+            candidate = children(input, id, selected.fields.length(), &budget)?;
+        },
+    }
+    charge(input, &budget, tail)?;
+    candidate.append(source.candidate.slice(source.column + 1, source.candidate.length()));
+
+    var rows: Vector<CoverageRow> = [];
+    for row in source.rows {
+        charge(input, &budget, 1)?;
+        var cells: Vector<Cell> = [];
+        var accepts = true;
+        match cell(input, row.cells[source.column]) {
+            .Any => {
+                charge(input, &budget, selected.fields.length())?;
+                for _ in selected.fields {
+                    cells.push(.Any);
+                }
+            },
+            .Pattern(id) => {
+                if same_constructor(constructor_kind(input, id), selected.kind) {
+                    cells = children(input, id, selected.fields.length(), &budget)?;
+                } else {
+                    accepts = false;
+                }
+            },
+        }
+        if accepts {
+            charge(input, &budget, tail)?;
+            cells.append(row.cells.slice(source.column + 1, row.cells.length()));
+            rows.push({ cells: &&cells });
+        }
+    }
+    return {
+        rows: &&rows,
+        types: &&types,
+        candidate: &&candidate,
+        column: 0
+    };
+}
+
+private const fn covered(
+    input: CoverageInput,
+    problem: CoverageProblem,
+    &budget: CoverageBudget
+) -> bool throw CompileError {
+    for row in problem.rows {
+        var all = true;
+        for index in problem.column..row.cells.length() {
+            charge(input, &budget, 1)?;
+            match cell(input, row.cells[index]) {
+                .Any => {},
+                .Pattern(_) => {
+                    all = false;
+                    break;
+                },
+            }
+        }
+        if all => return true;
+    }
+    return false;
+}
+
+// A wildcard column only needs one inhabitant. A defaultable enum has one
+// even when edits change its number of cases or the ordinals of those cases.
+private const fn direct_witness(input: CoverageInput, type: TypeRef) -> bool {
+    match shape(query_model(input.model), type) {
+        .Enum(_) if prove(input.model, type, .Default) == .Yes => return true,
+        _ => {},
+    }
+    return match shape(input.model, type) {
+        .Builtin(_) | .Vector(_) | .Slice(_) | .CppNamed | .CppQuery => true,
+        .Array(_, extent) => match extent_value(input.model, extent) {
+            .Known(0) => true,
+            _ => false
+        },
+        _ => false,
+    };
+}
+
+private const fn unconstrained(
+    input: CoverageInput,
+    problem: CoverageProblem,
+    &budget: CoverageBudget
+) -> bool throw CompileError {
+    charge(input, &budget, 1)?;
+    match cell(input, problem.candidate[problem.column]) {
+        .Pattern(_) => return false,
+        .Any => {},
+    }
+    for row in problem.rows {
+        charge(input, &budget, 1)?;
+        match cell(input, row.cells[problem.column]) {
+            .Pattern(_) => return false,
+            .Any => {},
+        }
+    }
+    return direct_witness(input, problem.types[problem.column]);
+}
+
+private const fn expand_rows(
+    input: CoverageInput,
+    column: usize,
+    &rows: Vector<CoverageRow>,
+    &budget: CoverageBudget
+) throw CompileError {
+    var needed = false;
+    for row in rows {
+        charge(input, &budget, 1)?;
+        match cell(input, row.cells[column]) {
+            .Pattern(id) => match input.patterns[id.index].kind {
+                .Or(_) => { needed = true; },
+                _ => {},
+            },
+            .Any => {},
+        }
+        if needed => break;
+    }
+    if !needed => return;
+    var expanded: Vector<CoverageRow> = [];
+    while !rows.is_empty() {
+        charge(input, &budget, 1)?;
+        let row = rows.pop();
+        var split = false;
+        match cell(input, row.cells[column]) {
+            .Pattern(id) => match input.patterns[id.index].kind {
+                .Or(alternatives) => {
+                    for alternative in alternatives {
+                        charge(input, &budget, row.cells.length())?;
+                        var cells = row.cells;
+                        cells[column] = .Pattern(alternative);
+                        rows.push({ cells: &&cells });
+                    }
+                    split = true;
+                },
+                _ => {},
+            },
+            .Any => {},
+        }
+        if !split => expanded.push(&&row);
+    }
+    rows = &&expanded;
+}
+
+private const fn incomplete_column(input: CoverageInput, type: TypeRef) -> bool =>
+    match shape(input.model, type) {
+        .Array(_, extent) => match extent_value(input.model, extent) {
+            .Pending => true,
+            _ => false
+        },
+        _ => false,
+    };
+
+private const fn useful(
+    input: CoverageInput,
+    &&root: CoverageProblem,
+    &budget: CoverageBudget
+) -> bool throw CompileError {
+    var pending: Vector<CoverageProblem> = [];
+    pending.push(&&root);
+    while !pending.is_empty() {
+        var problem = pending.pop();
+        while {
+            charge(input, &budget, 1)?;
+            if covered(input, problem, &budget)? => break;
+            while problem.column < problem.types.length() {
+                if !unconstrained(input, problem, &budget)? => break;
+                problem.column += 1;
+            }
+            if problem.column == problem.types.length() {
+                if problem.rows.is_empty() => return true;
+                break;
+            }
+            if incomplete_column(input, problem.types[problem.column]) {
+                budget.deferred = true;
+                return false;
+            }
+            expand_rows(input, problem.column, &problem.rows, &budget)?;
+            match cell(input, problem.candidate[problem.column]) {
+                .Pattern(id) => {
+                    var split = false;
+                    match input.patterns[id.index].kind {
+                        .Or(alternatives) => {
+                            for alternative in alternatives {
+                                charge(input, &budget, problem.candidate.length())?;
+                                charge(input, &budget, problem.types.length())?;
+                                for row in problem.rows {
+                                    charge(input, &budget, row.cells.length())?;
+                                }
+                                var candidate = problem.candidate;
+                                candidate[problem.column] = .Pattern(alternative);
+                                pending.push({
+                                    rows: problem.rows,
+                                    types: problem.types,
+                                    candidate: &&candidate,
+                                    column: problem.column,
+                                });
+                            }
+                            split = true;
+                        },
+                        _ => {},
+                    }
+                    if split => break;
+                    if integer_type(input, problem.types[problem.column]).width != 0 {
+                        split_integer(input, problem, &pending, &budget)?;
+                        break;
+                    }
+                    let selected = selected_constructor(input, id, &budget)?;
+                    let next = specialize(input, problem, selected, &budget)?;
+                    problem = &&next;
+                    continue;
+                },
+                .Any => {},
+            }
+            if integer_type(input, problem.types[problem.column]).width != 0 {
+                split_integer(input, problem, &pending, &budget)?;
+                break;
+            }
+            match constructor_space(input, problem, &budget)? {
+                .Open => {
+                    var defaults: Vector<CoverageRow> = [];
+                    while !problem.rows.is_empty() {
+                        charge(input, &budget, 1)?;
+                        let row = problem.rows.pop();
+                        match cell(input, row.cells[problem.column]) {
+                            .Any => defaults.push(&&row),
+                            .Pattern(_) => {},
+                        }
+                    }
+                    problem.rows = &&defaults;
+                    problem.column += 1;
+                },
+                .Finite(constructors) => {
+                    for selected in constructors {
+                        let next = specialize(input, problem, selected, &budget)?;
+                        pending.push(&&next);
+                    }
+                    break;
+                },
+            }
+        }
+    }
+    return false;
+}
+
+private const fn coverage_budget() -> CoverageBudget => {
+    remaining: 1000000,
+    pending: [],
+    deferred: false,
+};
+
+private const fn witness_answer(work: CoverageBudget, found: bool) -> CoverageAnswer {
+    if work.deferred => return .Deferred;
+    if found && !work.pending.is_empty() => return .Pending(work.pending.first());
+    return if found { .Yes } else { .No };
+}
+
+// An arm is useful if it has an uncovered value. A match is exhaustive
+// exactly when the wildcard has none.
+private const fn uncovered(
+    input: CoverageInput,
+    previous: [CheckedPatternID],
+    subject: TypeRef,
+    candidate: Cell
+) -> CoverageAnswer throw CompileError {
+    var work = coverage_budget();
+    var rows: Vector<CoverageRow> = [];
+    for id in previous {
+        rows.push({ cells: [.Pattern(id)] });
+    }
+    let problem = CoverageProblem {
+        rows: &&rows,
+        types: [subject],
+        candidate: [candidate],
+        column: 0
+    };
+    let found = useful(input, &&problem, &work)?;
+    return witness_answer(work, found);
+}
+
+private const fn alternatives_query(
+    input: CoverageInput,
+    subject: TypeRef,
+    alternatives: [CheckedPatternID],
+    &budget: CoverageBudget
+) -> bool throw CompileError {
+    for selected in 0..alternatives.length() {
+        var rows: Vector<CoverageRow> = [];
+        for index in 0..alternatives.length() {
+            charge(input, &budget, 1)?;
+            if index != selected => rows.push({ cells: [.Pattern(alternatives[index])] });
+        }
+        let problem = CoverageProblem {
+            rows: &&rows,
+            types: [subject],
+            candidate: [.Pattern(alternatives[selected])],
+            column: 0,
+        };
+        if !useful(input, &&problem, &budget)? => return false;
+    }
+    return true;
+}
+
+const fn answer(
+    input: CoverageInput,
+    query: CoverageQuery<TypeRef>
+) -> CoverageAnswer throw CompileError =>
+    match query.requirement {
+        .Useful(previous, candidate) => uncovered(
+            input,
+            previous,
+            query.value_type,
+            .Pattern(candidate)
+        )?,
+        .Exhaustive(previous) => match uncovered(input, previous, query.value_type, .Any)? {
+            .Yes => .No,
+            .No => .Yes,
+            other => other,
+        },
+        .Alternatives(alternatives) => {
+            var work = coverage_budget();
+            let found = alternatives_query(input, query.value_type, alternatives, &work)?;
+            witness_answer(work, found)
+        },
+    };
+
+const fn require_coverage(
+    input: CoverageInput,
+    query: CoverageQuery<TypeRef>,
+    &pending: Vector<CoverageQuery<TypeRef>>
+) throw CompileError {
+    match answer(input, query)? {
+        .Yes => {},
+        .Pending(_) | .Deferred => pending.push(query),
+        .No => throw coverage_error(query),
+    }
+}
+
+const fn may_match_remaining(
+    input: CoverageInput,
+    subject: TypeRef,
+    previous: [CheckedPatternID],
+    candidate: CheckedPatternID
+) -> bool throw CompileError {
+    if previous.is_empty() => return true;
+    var same: Vector<CheckedPatternID> = [];
+    for pattern in previous {
+        if prove_same_type(
+            input.model,
+            input.patterns[pattern.index].value_type,
+            subject
+        ) == .Yes =>
+            same.push(pattern);
+    }
+    if same.is_empty() => return true;
+    return match uncovered(input, same, subject, .Pattern(candidate))? {
+        .No => false,
+        .Yes | .Pending(_) | .Deferred => true,
+    };
+}
+
+const fn coverage_error(query: CoverageQuery<TypeRef>) -> CompileError =>
+    compile_error(
+        query.span,
+        match query.requirement {
+            .Useful(_, _) => "match arm is already covered by preceding unguarded arms",
+            .Exhaustive(
+                _
+            ) => "match patterns are not exhaustive; guarded arms do not establish coverage",
+            .Alternatives(_) => "or-pattern contains a repeated or subsumed alternative",
+        }
+    );
+
+// A default value suffices to witness an entire payload. A negative or
+// unfinished proof says nothing about whether another value is possible.
+private const fn payload_witness(input: CoverageInput, owner: TypeRef, item: usize) -> bool {
+    let members = pattern_members(input.model, owner, item);
+    for index in 0..payload_count(members, owner, item) {
+        let type = payload_type(members, owner, item, index);
+        match shape(members, type) {
+            .Record(_, _, _) | .Tuple(_) => {
+                if prove(input.model, type, .Default) != .Yes => return false;
+            },
+            _ => {
+                if !direct_witness(input, type) => return false;
+            },
+        }
+    }
+    return true;
+}
+
+private const fn unrestricted(input: CoverageInput, children: [CheckedPatternID]) -> bool {
+    for child in children {
+        match cell(input, .Pattern(child)) {
+            .Pattern(_) => return false,
+            .Any => {},
+        }
+    }
+    return true;
+}
+
+const fn pattern_outcomes(
+    input: CoverageInput,
+    id: CheckedPatternID
+) -> PatternOutcomes throw CompileError {
+    let value_type = input.patterns[id.index].value_type;
+    match input.patterns[id.index].kind {
+        .Wildcard | .Binding(_) => return {
+            accepted: true,
+            rejected: false
+        },
+        .Integer(_) | .Floating(_) | .Boolean(_) | .Character(_) | .Text(_) => return {
+            accepted: true,
+            rejected: true
+        },
+        .EnumCase(item, children) if unrestricted(input, children)
+            && payload_witness(input, value_type, item) => {
+            // Another case must itself be inhabited. Try an unlisted unit
+            // or one distinct named case before asking the full matrix.
+            let units = if children.is_empty() { 1usize } else { 0usize };
+            let other = if item == 0 { 1usize } else { 0usize };
+            return {
+                accepted: true,
+                rejected: multiple_cases(input.model, value_type)
+                    && (
+                        more_unit_cases_than(input.model, value_type, units)
+                        || payload_witness(input, value_type, other)
+                        || !patterns_exhaustive(input, value_type, [id])?
+                    ),
+            };
+        },
+        .Range(_, _, _) => {
+            var work = coverage_budget();
+            let selected = interval(input, .Pattern(id), value_type, &work)?;
+            if selected.dynamic => return {
+                accepted: true,
+                rejected: true
+            };
+            return {
+                accepted: !selected.empty,
+                rejected: selected.empty
+                    || selected.begin != 0
+                    || selected.end != integer_max(integer_type(input, value_type)),
+            };
+        },
+        _ => {},
+    }
+
+    let accepted = match uncovered(input, [], value_type, .Pattern(id))? {
+        .No => false,
+        _ => true,
+    };
+    return {
+        accepted: accepted,
+        rejected: !patterns_exhaustive(input, value_type, [id])?
+    };
+}
+
+const fn patterns_exhaustive(
+    input: CoverageInput,
+    subject: TypeRef,
+    ids: [CheckedPatternID]
+) -> bool throw CompileError =>
+    match uncovered(input, ids, subject, .Any)? {
+        .No => true,
+        _ => false,
+    };
+
+// These test queries have no module-value dependencies.
+private const fn pattern_useful(
+    input: CoverageInput,
+    previous: [CheckedPatternID],
+    subject: TypeRef,
+    candidate: CheckedPatternID
+) -> bool throw CompileError =>
+    match answer(
+        input,
+        {
+            value_type: subject,
+            requirement: .Useful(Vector<CheckedPatternID>::from_slice(previous), candidate),
+            span: input.span,
+            inherited: false,
+        }
+    )? {
+        .Yes => true,
+        .No => false,
+        .Pending(_) | .Deferred => {
+            assert(false, "closed coverage input has no pending roots");
+        },
+    };
+
+private const fn wide_product_coverage() -> bool {
+    let boolean = TypeID { index: 0 };
+    let array = TypeID { index: 1 };
+    let types: [Type; 2] = [{ kind: .Builtin(.Bool) }, { kind: .Array(boolean, 128) }];
+    var yes: Vector<CheckedPatternField> = [];
+    var no: Vector<CheckedPatternField> = [];
+    var any: Vector<CheckedPatternField> = [];
+    for index in 0usize..128 {
+        yes.push({
+            index: index,
+            pattern: { index: if index == 127 { 1 } else { 0 } }
+        });
+        no.push({
+            index: index,
+            pattern: { index: if index == 127 { 2 } else { 0 } }
+        });
+        any.push({
+            index: index,
+            pattern: { index: 0 }
+        });
+    }
+    let patterns: [CheckedPattern<TypeRef>; 6] = [
+        {
+            kind: .Wildcard,
+            value_type: .Concrete(boolean)
+        },
+        {
+            kind: .Boolean(true),
+            value_type: .Concrete(boolean)
+        },
+        {
+            kind: .Boolean(false),
+            value_type: .Concrete(boolean)
+        },
+        {
+            kind: .Product(&&yes),
+            value_type: .Concrete(array)
+        },
+        {
+            kind: .Product(&&no),
+            value_type: .Concrete(array)
+        },
+        {
+            kind: .Product(&&any),
+            value_type: .Concrete(array)
+        }
+    ];
+    let input = CoverageInput {
+        model: type_model(
+            {
+                inputs: ReadPort::none(),
+                entries: .CommandLine,
+                types: types,
+                ...
+            },
+            {
+                inputs: ReadPort::none(),
+                ...
+            }
+        ),
+        patterns: patterns,
+        ...
+    };
+
+    let first = CheckedPatternID { index: 3 };
+    let second = CheckedPatternID { index: 4 };
+    let all = CheckedPatternID { index: 5 };
+    try {
+        return pattern_useful(input, [], .Concrete(array), first)?
+            && !patterns_exhaustive(input, .Concrete(array), [first])?
+            && pattern_useful(input, [first], .Concrete(array), second)?
+            && patterns_exhaustive(input, .Concrete(array), [first, second])?
+            && !pattern_useful(input, [all], .Concrete(array), first)?
+            && !pattern_useful(input, [first, second], .Concrete(array), all)?;
+    } catch {
+        CompileError(error) => {
+            assert(false, error.message);
+        },
+    }
+}
+
+private const fn empty_space_coverage() -> bool {
+    let empty = TypeID { index: 0 };
+    let owner = TypeID { index: 1 };
+    let zero = TypeID { index: 2 };
+    let choice = TypeID { index: 3 };
+    let types: [Type; 4] = [
+        { kind: .Enum(0) },
+        { kind: .Array(empty, 1) },
+        { kind: .Array(empty, 0) },
+        { kind: .Enum(1) }
+    ];
+    let enums: [CheckedEnum; 2] = [
+        {
+            profile: .Payload,
+            declaration: {},
+            cases: []
+        },
+        {
+            profile: .Payload,
+            declaration: {},
+            cases: [
+                {
+                    name: "Present",
+                    payload: []
+                },
+                {
+                    name: "Uninhabited",
+                    payload: [owner]
+                }
+            ]
+        }
+    ];
+    let patterns: [CheckedPattern<TypeRef>; 6] = [
+        {
+            kind: .Wildcard,
+            value_type: .Concrete(empty)
+        },
+        {
+            kind: .Wildcard,
+            value_type: .Concrete(owner)
+        },
+        {
+            kind: .Product([]),
+            value_type: .Concrete(zero)
+        },
+        {
+            kind: .EnumCase(0, []),
+            value_type: .Concrete(choice)
+        },
+        {
+            kind: .EnumCase(1, [{ index: 1 }]),
+            value_type: .Concrete(choice)
+        },
+        {
+            kind: .Wildcard,
+            value_type: .Concrete(choice)
+        }
+    ];
+    let input = CoverageInput {
+        model: type_model(
+            {
+                inputs: ReadPort::none(),
+                entries: .CommandLine,
+                types: types,
+                enums: enums,
+                ...
+            },
+            {
+                inputs: ReadPort::none(),
+                ...
+            }
+        ),
+        patterns: patterns,
+        ...
+    };
+
+    try {
+        let present = pattern_outcomes(input, { index: 3 })?;
+        let impossible = pattern_outcomes(input, { index: 4 })?;
+        return present.accepted
+            && !present.rejected
+            && !impossible.accepted
+            && impossible.rejected
+            && patterns_exhaustive(input, .Concrete(empty), [])?
+            && !pattern_useful(input, [], .Concrete(empty), { index: 0 })?
+            && patterns_exhaustive(input, .Concrete(owner), [])?
+            && !pattern_useful(input, [], .Concrete(owner), { index: 1 })?
+            && !patterns_exhaustive(input, .Concrete(zero), [])?
+            && pattern_useful(input, [], .Concrete(zero), { index: 2 })?
+            && patterns_exhaustive(input, .Concrete(zero), [{ index: 2 }])?
+            && patterns_exhaustive(input, .Concrete(choice), [{ index: 3 }])?
+            && !pattern_useful(input, [], .Concrete(choice), { index: 4 })?
+            && !pattern_useful(input, [{ index: 3 }], .Concrete(choice), { index: 5 })?;
+    } catch {
+        CompileError(error) => {
+            assert(false, error.message);
+        },
+    }
+}
+
+test "Control: coverage checks wide products through the same constant and native algorithm" {
+    const expected = wide_product_coverage();
+    check(expected && wide_product_coverage());
+}
+
+test "Control: coverage distinguishes empty constructor spaces from empty products" {
+    const expected = empty_space_coverage();
+    check(expected && empty_space_coverage());
+}

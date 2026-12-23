@@ -1,27 +1,23 @@
-import std::core using NumberParseError;
+import std::collections using StaticIndex;
 import std::io using ByteLines;
-import std::json using { JSONValueError, JSONValue }
-import std::utf using { UTF8Error, split_once, starts_with, TextSplitCursor, TextError }
+import std::utf using { split_once_char, TextSplitCursor }
 
-enum Level {
+private enum Level {
     Info,
     Warning,
     Error
 }
 
-enum RecordError {
+private enum RecordError {
     Shape,
     UnknownLevel,
-    Latency,
-    InvalidLatency(NumberParseError),
-    InvalidText(UTF8Error),
-    TextProcessing(TextError)
+    Latency
 }
 
-struct Record {
+private struct Record {
     level: Level,
     milliseconds: u64,
-    message: String,
+    message: str,
 }
 
 struct Report {
@@ -32,43 +28,51 @@ struct Report {
     slow: Vector<String>,
 }
 
-struct Rules {
-    slow_ms: u64,
-    secret_marker: String
+private const slow_ms = 30u64;
+private const maximum_latency_ms = 60000u64;
+private const application_fields: [str] = ["token"];
+private const gateway_fields: [str] = [
+    "token",
+    "authorization",
+    "cookie",
+    "api_key",
+    "access_token",
+    "refresh_token",
+    "session_id",
+    "client_secret",
+];
+
+private const fn level(text: str) -> Level throw RecordError =>
+    match text {
+        "INFO" => .Info,
+        "WARN" => .Warning,
+        "ERROR" => .Error,
+        _ => throw .UnknownLevel,
+    };
+
+private const fn sensitive(const keys: [str], key: str) -> bool {
+    const if keys.length() == 1 {
+        return keys[0] == key;
+    } else {
+        const index = StaticIndex<str>::new(keys);
+        return index.contains(key);
+    }
 }
 
-const maximum_latency_ms: u64 = 60000;
-
-const rules: Rules = {
-    slow_ms: 30,
-    secret_marker: "token="
-};
-
-// Parse the report template once at compile time; runtime copies remain writable.
-const report_template = JSONValue::parse(
-    r#"{"accepted":0,"rejected":0,"warnings":0,"errors":0,"slow":[]}"#
-)?;
-
-private const fn level(text: str) -> Level throw RecordError => match text {
-    "INFO" => .Info,
-    "WARN" => .Warning,
-    "ERROR" => .Error,
-    _ => throw RecordError::UnknownLevel,
-};
-
-private const fn redact(text: str) -> String throw TextError {
+private const fn redact(const sensitive_fields: [str], text: str) -> String {
     var result: String = {};
     var first = true;
-    var cursor = TextSplitCursor::new();
+    var cursor = TextSplitCursor::by_char(text, ' ');
     while {
-        match cursor.next(text, " ")? {
-            .End => break,
-            .Value(word) => {
+        match cursor.next() {
+            .Missing => break,
+            .Found(word) => {
                 if !first => result.push(' ');
                 first = false;
-                if starts_with(word, rules.secret_marker) {
-                    result.append(rules.secret_marker);
-                    result.append("[redacted]");
+                let field = split_once_char(word, '=');
+                if field.found && sensitive(sensitive_fields, field.before) {
+                    result.append(field.before);
+                    result.append("=[redacted]");
                 } else {
                     result.append(word);
                 }
@@ -78,29 +82,22 @@ private const fn redact(text: str) -> String throw TextError {
     return result;
 }
 
-fn parse_record(bytes: [u8]) -> Record throw RecordError {
-    try {
-        let text = str::from_utf8(bytes)?;
-        let first = split_once(text, " ")?;
-        if !first.found => throw RecordError::Shape;
-        let second = split_once(first.after, " ")?;
-        if !second.found || second.before.is_empty() => throw RecordError::Shape;
-        let milliseconds = u64::parse(second.before)?;
-        if milliseconds > maximum_latency_ms => throw RecordError::Latency;
-        return {
-            level: level(first.before)?,
-            milliseconds: milliseconds,
-            message: redact(second.after)?,
-        };
-    } catch {
-        NumberParseError(error) => throw RecordError::InvalidLatency(error),
-        UTF8Error(error) => throw RecordError::InvalidText(error),
-        TextError(error) => throw RecordError::TextProcessing(error),
-    }
+private const fn parse_record(bytes: [u8]) -> Record {
+    let text = str::from_utf8(bytes)?;
+    let first = split_once_char(text, ' ');
+    if !first.found => throw RecordError::Shape;
+    let second = split_once_char(first.after, ' ');
+    if !second.found || second.before.is_empty() => throw RecordError::Shape;
+    let milliseconds = u64::parse(second.before)?;
+    if milliseconds > maximum_latency_ms => throw RecordError::Latency;
+    return {
+        level: level(first.before)?,
+        milliseconds: milliseconds,
+        message: second.after,
+    };
 }
 
-fn analyze(bytes: [u8]) -> Report {
-    var report: Report = {};
+private const fn add_records(const sensitive_fields: [str], bytes: [u8], &report: Report) {
     var lines = ByteLines::new();
     while {
         match lines.next(bytes) {
@@ -111,98 +108,63 @@ fn analyze(bytes: [u8]) -> Report {
                 if limit == start => continue;
                 try {
                     let record = parse_record(bytes.slice(start, limit))?;
+                    if record.milliseconds >= slow_ms =>
+                        report.slow.push(redact(sensitive_fields, record.message));
                     ++report.accepted;
                     match record.level {
                         .Info => {},
                         .Warning => { ++report.warnings; },
                         .Error => { ++report.errors; },
                     }
-                    if record.milliseconds >= rules.slow_ms => report.slow.push(record.message);
                 } catch {
-                    RecordError(_) => { ++report.rejected; },
+                    _ => { ++report.rejected; },
                 }
             },
         }
     }
+}
+
+const fn analyze(application: [u8], gateway: [u8]) -> Report {
+    var report: Report = {};
+    add_records(application_fields, application, &report);
+    add_records(gateway_fields, gateway, &report);
     return report;
 }
 
-fn to_json(report: Report) -> String throw JSONValueError {
-    var document = report_template;
-    document.set("accepted", &&JSONValue::unsigned_integer(report.accepted as u64))?;
-    document.set("rejected", &&JSONValue::unsigned_integer(report.rejected as u64))?;
-    document.set("warnings", &&JSONValue::unsigned_integer(report.warnings as u64))?;
-    document.set("errors", &&JSONValue::unsigned_integer(report.errors as u64))?;
-    var slow = JSONValue::array();
-    for message in report.slow {
-        slow.push(&&JSONValue::string(message))?;
-    }
-    document.set("slow", &&slow)?;
-    return document.to_json()?;
-}
-
-const test "log rules redact credentials before retaining messages" {
-    check(try {
-        level("WARN")? == .Warning
-    } catch {
-        RecordError(_) => false
-    });
-    check(try {
-        redact("connected token=secret peer=本机")? == "connected token=[redacted] peer=本机"
-    } catch {
-        TextError(_) => false
-    });
-    check(try {
-        report_template.get("accepted")?.number_text()? == "0"
-    } catch {
-        JSONValueError(_) => false
-    });
-}
-
-test "log analysis recovers per record and keeps slow messages in order" {
+test "Log analyzer: each source uses its own field table and retains message order" {
     let report = analyze(
-        "INFO 12 ready\r\nWARN 37 token=abc\nINFO nope broken\nERROR 42 超时".bytes
+        "INFO 12 ready\r\nWARN 30 token=abc  cookie=public\nINFO nope broken".bytes,
+        "ERROR 42 超时 cookie=a=b route=/ Token=x\n\nWARN 29 fast\nINFO 31 token=".bytes
     );
-    check(report.accepted == 3 && report.rejected == 1);
-    check(report.warnings == 1 && report.errors == 1);
-    check(report.slow.length() == 2);
-    check(report.slow[0] == "token=[redacted]" && report.slow[1] == "超时");
-    check(analyze([]).accepted == 0);
+    check(report.accepted == 5 && report.rejected == 1);
+    check(report.warnings == 2 && report.errors == 1);
+    require(report.slow.length() == 3);
+    check(report.slow[0] == "token=[redacted]  cookie=public");
+    check(report.slow[1] == "超时 cookie=[redacted] route=/ Token=x");
+    check(report.slow[2] == "token=[redacted]");
 }
 
-test "log validation rejects invalid fields and UTF-8 without losing valid input" {
-    let report = analyze(
-        "INFO 60000 boundary\nINFO 60001 too slow\nDEBUG 1 unknown\nINFO\nINFO -1 negative\n".bytes
-    );
-    check(report.accepted == 1 && report.rejected == 4 && report.slow[0] == "boundary");
-    var bytes = Vector<u8>::from_slice("INFO 1 ".bytes);
-    bytes.push(0xff);
-    bytes.push(0x0a);
-    check(analyze(bytes).rejected == 1);
-    check(try {
-        let _ = parse_record(bytes)?;
-        false
-    } catch {
-        RecordError(error) => match error {
-            .InvalidText(detail) => detail.kind == .InvalidLead && detail.offset == 7,
-            _ => false
-        },
-    });
-    check(try {
-        let _ = parse_record("INFO -1 negative".bytes)?;
-        false
-    } catch {
-        RecordError(error) => match error {
-            .InvalidLatency(detail) => detail == .Invalid,
-            _ => false
-        },
-    });
+test "Log analyzer: every configured gateway field matches a complete key" {
+    let gateway = """
+        INFO 30 token=t authorization=a cookie=c
+        INFO 30 api_key=k access_token=x refresh_token=r
+        INFO 30 session_id=s client_secret=p tokenizer=ok bare-key
+    """;
+    let report = analyze([], gateway.bytes);
+    require(report.slow.length() == 3);
+    check(report.slow[0] == "token=[redacted] authorization=[redacted] cookie=[redacted]");
+    check(report.slow[1] == "api_key=[redacted] access_token=[redacted] refresh_token=[redacted]");
+    check(report.slow[2] == "session_id=[redacted] client_secret=[redacted] tokenizer=ok bare-key");
 }
 
-const test "Log redaction: preserve leading adjacent and trailing spaces" {
-    check(try {
-        redact("  token=abc  ready ")? == "  token=[redacted]  ready " && redact("")? == ""
-    } catch {
-        TextError(_) => false
-    });
+test "Log analyzer: malformed records do not discard later records" {
+    var application = Vector<u8>::from_slice("TRACE 1 unknown\nINFO 60001 out-of-range\n".bytes);
+    application.push(0xff);
+    application.append("\nINFO 60000 last".bytes);
+    let report = analyze(application, []);
+    check(report.accepted == 1 && report.rejected == 3);
+    require(report.slow.length() == 1);
+    check(report.slow[0] == "last");
+    let empty = analyze([], []);
+    check(empty.accepted == 0 && empty.rejected == 0 && empty.slow.is_empty());
 }

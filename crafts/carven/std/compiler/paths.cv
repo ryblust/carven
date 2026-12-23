@@ -1,0 +1,13 @@
+import std::collections using HashSet;
+import std::fs using join;
+
+// The product starts with the toolchain's Crafts, then the project's scopes.
+export const fn product_include_paths(root: str, sdk: str, generated: str) -> Vector<String> {
+    var seen = HashSet<String>::new();
+    var paths: Vector<String> = [];
+    for path in [join(sdk, "crafts"), join(root, "crafts"), root as String, generated as String] {
+        let owned = path;
+        if seen.insert(&&owned) => paths.push(path);
+    }
+    return paths;
+}

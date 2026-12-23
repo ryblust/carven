@@ -1,0 +1,189 @@
+import compilation.observation using observe_dot;
+import project.model using { Compilation, ModuleError }
+import project.prepare using prepare_sources;
+import semantic.body.receiver using {
+    ReceiverFamily,
+    intrinsic_method,
+    receiver_arity,
+    receiver_methods
+}
+import semantic.type.canonical using builtin_types;
+import source.text using Span;
+
+// The editor parses an empty identifier at the cursor. Replace a sentinel
+// after parsing to exercise the same semantic probe without the editor.
+private const fn cursor(&project: Compilation) -> Span {
+    for index in 0..project.modules.length() {
+        for i in 0..project.modules[index].syntax.expressions.length() {
+            let kind = project.modules[index].syntax.expressions[i].kind;
+            match kind {
+                .Field(base, part) if part.name == "cursor" => {
+                    let span = Span { part.span.start, part.span.start };
+                    project.modules[index].syntax.expressions[i].kind = .Field(
+                        base,
+                        {
+                            span: span,
+                            ...
+                        }
+                    );
+                    return span;
+                },
+                _ => {},
+            }
+        }
+    }
+    assert(false, "completion sample must contain its marker");
+}
+
+private const fn descriptor_completion(body: str, available: bool) throw ModuleError {
+    let descriptor = "export struct FieldInfo<T> { name: str, index: usize, type_name: str }";
+    let source = f"import std::meta using {{FieldInfo, field}}\nstruct A {{value:i32}}\n{body}";
+    var project = prepare_sources(
+        [
+            {
+                path: "main.cv",
+                bytes: Vector<u8>::from_slice(source.bytes)
+            },
+            {
+                path: "crafts/carven/std/meta.cv",
+                bytes: Vector<u8>::from_slice(descriptor.bytes)
+            }
+        ],
+        "main.cv"
+    )?;
+    let marker = cursor(&project);
+    var remaining = 100000usize;
+    let result = observe_dot(project, "main.cv", marker, "", &remaining, nullptr);
+    check(result.limited == !available);
+    match result.nominal {
+        .Found(.Record(module, index)) => {
+            check(available);
+            let record = project.modules[module].syntax.records[index];
+            check(record.name == "FieldInfo");
+            check(record.fields.length() == 3);
+        },
+        _ => check(!available),
+    }
+    var exhausted = 0usize;
+    check(observe_dot(project, "main.cv", marker, "", &exhausted, nullptr).limited);
+}
+
+test "Completion: descriptor members use annotations without demanding a static value" {
+    let declared = "const row: FieldInfo<A> = unavailable<Missing>();";
+    let operand = "fn main() { let v = A{7}; println(field(v, row.cursor)); }";
+    try {
+        descriptor_completion(f"{declared}{operand}", true)?;
+        descriptor_completion(
+            f"{declared}const other: FieldInfo<A> = bad(); fn main() {{ println(row.name, other.index, row.index, other.cursor); }}",
+            true
+        )?;
+        descriptor_completion(f"{declared}fn main() {{ println(row.cursor); }}", true)?;
+        descriptor_completion(
+            "fn f(row: FieldInfo<A>) { println(field(A{7}, row.cursor)); }",
+            true
+        )?;
+        // A named record literal gives the owner without evaluating the value.
+        descriptor_completion(f"const row = FieldInfo<A>{{...}};{operand}", true)?;
+        descriptor_completion(f"const row = unavailable<Missing>();{operand}", false)?;
+    } catch {
+        ModuleError(error) => fail(error.message),
+    }
+}
+
+private const fn prefix_completion(source: str, expected: str) throw ModuleError {
+    var project = prepare_sources(
+        [
+            {
+                path: "main.cv",
+                bytes: Vector<u8>::from_slice(source.bytes)
+            }
+        ],
+        "main.cv"
+    )?;
+    let marker = cursor(&project);
+    var remaining = 100000usize;
+    let result = observe_dot(project, "main.cv", marker, "", &remaining, nullptr);
+    check(result.limited == expected.is_empty());
+    if expected.is_empty() {
+        check(result.builtins.is_empty());
+    } else {
+        var found = false;
+        for member in result.builtins {
+            if member.name == expected => found = true;
+        }
+        check(found);
+    }
+    var exhausted = 0usize;
+    check(observe_dot(project, "main.cv", marker, "", &exhausted, nullptr).limited);
+}
+
+test "Completion: an unrelated error leaves parameters and independent locals available" {
+    try {
+        prefix_completion(
+            "fn read(source: str) { let a: bool = 1; println(source.cursor); }",
+            "byte_length"
+        )?;
+        prefix_completion(
+            "fn read(source: str) { let a = 1.2 / 2i32; var tokens = Vector<i32>::with_capacity(source.byte_length()); tokens.cursor; }",
+            "push"
+        )?;
+        prefix_completion(
+            "fn read(source: str) { if true { let source = Vector<i32>::with_capacity(); source.cursor; } }",
+            ""
+        )?;
+        prefix_completion(
+            "fn read() { var data: Vector<i32> = [1]; if true { let data = &&data; let a: bool = 1; data.cursor; } }",
+            "length"
+        )?;
+        prefix_completion(
+            "fn read() { var data: Vector<i32> = [1]; let moved = &&data; let bad: bool = 1; data.cursor; }",
+            ""
+        )?;
+    } catch {
+        ModuleError(error) => fail(error.message),
+    }
+}
+
+test "Completion: a constrained call does not require predicate execution for a later local" {
+    let callee = "fn call<T: good>(x: T) {}";
+    let body = "fn main() { call(1); let data: Vector<i32> = [1]; println(data.cursor); }";
+    try {
+        prefix_completion(f"const fn good<T>() -> bool => true; {callee} {body}", "length")?;
+        prefix_completion(
+            f"const fn good<T>() -> bool {{ assert(false); }} {callee} {body}",
+            "length"
+        )?;
+    } catch {
+        ModuleError(error) => fail(error.message),
+    }
+}
+
+const test "Completion: receiver names and checked operations identify the same contract" {
+    var families: Vector<ReceiverFamily> = [.Sequence, .Vector];
+    for type in builtin_types() {
+        families.push(.Builtin(type.kind));
+    }
+    for family in families {
+        let (shared, own) = receiver_methods(family);
+        var names: Vector<String> = [];
+        for entries in [shared, own] {
+            for entry in entries {
+                for previous in names {
+                    check(previous != entry.name);
+                }
+                names.push(String::from_str(entry.name));
+                match entry.action {
+                    .Intrinsic(operation) => match intrinsic_method(family, operation) {
+                        .Found(bound) => {
+                            check(bound.name == entry.name && bound.use == entry.use);
+                            check(bound.result == entry.result);
+                            check(receiver_arity(bound, entry.parameters.length()));
+                        },
+                        .Missing => fail("unchecked receiver operation"),
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+}

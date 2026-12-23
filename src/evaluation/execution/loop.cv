@@ -1,0 +1,735 @@
+import .arithmetic using Arithmetic;
+import .body using input;
+import .model using { Input, ProgramView, Transfer, snapshot_element, selected, step }
+import .operands using {
+    commit_integer,
+    continuous,
+    compare_integers,
+    immediate_assignment,
+    immediate_condition,
+    immediate_binding,
+    initialize_integer,
+    sequence_integer
+}
+import .pattern using begin_binding_pattern;
+import .selection using { begin_static_header, end_static_header }
+import .stack using {
+    frame_bindings,
+    Iteration,
+    Machine,
+    WorkKind,
+    WhileLoop,
+    acquire_result,
+    bind_integer,
+    bind_local,
+    pop_value,
+    push,
+    trim_frame,
+}
+import evaluation.operation.integer using compare;
+import evaluation.operation.text using next_character;
+import evaluation.value.access using { atom_type, integer_type, sequence_element }
+import evaluation.value.storage using {
+    temporary_mark,
+    bits,
+    length,
+    storage_address,
+    store,
+    truth,
+    object_row,
+    object_type
+}
+import semantic.body.operand using iteration_use;
+import semantic.program.model using {
+    CheckedFor,
+    CheckedOptionalRegion,
+    CheckedStatement,
+    RegionID,
+    ValueID
+}
+import semantic.type.contents using has;
+import source.text using Span;
+import std::collections using Lookup;
+
+const fn next_iteration(&iteration: Iteration, program: ProgramView) {
+    iteration.index += 1;
+    if iteration.range {
+        let info = integer_type(program, iteration.element_type);
+        iteration.next = if info.width == 64 {
+            iteration.next + 1
+        } else {
+            (iteration.next + 1) & ((1u64 << (info.width as u64)) - 1)
+        };
+    }
+}
+
+const fn begin_for(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    region_id: RegionID,
+    statement: usize
+) {
+    match source.regions[region_id.index].statements[statement].kind {
+        .For(loop) => {
+            if loop.needs_preparation {
+                begin_static_header(&machine, activation, .For(region_id, statement));
+            }
+            push(&machine, activation, .ForBegin(region_id, statement));
+            let use = iteration_use(source.bindings[loop.target.holder].origin);
+            push(&machine, activation, .Expression(loop.iterable, use));
+        },
+        _ => assert(false, "a traversal enters its typed for statement"),
+    }
+}
+
+// Both concrete execution and open type validation consume the same ordered
+// regions. Keep the cursor on the stack so transfers stop at the right loop.
+const fn expanded_item(
+    &machine: Machine,
+    activation: usize,
+    region: RegionID,
+    statement: usize,
+    index: usize,
+    source: CheckedStatement
+) {
+    match source.kind {
+        .ExpandedLoop(regions) => {
+            if index < regions.length() {
+                push(&machine, activation, .ExpandedBody(region, statement, index));
+                push(&machine, activation, .Region(regions[index], .Statement));
+            }
+        },
+        _ => assert(false, "an expanded cursor retains its loop statement"),
+    }
+}
+
+const fn finish_item(
+    &machine: Machine,
+    activation: usize,
+    region: RegionID,
+    statement: usize,
+    index: usize
+) {
+    push(&machine, activation, .Expanded(region, statement, index + 1));
+}
+
+// Inspect the checked statements once per loop entry. A selected child
+// may require a continuation even when its condition can run in the frame.
+// Bound the depth of both inspection and direct execution.
+private const fn direct_prefix(
+    source: Input,
+    machine: Machine,
+    region: RegionID,
+    holder: Lookup<usize>,
+    depth: usize
+) -> (usize, bool) {
+    let body = addressof(source.regions[region.index]);
+    var closed = match body->result {
+        .Present(_) => false,
+        .Absent => true
+    };
+    var end = 0usize;
+    for item in body->statements {
+        match item.kind {
+            .Break | .Continue => {},
+            .Bind(target, value) if immediate_binding(source, target, value) => {},
+            .Assign(target, _, value) if immediate_assignment(source, target, value, true) => {
+                match (holder, source.expressions[target.index].kind) {
+                    (.Found(cursor), .Local(id)) if id == cursor => return (end, false),
+                    _ => {},
+                }
+            },
+            .Control(id) if !source.controls[id.index].needs_preparation => {
+                match source.controls[id.index].kind {
+                    .If(arms, other) => {
+                        if depth == 0 => closed = false;
+                        for arm in arms {
+                            if !immediate_condition(source, machine, arm.condition) =>
+                                return (end, false);
+                            if closed
+                                && !direct_prefix(source, machine, arm.body, holder, depth - 1).1 =>
+                                closed = false;
+                        }
+                        match other {
+                            .Present(child) if closed => {
+                                closed = direct_prefix(source, machine, child, holder, depth - 1).1;
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => return (end, false),
+                }
+            },
+            _ => return (end, false),
+        }
+        end += 1;
+    }
+    return (end, closed);
+}
+
+private enum Progress {
+    Next,
+    Break,
+    Continue
+}
+
+// Keep the loop cursor live until the next statement needs a location
+// or a resumable effect. Only fully direct children use native recursion.
+private const fn run_cursor(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    loop: CheckedFor,
+    span: Span,
+    &cursor: Iteration,
+    region: RegionID
+) -> Progress throw Transfer {
+    let root = region.index == loop.body.index;
+    let body = addressof(source.regions[region.index]);
+    let statements: [CheckedStatement]=body->statements;
+    let info = integer_type(source.program, cursor.element_type);
+    if root {
+        step(source, span, &machine.state)?;
+        trim_frame(&machine, activation, cursor.count);
+        selected(source.source, span, machine.state.result.memory, cursor.value)?;
+    }
+    let start = machine.tasks[machine.current].bindings.length();
+    let count = frame_bindings(machine.tasks[machine.current], activation).length();
+    // Between handoffs the immediate prefix cannot resize the sequence.
+    // Resume with its then-current length, never a saved pointer to storage.
+    let end_index = if root && !cursor.range {
+        length(machine.state.result.memory, cursor.value.object)
+    } else { 0usize };
+    // A full plan consumes the entire iteration. Only its fallback needs
+    // a resumable prefix. Do not retry a rejected plan on every visit.
+    var plan = Arithmetic::empty();
+    let reuse = root
+        && !cursor.prefix_ready
+        && (if cursor.range { cursor.end - cursor.next >= 16 } else { end_index >= cursor.index
+                && end_index - cursor.index >= 16 })
+        && match body->result {
+            .Present(_) => false,
+            .Absent => true,
+        }
+        && plan.prepare(source, machine, activation, .Found(loop.target.holder), statements);
+    let (end, closed) = if reuse {
+        (0usize, true)
+    } else if !root {
+        (statements.length(), true)
+    } else if cursor.prefix_ready {
+        (cursor.prefix_end, false)
+    } else {
+        let prefix = direct_prefix(source, machine, region, .Found(loop.target.holder), 4);
+        // Only open loops resume here. A published body cannot change while
+        // its cursor is live. Keep the statement index, never a frame view.
+        match source.program.constants {
+            .Completed(_) if !prefix.1 => {
+                cursor.prefix_end = prefix.0;
+                cursor.prefix_ready = true;
+            },
+            _ => {},
+        }
+        prefix
+    };
+    let block = statements.slice(0, end);
+    let handoff = !reuse && end < statements.length()
+        || match body->result {
+            .Present(_) => true,
+            .Absent => false,
+        };
+    while !root
+        || (if cursor.range {
+            compare(
+                if cursor.inclusive { .LessEqual } else { .Less },
+                info,
+                cursor.next,
+                cursor.end
+            )
+        } else {
+            cursor.index < end_index
+        })
+    {
+        if root && !cursor.range {
+            cursor.next = sequence_integer(
+                machine.state.result.memory,
+                cursor.value.object,
+                cursor.index,
+                source.source,
+                span
+            )?;
+        }
+        var offset = 0usize;
+        var exit = Progress::Next;
+        if reuse && !plan.execute(source.source, &machine, start - count, cursor.next)? {
+            // The next iteration has not started. Preserve ordinary source
+            // positions and step order when the budget runs low.
+            cursor.prefix_ready = true;
+            cursor.prefix_end = 0;
+            resume_cursor(&machine, activation, cursor, loop, 0, .Absent);
+            return .Next;
+        }
+        for statement in block {
+            step(source, statement.span, &machine.state)?;
+            if !closed => offset += 1;
+            match statement.kind {
+                .Bind(target, value) => initialize_integer(
+                    source,
+                    &machine,
+                    activation,
+                    target,
+                    value,
+                    .Found((loop.target.holder, cursor.next))
+                )?,
+                .Assign(target, op, value) => commit_integer(
+                    source,
+                    &machine,
+                    activation,
+                    target,
+                    op,
+                    value,
+                    .Found((loop.target.holder, cursor.next))
+                )?,
+                .Break => {
+                    exit = .Break;
+                    break;
+                },
+                .Continue => {
+                    exit = .Continue;
+                    break;
+                },
+                .Control(id) => {
+                    var selected = CheckedOptionalRegion::Absent;
+                    match source.controls[id.index].kind {
+                        .If(arms, other) => {
+                            selected = other;
+                            for arm in arms {
+                                if compare_integers(
+                                    source,
+                                    &machine,
+                                    activation,
+                                    arm.condition,
+                                    .Found((loop.target.holder, cursor.next))
+                                )? {
+                                    selected = .Present(arm.body);
+                                    break;
+                                }
+                            }
+                        },
+                        _ => assert(false),
+                    }
+                    match selected {
+                        .Absent => {},
+                        .Present(child) if !closed => {
+                            resume_cursor(
+                                &machine,
+                                activation,
+                                cursor,
+                                loop,
+                                offset,
+                                .Present(child)
+                            );
+                            return .Next;
+                        },
+                        .Present(child) => {
+                            exit = run_cursor(
+                                source,
+                                &machine,
+                                activation,
+                                loop,
+                                span,
+                                &cursor,
+                                child
+                            )?;
+                            if exit != .Next => break;
+                        },
+                    }
+                },
+                _ => assert(false),
+            }
+        }
+        if handoff && exit == .Next {
+            resume_cursor(&machine, activation, cursor, loop, end, .Absent);
+            return .Next;
+        }
+        if machine.tasks[machine.current].bindings.length() > start =>
+            trim_frame(&machine, activation, count);
+        if !root || exit == .Break => return exit;
+        if cursor.inclusive && cursor.next == cursor.end => break;
+        next_iteration(&cursor, source.program);
+        step(source, span, &machine.state)?;
+    }
+    return .Next;
+}
+
+// The cursor only needs a binding when ordinary work can observe it.
+// Its scope also owns any locals already initialized in the prefix.
+private const fn resume_cursor(
+    &machine: Machine,
+    activation: usize,
+    cursor: Iteration,
+    loop: CheckedFor,
+    index: usize,
+    child: CheckedOptionalRegion
+) {
+    bind_integer(&machine, loop.target.holder, cursor.next);
+    let height = machine.tasks[machine.current].values.length();
+    push(&machine, activation, .ForBody(cursor));
+    push(&machine, activation, .Scope(cursor.count, height));
+    push(&machine, activation, .Statements(loop.body, index, .Discard(height)));
+    match child {
+        .Present(id) => push(&machine, activation, .Region(id, .Statement)),
+        .Absent => {},
+    }
+}
+
+// Keep only checked IDs and the condition shape across a handoff.
+// The active frame and the condition operands are read anew on every test.
+const fn begin_while(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    initial: WhileLoop,
+    bounded: bool
+) -> void throw Transfer {
+    var loop = initial;
+    match loop.condition {
+        .Present(value) if continuous(machine, activation, bounded) => {
+            loop.direct = immediate_condition(source, machine, value);
+            match loop.steps {
+                .Absent if loop.direct && repeat(source, &machine, activation, loop, value)? =>
+                    return,
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    push(&machine, activation, .While(&&loop));
+}
+
+// If the next iteration needs finer scheduling, resume after the condition.
+private const fn repeat(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    loop: WhileLoop,
+    condition: ValueID
+) -> bool throw Transfer {
+    let block = addressof(source.regions[loop.body.index]);
+    match block->result {
+        .Present(_) => return false,
+        .Absent => {},
+    }
+    var plan = Arithmetic::empty();
+    if !plan.prepare(source, machine, activation, .Missing, block->statements) => return false;
+    let start = machine.tasks[machine.current].activations[activation].binding_start;
+    while compare_integers(source, &machine, activation, condition, .Missing)? {
+        step(source, loop.span, &machine.state)?;
+        if !plan.execute(source.source, &machine, start, 0)? {
+            push(&machine, activation, .WhileBody(loop));
+            push(&machine, activation, .Region(loop.body, .Statement));
+            break;
+        }
+    }
+    return true;
+}
+
+const fn advance_loop(
+    program: ProgramView,
+    &machine: Machine,
+    activation: usize,
+    work: WorkKind,
+    bounded: bool
+) -> void throw Transfer {
+    let source = input(program, machine.tasks[machine.current].activations[activation].owner);
+    match work {
+        .While(loop) => {
+            match loop.condition {
+                .Present(value) => {
+                    if continuous(machine, activation, bounded)
+                        && match source.program.constants {
+                            .Completed(_) => loop.direct,
+                            _ => immediate_condition(source, machine, value),
+                        }
+                    {
+                        if compare_integers(source, &machine, activation, value, .Missing)? =>
+                            start_while_body(source, &machine, activation, loop)?;
+                        return;
+                    }
+                    push(&machine, activation, .WhileCondition(loop));
+                    push(
+                        &machine,
+                        activation,
+                        .TemporaryScope(temporary_mark(machine.state.result.memory))
+                    );
+                    push(&machine, activation, .Expression(value, .Value));
+                },
+                .Absent => start_while_body(source, &machine, activation, loop)?,
+            }
+        },
+        .WhileCondition(loop) => {
+            let condition = pop_value(&machine);
+            if truth(machine.state.result.memory, condition.object) =>
+                start_while_body(source, &machine, activation, loop)?;
+        },
+        .WhileBody(loop) => step_while(&machine, activation, loop),
+        .ForBegin(region_id, index) => {
+            let body = addressof(source.regions[region_id.index]);
+            match body->statements[index].kind {
+                .For(loop) => acquire_result(
+                    source,
+                    &machine,
+                    loop.iterable,
+                    iteration_use(source.bindings[loop.target.holder].origin)
+                )?,
+                _ => assert(false, "for preparation has a for statement"),
+            }
+            let value = pop_value(&machine);
+            match body->statements[index].kind {
+                .For(loop) if loop.needs_preparation => {
+                    end_static_header(&machine, activation, .For(region_id, index));
+                },
+                _ => {},
+            }
+            var iteration = Iteration {
+                region_id: region_id,
+                statement: index,
+                value: value,
+                count: frame_bindings(machine.tasks[machine.current], activation).length(),
+                index: 0,
+                byte_offset: 0,
+                next: 0,
+                end: 0,
+                prefix_end: 0,
+                prefix_ready: false,
+                range: false,
+                inclusive: false,
+                element_type: atom_type(program, .Usize),
+            };
+            match object_row(machine.state.result.memory, value.object.index)[0].kind {
+                .Range(first, last, closed) => {
+                    iteration.range = true;
+                    iteration.next = bits(machine.state.result.memory, first);
+                    iteration.end = bits(machine.state.result.memory, last);
+                    iteration.inclusive = closed;
+                    iteration.element_type = object_type(machine.state.result.memory, first.index);
+                },
+                _ => {},
+            }
+            match program.types[
+                object_type(machine.state.result.memory, value.object.index).index
+            ].kind {
+                .Builtin(.StrCharsView) => { iteration.element_type = atom_type(program, .Char); },
+                _ => {},
+            }
+            match body->statements[index].kind {
+                .For(loop) if !source.expressions[loop.iterable.index].has_place => push(
+                    &machine,
+                    activation,
+                    .Retained(value)
+                ),
+                _ => {},
+            }
+            push(&machine, activation, .For(&&iteration));
+        },
+        .For(iteration) => {
+            var current = iteration;
+            let body = addressof(source.regions[current.region_id.index]);
+            if continuous(machine, activation, bounded) {
+                match body->statements[current.statement].kind {
+                    .For(loop) if !loop.needs_preparation
+                        && (current.range
+                            || (iteration_use(source.bindings[loop.target.holder].origin) != .Place
+                                && integer_type(
+                                    program,
+                                    source.bindings[loop.target.holder].value_type
+                                ).width != 0))
+                        && match source.patterns[loop.target.pattern.index].kind {
+                            .Binding(local) => local == loop.target.holder,
+                            _ => false,
+                        } => {
+                        run_cursor(
+                            source,
+                            &machine,
+                            activation,
+                            loop,
+                            body->statements[current.statement].span,
+                            &current,
+                            loop.body
+                        )?;
+                        return;
+                    },
+                    _ => {},
+                }
+            }
+            step(source, body->statements[current.statement].span, &machine.state)?;
+            trim_frame(&machine, activation, current.count);
+            selected(
+                source.source,
+                body->statements[current.statement].span,
+                machine.state.result.memory,
+                current.value
+            )?;
+            let characters = match program.types[
+                object_type(machine.state.result.memory, current.value.object.index).index
+            ].kind {
+                .Builtin(.StrCharsView) => true,
+                _ => false,
+            };
+            let available = if current.range {
+                compare(
+                    if current.inclusive { .LessEqual } else { .Less },
+                    integer_type(program, current.element_type),
+                    current.next,
+                    current.end
+                )
+            } else if characters {
+                current.byte_offset < length(machine.state.result.memory, current.value.object)
+            } else {
+                current.index < length(machine.state.result.memory, current.value.object)
+            };
+            if available {
+                let selected = if current.range {
+                    store(
+                        &machine.state.result.memory,
+                        {
+                            value_type: current.element_type,
+                            kind: .Integer(current.next)
+                        }
+                    )
+                } else if characters {
+                    let (scalar, width) = next_character(
+                        source,
+                        current.value.object,
+                        current.byte_offset,
+                        body->statements[current.statement].span,
+                        machine.state
+                    )?;
+                    current.byte_offset += width;
+                    store(
+                        &machine.state.result.memory,
+                        {
+                            value_type: current.element_type,
+                            kind: .Character(scalar)
+                        }
+                    )
+                } else {
+                    sequence_element(
+                        source,
+                        current.value.object,
+                        current.index,
+                        body->statements[current.statement].span,
+                        &machine.state
+                    )?
+                };
+                match body->statements[current.statement].kind {
+                    .For(loop) => {
+                        let binding = source.bindings[loop.target.holder];
+                        let snapshot = iteration_use(binding.origin) != .Place
+                            && !has(program.type_contents, binding.value_type, .Storage);
+                        // Ranges and decoded characters already supplied a fresh owner.
+                        let value = if snapshot && !current.range && !characters {
+                            snapshot_element(
+                                source.source,
+                                body->statements[current.statement].span,
+                                selected,
+                                &machine.state
+                            )?
+                        } else {
+                            selected
+                        };
+                        bind_local(
+                            &machine,
+                            loop.target.holder,
+                            storage_address(machine.state.result.memory, value),
+                            snapshot
+                        );
+                        push(&machine, activation, .ForBound(current));
+                        begin_binding_pattern(
+                            source,
+                            &machine,
+                            activation,
+                            loop.target,
+                            storage_address(machine.state.result.memory, value)
+                        );
+                    },
+                    _ => assert(false, "for continuation has a for statement"),
+                }
+            }
+        },
+        .ForBound(current) => {
+            let body = addressof(source.regions[current.region_id.index]);
+            match machine.tasks[machine.current].activations[activation].mode {
+                .Select(.For(region, statement)) if region.index == current.region_id.index
+                    && statement == current.statement => {
+                    match machine.tasks[machine.current].activations[activation].owner {
+                        .Preparation(id) => push(
+                            &machine,
+                            activation,
+                            .AwaitPreparationDecision(id, .Item(current))
+                        ),
+                        _ => assert(false, "only a preparation activation yields an item"),
+                    }
+                    return;
+                },
+                _ => {},
+            }
+            push(&machine, activation, .ForBody(current));
+            match body->statements[current.statement].kind {
+                .For(loop) => push(&machine, activation, .Region(loop.body, .Statement)),
+                _ => assert(false, "for continuation has a for statement"),
+            }
+        },
+        .ForBody(iteration) => {
+            if iteration.range && iteration.inclusive && iteration.next == iteration.end {
+                trim_frame(&machine, activation, iteration.count);
+            } else {
+                var next = iteration;
+                next_iteration(&next, program);
+                push(&machine, activation, .For(&&next));
+            }
+        },
+        .Expanded(region_id, statement, index) => {
+            let body = addressof(source.regions[region_id.index]);
+            step(source, body->statements[statement].span, &machine.state)?;
+            expanded_item(
+                &machine,
+                activation,
+                region_id,
+                statement,
+                index,
+                body->statements[statement]
+            );
+        },
+        .ExpandedBody(region, statement, index) => finish_item(
+            &machine,
+            activation,
+            region,
+            statement,
+            index
+        ),
+        _ => assert(false, "work belongs to an execution continuation"),
+    }
+}
+
+private const fn start_while_body(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    loop: WhileLoop
+) -> void throw Transfer {
+    step(source, loop.span, &machine.state)?;
+    push(&machine, activation, .WhileBody(loop));
+    push(&machine, activation, .Region(loop.body, .Statement));
+}
+
+// Both ordinary completion and continue finish the iteration's scope first.
+const fn step_while(&machine: Machine, activation: usize, loop: WhileLoop) {
+    push(&machine, activation, .While(loop));
+    match loop.steps {
+        .Present(id) => {
+            push(&machine, activation, .Region(id, .Statement));
+        },
+        .Absent => {},
+    }
+}

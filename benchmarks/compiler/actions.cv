@@ -1,0 +1,341 @@
+import .clang_trace using process_action;
+import .shared_receipts using { absolute, artifact_entries, compiled_source, linked_objects }
+import runner.support using { BenchmarkError, digest_bytes, read_evidence }
+import runner.workspace using new_report;
+import std::collections using { HashMap, HashSet }
+import std::fs using { FileError, canonical, filename, join, parent, read_text, status, write_text }
+import std::json using { JSONValue, JSONValueError }
+import std::utf using { ends_with, find, LineCursor, starts_with }
+
+private struct ProductionUnit {
+    target: String,
+    label: String,
+}
+
+private fn provided_sources(
+    manifest: JSONValue,
+    generated_root: str,
+    &units: HashMap<String, ProductionUnit>
+) throw FileError + JSONValueError + BenchmarkError {
+    if !manifest.has("provided_implementations")? => return;
+    let include_dirs = manifest.elements_at("include_dirs")?;
+    if include_dirs.is_empty() =>
+        throw BenchmarkError::Failed("production bindings need the original generated root");
+    let measured_root = parent(include_dirs.last().as_str()?);
+    for binding in manifest.elements_at("provided_implementations")? {
+        let path = binding.get_str("manifest")?;
+        let producer = parent(path);
+        let relative = binding.get_str("unit")?;
+        if parent(producer) != measured_root || path != join(producer, "manifest.json") =>
+            throw BenchmarkError::Failed(
+                f"production manifest is outside '{measured_root}': {path}"
+            );
+        // An archived arm can move with its receipts intact. Index the source
+        // spelling from the recorded build, but read the retained sibling.
+        let target = filename(producer);
+        let evidence = join(generated_root, target);
+        let owner = read_evidence(join(evidence, "manifest.json"))?;
+        let source = join(evidence, relative);
+        if canonical(source)? != source
+            || !starts_with(source, f"{evidence}/")
+            || !ends_with(relative, ".cpp")
+            || owner.get_str("reuse_digest")? != binding.get_str("digest")? =>
+            throw BenchmarkError::Failed(f"stale production binding in '{path}': {relative}");
+        var declared = false;
+        for unit in owner.elements_at("owned_implementations")? {
+            if unit.get_str("unit")? == relative
+                && unit.get_str("source")? == binding.get_str("source")?
+                && unit.get_str("abi")? == binding.get_str("abi")?
+            {
+                declared = true;
+                break;
+            }
+        }
+        if !declared =>
+            throw BenchmarkError::Failed(f"unowned production unit in '{path}': {relative}");
+        let measured_source = join(producer, relative);
+        let label = f"{target}/{relative}";
+        units.insert(
+            &&measured_source,
+            {
+                target: target,
+                label: label
+            }
+        );
+    }
+}
+
+private fn native_actions(
+    manifest_path: str,
+    stats: str
+) -> JSONValue throw FileError + JSONValueError + BenchmarkError {
+    let manifest = read_evidence(manifest_path)?;
+    var sources = HashMap<String, u64>::new();
+    for unit in manifest.elements_at("native_units")? {
+        let path = unit.get_str("path")?;
+        if starts_with(path, "/")
+            && ends_with(path, ".cpp")
+            && unit.has("source")?
+            && path == unit.get_str("source")?
+        {
+            let source: String = path;
+            sources.insert(&&source, 0u64);
+        }
+    }
+    var generated = HashMap<String, u64>::new();
+    var generated_outputs = HashMap<String, String>::new();
+
+    // Resolve object paths from the recipes which produced each arm. Clang
+    // writes a compact process-statistics row even when long cc1 argv logs interleave.
+    let product = parent(manifest_path);
+    let name = filename(product);
+    let state = join(parent(parent(product)), "state");
+    let archive = join(state, f"{name}/archive.state");
+    let runner = join(state, f"{name}.test/link.state");
+    let workspace = if manifest.has("workspace")? { manifest.get("workspace")?.get_string(
+            "root"
+        )? } else { String {} };
+    let archive_receipt = if status(archive)? == .File { read_text(archive)? } else { String {} };
+    let runner_receipt = if status(runner)? == .File { read_text(runner)? } else { String {} };
+    let links_recorded = !workspace.is_empty()
+        && !archive_receipt.is_empty()
+        && !runner_receipt.is_empty();
+    let archived = if links_recorded { linked_objects(
+            archive_receipt,
+            archive,
+            workspace
+        )? } else { HashSet<String>::new() };
+    let linked = if links_recorded { linked_objects(
+            runner_receipt,
+            runner,
+            workspace
+        )? } else { HashSet<String>::new() };
+    var production_objects = HashMap<String, String>::new();
+    var direct_paths = HashMap<String, Vector<String>>::new();
+    var production = HashMap<String, ProductionUnit>::new();
+    provided_sources(manifest, parent(product), &production)?;
+    let suite = f"{name}.test";
+    let runner_manifest = join(parent(product), f"{suite}/manifest.json");
+    if status(runner_manifest)? == .File =>
+        provided_sources(read_evidence(runner_manifest)?, parent(product), &production)?;
+    if !production.is_empty() && !links_recorded => throw BenchmarkError::Failed(
+        f"production bindings need archive and runner receipts in '{state}'"
+    );
+    var outputs = HashMap<String, String>::new();
+    var targets = HashSet<String>::new();
+    let ordinary = name;
+    let inline_runner = suite;
+    targets.insert(&&ordinary);
+    targets.insert(&&inline_runner);
+    var producers = HashSet<String>::new();
+    for unit in production.entries() {
+        let owner = unit.value.target;
+        let target = owner;
+        producers.insert(&&owner);
+        targets.insert(&&target);
+    }
+    for path in archived.values() {
+        if linked.contains(path) => targets.insert(filename(parent(path)));
+    }
+    for target in targets.values() {
+        let marker = f"/generated/{target}/";
+        let producer_receipt = join(state, f"{target}/archive.state");
+        let owned = if producers.contains(target) {
+            linked_objects(read_text(producer_receipt)?, producer_receipt, workspace)?
+        } else { HashSet<String>::new() };
+        for receipt in artifact_entries(join(state, f"{target}/objects"))? {
+            if !ends_with(receipt, ".state") => continue;
+            let (source, output) = compiled_source(receipt)?;
+            let physical = if links_recorded { absolute(workspace, output)? } else { String {} };
+            let common = links_recorded && archived.contains(physical) && linked.contains(physical);
+            if !production.is_empty() {
+                let binding = production.find(absolute(workspace, source)?);
+                if binding != nullptr {
+                    let producer = target == binding->target && owned.contains(physical);
+                    let consumer = (target == name && archived.contains(physical))
+                        || (target == suite && linked.contains(physical));
+                    if producer || consumer {
+                        let label = binding->label;
+                        if producer {
+                            let key = label;
+                            let artifact = physical;
+                            production_objects.insert(&&key, &&artifact);
+                        }
+                        let paths = direct_paths.find_mut(label);
+                        if paths == nullptr {
+                            let key = label;
+                            let items: Vector<String> = [physical];
+                            direct_paths.insert(&&key, &&items);
+                        } else {
+                            paths->push(physical);
+                        }
+                        let key = output;
+                        let initial = label;
+                        generated.insert(&&initial, 0u64);
+                        generated_outputs.insert(&&key, &&label);
+                        continue;
+                    }
+                }
+            }
+            if target != name && target != suite && !common => continue;
+            let key = output;
+            if sources.contains(source) {
+                let name = key;
+                outputs.insert(&&name, &&source);
+                continue;
+            }
+            match find(source, marker) {
+                .Found(start) => {
+                    let relative = str::from_utf8_unchecked(
+                        source.bytes.slice(start + marker.byte_length(), source.byte_length())
+                    );
+                    let unit = f"{target}/{relative}";
+                    if common {
+                        let label = unit;
+                        production_objects.insert(&&label, &&physical);
+                    }
+                    let name = key;
+                    let initial = unit;
+                    generated.insert(&&initial, 0u64);
+                    generated_outputs.insert(&&name, &&unit);
+                },
+                .Missing => {},
+            }
+        }
+    }
+
+    var objects = 0u64;
+    var llvm_outputs = 0u64;
+    var prefixes = 0u64;
+    var preprocessing = 0u64;
+    var links = 0u64;
+    var other_native = 0u64;
+    let trace = read_text(stats)?;
+    var cursor = LineCursor::new(trace);
+    while {
+        var line: str = "";
+        match cursor.next() {
+            .Missing => break,
+            .Found(value) => { line = value; },
+        }
+        if line.is_empty() => continue;
+        let (action, output, _) = process_action(line);
+        match action {
+            .Object => {
+                objects += 1;
+                let source = outputs.find(output);
+                if source != nullptr {
+                    let count = sources.find_mut(*source);
+                    assert(count != nullptr);
+                    *count += 1;
+                }
+                let unit = generated_outputs.find(output);
+                if unit != nullptr {
+                    let count = generated.find_mut(*unit);
+                    assert(count != nullptr);
+                    *count += 1;
+                }
+            },
+            .LLVM => { llvm_outputs += 1; },
+            .Prefix => { prefixes += 1; },
+            .Preprocess => { preprocessing += 1; },
+            .Link => { links += 1; },
+            .Other => { other_native += 1; },
+        }
+    }
+    var authored = JSONValue::object();
+    var total = 0u64;
+    for entry in sources.entries() {
+        if entry.value == 0 => throw BenchmarkError::Failed(
+            f"cold trace {stats} has no object action for '{entry.key}'"
+        );
+        authored.set(entry.key, JSONValue::unsigned_integer(entry.value))?;
+        total += entry.value;
+    }
+    var generated_actions = JSONValue::object();
+    var generated_total = 0u64;
+    for entry in generated.entries() {
+        generated_actions.set(entry.key, JSONValue::unsigned_integer(entry.value))?;
+        generated_total += entry.value;
+    }
+    if total + generated_total == 0 => throw BenchmarkError::Failed(
+        f"cold trace {stats} has no object action matching the product receipts in '{state}'"
+    );
+    var result = JSONValue::object();
+    if links_recorded {
+        var direct = JSONValue::object();
+        for pair in production_objects.entries() {
+            var proof = JSONValue::object();
+            proof.set("object", JSONValue::string(pair.value))?;
+            proof.set("clang_object_actions", generated_actions.get(pair.key)?)?;
+            let paths = direct_paths.find(pair.key);
+            if paths != nullptr {
+                var objects = JSONValue::array();
+                for path in *paths {
+                    objects.push(JSONValue::string(path))?;
+                }
+                proof.set("object_paths", &&objects)?;
+            }
+            direct.set(pair.key, &&proof)?;
+        }
+        result.set("direct_production_objects", &&direct)?;
+    }
+    result.set("generated_sources", &&generated_actions)?;
+    result.set("generated_objects", JSONValue::unsigned_integer(generated_total))?;
+    result.set("other_objects", JSONValue::unsigned_integer(objects - total - generated_total))?;
+    result.set("manifest", JSONValue::string(manifest_path))?;
+    result.set("process_stats", JSONValue::string(stats))?;
+    result.set("trace_digest", JSONValue::string(digest_bytes(trace.bytes)))?;
+    result.set("objects", JSONValue::unsigned_integer(objects))?;
+    result.set("llvm_ir_outputs", JSONValue::unsigned_integer(llvm_outputs))?;
+    result.set("precompiled_headers", JSONValue::unsigned_integer(prefixes))?;
+    result.set("preprocessing", JSONValue::unsigned_integer(preprocessing))?;
+    result.set("links", JSONValue::unsigned_integer(links))?;
+    result.set("other_native", JSONValue::unsigned_integer(other_native))?;
+    result.set("authored_objects", JSONValue::unsigned_integer(total))?;
+    result.set("authored_sources", &&authored)?;
+    return result;
+}
+
+fn compare_actions(
+    project: str,
+    before: str,
+    before_stats: str,
+    after: str,
+    after_stats: str
+) throw FileError + BenchmarkError {
+    let output = join(new_report(project, "native-actions")?, "comparison.json");
+    try {
+        let old = native_actions(canonical(before)?, canonical(before_stats)?)?;
+        let new = native_actions(canonical(after)?, canonical(after_stats)?)?;
+        println("Clang objects", old.get_u64("objects")?, "->", new.get_u64("objects")?);
+        println(
+            "Clang LLVM IR outputs",
+            old.get_u64("llvm_ir_outputs")?,
+            "->",
+            new.get_u64("llvm_ir_outputs")?
+        );
+        println(
+            "Authored objects",
+            old.get_u64("authored_objects")?,
+            "->",
+            new.get_u64("authored_objects")?
+        );
+        if old.has("direct_production_objects")? && new.has("direct_production_objects")? {
+            let current = new.get("direct_production_objects")?;
+            for (unit, previous) in old.members_at("direct_production_objects")? {
+                if !current.has(unit)? => continue;
+                let first = previous.get_u64("clang_object_actions")?;
+                let last = current.get(unit)?.get_u64("clang_object_actions")?;
+                println(f"Production {unit}: {first} -> {last} Clang object actions");
+            }
+        }
+        var result = JSONValue::object();
+        result.set("baseline", &&old)?;
+        result.set("candidate", &&new)?;
+        write_text(output, result.to_json()?)?;
+    } catch {
+        JSONValueError(error) => throw BenchmarkError::Evidence(output, error),
+    }
+    println("Results:", output);
+}

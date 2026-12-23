@@ -1,0 +1,273 @@
+import std::ascii using { is_digit, is_hex_digit, is_whitespace }
+import std::simd.bytes using find_byte;
+
+// Repository-independent .gitignore rules from the scan root and its descendants.
+// Global Git excludes and rules above an explicitly supplied root are not read.
+struct Rule {
+    directory: String,
+    pattern: String,
+    basename: bool,
+    directory_only: bool,
+    include: bool,
+}
+
+const fn rules(source: str, directory: str) -> Vector<Rule> {
+    var result: Vector<Rule> = [];
+    let bytes = source.bytes;
+    var start = if bytes.length() >= 3
+        && bytes[0] == 0xef
+        && bytes[1] == 0xbb
+        && bytes[2] == 0xbf
+    { 3usize } else { 0usize };
+    while start < bytes.length() {
+        var end = start + find_byte(bytes.slice(start, bytes.length()), 0x0a);
+        let next = end + 1;
+        if end > start && bytes[end - 1] == 0x0d {
+            end -= 1;
+        }
+        while end > start && bytes[end - 1] == 0x20 {
+            var escaped = end - 1;
+            while escaped > start && bytes[escaped - 1] == 0x5c {
+                escaped -= 1;
+            }
+            if (end - 1 - escaped) % 2 != 0 => break;
+            end -= 1;
+        }
+
+        if end > start && bytes[start] != 0x23 {
+            let include = bytes[start] == 0x21;
+            if include {
+                start += 1;
+            }
+            var anchored = false;
+            if start < end && bytes[start] == 0x2f {
+                anchored = true;
+                start += 1;
+            }
+            let directory_only = end > start && bytes[end - 1] == 0x2f;
+            if directory_only {
+                end -= 1;
+            }
+            if end > start {
+                let basename = !anchored && find_byte(bytes.slice(start, end), 0x2f) == end - start;
+                result.push({
+                    directory: directory,
+                    pattern: String::from_utf8_unchecked(bytes.slice(start, end)),
+                    basename: basename,
+                    directory_only: directory_only,
+                    include: include,
+                });
+            }
+        }
+        start = next;
+    }
+    return result;
+}
+
+private const fn named_class(name: str, byte: u8) -> (bool, bool) {
+    let lower = byte >= 0x61 && byte <= 0x7a;
+    let upper = byte >= 0x41 && byte <= 0x5a;
+    let digit = is_digit(byte);
+    return match name {
+        "alnum" => (true, lower || upper || digit),
+        "alpha" => (true, lower || upper),
+        "blank" => (true, byte == 0x20 || byte == 0x09),
+        "cntrl" => (true, byte < 0x20 || byte == 0x7f),
+        "digit" => (true, digit),
+        "graph" => (true, byte > 0x20 && byte < 0x7f),
+        "lower" => (true, lower),
+        "print" => (true, byte >= 0x20 && byte < 0x7f),
+        "punct" => (true, byte > 0x20 && byte < 0x7f && !lower && !upper && !digit),
+        "space" => (true, is_whitespace(byte)),
+        "upper" => (true, upper),
+        "xdigit" => (true, is_hex_digit(byte)),
+        _ => (false, false),
+    };
+}
+
+private const fn character_class(pattern: [u8], start: usize, byte: u8) -> (bool, usize) {
+    var index = start + 1;
+    var inverted = false;
+    if index < pattern.length() && (pattern[index] == 0x21 || pattern[index] == 0x5e) {
+        inverted = true;
+        index += 1;
+    }
+    var matched = false;
+    var first = true;
+    while index < pattern.length() {
+        if pattern[index] == 0x5d && !first => return (matched != inverted, index + 1);
+        first = false;
+        if pattern[index] == 0x5b && index + 1 < pattern.length() && pattern[index + 1] == 0x3a {
+            var end = index + 2;
+            while end + 1 < pattern.length()
+                && !(pattern[end] == 0x3a && pattern[end + 1] == 0x5d)
+            {
+                end += 1;
+            }
+            if end + 1 >= pattern.length() => return (false, 0);
+            let name = str::from_utf8_unchecked(pattern.slice(index + 2, end));
+            let (valid, member) = named_class(name, byte);
+            if !valid => return (false, 0);
+            matched = matched || member;
+            index = end + 2;
+            continue;
+        }
+        if pattern[index] == 0x5c {
+            index += 1;
+            if index == pattern.length() => return (false, 0);
+        }
+        let low = pattern[index];
+        index += 1;
+        if index + 1 < pattern.length() && pattern[index] == 0x2d && pattern[index + 1] != 0x5d {
+            index += 1;
+            if pattern[index] == 0x5c {
+                index += 1;
+                if index == pattern.length() => return (false, 0);
+            }
+            matched = matched || (byte >= low && byte <= pattern[index]);
+            index += 1;
+        } else {
+            matched = matched || byte == low;
+        }
+    }
+    return (false, 0);
+}
+
+private const fn match_at(
+    pattern: [u8],
+    value: [u8],
+    p: usize,
+    v: usize,
+    &memo: Vector<i8>
+) -> bool {
+    let key = p * (value.length() + 1) + v;
+    if memo[key] >= 0 => return memo[key] == 1;
+    let matched = match_impl(pattern, value, p, v, &memo);
+    memo[key] = if matched { 1i8 } else { 0i8 };
+    return matched;
+}
+
+private const fn match_impl(
+    pattern: [u8],
+    value: [u8],
+    p: usize,
+    v: usize,
+    &memo: Vector<i8>
+) -> bool {
+    if p == pattern.length() => return v == value.length();
+    if pattern[p] == 0x2a {
+        var next = p + 1;
+        while next < pattern.length() && pattern[next] == 0x2a {
+            next += 1;
+        }
+        let components = next - p >= 2
+            && (p == 0 || pattern[p - 1] == 0x2f)
+            && (next == pattern.length() || pattern[next] == 0x2f);
+        if components && next == pattern.length() => return true;
+        if components {
+            if match_at(pattern, value, next + 1, v, &memo) => return true;
+            for index in v..value.length() {
+                if value[index] == 0x2f && match_at(pattern, value, next + 1, index + 1, &memo) =>
+                    return true;
+            }
+            return false;
+        }
+        return match_at(pattern, value, next, v, &memo)
+            || (v < value.length()
+                && value[v] != 0x2f
+                && match_at(pattern, value, p, v + 1, &memo));
+    }
+
+    if v == value.length() => return false;
+    if pattern[p] == 0x3f =>
+        return value[v] != 0x2f && match_at(pattern, value, p + 1, v + 1, &memo);
+    if pattern[p] == 0x5b {
+        let (matched, next) = character_class(pattern, p, value[v]);
+        return value[v] != 0x2f
+            && next != 0
+            && matched
+            && match_at(pattern, value, next, v + 1, &memo);
+    }
+    var index = p;
+    if pattern[index] == 0x5c {
+        index += 1;
+        if index == pattern.length() => return false;
+    }
+    return pattern[index] == value[v] && match_at(pattern, value, index + 1, v + 1, &memo);
+}
+
+private const fn matches(pattern: str, value: str) -> bool {
+    var memo: Vector<i8> = [];
+    for _ in 0..((pattern.byte_length() + 1) * (value.byte_length() + 1)) {
+        memo.push(-1);
+    }
+    return match_at(pattern.bytes, value.bytes, 0, 0, &memo);
+}
+
+const fn ignored(selected: [Rule], path: str, directory: bool) -> bool {
+    var excluded = false;
+    for rule in selected {
+        if rule.directory_only && !directory => continue;
+        var start = rule.directory.byte_length();
+        if start < path.byte_length() && path.bytes[start] == 0x2f {
+            start += 1;
+        }
+        if rule.basename {
+            for index in start..path.byte_length() {
+                if path.bytes[index] == 0x2f {
+                    start = index + 1;
+                }
+            }
+        }
+        let relative = str::from_utf8_unchecked(path.bytes.slice(start, path.byte_length()));
+        if matches(rule.pattern, relative) {
+            excluded = !rule.include;
+        }
+    }
+    return excluded;
+}
+
+test "Formatter: ignore wildcards distinguish path components" {
+    assert(matches("*.cv", "main.cv"));
+    assert(!matches("*.cv", "src/main.cv"));
+    assert(matches("**/main.cv", "main.cv"));
+    assert(matches("**/main.cv", "src/lib/main.cv"));
+    assert(matches("a/**/b", "a/b"));
+    assert(matches("a/**/b", "a/one/two/b"));
+    assert(!matches("a/**/b", "a/one/twob"));
+    assert(matches("a/**", "a/one/two"));
+    assert(!matches("a**b", "a/one/b"));
+    assert(matches("a?b", "acb"));
+    assert(!matches("a?b", "a/b"));
+}
+
+test "Formatter: ignore character classes and escapes preserve literals" {
+    assert(matches("[a-c][!0-9].cv", "bq.cv"));
+    assert(!matches("[a-c][!0-9].cv", "b4.cv"));
+    assert(matches("[[:digit:]][[:upper:]].cv", "4Q.cv"));
+    assert(matches("[]-].cv", "].cv"));
+    assert(matches("[]-].cv", "-.cv"));
+    assert(matches("file\\*.cv", "file*.cv"));
+    assert(!matches("file\\*.cv", "file1.cv"));
+    assert(!matches("[abc", "a"));
+    assert(!matches("[[:bogus:]a]", "a"));
+}
+
+test "Formatter: ignore rules honor anchors negation and escaped whitespace" {
+    let selected = rules(
+        "#comment\n/build/\n*.cv\n!keep.cv\n\\#literal\n\\!literal\ntrailing   \nspace\\ \r\n",
+        "/root"
+    );
+    assert(ignored(selected, "/root/build", true));
+    assert(!ignored(selected, "/root/src/build", true));
+    assert(ignored(selected, "/root/src/file.cv", false));
+    assert(!ignored(selected, "/root/src/keep.cv", false));
+    assert(ignored(selected, "/root/#literal", false));
+    assert(ignored(selected, "/root/!literal", false));
+    assert(ignored(selected, "/root/trailing", false));
+    assert(ignored(selected, "/root/space ", false));
+    assert(!ignored(rules("cache/\n", "/root"), "/root/cache", false));
+    assert(ignored(rules("源码/[[:digit:]].cv", "/项目"), "/项目/源码/1.cv", false));
+    assert(ignored(rules("\u{feff}/build/\n", "/root"), "/root/build", true));
+}
+

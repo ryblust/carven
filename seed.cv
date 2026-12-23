@@ -1,0 +1,420 @@
+import std::ascii using is_digit;
+import std::collections using HashSet;
+import std::compiler.installation using compiler;
+import std::fs using {
+    FileError,
+    canonical,
+    copy_file_if_different,
+    create_directories,
+    create_directory_new,
+    entries,
+    files,
+    join,
+    link_status,
+    parent,
+    read_text,
+    remove,
+    rename_new,
+    signature,
+    status,
+    write_text_new
+}
+import std::json using { JSONValue, JSONParseError, JSONValueError }
+import std::meta using active_case;
+import std::process using { ProcessError, operating_system, run_with }
+import std::utf using { contains, ends_with, find, starts_with }
+
+private struct SeedError {
+    message: String
+}
+
+private const stage = "build/.seed";
+private const output = "build/seed";
+private const headers = "#include \"";
+private const site = "::carven::runtime::SourceSite{\"";
+
+// Compiler providers only. process/native.cpp already includes current.cpp and child.cpp.
+private const providers = [
+    "runtime/text/utf8_native.cpp",
+    "std/channel/native.cpp",
+    "std/fs/native.cpp",
+    "std/io/native.cpp",
+    "std/process/current.cpp",
+    "std/process/child.cpp",
+];
+
+private const fn part(text: str, start: usize, end: usize) -> str =>
+    str::from_utf8_unchecked(text.bytes.slice(start, end));
+
+private const fn require(ok: bool, message: str) throw SeedError {
+    if !ok => throw SeedError { message: message };
+}
+
+private const fn relative(path: str, root: str) -> str throw SeedError {
+    require(starts_with(path, root), f"outside snapshot: {path}")?;
+    return part(path, root.byte_length(), path.byte_length());
+}
+
+private const fn invoke(
+    program: str,
+    args: [String],
+    directory: str,
+    stdout: str
+) throw ProcessError + SeedError {
+    let code = run_with(
+        program,
+        args,
+        {
+            directory: directory,
+            stdout: stdout,
+            ...
+        }
+    )?;
+    require(code == 0, f"{program} exited with status {code}")?;
+}
+
+private const fn copy(path: str, target: str) throw FileError {
+    create_directories(parent(target))?;
+    copy_file_if_different(path, target)?;
+}
+
+private const fn discard(path: str) throw FileError {
+    if link_status(path)? == .Directory {
+        for entry in entries(path)? {
+            discard(entry)?;
+        }
+    }
+    remove(path)?;
+}
+
+private const fn tree(path: str) -> Vector<String> throw FileError =>
+    files({
+        root: path,
+        recursive: true,
+        ...
+    })?;
+
+private const fn sources() -> Vector<String> throw FileError {
+    var result: Vector<String> = ["build.cv"];
+    for dir in ["src", "crafts/carven"] {
+        for path in tree(dir)? {
+            if ends_with(path, ".cv") || ends_with(path, ".cpp") || ends_with(path, ".hpp") =>
+                result.push(path);
+        }
+    }
+    return result;
+}
+
+private const fn revisions(paths: [String]) -> String throw FileError {
+    var stamps = String {};
+    for path in paths {
+        let stamp = signature(path)?;
+        stamps.append_format(f"{path.byte_length()}:{path}{stamp.byte_length()}:{stamp}");
+    }
+    return stamps;
+}
+
+// Discovery uses the original build script. Compilation uses a private copy of its SDK.
+private const fn roots(
+    program: str,
+    checkout: str
+) -> Vector<String> throw FileError + ProcessError + SeedError {
+    let path = join(stage, "project.json");
+    invoke(program, ["query", "--release", "build.cv"], checkout, path)?;
+    try {
+        let response = JSONValue::parse(read_text(path)?)?;
+        let plan = response.get("project")?;
+        require(plan.get_str("root")? == checkout, "unexpected project root")?;
+        for target in plan.elements_at("targets")? {
+            if target.get_str("name")? != "carven" || target.get_str("role")? != "product" =>
+                continue;
+            require(target.get_str("kind")? == "executable", "expected the compiler executable")?;
+            for key in ["dependencies", "headers", "native_include_dirs", "system_libraries"] {
+                require(target.elements_at(key)?.is_empty(), f"review new compiler {key}")?;
+            }
+            var paths: Vector<String> = [];
+            for source in target.elements_at("sources")? {
+                let name = relative(source.as_str()?, f"{checkout}/")?;
+                require(starts_with(name, "src/"), f"unexpected compiler root: {name}")?;
+                paths.push(name);
+            }
+            return paths;
+        }
+        throw SeedError { message: "missing carven target" };
+    } catch {
+        JSONParseError(error) => throw SeedError {
+            message: f"Loading compiler roots from {path}: {active_case(error.kind).name} at byte {error.offset}"
+        },
+        JSONValueError(error) => throw SeedError {
+            message: f"Loading compiler roots from {path}: {active_case(error).name}"
+        },
+    }
+}
+
+// Only recognized absolute include operands and compiler source coordinates can move.
+private const fn source_position(text: str, sources: HashSet<String>) -> bool {
+    let end = text.byte_length();
+    var i = 0usize;
+    match find(text, "\"") {
+        .Found(index) => { i = index; },
+        .Missing => return false,
+    }
+    if !sources.contains(part(text, 0, i)) => return false;
+    i += 1;
+    for _ in 0..2 {
+        if !starts_with(part(text, i, end), ", ") => return false;
+        i += 2;
+        if i == end || text.bytes[i] == 0x30 || !is_digit(text.bytes[i]) => return false;
+        while i < end && is_digit(text.bytes[i]) {
+            i += 1;
+        }
+    }
+    return i < end && text.bytes[i] == 0x7d;
+}
+
+private const fn relocate(
+    text: str,
+    root: str,
+    package: str,
+    sources: HashSet<String>
+) -> String throw SeedError + FileError {
+    var result = String {};
+    var start = 0usize;
+    let end = text.byte_length();
+    while start < end {
+        match find(part(text, start, end), root) {
+            .Missing => {
+                result.append(part(text, start, end));
+                break;
+            },
+            .Found(offset) => {
+                let position = start + offset;
+                let before = part(text, start, position);
+                result.append(before);
+                start = position + root.byte_length();
+                if ends_with(before, headers) {
+                    let size = match find(part(text, start, end), "\"") {
+                        .Found(n) => n,
+                        .Missing => throw SeedError { message: "open include" },
+                    };
+                    let original = canonical(part(text, position, start + size))?;
+                    let name = relative(original, root)?;
+                    require(status(join(package, name))? == .File, f"missing header: {name}")?;
+                    result.append(name);
+                    start += size;
+                } else {
+                    // Checked index calls infer SourceSite from the final argument.
+                    require(
+                        (ends_with(before, site) || ends_with(before, ", {\""))
+                        && source_position(part(text, start, end), sources),
+                        "unexpected checkout path in generated C++"
+                    )?;
+                }
+            },
+        }
+    }
+    return result;
+}
+
+private const fn publish(path: str, contents: str) throw FileError + SeedError {
+    create_directories(parent(path))?;
+    require(write_text_new(path, contents)?, f"duplicate output: {path}")?;
+}
+
+private const fn collect(
+    snapshot: str,
+    package: str,
+    expected: [String]
+) throw FileError + SeedError {
+    let input = join(snapshot, "generated");
+    let root = f"{snapshot}/";
+    let manifest_path = join(input, "manifest.json");
+    try {
+        let manifest = JSONValue::parse(read_text(manifest_path)?)?;
+        let actual = manifest.elements_at("roots")?;
+        require(actual.length() == expected.length(), "compiler roots changed")?;
+        for i in 0..expected.length() {
+            require(relative(actual[i].as_str()?, root)? == expected[i], "compiler root mismatch")?;
+        }
+        var sources = HashSet<String>::new();
+        for file in manifest.elements_at("inputs")? {
+            let path = file.get_str("path")?;
+            let name = relative(path, root)?;
+            if ends_with(name, ".cv") {
+                let path: String = name;
+                sources.insert(&&path);
+            }
+        }
+        // build.rsp preserves the compiler's header search order.
+        let dirs = manifest.elements_at("include_dirs")?;
+        let expected_dirs = [join(snapshot, "crafts"), snapshot, input];
+        require(dirs.length() == expected_dirs.length(), "unexpected include directories")?;
+        for i in 0..dirs.length() {
+            require(dirs[i].as_str()? == expected_dirs[i], "include search order changed")?;
+        }
+        let artifacts = manifest.elements_at("artifacts")?;
+        require(artifacts.length() == tree(input)?.length(), "incomplete artifact manifest")?;
+        for artifact in artifacts {
+            if artifact.get_str("role")? == "manifest" => continue;
+            let path = artifact.get_str("path")?;
+            require(!starts_with(path, "/") && !contains(path, ".."), f"bad artifact: {path}")?;
+            let contents = read_text(join(input, path))?;
+            let moved = relocate(contents, root, package, sources)?;
+            require(
+                !contains(moved, "#include \"/") && !contains(moved, f"{site}/"),
+                f"unmapped absolute path: {path}"
+            )?;
+            publish(join(package, join("generated", path)), moved)?;
+        }
+        var units: Vector<String> = [];
+        for unit in manifest.elements_at("native_units")? {
+            let path = unit.get_str("path")?;
+            if starts_with(path, "/") {
+                units.push(relative(path, root)?);
+            } else {
+                units.push(join("generated", path));
+            }
+        }
+        for path in providers {
+            units.push(join("crafts/carven", path));
+        }
+        var unique = HashSet<String>::new();
+        var response: String = "-std=c++23\n-DNDEBUG\n-Icrafts\n-I.\n-Igenerated\n";
+        for name in units {
+            require(
+                ends_with(name, ".cpp")
+                && !contains(name, "..")
+                && !contains(name, "\"")
+                && !contains(name, "\\")
+                && !contains(name, "\n")
+                && !contains(name, "\r"),
+                f"bad unit: {name}"
+            )?;
+            require(status(join(package, name))? == .File, f"missing unit: {name}")?;
+            response.append_format(f"\"{name}\"\n");
+            let key = canonical(join(package, name))?;
+            require(unique.insert(&&key), f"duplicate unit: {name}")?;
+        }
+        publish(join(package, "build.rsp"), response)?;
+    } catch {
+        JSONParseError(error) => throw SeedError {
+            message: f"Collecting compiler artifacts from {manifest_path}: {active_case(error.kind).name} at byte {error.offset}"
+        },
+        JSONValueError(error) => throw SeedError {
+            message: f"Collecting compiler artifacts from {manifest_path}: {active_case(error).name}"
+        },
+    }
+}
+
+private const fn hashes(base: str, names: [String], dest: str) throw SeedError + ProcessError {
+    var args: Vector<String> = ["-a", "256", "--"];
+    args.append(names);
+    invoke("/usr/bin/shasum", args, base, dest)?;
+}
+
+private const fn generate() throw FileError + ProcessError + SeedError {
+    let checkout = canonical(".")?;
+    let work = canonical(stage)?;
+    let snapshot = join(work, "source");
+    let package = join(work, "package");
+    let program = compiler()?;
+    let paths = sources()?;
+    let before = revisions(paths)?;
+    let inputs = roots(program, checkout)?;
+    for path in paths {
+        let staged = join(snapshot, path);
+        copy(path, staged)?;
+        if starts_with(path, "crafts/") || ends_with(path, ".hpp") || ends_with(path, ".cpp") =>
+            copy(staged, join(package, path))?;
+    }
+    let producer = join(snapshot, "bin/carven");
+    copy(program, producer)?;
+    var args: Vector<String> = ["compile"];
+    args.append(inputs);
+    args.append(["-o", "generated"]);
+    invoke(producer, args, snapshot, "")?;
+    collect(snapshot, package, inputs)?;
+    var originals = paths;
+    originals.push("bin/carven");
+    hashes(snapshot, originals, join(package, "SOURCE.sha256"))?;
+    var members: Vector<String> = [];
+    for path in tree(package)? {
+        members.push(relative(path, f"{package}/")?);
+    }
+    hashes(package, members, join(package, "SHA256SUMS"))?;
+    require(revisions(sources()?)? == before, "compiler sources changed during export")?;
+    require(rename_new(package, output)?, f"refusing to replace {output}")?;
+}
+
+private const fn main(args) throw FileError + SeedError {
+    if args.length() == 1 && args[0] == "--help" {
+        println("Usage: carven interpret seed.cv");
+        println("Export the macOS compiler C++ source package to a new build/seed directory.");
+        return;
+    }
+    require(args.is_empty(), "usage: carven interpret seed.cv")?;
+    require(operating_system() == .MacOS, "seed export currently supports macOS")?;
+    require(status("src/carven.cv")? == .File, "run seed.cv from the repository root")?;
+    create_directories("build")?;
+    require(link_status("build")? == .Directory, "expected a local build directory")?;
+    require(link_status(output)? == .Missing, f"refusing to replace {output}")?;
+    require(create_directory_new(stage)?, f"staging directory already exists: {stage}")?;
+    let failure = try {
+        generate()?;
+        String {}
+    } catch {
+        SeedError(error) => error.message,
+        FileError(error) => error.message,
+        ProcessError(.System(code)) => f"seed process failed: system error {code}",
+    };
+    discard(stage)?;
+    require(failure.is_empty(), failure)?;
+    println("Exported", output);
+}
+
+test "Seed: accept only compiler input sites and positive line and column pairs" {
+    var sources = HashSet<String>::new();
+    sources.insert("src/a.cv");
+    let root = "/frozen/";
+    let explicit = "::carven::runtime::SourceSite{\"/frozen/src/a.cv\", 2, 17}";
+    let inferred = "checked_slice_index(a, i, {\"/frozen/src/a.cv\", 12, 3})";
+    try {
+        check(
+            relocate(
+                explicit,
+                root,
+                "",
+                sources
+            )? == "::carven::runtime::SourceSite{\"src/a.cv\", 2, 17}"
+        );
+        check(
+            relocate(
+                inferred,
+                root,
+                "",
+                sources
+            )? == "checked_slice_index(a, i, {\"src/a.cv\", 12, 3})"
+        );
+    } catch {
+        SeedError(_) => fail("rejected source position"),
+        FileError(_) => fail("unexpected file access"),
+    }
+    for bad in [
+        "user(\"/frozen/src/a.cv\", 1, 1)",
+        "unknown(a, {\"/frozen/no.cv\", 1, 1})",
+        "unknown(a, {\"/frozen/src/a.cv\", 0, 1})",
+        "unknown(a, {\"/frozen/src/a.cv\", 1, 0})",
+        "unknown(a, {\"/frozen/src/a.cv\", 3, -1})",
+        "unknown(a, {\"/frozen/src/a.cv\", 1, 4, 5})",
+        "unknown(a, {\"/frozen/src/a.cv\", 1, 3",
+        "::carven::runtime::SourceSite{\"/frozen/src/a.cv\", 1, -1}",
+    ] {
+        try {
+            let _ = relocate(bad, root, "", sources)?;
+            fail("unverified root was rewritten");
+        } catch {
+            SeedError(_) => {},
+            FileError(_) => fail("unexpected file access"),
+        }
+    }
+}

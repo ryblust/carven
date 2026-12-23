@@ -1,0 +1,495 @@
+import .commands using { VerificationError, expect, invoke, query, target }
+import tests.support.fixtures using copy_fixture;
+import tests.support.product using { ProductError, product_shape }
+import std::fs using { FileError, create_directories, join, read_text, status, write_text }
+import std::json using JSONValueError;
+import std::utf using { EmptySeparator, contains, split }
+
+private fn replace_plan(work: str, changes: str) throw FileError {
+    write_text(
+        join(work, "build.cv"),
+        f"import .plan using plan;\nimport std::build using project;\nvar selected = plan();\n{changes}\nproject(selected)?;\n"
+    )?;
+}
+
+private const fn occurrences(output: str, message: str) -> usize =>
+    try {
+        split(output, message)?.length() - 1
+    } catch {
+        EmptySeparator(_) => 0usize
+    };
+
+// Verify selection and dependency behavior through real project commands.
+fn verify_registration(
+    compiler: str,
+    directory: str
+) throw FileError + ProductError + VerificationError {
+    let work = join(directory, "project");
+    copy_fixture("build/registration", work)?;
+    let craft = join(work, "crafts/sample");
+    create_directories(craft)?;
+    write_text(join(craft, "value.cv"), read_text(join(work, "craftvalue.cv"))?)?;
+    write_text(join(craft, "build.cv"), read_text(join(work, "craftquery.cv"))?)?;
+    write_text(join(craft, "role.txt"), "test")?;
+    let original = read_text(join(work, "build.cv"))?;
+    let declared_query = join(directory, "query.json");
+    let exit_path = try {
+        let document = query(compiler, work, ["query", "--sources"], declared_query)?;
+        let declared = document.get("project")?;
+        expect(declared.get_str("profile")? == "Release", "query ignored project default profile")?;
+        let tool = target(declared, "tool")?;
+        expect(!tool.get_bool("disabled")?, "query omitted the default build target")?;
+        expect(
+            tool.get("native_settings")?.get_str("optimization")? == "Speed",
+            "target profile did not override the project profile"
+        )?;
+        expect(!tool.get("native_settings")?.get_bool("rtti")?, "explicit false was lost")?;
+        expect(
+            target(declared, "archive")?.get("native_settings")?.get_str("optimization")? == "Size",
+            "project profile settings did not reach other products"
+        )?;
+        expect(
+            target(declared, "process")?.get_str("role")? == "test",
+            "test target role was lost"
+        )?;
+        expect(
+            !target(declared, "process")?.get_bool("disabled")?,
+            "an ordinary test target became disabled"
+        )?;
+        let suite = target(declared, "suite")?;
+        expect(
+            suite.elements_at("sources")?.length() == 1,
+            "test-only roots polluted product inputs"
+        )?;
+        let second = target(declared, "second")?;
+        let sources = second.elements_at("sources")?;
+        expect(
+            sources.length() == 1 && sources[0].as_str()? == join(work, "second.cv"),
+            "query lost independently owned roots"
+        )?;
+        var extra_roots = 0usize;
+        for source in document.elements_at("sources")? {
+            if source.as_str()? == sources[0].as_str()? => extra_roots += 1;
+        }
+        expect(extra_roots == 1, "source query omitted or repeated a test-only root")?;
+        join(work, target(declared, "exit")?.get_str("output_path")?)
+    } catch {
+        JSONValueError(error) => throw product_shape(declared_query, error),
+    };
+    expect(status(join(work, "build"))? == .Missing, "query created native build outputs")?;
+
+    let overrides_query = join(directory, "overrides.json");
+    try {
+        let document = query(compiler, work, ["query", "--debug"], overrides_query)?;
+        let overridden = document.get("project")?;
+        expect(overridden.get_str("profile")? == "Debug", "query ignored the explicit profile")?;
+        let effective = target(overridden, "tool")?.get("native_settings")?;
+        expect(
+            effective.get_str("optimization")? == "None",
+            "Debug inherited Release optimization"
+        )?;
+        expect(!effective.get_bool("rtti")?, "profile selection changed target RTTI")?;
+    } catch {
+        JSONValueError(error) => throw product_shape(overrides_query, error),
+    }
+
+    replace_plan(
+        work,
+        r"""
+        selected.targets[1].profiles.release.push(.LTO(.Thin));
+        selected.targets[1].profiles.release.push(.StripSymbols(false));
+        selected.targets[1].options.settings.push(.Exceptions(true));
+        selected.targets[1].options.settings.push(.LTO(.Off));
+        selected.tests[0].profiles.debug = [.Optimize(.Size)];
+        selected.tests[0].profiles.release = [.Optimize(.Speed), .Warnings(.Off)];
+        selected.tests[0].options.settings = [.Warnings(.Default)];
+        """
+    )?;
+    let lto_query = join(directory, "lto.json");
+    try {
+        let lto = query(compiler, work, ["query"], lto_query)?.get("project")?;
+        let settings = target(lto, "tool")?.get("native_settings")?;
+        expect(settings.get_str("lto")? == "Off", "target settings lost precedence")?;
+        expect(!settings.get_bool("strip_symbols")?, "Release discarded the symbol policy")?;
+        expect(settings.get_bool("exceptions")?, "target lost its C++ exception setting")?;
+        let release_test = target(lto, "process")?.get("native_settings")?;
+        expect(release_test.get_str("optimization")? == "Speed", "test lost its Release profile")?;
+        expect(release_test.get_str("warnings")? == "Default", "test settings lost precedence")?;
+        let debug = query(compiler, work, ["query", "--debug"], overrides_query)?.get("project")?;
+        let debug_test = target(debug, "process")?.get("native_settings")?;
+        expect(debug_test.get_str("optimization")? == "Size", "test lost its Debug profile")?;
+    } catch {
+        JSONValueError(error) => throw product_shape(lto_query, error),
+    }
+
+    let request_query = join(directory, "profile-request.json");
+    try {
+        let resolved = query(compiler, work, ["interpret", "request.cv"], request_query)?;
+        expect(resolved.get_str("profile")? == "Debug", "resolve ignored the requested profile")?;
+        let settings = target(resolved, "process")?.get("native_settings")?;
+        expect(
+            settings.get_str("optimization")? == "Size",
+            "resolve ignored the request profiles"
+        )?;
+        expect(
+            !settings.get_bool("rtti")?,
+            "request settings did not override the request profile"
+        )?;
+    } catch {
+        JSONValueError(error) => throw product_shape(request_query, error),
+    }
+
+    replace_plan(work, "selected.options.settings = [.RTTI(true), .RTTI(false)];")?;
+    expect(
+        invoke(compiler, work, ["query"], join(directory, "duplicate-setting.log"))? != 0,
+        "duplicate settings in one declaration layer were accepted"
+    )?;
+    expect(
+        contains(
+            read_text(join(directory, "duplicate-setting.log.error"))?,
+            "duplicate native setting 'RTTI'"
+        ),
+        "a later target override hid the duplicate project setting"
+    )?;
+    replace_plan(
+        work,
+        r"""
+        selected.targets[1].options.settings.push(.LTO(.Full));
+        selected.targets[2].options.settings.push(.LTO(.Thin));
+        """
+    )?;
+    let conflict = join(directory, "mixed-lto.log");
+    expect(
+        invoke(compiler, work, ["query"], conflict)? != 0,
+        "the executable accepted an archive with incompatible LTO"
+    )?;
+    expect(
+        contains(read_text(f"{conflict}.error")?, "cannot mix Thin and Full LTO settings"),
+        "query failed without identifying the LTO conflict"
+    )?;
+    write_text(
+        join(work, "ordered.cpp"),
+        "static_assert(PROJECT_FLAG == 1 && LAYER == 2);\nstatic_assert(__cplusplus > 202002L);\n"
+    )?;
+    replace_plan(
+        work,
+        r"""
+        selected.options.native.compile_flags = ["-D", "PROJECT_FLAG=1", "-DLAYER=1"];
+        selected.targets[2].sources = ["ordered.cpp"];
+        selected.targets[2].options.settings = [.CppStandard(.Cpp23)];
+        selected.targets[2].options.native.compile_flags = ["-ULAYER", "-D", "LAYER=2"];
+        """
+    )?;
+    expect(
+        invoke(compiler, work, ["build", "archive"], join(directory, "ordered-flags.log"))? == 0,
+        "typed standard or ordered project and target native flags were lost"
+    )?;
+    write_text(join(work, "build.cv"), original)?;
+    expect(
+        invoke(compiler, work, ["build"], join(directory, "automatic-build.log"))? == 0,
+        "automatic build selected an invalid disabled product"
+    )?;
+    let run_output = join(directory, "run.log");
+    expect(
+        invoke(compiler, work, ["run"], run_output)? == 0,
+        "automatic run built an unrelated invalid product"
+    )?;
+    expect(
+        contains(read_text(run_output)?, "tool: passed"),
+        "automatic run did not run the unique executable"
+    )?;
+    expect(
+        status(join(work, "build/release/tools/selected-tool"))? == .File,
+        "effective profile or explicit output_path was ignored"
+    )?;
+
+    expect(status(exit_path)? == .Missing, "ordinary actions built the disabled artifact")?;
+    let output = join(directory, "default.log");
+    expect(invoke(compiler, work, ["test"], output)? == 0, "default project tests failed")?;
+    expect(status(exit_path)? == .File, "ArtifactPath did not build the disabled artifact")?;
+    let defaults = read_text(output)?;
+    expect(contains(defaults, "inline: passed"), "automatic inline suite was skipped")?;
+    expect(
+        occurrences(defaults, "second source: passed") == 2,
+        "the product import and the independent suite must both run"
+    )?;
+    expect(
+        contains(defaults, "main: passed"),
+        "test program or its execution inputs were skipped"
+    )?;
+    expect(!contains(defaults, "tool: passed"), "a disabled test program ran automatically")?;
+    expect(
+        status(join(work, "build/release/bin/native-only.test"))? == .Missing,
+        "a native source library emitted an empty runner"
+    )?;
+
+    let named = join(directory, "named.log");
+    expect(invoke(compiler, work, ["test", "process"], named)? == 0, "named test program failed")?;
+    let selected = read_text(named)?;
+    expect(contains(selected, "main: passed"), "named test did not run its main")?;
+    expect(!contains(selected, "inline: passed"), "named selection ran an unrelated suite")?;
+    let grouped = join(directory, "group.log");
+    expect(
+        invoke(compiler, work, ["test", "--group", "process"], grouped)? == 0,
+        "test group failed"
+    )?;
+    let members = read_text(grouped)?;
+    expect(
+        contains(members, "inline: passed")
+        && contains(members, "tool: passed")
+        && !contains(members, "main: passed")
+        && occurrences(members, "second source: passed") == 1,
+        "group must run its inline and disabled members, independent of the like-named target"
+    )?;
+    expect(
+        invoke(compiler, work, ["build", "process"], join(directory, "test-product.log"))? != 0,
+        "test programs must not become ordinary build targets"
+    )?;
+    let failed_run = join(directory, "run-exit.log");
+    expect(
+        invoke(compiler, work, ["run", "exit"], failed_run)? != 0
+        && contains(read_text(f"{failed_run}.error")?, "program failed with exit code 7"),
+        "CLI run did not propagate the child's nonzero exit"
+    )?;
+
+    expect(
+        invoke(
+            compiler,
+            work,
+            ["test", "tool", "--debug"],
+            join(directory, "native-only.log")
+        )? == 0,
+        "a product without inline tests failed test selection"
+    )?;
+    expect(
+        status(join(work, "build/debug/bin/tool.test"))? == .Missing,
+        "a native-only product emitted an empty runner"
+    )?;
+    let constant = join(directory, "constant.log");
+    expect(
+        invoke(compiler, work, ["test", "constant", "--debug"], constant)? == 0,
+        "a constant-only suite with an archive dependency failed"
+    )?;
+    expect(contains(read_text(constant)?, "const: passed"), "constant-only tests were skipped")?;
+    expect(
+        status(join(work, "build/debug/bin/constant.test"))? == .Missing,
+        "a constant-only suite emitted an empty runner"
+    )?;
+
+    replace_plan(
+        work,
+        "for index in 0..selected.targets.length() { selected.targets[index].disabled = true; } for index in 0..selected.tests.length() { selected.tests[index].disabled = true; }"
+    )?;
+    let empty = join(directory, "empty.log");
+    expect(invoke(compiler, work, ["test"], empty)? == 0, "empty default selection failed")?;
+    expect(
+        contains(read_text(empty)?, "inline: passed")
+        && occurrences(read_text(empty)?, "second source: passed") == 1,
+        "build disablement suppressed inline tests or a disabled test target ran automatically"
+    )?;
+    expect(invoke(compiler, work, ["build"], empty)? == 0, "an empty automatic build failed")?;
+    expect(
+        !contains(read_text(f"{empty}.error")?, "Built "),
+        "disabled products still built automatically"
+    )?;
+    expect(
+        invoke(compiler, work, ["run"], empty)? != 0,
+        "automatic run selected a disabled executable"
+    )?;
+    expect(
+        invoke(compiler, work, ["test", "suite"], empty)? == 0,
+        "product-name test selection failed"
+    )?;
+    expect(
+        contains(read_text(empty)?, "inline: passed")
+        && occurrences(read_text(empty)?, "second source: passed") == 1,
+        "an independent suite hid an imported inline test"
+    )?;
+
+    write_text(
+        join(work, "unowned.cv"),
+        r"""
+        test "a support input does not own tests" {
+            const { println("unowned compile-time effect"); }
+        }
+        """
+    )?;
+    replace_plan(work, "selected.shared_sources = [\"unowned.cv\"];")?;
+    let optional = join(directory, "optional.log");
+    expect(
+        invoke(compiler, work, ["test", "optional"], optional)? == 0,
+        "explicit test did not enable an optional program"
+    )?;
+    let optional_output = read_text(optional)?;
+    expect(contains(optional_output, "tool: passed"), "the optional test program did not execute")?;
+    expect(
+        !contains(optional_output, "unowned compile-time effect"),
+        "a mixed test program formed tests from its unowned inputs"
+    )?;
+    write_text(
+        join(work, "shared_main.cv"),
+        "fn main() { println(\"shared entry: reached\"); }\n"
+    )?;
+    replace_plan(
+        work,
+        r"""
+        selected.shared_sources = ["shared_main.cv"];
+        selected.tests[1].sources = ["craftvalue.cv"];
+        """
+    )?;
+    let shared_main = join(directory, "shared-main.log");
+    expect(
+        invoke(compiler, work, ["test", "second"], shared_main)? == 0,
+        "runner rejected a support entry"
+    )?;
+    let runner_output = read_text(shared_main)?;
+    expect(
+        contains(runner_output, "second source: passed")
+        && !contains(runner_output, "shared entry: reached"),
+        "a shared entry displaced the runner from the test target's own sources"
+    )?;
+    expect(
+        invoke(compiler, work, ["test", "optional"], shared_main)? == 0
+        && contains(read_text(shared_main)?, "shared entry: reached"),
+        "an ordinary test program did not use its shared entry"
+    )?;
+    write_text(join(work, "build.cv"), original)?;
+    let craft_output = join(directory, "craft.log");
+    expect(
+        invoke(compiler, work, ["run", "consumer"], craft_output)? == 0,
+        "Craft test declarations entered native provider decoding"
+    )?;
+    expect(contains(read_text(craft_output)?, "Craft: 42"), "Craft consumer did not run")?;
+    write_text(join(craft, "role.txt"), "package")?;
+    replace_plan(work, "selected.build_directory = \"rejected-craft\";")?;
+    expect(
+        invoke(compiler, work, ["build", "consumer"], craft_output)? != 0,
+        "an unknown Craft target role was accepted"
+    )?;
+    expect(
+        contains(read_text(f"{craft_output}.error")?, "unknown Craft target role 'package'"),
+        "unknown Craft role did not retain its diagnostic"
+    )?;
+    write_text(join(craft, "role.txt"), "test")?;
+    write_text(join(work, "build.cv"), original)?;
+    expect(
+        invoke(compiler, work, ["test", "missing"], join(directory, "unknown.log"))? != 0
+        && contains(read_text(join(directory, "unknown.log.error"))?, "unknown test 'missing'"),
+        "an unknown suite name was accepted"
+    )?;
+    write_text(join(work, "second.cv"), "fn main() {}\ntest \"ambiguous\" { check(true); }\n")?;
+    let ambiguous = join(directory, "ambiguous.log");
+    expect(
+        invoke(compiler, work, ["test", "second"], ambiguous)? != 0
+        && contains(
+            read_text(f"{ambiguous}.error")?,
+            "cannot declare a program entry alongside test blocks"
+        ),
+        "the entry inference accepted an explicit program together with test blocks"
+    )?;
+    write_text(join(work, "build.cv"), read_text(join(work, "failure.cv"))?)?;
+    let failure = join(directory, "failure.log");
+    expect(
+        invoke(compiler, work, ["test", "failure"], failure)? != 0,
+        "a failed test main did not fail the command"
+    )?;
+    expect(
+        contains(read_text(failure)?, "failure: reached"),
+        "failure test did not reach the child entry"
+    )?;
+}
+
+// Keep the edits to the import graph and native header out of the selection project.
+fn verify_coverage(compiler: str, directory: str) throw FileError + VerificationError {
+    let work = join(directory, "coverage");
+    copy_fixture("build/registration", work)?;
+    write_text(
+        join(work, "coverage.hpp"),
+        "namespace build_coverage { int selected() noexcept; }\n"
+    )?;
+    for value in [1, 2] {
+        write_text(
+            join(work, f"coverage{value}.cpp"),
+            f"namespace build_coverage {{ int selected() noexcept {{ return {value}; }} }}\n"
+        )?;
+    }
+    write_text(
+        join(work, "coverage.cv"),
+        r"""
+        import "coverage.hpp" using build_coverage as native;
+
+        test "Inline coverage uses the selected native implementation" {
+            let value = native::selected() as i32;
+            check(value == 1 || value == 2);
+            println(f"native coverage: {value}");
+        }
+        """
+    )?;
+    replace_plan(
+        work,
+        r"""
+        selected.targets = [
+            { name: "first", groups: ["paired"], sources: ["coverage.cv", "coverage1.cpp"], ... },
+            { name: "same", groups: ["paired"], sources: ["bridge.cv", "coverage1.cpp"], ... },
+            { name: "variant", sources: ["coverage.cv", "coverage2.cpp"], ... },
+        ];
+        selected.tests.clear();
+        """
+    )?;
+    let bridge = join(work, "bridge.cv");
+    write_text(bridge, "import .coverage using *;\n")?;
+    let shared = join(directory, "shared.log");
+    expect(invoke(compiler, work, ["test"], shared)? == 0, "shared inline test selection failed")?;
+    let shared_output = read_text(shared)?;
+    expect(
+        status(join(work, "build/release/bin/same.test"))? == .Missing
+        && occurrences(shared_output, "native coverage: 1") == 1
+        && contains(shared_output, "native coverage: 2"),
+        "default tests repeated identical inline coverage or skipped a native variant"
+    )?;
+    expect(
+        invoke(compiler, work, ["test", "-g", "paired"], shared)? == 0
+        && occurrences(read_text(shared)?, "native coverage: 1") == 1,
+        "grouped products repeated equivalent inline coverage"
+    )?;
+    expect(
+        invoke(compiler, work, ["test", "same"], shared)? == 0
+        && contains(read_text(shared)?, "native coverage: 1"),
+        "an explicit suite lost its shared inline coverage"
+    )?;
+    let second = join(work, "second.cv");
+    let initial = read_text(second)?;
+    write_text(bridge, "import .second using answer;\n")?;
+    write_text(second, f"{initial}test \"extra\" {{ println(\"added test\"); }}\n")?;
+    expect(
+        invoke(compiler, work, ["test", "same"], shared)? == 0
+        && contains(read_text(shared)?, "added test")
+        && !contains(read_text(shared)?, "native coverage:"),
+        "an import edit did not replace the selected inline tests"
+    )?;
+    write_text(second, initial)?;
+    expect(
+        invoke(compiler, work, ["test", "same"], shared)? == 0
+        && contains(read_text(shared)?, "second source: passed")
+        && !contains(read_text(shared)?, "added test"),
+        "a removed inline test remained selected"
+    )?;
+}
+
+fn verify_library(compiler: str, directory: str) throw FileError + VerificationError {
+    let work = join(directory, "library");
+    copy_fixture("build/registration", work)?;
+    let library = join(directory, "library.log");
+    expect(
+        invoke(compiler, work, ["interpret", "library.cv"], library)? == 0,
+        "direct library build actions failed"
+    )?;
+    let output = read_text(library)?;
+    expect(contains(output, "library actions: passed"), "direct library actions did not finish")?;
+    expect(
+        occurrences(output, "inline: passed") == 1
+        && occurrences(output, "second source: passed") == 1
+        && occurrences(output, "tool: passed") == 2,
+        "direct library actions must run the tool, both inline tests and the optional program"
+    )?;
+}

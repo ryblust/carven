@@ -1,62 +1,52 @@
-import .analyzer using { request, stop_analyzer }
-import .project using workspace;
-import .protocol using { Decoder, ProtocolError }
-import .server using { new_server, handle, next_job, complete }
-import std::async using { wait_ready, close }
+import .protocol using ProtocolError;
+import .server using { Server, WorkspaceInputError }
+import .worker using { WorkerChannels, WorkerError, WorkerPolicy, supervise }
+import tools.workspace.frame using { FrameDecoder, FrameError }
+import tools.workspace.state using WorkspaceLimits;
+import std::async using { close, wait_ready }
 import std::channel using ByteChannel;
-import std::fs using { parent, join }
-import std::io using { IOError, write_stdout_async }
-import std::json using { JSONValue, JSONValueKind, JSONError, JSONValueError }
-import std::process using { Process, ProcessError, OperatingSystem, executable, operating_system }
+import std::compiler.installation using { ToolchainLayoutError, root }
+import std::fs using { FileError, canonical, join, parent }
+import std::io using { StdinError, StdoutError, stdin, write_stdout_async }
+import std::json using { JSONValue, JSONParseError, JSONValueError }
+import std::process using { OperatingSystem, ProcessError, executable, operating_system }
 import std::utf using UTF8Error;
 
-private fn packet(kind: u8, bytes: [u8]) -> Vector<u8> {
-    var result: Vector<u8> = [kind];
-    for byte in bytes {
-        result.push(byte);
-    }
-    return result;
+private enum LSPError {
+    Input(StdinError),
+    Output(StdoutError),
+    File(FileError),
+    Process(ProcessError),
+    Resources(ToolchainLayoutError),
+    Protocol(ProtocolError),
+    Frame(FrameError),
+    JSON(JSONParseError),
+    Value(JSONValueError),
+    UTF8(UTF8Error),
+    Worker(WorkerError),
 }
 
-private async fn read_input(events: ByteChannel) throw IOError {
+private const fn packet(kind: u8, bytes: [u8]) -> Vector<u8> {
+    var output: Vector<u8> = [kind];
+    output.append(bytes);
+    return output;
+}
+
+private async fn read_input(events: ByteChannel) throw StdinError {
     while {
         match await stdin().read(65536)? {
             .End => {
-                let _ = await events.send(&&packet(2, []));
+                await events.send(packet(2, []));
                 return;
             },
             .Data(bytes) => {
-                if !await events.send(&&packet(0, bytes)) => return;
+                if !await events.send(packet(0, bytes)) => return;
             },
         }
     }
 }
 
-private async fn analyze(
-    analyzer: Process,
-    &&compiler: String,
-    jobs: ByteChannel,
-    events: ByteChannel
-) throw ProcessError + JSONValueError + JSONError + UTF8Error + ProtocolError {
-    while {
-        match await jobs.receive() {
-            .End => return,
-            .Data(bytes) => {
-                let message = JSONValue::parse_bytes(bytes)?;
-                let method = message.get("method")?;
-                let result = if method.as_str()? == "workspace" {
-                    await workspace(analyzer, &&(compiler as String), &&message)?
-                } else {
-                    await request(analyzer, &&message)?
-                };
-                let body = result.to_json()?;
-                if !await events.send(&&packet(1, body.bytes)) => return;
-            },
-        }
-    }
-}
-
-private async fn write_output(output: ByteChannel) throw IOError {
+private async fn write_output(output: ByteChannel) throw StdoutError {
     while {
         match await output.receive() {
             .End => return,
@@ -68,125 +58,203 @@ private async fn write_output(output: ByteChannel) throw IOError {
     }
 }
 
+private const fn handle_input(&server: Server, message: JSONValue) -> bool throw JSONValueError {
+    let id = if message.has("id")? { message.get("id")? } else { JSONValue::null() };
+    try {
+        return server.handle(message)?;
+    } catch {
+        WorkspaceInputError(.URI(_)) => {
+            if id.kind() != .Null => server.reject_message(id, -32602, "A file URI is required")?;
+        },
+        WorkspaceInputError(.Encoding(_)) => {
+            if id.kind() != .Null => server.reject_message(id, -32602, "Invalid UTF-8 path")?;
+        },
+        WorkspaceInputError(.Project(_)) => {
+            if id.kind() != .Null =>
+                server.reject_message(id, -32803, "Project input is unavailable")?;
+        },
+        ProtocolError(_) => {
+            if id.kind() != .Null =>
+                server.reject_message(id, -32602, "Invalid document position")?;
+        },
+        JSONValueError(_) => {
+            if id.kind() != .Null =>
+                server.reject_message(id, -32602, "Invalid request parameters")?;
+        },
+    }
+    return false;
+}
+
 private async fn session(
+    &&sdk: String,
+    limits: WorkspaceLimits,
     events: ByteChannel,
     jobs: ByteChannel,
+    diagnostics: ByteChannel,
     output: ByteChannel
-) throw IOError + JSONError + JSONValueError + UTF8Error + ProtocolError {
-    var server = new_server();
-    var decoder = Decoder::new();
-    while {
-        let first = match await events.receive() {
-            .End => throw ProtocolError::Analyzer,
-            .Data(bytes) => bytes,
-        };
-        var event = first;
-        // Drain the bounded input mailbox before choosing the next analysis job.
-        // Updates merge only inside a run of document notifications.
-        var drained: usize = 0;
+) throw LSPError {
+    try {
+        var server = Server::new(sdk, limits);
+        var decoder = FrameDecoder::new(limits.input_bytes);
         while {
-            ++drained;
-            if event[0] == 2 {
-                decoder.finish()?;
-                if !server.shutdown => throw ProtocolError::InvalidFrame;
-                return;
-            }
-            if event[0] == 1 {
-                let result = JSONValue::parse_bytes(event.slice(1, event.length()))?;
-                complete(&server, result)?;
-            } else {
-                let messages = decoder.feed(event.slice(1, event.length()))?;
-                for text in messages {
-                    var message = JSONValue::null();
-                    try {
-                        message = JSONValue::parse(text.as_str())?;
-                    } catch {
-                        JSONError(_) => {
-                            server.outbox.reject(JSONValue::null(), -32700, "Parse error")?;
+            var event = match await events.receive() {
+                .End => throw ProtocolError::Analyzer,
+                .Data(bytes) => bytes,
+            };
+            var drained = 0usize;
+            while {
+                drained += 1;
+                if event[0] == 2 {
+                    decoder.finish()?;
+                    if !server.is_shutdown() => throw ProtocolError::UnexpectedExit;
+                    return;
+                }
+                if event[0] == 1 {
+                    server.complete(JSONValue::parse_bytes(event.slice(1, event.length()))?)?;
+                } else {
+                    let messages = decoder.feed(event.slice(1, event.length()))?;
+                    for text in messages {
+                        var message = JSONValue::null();
+                        try {
+                            message = JSONValue::parse(text)?;
+                        } catch {
+                            JSONParseError(_) => {
+                                server.reject_message(JSONValue::null(), -32700, "Parse error")?;
+                                continue;
+                            },
+                        }
+                        if message.kind() != .Object {
+                            server.reject_message(JSONValue::null(), -32600, "Invalid request")?;
                             continue;
                         }
-                    }
-                    if handle(&server, &&message)? {
-                        if !server.shutdown => throw ProtocolError::InvalidFrame;
-                        for frame in server.outbox.take() {
+                        let exiting = handle_input(&server, message)?;
+                        if exiting && !server.is_shutdown() => throw ProtocolError::UnexpectedExit;
+                        for frame in server.output() {
                             let owned = frame;
                             if !await output.send(&&owned) => throw ProtocolError::Analyzer;
                         }
-                        return;
+                        if exiting => return;
                     }
                 }
+                for frame in server.output() {
+                    let owned = frame;
+                    if !await output.send(&&owned) => throw ProtocolError::Analyzer;
+                }
+                if drained == 16 => break;
+                match events.try_receive() {
+                    .Pending => break,
+                    .End => throw ProtocolError::Analyzer,
+                    .Data(bytes) => { event = bytes; },
+                }
             }
-            for frame in server.outbox.take() {
-                let owned = frame;
-                if !await output.send(&&owned) => throw ProtocolError::Analyzer;
-            }
-            if drained == 16 => break;
-            match events.try_receive() {
-                .Pending => break,
-                .End => throw ProtocolError::Analyzer,
-                .Data(bytes) => { event = bytes; },
+
+            while {
+                let dispatch = server.next_job()?;
+                match dispatch {
+                    .Idle => break,
+                    .Output => {},
+                    .Job(job) | .Diagnostic(job) => {
+                        let channel = match dispatch {
+                            .Diagnostic(_) => diagnostics,
+                            _ => jobs
+                        };
+                        let body = job.to_json()?;
+                        if !await channel.send(Vector<u8>::from_slice(body.bytes)) =>
+                            throw ProtocolError::Analyzer;
+                    },
+                }
+                for frame in server.output() {
+                    let owned = frame;
+                    if !await output.send(&&owned) => throw ProtocolError::Analyzer;
+                }
             }
         }
-        let job = next_job(&server)?;
-        if job.kind() != JSONValueKind::Null {
-            let body = job.to_json()?;
-            if !jobs.try_send(
-                &&Vector<u8>::from_slice(body.bytes)
-            ) => throw ProtocolError::Analyzer;
-        }
+    } catch {
+        ProtocolError(error) => throw .Protocol(error),
+        FrameError(error) => throw .Frame(error),
+        JSONParseError(error) => throw .JSON(error),
+        JSONValueError(error) => throw .Value(error),
+        UTF8Error(error) => throw .UTF8(error),
     }
 }
 
-async fn main(
-    args
-) throw IOError + JSONError + JSONValueError + ProcessError + UTF8Error + ProtocolError {
-    let directory = parent(executable()?.as_str());
-    let suffix = if operating_system() == OperatingSystem::Windows { ".exe" } else { "" };
-    var program = join(directory.as_str(), f"carven-analyzer{suffix}");
-    var arguments: Vector<String> = [];
-    if args.length() != 0 {
-        if args.length() < 2 || args[0] != "--analyzer" => throw ProtocolError::InvalidParams;
-        program = args[1];
-        arguments.append(args.slice(2, args.length()));
-    }
-    let analyzer = Process::spawn(program.as_str(), arguments)?;
-    var hello = JSONValue::object();
-    hello.set("method", &&JSONValue::string("hello"))?;
-    let greeting = await request(analyzer, &&hello)?;
-    let protocol = greeting.get("protocol")?;
-    if protocol.as_i64()? != 9 => throw ProtocolError::Analyzer;
-    let events = ByteChannel::new(16);
-    let jobs = ByteChannel::new(1);
-    let output = ByteChannel::new(16);
-    async let writer = write_output(output);
-    async let reader = read_input(events);
-    async let worker = analyze(
-        analyzer,
-        &&join(directory.as_str(), f"carven{suffix}"),
-        jobs,
-        events
-    );
-    async let dispatch = session(events, jobs, output);
-    let (index, _) = await wait_ready(reader, worker, dispatch, writer);
-    if index == 0 {
-        await reader?;
-        await dispatch?;
-    } else if index == 1 {
-        await worker?;
-        throw ProtocolError::Analyzer;
-    } else if index == 2 {
-        await dispatch?;
-        cancel reader;
-    } else {
+private async fn main() throw LSPError {
+    try {
+        let program_path = canonical(executable()?)?;
+        let directory = parent(program_path);
+        let suffix = if operating_system() == OperatingSystem::Windows { ".exe" } else { "" };
+        let program = canonical(join(directory, f"carven-analyzer{suffix}"))?;
+        let compiler = canonical(join(directory, f"carven{suffix}"))?;
+        let sdk = root(program_path)?;
+        let limits = WorkspaceLimits {
+            input_bytes: 16 * 1024 * 1024,
+            retained_bytes: 64 * 1024 * 1024,
+            work: 1000000,
+        };
+        let events = ByteChannel::new(16);
+        let jobs = ByteChannel::new(2);
+        let diagnostics = ByteChannel::new(2);
+        let output = ByteChannel::new(1);
+        let worker_channels = WorkerChannels {
+            jobs: jobs,
+            events: events
+        };
+        let worker_policy = WorkerPolicy {
+            timeout: 30s,
+            byte_limit: limits.input_bytes,
+        };
+        async let writer = write_output(output);
+        async let reader = read_input(events);
+        let foreground_program = program;
+        let foreground_compiler = compiler;
+        async let worker = supervise(
+            &&foreground_program,
+            &&foreground_compiler,
+            worker_channels,
+            worker_policy
+        );
+        let diagnostic_channels = WorkerChannels {
+            jobs: diagnostics,
+            events: events
+        };
+        async let diagnostic_worker = supervise(
+            &&program,
+            &&compiler,
+            diagnostic_channels,
+            worker_policy
+        );
+        async let dispatch = session(&&sdk, limits, events, jobs, diagnostics, output);
+        let (ready, _) = await wait_ready(reader, worker, dispatch, writer, diagnostic_worker);
+        if ready == 0 {
+            await reader?;
+            await dispatch?;
+        } else if ready == 1 {
+            await worker?;
+            throw ProtocolError::Analyzer;
+        } else if ready == 2 {
+            await dispatch?;
+        } else if ready == 4 {
+            await diagnostic_worker?;
+            throw ProtocolError::Analyzer;
+        } else {
+            await writer?;
+            throw ProtocolError::Analyzer;
+        }
+        await close(reader);
+        events.close();
+        jobs.close();
+        diagnostics.close();
+        output.close();
         await writer?;
-        throw ProtocolError::Analyzer;
+        await worker?;
+        await diagnostic_worker?;
+    } catch {
+        StdinError(error) => throw .Input(error),
+        StdoutError(error) => throw .Output(error),
+        FileError(error) => throw .File(error),
+        ProcessError(error) => throw .Process(error),
+        ToolchainLayoutError(error) => throw .Resources(error),
+        ProtocolError(error) => throw .Protocol(error),
+        WorkerError(error) => throw .Worker(error),
     }
-    await close(reader);
-    events.close();
-    jobs.close();
-    output.close();
-    await writer?;
-    // Drain the active analyzer transaction before its shutdown handshake.
-    await worker?;
-    await stop_analyzer(analyzer)?;
 }

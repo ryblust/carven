@@ -1,0 +1,217 @@
+import .binary using { ArchiveRange, ProductError, Reader, Writer }
+import semantic.product.reference.context using {
+    Encoder,
+    ReferenceDomain,
+    ReferenceTable,
+    ReferenceUse,
+    domain_index
+}
+
+struct EncodedFrame {
+    uses: Vector<ReferenceUse>,
+    bytes: Vector<u8>,
+}
+
+struct Frame {
+    uses: ArchiveRange,
+    payload: ArchiveRange,
+}
+
+const fn finish_frame(&encoder: Encoder) -> EncodedFrame {
+    let frame = EncodedFrame {
+        uses: encoder.uses,
+        bytes: Vector<u8>::from_slice(encoder.output.view()),
+    };
+    encoder.uses.clear();
+    encoder.output.clear();
+    return frame;
+}
+
+private const fn write_contents(&output: Writer, uses: [ReferenceUse], bytes: [u8]) {
+    output.count(uses.length());
+    for use in uses {
+        output.byte(domain_index(use.domain) as u8);
+        output.count(use.slot);
+    }
+    output.count(bytes.length());
+    output.append(bytes);
+}
+
+const fn write_frame(&output: Writer, frame: EncodedFrame) =>
+    write_contents(&output, frame.uses, frame.bytes);
+
+// Streaming consumers do not need an owned intermediate frame. The pending
+// encoder retains its buffers; only the immutable output receives the bytes.
+const fn flush_frame(&output: Writer, &encoder: Encoder) {
+    write_contents(&output, encoder.uses, encoder.output.view());
+    encoder.uses.clear();
+    encoder.output.clear();
+}
+
+private const fn read_domain(tag: u8) -> ReferenceDomain throw ProductError =>
+    match tag {
+        0 => .Declaration,
+        1 => .Callable,
+        2 => .Type,
+        3 => .Bound,
+        4 => .Failure,
+        5 => .Root,
+        6 => .Function,
+        _ => { throw ProductError { message: "invalid checked reference domain" }; },
+    };
+
+enum FrameScope {
+    Local,
+    Shared
+}
+
+// References and payload are borrowed archive ranges. Decoding a frame never
+// allocates a second graph of reference vectors.
+const fn read_frame(
+    &input: Reader,
+    base: usize,
+    const scope: FrameScope
+) -> Frame throw ProductError {
+    let uses_start = input.position();
+    let count = input.sequence()?;
+    for _ in 0..count {
+        let domain = read_domain(input.byte()?)?;
+        const if scope == .Shared {
+            match domain {
+                .Root | .Function => throw ProductError {
+                    message: "a shared record retains a consumer-local reference",
+                },
+                _ => {},
+            }
+        }
+        input.count()?;
+    }
+    let uses_end = input.position();
+    let length = input.count()?;
+    let start = input.position();
+    input.take(length)?;
+    return {
+        uses: {
+            start: base + uses_start,
+            end: base + uses_end
+        },
+        payload: {
+            start: base + start,
+            end: base + start + length
+        },
+    };
+}
+
+class ReferenceReader {
+    input: Reader,
+    remaining: usize,
+
+    const fn new(bytes: [u8], frame: Frame) -> ReferenceReader throw ProductError {
+        if frame.uses.start > frame.uses.end || frame.uses.end > bytes.length() =>
+            throw ProductError { message: "checked references are outside their archive", };
+        var input = Reader::archive(bytes.slice(frame.uses.start, frame.uses.end));
+        let count = input.sequence()?;
+        if count == 0 => input.finish()?;
+        return {
+            input: &&input,
+            remaining: count
+        };
+    }
+
+    const fn has_next(self) -> bool => self.remaining != 0;
+
+    const fn read(&self) -> ReferenceUse throw ProductError {
+        if self.remaining == 0 =>
+            throw ProductError { message: "checked reference range is exhausted" };
+        let domain = read_domain(self.input.byte()?)?;
+        let slot = self.input.count()?;
+        self.remaining -= 1;
+        if self.remaining == 0 => self.input.finish()?;
+        return {
+            domain: domain,
+            slot: slot
+        };
+    }
+}
+
+test "Products: streamed frames retain their references and payload" {
+    try {
+        var encoder = Encoder {
+            output: Writer::archive(),
+            uses: [
+                {
+                    domain: .Bound,
+                    slot: 16384
+                },
+                {
+                    domain: .Root,
+                    slot: 7
+                }
+            ],
+            references: ReferenceTable::new(),
+            modules: [],
+            declarations: [],
+            ...
+        };
+        encoder.output.text("payload 中文");
+        var output = Writer::archive();
+        flush_frame(&output, &encoder);
+        let bytes = output.finish();
+        var input = Reader::archive(bytes);
+        let frame = read_frame(&input, 0, .Local)?;
+        input.finish()?;
+        var references = ReferenceReader::new(bytes, frame)?;
+        let first = references.read()?;
+        check(first.domain == .Bound && first.slot == 16384);
+        let second = references.read()?;
+        check(second.domain == .Root && second.slot == 7);
+        check(!references.has_next());
+        var shared = Reader::archive(bytes);
+        let rejected = try {
+            read_frame(&shared, 0, .Shared)?;
+            false
+        } catch {
+            ProductError(_) => true,
+        };
+        check(rejected);
+        var payload = Reader::archive(bytes.slice(frame.payload.start, frame.payload.end));
+        check(payload.text()? == "payload 中文");
+        payload.finish()?;
+    } catch {
+        ProductError(_) => fail("streamed frame failed to round trip"),
+    }
+}
+
+test "Products: invalid frame domains and truncated payloads are rejected" {
+    for domain in [7u8, 255u8] {
+        var output = Writer::archive();
+        output.count(1);
+        output.byte(domain);
+        output.count(0);
+        output.count(0);
+        let bytes = output.finish();
+        var accepted = false;
+        try {
+            var input = Reader::archive(bytes);
+            read_frame(&input, 0, .Local)?;
+            accepted = true;
+        } catch {
+            ProductError(_) => {}
+        }
+        check(!accepted);
+    }
+    var output = Writer::archive();
+    output.count(0);
+    output.count(3);
+    output.byte(1);
+    let bytes = output.finish();
+    var accepted = false;
+    try {
+        var input = Reader::archive(bytes);
+        read_frame(&input, 0, .Local)?;
+        accepted = true;
+    } catch {
+        ProductError(_) => {}
+    }
+    check(!accepted);
+}

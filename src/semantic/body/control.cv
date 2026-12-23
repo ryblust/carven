@@ -1,0 +1,1219 @@
+import .branches using {
+    ControlType,
+    arm_region,
+    checked_definition,
+    check_inactive,
+    observed_region,
+    selected_region,
+    finish_result,
+    merge_region_result,
+    validate_covered_region,
+    validate_region_result,
+}
+import .call using source_argument;
+import .context using {
+    BodyInput,
+    Choice,
+    LocalValue,
+    BodyState,
+    FlowExit,
+    ValueFact,
+    append_value,
+    check_write_access,
+    failure_refs,
+    local_index,
+    publish_region,
+    require_resolved,
+}
+import .draft using { attempt, checkpoint, restore, rollback, scope }
+import .expr using { check_expression, construct_static_expression }
+import .name using local_name;
+import .operand using OperandView;
+import .pattern using {
+    AlternativeBindings,
+    coverage_input,
+    alternative_context,
+    check_pattern,
+    pending_pattern,
+    finish_alternative,
+    restore_bindings,
+}
+import .reference using named_signature;
+import .stmt using { check_block, check_region }
+import frontend.parsing.tree using {
+    ExprID,
+    OptionalExpr,
+    IfBranch,
+    IfForm,
+    MatchForm,
+    OptionalBranch,
+    Statement,
+    TryForm,
+}
+import semantic.constant.initialization using check_annotation;
+import semantic.flow.control.condition using { known_boolean, truth }
+import semantic.flow.control.coverage using { answer, may_match_remaining, require_coverage }
+import semantic.flow.control.reflow using { FlowHandler, target_flow }
+import semantic.program.model using {
+    ConstructionRequest,
+    CheckedIfBranch,
+    CheckedCatchAlternative,
+    CheckedCatchArm,
+    CheckedMatchArm,
+    CheckedOptionalRegion,
+    CheckedOptionalValue,
+    CheckedPatternID,
+    RegionID,
+    ControlID,
+    ControlRole,
+    CoveredArm,
+    CoverageQuery,
+    CatchID,
+    ValueID,
+}
+import semantic.program.resolution using lookup;
+import semantic.reflection.selection using { matches_category, reflected_match }
+import semantic.type.formation using prepare_reference;
+import semantic.type.forms using { FailureRef, TypeRef }
+import semantic.type.graph using RecipeWalk;
+import semantic.type.identity using require_bound;
+import semantic.type.query using {
+    TypeModel,
+    ExpectedType,
+    body_type_model,
+    builtin_type,
+    may_match_type,
+    prove_same_type,
+    shape,
+    source_cpp_operands,
+    type_model,
+}
+import semantic.type.syntax using named_type_parameter;
+import source.text using { CompileError, Span, compile_error }
+import std::collections using Lookup;
+
+struct ControlResult {
+    id: ControlID,
+    value_type: TypeRef,
+    fact: ValueFact,
+    flow: Vector<FlowExit>,
+}
+
+private struct BuiltControl {
+    id: ControlID,
+    value_type: TypeRef,
+}
+
+private const fn type_test(
+    input: BodyInput,
+    branch: IfBranch,
+    &state: BodyState
+) -> (TypeRef, TypeRef) throw CompileError + ConstructionRequest {
+    let subject = input.syntax.expressions[branch.condition.index];
+    let reason = "a static type test requires a named local, type parameter or function";
+    let name = match subject.kind {
+        .Path(path) if !path.global
+            && path.parts.length() == 1
+            && path.parts[0].arguments.is_empty() =>
+            path.parts[0].name,
+        _ => throw compile_error(subject.span, reason),
+    };
+    let local = local_index(state, name);
+    let actual = if local < state.locals.length() {
+        match state.output.bindings[state.locals[local].id].origin {
+            .Parameter(_) | .Constant | .Local(_) => state.locals[local].value_type,
+            _ => throw compile_error(subject.span, reason),
+        }
+    } else {
+        if local_name(input, state, name) => throw compile_error(subject.span, reason);
+        let parameter = match input.environment {
+            .Callable(id) => named_type_parameter(
+                input.catalog,
+                input.catalog.callables[id.index].definition,
+                name
+            ),
+            .Instance(id) => {
+                let callable = input.catalog.functions[id.index].callable;
+                named_type_parameter(
+                    input.catalog,
+                    input.catalog.callables[callable.index].definition,
+                    name
+                )
+            },
+            _ => .Missing,
+        };
+        match parameter {
+            .Found(slot) => {
+                let type = require_bound(input.catalog.type_forms, .Parameter(slot))?;
+                prepare_reference(input, type, .Found(subject.span), &state)?
+            },
+            .Missing => {
+                let id = lookup(input.catalog, input.module, name, subject.span)?;
+                if id.index == input.catalog.declarations.length() =>
+                    throw compile_error(subject.span, reason);
+                match input.catalog.declarations[id.index].kind {
+                    .Function(target) => named_signature(
+                        input,
+                        target,
+                        .Infer,
+                        subject.span,
+                        state
+                    )?.1,
+                    _ => throw compile_error(subject.span, reason),
+                }
+            },
+        }
+    };
+    let tested = match check_annotation(input, branch.tested_type, &state)? {
+        .Type(type) => type,
+        .Infer => {
+            assert(false, "a static type test has a type operand");
+        },
+    };
+    return (actual, tested);
+}
+
+// A member query can follow its source branch with the current abstract
+// parameter types. Only the checker may resolve a declaration in that branch.
+private const fn observed_type_branch(form: IfForm, first: usize, state: BodyState) -> usize {
+    match state.query {
+        .Requested(.Member(target), _) => {
+            for index in first..form.branches.length() {
+                let span = form.branches[index].body.span;
+                if span.start <= target.start && target.end <= span.end => return index;
+            }
+            match form.otherwise {
+                .Value(body) if body.span.start <= target.start && target.end <= body.span.end =>
+                    return form.branches.length(),
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return form.branches.length() + 1;
+}
+
+private const fn check_type_if(
+    input: BodyInput,
+    form: IfForm,
+    &state: BodyState,
+    expected: ExpectedType,
+    role: ControlRole,
+    allow_pointer_narrowing: bool,
+    local: bool
+) -> BuiltControl throw CompileError + ConstructionRequest {
+    if role == .Value {
+        match form.otherwise {
+            .None => throw compile_error(form.span, "a value if requires an else branch"),
+            .Value(_) => {},
+        }
+    }
+    let model = body_type_model(input);
+    let count = form.branches.length();
+    var chosen = count;
+    let before = scope(state);
+    for index in 0..count {
+        let branch = form.branches[index];
+        let (subject, tested) = type_test(input, branch, &state)?;
+        var dependencies = RecipeWalk::new();
+        dependencies.add_type(model.forms, subject);
+        dependencies.add_type(model.forms, tested);
+        let start = state.conditional.length();
+        if dependencies.has_parameters() {
+            dependencies.parameters(model.forms, &state.conditional);
+            if chosen == count && may_match_type(model, subject, tested) =>
+                chosen = observed_type_branch(form, index, state);
+        } else if chosen == count {
+            match prove_same_type(model, subject, tested) {
+                .Yes => { chosen = index; },
+                .No => {},
+                .Pending => throw compile_error(
+                    form.span,
+                    "a static type test requires known type identities"
+                ),
+            }
+        }
+        if index != chosen {
+            let saved = state.refined.length();
+            match (subject, tested) {
+                (.Bound(id), .Concrete(_)) => {
+                    match model.forms.nodes[id.index].kind {
+                        .Parameter(_) => state.refined.push((id.index, tested)),
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+            check_inactive(input, branch.body, &state, expected, role, allow_pointer_narrowing)?;
+            state.refined.truncate(saved);
+        }
+        // A rejected test can affect later operations but cannot grant evidence.
+        for slot in start..state.conditional.length() {
+            state.conditional[slot].1 = false;
+        }
+    }
+    match form.otherwise {
+        .Value(body) if chosen != count =>
+            check_inactive(input, body, &state, expected, role, allow_pointer_narrowing)?,
+        _ => {},
+    }
+    restore(&state, before);
+    let selected_body = if chosen < count { OptionalBranch::Value(
+            form.branches[chosen].body
+        ) } else { form.otherwise };
+    return check_type_selection(
+        input,
+        selected_body,
+        chosen > count,
+        &state,
+        expected,
+        role,
+        allow_pointer_narrowing,
+        form.span,
+        [],
+        local
+    )?;
+}
+
+private const fn check_type_selection(
+    input: BodyInput,
+    selected_body: OptionalBranch,
+    deferred: bool,
+    &state: BodyState,
+    expected: ExpectedType,
+    role: ControlRole,
+    allow_pointer_narrowing: bool,
+    span: Span,
+    &&covered_arms: Vector<CoveredArm>,
+    local: bool
+) -> BuiltControl throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    var value_type = builtin_type(model, .Void);
+    var region = RegionID {};
+    if deferred {
+        match state.function_result {
+            .Inferred(_) => throw compile_error(
+                span,
+                "a generic static type branch requires an explicit function result"
+            ),
+            .Declared | .Instance => {},
+        }
+        state.deferred_type_branch = true;
+        if role == .Value {
+            match expected {
+                .Type(type) => { value_type = type; },
+                .Infer if !local => throw compile_error(
+                    span,
+                    "a generic static type branch requires a result type"
+                ),
+                .Infer => {},
+            }
+        }
+    }
+    match selected_body {
+        .Value(source) if !deferred => {
+            let result = selected_region(
+                input,
+                source,
+                &state,
+                expected,
+                role,
+                allow_pointer_narrowing
+            )?;
+            region = result.0;
+            value_type = result.1;
+        },
+        _ => {region = publish_region(
+                &state,
+                {
+                    exits: {
+                        normal: true,
+                        ...
+                    },
+                    ...
+                }
+            );},
+    }
+    let id = ControlID { index: state.output.controls.length() };
+    state.output.controls.push({
+        role: role,
+        kind: .Region(region),
+        awaits_type: deferred,
+        span: span,
+        covered_arms: &&covered_arms,
+        ...
+    });
+    return {
+        id: id,
+        value_type: value_type
+    };
+}
+
+const fn check_condition(
+    input: BodyInput,
+    source: OptionalExpr,
+    &state: BodyState,
+    prepare: bool,
+    span: Span
+) -> CheckedOptionalValue throw CompileError + ConstructionRequest {
+    var id = ExprID {};
+    match source {
+        .None => return .Absent,
+        .Value(value) => { id = value; },
+    }
+    let expected = ExpectedType::Type(builtin_type(body_type_model(input), .Bool));
+    let condition = if prepare {
+        attempt(input, id, &state, expected, construct_static_expression)?
+    } else {
+        attempt(input, id, &state, expected, check_expression)?
+    };
+    return match condition {
+        .Found(value) => {
+            require_resolved(&state, value, span);
+            .Present(value)
+        },
+        .Missing(_) => {
+            state.demand = .Incomplete;
+            .Absent
+        },
+    };
+}
+
+const fn defer_conversion(
+    input: BodyInput,
+    state: BodyState,
+    actual: TypeRef,
+    target: TypeRef
+) -> bool {
+    if state.selectors.is_empty() => return false;
+    // With no contextual result, a restored arm must still supply its type.
+    // Only its selected continuation can validate the concrete conversion.
+    if state.demand != .None && checked_definition(input) => return true;
+    let model = body_type_model(input);
+    var required = RecipeWalk::new();
+    required.add_type(model.forms, actual);
+    required.add_type(model.forms, target);
+    return required.has_parameters() && selector_uses(input, state, required);
+}
+
+const fn selected_type(input: BodyInput, state: BodyState, type: TypeRef) -> bool {
+    let model = body_type_model(input);
+    if !state.conditional.is_empty()
+        && RecipeWalk::depends_on(model.forms, type, state.conditional) =>
+        return true;
+    if state.selectors.is_empty() => return false;
+    var required = RecipeWalk::new();
+    required.add_type(model.forms, type);
+    return selector_uses(input, state, required);
+}
+
+// A selector can depend on a type even when its result is just a boolean.
+// Follow checked operands, including a local constant's original freeze.
+private const fn selector_uses(input: BodyInput, state: BodyState, required: RecipeWalk) -> bool =>
+    expression_dependencies(input, state, state.selectors).shares_parameter(
+        input.catalog.type_forms,
+        required
+    );
+
+const fn expression_dependencies(
+    input: BodyInput,
+    state: BodyState,
+    roots: [ValueID]
+) -> RecipeWalk {
+    let model = body_type_model(input);
+    var dependencies = RecipeWalk::new();
+    var pending = Vector<ValueID>::from_slice(roots);
+    var visited: Vector<usize> = [];
+    while !pending.is_empty() {
+        let id = pending.pop();
+        if visited.contains(id.index) => continue;
+        visited.push(id.index);
+        let expr = addressof(state.output.expressions[id.index]);
+        dependencies.add_type(model.forms, expr->value_type);
+        match expr->kind {
+            .Call(.Source(callee), _) | .FunctionValue(.Source(callee)) => {
+                let key = input.catalog.callable_applications[callee.index];
+                match key.owner {
+                    .Type(owner) => dependencies.add_type(model.forms, owner),
+                    _ => {},
+                }
+                for argument in key.arguments {
+                    match argument {
+                        .Type(type) => dependencies.add_type(model.forms, type),
+                        .Failures(set) => dependencies.add_failures(model.forms, [set]),
+                    }
+                }
+            },
+            .Metadata(.Type(query)) => dependencies.add_type(model.forms, query.subject),
+            .Binary(op, lhs, rhs) if op == .And || op == .Or => {
+                if known_boolean(state.output.expressions, lhs, input.values) != truth(op == .Or) =>
+                    pending.push(rhs);
+            },
+            _ => {},
+        }
+        let operands = OperandView<TypeRef>::of(
+            expr->kind,
+            source_cpp_operands(expr->kind, model, expr->value_type),
+            input.catalog.callables,
+            input.catalog.functions,
+            .Read
+        );
+        for i in 0..operands.length() {
+            pending.push(operands.at(i).value);
+        }
+    }
+    return dependencies;
+}
+
+private const fn check_if(
+    input: BodyInput,
+    form: IfForm,
+    &state: BodyState,
+    expected: ExpectedType,
+    role: ControlRole,
+    allow_pointer_narrowing: bool,
+    &choice: Choice
+) -> BuiltControl throw CompileError + ConstructionRequest {
+    if form.stage == .Static => defer_result(input, &state);
+    match form.branches[0].tested_type {
+        .Explicit(_) => return check_type_if(
+            input,
+            form,
+            &state,
+            expected,
+            role,
+            allow_pointer_narrowing,
+            choice.local
+        )?,
+        .Inferred => {},
+    }
+    let needs_preparation = form.stage == .Static;
+    let model = type_model(input.catalog, input.values);
+    var branches: Vector<CheckedIfBranch> = [];
+    var otherwise = CheckedOptionalRegion::Absent;
+    var selected = ControlType {
+        context: expected,
+        allow_pointer_narrowing: allow_pointer_narrowing,
+        incomplete: false,
+        merged: if role == .Value { .Infer } else { .Type(builtin_type(model, .Void)) }
+    };
+
+    let outer = scope(state);
+    for source in form.branches {
+        let condition = check_condition(
+            input,
+            .Value(source.condition),
+            &state,
+            needs_preparation,
+            form.span
+        )?;
+        if needs_preparation { match condition {
+                .Present(value) => state.selectors.push(value),
+                _ => {},
+            }}
+        let region = arm_region(
+            input,
+            source.body,
+            &state,
+            role,
+            &selected,
+            &choice,
+            state.locals.length(),
+            needs_preparation
+        )?;
+        match condition {
+            .Present(value) => branches.push({
+                condition: value,
+                body: region
+            }),
+            .Absent => {},
+        }
+    }
+
+    match form.otherwise {
+        .None => {
+            if role == .Value =>
+                throw compile_error(form.span, "a value if requires an else branch");
+        },
+        .Value(source) => {
+            otherwise = .Present(
+                arm_region(
+                    input,
+                    source,
+                    &state,
+                    role,
+                    &selected,
+                    &choice,
+                    state.locals.length(),
+                    needs_preparation
+                )?
+            );
+        },
+    }
+
+    restore(&state, outer);
+    if branches.length() != form.branches.length() => selected.incomplete = true;
+    let value_type = finish_result(input, selected, form.span)?;
+    if role == .Value && !choice.separate {
+        for index in 0..branches.length() {
+            validate_region_result(
+                input,
+                state,
+                branches[index].body,
+                value_type,
+                form.branches[index].body.span
+            )?;
+        }
+        match otherwise {
+            .Absent => {},
+            .Present(region) => match form.otherwise {
+                .None => assert(false, "a checked else region has a source branch"),
+                .Value(source) => validate_region_result(
+                    input,
+                    state,
+                    region,
+                    value_type,
+                    source.span
+                )?,
+            },
+        }
+    }
+
+    let id = ControlID { index: state.output.controls.length() };
+    state.output.controls.push({
+        role: role,
+        kind: .If(&&branches, &&otherwise),
+        span: form.span,
+        needs_preparation: needs_preparation,
+        ...
+    });
+    return {
+        id: id,
+        value_type: value_type
+    };
+}
+
+private const fn check_match(
+    input: BodyInput,
+    form: MatchForm,
+    &state: BodyState,
+    expected: ExpectedType,
+    role: ControlRole,
+    allow_pointer_narrowing: bool,
+    &choice: Choice
+) -> BuiltControl throw CompileError + ConstructionRequest {
+    if form.stage == .Static => defer_result(input, &state);
+    let needs_preparation = form.stage == .Static;
+    let model = type_model(input.catalog, input.values);
+    let access = source_argument(input, form.subject)?;
+    let source = if access.access == .Write { access.expression } else { form.subject };
+    let target = if needs_preparation {
+        attempt(input, source, &state, .Infer, construct_static_expression)?
+    } else {
+        attempt(input, source, &state, .Infer, check_expression)?
+    };
+    var subject = ValueID {};
+    match target {
+        .Found(value) => { subject = value; },
+        .Missing(_) => {
+            let outer = scope(state);
+            var partial = ControlType {
+                context: expected,
+                allow_pointer_narrowing: allow_pointer_narrowing,
+                merged: .Infer,
+                incomplete: true
+            };
+            for arm in form.arms {
+                pending_pattern(input, arm.pattern, &state)?;
+                check_condition(input, arm.guard, &state, needs_preparation, arm.span)?;
+                var branch = check_region(input, arm.body, &state, role, &partial)?;
+                merge_region_result(input, &state, &branch, &partial, role, arm.span)?;
+                restore(&state, outer);
+            }
+            throw ConstructionRequest::StaticBinding(input.module, form.span, []);
+        },
+    }
+    require_resolved(&state, subject, form.span);
+    if access.access == .Write =>
+        check_write_access(state, subject, input.syntax.expressions[form.subject.index].span)?;
+    let subject_type = state.output.expressions[subject.index].value_type;
+    let selection = reflected_match(input, form, state, subject)?;
+    var selected_arm = form.arms.length();
+    let subject_writable = !needs_preparation
+        && state.facts[subject.index].has_place
+        && state.facts[subject.index].writable;
+    let outer = scope(state);
+    match selection {
+        .Ordinary if needs_preparation => state.selectors.push(subject),
+        _ => {},
+    }
+    let before = scope(state);
+    var previous: Vector<CheckedPatternID> = [];
+    var arms: Vector<CheckedMatchArm> = [];
+    var arm_spans: Vector<Span> = [];
+    var covered_arms: Vector<CoveredArm> = [];
+    var selected = ControlType {
+        context: expected,
+        allow_pointer_narrowing: allow_pointer_narrowing,
+        incomplete: false,
+        merged: if role == .Value { .Infer } else { .Type(builtin_type(model, .Void)) }
+    };
+
+    for ordinal in 0..form.arms.length() {
+        let arm = form.arms[ordinal];
+        restore(&state, before);
+        let pattern = check_pattern(
+            {
+                input: input,
+                scope_start: before.locals,
+                bindings: .Fresh,
+                subject_writable: subject_writable,
+                needs_preparation: needs_preparation,
+            },
+            arm.pattern,
+            subject_type,
+            &state
+        )?;
+        let pattern_span = input.syntax.patterns[arm.pattern.index].span;
+        let query = CoverageQuery<TypeRef> {
+            value_type: subject_type,
+            requirement: .Useful(previous, pattern.id),
+            span: pattern_span,
+            inherited: false,
+        };
+        let useful = match answer(coverage_input(input, state, arm.span), query)? {
+            .Yes => true,
+            .No => false,
+            .Pending(_) | .Deferred => {
+                state.output.coverage.push(query);
+                true
+            },
+        };
+        match selection {
+            .Ordinary => {},
+            _ => {
+                if useful {
+                    previous.push(pattern.id);
+                    match selection {
+                        .Case(item) if selected_arm == form.arms.length()
+                            && matches_category(
+                                state,
+                                pattern.id,
+                                item
+                            ) => { selected_arm = ordinal; },
+                        _ => {},
+                    }
+                } else {
+                    covered_arms.push({
+                        ordinal: ordinal,
+                        kind: .Match,
+                        span: pattern_span
+                    });
+                }
+                continue;
+            },
+        }
+
+        let saved_result = state.function_result;
+        let saved_construction = state.construction;
+        let first_constraint = state.output.failure_constraints.length();
+        if !useful => state.construction = .CheckOnly;
+        let guard = check_condition(input, arm.guard, &state, needs_preparation, arm.span)?;
+        if !useful {
+            var branch = check_region(input, arm.body, &state, role, &selected)?;
+            validate_covered_region(
+                input,
+                &state,
+                &branch,
+                selected,
+                role,
+                arm.body.span,
+                first_constraint
+            )?;
+            state.function_result = saved_result;
+            state.construction = saved_construction;
+            covered_arms.push({
+                ordinal: ordinal,
+                kind: .Match,
+                span: pattern_span
+            });
+            continue;
+        }
+        if needs_preparation {
+            match guard {
+                .Present(id) => state.selectors.push(id),
+                _ => {},
+            }
+        }
+        match arm.guard {
+            .None => previous.push(pattern.id),
+            .Value(_) => {},
+        }
+        let region = arm_region(
+            input,
+            arm.body,
+            &state,
+            role,
+            &selected,
+            &choice,
+            before.locals,
+            needs_preparation
+        )?;
+        arms.push({
+            pattern: pattern.id,
+            guard: guard,
+            body: region
+        });
+        if role == .Value => arm_spans.push(arm.body.span);
+    }
+
+    require_coverage(
+        coverage_input(input, state, form.span),
+        {
+            value_type: subject_type,
+            requirement: .Exhaustive(previous),
+            span: form.span,
+            inherited: false,
+        },
+        &state.output.coverage
+    )?;
+
+    restore(&state, outer);
+    match selection {
+        .Ordinary => {},
+        .Deferred(_) | .Case(_) => {
+            let deferred = match selection {
+                .Deferred(type) => {
+                    var dependencies = RecipeWalk::new();
+                    dependencies.add_type(model.forms, type);
+                    dependencies.parameters(model.forms, &state.conditional);
+                    true
+                },
+                _ => false,
+            };
+            if !deferred && selected_arm == form.arms.length() =>
+                throw compile_error(form.span, "the reflected category has no matching arm");
+            for ordinal in 0..form.arms.length() {
+                if ordinal != selected_arm => check_inactive(
+                    input,
+                    form.arms[ordinal].body,
+                    &state,
+                    expected,
+                    role,
+                    allow_pointer_narrowing
+                )?;
+            }
+            restore(&state, before);
+            return check_type_selection(
+                input,
+                if deferred { .None } else { .Value(form.arms[selected_arm].body) },
+                deferred,
+                &state,
+                expected,
+                role,
+                allow_pointer_narrowing,
+                form.span,
+                &&covered_arms,
+                choice.local
+            )?;
+        },
+    }
+    let value_type = finish_result(input, selected, form.span)?;
+    if role == .Value && !choice.separate {
+        for index in 0..arms.length() {
+            validate_region_result(input, state, arms[index].body, value_type, arm_spans[index])?;
+        }
+    }
+    let id = ControlID { index: state.output.controls.length() };
+    state.output.controls.push({
+        role: role,
+        kind: .Match(subject, &&arms),
+        span: form.span,
+        needs_preparation: needs_preparation,
+        covered_arms: &&covered_arms,
+        ...
+    });
+    return {
+        id: id,
+        value_type: value_type
+    };
+}
+
+private const fn check_try(
+    input: BodyInput,
+    form: TryForm,
+    &state: BodyState,
+    expected: ExpectedType,
+    role: ControlRole,
+    allow_pointer_narrowing: bool
+) -> BuiltControl throw CompileError + ConstructionRequest {
+    let model = type_model(input.catalog, input.values);
+    let before = scope(state);
+    var selected = ControlType {
+        context: expected,
+        allow_pointer_narrowing: allow_pointer_narrowing,
+        incomplete: false,
+        merged: if role == .Value { .Infer } else { .Type(builtin_type(model, .Void)) }
+    };
+    var protected = check_region(input, form.body, &state, role, &selected)?;
+    merge_region_result(input, &state, &protected, &selected, role, form.body.span)?;
+
+    var inputs: Vector<FlowExit> = [];
+    for exit in protected.flow {
+        match exit.kind {
+            .Failure(_, _) => inputs.push(exit),
+            _ => {}
+        }
+    }
+
+    var arms: Vector<CheckedCatchArm<TypeRef, Vector<FailureRef>>> = [];
+    var arm_spans: Vector<Span> = [];
+    var covered_arms: Vector<CoveredArm> = [];
+    var previous: Vector<CheckedPatternID> = [];
+    var catches_all = false;
+    for ordinal in 0..form.arms.length() {
+        let arm = form.arms[ordinal];
+        let id = CatchID { index: state.next_catch };
+        state.next_catch += 1;
+        var bindings = AlternativeBindings {};
+        var alternatives: Vector<CheckedCatchAlternative<TypeRef>> = [];
+        for source in arm.alternatives {
+            restore(&state, before);
+            let start = state.locals.length();
+            match source.kind {
+                .Wildcard => alternatives.push({
+                    kind: .Wildcard,
+                    span: source.span
+                }),
+                .Typed(syntax, pattern) => {
+                    let type = match check_annotation(input, .Explicit(syntax), &state)? {
+                        .Type(type) => type,
+                        .Infer => {
+                            assert(false, "a typed catch has an explicit annotation");
+                        },
+                    };
+                    match shape(model, type) {
+                        .Record(_, _, _) | .Enum(_) => {},
+                        _ => throw compile_error(
+                            source.span,
+                            "a catch type must be a nominal struct or enum"
+                        ),
+                    }
+                    let checked = check_pattern(
+                        alternative_context(
+                            {
+                                input: input,
+                                scope_start: start,
+                                bindings: .Fresh,
+                                subject_writable: false,
+                                needs_preparation: false,
+                            },
+                            bindings
+                        ),
+                        pattern,
+                        type,
+                        &state
+                    )?;
+                    alternatives.push({
+                        kind: .Typed(type, checked.id),
+                        span: source.span
+                    });
+                },
+            }
+            finish_alternative(&bindings, state, start, source.span)?;
+        }
+        restore(&state, before);
+        restore_bindings(&state, before.locals, bindings);
+        var useful = false;
+        if !catches_all {
+            for alternative in alternatives {
+                match alternative.kind {
+                    .Wildcard => { useful = true; },
+                    .Typed(type, pattern) => {
+                        if may_match_remaining(
+                            coverage_input(input, state, arm.span),
+                            type,
+                            previous,
+                            pattern
+                        )? =>
+                            useful = true;
+                    },
+                }
+            }
+        }
+        let saved_result = state.function_result;
+        let saved_construction = state.construction;
+        let first_constraint = state.output.failure_constraints.length();
+        if !useful => state.construction = .CheckOnly;
+        state.handlers.push({
+            id: id,
+            failures: inputs
+        });
+        let guard = check_condition(input, arm.guard, &state, false, arm.span)?;
+        var branch = check_region(input, arm.body, &state, role, &selected)?;
+        state.handlers.pop();
+        if !useful {
+            validate_covered_region(
+                input,
+                &state,
+                &branch,
+                selected,
+                role,
+                arm.body.span,
+                first_constraint
+            )?;
+            state.function_result = saved_result;
+            state.construction = saved_construction;
+            covered_arms.push({
+                ordinal: ordinal,
+                kind: .Catch,
+                span: arm.span
+            });
+            continue;
+        }
+        match arm.guard {
+            .None => {
+                for alternative in alternatives {
+                    match alternative.kind {
+                        .Wildcard => { catches_all = true; },
+                        .Typed(_, pattern) => previous.push(pattern),
+                    }
+                }
+            },
+            .Value(_) => {},
+        }
+        merge_region_result(input, &state, &branch, &selected, role, arm.body.span)?;
+        let region = (&&branch).region;
+        arms.push({
+            id: id,
+            accepted: [],
+            alternatives: &&alternatives,
+            guard: guard,
+            body: publish_region(&state, &&region)
+        });
+        if role == .Value => arm_spans.push(arm.body.span);
+    }
+
+    restore(&state, before);
+    let region = (&&protected).region;
+    let body = publish_region(&state, &&region);
+    let value_type = finish_result(input, selected, form.span)?;
+    if role == .Value {
+        validate_region_result(input, state, body, value_type, form.body.span)?;
+        for index in 0..arms.length() {
+            validate_region_result(input, state, arms[index].body, value_type, arm_spans[index])?;
+        }
+    }
+
+    let id = ControlID { index: state.output.controls.length() };
+    let failures = failure_refs(inputs);
+    state.output.controls.push({
+        role: role,
+        kind: .Try({
+            body: body,
+            failures: failures,
+            arms: &&arms,
+            remaining: failures
+        }),
+        span: form.span,
+        covered_arms: &&covered_arms,
+        ...
+    });
+    return {
+        id: id,
+        value_type: value_type
+    };
+}
+
+const fn complete_control(
+    input: BodyInput,
+    &state: BodyState,
+    id: ControlID,
+    value_type: TypeRef,
+    span: Span
+) -> ControlResult throw CompileError + ConstructionRequest {
+    var handlers: Vector<FlowHandler> = [];
+    for handler in state.handlers {
+        handlers.push({
+            id: handler.id,
+            failures: failure_refs(handler.failures)
+        });
+    }
+    let transfer = target_flow(input, &state.output, .Control(id), handlers)?;
+    var flow: Vector<FlowExit> = [];
+    if transfer.exits.normal => flow.push({ kind: .Normal });
+    if transfer.exits.returned => flow.push({ kind: .Return });
+    if transfer.exits.broken => flow.push({ kind: .Break });
+    if transfer.exits.continued => flow.push({ kind: .Continue });
+    var fact = ValueFact {};
+    if transfer.exits.failed {
+        for failure in transfer.failures {
+            let exit = FlowExit { kind: .Failure(failure, span) };
+            flow.push(exit);
+            fact.failures.push(exit);
+        }
+    }
+    for failure in transfer.pending {
+        fact.pending.push({ kind: .Failure(failure, span) });
+    }
+    return {
+        id: id,
+        value_type: value_type,
+        fact: &&fact,
+        flow: &&flow
+    };
+}
+
+const fn check_const_block(
+    input: BodyInput,
+    body: [Statement],
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    let checked = check_block(input, body, &state)?;
+    let region = (&&checked).region;
+    let target = publish_region(&state, &&region);
+    let id = ControlID { index: state.output.controls.length() };
+    state.output.controls.push({
+        role: .Statement,
+        kind: .Region(target),
+        span: span,
+        ...
+    });
+    let value_type = builtin_type(body_type_model(input), .Void);
+    let completed = complete_control(input, &state, id, value_type, span)?;
+    return append_value(&state, .Control(id), value_type, span, completed.fact);
+}
+
+// Preserve definition-time inference through ordinary control flow. Only a
+// selection within a static family can change its set of successful exits.
+const fn defer_result(input: BodyInput, &state: BodyState) {
+    match (state.function_result, input.environment) {
+        (.Inferred(_), .Callable(_)) if !state.closure_body => { state.function_result = .Instance; },
+        _ => {},
+    }
+}
+
+private const fn build_control(
+    input: BodyInput,
+    source: ExprID,
+    &state: BodyState,
+    expected: ExpectedType,
+    role: ControlRole,
+    allow_pointer_narrowing: bool,
+    &choice: Choice
+) -> BuiltControl throw CompileError + ConstructionRequest {
+    if role == .Value => state.value_boundaries.push(state.loop_depth);
+    let outward = state.demand == .Outward;
+    if outward => state.demand = .Checking;
+    let built = match input.syntax.expressions[source.index].kind {
+        .If(form) => check_if(
+            input,
+            form,
+            &state,
+            expected,
+            role,
+            allow_pointer_narrowing,
+            &choice
+        )?,
+        .Match(form) => check_match(
+            input,
+            form,
+            &state,
+            expected,
+            role,
+            allow_pointer_narrowing,
+            &choice
+        )?,
+        .Try(form) => check_try(input, form, &state, expected, role, allow_pointer_narrowing)?,
+        _ => throw CompileError {
+            span: input.syntax.expressions[source.index].span,
+            message: "a control region requires if, match or try",
+            ...
+        },
+    };
+    if role == .Value => state.value_boundaries.pop();
+    if outward && state.demand == .Checking => state.demand = .Outward;
+    return built;
+}
+
+const fn selected_local(
+    input: BodyInput,
+    &state: BodyState,
+    region: RegionID,
+    span: Span
+) -> ValueID throw CompileError + ConstructionRequest {
+    let value_type = match state.output.regions[region.index].result {
+        .Present(result) => state.output.expressions[result.index].value_type,
+        .Absent => builtin_type(body_type_model(input), .Void),
+    };
+    let id = ControlID { index: state.output.controls.length() };
+    state.output.controls.push({
+        role: .Value,
+        kind: .Region(region),
+        span: span,
+        ...
+    });
+    let value = complete_control(input, &state, id, value_type, span)?;
+    return append_value(&state, .Control(id), value_type, span, value.fact);
+}
+
+const fn local_control(
+    input: BodyInput,
+    source: ExprID,
+    &state: BodyState
+) -> LocalValue throw CompileError + ConstructionRequest {
+    let span = input.syntax.expressions[source.index].span;
+    var choice = Choice {
+        local: true,
+        ...
+    };
+    let built = build_control(input, source, &state, .Infer, .Value, false, &choice)?;
+    if choice.separate || state.output.controls[built.id.index].awaits_type {
+        if state.demand != .None =>
+            throw ConstructionRequest::StaticBinding(input.module, span, []);
+        if choice.arms.is_empty() {
+            match observed_region(input, state, built.id) {
+                .Present(region) => return .Selected(
+                    selected_local(input, &state, region, span)?,
+                    []
+                ),
+                .Absent => {},
+            }
+        }
+        state.output.controls[built.id.index].role = .Statement;
+        return .Waiting(built.id, (&&choice).arms, []);
+    }
+    let result = complete_control(input, &state, built.id, built.value_type, span)?;
+    return .Selected(
+        append_value(&state, .Control(built.id), built.value_type, span, result.fact),
+        []
+    );
+}
+
+const fn check_control(
+    input: BodyInput,
+    source: ExprID,
+    &state: BodyState,
+    expected: ExpectedType,
+    role: ControlRole,
+    allow_pointer_narrowing: bool
+) -> ControlResult throw CompileError + ConstructionRequest {
+    var choice = Choice {};
+    let built = build_control(
+        input,
+        source,
+        &state,
+        expected,
+        role,
+        allow_pointer_narrowing,
+        &choice
+    )?;
+    return complete_control(
+        input,
+        &state,
+        built.id,
+        built.value_type,
+        input.syntax.expressions[source.index].span
+    )?;
+}

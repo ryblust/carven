@@ -1,0 +1,226 @@
+import runner.workspace using new_workspace;
+import std::compiler.installation using { ToolchainLayoutError, layout_message, bundled_cxx }
+import std::core using NumberParseError;
+import std::fs using {
+    FileError,
+    canonical,
+    create_directories,
+    join,
+    parent,
+    read_text,
+    resolve,
+    status,
+    symlink_new,
+    write_text_atomic,
+}
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::process using { ProcessError, find_executable, run_with }
+import std::utf using { EmptySeparator, split_once, split_once_char }
+
+struct JSONFailure {
+    message: String
+}
+struct Fixture {
+    name: String,
+    path: String
+}
+
+struct ReplayPaths {
+    replay: String,
+    baseline: String,
+    events: String,
+    arguments: String,
+    cpp: String,
+    owning: String,
+    adapter: String,
+}
+
+const fn require(condition: bool, message: str) throw JSONFailure {
+    if !condition => throw JSONFailure { message: message };
+}
+
+fn replay_paths() -> ReplayPaths throw JSONFailure {
+    try {
+        let home = canonical(
+            if status("benchmarks/json/replay")? == .Directory { "benchmarks/json" } else { "json" }
+        )?;
+        let replay = join(home, "replay");
+        return {
+            replay: replay,
+            baseline: join(replay, "contracts.json"),
+            events: join(home, "events_32.json"),
+            arguments: join(parent(home), "runner/arguments.cv"),
+            cpp: join(home, "cpp/owned.cpp"),
+            owning: join(home, "carven/owning.cv"),
+            adapter: join(home, "cpp/libraries.cpp"),
+        };
+    } catch {
+        FileError(error) => throw JSONFailure { message: error.message },
+    }
+}
+
+fn study_workspace(output: str) -> String throw JSONFailure =>
+    try {
+        new_workspace(parent(resolve(output)?), "work")?
+    } catch {
+        FileError(error) => throw JSONFailure { message: error.message },
+    };
+
+fn tool(path: str) -> String throw JSONFailure =>
+    try {
+        // Clang's C and C++ modes depend on the executable name.
+        find_executable(path)?
+    } catch {
+        ProcessError(_) => throw JSONFailure { message: f"cannot find executable '{path}'" },
+    };
+
+fn study_driver(compiler: str, declared: str) -> String throw JSONFailure {
+    if !declared.is_empty() => return tool(declared)?;
+    return try {
+        bundled_cxx(compiler)?
+    } catch {
+        FileError(error) => throw JSONFailure { message: error.message },
+        ToolchainLayoutError(error) => throw JSONFailure { message: layout_message(error) },
+    };
+}
+
+// A private SDK can edit its Crafts while sharing the immutable host tools.
+fn share_xclang(installed: str, kit: str) throw FileError + JSONFailure {
+    for name in [".carven-xclang", "xclang"] {
+        require(symlink_new(join(installed, name), join(kit, name))?, f"cannot stage {name}")?;
+    }
+}
+
+fn native_plan(plan: str, compiler: str, cxx: str) -> String throw JSONFailure {
+    if cxx == study_driver(compiler, "")? => return plan;
+    let path = try {
+        JSONValue::string(cxx).to_json()?
+    } catch {
+        JSONValueError(_) => throw JSONFailure {
+            message: f"cannot encode compiler path '{cxx}' for build.cv"
+        },
+    };
+    return replace_once(plan, "project({", f"project({{ cxx: {path},")?;
+}
+
+fn capture(program: str, args: [String], output: str) -> String throw JSONFailure {
+    try {
+        let diagnostics = f"{output}.stderr";
+        let code = run_with(
+            program,
+            args,
+            {
+                stdout: output,
+                stderr: diagnostics,
+                ...
+            }
+        )?;
+        require(
+            code == 0,
+            f"'{program}' exited with status {code}; see {output} and {diagnostics}"
+        )?;
+        return read_text(output)?;
+    } catch {
+        FileError(error) => throw JSONFailure { message: error.message },
+        ProcessError(.System(code)) => throw JSONFailure {
+            message: f"cannot run '{program}': system error {code}"
+        },
+    }
+}
+
+fn sha256(path: str, path_output: str) -> String throw JSONFailure {
+    let executable = try {
+        tool("sha256sum")?
+    } catch {
+        JSONFailure(_) => ""
+    };
+    let rendered = if executable.is_empty() {
+        capture(tool("shasum")?, ["-a", "256", "--", path], path_output)?
+    } else {
+        capture(executable, ["--", path], path_output)?
+    };
+    require(rendered.byte_length() >= 65, f"invalid SHA-256 output for {path}")?;
+    let start = if rendered.bytes[0] == 0x5c { 1usize } else { 0usize };
+    return String::from_utf8_unchecked(rendered.bytes.slice(start, start + 64));
+}
+
+const fn number(text: str) -> u64 throw JSONFailure =>
+    try {
+        u64::parse(text)?
+    } catch {
+        NumberParseError(_) => throw JSONFailure { message: f"invalid unsigned integer '{text}'" },
+    };
+
+fn save(path: str, value: JSONValue) throw JSONFailure {
+    try {
+        let file = resolve(path)?;
+        create_directories(parent(file))?;
+        write_text_atomic(file, f"{value.to_json()?}\n")?;
+    } catch {
+        FileError(error) => throw JSONFailure { message: error.message },
+        JSONValueError(_) => throw JSONFailure { message: f"cannot serialize report at {path}" },
+    }
+}
+
+fn read_json(path: str) -> JSONValue throw JSONFailure =>
+    try {
+        JSONValue::parse(read_text(path)?)?
+    } catch {
+        FileError(error) => throw JSONFailure { message: error.message },
+        JSONParseError(error) => throw JSONFailure {
+            message: f"invalid JSON document at {path} (byte {error.offset})"
+        },
+    };
+
+const fn replace_once(text: str, before: str, after: str) -> String throw JSONFailure {
+    try {
+        let first = split_once(text, before)?;
+        require(
+            first.found && !split_once(first.after, before)?.found,
+            "the frozen source no longer contains exactly one matching fragment"
+        )?;
+        return f"{first.before}{after}{first.after}";
+    } catch {
+        EmptySeparator(_) => throw JSONFailure { message: "cannot replace an empty fragment" },
+    }
+}
+
+const fn arguments(args: [String], valued: [str], flags: [str]) -> JSONValue throw JSONFailure {
+    try {
+        var result = JSONValue::object();
+        var index = 0usize;
+        while index < args.length() {
+            let field = split_once_char(args[index], '=');
+            index += 1;
+            let takes_value = valued.contains(field.before);
+            require(
+                takes_value || flags.contains(field.before),
+                f"unknown option '{field.before}'"
+            )?;
+            if !takes_value {
+                require(!field.found, f"'{field.before}' takes no argument")?;
+                result.set(field.before, JSONValue::string("true"))?;
+                continue;
+            }
+            if field.found {
+                result.set(field.before, JSONValue::string(field.after))?;
+            } else {
+                require(index < args.length(), f"'{field.before}' requires an argument")?;
+                result.set(field.before, JSONValue::string(args[index]))?;
+                index += 1;
+            }
+        }
+        return result;
+    } catch {
+        JSONValueError(_) => throw JSONFailure { message: "invalid benchmark options" },
+    }
+}
+
+const fn option(args: JSONValue, name: str, default: str) -> String throw JSONFailure =>
+    try {
+        if args.has(name)? { args.get_string(name)? } else { String::from_utf8_unchecked(
+                default.bytes
+            ) }
+    } catch {
+        JSONValueError(_) => throw JSONFailure { message: f"invalid value for '{name}'" },
+    };

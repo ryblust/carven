@@ -1,133 +1,168 @@
-import .block using invalid_utf8_block;
+import .block using scan_blocks;
 import std::simd.bytes using ascii_prefix;
 import std::utf using { UTF8Error, UTF8ErrorKind }
 
-// Craft-internal state. Zero initialization starts an empty stream.
-// Block commits and byte transitions agree; rejected bytes leave every field unchanged.
-struct UTF8State {
-    remaining: u8,
-    lead: u8,
-    offset: usize,
-    sequence_start: usize,
+// Packed shift-DFA and synchronizing state from https://orlp.net/blog/utf8-dfa/.
+// The published accepting phase is 2. XOR it with each state index so that an
+// ordinary zero-initialized UTF8State starts at a scalar boundary.
+private const accept_index = 2u32;
+private const synchronized_phase = 16u32 ^ accept_index;
+
+private const fn transition_table() -> [u32; 256] {
+    var words: [u32; 256] = {};
+    for byte in 0usize..256 {
+        words[byte] = match byte {
+            ..0x80 => 0xcae2bb8a,
+            0x80..0x90 => 0xaef05f22,
+            0x90..0xa0 => 0xbff05f22,
+            0xa0..0xc0 => 0xbf905f22,
+            0xc2..0xe0 => 0xcb8dc637,
+            0xe0 => 0xc6565dd9,
+            0xe1..0xed | 0xee..0xf0 => 0xc8c7771d,
+            0xed => 0xc63318cc,
+            0xf0 => 0xcbbaeeeb,
+            0xf1..0xf4 => 0xc8c97725,
+            0xf4 => 0xc6546551,
+            _ => 0xc6318cbb,
+        };
+    }
+    return words;
 }
 
-private const fn scan_error(state: UTF8State, kind: UTF8ErrorKind) -> UTF8Error {
-    return {
-        kind: kind,
-        offset: state.offset,
-        sequence_start: state.sequence_start
-    };
+private const transitions = transition_table();
+
+private const fn next_phase(phase: u32, byte: u8) -> u32 =>
+    ((transitions[byte as usize] >> ((phase ^ accept_index) & 31)) ^ accept_index) & 31;
+
+private const fn rejected(phase: u32) -> bool =>
+    ((0x4459a285u32 >> ((phase ^ accept_index) & 31)) & 1) == 0;
+
+private struct Pending {
+    consumed: u8,
+    missing: u8,
 }
+
+// One legal sequence per distinct lead class covers all unfinished phases.
+private const fn pending_table() -> [Pending; 32] {
+    var result: [Pending; 32] = {};
+    for lead in [0xc2u8, 0xe0, 0xe1, 0xed, 0xf0, 0xf1, 0xf4] {
+        let width = if lead < 0xe0 { 2u8 } else if lead < 0xf0 { 3u8 } else { 4u8 };
+        var phase = next_phase(0, lead);
+        for consumed in 1..width {
+            result[phase as usize] = {
+                consumed: consumed,
+                missing: width - consumed
+            };
+            let byte = match lead {
+                0xe0 if consumed == 1 => 0xa0u8,
+                0xf0 if consumed == 1 => 0x90u8,
+                _ => 0x80u8,
+            };
+            phase = next_phase(phase, byte);
+        }
+    }
+    return result;
+}
+
+private const pending = pending_table();
+
+private const fn pending_bytes(phase: u32) -> Pending => pending[phase as usize];
+
+private const after_ed = next_phase(0, 0xed);
+private const after_f4 = next_phase(0, 0xf4);
+
+// Called only when the transition rejected this byte. At a restricted second
+// byte, ED excludes surrogates, F4 bounds the range, and E0/F0 exclude overlongs.
+private const fn rejection_kind(phase: u32, byte: u8) -> UTF8ErrorKind {
+    if phase == 0 => return .InvalidLead;
+    if byte < 0x80 || byte >= 0xc0 => return .InvalidContinuation;
+    if phase == after_ed => return .Surrogate;
+    if phase == after_f4 => return .TooLarge;
+    return .Overlong;
+}
+
+// The offset counts accepted bytes, including an unfinished scalar. A rejected
+// byte leaves its preceding phase and offset available for another feed.
+struct UTF8State {
+    phase: u32,
+    offset: usize,
+}
+
+const fn utf8_at_boundary(state: UTF8State) -> bool => state.phase == 0;
+
+const fn utf8_missing(state: UTF8State) -> usize => pending_bytes(state.phase).missing as usize;
+
+const fn utf8_sequence_start(state: UTF8State) -> usize =>
+    state.offset - (pending_bytes(state.phase).consumed as usize);
+
+private const fn scan_error(state: UTF8State, kind: UTF8ErrorKind) -> UTF8Error => {
+    kind: kind,
+    offset: state.offset,
+    sequence_start: utf8_sequence_start(state),
+};
 
 const fn push_utf8(&state: UTF8State, byte: u8) throw UTF8Error {
-    var next = state;
-    if next.remaining == 0 {
-        next.sequence_start = next.offset;
-        match byte {
-            0x00..=0x7f => {
-                next.lead = 0;
-            },
-            0xc2..=0xdf => {
-                next.remaining = 1;
-                next.lead = 0;
-            },
-            0xe0..=0xef => {
-                next.remaining = 2;
-                next.lead = byte;
-            },
-            0xf0..=0xf4 => {
-                next.remaining = 3;
-                next.lead = byte;
-            },
-            _ => throw scan_error(next, .InvalidLead),
-        }
-    } else {
-        match byte {
-            ..0x80 | 0xc0.. => throw scan_error(next, .InvalidContinuation),
-            ..0xa0 if next.lead == 0xe0 => throw scan_error(next, .Overlong),
-            0xa0.. if next.lead == 0xed => throw scan_error(next, .Surrogate),
-            ..0x90 if next.lead == 0xf0 => throw scan_error(next, .Overlong),
-            0x90.. if next.lead == 0xf4 => throw scan_error(next, .TooLarge),
-            _ => {},
-        }
-        next.lead = 0;
-        next.remaining -= 1;
-    }
-
-    next.offset += 1;
-    if next.remaining == 0 => next.sequence_start = next.offset;
-    state = next;
+    let next = next_phase(state.phase, byte);
+    if rejected(next) => throw scan_error(state, rejection_kind(state.phase, byte));
+    state.phase = next;
+    state.offset += 1;
 }
 
-// Commit a prefix already checked by the vector algorithm. Only its last three
-// bytes can belong to an unfinished scalar; all earlier bytes are complete.
-private const fn commit_utf8_blocks(&state: UTF8State, bytes: [u8], start: usize, end: usize) {
-    if end == start => return;
-    state.offset += end - start;
-    state.sequence_start = state.offset;
-    state.remaining = 0;
-    state.lead = 0;
-
-    let last = bytes[end - 1];
-    if last < 0x80 => return;
-    let second = bytes[end - 2];
-    let third = bytes[end - 3];
-    if last >= 0xc2 {
-        state.sequence_start -= 1;
-        if last < 0xe0 {
-            state.remaining = 1;
-        } else {
-            state.lead = last;
-            if last < 0xf0 => state.remaining = 2;
-            else => state.remaining = 3;
-        }
-    } else if second >= 0xe0 {
-        state.sequence_start -= 2;
-        if second < 0xf0 => state.remaining = 1;
-        else => state.remaining = 2;
-    } else if third >= 0xf0 {
-        state.sequence_start -= 3;
-        state.remaining = 1;
+// The last four bytes of a valid run contain a scalar start. The synchronizing
+// state recovers the exact phase there and also rejects a final forbidden lead.
+private const fn block_end_phase(bytes: [u8], end: usize) -> u32 {
+    if bytes[end - 1] < 0x80 => return 0;
+    var phase = synchronized_phase;
+    for index in end - 4..end {
+        phase = next_phase(phase, bytes[index]);
     }
+    return phase;
 }
 
 const fn feed_utf8(&state: UTF8State, bytes: [u8]) throw UTF8Error {
-    var index: usize = 0;
-    // A previous feed may end inside a scalar. Its existing state is sufficient;
-    // no access to the previous caller's input storage is needed.
-    while index < bytes.length() && state.remaining != 0 {
+    var index = 0usize;
+    while index < bytes.length() && !utf8_at_boundary(state) {
         push_utf8(&state, bytes[index])?;
         index += 1;
     }
 
     let start = index;
-    var previous = u8x32::splat(0);
-    while bytes.length() - index >= 32 {
-        let current = u8x32::load(bytes, index);
-        if ((previous | current) >= 0x80).any() {
-            if invalid_utf8_block(previous, current).any() => break;
+    if bytes.length() - start >= 32 => index = scan_blocks(bytes, start);
+    if index != start {
+        let phase = block_end_phase(bytes, index);
+        if rejected(phase) {
+            state.offset += index - start - 1;
+            throw scan_error(state, .InvalidLead);
         }
-        previous = current;
-        index += 32;
+        state.offset += index - start;
+        state.phase = phase;
     }
-    commit_utf8_blocks(&state, bytes, start, index);
+    if index == bytes.length() => return;
 
-    // Short tails and failed blocks use the authoritative byte transition,
-    // preserving exact error positions and recoverable streaming state.
-    while index < bytes.length() {
-        if state.remaining == 0 && bytes[index] < 0x80 {
+    if bytes.length() - index < 32 {
+        if utf8_at_boundary(state) && bytes[index] < 0x80 {
             let count = ascii_prefix(bytes.slice(index, bytes.length()));
             state.offset += count;
-            state.sequence_start = state.offset;
-            state.lead = 0;
             index += count;
-        } else {
-            push_utf8(&state, bytes[index])?;
-            index += 1;
         }
+        let tail = bytes.slice(index, bytes.length());
+        var phase = state.phase;
+        for byte in tail {
+            phase = next_phase(phase, byte);
+        }
+        // Rejecting phases are absorbing. A successful tail can commit once.
+        if !rejected(phase) {
+            state.phase = phase;
+            state.offset += tail.length();
+            return;
+        }
+    }
+    // A suspect block or failed tail starts from the last known streaming state.
+    for byte in bytes.slice(index, bytes.length()) {
+        push_utf8(&state, byte)?;
     }
 }
 
 const fn check_utf8_complete(state: UTF8State) throw UTF8Error {
-    if state.remaining != 0 => throw scan_error(state, .Truncated);
+    if !utf8_at_boundary(state) => throw scan_error(state, .Truncated);
 }

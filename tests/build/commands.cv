@@ -1,0 +1,74 @@
+import tests.support.native using { ProcessFailure, invoke_with, process_status }
+import tests.support.product using { ProductError, read_product }
+import std::collections using Lookup;
+import std::fs using FileError;
+import std::json using { JSONValue, JSONValueError }
+
+struct VerificationError {
+    message: String,
+    command: Lookup<ProcessFailure>,
+}
+
+const fn command_failure(error: ProcessFailure) -> VerificationError => {
+    message: error.message,
+    command: .Found(error),
+};
+
+const fn expect(condition: bool, message: str) throw VerificationError {
+    if !condition => throw VerificationError {
+        message: message,
+        ...
+    };
+}
+
+fn invoke(
+    compiler: str,
+    work: str,
+    arguments: [String],
+    output: str
+) -> i32 throw VerificationError =>
+    try {
+        process_status(
+            compiler,
+            arguments,
+            {
+                directory: work,
+                stdout: output,
+                stderr: f"{output}.error"
+            }
+        )?
+    } catch {
+        ProcessFailure(error) => throw command_failure(error),
+    };
+
+fn query(
+    compiler: str,
+    work: str,
+    arguments: [String],
+    output: str
+) -> JSONValue throw FileError + ProductError + VerificationError {
+    try {
+        invoke_with(
+            compiler,
+            arguments,
+            {
+                directory: work,
+                stdout: output,
+                stderr: f"{output}.error"
+            }
+        )?;
+    } catch {
+        ProcessFailure(error) => throw command_failure(error),
+    }
+    return read_product(output)?;
+}
+
+const fn target(plan: JSONValue, name: str) -> JSONValue throw JSONValueError + VerificationError {
+    for item in plan.elements_at("targets")? {
+        if item.get_str("name")? == name => return item;
+    }
+    throw VerificationError {
+        message: f"query omitted '{name}'",
+        ...
+    };
+}

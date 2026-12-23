@@ -1,0 +1,238 @@
+import cli.terminal using stderr_width;
+import std::io using { StdoutError, write_stdout }
+import "timing.hpp";
+
+private import(cpp) fn begin_events(stages: bool) -> void = ::carven::driver::timing::begin;
+private import(cpp) fn seal_events() -> void = ::carven::driver::timing::seal;
+private import(cpp) fn finish_events() -> u64 = ::carven::driver::timing::finish;
+private import(cpp) fn phase_count() -> usize = ::carven::driver::timing::phase_count;
+private import(cpp) fn phase_label(index: usize) -> String = ::carven::driver::timing::phase_label;
+private import(cpp) fn phase_parent(index: usize) -> usize = ::carven::driver::timing::phase_parent;
+
+private import(cpp) fn phase_nanoseconds(
+    index: usize
+) -> u64 = ::carven::driver::timing::phase_nanoseconds;
+
+private import(cpp) fn clear_events() -> void = ::carven::driver::timing::clear;
+
+enum TimedCommand {
+    Idle,
+    Build,
+    Check,
+    Lint,
+    Fix,
+    Clean,
+    Compile,
+    Dump,
+    Interpret,
+    Query,
+    Run,
+    Test,
+}
+
+private const fn command_name(command: TimedCommand) -> str =>
+    match command {
+        .Idle => "",
+        .Build => "build",
+        .Check => "check",
+        .Lint => "lint",
+        .Fix => "fix",
+        .Clean => "clean",
+        .Compile => "compilation",
+        .Dump => "dump",
+        .Interpret => "interpretation",
+        .Query => "query",
+        .Run => "run",
+        .Test => "test",
+    };
+
+private struct Phase {
+    label: String,
+    parent: usize,
+    nanoseconds: u64,
+}
+
+private struct Row {
+    label: String,
+    duration: String,
+    percent: String,
+    depth: usize,
+}
+
+private const fn duration(nanoseconds: u64) -> String {
+    if nanoseconds < 100000 => return "<0.1 ms";
+    if nanoseconds < 1000000000 {
+        let tenths = (nanoseconds + 50000) / 100000;
+        return f"{tenths / 10}.{tenths % 10} ms";
+    }
+    let hundredths = nanoseconds / 10000000 + if nanoseconds % 10000000 >= 5000000 { 1u64 } else { 0u64 };
+    return f"{hundredths / 100}.{hundredths % 100:02d} s";
+}
+
+private const fn percent(nanoseconds: u64, total: u64) -> String {
+    if total == 0 => return "<0.1%";
+    // Work in tenths of a percent. Only durations in the hundreds of days
+    // need the microsecond scale to keep the product in a u64.
+    let limit = ~0u64 / 1000;
+    let scale = if total > limit || nanoseconds > limit { 1000u64 } else { 1u64 };
+    let elapsed = (nanoseconds / scale) * 1000;
+    let all = total / scale;
+    if elapsed < all => return "<0.1%";
+    let round = if elapsed % all >= all / 2 + all % 2 { 1u64 } else { 0u64 };
+    let tenths = elapsed / all + round;
+    return f"{tenths / 10}.{tenths % 10}%";
+}
+
+private const fn append_rows(
+    phases: [Phase],
+    &rows: Vector<Row>,
+    children: [Vector<usize>],
+    parent: usize,
+    depth: usize,
+    total: u64
+) {
+    let indent = 2 * depth;
+    for index in children[parent] {
+        let nanoseconds = phases[index].nanoseconds;
+        rows.push({
+            label: f"{"":<{indent}s}{phases[index].label}",
+            duration: duration(nanoseconds),
+            percent: percent(nanoseconds, total),
+            depth: depth,
+        });
+        append_rows(phases, &rows, children, index, depth + 1, total);
+    }
+}
+
+private const fn render(phases: [Phase], total: u64, width: usize) -> String {
+    if phases.is_empty() => return "";
+    var report = String {};
+    report.append("\n");
+    var rows: Vector<Row> = [];
+    var label_width = 22usize;
+    var time_width = 10usize;
+    const percent_width = 10usize;
+    let count = phases.length();
+    var children = Vector<Vector<usize>>::with_capacity(count + 1);
+    for _ in 0..count + 1 {
+        children.push([]);
+    }
+    for index in 0..count {
+        let parent = phases[index].parent;
+        children[parent.min(count)].push(index);
+    }
+    append_rows(phases, &rows, children, count, 0, total);
+    for row in rows {
+        if row.label.byte_length() > label_width => label_width = row.label.byte_length();
+        if row.duration.byte_length() > time_width => time_width = row.duration.byte_length();
+    }
+
+    let table = label_width + time_width + percent_width + 6 <= width;
+    if table {
+        report.append_format(
+            f"  {"Stage":<{label_width}s}  {"Time":>{time_width}s}  {"% of total":>{percent_width}s}\n"
+        );
+        report.append_format(
+            f"  {"":-<{label_width}s}  {"":-<{time_width}s}  {"":-<{percent_width}s}\n"
+        );
+    } else {
+        report.append("  Stage time (% of total)\n\n");
+    }
+    for row in rows {
+        if table {
+            report.append_format(
+                f"  {row.label:<{label_width}s}  {row.duration:>{time_width}s}  {row.percent:>{percent_width}s}\n"
+            );
+        } else {
+            let indent = 2 * row.depth + 4;
+            report.append_format(f"  {row.label}\n{"":<{indent}s}{row.duration} ({row.percent})\n");
+        }
+    }
+    if rows.length() > 1 {
+        if rows.length() == children[count].length() {
+            report.append("\n  Stages may overlap.\n");
+        } else if table {
+            report.append("\n  Times include nested stages and may overlap.\n");
+        } else {
+            report.append("\n  Times include nested stages\n  and may overlap.\n");
+        }
+    }
+    return report;
+}
+
+class CommandTiming {
+    command: TimedCommand,
+    stages: bool,
+
+    const fn new() -> CommandTiming => { ... };
+
+    fn start(&self, command: TimedCommand, stages: bool) {
+        if !stages && command != .Build && command != .Test => return;
+        self.command = command;
+        self.stages = stages;
+        begin_events(stages);
+    }
+
+    fn seal(self) {
+        if self.command != .Idle => seal_events();
+    }
+
+    fn report(&self, success: bool) {
+        if self.command == .Idle => return;
+        try {
+            write_stdout("")?;
+        } catch {
+            StdoutError(_) => {},
+        }
+        let total = finish_events();
+        if self.stages || success {
+            let outcome = if !success { "failed" } else if self.command == .Check { "passed" } else { "finished" };
+            if self.stages => eprintln();
+            eprintln(f"carven: {command_name(self.command)} {outcome} in {duration(total)}");
+            if self.stages {
+                let count = phase_count();
+                var phases = Vector<Phase>::with_capacity(count);
+                for index in 0..count {
+                    phases.push({
+                        label: phase_label(index),
+                        parent: phase_parent(index),
+                        nanoseconds: phase_nanoseconds(index),
+                    });
+                }
+                eprint(render(phases, total, stderr_width()));
+            }
+        }
+        clear_events();
+        self.command = .Idle;
+    }
+}
+
+const test "Timing: the summary stands alone without phases and narrow output keeps the denominator" {
+    check(render([], 0, 80).is_empty());
+    let phases: [Phase; 2] = [
+        {
+            label: "Outer",
+            parent: 2,
+            nanoseconds: 2000000
+        },
+        {
+            label: "Inner",
+            parent: 0,
+            nanoseconds: 1000000
+        },
+    ];
+    check(
+        render(
+            phases,
+            4000000,
+            32
+        ) == "\n  Stage time (% of total)\n\n  Outer\n    2.0 ms (50.0%)\n    Inner\n      1.0 ms (25.0%)\n\n  Times include nested stages\n  and may overlap.\n"
+    );
+    check(
+        render(
+            phases.slice(0, 1),
+            4000000,
+            32
+        ) == "\n  Stage time (% of total)\n\n  Outer\n    2.0 ms (50.0%)\n"
+    );
+}

@@ -1,0 +1,581 @@
+import .context using BodyView;
+import .output using BodyOutput;
+import .sequence using search_sequence;
+import .spelling using { begin_stage, finish_stage, numbered, stage_break }
+import .value using { ValueEmitter, simd_runtime_input }
+import backend.lowering.call using CallArgument;
+import backend.lowering.prepare using { arguments_at, runtime_instance }
+import backend.product.artifact using {
+    numeric_float_header,
+    numeric_parse_header,
+    scalar_check_header
+}
+import backend.target.type using { delimiters, native_syntax }
+import semantic.program.model using { CallTarget, FunctionID, ValueID }
+import semantic.type.canonical using {
+    CppQuery,
+    Intrinsic,
+    SimdOperation,
+    TypeID,
+    intrinsic_failure,
+    simd_contract,
+}
+
+struct CppValueSource {
+    values: [ValueID],
+    receiver_place: bool,
+}
+
+private const fn cpp_operand(
+    renderer: ValueEmitter,
+    &output: BodyOutput,
+    context: BodyView,
+    query: CppQuery<TypeID>,
+    index: usize,
+    source: CppValueSource
+) -> void {
+    let values = source.values;
+    if source.receiver_place && index == 0 => return renderer.place(&output, context, values[0]);
+    output.text.append("static_cast<");
+    let operand = query.operands[index];
+    if operand.access == .Read => output.text.append("const ");
+    renderer.write_type(&output.text, operand.value_type);
+    output.text.append(if operand.access == .Take { "&&" } else { "&" });
+    output.text.append(">(");
+    if operand.access == .Read {
+        renderer.read_reference(&output, context, values[index], operand.value_type);
+    } else => renderer.value(&output, context, values[index]);
+    output.text.append(")");
+}
+
+const fn cpp_operation(
+    renderer: ValueEmitter,
+    &output: BodyOutput,
+    context: BodyView,
+    query: CppQuery<TypeID>,
+    source: CppValueSource
+) -> void {
+    let syntax = native_syntax(query.operation);
+    match syntax.head {
+        .Name(name) => renderer.write_cpp_name(&output.text, name),
+        .Receiver => {
+            output.text.append("(");
+            cpp_operand(renderer, &output, context, query, 0, source);
+            output.text.append(")");
+        },
+        .Member(name) => {
+            output.text.append("(");
+            cpp_operand(renderer, &output, context, query, 0, source);
+            output.text.append(").");
+            output.text.append(name);
+        },
+    }
+    if syntax.arguments != .None {
+        let (open, close) = delimiters(syntax.arguments);
+        output.text.append(open);
+        for index in syntax.first..query.operands.length() {
+            if index != syntax.first => output.text.append(", ");
+            cpp_operand(renderer, &output, context, query, index, source);
+        }
+        output.text.append(close);
+    }
+}
+
+private const fn emit_call_argument(
+    renderer: ValueEmitter,
+    &output: BodyOutput,
+    context: BodyView,
+    argument: CallArgument
+) {
+    if argument.prepare_as == .Place {
+        renderer.place(&output, context, argument.value);
+    } else if argument.copy {
+        renderer.initialize_value(&output, context, argument.value, argument.parameter_type);
+    } else if !renderer.emit_prepared(&output, argument.value, true) {
+        renderer.unprepared_delivery(&output, context, argument.value, argument.delivery);
+    }
+}
+
+private const fn stage_call_argument(
+    renderer: ValueEmitter,
+    &output: BodyOutput,
+    context: BodyView,
+    index: usize,
+    argument: CallArgument
+) {
+    match argument.storage {
+        .ReadReference => output.text.append("const auto& "),
+        .WriteReference => output.text.append("auto& "),
+        .ReadValue => output.text.append("const auto "),
+        .NativeRead => {
+            renderer.read_storage_type(&output, context, argument.value);
+            output.text.append(" ");
+        },
+        .Take => output.text.append(if argument.copy { "const auto " } else { "auto " }),
+    }
+    output.text.append_format(f"a{index} = ");
+    emit_call_argument(renderer, &output, context, argument);
+    output.text.push(';');
+}
+
+enum CallUse {
+    Value,
+    Return(usize),
+    Success,
+    Failure,
+    Dispatch,
+}
+
+const fn emit_call(
+    renderer: ValueEmitter,
+    &output: BodyOutput,
+    context: BodyView,
+    id: ValueID,
+    source: CallTarget,
+    use: CallUse
+) -> void {
+    let target = runtime_instance(source);
+    let scope = match use {
+        .Return(depth) => depth,
+        _ => 0usize
+    };
+    let arguments = arguments_at(context.preparation, id);
+    let form = renderer.call_construction(context, id);
+    let staged = form == .Staged;
+    let depth = if !staged || scope != 0 { scope } else { begin_stage(
+            &output.text,
+            arguments.length()
+        ) };
+    if staged {
+        for index in 0..arguments.length() {
+            let argument = arguments[index];
+            if argument.literal && !renderer.has_prepared(argument.value) => continue;
+            stage_break(&output.text, depth);
+            stage_call_argument(renderer, &output, context, index, argument);
+        }
+    }
+    if staged || scope != 0 {
+        stage_break(&output.text, depth);
+        output.text.append("return ");
+    }
+    write_callee(renderer, &output, context, target, use);
+    for index in 0..arguments.length() {
+        if index != 0 => output.text.append(", ");
+        if form == .Prepared {
+            renderer.prepared_call_input(&output, context, arguments[index]);
+        } else if !staged {
+            let argument = arguments[index];
+            // Direct ReadValue copies an exact, language-owned place into its value parameter.
+            if argument.storage == .ReadValue && argument.delivery == .Copy =>
+                renderer.place(&output, context, argument.value);
+            else => emit_call_argument(renderer, &output, context, argument);
+        } else {
+            let argument = arguments[index];
+            if argument.literal && !renderer.has_prepared(argument.value) {
+                renderer.snapshot(&output, context, arguments[index].value);
+                continue;
+            }
+            let move = argument.move_staged;
+            if move => output.text.append("::std::move(");
+            output.text.append_format(f"a{index}");
+            if move => output.text.append(")");
+        }
+    }
+    output.text.append(")");
+    if staged && scope == 0 => finish_stage(&output.text, depth);
+}
+
+private const fn write_callee(
+    renderer: ValueEmitter,
+    &output: BodyOutput,
+    context: BodyView,
+    target: FunctionID,
+    use: CallUse
+) {
+    match use {
+        .Dispatch => return renderer.dispatch_call(&output, target),
+        .Success => renderer.write_success_callee(&output, target),
+        .Failure => {
+            output.text.append("::carven::runtime::detail::FailureFactory<");
+            renderer.write_call(&output, context, target);
+            output.text.append(">::make");
+        },
+        .Value | .Return(_) => {
+            output.text.push('(');
+            renderer.write_call(&output, context, target);
+            output.text.push(')');
+        },
+    }
+    output.text.append("(");
+}
+
+private const fn simd_argument(
+    renderer: ValueEmitter,
+    &output: BodyOutput,
+    context: BodyView,
+    args: [ValueID],
+    index: usize,
+    locals: bool
+) -> void {
+    if locals => numbered(&output.text, "a", index, "");
+    else => renderer.value(&output, context, args[index]);
+}
+
+private const fn simd(
+    renderer: ValueEmitter,
+    &output: BodyOutput,
+    context: BodyView,
+    id: ValueID,
+    operation: SimdOperation,
+    args: [ValueID]
+) -> void {
+    let contract = simd_contract(operation);
+    var runtime_inputs = 0usize;
+    var prepared = true;
+    for index in 0..args.length() {
+        if !simd_runtime_input(contract.control, index) => continue;
+        runtime_inputs += 1;
+        if !renderer.has_prepared(args[index]) => prepared = false;
+    }
+    let locals = runtime_inputs > 1 && !prepared;
+    let depth = if locals { begin_stage(&output.text, runtime_inputs) } else { 0usize };
+    if locals {
+        for index in 0..args.length() {
+            if !simd_runtime_input(contract.control, index) => continue;
+            stage_break(&output.text, depth);
+            renderer.read_storage(&output, context, args[index]);
+            output.text.append_format(f"a{index} = ");
+            renderer.deliver(&output, context, args[index], .Read);
+            output.text.push(';');
+        }
+        stage_break(&output.text, depth);
+        output.text.append("return ");
+    }
+    if contract.factory {
+        renderer.write_type(&output.text, context.expressions[id.index].value_type);
+        output.text.append("::");
+    } else {
+        output.text.append("(");
+        simd_argument(renderer, &output, context, args, 0, locals);
+        output.text.append(").");
+    }
+    output.text.append(contract.name);
+    match contract.control {
+        .Runtime => {},
+        .Static(index) => renderer.write_simd_template(&output.text, context, args[index]),
+    }
+    output.text.append("(");
+    var comma = false;
+    for index in (if contract.factory { 0usize } else { 1usize })..args.length() {
+        if !simd_runtime_input(contract.control, index) => continue;
+        if comma => output.text.append(", ");
+        simd_argument(renderer, &output, context, args, index, locals);
+        comma = true;
+    }
+    if contract.reports {
+        if comma => output.text.append(", ");
+        renderer.write_site(&output.text, context.source, context.expressions[id.index].span);
+    }
+    output.text.append(")");
+    if locals => finish_stage(&output.text, depth);
+}
+
+const fn intrinsic(
+    renderer: ValueEmitter,
+    &output: BodyOutput,
+    context: BodyView,
+    id: ValueID,
+    operation: Intrinsic,
+    args: [ValueID]
+) -> void {
+    match operation {
+        .IntegerParse | .FloatParse => {
+            output.dependencies.runtime(numeric_parse_header);
+            let invalid = match intrinsic_failure(operation) {
+                .Operand(index) => args[index],
+                .None => {
+                    assert(false, "integer parsing has a typed failure input");
+                },
+            };
+            output.text.append("::carven::runtime::parse_number<");
+            renderer.write_type(&output.text, context.expressions[id.index].value_type);
+            output.text.append(", ");
+            renderer.write_type(&output.text, context.expressions[invalid.index].value_type);
+            output.text.append(">(");
+            renderer.text_operand(&output, context, args[0]);
+            output.text.append(", ");
+            renderer.snapshot(&output, context, invalid);
+            output.text.append(")");
+        },
+        .FloatAbs
+            | .FloatMin
+            | .FloatMax
+            | .FloatClamp
+            | .FloatSqrt
+            | .IntegerMin
+            | .IntegerMax
+            | .IntegerClamp => {
+            match operation {
+                .IntegerMin | .IntegerMax | .IntegerClamp => {},
+                _ => output.dependencies.runtime(numeric_float_header),
+            }
+            let depth = begin_stage(&output.text, args.length());
+            for index in 0..args.length() {
+                stage_break(&output.text, depth);
+                output.text.append_format(f"const auto cv_arg{index} = ");
+                renderer.snapshot(&output, context, args[index]);
+                output.text.push(';');
+            }
+            stage_break(&output.text, depth);
+            output.text.append("return ");
+            output.text.append(
+                match operation {
+                    .IntegerMin => "::carven::runtime::integer_min",
+                    .IntegerMax => "::carven::runtime::integer_max",
+                    .IntegerClamp => "::carven::runtime::integer_clamp",
+                    .FloatAbs => "::carven::runtime::float_abs",
+                    .FloatMin => "::carven::runtime::float_min",
+                    .FloatMax => "::carven::runtime::float_max",
+                    .FloatClamp => "::carven::runtime::float_clamp",
+                    _ => "::std::sqrt",
+                }
+            );
+            output.text.push('(');
+            for index in 0..args.length() {
+                if index != 0 => output.text.append(", ");
+                output.text.append_format(f"cv_arg{index}");
+            }
+            if operation == .FloatClamp || operation == .IntegerClamp {
+                output.text.append(", ");
+                renderer.write_site(
+                    &output.text,
+                    context.source,
+                    context.expressions[id.index].span
+                );
+            }
+            output.text.push(')');
+            finish_stage(&output.text, depth);
+        },
+        .StringAsStr => renderer.text_operand(&output, context, args[0]),
+        .StringFromStr => {
+            output.text.append("::carven::runtime::String::from_str(");
+            renderer.text_operand(&output, context, args[0]);
+            output.text.push(')');
+        },
+        .StringChars | .StringBytes => {
+            output.text.append(
+                if operation == .StringBytes {
+                    "(::carven::runtime::text_bytes)("
+                } else { "(::carven::runtime::text_chars)(" }
+            );
+            renderer.text_operand(&output, context, args[0]);
+            output.text.push(')');
+        },
+        .CharFromU32 => {
+            output.dependencies.runtime(scalar_check_header);
+            output.text.append("::carven::runtime::check_scalar(");
+            renderer.snapshot(&output, context, args[0]);
+            output.text.push(')');
+        },
+        .FloatIsFinite | .CharFromU32Unchecked => {
+            if operation == .FloatIsFinite => output.dependencies.runtime(numeric_float_header);
+            output.text.append(
+                match operation {
+                    .FloatIsFinite => "::std::isfinite(",
+                    .CharFromU32Unchecked => "static_cast<char32_t>(",
+                    _ => "",
+                }
+            );
+            renderer.value(&output, context, args[0]);
+            output.text.append(")");
+        },
+        .VectorNew | .StringNew => {
+            renderer.write_type(&output.text, context.expressions[id.index].value_type);
+            output.text.append("{}");
+        },
+        .VectorWithCapacity | .VectorFromSlice => {
+            renderer.write_type(&output.text, context.expressions[id.index].value_type);
+            output.text.append(
+                if operation == .VectorWithCapacity {
+                    "::with_capacity("
+                } else {
+                    "::from_slice(::carven::runtime::slice("
+                }
+            );
+            if operation == .VectorWithCapacity => renderer.snapshot(&output, context, args[0]);
+            else => renderer.observe_operand(&output, context, args[0]);
+            output.text.append(if operation == .VectorWithCapacity { ")" } else { "))" });
+        },
+        .VectorReserve
+            | .VectorRemove
+            | .VectorPop
+            | .VectorTruncate
+            | .VectorClear
+            | .VectorAppend
+            | .StringClear => {
+            output.text.append("(");
+            renderer.place(&output, context, args[0]);
+            output.text.append(
+                match operation {
+                    .VectorReserve => ").reserve(",
+                    .VectorRemove => ").remove(",
+                    .VectorPop => ").pop(",
+                    .VectorTruncate => ").truncate(",
+                    .VectorAppend => ").append(::carven::runtime::slice(",
+                    _ => ").clear(",
+                }
+            );
+            match operation {
+                .VectorAppend => renderer.observe_operand(&output, context, args[1]),
+                .VectorReserve | .VectorRemove | .VectorTruncate => renderer.snapshot(
+                    &output,
+                    context,
+                    args[1]
+                ),
+                _ => {},
+            }
+            if operation == .VectorRemove || operation == .VectorPop {
+                if operation == .VectorRemove => output.text.append(", ");
+                renderer.write_site(
+                    &output.text,
+                    context.source,
+                    context.expressions[id.index].span
+                );
+            }
+            output.text.append(if operation == .VectorAppend { "))" } else { ")" });
+        },
+        .StrFromUtf8Unchecked => {
+            output.text.append("::carven::runtime::utf8_text(::carven::runtime::slice(");
+            renderer.observe_operand(&output, context, args[0]);
+            output.text.append("))");
+        },
+        .StringAppend => {
+            output.text.push('(');
+            renderer.place(&output, context, args[0]);
+            output.text.append(").append(");
+            renderer.text_operand(&output, context, args[1]);
+            output.text.push(')');
+        },
+        .SequenceContains | .SequenceIndexOf => search_sequence(
+            renderer,
+            &output,
+            context,
+            id,
+            operation,
+            args
+        ),
+        .SequenceFirst | .SequenceLast => assert(
+            false,
+            "sequence endpoints lower to checked indices"
+        ),
+        .Swap => {
+            output.text.append("([&]() { auto& cv_left = ");
+            renderer.place(&output, context, args[0]);
+            output.text.append("; auto& cv_right = ");
+            renderer.place(&output, context, args[1]);
+            output.text.append(
+                "; if (::std::addressof(cv_left) != ::std::addressof(cv_right)) ::std::swap(cv_left, cv_right); }())"
+            );
+        },
+        .VectorPush | .StringPush => {
+            match renderer.append(context, args[0], args[1]) {
+                .Factory(call) => {
+                    output.text.append("(");
+                    renderer.place(&output, context, args[0]);
+                    output.text.append(if call { ").push_result(" } else { ").push_from(" });
+                    renderer.write_factory(&output, context, args[1], call);
+                    output.text.append(")");
+                    return;
+                },
+                .Argument(place, input) => {
+                    let direct = place != .Bound;
+                    let named = place == .Named;
+                    if !named =>
+                        output.text.append(if direct { "(" } else { "([&]() { auto& cv_dst = " });
+                    renderer.place(&output, context, args[0]);
+                    if !named => output.text.append(if direct { ")" } else { "; cv_dst" });
+                    output.text.append(
+                        match input.use {
+                            .Take => ".push_owned(",
+                            .Read => ".push_copy(",
+                            _ => ".push(",
+                        }
+                    );
+                    if input.use == .Observe => renderer.snapshot(&output, context, input.value);
+                    else => renderer.value(&output, context, input.value);
+                    output.text.append(if direct { ")" } else { "); }())" });
+                    return;
+                },
+                .Staged(copies) => {
+                    output.text.append("([&]() { auto& cv_dst = ");
+                    renderer.place(&output, context, args[0]);
+                    // Staging separates operand cleanup from growth. Only the element's
+                    // delivery contract determines whether that snapshot must move.
+                    if copies {
+                        output.text.append("; const auto cv_value = ");
+                        renderer.snapshot(&output, context, args[1]);
+                        output.text.append("; cv_dst.push(cv_value); }())");
+                    } else {
+                        output.text.append("; auto cv_value = ");
+                        renderer.value(&output, context, args[1]);
+                        output.text.append("; cv_dst.push(::std::move(cv_value)); }())");
+                    }
+                },
+            }
+        },
+        .SequenceLength | .StringByteLength | .SequenceIsEmpty | .VectorCapacity => {
+            output.text.append("(");
+            renderer.observe_operand(&output, context, args[0]);
+            output.text.append(
+                match operation {
+                    .SequenceIsEmpty => ").empty()",
+                    .VectorCapacity => ").capacity()",
+                    _ => ").size()",
+                }
+            );
+        },
+        .SequenceSlice => {
+            if args.length() == 3 {
+                let direct = renderer.direct_slice(context, args);
+                let depth = if direct { 0usize } else { begin_stage(&output.text, args.length()) };
+                if !direct {
+                    stage_break(&output.text, depth);
+                    output.text.append("const auto cv_view = ");
+                }
+                output.text.append("::carven::runtime::slice(");
+                renderer.observe_operand(&output, context, args[0]);
+                if direct {
+                    output.text.append(").slice(");
+                    renderer.snapshot(&output, context, args[1]);
+                    output.text.append(", ");
+                    renderer.snapshot(&output, context, args[2]);
+                    output.text.append(", ");
+                } else {
+                    output.text.append(");");
+                    stage_break(&output.text, depth);
+                    output.text.append("const auto cv_begin = ");
+                    renderer.snapshot(&output, context, args[1]);
+                    output.text.push(';');
+                    stage_break(&output.text, depth);
+                    output.text.append("const auto cv_end = ");
+                    renderer.snapshot(&output, context, args[2]);
+                    output.text.push(';');
+                    stage_break(&output.text, depth);
+                    output.text.append("return cv_view.slice(cv_begin, cv_end, ");
+                }
+                renderer.write_site(
+                    &output.text,
+                    context.source,
+                    context.expressions[id.index].span
+                );
+                output.text.push(')');
+                if !direct => finish_stage(&output.text, depth);
+            } else {
+                output.text.append("::carven::runtime::slice(");
+                renderer.observe_operand(&output, context, args[0]);
+                output.text.append(")");
+            }
+        },
+        .Simd(operation) => simd(renderer, &output, context, id, operation, args),
+    }
+}

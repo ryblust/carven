@@ -1,5 +1,7 @@
 #pragma once
 
+#include <carven/runtime/value/tuple.hpp>
+
 #include <cstddef>
 #include <tuple>
 #include <type_traits>
@@ -52,19 +54,36 @@ auto visit_native_enum(T&& value, Consumer&& consume) noexcept -> bool {
                 }
                 auto&& payload = std::get<Index>(std::forward<decltype(storage)>(storage));
                 using Payload = std::remove_cvref_t<decltype(payload)>;
-                std::apply(
-                    [&](const auto&... field) noexcept {
+                if constexpr (requires { carven_fields(static_cast<Payload*>(nullptr)); }) {
+                    std::apply(
+                        [&](const auto&... field) noexcept {
+                            std::forward<Consumer>(consume)(
+                                descriptor.first,
+                                std::forward_as_tuple(
+                                    // Form field references without moving their payload.
+                                    // NOLINTNEXTLINE(bugprone-use-after-move)
+                                    std::forward<decltype(payload)>(payload).*field.second...
+                                )
+                            );
+                        },
+                        carven_fields(static_cast<Payload*>(nullptr))
+                    );
+                } else {
+                    // The evaluator stores positional case payloads in a runtime Tuple.
+                    // Its factory already names every leaf type.
+                    using Case = std::remove_cvref_t<decltype(descriptor)>;
+                    using Arguments = NativeEnumArguments<Case>;
+                    [&]<std::size_t... Fields>(std::index_sequence<Fields...>) noexcept {
                         std::forward<Consumer>(consume)(
                             descriptor.first,
                             std::forward_as_tuple(
-                                // This only forms field references; it does not move the payload.
-                                // NOLINTNEXTLINE(bugprone-use-after-move)
-                                std::forward<decltype(payload)>(payload).*field.second...
+                                carven::runtime::tuple_get<Fields>(
+                                    std::forward<decltype(payload)>(payload)
+                                )...
                             )
                         );
-                    },
-                    carven_fields(static_cast<Payload*>(nullptr))
-                );
+                    }(std::make_index_sequence<std::tuple_size_v<Arguments>>());
+                }
             }
             return true;
         };

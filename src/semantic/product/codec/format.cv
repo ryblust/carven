@@ -1,0 +1,105 @@
+import .atoms using {
+    read_bool,
+    read_char,
+    read_string,
+    read_usize,
+    write_bool,
+    write_char,
+    write_string,
+    write_usize
+}
+import .binary using { ProductError }
+import semantic.body.format using { FormatMeasure, FormatPart, FormatSpecification }
+import semantic.product.reference.context using { Decoder, Encoder }
+
+const fn write_format_parts(&encoder: Encoder, value: Vector<FormatPart>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_format_part(&encoder, item);
+    }
+}
+
+const fn read_format_parts(&decoder: Decoder) -> Vector<FormatPart> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<FormatPart> = [];
+    for _ in 0..count {
+        values.push(read_format_part(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_format_part(&encoder: Encoder, value: FormatPart) {
+    match value {
+        .Text(item0) => {
+            encoder.output.byte(0);
+            write_string(&encoder, item0);
+        },
+        .Field(item0, item1) => {
+            encoder.output.byte(1);
+            write_usize(&encoder, item0);
+            write_format_specification(&encoder, item1);
+        },
+    }
+}
+
+private const fn read_format_part(&decoder: Decoder) -> FormatPart throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Text(read_string(&decoder)?),
+        1 => .Field(read_usize(&decoder)?, read_format_specification(&decoder)?),
+        _ => { throw ProductError { message: "invalid FormatPart product tag" }; },
+    };
+}
+
+private const fn write_format_specification(&encoder: Encoder, value: FormatSpecification) {
+    write_char(&encoder, value.fill);
+    write_char(&encoder, value.alignment);
+    write_char(&encoder, value.sign);
+    write_bool(&encoder, value.alternate);
+    write_bool(&encoder, value.zero_pad);
+    write_format_measure(&encoder, value.width);
+    write_format_measure(&encoder, value.precision);
+    write_bool(&encoder, value.locale);
+    write_char(&encoder, value.presentation);
+}
+
+private const fn read_format_specification(
+    &decoder: Decoder
+) -> FormatSpecification throw ProductError => {
+    fill: read_char(&decoder)?,
+    alignment: read_char(&decoder)?,
+    sign: read_char(&decoder)?,
+    alternate: read_bool(&decoder)?,
+    zero_pad: read_bool(&decoder)?,
+    width: read_format_measure(&decoder)?,
+    precision: read_format_measure(&decoder)?,
+    locale: read_bool(&decoder)?,
+    presentation: read_char(&decoder)?,
+};
+
+private const fn write_format_measure(&encoder: Encoder, value: FormatMeasure) {
+    match value {
+        .Absent => {
+            encoder.output.byte(0);
+        },
+        .Literal(item0) => {
+            encoder.output.byte(1);
+            write_usize(&encoder, item0);
+        },
+        .Argument(item0) => {
+            encoder.output.byte(2);
+            write_usize(&encoder, item0);
+        },
+    }
+}
+
+private const fn read_format_measure(&decoder: Decoder) -> FormatMeasure throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Absent,
+        1 => .Literal(read_usize(&decoder)?),
+        2 => .Argument(read_usize(&decoder)?),
+        _ => { throw ProductError { message: "invalid FormatMeasure product tag" }; },
+    };
+}
+

@@ -1,0 +1,742 @@
+import .access using ConflictSet;
+import .catalog using {
+    Catalog,
+    CatalogView,
+    ResultBinding,
+    catalog_view,
+    application_is_rigid,
+    declared_callable,
+    application_parameters,
+    function_source_index,
+    publish_callable,
+    builtin,
+    intern,
+    complete_type_contents,
+    set_callable_state
+}
+import .closures using { closure_head, closure_input, closure_source }
+import .inputs using ReadPort;
+import .model using {
+    AnalysisError,
+    CallableContract,
+    CallableID,
+    ParameterContract,
+    StaticValues,
+    ConstructionRequest,
+    DeclarationSource
+}
+import .resolution using annotation;
+import .visibility using { Audience, reference_visible }
+import .work using retain_observation;
+import frontend.parsing.tree using { SyntaxTypeID, TypeAnnotation }
+import project.model using ParsedModule;
+import semantic.body.closure using inspect_closure;
+import semantic.body.context using {
+    BodyQuery,
+    ClosureObservation,
+    member_query,
+    body_state,
+    query_span,
+    syntax_view
+}
+import semantic.body.result using needs_result_inference;
+import semantic.callable.check using { bind_parameters, inspect_function_head }
+import semantic.callable.contracts using {
+    callable_audience,
+    definition_source,
+    lexical_owner,
+    module_entry,
+    callable_state,
+    contract_signature,
+    require_signature
+}
+import semantic.constant.capability using validate_source;
+import semantic.constant.initialization using module_type_input;
+import semantic.failure.graph using { intern_failures, same_atom }
+import semantic.type.binding using bind_callable_uses;
+import semantic.type.canonical using Type;
+import semantic.type.formation using { prepare_reference, prepare_failures }
+import semantic.type.forms using {
+    ArgumentRef,
+    TypeRef,
+    FailureAtom,
+    FailureTerm,
+    FailureRef,
+    type_form_view,
+    generic_parameters
+}
+import semantic.type.graph using { CallableReplacement, substitute, substitute_failures, type_ref }
+import semantic.type.members using prepare_application_closure;
+import semantic.type.proof using { may, require_failure_payload }
+import semantic.type.query using { ExpectedType, TypeModel, shape, type_model }
+import source.text using { CompileError, Span, compile_error }
+
+// The native declaration grants Write to a holder selected by the caller.
+// Its source shape cannot require tracking an unknown native-written loan.
+private const fn native_write_storage(model: TypeModel, type: TypeRef) -> bool {
+    if may(model, type, .View)
+        || may(model, type, .Pointer)
+        || may(model, type, .Operation)
+        || may(model, type, .CallableView) =>
+        return false;
+    return match shape(model, type) {
+        .CppNamed => may(model, type, .NativeRead),
+        .CppQuery => false,
+        _ => true,
+    };
+}
+
+const fn callable_infers_result(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    callable: CallableID
+) -> bool {
+    let definition = catalog.callables[callable.index].definition;
+    if callable.index != declared_callable(catalog, definition).index => return false;
+    match closure_source(catalog, definition) {
+        .Found(closure) => return catalog.closures[closure].infers_result,
+        .Missing => {},
+    }
+    let source = catalog.function_sources[function_source_index(catalog, callable)];
+    let module = definition_source(catalog.declarations, definition).source;
+    return needs_result_inference(
+        modules[module].syntax.functions[source.declaration],
+        modules[module].syntax.expressions
+    );
+}
+
+private const fn signature_annotation(
+    catalog: CatalogView,
+    module: usize,
+    annotation: TypeAnnotation,
+    span: Span
+) -> ExpectedType throw CompileError =>
+    match annotation {
+        .Inferred => .Infer,
+        .Explicit(id) => {
+            catalog.inputs.read(.TypeSyntax(module, id, .Source), .Require);
+            match catalog.scopes[module].type_expressions[id.index] {
+                .Bound(use) => .Type(type_ref(catalog.type_forms, use)),
+                .FailureParameter(_) => throw compile_error(
+                    span,
+                    "a failure parameter is not an object type"
+                ),
+                .Unbound | .RecordQualifier(_) => {
+                    assert(false, "source signatures read bound type uses");
+                },
+            }
+        },
+    };
+
+private const fn signature_failures(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    module: usize,
+    members: [SyntaxTypeID],
+    surface: Audience
+) -> Vector<FailureRef> throw CompileError {
+    var terms: Vector<FailureTerm> = [];
+    for member in members {
+        let span = modules[module].syntax.types[member.index].span;
+        let atom = match catalog.scopes[module].type_expressions[member.index] {
+            .FailureParameter(parameter) => FailureAtom::Parameter(parameter),
+            .Bound(use) => {
+                let type = type_ref(type_form_view(catalog.output.type_forms), use);
+                require_failure_payload(
+                    type_model(
+                        catalog_view(catalog),
+                        {
+                            inputs: ReadPort::none(),
+                            ...
+                        }
+                    ),
+                    type,
+                    span
+                )?;
+                if !reference_visible(catalog, modules, surface, type) => throw compile_error(
+                    span,
+                    "function failure contract references a declaration with narrower visibility"
+                );
+                FailureAtom::Type(type)
+            },
+            .Unbound | .RecordQualifier(_) => {
+                assert(false, "failure clauses read bound source type uses");
+            },
+        };
+        for previous in terms {
+            if same_atom(previous.atom, atom) =>
+                throw compile_error(span, "failure contract contains the same type more than once");
+        }
+        terms.push({
+            atom: atom,
+            ...
+        });
+    }
+    let reference = intern_failures(&catalog.output.type_forms, { terms: &&terms });
+    return [reference];
+}
+
+private const fn source_signature(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    callable: CallableID
+) -> CallableContract<TypeRef, FailureRef> throw CompileError {
+    let definition = catalog.callables[callable.index].definition;
+    let location = definition_source(catalog.output.declarations, definition);
+    let source = catalog.function_sources[function_source_index(catalog_view(catalog), callable)];
+    let module = location.source;
+    let scope = catalog.output.declarations[definition.index].scope;
+    let surface = Audience {
+        module: modules[module].name,
+        visibility: callable_audience(catalog.output.declarations, definition),
+    };
+    let asynchronous = modules[module].syntax.functions[source.declaration].asynchronous;
+    let constant = modules[module].syntax.functions[source.declaration].constant;
+    let native = match modules[module].syntax.functions[source.declaration].body {
+        .Native(_) => true,
+        .Source(_) => false,
+    };
+    if native
+        && !generic_parameters(type_form_view(catalog.output.type_forms), definition).is_empty() =>
+        throw compile_error(location.span, "native functions cannot declare generic parameters");
+    match scope {
+        .Module => {},
+        .Associated(owner) | .Receiver(owner) => {
+            let kind = match catalog.output.declarations[owner.index].kind {
+                .Nominal(index) => match catalog.output.type_forms.definitions[index].body {
+                    .Record(kind, _) => kind,
+                    _ => {
+                        assert(false, "a class operation has a record owner");
+                    },
+                },
+                _ => {
+                    assert(false, "a class operation has a nominal owner");
+                },
+            };
+            if kind != .Class
+                && modules[module].syntax.functions[source.declaration].role != .TypeBlock =>
+                throw compile_error(location.span, "operations require an ordinary class owner");
+            if catalog.output.declarations[definition.index].visibility == .Export =>
+                throw compile_error(location.span, "class operations inherit their class audience");
+            if native =>
+                throw compile_error(location.span, "native class operations are not supported");
+        },
+    }
+    match scope {
+        .Receiver(_) => {
+            if modules[module].syntax.functions[source.declaration].parameters.is_empty() =>
+                throw compile_error(
+                    location.span,
+                    "a receiver operation requires a self parameter"
+                );
+            if asynchronous => throw compile_error(
+                location.span,
+                "async receiver operations are not supported yet"
+            );
+        },
+        _ => {},
+    }
+
+    let entry = module_entry(catalog.output.declarations, definition, catalog.entries);
+    if entry && modules[module].syntax.functions[source.declaration].parameters.length() > 1 =>
+        throw compile_error(
+            location.span,
+            "main accepts zero parameters or one untyped command-line argument"
+        );
+
+    var parameters: Vector<ParameterContract<TypeRef>> = [];
+    for index in 0..modules[module].syntax.functions[source.declaration].parameters.length() {
+        let parameter = modules[module].syntax.functions[source.declaration].parameters[index];
+        let target = modules[module].syntax.binding_targets[parameter.target.index];
+        if entry {
+            match target.kind {
+                .Tuple(_) => throw compile_error(
+                    parameter.span,
+                    "main requires a named or discarded argument"
+                ),
+                .Name(_) => {},
+            }
+            if parameter.access != .Read || parameter.stage != .Runtime => throw compile_error(
+                parameter.span,
+                "the command-line argument requires runtime Read access"
+            );
+            match parameter.value_type {
+                .Inferred => {},
+                .Explicit(_) => throw compile_error(
+                    parameter.span,
+                    "the command-line argument has its type implicitly"
+                ),
+            }
+        }
+        if native && parameter.stage == .Static =>
+            throw compile_error(parameter.span, "native functions cannot have static parameters");
+        var expected = signature_annotation(
+            catalog_view(catalog),
+            module,
+            parameter.value_type,
+            parameter.span
+        )?;
+        if index == 0 {
+            match scope {
+                .Receiver(_) => {
+                    let receiver = match target.kind {
+                        .Name(name) => name == "self",
+                        .Tuple(_) => false,
+                    };
+                    if !receiver || parameter.stage != .Runtime => throw compile_error(
+                        parameter.span,
+                        "a receiver requires an untyped runtime self parameter"
+                    );
+                    match parameter.value_type {
+                        .Inferred => {},
+                        .Explicit(_) => throw compile_error(
+                            parameter.span,
+                            "self has its class type implicitly"
+                        ),
+                    }
+                    expected = match catalog.output.callable_applications[callable.index].owner {
+                        .Type(type) => .Type(type),
+                        .Module => {
+                            assert(false, "a receiver application retains its class owner");
+                        },
+                    };
+                },
+                _ => {},
+            }
+        }
+        let value = match expected {
+            .Type(type) => type,
+            .Infer => {
+                if entry {
+                    let element = builtin(catalog_view(catalog), .String);
+                    let type = intern(&catalog, .Vector(element));
+                    complete_type_contents(&catalog, []);
+                    TypeRef::Concrete(type)
+                } else {
+                    throw compile_error(parameter.span, "parameters require an explicit type");
+                }
+            },
+        };
+        if native && parameter.access == .Write {
+            let model = type_model(
+                catalog_view(catalog),
+                {
+                    inputs: ReadPort::none(),
+                    ...
+                }
+            );
+            if asynchronous || !native_write_storage(model, value) => throw compile_error(
+                parameter.span,
+                "native Write requires a synchronous owned parameter without tracked views or pointers"
+            );
+        }
+        if !reference_visible(catalog, modules, surface, value) => throw compile_error(
+            parameter.span,
+            "function parameter references a declaration with narrower visibility"
+        );
+        parameters.push({
+            value_type: value,
+            access: parameter.access,
+            stage: parameter.stage
+        });
+    }
+
+    let result = match signature_annotation(
+        catalog_view(catalog),
+        module,
+        modules[module].syntax.functions[source.declaration].result,
+        location.span
+    )? {
+        .Type(type) => type,
+        .Infer => .Concrete(builtin(catalog_view(catalog), .Void)),
+    };
+    if !reference_visible(catalog, modules, surface, result) => throw compile_error(
+        location.span,
+        "function result references a declaration with narrower visibility"
+    );
+    var failures: Vector<FailureRef> = [];
+    let failure_explicit = match modules[module].syntax.functions[source.declaration].failures {
+        .Inferred => false,
+        .Explicit(members) => {
+            failures = signature_failures(modules, &catalog, module, members, surface)?;
+            true
+        },
+    };
+    return {
+        state: .HeadReady,
+        conflicts: ConflictSet::empty(),
+        parameters: &&parameters,
+        result: result,
+        failures: &&failures,
+        failure_explicit: failure_explicit,
+        constant: constant,
+        asynchronous: asynchronous,
+        ...
+    };
+}
+
+private const fn applied_signature(
+    &catalog: Catalog,
+    callable: CallableID
+) -> CallableContract<TypeRef, FailureRef> throw ConstructionRequest {
+    let definition = catalog.callables[callable.index].definition;
+    let original = declared_callable(catalog_view(catalog), definition);
+    let head = require_signature(catalog.callables, original)?;
+    var signature: CallableContract<TypeRef, FailureRef> = {
+        state: .HeadReady,
+        parameters: Vector<ParameterContract<TypeRef>>::from_slice(head.parameters),
+        result: head.result,
+        failures: Vector<FailureRef>::from_slice(head.declared_failures),
+        failure_explicit: head.failure_explicit,
+        constant: head.constant,
+        asynchronous: head.asynchronous,
+        conflicts: ConflictSet::empty(),
+        stable_reads: match closure_source(catalog_view(catalog), definition) {
+            .Found(source) if !catalog.closures[source].capture_access.is_empty() => [true],
+            _ => [],
+        },
+        ...
+    };
+
+    let key = catalog.output.callable_applications[callable.index];
+    let parameters = application_parameters(catalog_view(catalog), key);
+    let replacements: [CallableReplacement; 1] = [
+        {
+            source: original,
+            target: callable
+        }
+    ];
+    for index in 0..signature.parameters.length() {
+        signature.parameters[index].value_type = substitute(
+            &catalog.output.type_forms,
+            signature.parameters[index].value_type,
+            {
+                parameters: parameters,
+                callables: replacements
+            }
+        );
+    }
+    signature.result = substitute(
+        &catalog.output.type_forms,
+        signature.result,
+        {
+            parameters: parameters,
+            callables: replacements
+        }
+    );
+    for index in 0..signature.failures.length() {
+        signature.failures[index] = substitute_failures(
+            &catalog.output.type_forms,
+            signature.failures[index],
+            {
+                parameters: parameters,
+                callables: replacements
+            }
+        );
+    }
+    var roots = Vector<ArgumentRef>::from_slice(key.arguments);
+    match key.owner {
+        .Type(type) => roots.push(.Type(type)),
+        .Module => {},
+    }
+    roots.push(.Type(signature.result));
+    for parameter in signature.parameters {
+        roots.push(.Type(parameter.value_type));
+    }
+    for failure in signature.failures {
+        roots.push(.Failures(failure));
+    }
+
+    prepare_application_closure(&catalog.output.type_forms, roots)?;
+    return signature;
+}
+
+private const fn prepare_signature(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    callable: CallableID,
+    &&signature: CallableContract<TypeRef, FailureRef>,
+    values: StaticValues,
+    preserve_extents: bool,
+    &binding: ResultBinding
+) -> CallableContract<TypeRef, FailureRef> throw CompileError + ConstructionRequest {
+    let definition = catalog.callables[callable.index].definition;
+    let location = definition_source(catalog.declarations, definition);
+    var input = module_type_input(modules, catalog, location.source, values);
+    input.catalog.preserve_extent_recipes = preserve_extents;
+    input.environment = .Callable(callable);
+    input.lexical = lexical_owner(catalog.declarations, definition);
+    var state = body_state(false);
+    var prepared = &&signature;
+    if !prepared.parameters.is_empty() && application_is_rigid(input.catalog, callable) =>
+        state.demand = .Checking;
+    for index in 0..prepared.parameters.length() {
+        prepared.parameters[index].value_type = prepare_reference(
+            input,
+            prepared.parameters[index].value_type,
+            .Missing,
+            &state
+        )?;
+    }
+
+    for index in 0..prepared.failures.length() {
+        prepared.failures[index] = prepare_failures(
+            input,
+            prepared.failures[index],
+            .Missing,
+            &state
+        )?;
+    }
+    state.demand = .None;
+    // Only the result can use the declaration's value parameters. A missing
+    // static input preserves the extent recipe for the actual instance.
+    match (prepared.result, closure_source(catalog, definition)) {
+        (.Bound(_), .Missing) => {
+            let source = catalog.function_sources[function_source_index(catalog, callable)];
+            let declaration = addressof(
+                modules[location.source].syntax.functions[source.declaration]
+            );
+            if declaration->result_has_values {
+                bind_parameters(input, *declaration, prepared.parameters, &state)?;
+                state.demand = .Checking;
+            }
+        },
+        _ => {},
+    }
+    prepared.result = prepare_reference(input, prepared.result, .Missing, &state)?;
+    if state.demand == .Incomplete {
+        for parameter in prepared.parameters {
+            if parameter.stage == .Static => binding = .Declared;
+        }
+    }
+    return prepared;
+}
+
+// The normal closure check still completes before a collected fact is published.
+private const fn closure_query(
+    module: ParsedModule,
+    source: DeclarationSource,
+    catalog: Catalog,
+    owner: usize,
+    observation: ClosureObservation
+) -> BodyQuery {
+    if source.source != observation.source => return .Inactive;
+    match (catalog.observation_budget, observation.target, observation.result) {
+        (.Bounded(work), .Found(.Members(_, wanted)), .Missing) =>
+            return member_query(work.remaining, wanted, []),
+        (.Bounded(work), .Found(target), .Missing) => {
+            let span = query_span(target);
+            let site = module.syntax.expressions[catalog.closures[owner].site.index].span;
+            if site.start <= span.start && span.end <= site.end =>
+                return .Recording(target, work.remaining, .Missing);
+        },
+        _ => {},
+    }
+    return .Inactive;
+}
+
+const fn validate_result_visibility(
+    modules: [ParsedModule],
+    catalog: Catalog,
+    callable: CallableID,
+    result: TypeRef
+) throw CompileError {
+    let definition = catalog.callables[callable.index].definition;
+    let location = definition_source(catalog.output.declarations, definition);
+    let module = location.source;
+    let surface = Audience {
+        module: modules[module].name,
+        visibility: callable_audience(catalog.output.declarations, definition),
+    };
+    if !reference_visible(catalog, modules, surface, result) => throw compile_error(
+        location.span,
+        "function result references a declaration with narrower visibility"
+    );
+}
+
+const fn complete_signature(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    callable: CallableID,
+    values: StaticValues,
+    infer: bool,
+    &observation: ClosureObservation
+) throw AnalysisError + ConstructionRequest {
+    let definition = catalog.callables[callable.index].definition;
+    let state = callable_state(catalog.callables, callable);
+    match state {
+        .HeadReady | .Prepared | .FailuresOnly | .FailureSolved | .Closed => return,
+        .Pending | .Resolving => {},
+    }
+    let location = definition_source(catalog.output.declarations, definition);
+    if state == .Resolving => throw AnalysisError {
+        module: location.source,
+        error: {
+            span: location.span,
+            message: "callable signature dependencies form a cycle",
+            ...
+        },
+    };
+    let original = callable.index == declared_callable(catalog_view(catalog), definition).index;
+    let closure = closure_source(catalog_view(catalog), definition);
+    match closure {
+        .Found(_) => {},
+        .Missing => {
+            let source_index = function_source_index(catalog_view(catalog), callable);
+            let source = catalog.function_sources[source_index].declaration;
+            let end = modules[location.source].syntax.functions[source].signature_span.end as usize;
+            bind_callable_uses(modules, &catalog, callable, if infer { ~0usize } else { end })?;
+        },
+    }
+    set_callable_state(&catalog, callable, .Resolving);
+    try {
+        let signature = if original {
+            match closure {
+                .Found(source) => closure_head(catalog_view(catalog), source),
+                .Missing => source_signature(modules, &catalog, callable)?,
+            }
+        } else {
+            applied_signature(&catalog, callable)?
+        };
+        var binding = ResultBinding::Shared;
+        var prepared = prepare_signature(
+            modules,
+            catalog_view(catalog),
+            callable,
+            &&signature,
+            values,
+            match observation.target {
+                .Found(.Completion(_, _)) => true,
+                _ => false,
+            },
+            &binding
+        )?;
+        if original && binding == .Declared {
+            let index = function_source_index(catalog_view(catalog), callable);
+            catalog.function_sources[index].result_binding = binding;
+        }
+        let check_body = infer
+            || (original
+                && match closure {
+                .Found(_) => true,
+                .Missing => false,
+                });
+        var query = BodyQuery::Inactive;
+        if check_body {
+            let module = location.source;
+            var body = body_state(false);
+            if infer => body.function_result = .Inferred(.Infer);
+            let checked = match closure {
+                .Found(source) => {
+                    body.query = closure_query(
+                        modules[module],
+                        location,
+                        catalog,
+                        source,
+                        observation
+                    );
+                    var input = module_type_input(modules, catalog_view(catalog), module, values);
+                    input.environment = .Callable(callable);
+                    input.return_target = .Function(prepared.result);
+                    input.failures = prepared.failures;
+                    input.await_allowed = false;
+                    input.purpose = .Value;
+                    try {
+                        inspect_closure(
+                            closure_input(input, source),
+                            source,
+                            contract_signature(prepared),
+                            &body
+                        )?
+                    } catch {
+                        CompileError(_) | ConstructionRequest(_) => {
+                            retain_observation(&catalog.observation_budget, body.query);
+                            rethrow;
+                        },
+                    }
+                },
+                .Missing => {
+                    let view = catalog_view(catalog);
+                    let source = view.function_sources[function_source_index(view, callable)];
+                    inspect_function_head(
+                        view,
+                        {
+                            syntax: syntax_view(
+                                modules[module].syntax,
+                                modules[module].source.bytes
+                            ),
+                            functions: modules[module].syntax.functions,
+                            source: source,
+                            environment: .Callable(callable),
+                            values: values,
+                        },
+                        contract_signature(prepared),
+                        &body
+                    )?
+                },
+            };
+            match closure {
+                .Found(source) => {
+                    // Formation is independent of whether a later invocation can run statically.
+                    try {
+                        validate_source(
+                            catalog.callables,
+                            catalog.output.functions,
+                            module,
+                            body.output,
+                            []
+                        )?;
+                    } catch {
+                        AnalysisError(_) => { prepared.constant = false; },
+                    }
+                    if original {
+                        var unused: Vector<usize> = [];
+                        for index in 0..body.captures.length() {
+                            if !body.captures[index].used => unused.push(index);
+                        }
+                        catalog.closures[source].unused_captures = &&unused;
+                    }
+                },
+                .Missing => {},
+            }
+            if infer {
+                validate_result_visibility(modules, catalog, callable, checked.result)?;
+                let selected = body.deferred_type_branch
+                    || match body.function_result {
+                        .Instance => true,
+                        _ => false,
+                    };
+                match closure {
+                    .Missing if selected => {
+                        let index = function_source_index(catalog_view(catalog), callable);
+                        catalog.function_sources[index].result_binding = .Inferred;
+                    },
+                    _ => {},
+                }
+                prepared.result = checked.result;
+            }
+            query = (&&body).query;
+            retain_observation(&catalog.observation_budget, query);
+        }
+
+        publish_callable(modules, &catalog, callable, &&prepared);
+        match query {
+            .Recording(_, _, answer) => { observation.result = answer; },
+            // Only a completed closure contributes to a retry of the enclosing body.
+            .Collecting(_, collected) => observation.members.append(collected.hits),
+            _ => {},
+        }
+    } catch {
+        CompileError(error) => {
+            set_callable_state(&catalog, callable, .Pending);
+            throw AnalysisError {
+                module: location.source,
+                error: error
+            };
+        },
+        ConstructionRequest(_) => {
+            set_callable_state(&catalog, callable, .Pending);
+            rethrow;
+        },
+    }
+}

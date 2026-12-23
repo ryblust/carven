@@ -1,0 +1,40 @@
+import "native_callables.hpp";
+
+private enum Input {
+    Value(i32),
+    Other,
+}
+
+private const fn trace_value(&trace: u64, digit: u64, value: i32) -> i32 {
+    trace = trace * 10 + digit;
+    return value;
+}
+
+private const fn observe(&trace: u64, input: Input) -> Input {
+    trace_value(&trace, 1, 0);
+    return input;
+}
+
+private fn select(&trace: u64, input: Input, accepts: bool) -> i32 =>
+    match observe(&trace, input) {
+        .Value((trace_value(&trace, 2, 0))..=(trace_value(&trace, 3, 5)))
+        if trace_value(&trace, 4, 0) == 0 && accepts => {
+            let cleanup = ::native_callables::Cleanup(true);
+            trace_value(&trace, 5, 15)
+        },
+        .Value(value) if trace_value(&trace, 6, value) > 0 => trace_value(&trace, 7, value + 20),
+        _ => trace_value(&trace, 8, 30),
+    };
+
+private fn main() {
+    for (input, accepts) in [
+        (Input::Value(5), true),
+        (Input::Value(5), false),
+        (Input::Value(-1), true),
+        (Input::Other, true),
+    ] {
+        var trace = 0u64;
+        let result = select(&trace, input, accepts);
+        println(result, trace);
+    }
+}

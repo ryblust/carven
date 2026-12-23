@@ -1,0 +1,311 @@
+import .group using start_group;
+import .model using { Input, ProgramView, Transfer, selected, unavailable_error }
+import .stack using { Completion, Machine, pop_value, push, push_unit, require_environment }
+import .task using enqueue;
+import evaluation.native.pending using {
+    wait_clock,
+    AwaitNative,
+    NativeProgress,
+    advance_pending,
+    cancel_pending,
+    check_pending,
+    discard_pending,
+    external_wakeup,
+    poll_pending,
+    read_input,
+    timer,
+    wait_pending
+}
+import evaluation.value.storage using {
+    ColdOperation,
+    bits,
+    own_root,
+    release_storage,
+    object_row,
+    object_slot,
+    object_type
+}
+import semantic.program.model using ValueID;
+
+const fn await_operation(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    id: ValueID,
+    base: usize
+) -> Completion throw Transfer {
+    let held = pop_value(&machine);
+    return activate_operation(
+        source.program,
+        &machine,
+        activation,
+        {
+            held: held,
+            result: source.expressions[id.index].value_type,
+            source: source.source,
+            span: source.expressions[id.index].span
+        },
+        base
+    )?;
+}
+
+const fn activate_operation(
+    program: ProgramView,
+    &machine: Machine,
+    activation: usize,
+    waiting: AwaitNative,
+    base: usize
+) -> Completion throw Transfer {
+    let held = waiting.held;
+    let span = waiting.span;
+    let result = waiting.result;
+    let source = waiting.source;
+    let object = selected(source, span, machine.state.result.memory, held)?;
+    return match object_row(machine.state.result.memory, object.index)[0].kind {
+        .Pending(_) => {
+            push(&machine, activation, .Retained(held));
+            check_pending(program, waiting, machine.state)?;
+            park_native(&machine, activation, waiting)
+        },
+        _ => {
+            let operation = match object_row(machine.state.result.memory, object.index)[0].kind {
+                .Operation(value) => value,
+                _ => {
+                    assert(false, "checked await consumes a cold operation");
+                },
+            };
+            match operation.target {
+                .Compose(_) | .Timeout(_, _, _) =>
+                    start_group(program, &machine, activation, waiting, operation)?,
+                .Source(function) => {
+                    // Captures are delivered once at construction. Detach owned
+                    // inputs before releasing the consumed owner, then invoke.
+                    for capture in operation.captures {
+                        if capture.owned {
+                            let address = own_root(
+                                &machine.state.result.memory,
+                                capture.value.object
+                            );
+                            machine.tasks[machine.current].values.push(address);
+                        } else {
+                            machine.tasks[machine.current].values.push(capture.value);
+                        }
+                    }
+                    let slot = object_slot(machine.state.result.memory, object.index);
+                    match machine.state.result.memory.values.payloads[slot].kind {
+                        .Operation(&value) => { value.captures.clear(); },
+                        _ => {},
+                    }
+                    release_storage(&machine.state.result.memory, held);
+                    push(
+                        &machine,
+                        activation,
+                        .Invoke({
+                            target: { index: function },
+                            base: base,
+                            source: source,
+                            span: span,
+                            mode: .Execute,
+                        })
+                    );
+                    .Queued
+                },
+                .Provided(identity) => match identity {
+                    .CancelPoint => {
+                        release_storage(&machine.state.result.memory, held);
+                        if machine.state.validation != .None
+                            || machine.state.purpose == .TypeDependency =>
+                            throw unavailable_error(
+                                source,
+                                span,
+                                "cancellation is not permitted while resolving a type dependency"
+                            );
+                        if machine.tasks[machine.current].cancelled =>
+                            throw .Cancelled(source, span);
+                        push_unit(program, &machine);
+                        .Completed
+                    },
+                    .YieldOnce | .Checkpoint => {
+                        release_storage(&machine.state.result.memory, held);
+                        let checkpoint = identity == .Checkpoint;
+                        if checkpoint && machine.tasks[machine.current].cancelled =>
+                            throw .Cancelled(source, span);
+                        push(&machine, activation, .ResumeYield(source, span, checkpoint));
+                        enqueue(&machine, machine.current);
+                        .Queued
+                    },
+                    .ReadInput | .WaitUntil => {
+                        if machine.tasks[machine.current].cancelled {
+                            release_storage(&machine.state.result.memory, held);
+                            throw .Cancelled(source, span);
+                        }
+                        let type = object_type(machine.state.result.memory, object.index);
+                        let first = bits(
+                            machine.state.result.memory,
+                            operation.captures[0].value.object
+                        );
+                        let limit = if identity == .ReadInput {
+                            bits(
+                                machine.state.result.memory,
+                                operation.captures[1].value.object
+                            ) as usize
+                        } else { 0usize };
+                        release_storage(&machine.state.result.memory, held);
+                        require_environment(&machine, source, span)?;
+                        let action = if identity == .ReadInput {
+                            read_input(first as u8, limit, type, &machine.state)
+                        } else {
+                            timer(first as i64, type, &machine.state)
+                        };
+                        push(&machine, activation, .Retained(action));
+                        park_native(
+                            &machine,
+                            activation,
+                            {
+                                held: action,
+                                result: result,
+                                source: source,
+                                span: span
+                            }
+                        )
+                    },
+                    .CancelRequested | .MonotonicNow => {
+                        assert(false, "a synchronous provider is not a cold operation");
+                    },
+                },
+            }
+        },
+    };
+}
+
+private const fn park_native(
+    &machine: Machine,
+    activation: usize,
+    waiting: AwaitNative
+) -> Completion {
+    if machine.tasks[machine.current].cancelled => cancel_pending(waiting, machine.state);
+    push(&machine, activation, .AwaitNative(waiting));
+    return .Queued;
+}
+
+private const fn parked(machine: Machine, id: usize) -> AwaitNative {
+    match machine.tasks[id].pending.last().kind {
+        .AwaitNative(wait) | .CompleteNative(wait) => return wait,
+        _ => assert(false, "a suspended native operation retains its work"),
+    }
+}
+
+const fn poll_native(&machine: Machine) {
+    var index = 0usize;
+    while index < machine.native_waits.length() {
+        let id = machine.native_waits[index];
+        let waiting = parked(machine, id);
+        match poll_pending(waiting, machine.state) {
+            .Waiting => { index += 1; },
+            .Runnable => {
+                machine.native_waits.remove(index);
+                enqueue(&machine, id);
+            },
+            .Finished => {
+                machine.tasks[id].pending.last().kind = .CompleteNative(waiting);
+                machine.native_waits.remove(index);
+                enqueue(&machine, id);
+            },
+        }
+    }
+}
+
+// After polling and exhausting the ready queue, only a timer or an external
+// source can make progress. Stop through the ordinary cancellation and drain path.
+const fn stop_if_stalled(&machine: Machine) -> bool {
+    if machine.native_waits.is_empty() => return false;
+    for id in machine.native_waits {
+        if external_wakeup(parked(machine, id), machine.state) => return false;
+    }
+    let id = machine.native_waits.first();
+    let first = parked(machine, id);
+    var source = first.source;
+    var span = first.span;
+    for work in machine.tasks[id].pending {
+        match work.kind {
+            .FunctionExit(call) => {
+                source = call.source;
+                span = call.span;
+            },
+            _ => {},
+        }
+    }
+    machine.stopping = .Stop(
+        unavailable_error(source, span, "no runnable task can advance local operations")
+    );
+    return true;
+}
+
+const fn wait_native(machine: Machine, limited: bool, deadline: i64) -> bool {
+    if machine.native_waits.is_empty() => return false;
+    let first = parked(machine, machine.native_waits.first());
+    if machine.native_waits.length() == 1 =>
+        return wait_pending(first, machine.state, limited, deadline);
+    // Each opaque provider supplies its own wait source. Bound an individual wait
+    // so a different provider can wake the session before the caller's deadline.
+    let now = wait_clock();
+    let slice = if limited && deadline <= now + 1000000 { deadline } else { now + 1000000 };
+    for id in machine.native_waits {
+        if wait_pending(parked(machine, id), machine.state, true, slice) => return true;
+    }
+    return false;
+}
+
+const fn cancel_native(&machine: Machine, quantum: usize) -> NativeProgress {
+    if !machine.draining {
+        machine.draining = true;
+        machine.native_waits.clear();
+        machine.drain_cursor = 0;
+        for id in 0..machine.tasks.length() {
+            if machine.tasks[id].pending.is_empty() => continue;
+            match machine.tasks[id].pending.last().kind {
+                .AwaitNative(action) | .CompleteNative(action) => {
+                    cancel_pending(action, machine.state);
+                    machine.native_drains.push(id);
+                    machine.tasks[id].status = .Ready;
+                },
+                _ => {},
+            }
+        }
+    }
+    var remaining = quantum.min(machine.native_drains.length());
+    while remaining != 0 {
+        remaining -= 1;
+        let index = machine.drain_cursor;
+        let id = machine.native_drains[index];
+        let action = parked(machine, id);
+        match advance_pending(action, machine.state) {
+            .Finished => {
+                discard_pending(action, machine.state);
+                machine.tasks[id].pending.pop();
+                machine.native_drains.remove(index);
+            },
+            .Runnable => {
+                machine.tasks[id].status = .Ready;
+                machine.drain_cursor += 1;
+            },
+            .Waiting => {
+                machine.tasks[id].status = .Native;
+                machine.drain_cursor += 1;
+            },
+        }
+        if machine.drain_cursor == machine.native_drains.length() => machine.drain_cursor = 0;
+    }
+    machine.native_waits.clear();
+    for id in machine.native_drains {
+        match machine.tasks[id].status {
+            .Native => machine.native_waits.push(id),
+            _ => {},
+        }
+    }
+    if machine.native_drains.is_empty() {
+        machine.draining = false;
+        return .Finished;
+    }
+    return if machine.native_waits.length() == machine.native_drains.length() { .Waiting } else { .Runnable };
+}

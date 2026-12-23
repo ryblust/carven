@@ -1,0 +1,320 @@
+import .binary using ProductError;
+import .fields using { read_syntax_type_id, write_syntax_type_id }
+import .tags using { output_stream_tags, read_tag, write_tag }
+import .types using { read_type_parameter, write_type_parameter }
+import frontend.parsing.tree using TypeAnnotation;
+import output.capture using PrintMode;
+import semantic.product.reference.context using {
+    Decoder,
+    Encoder,
+    read_reference,
+    write_reference
+}
+import semantic.program.model using { CallableID, DeclID, FunctionID, StaticRootID }
+import semantic.type.canonical using { BuiltinType, TypeID, archived_builtin, builtin_tag }
+import semantic.type.forms using { BoundTypeID, FailureAtom, FailureRef, FailureSetID, TypeRef }
+
+const fn write_string(&encoder: Encoder, value: String) => encoder.output.text(value);
+const fn read_string(&decoder: Decoder) -> String throw ProductError => decoder.input.text()?;
+
+const fn write_static_root_id(&encoder: Encoder, value: StaticRootID) =>
+    write_reference(&encoder, .Root, value.index);
+
+const fn read_static_root_id(&decoder: Decoder) -> StaticRootID throw ProductError => {
+    index: read_reference(&decoder, .Root)?
+};
+
+const fn write_indices(&encoder: Encoder, value: Vector<usize>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_usize(&encoder, item);
+    }
+}
+
+const fn read_indices(&decoder: Decoder) -> Vector<usize> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<usize> = [];
+    for _ in 0..count {
+        values.push(read_usize(&decoder)?);
+    }
+    return values;
+}
+
+const fn write_usize(&encoder: Encoder, value: usize) => encoder.output.count(value);
+const fn read_usize(&decoder: Decoder) -> usize throw ProductError => decoder.input.count()?;
+
+const fn write_type_ref(&encoder: Encoder, value: TypeRef) {
+    match value {
+        .Concrete(item0) => {
+            encoder.output.byte(0);
+            write_type_id(&encoder, item0);
+        },
+        .Bound(item0) => {
+            encoder.output.byte(1);
+            write_bound_type_id(&encoder, item0);
+        },
+    }
+}
+
+const fn read_type_ref(&decoder: Decoder) -> TypeRef throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Concrete(read_type_id(&decoder)?),
+        1 => .Bound(read_bound_type_id(&decoder)?),
+        _ => { throw ProductError { message: "invalid TypeRef product tag" }; },
+    };
+}
+
+const fn write_type_id(&encoder: Encoder, value: TypeID) =>
+    write_reference(&encoder, .Type, value.index);
+
+const fn read_type_id(&decoder: Decoder) -> TypeID throw ProductError => {
+    index: read_reference(&decoder, .Type)?
+};
+
+const fn write_bound_type_id(&encoder: Encoder, value: BoundTypeID) =>
+    write_reference(&encoder, .Bound, value.index);
+
+const fn read_bound_type_id(&decoder: Decoder) -> BoundTypeID throw ProductError => {
+    index: read_reference(&decoder, .Bound)?
+};
+
+const fn write_bool(&encoder: Encoder, value: bool) => encoder.output.boolean(value);
+const fn read_bool(&decoder: Decoder) -> bool throw ProductError => decoder.input.boolean()?;
+
+const fn write_static_roots(&encoder: Encoder, value: Vector<StaticRootID>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_static_root_id(&encoder, item);
+    }
+}
+
+const fn read_static_roots(&decoder: Decoder) -> Vector<StaticRootID> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<StaticRootID> = [];
+    for _ in 0..count {
+        values.push(read_static_root_id(&decoder)?);
+    }
+    return values;
+}
+
+const fn write_u64(&encoder: Encoder, value: u64) => encoder.output.integer(value);
+const fn read_u64(&decoder: Decoder) -> u64 throw ProductError => decoder.input.integer()?;
+
+const fn write_char(&encoder: Encoder, value: char) =>
+    encoder.output.integer((value as u32) as u64);
+
+const fn read_char(&decoder: Decoder) -> char throw ProductError => decoder.input.character()?;
+
+const fn write_callable_id(&encoder: Encoder, value: CallableID) =>
+    write_reference(&encoder, .Callable, value.index);
+
+const fn read_callable_id(&decoder: Decoder) -> CallableID throw ProductError => {
+    index: read_reference(&decoder, .Callable)?
+};
+
+const fn write_function_id(&encoder: Encoder, value: FunctionID) =>
+    write_reference(&encoder, .Function, value.index);
+
+const fn read_function_id(&decoder: Decoder) -> FunctionID throw ProductError => {
+    index: read_reference(&decoder, .Function)?
+};
+
+const fn write_print_mode(&encoder: Encoder, value: PrintMode) {
+    write_tag(&encoder, value.stream);
+    write_bool(&encoder, value.newline);
+}
+
+const fn read_print_mode(&decoder: Decoder) -> PrintMode throw ProductError => {
+    stream: read_tag(&decoder, output_stream_tags)?,
+    newline: read_bool(&decoder)?,
+};
+
+const fn write_failures(&encoder: Encoder, value: Vector<FailureRef>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_failure_ref(&encoder, item);
+    }
+}
+
+const fn read_failures(&decoder: Decoder) -> Vector<FailureRef> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<FailureRef> = [];
+    for _ in 0..count {
+        values.push(read_failure_ref(&decoder)?);
+    }
+    return values;
+}
+
+const fn write_failure_ref(&encoder: Encoder, value: FailureRef) {
+    match value {
+        .Recipe(item0) => {
+            encoder.output.byte(0);
+            write_failure_set_id(&encoder, item0);
+        },
+        .Callable(item0) => {
+            encoder.output.byte(1);
+            write_callable_id(&encoder, item0);
+        },
+    }
+}
+
+const fn read_failure_ref(&decoder: Decoder) -> FailureRef throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Recipe(read_failure_set_id(&decoder)?),
+        1 => .Callable(read_callable_id(&decoder)?),
+        _ => { throw ProductError { message: "invalid FailureRef product tag" }; },
+    };
+}
+
+private const fn write_failure_set_id(&encoder: Encoder, value: FailureSetID) =>
+    write_reference(&encoder, .Failure, value.index);
+
+private const fn read_failure_set_id(&decoder: Decoder) -> FailureSetID throw ProductError => {
+    index: read_reference(&decoder, .Failure)?
+};
+
+const fn write_type_refs(&encoder: Encoder, value: Vector<TypeRef>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_type_ref(&encoder, item);
+    }
+}
+
+const fn read_type_refs(&decoder: Decoder) -> Vector<TypeRef> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<TypeRef> = [];
+    for _ in 0..count {
+        values.push(read_type_ref(&decoder)?);
+    }
+    return values;
+}
+
+const fn write_decl_id(&encoder: Encoder, value: DeclID) =>
+    write_reference(&encoder, .Declaration, value.index);
+
+const fn read_decl_id(&decoder: Decoder) -> DeclID throw ProductError => {
+    index: read_reference(&decoder, .Declaration)?
+};
+
+const fn write_flags(&encoder: Encoder, value: Vector<bool>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_bool(&encoder, item);
+    }
+}
+
+const fn read_flags(&decoder: Decoder) -> Vector<bool> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<bool> = [];
+    for _ in 0..count {
+        values.push(read_bool(&decoder)?);
+    }
+    return values;
+}
+
+const fn write_callables(&encoder: Encoder, value: Vector<CallableID>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_callable_id(&encoder, item);
+    }
+}
+
+const fn read_callables(&decoder: Decoder) -> Vector<CallableID> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<CallableID> = [];
+    for _ in 0..count {
+        values.push(read_callable_id(&decoder)?);
+    }
+    return values;
+}
+
+const fn write_type_rows(&encoder: Encoder, value: Vector<Vector<TypeRef>>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_type_refs(&encoder, item);
+    }
+}
+
+const fn read_type_rows(&decoder: Decoder) -> Vector<Vector<TypeRef>> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<Vector<TypeRef>> = [];
+    for _ in 0..count {
+        values.push(read_type_refs(&decoder)?);
+    }
+    return values;
+}
+
+const fn write_builtin_type(&encoder: Encoder, value: BuiltinType) =>
+    encoder.output.byte(builtin_tag(value));
+
+const fn read_builtin_type(&decoder: Decoder) -> BuiltinType throw ProductError =>
+    match archived_builtin(decoder.input.byte()?) {
+        .Found(kind) => kind,
+        .Missing => throw ProductError { message: "invalid BuiltinType product tag" },
+    };
+
+const fn write_types(&encoder: Encoder, value: Vector<TypeID>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_type_id(&encoder, item);
+    }
+}
+
+const fn read_types(&decoder: Decoder) -> Vector<TypeID> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<TypeID> = [];
+    for _ in 0..count {
+        values.push(read_type_id(&decoder)?);
+    }
+    return values;
+}
+
+const fn write_failure_atom(&encoder: Encoder, value: FailureAtom) {
+    match value {
+        .Type(item0) => {
+            encoder.output.byte(0);
+            write_type_ref(&encoder, item0);
+        },
+        .Parameter(item0) => {
+            encoder.output.byte(1);
+            write_type_parameter(&encoder, item0);
+        },
+        .Callable(item0) => {
+            encoder.output.byte(2);
+            write_callable_id(&encoder, item0);
+        },
+    }
+}
+
+const fn read_failure_atom(&decoder: Decoder) -> FailureAtom throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Type(read_type_ref(&decoder)?),
+        1 => .Parameter(read_type_parameter(&decoder)?),
+        2 => .Callable(read_callable_id(&decoder)?),
+        _ => { throw ProductError { message: "invalid FailureAtom product tag" }; },
+    };
+}
+
+const fn write_type_annotation(&encoder: Encoder, value: TypeAnnotation) {
+    match value {
+        .Inferred => {
+            encoder.output.byte(0);
+        },
+        .Explicit(item0) => {
+            encoder.output.byte(1);
+            write_syntax_type_id(&encoder, item0);
+        },
+    }
+}
+
+const fn read_type_annotation(&decoder: Decoder) -> TypeAnnotation throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Inferred,
+        1 => .Explicit(read_syntax_type_id(&decoder)?),
+        _ => { throw ProductError { message: "invalid TypeAnnotation product tag" }; },
+    };
+}

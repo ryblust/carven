@@ -1,0 +1,623 @@
+import .call using CallArgument;
+import .delivery using {
+    aggregate_initializer,
+    direct_result,
+    inline_data,
+    reads_conversion,
+    scalar_data,
+    self_contained_transfer,
+    snapshot_data,
+    source_producer,
+    taken_place,
+    terminal_result,
+}
+import .operand using { immediate_literal, simple_place, whole_place_observation }
+import .prepare using { PreparationView, arguments_at }
+import .record using RecordConstruction;
+import backend.target.plan using TargetPlanView;
+import semantic.program.model using {
+    CheckedBinding,
+    CheckedExpression,
+    CheckedOperand,
+    CheckedProgramView,
+    ValueID
+}
+import semantic.type.canonical using TypeID;
+import semantic.type.contents using { can_store_inline, has, owns_native }
+import std::collections using Lookup;
+
+enum MaterializedValue {
+    Condition(usize),
+    Owned(usize),
+    Borrowed(usize),
+    Deferred(usize),
+    Success(usize),
+    Unit,
+}
+
+struct Materialization {
+    value: ValueID,
+    storage: MaterializedValue,
+}
+
+const fn materialized(values: [Materialization], id: ValueID) -> Lookup<MaterializedValue> {
+    var index = values.length();
+    while index != 0 {
+        index -= 1;
+        if values[index].value.index == id.index => return .Found(values[index].storage);
+    }
+    return .Missing;
+}
+
+const fn has_slot(values: [Materialization], id: ValueID) -> bool =>
+    match materialized(values, id) {
+        .Found(_) => true,
+        .Missing => false
+    };
+
+enum Construction {
+    Direct,
+    Prepared,
+    NativeScope,
+    Staged,
+}
+
+enum Receiver {
+    Bound,
+    Named,
+    Direct,
+}
+
+enum Append {
+    Factory(bool),
+    Argument(Receiver, CheckedOperand),
+    Staged(bool),
+}
+
+enum CallUse {
+    Ordinary,
+    Field,
+    Tail
+}
+
+const fn owned_element(program: CheckedProgramView, type: TypeID) -> bool =>
+    has(program.type_contents, type, .Storage)
+    && !owns_native(program.type_contents, type)
+    && self_contained_transfer(program, type);
+
+// A producer can run in an unpublished slot only when none of its
+// parameters can invalidate it. Growth itself remains a runtime decision.
+const fn tail_arguments(program: CheckedProgramView, args: [CallArgument]) -> bool {
+    for arg in args {
+        let type = arg.parameter_type;
+        if !arg.direct
+            || arg.prepare_as != .Read
+            || has(program.type_contents, type, .WritePointer)
+            || has(program.type_contents, type, .CallableView)
+            || has(program.type_contents, type, .Operation)
+            || owns_native(program.type_contents, type) =>
+            return false;
+    }
+    return true;
+}
+
+enum TailInput {
+    Constructor,
+    Producer,
+    Borrow,
+    Consume(ValueID),
+    Value,
+}
+
+// Only inspect a fresh input of the exact element type, with a stable receiver.
+class ConstructionInputs {
+    hosted_records: [bool],
+    bindings: [CheckedBinding<TypeID>],
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    slots: [Materialization],
+
+    const fn new(
+        hosted_records: [bool],
+        bindings: [CheckedBinding<TypeID>],
+        expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+        slots: [Materialization]
+    ) -> ConstructionInputs => { hosted_records, bindings, expressions, slots };
+
+    const fn local_owner(self, value: ValueID) -> bool {
+        match self.expressions[value.index].kind {
+            .Local(id) => return match (self.bindings[id].storage, self.bindings[id].origin) {
+                (.Runtime, .Local(_)) => true,
+                _ => false,
+            },
+            _ => return false,
+        }
+    }
+
+    // A constructor tree with no inputs can run after growth. With one
+    // input, snapshot that operand before ending the previous lifetime.
+    // Returning the root asks the caller to keep ordinary value delivery.
+    const fn construction_input(
+        self,
+        program: CheckedProgramView,
+        root: ValueID
+    ) -> Lookup<ValueID> {
+        let expression = addressof(self.expressions[root.index]);
+        match expression->kind {
+            .Construct(_) | .Default | .EnumCase(_, _) | .Tuple(_) => {},
+            _ => return .Found(root),
+        }
+        let type = expression->value_type;
+        if !owned_element(program, type) => return .Found(root);
+        var input: Lookup<ValueID> = .Missing;
+        if !self.collect_input(program, root, &input) => return .Found(root);
+        return input;
+    }
+
+    private const fn collect_input(
+        self,
+        program: CheckedProgramView,
+        id: ValueID,
+        &input: Lookup<ValueID>
+    ) -> bool {
+        let expression = addressof(self.expressions[id.index]);
+        if has_slot(self.slots, id) || !terminal_result(*expression, expression->value_type) =>
+            return false;
+        match expression->kind {
+            .Default => {},
+            .Construct(fields) => {
+                match program.types[expression->value_type.index].kind {
+                    .Record(record) if (record >= self.hosted_records.length()
+                            || !self.hosted_records[record]) => {},
+                    _ => return false,
+                }
+                for field in fields {
+                    if !self.collect_input(program, field.value, &input) => return false;
+                }
+            },
+            .Tuple(values) | .EnumCase(_, values) => {
+                for value in values {
+                    if !self.collect_input(program, value, &input) => return false;
+                }
+            },
+            _ => {
+                // A view may still read the old owner after a conversion.
+                if !self_contained_transfer(program, expression->value_type)
+                    || owns_native(program.type_contents, expression->value_type) =>
+                    return false;
+                match input {
+                    .Found(_) => return false,
+                    .Missing => { input = .Found(id); },
+                }
+            },
+        }
+        return true;
+    }
+
+    const fn tail(
+        self,
+        program: CheckedProgramView,
+        value: ValueID,
+        local: bool,
+        asynchronous: bool
+    ) -> TailInput {
+        let input = addressof(self.expressions[value.index]);
+        let type = input->value_type;
+        if owns_native(program.type_contents, type) => return .Value;
+        if !asynchronous && has(program.type_contents, type, .Storage) {
+            match input->kind {
+                .Call(.Instance(_), _) if local
+                    && !input->dispatch
+                    && direct_result(program, *input, type, false) =>
+                    return .Producer,
+                .Construct(_) | .Default | .EnumCase(_, _) | .Tuple(_) => {
+                    match self.construction_input(program, value) {
+                        .Missing => return .Constructor,
+                        .Found(_) => {},
+                    }
+                },
+                _ => {},
+            }
+        }
+        if snapshot_data(program, type) || !self_contained_transfer(program, type) => return .Value;
+        if simple_place(program.types, self.expressions, value)
+            && has(program.type_contents, type, .Storage) =>
+            return .Borrow;
+        if local {
+            match taken_place(self.expressions, value, type) {
+                .Present(source) if !has_slot(self.slots, source) && self.local_owner(source) =>
+                    return .Consume(source),
+                _ => {},
+            }
+        }
+        return .Value;
+    }
+}
+
+// A read-only view of the current statement. No rendered names or target
+// expressions are needed to decide when an owner can change storage.
+class Initialization {
+    preparation: PreparationView,
+    hosted_records: [bool],
+    bindings: [CheckedBinding<TypeID>],
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    slots: [Materialization],
+    native_sites: bool,
+    asynchronous: bool,
+    fragment: bool,
+
+    const fn new(
+        plan: TargetPlanView,
+        preparation: PreparationView,
+        bindings: [CheckedBinding<TypeID>],
+        expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+        slots: [Materialization],
+        native_sites: bool,
+        asynchronous: bool,
+        source: usize
+    ) -> Initialization => {
+        preparation: preparation,
+        hosted_records: plan.hosted_records,
+        bindings: bindings,
+        expressions: expressions,
+        slots: slots,
+        native_sites: native_sites,
+        asynchronous: asynchronous,
+        fragment: plan.fragment_contexts[source]
+    };
+
+    // Argument decisions survive preparation. Materialized storage belongs
+    // to the current statement and can disappear when its scope ends.
+    const fn call_construction(
+        self,
+        program: CheckedProgramView,
+        id: ValueID,
+        use: CallUse
+    ) -> Construction {
+        let args = arguments_at(self.preparation, id);
+        let direct = self.preparation.requirements[id.index].independent;
+        if !self.slots.is_empty() && !args.is_empty() {
+            let first = has_slot(self.slots, args[0].value);
+            if first && use != .Ordinary => return .Staged;
+            for arg in args.slice(1, args.length()) {
+                if has_slot(self.slots, arg.value) != first => return .Staged;
+            }
+            if first => return .Prepared;
+        }
+        if !direct => return .Staged;
+        if use == .Ordinary => return .Direct;
+        if use == .Tail => return if tail_arguments(program, args) { .Direct } else { .Staged };
+        for argument in args {
+            let type = argument.parameter_type;
+            if use == .Field
+                && argument.storage == .ReadValue
+                && !can_store_inline(program.type_contents, type) =>
+                return .Staged;
+        }
+        return .Direct;
+    }
+
+    private const fn inputs(self) -> ConstructionInputs =>
+        ConstructionInputs::new(self.hosted_records, self.bindings, self.expressions, self.slots);
+
+    const fn construction_input(
+        self,
+        program: CheckedProgramView,
+        root: ValueID
+    ) -> Lookup<ValueID> =>
+        if self.native_sites || self.asynchronous || self.fragment { .Found(root) }
+        else { self.inputs().construction_input(program, root) };
+
+    // Growth is a runtime decision. Snapshot dependent arguments first.
+    const fn append(
+        self,
+        program: CheckedProgramView,
+        receiver: ValueID,
+        value: ValueID
+    ) -> Append {
+        let base = addressof(self.expressions[receiver.index]);
+        let input = addressof(self.expressions[value.index]);
+        let type = input->value_type;
+        let prepared = materialized(self.slots, value);
+        let ready = match prepared {
+            .Found(_) => true,
+            .Missing => false
+        };
+        let bound = has_slot(self.slots, receiver);
+        let direct = !self.native_sites
+            && !self.fragment
+            && (bound || simple_place(program.types, self.expressions, receiver));
+        let place = if !direct { Receiver::Bound } else { match base->kind {
+                .Local(_) => Receiver::Named,
+                _ => Receiver::Direct,
+            } };
+        let inputs = self.inputs();
+        let local = direct && !bound && inputs.local_owner(receiver);
+        let vector = match program.types[base->value_type.index].kind {
+            .Vector(element) => element.index == type.index,
+            _ => false,
+        };
+        if vector && direct && !ready {
+            match inputs.tail(program, value, local, self.asynchronous) {
+                .Producer if self.call_construction(program, value, .Tail) == .Direct =>
+                    return .Factory(true),
+                .Constructor => return .Factory(false),
+                .Borrow => return .Argument(place, { value, .Read }),
+                .Consume(_) => return .Argument(place, { value, .Take }),
+                _ => {},
+            }
+        }
+        let exact = vector
+            || match program.types[base->value_type.index].kind {
+                .Builtin(.String) => match program.types[type.index].kind {
+                    .Builtin(.Char) => true,
+                    _ => false,
+                },
+                _ => false,
+            };
+        let copies = exact && !self.fragment && snapshot_data(program, type);
+        if copies {
+            let operand = if ready { value } else { match taken_place(
+                    self.expressions,
+                    value,
+                    type
+                ) {
+                    .Present(source) => source,
+                    .Absent => value,
+                } };
+            if (local && scalar_data(program, type))
+                || self.field_construction(
+                    program,
+                    operand,
+                    type,
+                    .Direct,
+                    false
+                ) != Construction::Staged =>
+                return .Argument(
+                    place,
+                    {
+                        value: operand,
+                        use: .Observe
+                    }
+                );
+        }
+        if !vector => return .Staged(copies);
+        if self.direct_push_value(program, value, prepared) {
+            let owned = ready && owned_element(program, type);
+            return .Argument(
+                place,
+                {
+                    value: value,
+                    use: if owned { .Take } else { .Value }
+                }
+            );
+        }
+        return .Staged(copies);
+    }
+
+    // The vector's by-value argument owns the whole construction before
+    // push may grow storage. Foreign move and moved-from cleanup keep
+    // their original staging even for an exact record prvalue.
+    private const fn direct_push_value(
+        self,
+        program: CheckedProgramView,
+        id: ValueID,
+        prepared: Lookup<MaterializedValue>
+    ) -> bool {
+        let expression = addressof(self.expressions[id.index]);
+        if expression->has_place || !expression->temporary_backings.is_empty() => return false;
+        let type = expression->value_type;
+        match prepared {
+            .Found(.Owned(_)) | .Found(.Success(_)) => {},
+            .Found(_) => return false,
+            .Missing => { match expression->kind {
+                    .Construct(_) => {},
+                    .EnumCase(_, _) | .Tuple(_) if !self.fragment
+                        && snapshot_data(program, type)
+                        && !has(program.type_contents, type, .NativeRead)
+                        && expression->pending.is_empty()
+                        && expression->exits.normal => {},
+                    _ => return false,
+                } },
+        }
+        match program.types[type.index].kind {
+            .Record(record) if record < self.hosted_records.length()
+                && self.hosted_records[record] =>
+                return false,
+            _ => {},
+        }
+        return self_contained_transfer(program, type);
+    }
+
+    // With no siblings, an inner aggregate can sequence its own fields
+    // without a second owner in the enclosing initializer.
+    private const fn direct_member(
+        self,
+        program: CheckedProgramView,
+        id: ValueID,
+        field: TypeID
+    ) -> bool =>
+        !has_slot(self.slots, id)
+        && self.aggregate_input(program, id)
+        && terminal_result(self.expressions[id.index], field)
+        && self_contained_transfer(program, field);
+
+    // The view and both bounds read existing storage or literals. C++ may
+    // evaluate the bounds in either order without losing a source effect.
+    const fn direct_slice(self, program: CheckedProgramView, inputs: [ValueID]) -> bool {
+        if self.native_sites
+            || self.fragment
+            || inputs.length() != 3
+            || !simple_place(program.types, self.expressions, inputs[0]) =>
+            return false;
+        for input in inputs.slice(1, inputs.length()) {
+            if !self.independent_read(program, input) => return false;
+        }
+        return true;
+    }
+
+    private const fn independent_read(self, program: CheckedProgramView, input: ValueID) -> bool =>
+        simple_place(program.types, self.expressions, input)
+        || immediate_literal(program.types, self.expressions[input.index])
+        || whole_place_observation(program.types, self.expressions, input);
+
+    // Only a fresh owner and inputs with no lifetime of their own can
+    // join the surrounding initializer without extending nested cleanup.
+    private const fn fresh_member(self, program: CheckedProgramView, id: ValueID) -> bool {
+        match self.expressions[id.index].kind {
+            .Text(_) => return true,
+            .Construct(_) => return match self.construction_input(program, id) {
+                .Missing => true,
+                .Found(_) => false,
+            },
+            .Call(.Instance(target), _) =>
+                return !self.expressions[id.index].dispatch
+                    && source_producer(program, target)
+                    && self.call_construction(program, id, .Field) == .Direct,
+            .EnumCase(_, inputs) | .Intrinsic(_, inputs) => {
+                for input in inputs {
+                    if has_slot(self.slots, input) || self.independent_read(program, input) =>
+                        continue;
+                    match self.expressions[input.index].kind {
+                        .Intrinsic(.SequenceSlice, args) if self.direct_slice(program, args) =>
+                            continue,
+                        _ => {},
+                    }
+                    return false;
+                }
+                return true;
+            },
+            _ => return false,
+        }
+    }
+
+    // List initialization sequences its elements in one full-expression. Keep
+    // separate statements when a nested temporary has observable cleanup.
+    private const fn field_construction(
+        self,
+        program: CheckedProgramView,
+        id: ValueID,
+        field: TypeID,
+        form: Construction,
+        capturing: bool
+    ) -> Construction {
+        let operand = addressof(self.expressions[id.index]);
+        if operand->value_type.index != field.index
+            || !operand->temporary_backings.is_empty()
+            || !operand->pending.is_empty()
+            || !operand->exits.normal
+            || has(program.type_contents, field, .NativeRead) =>
+            return .Staged;
+        // A prepared owner needs no second holder. A default owner can
+        // start in its field when its cleanup has no observable effects.
+        let slot = materialized(self.slots, id);
+        let ready = match slot {
+            .Found(_) => true,
+            .Missing => false
+        };
+        if ready && capturing => return .Staged;
+        if !can_store_inline(program.type_contents, field) {
+            if !self_contained_transfer(program, field) => return .Staged;
+            return match slot {
+                .Found(.Owned(_)) | .Found(.Success(_)) => form,
+                .Missing => match operand->kind {
+                    .Default => form,
+                    _ if !self.native_sites
+                        && !self.fragment
+                        && !operand->has_place
+                        && self.fresh_member(program, id) =>
+                        form,
+                    _ => .Staged,
+                },
+                _ => .Staged,
+            };
+        }
+        if ready
+            || simple_place(program.types, self.expressions, id)
+            || immediate_literal(program.types, *operand) =>
+            return form;
+        match operand->kind {
+            .EnumCase(_, fields) => return if fields.is_empty() { form } else { .Staged },
+            .Default => {
+                if !inline_data(program, field) => return .Staged;
+            },
+            .Cast(source, .Explicit) => {
+                let from = self.expressions[source.index].value_type;
+                if !reads_conversion(program, from, field)
+                    || !simple_place(program.types, self.expressions, source) =>
+                    return .Staged;
+            },
+            .Intrinsic(_, _) => {
+                if !whole_place_observation(program.types, self.expressions, id) => return .Staged;
+            },
+            .Call(_, _) => {
+                if self.call_construction(program, id, .Field) != .Direct => return .Staged;
+            },
+            _ => return .Staged,
+        }
+        // A nested native operation can observe the enclosing function at its call site.
+        return if self.native_sites { .NativeScope } else { form };
+    }
+
+    const fn source_record(self, record: usize) -> bool =>
+        (record >= self.hosted_records.length() || !self.hosted_records[record]) && !self.fragment;
+
+    const fn record_construction(
+        self,
+        program: CheckedProgramView,
+        record: usize,
+        plan: RecordConstruction
+    ) -> Construction {
+        if plan.form == .Braced => return .Direct;
+        if plan.form == .Prepared {
+            if plan.inputs.is_empty() => return .Prepared;
+            if has_slot(self.slots, plan.inputs[0].value) {
+                for rest in plan.inputs.slice(1, plan.inputs.length()) {
+                    if !has_slot(self.slots, rest.value) => return .Staged;
+                }
+                return .Prepared;
+            }
+        }
+        if plan.inputs.length() == 1
+            && self.direct_member(program, plan.inputs[0].value, plan.fields[0].value_type) =>
+            return .Direct;
+        if !plan.order.is_empty()
+            || !self.source_record(record)
+            || program.records[record].kind != .Struct =>
+            return .Staged;
+        var form: Construction = .Direct;
+        for input in plan.inputs {
+            form = self.field_construction(
+                program,
+                input.value,
+                plan.fields[input.field].value_type,
+                form,
+                plan.form == .Prepared
+            );
+            if form == .Staged => return form;
+        }
+        return form;
+    }
+
+    const fn element_construction(
+        self,
+        program: CheckedProgramView,
+        values: [ValueID],
+        fields: [TypeID]
+    ) -> Construction {
+        if self.fragment => return .Staged;
+        if values.length() == 1 && self.direct_member(program, values[0], fields[0]) =>
+            return .Direct;
+        var form: Construction = .Direct;
+        for index in 0..values.length() {
+            form = self.field_construction(program, values[index], fields[index], form, false);
+            if form == .Staged => return form;
+        }
+        return form;
+    }
+
+    const fn aggregate_input(self, program: CheckedProgramView, id: ValueID) -> bool =>
+        !self.native_sites
+        && !self.fragment
+        && aggregate_initializer(self.expressions[id.index])
+        && !has(program.type_contents, self.expressions[id.index].value_type, .NativeRead);
+}

@@ -1,0 +1,206 @@
+import compilation.analysis using check_source;
+import compilation.report using CompilationFailure;
+import evaluation.native.model using limited_input;
+import tests.support.analysis using source_diagnostic;
+import tests.support.execution using interpret;
+import std::utf using contains;
+
+test "Unreachable statement: report the first statement skipped after return" {
+    let source = r"""
+        fn main() {
+            return;
+            println("first");
+            println("second");
+        }
+        """;
+    let input = limited_input(1000000, .Empty);
+    try {
+        let checked = check_source(source.bytes, input)?;
+        let interpreted = interpret(source.bytes, [], input)?;
+        let warnings = checked.text(.Error);
+        check(contains(warnings, "warning [CV-FLOW-UNREACHABLE]"));
+        check(contains(warnings, "first"));
+        check(!contains(warnings, "second"));
+        check(interpreted.text(.Error) == warnings);
+        check(interpreted.text(.Standard).is_empty());
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Covered arms: warn on stderr without reaching eliminated effects" {
+    let source = r"""
+        enum Fault { Item(i32), Other }
+        struct Secondary {}
+
+        fn main() {
+            try { throw Fault::Item(1); } catch {
+                Fault(.Item(_)) => print("caught "),
+                Fault(.Item(1)) => throw Secondary {},
+                Fault(.Other) => {},
+            }
+            const if false {
+                println(match true { false => 1, true => 2, _ => 3 });
+            }
+            println(match true { _ if false => 3, false => 7, true => 9, _ => 4 });
+        }
+        """;
+    let input = limited_input(1000000, .Empty);
+    try {
+        let checked = check_source(source.bytes, input)?;
+        let output = interpret(source.bytes, [], input)?;
+        check(checked.text(.Standard).is_empty());
+        check(output.text(.Standard) == "caught 9\n");
+        let warnings = checked.text(.Error);
+        check(output.text(.Error) == warnings);
+        check(contains(warnings, "warning [CV-EFFECT-CATCH-ARM-UNREACHABLE]"));
+        check(contains(warnings, "warning [CV-FLOW-UNREACHABLE-MATCH-ARM]"));
+        check(!contains(warnings, "false => 1"));
+        check(contains(warnings, "true => 9"));
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Catch alternatives: report a dead pattern in an arm that can still match" {
+    let source = r"""
+        struct Alpha {}
+        struct Beta {}
+        enum Fault { First, Second }
+        private fn inferred() -> i32 { throw Alpha {}; }
+        private fn other() -> i32 throw Beta { throw Beta {}; }
+        private fn second() -> i32 throw Fault { throw .Second; }
+        private fn generic<throw Failures>(work: fn() -> i32 throw Failures) -> i32 =>
+            try { work()? } catch {
+                Alpha(_) | Beta(_) => 7,
+                _ => 8,
+            };
+
+        fn main() {
+            let value = try { inferred()? } catch {
+                Alpha(_) |
+                Beta(_) => 1,
+            };
+            let selected = try { second()? } catch {
+                Fault(.First) if false => 2,
+                Fault(.First) => 3,
+                Fault(.First) |
+                Fault(.Second) => 4,
+            };
+            const if false {
+                try { inferred()?; } catch { Alpha(_) | Beta(_) => println("inactive"), }
+            }
+            try {} catch { Alpha(_) | Beta(_) => println("no failures"), }
+            let alpha: fn() -> i32 throw Alpha = inferred;
+            let beta: fn() -> i32 throw Beta = other;
+            println(value, selected, generic<throw Alpha>(alpha), generic<throw Beta>(beta));
+        }
+        """;
+    let input = limited_input(1000000, .Empty);
+    try {
+        let checked = check_source(source.bytes, input)?;
+        let warnings = checked.text(.Error);
+        let output = interpret(source.bytes, [], input)?;
+        check(output.text(.Standard) == "1 4 7 7\n");
+        check(output.text(.Error) == warnings);
+        check(contains(warnings, "CV-EFFECT-CATCH-ALTERNATIVE-UNREACHABLE"));
+        check(contains(warnings, "Beta(_) => 1"));
+        check(contains(warnings, "Fault(.First) |"));
+        check(!contains(warnings, "CV-EFFECT-CATCH-ARM-UNREACHABLE"));
+        check(!contains(warnings, "inactive"));
+        check(!contains(warnings, "no failures"));
+        check(!contains(warnings, "Alpha(_) | Beta(_) => 7"));
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Covered arms: keep checking discarded expressions" {
+    for (source, message) in [
+        ("fn main() { println(match true { true => 1, false => 2, _ => missing() }); }", "missing"),
+        ("fn main() { println(match true { _ => 1, true => false }); }", "expected 'i32'"),
+        (
+            r"""
+        struct Fault {}
+        private fn fall() throw Fault { throw Fault {}; }
+        fn main() { match true { _ => {}, true => fall() } }
+        """,
+            "pending failures require propagation"
+        ),
+        (
+            r"""
+        enum Fault { Item(i32), Other }
+        fn main() {
+            try { throw Fault::Item(1); } catch {
+                Fault(.Item(_)) => {},
+                Fault(.Item(1)) => missing(),
+                Fault(.Other) => {},
+            }
+        }
+        """,
+            "missing"
+        ),
+    ] {
+        try {
+            check_source(source.bytes, limited_input(1000000, .Empty))?;
+            fail("an invalid expression in a covered arm was accepted");
+        } catch {
+            CompilationFailure(failure) => check(
+                contains(source_diagnostic(failure).message, message),
+                source_diagnostic(failure).message
+            ),
+        }
+    }
+}
+
+test "Covered arms: refresh a prepared draft after its module value becomes available" {
+    let source = r"""
+        const selected = choose();
+        const limit = read_limit();
+        enum Fault { Item(i32), Other }
+        struct Escapes {}
+        const fn read_limit() -> i32 { print("limit "); return 3i32; }
+        const fn stage() -> bool { print("header "); return true; }
+        const fn choose() -> i32 {
+            const if stage() { print("selected "); }
+            return try { throw Fault::Item(3); 0 } catch {
+                Fault(.Item(0..=limit)) => 7,
+                Fault(.Item(3)) => throw Escapes {},
+                Fault(_) => 9,
+            };
+        }
+        fn main() { println(selected, choose()); }
+        """;
+    let input = limited_input(1000000, .Empty);
+    try {
+        let output = interpret(source.bytes, [], input)?;
+        check(output.text(.Standard) == "header selected limit selected 7 7\n");
+        let checked = check_source(source.bytes, input)?;
+        check(checked.text(.Standard) == "header selected limit ");
+        check(contains(checked.text(.Error), "CV-EFFECT-CATCH-ARM-UNREACHABLE"));
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Covered arms: retain a static decision that avoids a provisional match" {
+    let source = r"""
+        const answer = choose();
+        const limit = answer as u8;
+        const fn skipped() -> bool { print("header "); return false; }
+        const fn choose() -> i32 {
+            const if skipped() {
+                return match 3u8 { 0..=limit => 7, 3 => 9, _ => 4 };
+            }
+            return 4;
+        }
+        fn main() { println(answer, choose()); }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(1000000, .Empty))?;
+        check(output.text(.Standard) == "header 4 4\n");
+        check(output.text(.Error).is_empty());
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}

@@ -1,25 +1,22 @@
-# Pointer values
+# Pointers and external addresses
 
-This page defines pointer values, target access, local non-null checks, and
-the lifetime responsibilities of native integrations.
+[Documentation](../README.md) · [Contents](README.md) · [中文](../zh/language/pointers.md)
 
-## Pointer types and addresses
+## Address values and target access
 
-`ptr<T>` stores an address that grants Read access to T; `ptr<&T>` grants Write
-access. Both are ordinary nullable, copyable address values. `let` and `var`
+A pointer stores an address so code can refer to a value elsewhere. It does not own that value or keep it alive. `ptr<T>` permits reading the target, while `ptr<&T>` also permits writing it. Both are ordinary nullable, copyable address values. `let` and `var`
 control reassignment of the address slot. For example, `let p: ptr<&T>` cannot
 be reassigned but can modify its target. A Read aggregate preserves the complete
 types of its pointer fields, including their target permissions.
 
 Targets use ordinary type resolution and can be Carven types, external types,
-or nested pointers. Carven does not classify the underlying kind of a native
-alias. A pointer does not contain or own its target, so pointer fields permit
+or nested pointers. C++ determines what type a native alias denotes. A pointer does not contain or own its target, so pointer fields permit
 recursive structures. `ptr<void>` can be stored and passed but cannot be
 dereferenced. Native aliases and operations remain subject to C++ legality.
 
 `addressof(place)` obtains `ptr<T>` for an addressable place with Read access;
 `addressof(&place)` obtains `ptr<&T>` when that place permits Write access.
-The builtin follows ordinary name lookup and shadowing. It evaluates its place
+The builtin follows ordinary name lookup and shadowing. It requires a direct call and cannot be stored or adapted as a callable value. It evaluates its place
 once. It does not accept a temporary, a
 local constant, or Take access. The result is non-null at its
 creation. Assignment to a live owner preserves its address; Take ends that
@@ -28,7 +25,14 @@ returned from a Read array parameter may still refer to its caller's storage.
 If the caller supplied a temporary array, that storage lasts through the
 containing full expression; saving the address does not extend its lifetime.
 
-## Indirection and conversion
+```carven run
+var count = 1;
+let pointer = addressof(&count);
+*pointer += 2;
+println(count); // 3
+```
+
+## Conversions and arguments
 
 `*p` accesses the target as a place; `p->member` is `(*p).member`. The address
 must be available and locally proven non-null. Target access comes from the
@@ -67,8 +71,16 @@ rule. Both conversions preserve the address and target lifetime. Carven callable
 values are objects and follow this rule. A C string's compiler-known external
 `const char*` type can erase to `ptr<void>`.
 
-Native conversions use C++ `static_cast`. Using a restored pointer requires the
-appropriate alignment, object type, aliasing, and lifetime. The conversion itself
+```carven run
+var value = 42;
+let erased = addressof(&value) as ptr<&void>;
+let restored = erased as ptr<&i32>;
+if restored != nullptr {
+    println(*restored);
+}
+```
+
+Native conversions use C++ `static_cast`. Before using a restored pointer, ensure its alignment, object type, aliasing, and lifetime meet the target's requirements. The conversion itself
 does not access or construct an object. Static and interpreted dereference
 select a live object of the requested type at the retained address; an unavailable
 object or type relation produces an execution diagnostic.
@@ -97,7 +109,23 @@ an unavailable key produces an execution diagnostic. Native runtime uses the C++
 pointer formatter. Formatting neither extends storage lifetime nor establishes
 that a target can be dereferenced.
 
-## Local non-null checks
+## Local non-null proofs
+
+Check a nullable pointer before dereferencing it. Each function establishes its own non-null condition, even when a caller obtained the pointer with `addressof`:
+
+```carven run
+fn increment_if_present(target: ptr<&i32>) {
+    if target != nullptr {
+        *target += 1;
+    }
+}
+
+var count = 2;
+let address = addressof(&count);
+increment_if_present(address);
+increment_if_present(nullptr);
+println(count); // 3
+```
 
 Non-null checking is local to each function and closure. It tracks null,
 non-null, and unknown facts for local names, fixed Carven field paths, and constant
@@ -121,7 +149,7 @@ the checker merges normal exits without computing cross-iteration relations.
 
 Native projections, dynamic indices, and memory reached through a pointer do
 not retain cross-expression facts. Save such a pointer in a local handle and
-check that handle. An unproven dereference reports `CV-PTR-NONNULL`; the compiler
+check that handle. An unproven dereference reports a pointer error; the compiler
 does not insert a runtime trap. Passing a nullable address to an API is allowed
 without a dereference proof. Non-nullness never proves that a target is alive.
 Static execution checks liveness when it dereferences a local
@@ -129,7 +157,7 @@ address, including byte addresses whose text backing has expired. Ordinary runti
 pointer operations do not add a general borrow or liveness checker; external
 addresses retain their provider's lifetime contract.
 
-## Native representation and responsibility
+## Native representation and responsibilities
 
 Read and Write target access lower to `const T*` and `T*`, composed by layer.
 Read parameters pass the address by value; Write uses the corresponding pointer

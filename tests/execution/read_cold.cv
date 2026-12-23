@@ -1,0 +1,110 @@
+import compilation.report using CompilationFailure;
+import evaluation.native.model using limited_input;
+import tests.support.analysis using source_diagnostic;
+import tests.support.execution using interpret;
+
+test "Access: prepared Read observes inline slots after parent replacement" {
+    let source = r"""
+        struct Pair { rows: [[i32; 2]; 2] }
+        const fn observe(row: [i32; 2], scalar: i32, marker: i32) -> i32 =>
+            row[0] * 100 + scalar * 10 + marker;
+        const fn replace(&pair: Pair) -> i32 {
+            pair = Pair { [[7, 8], [9, 0]] };
+            return 2;
+        }
+        const fn selected(index: usize) -> i32 {
+            var pair = Pair { [[1, 2], [3, 4]] };
+            return observe(pair.rows[index], pair.rows[index][0], replace(&pair));
+        }
+        const baked = selected(0);
+        const fn snapshot() -> i32 {
+            var values = [1, 2];
+            var sum = 0;
+            for element in values {
+                values = [5, 6];
+                sum += element;
+            }
+            return sum;
+        }
+        const per_iteration = snapshot();
+        fn main() { println(baked, selected(0), selected(1), per_iteration, snapshot()); }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(1000000, .Empty))?;
+        check(output.text(.Standard) == "712 712 932 7 7\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Access: prepared Read guards Take and relocatable Vector backing" {
+    for source in [
+        r"""
+        fn read(value: [i32; 2], marker: usize) { println(value[0], marker); }
+        fn consume(&&rows: [[i32; 2]; 1]) -> usize => rows.length();
+        fn main() { var rows = [[1, 2]]; read(rows[0], consume(&&rows)); }
+        """,
+        r"""
+        fn read(value: [i32; 2], marker: usize) { println(value[0], marker); }
+        fn reserve(&rows: Vector<[i32; 2]>) -> usize { rows.reserve(12); return rows.capacity(); }
+        fn main() { var rows: Vector<[i32; 2]> = [[1, 2]]; read(rows[0], reserve(&rows)); }
+        """,
+        r"""
+        fn main() {
+            var rows: Vector<[i32; 2]> = [[1, 2]];
+            for element in rows[0] { rows.reserve(12); println(element); }
+        }
+        """,
+    ] {
+        try {
+            interpret(source.bytes, [], limited_input(1000000, .Empty))?;
+            fail("a prepared Read prevents invalidation of its backing");
+        } catch {
+            CompilationFailure(failure) => {
+                let message = source_diagnostic(failure).message;
+                check(
+                    message == "Take conflicts with a prepared operand or active borrow"
+                    || message == "cannot invalidate selected storage or active iteration"
+                );
+            },
+        }
+    }
+}
+
+test "Access: cold wrappers retain only the backing of returned operations" {
+    let definitions = r"""
+        import std::async using { Operation, yield_once }
+        async fn read(&value: i32) -> i32 { await yield_once(); return value; }
+        fn relay(&&pending: Operation<i32>) -> Operation<i32> => pending;
+        fn selected(&used: i32, &discarded: i32) -> Operation<i32> {
+            let _ = read(&discarded);
+            let pending = read(&used);
+            return relay(&&pending);
+        }
+        """;
+    for moved_owner in ["discarded", "used"] {
+        let source = f"""
+            {definitions}
+            async fn main() {{
+                var used = 8;
+                var discarded = 12;
+                let pending = selected(&used, &discarded);
+                let moved = &&{moved_owner};
+                println((await pending) + moved);
+            }}
+            """;
+        try {
+            let output = interpret(source.bytes, [], limited_input(1000000, .Empty))?;
+            check(moved_owner == "discarded" && output.text(.Standard) == "20\n");
+        } catch {
+            CompilationFailure(failure) => {
+                if moved_owner == "discarded" => fail(source_diagnostic(failure).message);
+                check(
+                    source_diagnostic(
+                        failure
+                    ).message == "cannot invalidate selected storage or active iteration"
+                );
+            },
+        }
+    }
+}

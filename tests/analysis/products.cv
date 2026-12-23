@@ -1,0 +1,675 @@
+import backend.product.requirements using module_requirements;
+import backend.target.layout using layout_demands;
+import compilation.analysis using { analyze_product_project, begin_project, source_project }
+import compilation.report using CompilationFailure;
+import evaluation.execution.entry using execute;
+import evaluation.native.model using limited_input;
+import project.publication using ModuleNames;
+import semantic.product.archive.model using DefinitionArchive;
+import semantic.program.identity using function_identity;
+import semantic.program.model using { AnalysisError, AnalysisFailure, CheckedProgramView }
+import tests.support.analysis using source_diagnostic;
+
+test "Products: static execution completes before retaining native implementations" {
+    try {
+        let project = source_project(
+            r"""
+            private const fn number() -> i32 => 42;
+            const answer = number();
+            fn main() { println(answer); }
+            """.bytes
+        )?;
+        let first = begin_project(project, limited_input(1000000, .Empty), .Production, {}, true)?;
+        let original = first.finish(project.modules)?;
+        let second = begin_project(
+            project,
+            limited_input(1000000, .Empty),
+            .Production,
+            original.definitions,
+            true
+        )?;
+        let retained = second.finish(project.modules)?;
+        check(!retained.definitions.bytes.is_empty());
+
+        // Observable effects prevent archive reuse. Final admission still must
+        // preserve the completed execution instead of evaluating it again.
+        let effectful = source_project(
+            r"""
+            private const fn number() -> i32 { println("once"); return 42; }
+            const answer = number();
+            fn main() { println(answer); }
+            """.bytes
+        )?;
+        let assembly = begin_project(
+            effectful,
+            limited_input(1000000, .Empty),
+            .Production,
+            {},
+            true
+        )?;
+        let result = assembly.finish(effectful.modules)?;
+        check(result.analysis.output.text(.Standard) == "once\n");
+    } catch {
+        CompilationFailure(_) => fail("static execution must complete before product delivery"),
+        AnalysisFailure(_) => fail("prepared execution must survive final admission"),
+    }
+}
+
+test "Products: shared types preserve each definition's relocated static roots" {
+    let before = r"""
+        struct Parcel<T> { value: T }
+        private const fn number(value: i32) -> i32 => value;
+        private fn first() -> Parcel<i32> {
+            const value = number(17);
+            return { value: value };
+        }
+        private fn second() -> Parcel<i32> {
+            const value = number(25);
+            return { value: value };
+        }
+        fn main() { println(first().value); println(second().value); }
+        """;
+    let after = r"""
+        struct Parcel<T> { value: T }
+        private const fn number(value: i32) -> i32 => value;
+        private fn first() -> Parcel<i32> {
+            const value = number(100);
+            return { value: value };
+        }
+        private fn second() -> Parcel<i32> {
+            const value = number(25);
+            return { value: value };
+        }
+        fn main() { println(first().value); println(second().value); }
+        """;
+    try {
+        let first = analyze_product_project(
+            source_project(before.bytes)?,
+            limited_input(1000000, .Empty),
+            .Production,
+            {}
+        )?;
+        let second = analyze_product_project(
+            source_project(after.bytes)?,
+            limited_input(1000000, .Empty),
+            .Production,
+            first.definitions
+        )?;
+        let result = execute(second.analysis.program, [], limited_input(1000000, .Empty))?;
+        check(result.output.text(.Standard) == "100\n25\n");
+        let third = analyze_product_project(
+            source_project(after.bytes)?,
+            limited_input(1000000, .Empty),
+            .Production,
+            second.definitions
+        )?;
+        let restored = execute(third.analysis.program, [], limited_input(1000000, .Empty))?;
+        check(restored.output.text(.Standard) == "100\n25\n");
+    } catch {
+        CompilationFailure(_) => fail(
+            "shared identities must retain definition-local static roots"
+        ),
+        AnalysisFailure(_) => fail("relocated static roots must preserve execution"),
+    }
+}
+
+test "Products: shared callable identities do not suppress static effects" {
+    let source = r"""
+        struct Parcel<T> { value: T }
+        private const fn observe(value: i32) -> i32 { println(value); return value; }
+        private fn first() -> Parcel<i32> {
+            const value = observe(17);
+            return { value: value };
+        }
+        private fn second() -> Parcel<i32> {
+            const value = observe(25);
+            return { value: value };
+        }
+        fn main() { println(first().value + second().value); }
+        """;
+    try {
+        let first = analyze_product_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Production,
+            {}
+        )?;
+        check(first.analysis.output.text(.Standard) == "17\n25\n");
+        let second = analyze_product_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Production,
+            first.definitions
+        )?;
+        check(second.analysis.output.text(.Standard) == "17\n25\n");
+        let result = execute(second.analysis.program, [], limited_input(1000000, .Empty))?;
+        check(result.output.text(.Standard) == "42\n");
+    } catch {
+        CompilationFailure(_) => fail("shared identities must preserve static execution effects"),
+        AnalysisFailure(_) => fail("effectful static roots must preserve runtime results"),
+    }
+}
+
+test "Products: a prior static specialization preserves the source construction budget" {
+    let definitions = r"""
+        private fn count(const enabled: bool) -> usize {
+            let values = [7usize; 512];
+            const if enabled { return values.length(); } else { return 0; }
+        }
+        """;
+    try {
+        let first = analyze_product_project(
+            source_project(f"{definitions}\nfn main() {{ println(count(true)); }}".bytes)?,
+            limited_input(100000, .Empty),
+            .Production,
+            {}
+        )?;
+        let changed = source_project(
+            f"{definitions}\nfn main() {{ println(count(true), 1); }}".bytes
+        )?;
+        for prior in [DefinitionArchive {}, first.definitions] {
+            let interrupted = try {
+                analyze_product_project(changed, limited_input(100, .Empty), .Production, prior)?;
+                false
+            } catch {
+                CompilationFailure(failure) =>
+                    failure.issues.length() == 1
+                    && match failure.issues[0] {
+                        .Interrupted(_, .Construction) => true,
+                        _ => false,
+                    },
+            };
+            check(interrupted);
+        }
+    } catch {
+        CompilationFailure(_) => fail(
+            "the initial specialization must fit its construction budget"
+        ),
+    }
+}
+
+test "Products: contextual failure construction completes and survives definition reuse" {
+    let source = r"""
+        enum Fault { Rejected(i32) }
+        private fn reject() throw Fault { throw .Rejected(42); }
+        fn main() {
+            try { reject()?; } catch {
+                Fault(.Rejected(value)) => println(value),
+            }
+        }
+        """;
+    try {
+        let first = analyze_product_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Production,
+            {}
+        )?;
+        let original = execute(first.analysis.program, [], limited_input(1000000, .Empty))?;
+        check(original.output.text(.Standard) == "42\n");
+        let second = analyze_product_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Production,
+            first.definitions
+        )?;
+        let result = execute(second.analysis.program, [], limited_input(1000000, .Empty))?;
+        check(result.output.text(.Standard) == "42\n");
+    } catch {
+        CompilationFailure(_) => fail("contextual failure product compilation failed"),
+        AnalysisFailure(_) => fail("contextual failure product execution failed"),
+    }
+}
+
+test "Products: recursive operation failure obligations complete before definition reuse" {
+    let source = r"""
+        import std::async using Operation;
+        private async fn countdown(value: i32) -> i32 {
+            if value == 0 => return 42;
+            let next: Operation<i32> = countdown(value - 1);
+            return await next;
+        }
+        async fn main() { println(await countdown(3)); }
+        """;
+    try {
+        let first = analyze_product_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Production,
+            {}
+        )?;
+        let original = execute(first.analysis.program, [], limited_input(1000000, .Empty))?;
+        check(original.output.text(.Standard) == "42\n");
+        let second = analyze_product_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Production,
+            first.definitions
+        )?;
+        let result = execute(second.analysis.program, [], limited_input(1000000, .Empty))?;
+        check(result.output.text(.Standard) == "42\n");
+    } catch {
+        CompilationFailure(_) => fail("recursive operation product compilation failed"),
+        AnalysisFailure(_) => fail("recursive operation product execution failed"),
+    }
+}
+
+test "Products: definition input survives shifted source and rebinds inferred local types" {
+    let before = r"""
+        private fn change() -> i32 => 1;
+        private fn keep(value: i32) -> i32 { let pair = (value, 3); return pair.0 + pair.1; }
+        fn main() { println(keep(change())); }
+        """;
+    let after = r"""
+        private fn change() -> i32 {
+            let updated = 40;
+            return updated + 2;
+        }
+        private fn keep(value: i32) -> i32 { let pair = (value, 3); return pair.0 + pair.1; }
+        fn main() { println(keep(change())); }
+        """;
+    try {
+        let first = analyze_product_project(
+            source_project(before.bytes)?,
+            limited_input(1000000, .Empty),
+            .Production,
+            {}
+        )?;
+        let second = analyze_product_project(
+            source_project(after.bytes)?,
+            limited_input(1000000, .Empty),
+            .Production,
+            first.definitions
+        )?;
+        let result = execute(second.analysis.program, [], limited_input(1000000, .Empty))?;
+        check(result.output.text(.Standard) == "45\n");
+        let bytes = first.definitions.bytes;
+        check(!bytes.is_empty());
+        let truncated = DefinitionArchive {
+            bytes: Vector<u8>::from_slice(bytes.slice(0, bytes.length() - 1)),
+            ...
+        };
+        let recovered = analyze_product_project(
+            source_project(after.bytes)?,
+            limited_input(1000000, .Empty),
+            .Production,
+            truncated
+        )?;
+        let replay = execute(recovered.analysis.program, [], limited_input(1000000, .Empty))?;
+        check(replay.output.text(.Standard) == "45\n");
+    } catch {
+        CompilationFailure(_) => fail("checked definition source compilation failed"),
+        AnalysisFailure(_) => fail("checked definition execution failed"),
+    }
+}
+
+test "Products: recursive nominal members are formed when restoring checked bodies" {
+    let source = r"""
+        struct Node<T> { value: T, children: Vector<Node<T>> }
+        private fn keep() -> i32 {
+            let leaf: Node<i32> = { value: 42, children: [] };
+            return leaf.value;
+        }
+        fn main() { println(keep()); }
+        """;
+    try {
+        let first = analyze_product_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Production,
+            {}
+        )?;
+        let second = analyze_product_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Production,
+            first.definitions
+        )?;
+        let result = execute(second.analysis.program, [], limited_input(1000000, .Empty))?;
+        check(result.output.text(.Standard) == "42\n");
+    } catch {
+        CompilationFailure(_) => fail("recursive nominal product compilation failed"),
+        AnalysisFailure(_) => fail("recursive nominal product execution failed"),
+    }
+}
+
+test "Products: recursive member graphs invalidate only affected copy instances" {
+    // Edges close the cycle over Node<i32>. The other instance can then
+    // acquire a move-only payload without putting an operation in a Vector.
+    let prefix = r"""
+        import std::async using Operation;
+        struct Node<T> { payload: Payload<T>, edges: Vector<Edge<i32>> }
+        struct Edge<T> { child: Node<T> }
+        """;
+    let body = r"""
+        private fn duplicate<T>(value: Node<T>) -> Node<T> => value;
+        private fn keep() -> i32 {
+            let node: Node<i32> = { payload: { value: 42 }, edges: [] };
+            let copied = duplicate(node);
+            return copied.payload.value;
+        }
+        fn main() { println(keep()); }
+        """;
+    let client = "fn use(x:Node<Operation<i32>>) { let y = duplicate(x); }";
+    let before = f"{prefix} struct Payload<T> {{value:i32}} {body} {client}";
+    let after = f"{prefix} struct Payload<T> {{value:T}} {body}";
+    try {
+        let first = analyze_product_project(
+            source_project(before.bytes)?,
+            limited_input(1000000, .Empty),
+            .Production,
+            {}
+        )?;
+        let second = analyze_product_project(
+            source_project(before.bytes)?,
+            limited_input(1000000, .Empty),
+            .Production,
+            first.definitions
+        )?;
+        check(second.work.reused > 0);
+        try {
+            analyze_product_project(
+                source_project(f"{after} {client}".bytes)?,
+                limited_input(1000000, .Empty),
+                .Production,
+                second.definitions
+            )?;
+            fail("a changed payload must invalidate the operation instance");
+        } catch {
+            CompilationFailure(failure) => {
+                let issue = source_diagnostic(failure);
+                check(issue.message == "this value cannot be copied", issue.message);
+            },
+        }
+        for source in [after, before] {
+            let valid = analyze_product_project(
+                source_project(source.bytes)?,
+                limited_input(1000000, .Empty),
+                .Production,
+                second.definitions
+            )?;
+            let result = execute(valid.analysis.program, [], limited_input(1000000, .Empty))?;
+            check(result.output.text(.Standard) == "42\n");
+        }
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisFailure(_) => fail("recursive member product execution failed"),
+    }
+}
+
+test "Products: changed static extents invalidate an aggregate copy proof" {
+    let before = r"""
+        import std::async using Operation;
+        const width = 0;
+        struct Item { values: [Operation<i32>; width] }
+        private fn copy(value: Item) -> Item => value;
+        fn main() {}
+        """;
+    let after = r"""
+        import std::async using Operation;
+        const width = 1;
+        struct Item { values: [Operation<i32>; width] }
+        private fn copy(value: Item) -> Item => value;
+        fn main() {}
+        """;
+    try {
+        let first = analyze_product_project(
+            source_project(before.bytes)?,
+            limited_input(1000000, .Empty),
+            .Production,
+            {}
+        )?;
+        let second = analyze_product_project(
+            source_project(before.bytes)?,
+            limited_input(1000000, .Empty),
+            .Production,
+            first.definitions
+        )?;
+        var rejected = false;
+        try {
+            analyze_product_project(
+                source_project(after.bytes)?,
+                limited_input(1000000, .Empty),
+                .Production,
+                second.definitions
+            )?;
+        } catch {
+            CompilationFailure(failure) => {
+                for issue in failure.issues {
+                    match issue {
+                        .Source(error) if error.message == "this value cannot be copied" => {
+                            rejected = true;
+                        },
+                        _ => {},
+                    }
+                }
+            },
+        }
+        check(rejected);
+    } catch {
+        CompilationFailure(_) => fail("static copy proof product compilation failed"),
+    }
+}
+
+private const fn layout_consumers(program: CheckedProgramView) -> Vector<String> {
+    var result: Vector<String> = [];
+    for index in 0..program.functions.length() {
+        result.push(function_identity(program, { index: index }));
+    }
+    return result;
+}
+
+private const fn same_requirements(left: [String], right: [String]) -> bool {
+    if left.length() != right.length() => return false;
+    for index in 0..left.length() {
+        if left[index] != right[index] => return false;
+    }
+    return true;
+}
+
+private const fn capture_layout_product(source: str) -> DefinitionArchive {
+    let project = source_project(source.bytes)?;
+    var assembly = begin_project(project, limited_input(1000000, .Empty), .Production, {}, true)?;
+    assembly.materialize(project.modules, .All)?;
+    let demands = layout_demands(assembly.view());
+    let product = assembly.finish_names(ModuleNames::unverified(project.modules), demands)?;
+    return (&&product).definitions;
+}
+
+private const fn check_removed_layouts(source: str, prior: DefinitionArchive, output: str) {
+    let project = source_project(source.bytes)?;
+    var restored = begin_project(
+        project,
+        limited_input(1000000, .Empty),
+        .Production,
+        prior,
+        true
+    )?;
+    let expected = module_requirements(restored.view(), .Program).modules;
+    restored.restore_layouts(project.modules, prior, layout_consumers(restored.view()))?;
+    assert(same_requirements(module_requirements(restored.view(), .Program).modules, expected));
+    restored.materialize(project.modules, .All)?;
+    let completed = module_requirements(restored.view(), .Program).modules;
+    let result = restored.finish(project.modules)?;
+    check(
+        same_requirements(
+            module_requirements(result.analysis.program.view(), .Program).modules,
+            completed
+        )
+    );
+    let execution = execute(result.analysis.program, [], limited_input(1000000, .Empty))?;
+    assert(execution.output.text(.Standard) == output);
+}
+
+test "Products: body layouts survive retained implementations and republication" {
+    try {
+
+        let source = r"""
+        enum Maybe<T> { Absent, Present(T) }
+        private fn selected() -> i32 {
+            let item: Maybe<i32> = .Present(42);
+            return match item { .Present(value) => value, .Absent => 0 };
+        }
+        fn main() { println(selected()); }
+    """;
+        let project = source_project(source.bytes)?;
+        var first = begin_project(project, limited_input(1000000, .Empty), .Production, {}, true)?;
+        first.materialize(project.modules, .All)?;
+        let expected = module_requirements(first.view(), .Program).modules;
+        let demands = layout_demands(first.view());
+        let original = first.finish_names(ModuleNames::unverified(project.modules), demands)?;
+        var second = begin_project(
+            project,
+            limited_input(1000000, .Empty),
+            .Production,
+            original.definitions,
+            true
+        )?;
+        second.restore_layouts(
+            project.modules,
+            original.definitions,
+            layout_consumers(second.view())
+        )?;
+        check(same_requirements(module_requirements(second.view(), .Program).modules, expected));
+        var roots = layout_demands(second.view());
+        second.append_retained_layouts(&roots);
+        let retained = second.finish_names(ModuleNames::unverified(project.modules), roots)?;
+        var third = begin_project(
+            project,
+            limited_input(1000000, .Empty),
+            .Production,
+            retained.definitions,
+            true
+        )?;
+        third.restore_layouts(
+            project.modules,
+            retained.definitions,
+            layout_consumers(third.view())
+        )?;
+        check(same_requirements(module_requirements(third.view(), .Program).modules, expected));
+        third.materialize(project.modules, .All)?;
+        let final = third.finish(project.modules)?;
+        let execution = execute(final.analysis.program, [], limited_input(1000000, .Empty))?;
+        check(execution.output.text(.Standard) == "42\n");
+    } catch {
+        CompilationFailure(_) => fail("layout product source must compile"),
+        AnalysisFailure(_) => fail("layout products must preserve execution"),
+        AnalysisError(_) => fail("layout products must preserve completed formation"),
+    }
+}
+
+test "Products: removed consumers do not restore unselected layouts" {
+    try {
+        let removed = capture_layout_product(
+            r"""
+        enum Maybe<T> { Absent, Present(T) }
+        private fn actual() { let item: Maybe<u64> = .Present(42); }
+        private fn observer() { const if false { let item: Maybe<u64> = .Present(7); } }
+        fn main() { actual(); observer(); }
+    """
+        )?;
+        check_removed_layouts(
+            r"""
+        enum Maybe<T> { Absent, Present(T) }
+        private fn observer() { const if false { let item: Maybe<u64> = .Present(7); } }
+        fn main() { observer(); }
+    """,
+            removed,
+            ""
+        )?;
+    } catch {
+        CompilationFailure(_) => fail("layout product source must compile"),
+        AnalysisFailure(_) => fail("layout products must preserve execution"),
+        AnalysisError(_) => fail("layout products must preserve completed formation"),
+    }
+}
+
+test "Products: static arguments select their own layout consumers" {
+    try {
+        let instances = capture_layout_product(
+            r"""
+        enum Maybe<T> { Absent, Present(T) }
+        private fn choose(const flag: bool) -> i32 {
+            const if flag {
+                let item: Maybe<u64> = .Present(42);
+                return match item { .Present(value) => value as i32, .Absent => 0 };
+            } else { return 7; }
+        }
+        fn main() { println(choose(true)); println(choose(false)); }
+    """
+        )?;
+        check_removed_layouts(
+            r"""
+        enum Maybe<T> { Absent, Present(T) }
+        private fn choose(const flag: bool) -> i32 {
+            const if flag {
+                let item: Maybe<u64> = .Present(42);
+                return match item { .Present(value) => value as i32, .Absent => 0 };
+            } else { return 7; }
+        }
+        fn main() { println(choose(false)); }
+    """,
+            instances,
+            "7\n"
+        )?;
+    } catch {
+        CompilationFailure(_) => fail("layout product source must compile"),
+        AnalysisFailure(_) => fail("layout products must preserve execution"),
+        AnalysisError(_) => fail("layout products must preserve completed formation"),
+    }
+}
+
+test "Products: C++ export completion follows selected calls across interface reuse" {
+    let source = r"""
+        export enum Fault { Failed }
+        import(cpp) fn external() -> i32 throw Fault;
+        private fn count(value: i32) -> i32 {
+            if value == 0 => return 42;
+            return count(value - 1);
+        }
+        private fn choose(const native: bool) -> i32 throw Fault {
+            const if native { return external()?; }
+            else { return count(3); }
+        }
+        private export(cpp) fn bridge() -> i32 throw Fault => choose(false)?;
+        fn main() throw Fault { println(bridge()?); }
+        """;
+    try {
+        let project = source_project(source.bytes)?;
+        let first = analyze_product_project(
+            project,
+            limited_input(1000000, .Empty),
+            .Production,
+            {}
+        )?;
+        let second = analyze_product_project(
+            project,
+            limited_input(1000000, .Empty),
+            .Production,
+            first.definitions
+        )?;
+        let result = execute(second.analysis.program, [], limited_input(1000000, .Empty))?;
+        check(result.output.text(.Standard) == "42\n");
+    } catch {
+        CompilationFailure(_) => fail("selected synchronous exports must compile"),
+        AnalysisFailure(_) => fail("reused export interfaces must preserve execution"),
+    }
+    try {
+        analyze_product_project(
+            source_project(
+                r"""
+                export enum Fault { Failed }
+                import(cpp) fn external() -> i32 throw Fault;
+                private fn relay() -> i32 throw Fault => external()?;
+                private export(cpp) fn bridge() -> i32 throw Fault => relay()?;
+                fn main() {}
+                """.bytes
+            )?,
+            limited_input(1000000, .Empty),
+            .Production,
+            {}
+        )?;
+    } catch {
+        CompilationFailure(_) => fail("a compiled implicit provider has a checked completion ABI"),
+    }
+}

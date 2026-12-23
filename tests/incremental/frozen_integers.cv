@@ -1,0 +1,58 @@
+import .project using { VerificationError, fixture_project, build, execute }
+import std::fs using { FileError, join, write_text }
+import std::process using ProcessError;
+
+fn verify_frozen_integers(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "frozen_integers")?;
+    write_text(
+        join(work, "main.cv"),
+        r"""
+        import keeper using keep;
+        import reader using read;
+        import settings using width;
+        import staged using dispatch;
+
+        fn main() => println(read(5), keep(5), dispatch(2), width());
+        """
+    )?;
+    write_text(
+        join(work, "reader.cv"),
+        "import settings using changing;\nfn read(value: i32) -> i32 => value + changing;\n"
+    )?;
+    write_text(
+        join(work, "keeper.cv"),
+        "import settings using fixed;\nfn keep(value: i32) -> i32 => value + fixed;\n"
+    )?;
+    write_text(
+        join(work, "staged.cv"),
+        r"""
+        import settings using changing;
+
+        private const fn scale(value: i32, const amount: i32) -> i32 => value * amount;
+        fn dispatch(value: i32) -> i32 => scale(value, changing);
+        """
+    )?;
+    let settings = join(work, "settings.cv");
+    for (label, value, expected) in [
+        ("initial", 37, "42 24 74 38\n"),
+        ("changed", 81, "86 24 162 82\n"),
+        ("restored", 37, "42 24 74 38\n"),
+    ] {
+        write_text(
+            settings,
+            f"""
+            const changing: i32 = {value};
+            const fixed: i32 = 19;
+            fn width() -> usize {{
+                let values: [i32; (changing as usize) + 1usize] = {{}};
+                return values.length();
+            }}
+            """
+        )?;
+        build(compiler, work, label, true)?;
+        execute(work, expected)?;
+    }
+}

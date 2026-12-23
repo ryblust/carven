@@ -1,0 +1,12 @@
+import std::ascii using { is_alpha, is_digit }
+
+// One physical directory or file stem in a Carven module name.
+export const fn module_identifier(text: str) -> bool {
+    if text.is_empty() => return false;
+    for index in 0..text.byte_length() {
+        let byte = text.bytes[index];
+        if is_alpha(byte) || byte == 0x5f => continue;
+        if index == 0 || !is_digit(byte) => return false;
+    }
+    return true;
+}

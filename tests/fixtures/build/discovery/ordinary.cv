@@ -1,0 +1,4 @@
+private fn main(args) {
+    assert(args.length() == 1 && args[0] == "a space");
+    println("ordinary");
+}

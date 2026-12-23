@@ -1,7 +1,47 @@
-import .protocol using { ProtocolError, PositionCursor }
+import .protocol using { PositionCursor, ProtocolError, position_json, range }
+import semantic.observation.model using DefinitionTarget;
+import source.text using span_text;
+import tools.workspace.observation using {
+    ConstantPreview,
+    Observation,
+    default_library_modifier,
+    readonly_modifier,
+    token_kind
+}
+import tools.workspace.state using Document;
+import tools.workspace.uri using uri_from_path;
+import std::fs using { FileError, canonical, status }
 import std::json using { JSONValue, JSONValueError }
+import std::utf using { find, LineCursor, starts_with }
 
-fn semantic_provider() -> JSONValue throw JSONValueError {
+private const fn module_label(name: str) -> String {
+    const standard: str = "crafts.carven.std.";
+    if starts_with(name, standard) {
+        let rest = str::from_utf8_unchecked(
+            name.bytes.slice(standard.byte_length(), name.byte_length())
+        );
+        return f"std::{rest}";
+    }
+    const crafts = "crafts.";
+    if starts_with(name, crafts) {
+        let scope = str::from_utf8_unchecked(
+            name.bytes.slice(crafts.byte_length(), name.byte_length())
+        );
+        match find(scope, ".") {
+            .Found(end) => {
+                let craft = str::from_utf8_unchecked(scope.bytes.slice(0, end));
+                let module = str::from_utf8_unchecked(
+                    scope.bytes.slice(end + 1, scope.byte_length())
+                );
+                return f"{craft}::{module}";
+            },
+            .Missing => {},
+        }
+    }
+    return name;
+}
+
+const fn semantic_provider() -> JSONValue throw JSONValueError {
     var types = JSONValue::array();
     for name in [
         "type",
@@ -14,86 +54,336 @@ fn semantic_provider() -> JSONValue throw JSONValueError {
         "property",
         "enumMember",
         "function",
-        "method"
+        "method",
+        "namespace"
     ] {
-        types.push(&&JSONValue::string(name))?;
+        types.push(JSONValue::string(name))?;
     }
     var modifiers = JSONValue::array();
-    for name in ["declaration", "readonly", "static", "async", "defaultLibrary"] {
-        modifiers.push(&&JSONValue::string(name))?;
+    for name in [
+        "declaration",
+        "readonly",
+        "static",
+        "async",
+        "defaultLibrary",
+        "runtimeReadonly"
+    ] {
+        modifiers.push(JSONValue::string(name))?;
     }
     var legend = JSONValue::object();
     legend.set("tokenTypes", &&types)?;
     legend.set("tokenModifiers", &&modifiers)?;
     var provider = JSONValue::object();
     provider.set("legend", &&legend)?;
-    provider.set("full", &&JSONValue::boolean(true))?;
-    provider.set("range", &&JSONValue::boolean(true))?;
+    provider.set("full", JSONValue::boolean(true))?;
+    provider.set("range", JSONValue::boolean(true))?;
     return provider;
 }
 
-private fn number(value: JSONValue, key: str) -> usize throw JSONValueError {
-    let field = value.get(key)?;
-    return field.as_u64()? as usize;
-}
-
-fn decorations(result: JSONValue, tokens: bool) -> JSONValue throw JSONValueError + ProtocolError {
-    let source = result.get("text")?;
-    let text = source.as_str()?;
-    let items = result.get("items")?;
+const fn semantic_tokens(
+    observation: Observation,
+    text: str,
+    begin: usize,
+    end: usize
+) -> JSONValue throw JSONValueError + ProtocolError {
     var cursor = PositionCursor::new();
-    var output = JSONValue::array();
-    var previous_line: usize = 0;
-    var previous_character: usize = 0;
-    for index in 0..items.length()? {
-        let item = items.at(index)?;
-        if tokens {
-            let start = cursor.seek(text, number(item, "start")?)?;
-            let end = cursor.seek(text, number(item, "end")?)?;
-            let line = number(start, "line")?;
-            let character = number(start, "character")?;
-            output.push(&&JSONValue::unsigned_integer((line - previous_line) as u64))?;
-            output.push(&&JSONValue::unsigned_integer(
-                (if line == previous_line { character - previous_character } else { character })
-                    as u64
-            ))?;
-            output.push(
-                &&JSONValue::unsigned_integer((number(end, "character")? - character) as u64)
-            )?;
-            output.push(&&item.get("kind")?)?;
-            output.push(&&item.get("modifiers")?)?;
-            previous_line = line;
-            previous_character = character;
+    var data = JSONValue::array();
+    var previous_line = 0usize;
+    var previous_character = 0usize;
+    var index = 0usize;
+    var member = 0usize;
+    while index < observation.occurrences.length() || member < observation.member_sites.length() {
+        var first = 0usize;
+        var last = 0usize;
+        var kind = token_kind(.Method);
+        // The lightweight receiver check recognizes a declared builtin method.
+        // Its token has the same modifiers before and after a detailed query.
+        var modifiers = readonly_modifier | default_library_modifier;
+        if member < observation.member_sites.length()
+            && (index == observation.occurrences.length()
+                || observation.member_sites[member].span.start <= observation.occurrences[index].span.start)
+        {
+            let site = observation.member_sites[member];
+            member += 1;
+            match site.kind {
+                .Found(role) => {
+                    kind = role;
+                    modifiers = if kind == token_kind(.EnumCase) { readonly_modifier } else { 0 };
+                },
+                .Missing => {
+                    if !site.method => continue;
+                },
+            }
+            if index < observation.occurrences.length()
+                && site.span.start == observation.occurrences[index].span.start =>
+                continue;
+            first = site.span.start as usize;
+            last = site.span.end as usize;
         } else {
-            var hint = JSONValue::object();
-            hint.set("position", &&cursor.seek(text, number(item, "position")?)?)?;
-            hint.set("label", &&item.get("label")?)?;
-            hint.set("kind", &&item.get("kind")?)?;
-            if number(item, "kind")? == 2 => hint.set("paddingRight", &&JSONValue::boolean(true))?;
-            output.push(&&hint)?;
+            let item = observation.occurrences[index];
+            index += 1;
+            first = item.span.start as usize;
+            last = item.span.end as usize;
+            kind = item.kind;
+            modifiers = item.modifiers;
         }
+        if first < begin || last > end || first == last => continue;
+        let start = cursor.seek(text, first)?;
+        let finish = cursor.seek(text, last)?;
+        let line = start.line;
+        let character = start.character;
+        if finish.line != line => throw ProtocolError::Analyzer;
+        data.push(JSONValue::unsigned_integer((line - previous_line) as u64))?;
+        data.push(
+            JSONValue::unsigned_integer(
+                (if line == previous_line { character - previous_character } else { character }) as u64
+            )
+        )?;
+        data.push(JSONValue::unsigned_integer((finish.character - character) as u64))?;
+        data.push(JSONValue::unsigned_integer(kind))?;
+        data.push(JSONValue::unsigned_integer(modifiers))?;
+        previous_line = line;
+        previous_character = character;
     }
-    if tokens {
-        var response = JSONValue::object();
-        response.set("data", &&output)?;
-        return response;
-    }
-    return output;
+    var result = JSONValue::object();
+    result.set("data", &&data)?;
+    return result;
 }
 
-fn document_highlights(result: JSONValue) -> JSONValue throw JSONValueError + ProtocolError {
-    let text = result.get("text")?;
-    let items = result.get("items")?;
-    var cursor = PositionCursor::new();
-    var output = JSONValue::array();
-    for index in 0..items.length()? {
-        let item = items.at(index)?;
-        var span = JSONValue::object();
-        span.set("start", &&cursor.seek(text.as_str()?, number(item, "start")?)?)?;
-        span.set("end", &&cursor.seek(text.as_str()?, number(item, "end")?)?)?;
-        var highlight = JSONValue::object();
-        highlight.set("range", &&span)?;
-        output.push(&&highlight)?;
+const fn occurrence_at(observation: Observation, offset: usize) -> usize {
+    for index in 0..observation.occurrences.length() {
+        let span = observation.occurrences[index].span;
+        if offset >= span.start as usize && offset < span.end as usize => return index;
     }
-    return output;
+    return observation.occurrences.length();
+}
+
+private const fn has_pending_member(observation: Observation, offset: usize) -> bool {
+    for site in observation.member_sites {
+        if !site.queried && site.span.start as usize <= offset && offset < site.span.end as usize =>
+            return true;
+    }
+    return false;
+}
+
+const fn needs_member(observation: Observation, offset: usize) -> bool =>
+    has_pending_member(observation, offset)
+    && occurrence_at(observation, offset) == observation.occurrences.length();
+
+const fn needs_type(observation: Observation, offset: usize) -> bool {
+    let index = occurrence_at(observation, offset);
+    if index == observation.occurrences.length() => return has_pending_member(observation, offset);
+    return match observation.occurrences[index].description {
+        .Missing => false,
+        .Found(row) =>
+            ((observation.descriptions[row].form == .Binding
+                && observation.occurrences[index].kind != token_kind(.TypeParameter))
+                || (observation.descriptions[row].form == .Declaration
+                    && observation.occurrences[index].kind == token_kind(.Variable)
+                    && (observation.occurrences[index].modifiers & readonly_modifier) != 0))
+            && observation.descriptions[row].value_type == .Unrequested,
+    };
+}
+
+const fn angle_header(observation: Observation, offset: usize) -> str {
+    for file in observation.files {
+        if file.relative_angle
+            && file.span.start as usize <= offset
+            && offset < file.span.end as usize =>
+            return file.path;
+    }
+    return "";
+}
+
+// A provided declaration has no source location. Only its explicit import
+// alias binds a local spelling. Other aliases can share the same description.
+const fn provided_alias(observation: Observation, document: Document, index: usize) -> usize {
+    let use = observation.occurrences[index];
+    let missing = observation.occurrences.length();
+    match use.description {
+        .Found(row) if observation.descriptions[row].form == .Provided => {},
+        _ => return missing,
+    }
+    let name = span_text(document.text.bytes, use.span);
+    for i in 0..missing {
+        let candidate = observation.occurrences[i];
+        if (candidate.modifiers & 1) != 0
+            && candidate.description == use.description
+            && span_text(document.text.bytes, candidate.span) == name =>
+            return i;
+    }
+    return missing;
+}
+
+const fn definitions(
+    observation: Observation,
+    document: Document,
+    offset: usize
+) -> JSONValue throw JSONValueError + ProtocolError {
+    var result = JSONValue::array();
+    for file in observation.files {
+        if offset < file.span.start as usize || offset >= file.span.end as usize => continue;
+        if file.relative_angle => return result;
+        var path = file.path;
+        if file.check_file {
+            try {
+                if status(file.path)? != .File => return result;
+                path = canonical(file.path)?;
+            } catch {
+                FileError(_) => return result,
+            }
+        }
+        var bounds = JSONValue::object();
+        bounds.set(
+            "start",
+            position_json({
+                line: 0,
+                character: 0
+            })?
+        )?;
+        bounds.set(
+            "end",
+            position_json({
+                line: 0,
+                character: 0
+            })?
+        )?;
+        var target = JSONValue::object();
+        target.set("uri", JSONValue::string(uri_from_path(path)))?;
+        target.set("range", &&bounds)?;
+        result.push(&&target)?;
+        return result;
+    }
+    let index = occurrence_at(observation, offset);
+    if index == observation.occurrences.length() => return result;
+    let use = observation.occurrences[index];
+    match use.location {
+        .Missing => {
+            let alias = provided_alias(observation, document, index);
+            if alias == observation.occurrences.length() || alias == index => return result;
+            let site = observation.occurrences[alias].span;
+            var target = JSONValue::object();
+            target.set("uri", JSONValue::string(document.uri))?;
+            target.set(
+                "range",
+                range(document.text, document.lines, site.start as usize, site.end as usize)?
+            )?;
+            result.push(&&target)?;
+        },
+        .Found(location) => {
+            var bounds = JSONValue::object();
+            bounds.set("start", position_json(location.start)?)?;
+            bounds.set("end", position_json(location.end)?)?;
+            var target = JSONValue::object();
+            target.set("uri", JSONValue::string(location.uri))?;
+            target.set("range", &&bounds)?;
+            result.push(&&target)?;
+        },
+    }
+    return result;
+}
+
+const fn hover(
+    observation: Observation,
+    text: str,
+    line_starts: [usize],
+    offset: usize,
+    markdown: bool,
+    previews: [ConstantPreview]
+) -> JSONValue throw JSONValueError + ProtocolError {
+    let index = occurrence_at(observation, offset);
+    if index == observation.occurrences.length() => return JSONValue::null();
+    let occurrence = observation.occurrences[index];
+    let row = match occurrence.description {
+        .Missing => observation.descriptions.length(),
+        .Found(row) => row,
+    };
+    if row == observation.descriptions.length() => return JSONValue::null();
+    let description = observation.descriptions[row];
+    let source = module_label(description.module);
+    let label = match description.form {
+        .Provided => "Provided declaration",
+        .Binding if occurrence.kind == token_kind(.TypeParameter) => "Generic parameter",
+        .Binding => "Binding declaration",
+        .Declaration if occurrence.kind == token_kind(.Property) => "Field declaration",
+        .Declaration => "Declaration signature",
+        .Intrinsic => "Builtin operation",
+        .External => "External C++ reference",
+    };
+    var content = if markdown {
+        match description.form {
+            .Provided => f"{label} · `{source}`\n\n{description.declaration}",
+            .Intrinsic => f"{label}\n\n```carven\n{description.declaration}\n```",
+            .External => f"{label}\n\n```cpp\n{description.declaration}\n```",
+            _ => f"{label} · `{source}`\n\n```carven\n{description.declaration}\n```",
+        }
+    } else if description.form == .Intrinsic || description.form == .External {
+        f"{label}\n\n{description.declaration}"
+    } else {
+        f"{label} · {source}\n\n{description.declaration}"
+    };
+    match description.value_type {
+        .Known(name) | .KnownLiteral(name, _) => {
+            if markdown {
+                content.append_format(f"\n\nType: `{name}`");
+            } else {
+                content.append_format(f"\n\nType: {name}");
+            }
+        },
+        .Unavailable => content.append("\n\nType unavailable"),
+        .Limited => content.append("\n\nType unavailable: analysis budget reached"),
+        .Unrequested => {},
+    }
+
+    match description.value_type {
+        .KnownLiteral(_, value) => {
+            content.append("\n\nValue:");
+            if markdown {
+                content.append("\n");
+                var cursor = LineCursor::new(value);
+                while {
+                    match cursor.next() {
+                        .Missing => break,
+                        .Found(line) => {
+                            content.append("\n    ");
+                            content.append(line);
+                        },
+                    }
+                }
+            } else {
+                content.append(" ");
+                content.append(value);
+            }
+        },
+        _ => match description.target {
+            .Source(path, name) => {
+                for preview in previews {
+                    if preview.path != path
+                        || preview.name.start != name.start
+                        || preview.name.end != name.end =>
+                        continue;
+                    if markdown {
+                        content.append_format(f"\n\nValue: `{preview.value}`");
+                    } else {
+                        content.append_format(f"\n\nValue: {preview.value}");
+                    }
+                    break;
+                }
+            },
+            _ => {},
+        },
+    }
+
+    if !description.documentation.is_empty() =>
+        content.append_format(f"\n\n{description.documentation}");
+    var contents = JSONValue::object();
+    contents.set("kind", JSONValue::string(if markdown { "markdown" } else { "plaintext" }))?;
+    contents.set("value", JSONValue::string(content))?;
+    var result = JSONValue::object();
+    result.set("contents", &&contents)?;
+    result.set(
+        "range",
+        range(text, line_starts, occurrence.span.start as usize, occurrence.span.end as usize)?
+    )?;
+    return result;
 }

@@ -1,0 +1,20 @@
+import .input using Error as InputError;
+import .output using Error as OutputError;
+import "escape.hpp";
+
+private import(cpp) fn read(mode: i32) -> i32 throw InputError;
+private import(cpp) fn escape() -> i32 = ::interop::escape;
+
+private export(cpp) fn transfer(mode: i32) -> i32 throw OutputError + InputError {
+    if mode < 0 => throw OutputError { code: 42 };
+    return read(mode)?;
+}
+
+private export(cpp) fn recover() -> i32 =>
+    try {
+        read(1)?
+    } catch {
+        InputError(error) => error.code,
+    };
+
+private export(cpp) fn unhandled() -> i32 => escape();

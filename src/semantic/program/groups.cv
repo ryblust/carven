@@ -1,0 +1,95 @@
+struct DependencyGroups {
+    members: Vector<Vector<usize>>,
+    positions: Vector<usize>,
+    member_positions: Vector<usize>,
+}
+
+private struct Visit {
+    source: usize,
+    next: usize,
+}
+
+// Edges point from a consumer to the products it reads. Members of a recursive
+// group publish together; reverse group order puts external producers first.
+const fn dependency_groups(edges: [Vector<usize>]) -> DependencyGroups {
+    let count = edges.length();
+    var readers = Vector<Vector<usize>>::with_capacity(count);
+    for _ in edges {
+        readers.push([]);
+    }
+    for source in 0..count {
+        for target in edges[source] {
+            readers[target].push(source);
+        }
+    }
+    return groups_with_readers(edges, readers);
+}
+
+// The contract solver already needs the transpose for change propagation.
+const fn groups_with_readers(edges: [Vector<usize>], readers: [Vector<usize>]) -> DependencyGroups {
+    let count = edges.length();
+    var visited = Vector<bool>::with_capacity(count);
+    for _ in edges {
+        visited.push(false);
+    }
+    var finished = Vector<usize>::with_capacity(count);
+    var visits: Vector<Visit> = [];
+    for root in 0..count {
+        if visited[root] => continue;
+        visited[root] = true;
+        visits.push({
+            source: root,
+            next: 0
+        });
+        while !visits.is_empty() {
+            let source = visits.last().source;
+            let next = visits.last().next;
+            if next == edges[source].length() {
+                finished.push(source);
+                visits.pop();
+                continue;
+            }
+            visits.last().next += 1;
+            let target = edges[source][next];
+            if visited[target] => continue;
+            visited[target] = true;
+            visits.push({
+                source: target,
+                next: 0
+            });
+        }
+    }
+
+    var result = DependencyGroups {};
+    for _ in edges {
+        result.positions.push(count);
+        result.member_positions.push(count);
+    }
+    var pending: Vector<usize> = [];
+    while !finished.is_empty() {
+        let root = finished.pop();
+        if result.positions[root] != count => continue;
+        let group = result.members.length();
+        var members: Vector<usize> = [];
+        pending.push(root);
+        result.positions[root] = group;
+        while !pending.is_empty() {
+            let source = pending.pop();
+            result.member_positions[source] = members.length();
+            members.push(source);
+            for reader in readers[source] {
+                if result.positions[reader] != count => continue;
+                result.positions[reader] = group;
+                pending.push(reader);
+            }
+        }
+        result.members.push(&&members);
+    }
+    return result;
+}
+
+test "Dependencies: recursive readers publish together after their producers" {
+    let result = dependency_groups([[1], [0, 2], []]);
+    check(result.positions[0] == result.positions[1]);
+    check(result.positions[2] > result.positions[0]);
+}

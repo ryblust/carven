@@ -1,0 +1,160 @@
+import .impact using ModuleImpact;
+import .modules using StoredModule;
+import .report using { CompilationFailure, compilation_failure }
+import .store using Previous;
+import backend.product.artifact using { EmissionKind, RuntimeContext }
+import backend.product.requirements using {
+    ModuleRequirements,
+    RequirementIdentities,
+    plan_module_requirements
+}
+import output.capture using CapturedOutput;
+import project.model using Compilation;
+import semantic.product.archive.model using DefinitionArchive;
+import semantic.program.handoff using WorkerSite;
+import semantic.program.identity using function_identity;
+import semantic.program.model using { AnalysisFailure, CheckedProgramView }
+import semantic.program.session using AnalysisAssembly;
+import std::collections using Lookup;
+import std::compiler.timing using { begin_phase, end_phase }
+
+// Layout restoration can append closed functions. Each existing identity keeps
+// the same declaration, type arguments and frozen values throughout the assembly.
+private const fn append_layout_consumers(&consumers: Vector<String>, program: CheckedProgramView) {
+    for index in consumers.length()..program.functions.length() {
+        consumers.push(function_identity(program, { index: index }));
+    }
+}
+
+private const fn restore_layouts(
+    &assembly: AnalysisAssembly,
+    project: Compilation,
+    previous: DefinitionArchive,
+    &consumers: Vector<String>
+) throw AnalysisFailure {
+    if previous.bytes.is_empty() => return;
+    begin_phase("Restore retained layouts");
+    // Archive admission has finished. An existing consumer can only gain
+    // a realized body, so only appended identities can match new layouts.
+    while consumers.length() < assembly.view().functions.length() {
+        append_layout_consumers(&consumers, assembly.view());
+        assembly.restore_layouts(project.modules, previous, consumers)?;
+    }
+    end_phase("Restore retained layouts");
+}
+
+// Bind a retained dispatch obligation to the same executable identity used by
+// layout restoration. If the instance disappeared, rebind the owner normally.
+private const fn retained_workers(
+    &impact: ModuleImpact,
+    previous: [StoredModule],
+    program: CheckedProgramView,
+    &identities: Vector<String>,
+    &pending: Vector<usize>
+) -> Vector<WorkerSite> {
+    var output: Vector<WorkerSite> = [];
+    for module in previous {
+        if module.workers.is_empty() => continue;
+        let owner = impact.source(module.owner);
+        if owner >= impact.snapshot().length() || impact.is_selected(owner) => continue;
+        append_layout_consumers(&identities, program);
+        let start = output.length();
+        for saved in module.workers {
+            var found = false;
+            for i in 0..identities.length() {
+                if identities[i] != saved.key => continue;
+                output.push({
+                    source: owner,
+                    span:{
+                        start: saved.start,
+                        end: saved.end
+                    },
+                    worker:{ index: i },
+                    parameter: .Missing
+                });
+                found = true;
+                break;
+            }
+            if !found {
+                output.truncate(start);
+                impact.require_owner(owner, &pending);
+                break;
+            }
+        }
+    }
+    return output;
+}
+
+// Only reuse needs a pre-materialization plan. A fresh archive records the
+// completed graph once. Without an archive, finish_names admits all workers.
+const fn select_modules(
+    contexts: [RuntimeContext],
+    &assembly: AnalysisAssembly,
+    project: Compilation,
+    kind: EmissionKind,
+    &impact: ModuleImpact,
+    previous: Previous,
+    persistent: bool,
+    destination: str,
+    &sites: Vector<WorkerSite>
+) -> Lookup<ModuleRequirements> throw CompilationFailure {
+    try {
+        var identities = RequirementIdentities::new();
+        // A moved definition is an input of the receiving unit even when
+        // its signature stays unchanged across a source edit.
+        var candidates: Vector<String> = [];
+        if kind == .Program && persistent {
+            for index in 0..contexts.length() {
+                candidates.push(
+                    if contexts[index] == .Generated { impact.snapshot()[index].digest } else { String {} }
+                );
+            }
+        }
+        if previous.modules.is_empty() {
+            assembly.materialize(project.modules, .All)?;
+            if !persistent => return .Missing;
+            sites = assembly.admit_workers(project.modules, [])?;
+            begin_phase("Plan module requirements");
+            let current = plan_module_requirements(assembly.view(), kind, &identities, candidates);
+            end_phase("Plan module requirements");
+            return .Found(&&current);
+        }
+        var consumers: Vector<String> = [];
+        restore_layouts(&assembly, project, previous.definitions, &consumers)?;
+        begin_phase("Plan module requirements");
+        var requirements = plan_module_requirements(assembly.view(), kind, &identities, candidates);
+        end_phase("Plan module requirements");
+        var pending = impact.select(
+            previous.modules,
+            assembly.reusable_modules(),
+            requirements,
+            destination
+        );
+        while {
+            let obligations = retained_workers(
+                &impact,
+                previous.modules,
+                assembly.view(),
+                &consumers,
+                &pending
+            );
+            if !pending.is_empty() =>
+                assembly.materialize(project.modules, .Modules(pending, requirements.placements))?;
+            sites = assembly.admit_workers(project.modules, obligations)?;
+            restore_layouts(&assembly, project, previous.definitions, &consumers)?;
+            begin_phase("Plan module requirements");
+            let current = plan_module_requirements(assembly.view(), kind, &identities, candidates);
+            end_phase("Plan module requirements");
+            pending = impact.advance(previous.modules, requirements.modules, current);
+            requirements = current;
+            if pending.is_empty() => break;
+        }
+        return .Found(&&requirements);
+    } catch {
+        AnalysisFailure(failure) => throw compilation_failure(
+            project,
+            failure,
+            CapturedOutput::new()
+        ),
+    }
+}

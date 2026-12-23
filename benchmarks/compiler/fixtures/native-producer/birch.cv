@@ -1,0 +1,13 @@
+import "probe.hpp" using native_probe;
+
+private fn main() {
+    assert(native_probe::initializations() as i32 == 12);
+    assert(native_probe::physical_location());
+    println("ordinary-birch", native_probe::value() as i32);
+}
+
+test "inline birch uses the authored provider" {
+    assert(native_probe::initializations() as i32 == 12);
+    assert(native_probe::physical_location());
+    println("inline-birch", native_probe::value() as i32);
+}

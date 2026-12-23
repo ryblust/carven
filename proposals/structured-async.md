@@ -1,60 +1,50 @@
-# Finite dynamic async composition
+# Finite batches of asynchronous operations
 
-- **Status:** Deferred
-- **Scope:** Same-thread composition of a runtime-sized, finite operation sequence
+**Status** · Deferred
 
 ## Summary
 
-Compose a runtime-sized finite batch of operations with shared result and failure
-types, and deliver results in input order.
+A program may discover the number of independent requests only after
+reading its input. Revisit a same-thread batch join when a consumer
+demonstrates a cost from sequential awaits or fixed groups and needs
+results in input order.
 
-## Design
+## Context
 
-### Ownership and activation scope
-
-The bounded batch operation belongs to `std::async`. A builtin can derive its
-result and failure types; compiler knowledge checks operation transfer, retained
-borrows, result backing, and structured close. Runtime Craft supplies shared
-child/completion storage, dispatch, and cancellation mechanisms. Standard Craft
-owns public data declarations and source-level batching, retry, or application
-policy that composes this operation.
-
-Activate `ASYNC-01` with a finite same-thread batch consumer. Select checked
-storage for that consumer: Vector needs operation-specific element admission;
-a dedicated batch owner needs equivalent transfer, access, and cleanup facts.
-The choice supplies stable child and result lifetimes. Public parameter packs,
-higher-order generics, and a general effect system are independent extensions.
+In 0.2.0, [`when_all`](../docs/language/async.md) takes a fixed list of
+cold operations and produces an ordered tuple. Its result shape follows
+the call. A runtime-sized batch would need storage for a variable number
+of children and results, all with a common success type and failure set.
 
 ## Deferred work
 
-### ASYNC-01 — Dynamic when_all
+### Join a runtime-sized batch
 
-- **Implementation:** Not started
-- **Reason deferred:** Current applications use sequential awaits or fixed
-  `when_all` batches without a demonstrated dynamic-composition cost.
-- **Reactivation condition:** A consumer needs a runtime-sized finite batch.
-- **Depends on:** Checked operation storage and retained borrowing, including
-  move-only element capabilities if Vector supplies that storage.
+Compare a collection of transferred operations with a dedicated batch owner.
+Both must retain the input backing until every child closes. Establish stable
+slots before starting children and keep the batch size fixed during execution.
+Decide whether results can be constructed in their final positions or need
+an owner that keeps their existing backing alive.
 
-Allocate stable child slots before starting work. Define empty input, startup
-failure cleanup, cancellation followed by provider completion, and borrowing of
-the input and result backing. Completed results and their backing remain alive
-while other children cancel and finish. Immovable results require final-location
-construction or an owning backing-storage delivery contract; moving a completion
-handle does not move its payload.
+Use fixed `when_all` as the baseline for observable behavior. Start children
+in input order. A child failure requests cancellation of its siblings.
+Preserve the selected failure while they close. A cancellation request alone
+cannot release their borrows. An invocation stop closes the group and stops
+the invocation. Keep that outcome separate from cancellation and recoverable
+failures.
 
-Represent remaining work with per-child runtime slot state and dispatch. Keep
-generated control structure independent of completion permutations and
-remaining-input subsets. Keep batch size fixed after startup and release all
-child and result storage through structured cleanup.
-
-Reuse the existing invocation-stop contract: a stopped child stops the whole
-invocation and closes its siblings. It is neither a declared failure nor a
-cancelled result eligible for recovery or selection.
+Specify the result for empty input, the point at which a caller can cancel,
+and cleanup if construction or startup fails partway through. Account for
+each slot separately, including completed results awaiting delivery and a
+provider that finishes after cancellation.
 
 ## Validation
 
-Cover completion order, ordered delivery, startup failure, child failure,
-cancellation, retained borrows, and exactly-once cleanup. Compare sequential
-awaits, fixed batches, and ordinary async wrappers. Measure stack, state
-allocation, dispatch, and generated-code size independently.
+Use empty, singleton and larger batches. Force reverse completion order,
+a tie, a late provider response, parent cancellation and a child failure
+during startup. Count starts and releases per child. Verify ordered delivery,
+no access after release and exactly one cleanup of each initialized slot.
+
+Compare sequential awaits, fixed groups and the candidate on the same
+workload. Measure latency, peak live storage, stack depth and dispatch cost.
+Check that generated code size stays independent of completion order.

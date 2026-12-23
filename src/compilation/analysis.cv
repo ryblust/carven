@@ -1,0 +1,157 @@
+import .report using { CompilationFailure, compilation_failure }
+import evaluation.native.model using ExecutionInput;
+import output.capture using CapturedOutput;
+import project.model using { Compilation, ModuleError }
+import project.prepare using prepare_sources;
+import semantic.observation.observe using ConstantTargets;
+import semantic.product.archive.model using { DefinitionArchive, InterfaceReuse }
+import semantic.product.archive.storage using ArchiveSource;
+import semantic.program.analyze using {
+    WorkspaceDemand,
+    analyze_product,
+    analyze_workspace,
+    assemble_product
+}
+import semantic.program.model using { AnalysisError, AnalysisFailure, AnalysisPurpose }
+import semantic.program.product using { Analysis, ProductAnalysis, present_warnings }
+import semantic.program.session using AnalysisAssembly;
+import std::compiler.timing using { begin_phase, end_phase }
+
+const fn analyze_product_project(
+    project: Compilation,
+    input: ExecutionInput,
+    purpose: AnalysisPurpose,
+    prior: DefinitionArchive
+) -> ProductAnalysis throw CompilationFailure {
+    try {
+        return analyze_product(project.modules, project.entry, input, purpose, prior)?;
+    } catch {
+        AnalysisFailure(failure) => throw compilation_failure(
+            project,
+            failure,
+            CapturedOutput::new()
+        ),
+    }
+}
+
+const fn analyze_project(
+    project: Compilation,
+    input: ExecutionInput,
+    purpose: AnalysisPurpose
+) -> Analysis throw CompilationFailure {
+    var result = inspect_project(project, input, purpose)?;
+    present_warnings(&result, project.modules);
+    return result;
+}
+
+const fn inspect_project(
+    project: Compilation,
+    input: ExecutionInput,
+    purpose: AnalysisPurpose
+) -> Analysis throw CompilationFailure =>
+    analyze_workspace_project(project, input, purpose, "", .Program, {})?.0;
+
+const fn analyze_workspace_project(
+    project: Compilation,
+    input: ExecutionInput,
+    purpose: AnalysisPurpose,
+    document: str,
+    demand: WorkspaceDemand,
+    &&archive: ArchiveSource
+) -> (Analysis, ConstantTargets) throw CompilationFailure {
+    try {
+        begin_phase("Semantic analysis");
+        let result = analyze_workspace(
+            project.modules,
+            project.entry,
+            input,
+            purpose,
+            document,
+            demand,
+            &&archive
+        )?;
+        end_phase("Semantic analysis");
+        return result;
+    } catch {
+        AnalysisFailure(failure) => {
+            end_phase("Semantic analysis");
+            throw compilation_failure(project, failure, CapturedOutput::new());
+        },
+    }
+}
+
+const fn check_project(
+    project: Compilation,
+    input: ExecutionInput
+) -> CapturedOutput throw CompilationFailure {
+    let result = analyze_project(project, input, .Production)?;
+    return (&&result).output;
+}
+
+const fn source_project(bytes: [u8]) -> Compilation throw CompilationFailure {
+    try {
+        return prepare_sources(
+            [
+                {
+                    path: "main.cv",
+                    bytes: Vector<u8>::from_slice(bytes),
+                }
+            ],
+            "main.cv"
+        )?;
+    } catch {
+        ModuleError(error) => throw CompilationFailure {
+            issues: [.Source(error)],
+            output: CapturedOutput::new()
+        },
+    }
+}
+
+const fn check_source(
+    bytes: [u8],
+    input: ExecutionInput
+) -> CapturedOutput throw CompilationFailure => check_project(source_project(bytes)?, input)?;
+
+const fn begin_project(
+    project: Compilation,
+    input: ExecutionInput,
+    purpose: AnalysisPurpose,
+    prior: DefinitionArchive,
+    persistent: bool
+) -> AnalysisAssembly throw CompilationFailure =>
+    begin_build(project, input, purpose, prior, persistent, {})?;
+
+const fn begin_build(
+    project: Compilation,
+    input: ExecutionInput,
+    purpose: AnalysisPurpose,
+    prior: DefinitionArchive,
+    persistent: bool,
+    reuse: InterfaceReuse
+) -> AnalysisAssembly throw CompilationFailure {
+    try {
+        return assemble_product(
+            project.modules,
+            project.entry,
+            input,
+            purpose,
+            prior,
+            persistent,
+            reuse
+        )?;
+    } catch {
+        AnalysisError(error) => throw compilation_failure(
+            project,
+            {
+                issues: [.Source(error)],
+                output: CapturedOutput::new()
+            },
+            CapturedOutput::new()
+        ),
+        AnalysisFailure(failure) => throw compilation_failure(
+            project,
+            failure,
+            CapturedOutput::new()
+        ),
+    }
+}

@@ -1,0 +1,318 @@
+import .atoms using {
+    read_bool,
+    read_callable_id,
+    read_decl_id,
+    read_function_id,
+    read_indices,
+    read_type_ref,
+    read_usize,
+    write_bool,
+    write_callable_id,
+    write_decl_id,
+    write_function_id,
+    write_indices,
+    write_type_ref,
+    write_usize
+}
+import .binary using ProductError;
+import .body using {
+    read_bindings,
+    read_body,
+    read_lexical_owner,
+    read_test_id,
+    write_bindings,
+    write_body,
+    write_lexical_owner,
+    write_test_id
+}
+import .fields using {
+    read_expr_id,
+    read_module,
+    read_static_expression,
+    write_expr_id,
+    write_module,
+    write_static_expression
+}
+import .tags using { read_tag, source_stage_tags, write_tag }
+import semantic.body.scope using { ConstantSource, Local, LocalParameter, LocalSource, OwnedScope }
+import semantic.product.reference.context using { Decoder, Encoder, read_span, write_span }
+import semantic.program.catalog using CatalogView;
+import semantic.program.model using {
+    CheckedStaticRoot,
+    ExpansionStep,
+    SourceOccurrence,
+    StaticEnvironment,
+    StaticRootContext,
+    StaticRootSite
+}
+import semantic.type.forms using { FailureRef, TypeRef }
+
+const fn write_expansion_steps(&encoder: Encoder, value: Vector<ExpansionStep>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_expansion_step(&encoder, item);
+    }
+}
+
+const fn read_expansion_steps(&decoder: Decoder) -> Vector<ExpansionStep> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<ExpansionStep> = [];
+    for _ in 0..count {
+        values.push(read_expansion_step(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_expansion_step(&encoder: Encoder, value: ExpansionStep) {
+    write_expr_id(&encoder, value.site);
+    write_usize(&encoder, value.ordinal);
+}
+
+private const fn read_expansion_step(&decoder: Decoder) -> ExpansionStep throw ProductError => {
+    site: read_expr_id(&decoder)?,
+    ordinal: read_usize(&decoder)?,
+};
+
+const fn write_source_occurrence(&encoder: Encoder, value: SourceOccurrence) {
+    let previous_source = encoder.source;
+    match value.site {
+        .Expression(expression) => { encoder.source = expression.source; },
+        _ => {},
+    }
+    write_static_environment(&encoder, value.environment);
+    write_static_root_site(&encoder, value.site);
+    write_expansion_steps(&encoder, value.expansion);
+    encoder.source = previous_source;
+}
+
+const fn read_source_occurrence(&decoder: Decoder) -> SourceOccurrence throw ProductError {
+    let environment = read_static_environment(&decoder)?;
+    let site = read_static_root_site(&decoder)?;
+    let previous_source = decoder.source;
+    match site {
+        .Expression(expression) => { decoder.source = expression.source; },
+        _ => {},
+    }
+    let expansion = read_expansion_steps(&decoder)?;
+    decoder.source = previous_source;
+    return {
+        environment: environment,
+        site: site,
+        expansion: expansion
+    };
+}
+
+const fn write_static_environment(&encoder: Encoder, value: StaticEnvironment) {
+    match value {
+        .Module => {
+            encoder.output.byte(0);
+        },
+        .Callable(item0) => {
+            encoder.output.byte(1);
+            write_callable_id(&encoder, item0);
+        },
+        .Instance(item0) => {
+            encoder.output.byte(2);
+            write_function_id(&encoder, item0);
+        },
+        .Test(item0) => {
+            encoder.output.byte(3);
+            write_test_id(&encoder, item0);
+        },
+    }
+}
+
+const fn read_static_environment(&decoder: Decoder) -> StaticEnvironment throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Module,
+        1 => .Callable(read_callable_id(&decoder)?),
+        2 => .Instance(read_function_id(&decoder)?),
+        3 => .Test(read_test_id(&decoder)?),
+        _ => { throw ProductError { message: "invalid StaticEnvironment product tag" }; },
+    };
+}
+
+private const fn write_static_root_site(&encoder: Encoder, value: StaticRootSite) {
+    match value {
+        .Expression(item0) => {
+            encoder.output.byte(0);
+            write_static_expression(&encoder, item0);
+        },
+        .Parameter(item0, item1) => {
+            encoder.output.byte(1);
+            write_decl_id(&encoder, item0);
+            write_usize(&encoder, item1);
+        },
+        .Binding(item0) => {
+            encoder.output.byte(2);
+            write_usize(&encoder, item0);
+        },
+    }
+}
+
+private const fn read_static_root_site(&decoder: Decoder) -> StaticRootSite throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Expression(read_static_expression(&decoder)?),
+        1 => .Parameter(read_decl_id(&decoder)?, read_usize(&decoder)?),
+        2 => .Binding(read_usize(&decoder)?),
+        _ => { throw ProductError { message: "invalid StaticRootSite product tag" }; },
+    };
+}
+
+const fn write_static_root(
+    &encoder: Encoder,
+    catalog: CatalogView,
+    value: CheckedStaticRoot<TypeRef,Vector<FailureRef>>
+) {
+    write_module(&encoder, value.source);
+    write_span(&encoder, value.span);
+    write_type_ref(&encoder, value.value_type);
+    write_body(&encoder, catalog, value.body);
+}
+
+const fn read_static_root(
+    &decoder: Decoder,
+    catalog: CatalogView
+) -> CheckedStaticRoot<TypeRef,Vector<FailureRef>> throw ProductError => {
+    source: read_module(&decoder)?,
+    span: read_span(&decoder)?,
+    value_type: read_type_ref(&decoder)?,
+    body: read_body(&decoder, catalog)?,
+};
+
+const fn write_static_root_context(&encoder: Encoder, value: StaticRootContext) {
+    write_lexical_owner(&encoder, value.lexical);
+    write_owned_scope(&encoder, value.enclosing);
+}
+
+const fn read_static_root_context(&decoder: Decoder) -> StaticRootContext throw ProductError => {
+    lexical: read_lexical_owner(&decoder)?,
+    enclosing: read_owned_scope(&decoder)?,
+};
+
+private const fn write_owned_scope(&encoder: Encoder, value: OwnedScope) {
+    write_bindings(&encoder, value.bindings);
+    write_locals(&encoder, value.locals);
+}
+
+private const fn read_owned_scope(&decoder: Decoder) -> OwnedScope throw ProductError => {
+    bindings: read_bindings(&decoder)?,
+    locals: read_locals(&decoder)?,
+};
+
+private const fn write_locals(&encoder: Encoder, value: Vector<Local>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_local(&encoder, item);
+    }
+}
+
+private const fn read_locals(&decoder: Decoder) -> Vector<Local> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<Local> = [];
+    for _ in 0..count {
+        values.push(read_local(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_local(&encoder: Encoder, value: Local) {
+    write_type_ref(&encoder, value.value_type);
+    write_tag(&encoder, value.stage);
+    write_bool(&encoder, value.mutable);
+    write_usize(&encoder, value.id);
+    write_local_parameter(&encoder, value.parameter);
+    write_local_source(&encoder, value.source);
+}
+
+private const fn read_local(&decoder: Decoder) -> Local throw ProductError => {
+    value_type: read_type_ref(&decoder)?,
+    stage: read_tag(&decoder, source_stage_tags)?,
+    mutable: read_bool(&decoder)?,
+    id: read_usize(&decoder)?,
+    parameter: read_local_parameter(&decoder)?,
+    source: read_local_source(&decoder)?,
+};
+
+private const fn write_local_parameter(&encoder: Encoder, value: LocalParameter) {
+    match value {
+        .None => {
+            encoder.output.byte(0);
+        },
+        .Read(item0) => {
+            encoder.output.byte(1);
+            write_usize(&encoder, item0);
+        },
+        .Write(item0) => {
+            encoder.output.byte(2);
+            write_usize(&encoder, item0);
+        },
+        .Take(item0) => {
+            encoder.output.byte(3);
+            write_usize(&encoder, item0);
+        },
+    }
+}
+
+private const fn read_local_parameter(&decoder: Decoder) -> LocalParameter throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .None,
+        1 => .Read(read_usize(&decoder)?),
+        2 => .Write(read_usize(&decoder)?),
+        3 => .Take(read_usize(&decoder)?),
+        _ => { throw ProductError { message: "invalid LocalParameter product tag" }; },
+    };
+}
+
+private const fn write_local_source(&encoder: Encoder, value: LocalSource) {
+    match value {
+        // An initializer belongs to the active body, never to an enclosing scope.
+        .None
+            | .Initializer(_)
+            | .ExpandedCharacter(_)
+            | .ExpandedInteger(_)
+            | .ExpandedElement(_, _) => {
+            encoder.output.byte(0);
+        },
+        .StaticSelection => encoder.output.byte(3),
+        .Constant(item0) => {
+            encoder.output.byte(1);
+            write_constant_source(&encoder, item0);
+        },
+        .Projection(projection) => {
+            encoder.output.byte(2);
+            encoder.output.text(projection.name);
+            write_indices(&encoder, projection.fields);
+        },
+    }
+}
+
+private const fn read_local_source(&decoder: Decoder) -> LocalSource throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .None,
+        3 => .StaticSelection,
+        1 => .Constant(read_constant_source(&decoder)?),
+        2 => .Projection({
+            name: decoder.input.text()?,
+            fields: read_indices(&decoder)?,
+        }),
+        _ => { throw ProductError { message: "invalid LocalSource product tag" }; },
+    };
+}
+
+private const fn write_constant_source(&encoder: Encoder, value: ConstantSource) {
+    write_expr_id(&encoder, value.expression);
+    write_type_ref(&encoder, value.whole_type);
+    write_indices(&encoder, value.projection);
+}
+
+private const fn read_constant_source(&decoder: Decoder) -> ConstantSource throw ProductError => {
+    checked: .Absent,
+    expression: read_expr_id(&decoder)?,
+    whole_type: read_type_ref(&decoder)?,
+    projection: read_indices(&decoder)?,
+};

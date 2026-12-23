@@ -1,0 +1,397 @@
+import .contracts using callable_state;
+import .equations using { EquationScope, discovery_slot }
+import .product using {
+    SourceContracts,
+    declaration_product,
+    derive_product_callables,
+    ensure_product_slots,
+    prepare_product,
+    prepared_product_current,
+    product_callables,
+}
+import .substitution using append_callables;
+import project.model using ParsedModule;
+import semantic.product.proof.evidence using { ConstructionWitness, EvidenceSnapshot }
+import semantic.program.catalog using { Catalog, CatalogView, catalog_view, declared_callable }
+import semantic.program.groups using { DependencyGroups, groups_with_readers }
+import semantic.program.model using { AnalysisError, CallableID, ConstructionRequest, StaticValues }
+import semantic.type.graph using RecipeDependencies;
+import std::collections using Lookup;
+
+private struct SelectionSlot {
+    position: usize,
+    dependencies: Vector<CallableID>,
+}
+
+private const fn matches_dependencies(
+    inputs: [CallableID],
+    expected: [CallableID],
+    callable: CallableID,
+    original: CallableID
+) -> bool {
+    if inputs.length() > expected.length() => return false;
+    var append_original = original.index != callable.index;
+    for index in 0..inputs.length() {
+        let input = inputs[index].index;
+        if input != expected[index].index => return false;
+        if input == original.index => append_original = false;
+    }
+    if !append_original => return inputs.length() == expected.length();
+    return inputs.length() + 1 == expected.length()
+        && expected[inputs.length()].index == original.index;
+}
+
+private struct PrefixWitness {
+    revision: usize,
+    members: usize,
+    inputs: ConstructionWitness,
+}
+
+struct AdmissionWitness {
+    revision: usize,
+    observed: Vector<CallableID>,
+    touched: Vector<CallableID>,
+    // Progress only survives the same selection, observed inputs and edges.
+    definitions: usize,
+    applications: usize,
+}
+
+private const fn admission_inputs_current(
+    &observed: Vector<CallableID>,
+    contracts: SourceContracts,
+    evidence: EvidenceSnapshot
+) -> bool {
+    var kept = 0usize;
+    for index in 0..observed.length() {
+        let callable = observed[index];
+        let product = addressof(contracts.products[callable.index]);
+        match product->state {
+            .Validated | .Complete => continue,
+            .Unprepared => return false,
+            .Constructed => {},
+        }
+        if !product->inputs.valid_construction_in(evidence) => return false;
+        if kept != index => observed[kept] = callable;
+        kept += 1;
+    }
+    observed.truncate(kept);
+    return true;
+}
+
+// Only unfinished source products enter the equations graph.
+class CallableSelection {
+    root: CallableID,
+    callables: Vector<CallableID>,
+    first: usize,
+    indices: Vector<usize>,
+    slots: Vector<SelectionSlot>,
+    callers: Vector<Vector<usize>>,
+    pending: Vector<CallableID>,
+    skipped_closed: Vector<CallableID>,
+    witness: Lookup<PrefixWitness>,
+
+    const fn start(root: CallableID) -> CallableSelection => {
+        root: root,
+        first: root.index,
+        ...
+    };
+
+    const fn resume(
+        &self,
+        modules: [ParsedModule],
+        &catalog: Catalog,
+        &contracts: SourceContracts,
+        values: StaticValues
+    ) throw AnalysisError + ConstructionRequest {
+        if self.pending.is_empty()
+            || !self.prefix_current(modules, catalog_view(catalog), &contracts, values)
+        {
+            self = CallableSelection::start(self.root);
+            self.pending.push(self.root);
+        }
+
+        let unselected = ~0usize;
+        while !self.pending.is_empty() {
+            ensure_product_slots(&contracts, catalog.callables.length());
+            let current = self.pending.last();
+            if self.slot(current.index) != unselected {
+                self.pending.pop();
+                continue;
+            }
+            if callable_state(catalog.callables, current) == .Closed {
+                self.pending.pop();
+                append_callables(&self.skipped_closed, [current]);
+                continue;
+            }
+            // A construction request leaves this member at the top of the same traversal.
+            prepare_product(modules, &catalog, &contracts, current, values)?;
+            self.pending.pop();
+            self.record(current.index);
+            self.callables.push(current);
+            var inputs = product_callables(
+                catalog_view(catalog),
+                &contracts.products[current.index]
+            );
+            if !declaration_product(catalog_view(catalog), current) {
+                append_callables(
+                    &inputs,
+                    [
+                        declared_callable(
+                            catalog_view(catalog),
+                            catalog.callables[current.index].definition
+                        )
+                    ]
+                );
+            }
+            self.pending.append(inputs);
+            self.slots.push({
+                position: 0,
+                dependencies: &&inputs,
+            });
+        }
+
+        // The index keeps discovery slots. Publish solver positions in CallableID order.
+        self.callables.clear();
+        for index in 0..self.indices.length() {
+            let slot = self.indices[index];
+            if slot == unselected => continue;
+            self.slots[slot].position = self.callables.length();
+            self.callables.push({ index: self.first + index });
+        }
+        self.callers = self.reverse_edges(catalog);
+        self.skipped_closed.clear();
+        self.witness = .Missing;
+    }
+
+    private const fn slot(self, index: usize) -> usize =>
+        discovery_slot(self.indices, self.first, index);
+
+    // Store only the interval of open IDs. Grow the left edge geometrically
+    // so visiting a chain in descending order still takes linear time.
+    private const fn record(&self, index: usize) {
+        if index < self.first {
+            let length = self.indices.length();
+            let first = if length > self.first { 0usize } else { self.first - length };
+            let begin = index.min(first);
+            var slots = Vector<usize>::with_capacity(self.first - begin + length);
+            for _ in begin..self.first {
+                slots.push(~0usize);
+            }
+            slots.append(self.indices);
+            self.indices = &&slots;
+            self.first = begin;
+        }
+        let offset = index - self.first;
+        while self.indices.length() <= offset {
+            self.indices.push(~0usize);
+        }
+        self.indices[offset] = self.slots.length();
+    }
+
+    const fn dependencies(self, id: CallableID) -> [CallableID] =>
+        self.slots[self.slot(id.index)].dependencies;
+
+    const fn members(self) -> [CallableID] => self.callables;
+
+    private const fn prefix_current(
+        &self,
+        modules: [ParsedModule],
+        catalog: CatalogView,
+        &contracts: SourceContracts,
+        values: StaticValues
+    ) -> bool {
+        for callable in self.skipped_closed {
+            if callable_state(catalog.callables, callable) != .Closed => return false;
+        }
+        let evidence = EvidenceSnapshot::new(modules, catalog, values);
+        match self.witness {
+            .Found(&proof) if proof.revision == contracts.selection_revision => {
+                if proof.inputs.current(evidence) {
+                    if !self.refresh_members(
+                        catalog,
+                        &contracts,
+                        evidence,
+                        self.callables.slice(proof.members, self.callables.length()),
+                        addressof(&proof.inputs)
+                    ) =>
+                        return false;
+                    proof.members = self.callables.length();
+                    return true;
+                }
+            },
+            _ => {},
+        }
+        // Stale or overly conservative evidence returns to the ordinary full check.
+        var witness = ConstructionWitness::new();
+        if !self.refresh_members(
+            catalog,
+            &contracts,
+            evidence,
+            self.callables,
+            addressof(&witness)
+        ) =>
+            return false;
+        self.witness = .Found({
+            revision: contracts.selection_revision,
+            members: self.callables.length(),
+            inputs: &&witness,
+        });
+        return true;
+    }
+
+    const fn resume_admission(
+        self,
+        modules: [ParsedModule],
+        catalog: CatalogView,
+        &contracts: SourceContracts,
+        values: StaticValues,
+        &witness: Lookup<AdmissionWitness>
+    ) -> bool {
+        // An already solved root can arrive without a completed discovery traversal.
+        if self.callers.is_empty() => return false;
+        let evidence = EvidenceSnapshot::new(modules, catalog, values);
+        match witness {
+            .Found(&proof) if proof.revision == contracts.selection_revision => {
+                if admission_inputs_current(&proof.observed, contracts, evidence)
+                    && self.refresh_members(catalog, &contracts, evidence, proof.touched, nullptr)
+                {
+                    return true;
+                }
+            },
+            _ => {},
+        }
+        if !self.refresh_members(catalog, &contracts, evidence, self.callables, nullptr) =>
+            return false;
+        // An open application has its declaration as a required member. Record
+        // each product's own dynamic construction reads once at their owner.
+        var observed: Vector<CallableID> = [];
+        for callable in self.callables {
+            let product = addressof(contracts.products[callable.index]);
+            if product->state == .Constructed && product->inputs.revisits_construction() =>
+                observed.push(callable);
+        }
+        witness = .Found({
+            revision: contracts.selection_revision,
+            observed: &&observed,
+            ...
+        });
+        return true;
+    }
+
+    private const fn refresh_members(
+        self,
+        catalog: CatalogView,
+        &contracts: SourceContracts,
+        evidence: EvidenceSnapshot,
+        members: [CallableID],
+        witness: ptr<&ConstructionWitness>
+    ) -> bool {
+        var refreshed: Vector<(CallableID, RecipeDependencies)> = [];
+        for callable in members {
+            // A now-closed member cuts off any unfinished callees reached only through it.
+            if callable_state(catalog.callables, callable) == .Closed => return false;
+            let original = declared_callable(catalog, catalog.callables[callable.index].definition);
+            if !prepared_product_current(contracts, callable, original, evidence, witness) =>
+                return false;
+            let expected: [CallableID] = self.slots[self.slot(callable.index)].dependencies;
+            // Reflow can invalidate dependencies even after failure solving. Read the
+            // current recipes without mutating them in case collection must restart.
+            match contracts.products[callable.index].dependencies {
+                .Found(inputs) => {
+                    if !matches_dependencies(inputs.callables, expected, callable, original) =>
+                        return false;
+                },
+                .Missing => {
+                    let inputs = derive_product_callables(
+                        catalog,
+                        contracts.products[callable.index]
+                    );
+                    if !matches_dependencies(inputs.callables, expected, callable, original) =>
+                        return false;
+                    refreshed.push((callable, &&inputs));
+                },
+            }
+        }
+        while !refreshed.is_empty() {
+            let (callable, inputs) = refreshed.pop();
+            contracts.products[callable.index].dependencies = .Found(&&inputs);
+        }
+        return true;
+    }
+
+    const fn equations(self) -> EquationScope => .Solving(self.indices, self.first);
+
+    private const fn position(self, callable: CallableID) -> usize {
+        let slot = self.slot(callable.index);
+        return if slot < self.slots.length() {
+            self.slots[slot].position
+        } else {
+            self.callables.length()
+        };
+    }
+
+    // Prepared members may be read by suspended static execution. Follow the
+    // same dependency edges that order the solver, including recursive groups.
+    const fn prepared_dependencies(self, catalog: Catalog) -> Vector<bool> {
+        var pending: Vector<usize> = [];
+        for index in 0..self.callables.length() {
+            if callable_state(catalog.callables, self.callables[index]) == .Prepared =>
+                pending.push(index);
+        }
+        if pending.is_empty() => return [];
+        var needed = Vector<bool>::with_capacity(self.callables.length());
+        for _ in self.callables {
+            needed.push(false);
+        }
+        for index in pending {
+            needed[index] = true;
+        }
+        while !pending.is_empty() {
+            let index = pending.pop();
+            let slot = self.slot(self.callables[index].index);
+            for dependency in self.slots[slot].dependencies {
+                let child = self.position(dependency);
+                if child < needed.length() && !needed[child] {
+                    needed[child] = true;
+                    pending.push(child);
+                }
+            }
+        }
+        return needed;
+    }
+
+    const fn dependents(self) -> [Vector<usize>] => self.callers;
+
+    private const fn reverse_edges(self, catalog: Catalog) -> Vector<Vector<usize>> {
+        var output = Vector<Vector<usize>>::with_capacity(self.callables.length());
+        for _ in self.callables {
+            output.push([]);
+        }
+        for caller in 0..self.callables.length() {
+            let slot = self.slot(self.callables[caller].index);
+            for callee in self.slots[slot].dependencies {
+                let position = self.position(callee);
+                if position < self.callables.length() => output[position].push(caller);
+                else => assert(
+                    callable_state(catalog.callables, callee) == .Closed,
+                    "external callees already have closed contracts"
+                );
+            }
+        }
+        return output;
+    }
+
+    const fn components(self) -> DependencyGroups {
+        var edges = Vector<Vector<usize>>::with_capacity(self.callables.length());
+        for callable in self.callables {
+            var dependencies: Vector<usize> = [];
+            let slot = self.slot(callable.index);
+            for dependency in self.slots[slot].dependencies {
+                let position = self.position(dependency);
+                if position < self.callables.length() => dependencies.push(position);
+            }
+            edges.push(&&dependencies);
+        }
+        return groups_with_readers(edges, self.callers);
+    }
+}

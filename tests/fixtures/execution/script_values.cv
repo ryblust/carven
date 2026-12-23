@@ -1,0 +1,38 @@
+import std::meta using { TypeKind, active_case, meta }
+
+private enum Setting {
+    Plain,
+    Count(usize),
+    Text(String),
+}
+
+private const fn clear_contents() -> bool {
+    var value = "before\0后" as String;
+    let saved = value;
+    value.clear();
+    let empty = value.is_empty() && value.byte_length() == 0;
+    value.append("after");
+    return empty && saved == "before\0后" && value == "after";
+}
+
+private const fn setting_count() -> usize => meta<Setting>().cases.length();
+
+const test "owned text clears independently and can be reused" {
+    check(clear_contents());
+}
+
+test "script metadata supplies enum cases for static array extents" {
+    var seen: [bool; meta<Setting>().cases.length()] = {};
+    let selected = active_case(Setting::Count(7));
+    seen[selected.index] = true;
+    check(setting_count() == 3);
+    check(meta<Setting>().name == "Setting");
+    check(meta<Setting>().kind == TypeKind::Enum);
+    check(selected.payload_count == 1);
+    check(seen[1]);
+    check(clear_contents());
+}
+
+private fn main() {
+    println(clear_contents(), setting_count());
+}

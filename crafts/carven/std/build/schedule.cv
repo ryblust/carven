@@ -1,0 +1,409 @@
+import .artifacts using record_test_run;
+import .plan using ResolvedPlan;
+import .platform using { directory, file_error, process_error, resolve }
+import .progress using { clear_wait, waiting_for_tests }
+import .work using TestRequest;
+import std::build using BuildError;
+import std::collections using { HashSet, Lookup }
+import std::compiler.installation using { compiler, compiler_environment }
+import std::compiler.timing using { begin_phase, end_phase }
+import std::fs using {
+    FileError,
+    FileReader,
+    create_directory_new,
+    entries,
+    join,
+    link_status,
+    read_text
+}
+import std::process using { CommandGroup, ProcessError, ProcessExit, RunOptions, process_id }
+import std::process.jobs using { job_environment, job_limit }
+import std::testing using {
+    case_owner_variable,
+    case_report_file,
+    case_report_variable,
+    case_report_version
+}
+import std::utf using split_char;
+
+private enum TestResult {
+    Running,
+    Passed,
+    Listed(Vector<String>),
+    Failed(BuildError),
+}
+
+private struct TestRun {
+    name: String,
+    directory: String,
+    sequence: usize,
+    result: TestResult,
+}
+
+private struct Suite {
+    runs: Vector<TestRun>,
+    expected: usize,
+    completed: usize,
+    rejected: bool,
+}
+
+private struct RunIndex {
+    suite: usize,
+    invocation: usize,
+    discover: bool,
+}
+
+private const fn selected_compiler() -> String throw BuildError =>
+    try {
+        compiler()?
+    } catch {
+        FileError(error) => throw file_error(error),
+        ProcessError(error) => throw process_error("cannot locate the test compiler", error),
+    };
+
+private const fn test_directory(work: str, prior: [TestRun]) -> (String, usize) throw BuildError {
+    let root = join(work, "test-runs");
+    directory(root)?;
+    try {
+        // Count earlier sessions once per suite. Exclusive creation arbitrates
+        // gaps in the numbering and other processes using this directory.
+        var sequence = if prior.is_empty() { entries(root)?.length() } else {
+            prior.last().sequence + 1
+        };
+        while {
+            let run = join(root, f"{sequence}");
+            if create_directory_new(run)? {
+                record_test_run(run)?;
+                return (run, sequence);
+            }
+            sequence += 1;
+        }
+    } catch {
+        FileError(error) => throw file_error(error),
+    }
+}
+
+private const fn test_failure(message: str, logs: str) -> BuildError => {
+    message: message,
+    diagnostics: f"error: {message}\nTest logs: {logs}\n",
+};
+
+private const fn failure(name: str, status: i32, logs: str) -> BuildError =>
+    test_failure(f"test '{name}' failed with exit code {status}", logs);
+
+private const fn bad_report(run: TestRun, message: str) -> BuildError =>
+    test_failure(f"test '{run.name}': {message}", run.directory);
+
+private const fn case_names(run: TestRun) -> Lookup<Vector<String>> throw BuildError {
+    let path = join(run.directory, case_report_file);
+    try {
+        match link_status(path)? {
+            .Missing => return .Missing,
+            .File => {},
+            _ => throw bad_report(run, "case report is not a regular file"),
+        }
+        var names = split_char(read_text(path)?, '\0');
+        if names.is_empty() || names.remove(0) != case_report_version =>
+            throw bad_report(run, "invalid case report version");
+        if names.is_empty() => throw bad_report(run, "empty case list");
+        var seen = HashSet<String>::with_capacity(names.length());
+        for name in names {
+            if name.is_empty() => throw bad_report(run, "empty case name");
+            let owned = name;
+            if !seen.insert(&&owned) => throw bad_report(run, f"duplicate case '{name}'");
+        }
+        return .Found(&&names);
+    } catch {
+        FileError(error) => throw bad_report(run, f"cannot read case report: {error.message}"),
+    }
+}
+
+private const fn result_for(run: TestRun, status: i32, discover: bool) -> TestResult {
+    if status != 0 => return .Failed(failure(run.name, status, run.directory));
+    if !discover => return .Passed;
+    return try {
+        match case_names(run)? {
+            .Found(names) => .Listed(names),
+            .Missing => .Passed,
+        }
+    } catch {
+        BuildError(error) => .Failed(error),
+    };
+}
+
+const fn replay(path: str, error_stream: bool) -> Lookup<BuildError> {
+    try {
+        let reader = FileReader::open(path)?;
+        while {
+            match reader.read(65536)? {
+                .End => break,
+                .Data(bytes) => {
+                    // Child streams are opaque bytes. The print path writes this
+                    // view verbatim, including chunks split within a UTF-8 scalar.
+                    let text = str::from_utf8_unchecked(bytes);
+                    if error_stream => eprint(text);
+                    else => print(text);
+                },
+            }
+        }
+        reader.close()?;
+        return .Missing;
+    } catch {
+        FileError(error) => return .Found(file_error(error)),
+    }
+}
+
+enum Completion {
+    Object(ProcessExit),
+    Test(usize, bool),
+}
+
+class Schedule {
+    limit: usize,
+    group: CommandGroup,
+    active: Vector<Lookup<RunIndex>>,
+    suites: Vector<Suite>,
+    started: bool,
+    passed: usize,
+    failed: usize,
+
+    const fn new(requested: usize) -> Schedule throw BuildError {
+        let limit = try {
+            job_limit(requested)?
+        } catch {
+            ProcessError(error) => throw process_error("cannot read the process job budget", error),
+        };
+        return {
+            limit: limit,
+            group: CommandGroup::new(),
+            ...
+        };
+    }
+
+    const fn register_suite(&self, cases: usize) {
+        self.suites.push({
+            expected: cases,
+            ...
+        });
+    }
+
+    const fn capacity(self) -> usize => self.limit;
+
+    const fn has_children(self) -> bool => !self.active.is_empty();
+
+    const fn available(self) -> usize => self.limit - self.active.length();
+
+    const fn compile(&self, command: [String]) throw BuildError {
+        try {
+            self.group.spawn_with(command[0], command.slice(1, command.length()), {}, [])?;
+        } catch {
+            ProcessError(error) => throw process_error("cannot run a compiler process", error),
+        }
+        self.active.push(.Missing);
+    }
+
+    const fn try_compile(&self, command: [String], stderr: str) -> bool {
+        try {
+            self.group.spawn_with(
+                command[0],
+                command.slice(1, command.length()),
+                {
+                    stderr: stderr,
+                    ...
+                },
+                []
+            )?;
+            self.active.push(.Missing);
+            return true;
+        } catch {
+            ProcessError(_) => return false,
+        }
+    }
+
+    const fn complete(&self, compiling: usize) -> Completion throw BuildError {
+        let test_wait = compiling == 0;
+        if test_wait => begin_phase("Wait for tests (no C++ jobs)");
+        let active = test_wait && waiting_for_tests(self.active.length(), self.passed, self.failed);
+        let result = try {
+            self.group.wait()?
+        } catch {
+            ProcessError(error) => {
+                clear_wait(active);
+                if test_wait => end_phase("Wait for tests (no C++ jobs)");
+                throw process_error("cannot wait for build or test processes", error);
+            },
+        };
+        clear_wait(active);
+        if test_wait => end_phase("Wait for tests (no C++ jobs)");
+        let objects_only = compiling == self.active.length();
+        match self.active.remove(result.index) {
+            .Found(index) => {
+                let outcome = result_for(
+                    self.suites[index.suite].runs[index.invocation],
+                    result.status,
+                    index.discover
+                );
+                // A list expands the suite. Only its invocations can pass it.
+                // An unlisted program or inline runner has one invocation.
+                let suite = addressof(&self.suites[index.suite]);
+                match outcome {
+                    .Listed(names) => { suite->expected = names.length(); },
+                    .Passed => {
+                        suite->completed += 1;
+                        if suite->completed >= suite->expected => self.passed += 1;
+                    },
+                    .Failed(_) => {
+                        if !suite->rejected => self.failed += 1;
+                        suite->rejected = true;
+                    },
+                    .Running => assert(false, "a completed test has a result"),
+                }
+                let failed = suite->rejected;
+                suite->runs[index.invocation].result = &&outcome;
+                return .Test(index.suite, failed);
+            },
+            .Missing => {
+                if objects_only => return .Object(result);
+                var object = 0usize;
+                for index in 0..result.index {
+                    match self.active[index] {
+                        .Missing => { object += 1; },
+                        .Found(_) => {},
+                    }
+                }
+                return .Object({
+                    index: object,
+                    status: result.status
+                });
+            },
+        }
+    }
+
+    const fn discovered(self, suite: usize) -> [String] =>
+        match self.suites[suite].runs[0].result {
+            .Listed(names) => names,
+            _ => [],
+        };
+
+    const fn drain(
+        &self,
+        plan: ResolvedPlan,
+        tests: [TestRequest],
+        interrupted: bool
+    ) throw BuildError {
+        while !self.active.is_empty() {
+            self.complete(0)?;
+        }
+        var first_failure: Lookup<BuildError> = .Missing;
+        var log_failure: Lookup<BuildError> = .Missing;
+        if self.suites.is_empty() || (interrupted && !self.started) => return;
+        for index in 0..tests.length() {
+            let name = plan.targets[tests[index].runner].name.as_str();
+            let suite = addressof(self.suites[index]);
+            if suite->runs.is_empty() {
+                let state = if interrupted { "not run" } else { "no runtime tests" };
+                eprintln(f"Test {name}  {state}");
+                continue;
+            }
+            let expected = suite->expected;
+            let completed = suite->completed;
+            if suite->rejected {
+                let profile = if plan.profile == .Release { "--release" } else { "--debug" };
+                eprintln(f"Test {name}  failed");
+                eprintln(f"  Reproduce  carven test {profile} {name}");
+            } else if completed < expected {
+                eprintln(f"Test {name}  incomplete  {completed}/{expected} cases");
+            } else {
+                if expected == 0 => eprintln(f"Test {name}  passed");
+                else => eprintln(f"Test {name}  passed  {completed} cases");
+            }
+            for run in suite->runs {
+                // Preserve selection order even if failures completed out of order.
+                match run.result {
+                    .Failed(error) => match first_failure {
+                        .Found(_) => {},
+                        .Missing => { first_failure = .Found(error); },
+                    },
+                    .Running => assert(false, "a submitted test must complete before reporting"),
+                    .Listed(_) | .Passed => {},
+                }
+                match replay(join(run.directory, "stdout.log"), false) {
+                    .Found(error) => { log_failure = .Found(error); },
+                    .Missing => {},
+                }
+                match replay(join(run.directory, "stderr.log"), true) {
+                    .Found(error) => { log_failure = .Found(error); },
+                    .Missing => {},
+                }
+            }
+        }
+        self.suites.clear();
+        if tests.length() > 1 {
+            let other = tests.length() - self.passed - self.failed;
+            eprintln(f"Suites  {self.passed} passed  {self.failed} failed");
+            if other != 0 {
+                let reason = if interrupted { "not completed" } else { "without runtime tests" };
+                eprintln(f"        {other} {reason}");
+            }
+        }
+        match first_failure {
+            .Found(error) => throw error,
+            .Missing => {},
+        }
+        match log_failure {
+            .Found(error) => throw error,
+            .Missing => {},
+        }
+    }
+
+    const fn submit(
+        &self,
+        suite: usize,
+        name: str,
+        path: str,
+        arguments: [String],
+        work: str,
+        discover: bool
+    ) throw BuildError {
+        assert(self.available() > 0, "a test needs a free slot");
+        let compiler = selected_compiler()?;
+        self.started = true;
+        let (run, sequence) = test_directory(work, self.suites[suite].runs)?;
+        let scratch = resolve(join(run, "scratch"))?;
+        directory(scratch)?;
+        let report = if discover { resolve(join(run, case_report_file))? } else { String {} };
+        let owner: String = if discover { f"{process_id()}" } else { "" };
+        let variables: Vector<String> = [
+            compiler_environment(compiler),
+            job_environment(1),
+            f"CARVEN_TEST_TMPDIR={scratch}",
+            f"{case_report_variable}={report}",
+            f"{case_owner_variable}={owner}",
+        ];
+        let stdout = join(run, "stdout.log");
+        let stderr = join(run, "stderr.log");
+        let options = RunOptions {
+            stdout: stdout,
+            stderr: stderr,
+            ...
+        };
+        try {
+            self.group.spawn_with(path, arguments, options, variables)?;
+        } catch {
+            ProcessError(error) => throw process_error("cannot run a test process", error),
+        }
+        self.active.push(
+            .Found({
+                suite: suite,
+                invocation: self.suites[suite].runs.length(),
+                discover: discover,
+            })
+        );
+        self.suites[suite].runs.push({
+            name: name,
+            directory: &&run,
+            sequence: sequence,
+            result: .Running,
+        });
+    }
+}

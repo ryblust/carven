@@ -1,0 +1,234 @@
+/* Site search trigger, dialog, results, and responsive presentation. */
+body:has(:is(.search-dialog, .chapter-drawer)[open]) {
+  overflow: hidden;
+}
+
+.search-trigger svg {
+  width: 22px;
+  height: 22px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.search-trigger {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 245px;
+  min-height: 42px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  corner-shape: var(--corner-shape);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: var(--text-sm);
+  text-align: left;
+}
+
+.search-trigger:hover {
+  border-color: var(--accent-line);
+}
+
+.search-trigger kbd {
+  margin-left: auto;
+  font: var(--code-weight) var(--text-xs) var(--mono);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 3px 5px;
+  white-space: nowrap;
+}
+
+/* Native dialog and its scrollable results. */
+.search-dialog {
+  width: min(640px, calc(100% - 32px));
+  max-height: min(720px, calc(91dvh - 24px));
+  margin: 9dvh auto auto;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  corner-shape: var(--corner-shape);
+  box-shadow: 6px 6px 0 var(--shadow);
+  background: var(--surface);
+  color: var(--prose);
+}
+
+.search-dialog::backdrop {
+  background: #11151c99;
+}
+
+.search-panel {
+  display: flex;
+  flex-direction: column;
+  max-height: inherit;
+  padding: 20px;
+}
+
+.search-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.search-heading label {
+  font-family: var(--sans);
+  font-size: var(--text-xl);
+  font-weight: 700;
+  color: var(--text);
+}
+
+.search-heading button {
+  font-size: 1.6rem;
+}
+
+.search-panel input {
+  width: 100%;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  corner-shape: var(--corner-shape);
+  background: var(--bg);
+  color: var(--text);
+  font-size: var(--text-base);
+}
+
+.search-hint,
+.search-footnote {
+  font-size: var(--text-xs);
+  color: var(--quiet);
+  padding-block: 12px;
+}
+
+.search-footnote {
+  border-top: 1px solid var(--line);
+  padding-bottom: 0;
+}
+
+.search-results {
+  overflow: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+  padding: 4px;
+}
+
+.search-results a {
+  display: block;
+  padding: 14px 12px;
+  border-bottom: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  border-left: 2px solid transparent;
+}
+
+.search-results a:hover,
+.search-results a:focus {
+  background: var(--accent-soft);
+}
+
+.search-results a:focus {
+  border-left-color: var(--accent);
+  outline: 2px solid var(--accent-line);
+  outline-offset: -2px;
+}
+
+.search-results strong {
+  display: block;
+  color: var(--text);
+  margin-block: 3px;
+  font-weight: 600;
+}
+
+.search-description {
+  display: block;
+  font-size: var(--text-sm);
+  color: var(--muted);
+}
+
+.search-match {
+  display: block;
+  margin-top: 8px;
+  color: var(--quiet);
+  font-size: var(--text-xs);
+}
+
+.search-results mark {
+  padding: 0;
+  border-radius: 2px;
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+  box-shadow: inset 0 -1px var(--accent-line);
+}
+
+.search-section {
+  font: var(--code-weight) var(--text-xs) var(--mono);
+  color: var(--accent);
+}
+
+.search-empty {
+  padding: 24px 12px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .search-trigger {
+    transition:
+      color 160ms var(--ease),
+      background-color 160ms var(--ease),
+      border-color 160ms var(--ease);
+  }
+}
+
+@media (max-width: 1300px) {
+  .search-trigger {
+    width: 210px;
+  }
+}
+
+@media (max-width: 1100px) {
+  .search-trigger {
+    width: 44px;
+    height: 44px;
+    padding: 10px;
+  }
+
+  .search-trigger span,
+  .search-trigger kbd {
+    display: none;
+  }
+}
+
+@media (max-width: 800px) {
+  .search-trigger {
+    background: transparent;
+    border-color: transparent;
+    color: var(--prose);
+  }
+
+  .search-dialog {
+    margin-top: 16px;
+  }
+}
+
+.search-results .search-declaration {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 12px;
+  padding-block: 10px;
+}
+
+.search-declaration strong {
+  font-family: var(--mono);
+  font-size: var(--text-base);
+  overflow-wrap: anywhere;
+}
+
+.search-declaration .search-section {
+  grid-area: 1 / 2 / 3 / 3;
+  font-family: var(--sans);
+  letter-spacing: normal;
+}

@@ -1,0 +1,48 @@
+import "concrete.hpp";
+
+private struct Entry {
+    value: i32,
+}
+
+private struct Missing {
+    code: i32,
+}
+
+private struct Rejected {
+    code: i32,
+}
+
+private import(cpp) fn make(
+    mode: i32,
+    missing: Missing,
+    rejected: Rejected
+) -> Entry throw Missing + Rejected = ::provider_fixture::make;
+
+private import(cpp) fn read(entries: [Entry]) -> i32 = ::provider_fixture::read;
+
+private import(cpp) fn consume(&&value: i32) -> i32 = ::provider_fixture::consume_native;
+
+private fn main() {
+    let owned = 19;
+    let consumed = consume(&&owned);
+    let normal = try {
+        make(0, { 11 }, { 13 })?
+    } catch {
+        _ => Entry { 0 },
+    };
+    let missing = try {
+        make(1, { 11 }, { 13 })?.value
+    } catch {
+        Missing(error) => error.code,
+        _ => 0,
+    };
+    let rejected = try {
+        make(2, { 11 }, { 13 })?.value
+    } catch {
+        Rejected(error) => error.code,
+        _ => 0,
+    };
+    assert(read([normal, Entry { 7 }]) == 42);
+    assert(missing == 11 && rejected == 13 && consumed == 19);
+    println("concrete provider descriptions verified");
+}

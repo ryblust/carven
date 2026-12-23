@@ -1,0 +1,130 @@
+import .measurement using executable;
+import .pairing using { Arm, add_paired_timings, batch }
+import .support using { Fixture, JSONFailure, read_json, require, save, sha256, study_workspace }
+import runner.order using CaseOrder;
+import std::fs using { FileError, canonical, join, resolve }
+import std::json using { JSONValue, JSONValueError }
+
+private const cases: [str] = [
+    "abrupt_narrow",
+    "empty_objects",
+    "events256",
+    "events32",
+    "events32_missing_close",
+    "small_objects"
+];
+
+private const fn input_path(work: str, reference: str, name: str) -> String =>
+    match name {
+        "events32" => join(reference, "carven/workloads/json/events_32.json"),
+        "abrupt_narrow" | "events32_missing_close" => join(work, f"inputs/{name}.json"),
+        _ => join(reference, f"inputs/{name}.json"),
+    };
+
+fn replay_width(
+    prepared: str,
+    output: str,
+    rounds: u64,
+    minimum_ns: u64,
+    seed: u32
+) throw FileError + JSONFailure + JSONValueError {
+    let source = canonical(prepared)?;
+    require(source != resolve(output)?, "replay output must differ from its prepared report")?;
+    var report = read_json(source)?;
+    require(
+        report.get_str("variant")? == "deferred"
+        && report.get_u64("rounds")? == 0
+        && report.get_u64("batch")? == batch
+        && report.get_u64("order_seed")? == seed as u64,
+        "--prepared requires a deferred width allocation report with the matching batch and shuffle"
+    )?;
+    let logs = study_workspace(output)?;
+    let hashes = join(logs, "sha256.log");
+    let work = report.get_string("work_directory")?;
+    let reference = join(work, "baseline");
+    let candidate = join(work, "candidate");
+    let generated = report.get("generated")?;
+    for label in ["baseline", "candidate"] {
+        let binary = executable(join(work, label), "carven", false);
+        require(
+            sha256(binary, hashes)? == generated.get(label)?.get_str("binary_sha256")?,
+            f"prepared {label} executable changed"
+        )?;
+    }
+    let cpp = report.get("receipt")?.get("baseline")?.get("C++_binaries_sha256")?;
+    require(
+        sha256(executable(reference, "cpp", false), hashes)? == cpp.get_str("stages")?,
+        "prepared C++ executable changed"
+    )?;
+    var inputs: Vector<Fixture> = [];
+    let original_cases = report.get("cases")?;
+    for name in cases {
+        let path = input_path(work, reference, name);
+        require(
+            sha256(path, hashes)? == original_cases.get(name)?.get_str("sha256")?,
+            f"prepared input changed: {name}"
+        )?;
+        inputs.push({
+            name: name,
+            path: path
+        });
+    }
+    let arms: Vector<Arm> = [
+        {
+            label: "baseline",
+            work: reference,
+            provider: "carven"
+        },
+        {
+            label: "candidate",
+            work: candidate,
+            provider: "carven"
+        },
+        {
+            label: "cpp",
+            work: reference,
+            provider: "cpp"
+        },
+        {
+            label: "repeat",
+            work: reference,
+            provider: "carven"
+        }
+    ];
+    report.set("prepared_report", JSONValue::string(source))?;
+    report.set("prepared_report_sha256", JSONValue::string(sha256(source, hashes)?))?;
+    report.set("measurement_work_directory", JSONValue::string(logs))?;
+    report.set("rounds", JSONValue::unsigned_integer(rounds))?;
+    report.set("minimum_ns", JSONValue::unsigned_integer(minimum_ns))?;
+    report.set("cases", JSONValue::object())?;
+    save(output, report)?;
+
+    var shuffle = CaseOrder::seeded(seed);
+    for input in inputs {
+        println(f"Measuring {input.name}");
+        var entry = original_cases.get(input.name)?;
+        let original_phases = entry.get("phases")?;
+        var measured = JSONValue::object();
+        for (phase, allocation) in original_phases.members()? {
+            var row = allocation;
+            add_paired_timings(
+                &row,
+                arms,
+                input,
+                phase,
+                1,
+                rounds as usize,
+                minimum_ns,
+                logs,
+                &shuffle
+            )?;
+            measured.set(phase, &&row)?;
+        }
+        entry.set("phases", &&measured)?;
+        var recorded = report.get("cases")?;
+        recorded.set(input.name, &&entry)?;
+        report.set("cases", &&recorded)?;
+        save(output, report)?;
+    }
+    println(output);
+}

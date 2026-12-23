@@ -1,0 +1,874 @@
+import .generated_paths using { GeneratedPathError, verify_generated_paths }
+import .reuse using { ReuseError, verify_reuse }
+import frontend.lexing.scan using lex;
+import frontend.parsing.parse using parse;
+import source.text using CompileError;
+import tests.support.native using {
+    ProcessFailure,
+    invoke_with,
+    native_compiler,
+    process_environment,
+    process_status,
+    selected_compiler,
+}
+import tests.support.product using { ProductError, product_shape, read_product }
+import std::compiler.installation using { compiler_environment, installation_identity }
+import std::fs using {
+    FileError,
+    canonical,
+    copy_file_if_different,
+    create_directories,
+    filename,
+    files,
+    join,
+    link_status,
+    parent,
+    read_text,
+    remove,
+    resolve,
+    signature,
+    status,
+    symlink_new,
+    write_text,
+}
+import std::json using JSONValueError;
+import std::process using operating_system;
+import std::utf using { contains, ends_with }
+
+private const programs = ["carven", "carven-format", "carven-analyzer", "carven-lsp"];
+
+private enum VerificationCause {
+    Contract,
+    DriverProduct(ProductError),
+    NativeReuse(ReuseError),
+    GeneratedPaths(GeneratedPathError),
+}
+
+private struct VerificationError {
+    message: String,
+    cause: VerificationCause,
+}
+
+private const fn driver_product_failure(error: ProductError) -> VerificationError => {
+    message: error.message,
+    cause: .DriverProduct(error),
+};
+
+private const fn require_result(condition: bool, message: str) throw VerificationError {
+    if !condition => throw VerificationError {
+        message: message,
+        ...
+    };
+}
+
+private fn command(
+    program: str,
+    arguments: [String],
+    directory: str,
+    output: str
+) throw FileError + ProcessFailure {
+    create_directories(parent(output))?;
+    invoke_with(
+        program,
+        arguments,
+        {
+            directory: directory,
+            stdout: output,
+            ...
+        }
+    )?;
+}
+
+private fn copy_project(source: str, destination: str) throw FileError {
+    create_directories(destination)?;
+    for path in files({
+        root: source,
+        recursive: false,
+        ...
+    })? {
+        copy_file_if_different(path, join(destination, filename(path)))?;
+    }
+}
+
+private fn rejected_command(
+    compiler: str,
+    arguments: [String],
+    project: str,
+    log: str,
+    reason: str
+) throw FileError + ProcessFailure + VerificationError {
+    let code = process_status(
+        compiler,
+        arguments,
+        {
+            directory: project,
+            stdout: log,
+            stderr: f"{log}.error",
+        }
+    )?;
+    require_result(
+        !reason.is_empty() && code != 0 && contains(read_text(f"{log}.error")?, reason),
+        f"{compiler} exited with {code}; expected '{reason}' in {log}.error"
+    )?;
+}
+
+private fn verify_bootstrap(
+    root: str,
+    compiler: str,
+    work: str
+) throw FileError + ProcessFailure + VerificationError {
+    let project = join(work, "bootstrap");
+    let workspace = join(project, "build/bootstrap/workspace");
+    for path in ["src/replaced", "tools/setup", "tests", "benchmarks/build", "crafts"] {
+        create_directories(join(project, path))?;
+    }
+    command(
+        "/bin/cp",
+        ["-R", join(root, "crafts/carven"), join(project, "crafts/carven")],
+        work,
+        join(work, "bootstrap-sdk.log")
+    )?;
+    copy_file_if_different(join(root, "bootstrap.cv"), join(project, "bootstrap.cv"))?;
+    for module in ["windows", "xclang"] {
+        let file = f"tools/setup/{module}.cv";
+        copy_file_if_different(join(root, file), join(project, file))?;
+    }
+    copy_file_if_different(
+        join(root, "tests/fixtures/toolchain/build.cv"),
+        join(project, "build.cv")
+    )?;
+    let source = join(project, "src/carven.cv");
+    let copy = join(workspace, "src/carven.cv");
+    let stage1 = join(workspace, "build/release/bin/carven");
+    let seed = join(workspace, "build/bootstrap-seed/bin/carven");
+    let staged = join(project, "build/bootstrap/bin/carven");
+    let object = join(workspace, "build/release/objects/retained.o");
+    create_directories(parent(object))?;
+    write_text(object, "retained native object")?;
+    let object_stamp = signature(object)?;
+    write_text(source, "fn main() {}\n")?;
+    write_text(join(project, "benchmarks/build.cv"), "// independent project\n")?;
+    write_text(join(project, "benchmarks/build/output"), "benchmark artifact")?;
+    write_text(join(project, "tools/retired.cv"), "// retired\n")?;
+    write_text(join(project, "src/replaced/child.cv"), "// old directory\n")?;
+    write_text(join(project, "src/expanded"), "old file")?;
+
+    let arguments: Vector<String> = ["interpret", "bootstrap.cv"];
+    command(compiler, arguments, project, join(work, "bootstrap-first.log"))?;
+    require_result(
+        read_text(join(workspace, "build/release/producer"))? == seed
+        && read_text(join(project, "build/release/producer"))? == staged,
+        "bootstrap used an unexpected producer for Stage 1 or Stage 2"
+    )?;
+    require_result(read_text(copy)? == read_text(source)?, "snapshot lost a source file")?;
+    require_result(
+        status(join(workspace, "build/release/lib/libcarven-hosting.a"))? == .Missing
+        && status(join(project, "build/release/lib/libcarven-hosting.a"))? == .File,
+        "only Stage 2 should build the Hosting archive"
+    )?;
+    require_result(
+        status(join(workspace, "benchmarks"))? == .Missing,
+        "snapshot included the independent benchmark project"
+    )?;
+    require_result(link_status(staged)? == .File, "Stage 1 needs a published executable file")?;
+    command("/usr/bin/cmp", [stage1, staged], work, join(work, "bootstrap-compare.log"))?;
+    let source_stamp = signature(copy)?;
+    let stage1_stamp = signature(stage1)?;
+    let staged_stamp = signature(staged)?;
+    command(compiler, ["run", "bootstrap.cv"], project, join(work, "bootstrap-again.log"))?;
+    require_result(
+        signature(copy)? == source_stamp
+        && signature(stage1)? == stage1_stamp
+        && signature(staged)? == staged_stamp,
+        "unchanged bootstrap inputs or outputs were rewritten"
+    )?;
+
+    write_text(source, "fn main() { println(42); }\n")?;
+    remove(join(project, "tools/retired.cv"))?;
+    write_text(join(project, "src/added.cv"), "// added\n")?;
+    remove(join(project, "src/replaced/child.cv"))?;
+    remove(join(project, "src/replaced"))?;
+    write_text(join(project, "src/replaced"), "replacement file")?;
+    remove(join(project, "src/expanded"))?;
+    create_directories(join(project, "src/expanded"))?;
+    write_text(join(project, "src/expanded/child.cv"), "// replacement directory\n")?;
+    command(compiler, arguments, project, join(work, "bootstrap-edited.log"))?;
+    for path in ["src/carven.cv", "src/added.cv", "src/replaced", "src/expanded/child.cv"] {
+        require_result(
+            read_text(join(workspace, path))? == read_text(join(project, path))?,
+            f"snapshot did not synchronize {path}"
+        )?;
+    }
+    require_result(
+        status(join(workspace, "tools/retired.cv"))? == .Missing
+        && signature(object)? == object_stamp,
+        "snapshot pruning changed retained build state or missed a source change"
+    )?;
+
+    rejected_command(
+        staged,
+        arguments,
+        project,
+        join(work, "bootstrap-running.log"),
+        "outside its staged compiler path"
+    )?;
+    require_result(signature(staged)? == staged_stamp, "bootstrap replaced the running compiler")?;
+    create_directories(join(project, "build/bootstrap/crafts/carven"))?;
+    rejected_command(
+        compiler,
+        arguments,
+        project,
+        join(work, "bootstrap-shadow.log"),
+        "staged compiler selected SDK"
+    )?;
+}
+
+// Both installs are compared byte-for-byte with the same distribution trees.
+private fn verify_sources(prefix: str) throw FileError + VerificationError {
+    let directory = join(prefix, "crafts/carven");
+    require_result(
+        status(join(directory, "std/testing.cv"))? == .File,
+        "the distribution is missing std::testing"
+    )?;
+    for path in files({
+        root:directory,
+        recursive:true,
+        ...
+    })? {
+        if !ends_with(path, ".cv") => continue;
+        let text = read_text(path)?;
+        // Absence of the keyword rules out a declaration. A match may be
+        // inside a comment, a string or an identifier, so ask the parser.
+        if !contains(text, "test") => continue;
+        try {
+            let syntax = parse(text.bytes, lex(text.bytes)?)?;
+            require_result(
+                syntax.tests.is_empty(),
+                f"repository test in distributed source '{path}'"
+            )?;
+        } catch {
+            CompileError(error) => throw VerificationError {
+                message: f"cannot parse distributed source '{path}': {error.message}",
+                ...
+            },
+        }
+    }
+}
+
+private fn verify_bundle(
+    root: str,
+    prefix: str,
+    work: str,
+    label: str
+) throw FileError + ProcessFailure + VerificationError {
+    for name in programs {
+        command(
+            "/usr/bin/cmp",
+            [join(root, f"build/release/bin/{name}"), join(prefix, f"bin/{name}")],
+            work,
+            join(work, f"{label}-{name}.log")
+        )?;
+    }
+    for name in ["Carven.cmake", "CarvenConfig.cmake"] {
+        command(
+            "/usr/bin/cmp",
+            [join(root, f"cmake/{name}"), join(prefix, f"share/cmake/Carven/{name}")],
+            work,
+            join(work, f"{label}-{name}.log")
+        )?;
+    }
+    command(
+        "/usr/bin/cmp",
+        [join(root, "xmake/xmake.lua"), join(prefix, "share/xmake/carven/xmake.lua")],
+        work,
+        join(work, f"{label}-xmake.log")
+    )?;
+    for tree in ["runtime", "std", "hosting"] {
+        let relative = f"crafts/carven/{tree}";
+        let source = if tree == "hosting" { "tools/hosting/include/carven/hosting" } else {
+            relative.as_str()
+        };
+        command(
+            "/usr/bin/diff",
+            ["-qr", join(root, source), join(prefix, relative)],
+            work,
+            join(work, f"{label}-{tree}.log")
+        )?;
+    }
+    let library = join(prefix, "lib/libcarven-hosting.a");
+    command(
+        "/usr/bin/cmp",
+        [join(root, "build/release/lib/libcarven-hosting.a"), library],
+        work,
+        join(work, f"{label}-archive.log")
+    )?;
+    let source = join(work, "hosting.cpp");
+    copy_file_if_different(join(root, "tests/fixtures/toolchain/hosting.cpp"), source)?;
+    let binary = join(work, f"{label}-host");
+    command(
+        native_compiler(join(prefix, "bin/carven"))?,
+        ["-std=c++23", "-I", join(prefix, "crafts"), source, library, "-o", binary],
+        work,
+        join(work, f"{label}-compile-host.log")
+    )?;
+    command(binary, [], work, join(work, f"{label}-run-host.log"))?;
+}
+
+private fn verify_native_example(
+    project: str,
+    name: str,
+    arguments: [String],
+    expected_code: i32,
+    expected_output: str
+) throw FileError + ProcessFailure + VerificationError {
+    let log = join(project, f"build/{name}.log");
+    let code = process_status(
+        join(project, f"build/debug/bin/{name}"),
+        arguments,
+        {
+            directory: project,
+            stdout: log,
+            stderr: log,
+        }
+    )?;
+    let output = read_text(log)?;
+    require_result(
+        code == expected_code && output == expected_output,
+        f"{name} exited {code} with:\n{output}Expected exit {expected_code} with:\n{expected_output}"
+    )?;
+}
+
+// The copied project has neither the checkout's build products nor its Hosting headers.
+private fn verify_examples(
+    root: str,
+    prefix: str,
+    work: str
+) throw FileError + ProcessFailure + VerificationError {
+    let project = join(work, "standalone examples");
+    let original = join(root, "examples");
+    for path in files({
+        root: original,
+        recursive: true,
+        excluded_root: join(original, "build")
+    })? {
+        let relative = str::from_utf8_unchecked(
+            path.bytes.slice(original.byte_length() + 1, path.byte_length())
+        );
+        let destination = join(project, relative);
+        create_directories(parent(destination))?;
+        copy_file_if_different(path, destination)?;
+    }
+    let compiler = join(prefix, "bin/carven");
+    command(compiler, ["query", "--sources"], project, join(work, "examples.json"))?;
+    command(compiler, ["build"], project, join(work, "examples-build.log"))?;
+    command(compiler, ["test"], project, join(work, "examples-test.log"))?;
+    let script = join(work, "analysis.cv");
+    copy_file_if_different(join(root, "tests/fixtures/toolchain/analysis.cv"), script)?;
+    command(compiler, ["interpret", script, "--", project], work, join(work, "analysis.log"))?;
+    let gameplay = join(project, "build/debug/bin/live-gameplay");
+    let built = signature(gameplay)?;
+    command(compiler, ["build"], project, join(work, "examples-warm.log"))?;
+    require_result(signature(gameplay)? == built, "unchanged Hosting consumer was relinked")?;
+    verify_native_example(
+        project,
+        "registry",
+        [
+            r#"{"v":1,"type":"health","hp":42}"#,
+            r#"{"v":2,"type":"audio","clip":"Rain","looping":true}"#,
+            "2902414201",
+            "00"
+        ],
+        0,
+        "hp 42\naudio Rain true\nset AB true\nwire unknown\n"
+    )?;
+    verify_native_example(
+        project,
+        "stream-collector",
+        [],
+        0,
+        "Read 8 records; unique: 4; duplicates: 4\nalpha\nbeta\ngamma\ndelta\n"
+    )?;
+    verify_native_example(
+        project,
+        "stream-collector",
+        ["1234567890123456"],
+        0,
+        "Read 5 records; unique: 4; duplicates: 1\nalpha\nbeta\ngamma\n1234567890123456\n"
+    )?;
+    verify_native_example(
+        project,
+        "stream-collector",
+        ["12345678901234567"],
+        1,
+        "Record too long: 17 bytes (limit 16)\n"
+    )?;
+    verify_native_example(
+        project,
+        "live-gameplay",
+        [],
+        0,
+        "Submitted before reload: 110\nQueued before reload: 200\nSubmitted after reload: 200\nAfter signature rejection: 200\n"
+    )?;
+    verify_native_example(
+        project,
+        "live-gameplay",
+        ["frames"],
+        0,
+        "0 + input 2 -> 2 -> 2\n2 + input 2 -> 6 -> 6\nSprint requires dash collision\n6 + input 1 -> 9 -> 9\n9 + input 1 -> 12 -> 9\nReplay with dash\n6 + input 1 -> 8 -> 8\n8 + input 1 -> 10 -> 9\nResume native\n9 + input 1 -> 10 -> 10\n"
+    )?;
+}
+
+private fn verify_marker(directory: str) throw FileError + VerificationError {
+    create_directories(directory)?;
+    let path = join(directory, ".carven-toolchain");
+    require_result(installation_identity(directory)?.is_empty(), "missing SDK marker")?;
+    let prefix = "carven-toolchain-v1\n";
+    let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let valid = f"{prefix}{digest}\n";
+    write_text(path, valid)?;
+    require_result(installation_identity(directory)? == valid, "valid SDK marker was rejected")?;
+    for invalid in [
+        f"development {digest}\n",
+        f"{prefix}{digest}",
+        f"{valid}extra",
+        f"{prefix}0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg\n",
+    ] {
+        write_text(path, invalid)?;
+        require_result(
+            installation_identity(directory)?.is_empty(),
+            "invalid SDK marker was accepted"
+        )?;
+    }
+}
+
+private const fn with_arguments(first: [String], remaining: [String]) -> Vector<String> {
+    var command = Vector<String>::from_slice(first);
+    command.append(remaining);
+    return command;
+}
+
+private fn verify_run(
+    root: str,
+    prefix: str,
+    work: str
+) throw FileError + ProcessFailure + VerificationError {
+    let launcher = join(prefix, "bin/carven");
+    let project = join(work, "program with spaces");
+    create_directories(project)?;
+    // A different complete compiler on PATH and in the inherited environment
+    // makes accidental toolchain selection observable in the generated manifest.
+    let other_bin = join(root, "build/release/bin");
+    let host_path = process_environment("PATH")?;
+    let other = join(other_bin, "carven");
+    let lookup = f"PATH={other_bin}:{host_path}";
+    let stale = compiler_environment(other);
+    let client = join(project, "client.cv");
+    write_text(
+        client,
+        r"""
+        import std::compiler using { CompilerError, compile }
+        import std::fs using { FileError, write_text }
+
+        fn main(args) throw CompilerError + FileError {
+            let product = compile(["payload.cv"], "generated")?;
+            write_text("observed-sdk", product.include_dirs[0])?;
+            var supplied = String {};
+            for argument in args { supplied.append_format(f"{argument.byte_length()}:{argument}"); }
+            write_text("observed-args", supplied)?;
+        }
+        """
+    )?;
+    write_text(join(project, "payload.cv"), "println(42);\n")?;
+    let plan = join(project, "build.cv");
+    write_text(plan, "this project declaration is deliberately invalid\n")?;
+    let expected = join(prefix, "crafts");
+    let arguments: Vector<String> = ["空 格=42", "", "--", stale];
+    var supplied = String {};
+    for argument in arguments {
+        supplied.append_format(f"{argument.byte_length()}:{argument}");
+    }
+    command(
+        "/usr/bin/env",
+        with_arguments([lookup, stale, launcher, "run", "client.cv", "--"], arguments),
+        project,
+        join(work, "run-file.log")
+    )?;
+    let observed = join(project, "observed-sdk");
+    require_result(read_text(observed)? == expected, "source program selected the wrong SDK")?;
+    require_result(
+        read_text(join(project, "observed-args"))? == supplied,
+        "source program lost its argument"
+    )?;
+    write_text(
+        plan,
+        r"""
+        import std::build using project;
+        project({ targets: [{ name: "carven", sources: ["client.cv"], ... }], ... })?;
+        """
+    )?;
+    remove(observed)?;
+    command(
+        "/usr/bin/env",
+        [lookup, stale, launcher, "interpret", "build.cv"],
+        project,
+        join(work, "run-build-script.log")
+    )?;
+    require_result(
+        status(join(project, "build/debug/bin/carven"))? == .File,
+        "interpreted build script did not build the target"
+    )?;
+    command(
+        "/usr/bin/env",
+        with_arguments([lookup, stale, launcher, "run", "carven", "--"], arguments),
+        project,
+        join(work, "run-target.log")
+    )?;
+    require_result(
+        read_text(observed)? == expected,
+        "project program named carven selected the wrong SDK"
+    )?;
+    require_result(
+        read_text(join(project, "observed-args"))? == supplied,
+        "project program lost its argument"
+    )?;
+
+    let alternate = join(work, "explicit compiler");
+    copy_file_if_different(other, alternate)?;
+    write_text(
+        join(project, "delegate.cv"),
+        r"""
+        import std::process using { ProcessError, run }
+
+        fn main(args) -> i32 throw ProcessError {
+            var delegated: Vector<String> = ["interpret", "client.cv", "--"];
+            delegated.append(args.slice(1, args.length()));
+            return run(args[0], delegated)?;
+        }
+        """
+    )?;
+    remove(observed)?;
+    command(
+        "/usr/bin/env",
+        with_arguments([lookup, stale, launcher, "run", "delegate.cv", "--", alternate], arguments),
+        project,
+        join(work, "run-explicit-compiler.log")
+    )?;
+    require_result(
+        read_text(observed)? == join(root, "crafts"),
+        "explicitly invoked compiler did not use its own SDK"
+    )?;
+    require_result(
+        read_text(join(project, "observed-args"))? == supplied,
+        "explicit compiler lost the delegated arguments"
+    )?;
+
+    remove(observed)?;
+    command(
+        "/usr/bin/env",
+        with_arguments([lookup, stale, join(project, "build/debug/bin/carven")], arguments),
+        project,
+        join(work, "run-built-carven-directly.log")
+    )?;
+    require_result(
+        read_text(observed)? == join(root, "crafts")
+        && read_text(join(project, "observed-args"))? == supplied,
+        "directly started user program ignored the inherited compiler or changed its arguments"
+    )?;
+}
+
+private fn verify_driver_header(
+    compiler: str,
+    prefix: str,
+    root: str,
+    work: str
+) throw FileError + ProcessFailure + VerificationError {
+    let product = join(work, "driver headers");
+    command(
+        compiler,
+        ["compile", "--no-entry", "-o", product, "src/driver/tool.cv"],
+        root,
+        join(work, "driver-headers.log")
+    )?;
+    let manifest = join(product, "manifest.json");
+    let relative = "crafts/carven/std/compiler/installation.hpp";
+    let expected = join(prefix, relative);
+    let checkout = join(root, relative);
+    try {
+        let document = read_product(manifest)?;
+        for unit in document.elements_at("native_units")? {
+            if unit.get_str("path")? != "modules/driver/tool.cpp" => continue;
+            var selected = false;
+            for header in unit.elements_at("headers")? {
+                let path = header.as_str()?;
+                require_result(path != checkout, "driver included the checkout's SDK header")?;
+                if path == expected => selected = true;
+            }
+            require_result(selected, "driver did not use the selected SDK's toolchain header")?;
+            return;
+        }
+        throw VerificationError {
+            message: f"{manifest} is missing its driver native unit",
+            ...
+        };
+    } catch {
+        ProductError(error) => throw driver_product_failure(error),
+        JSONValueError(error) => throw driver_product_failure(product_shape(manifest, error)),
+    }
+}
+
+private fn verify_consumer(
+    compiler: str,
+    sample: str,
+    project: str,
+    work: str,
+    label: str
+) throw FileError + ProcessFailure + VerificationError {
+    copy_project(sample, project)?;
+    command(compiler, ["build", "--debug", "hello"], project, join(work, f"{label}-build.log"))?;
+    let output = join(work, f"{label}-output.log");
+    command(join(project, "build/debug/bin/hello"), [], project, output)?;
+    require_result(read_text(output)? == "hello 42\n", f"{label} produced an incorrect program")?;
+}
+
+private fn verify_reflection(
+    compiler: str,
+    work: str
+) throw FileError + ProcessFailure + VerificationError {
+    let project = join(work, "reflection");
+    create_directories(project)?;
+    let source = join(project, "main.cv");
+    write_text(
+        source,
+        r"""
+        import std::meta using { active_case as inspect, meta as describe }
+
+        enum Signal { Empty, Number(i32) }
+        const observed = inspect(Signal::Number(7));
+
+        fn main() {
+            println(describe<Signal>().name, observed.name, observed.index, observed.payload_count);
+        }
+        """
+    )?;
+    let output = join(work, "reflection-output.log");
+    command(compiler, ["interpret", "main.cv"], project, output)?;
+    require_result(read_text(output)? == "Signal Number 1 1\n", "installed reflection failed")?;
+
+    write_text(
+        source,
+        "import std::meta using meta; enum Signal { Empty } fn main() { meta(Signal::Empty); }\n"
+    )?;
+    rejected_command(
+        compiler,
+        ["check", "main.cv"],
+        project,
+        join(work, "legacy-reflection.log"),
+        "meta<T> requires one type argument and at most two static indices"
+    )?;
+}
+
+private fn verify_clean(
+    compiler: str,
+    project: str,
+    work: str
+) throw FileError + ProcessFailure + VerificationError {
+    let binary = join(project, "build/debug/bin/hello");
+    let generated = join(project, "build/debug/generated/hello/manifest.json");
+    let keep = join(project, "build/debug/generated/hello/user.cpp");
+    let report = join(project, "build/reports/result.json");
+    let link = join(project, "build/debug/bin/user-link");
+    create_directories(parent(report))?;
+    write_text(keep, "// user source")?;
+    write_text(report, "{}")?;
+    require_result(symlink_new(report, link)?, "could not create consumer symlink")?;
+    require_result(status(generated)? == .File, "consumer build needs a published manifest")?;
+    command(compiler, ["test", "hello"], project, join(work, "consumer-test.log"))?;
+    command(compiler, ["clean"], project, join(work, "consumer-clean.log"))?;
+    command(compiler, ["clean"], project, join(work, "consumer-clean-again.log"))?;
+    require_result(
+        status(binary)? == .Missing
+        && status(generated)? == .Missing
+        && read_text(keep)? == "// user source"
+        && read_text(report)? == "{}"
+        && link_status(link)? == .Other
+        && read_text(link)? == "{}",
+        "clean must remove published products and preserve unrelated files and links"
+    )?;
+    command(compiler, ["build", "--debug", "hello"], project, join(work, "consumer-rebuild.log"))?;
+    let stamp = signature(binary)?;
+    command(compiler, ["build", "--debug", "hello"], project, join(work, "consumer-warm.log"))?;
+    let output = join(work, "consumer-rebuilt-output.log");
+    command(binary, [], project, output)?;
+    require_result(
+        signature(binary)? == stamp && read_text(output)? == "hello 42\n",
+        "the rebuilt consumer must run and its unchanged binary must be reused"
+    )?;
+}
+
+// Run from the repository root after building the Release distribution:
+// ./build/release/bin/carven interpret tests/toolchain/main.cv
+// Every installation, command entry, consumer and log belongs to build/tests.
+private fn main() throw FileError + ProcessFailure + VerificationError {
+    let linux = operating_system() == .Linux;
+    require_result(linux || operating_system() == .MacOS, "expected a macOS or Linux host")?;
+    let root = resolve(".")?;
+    let installer = join(root, "install.cv");
+    let sample = join(root, "benchmarks/compiler/fixtures/small");
+    require_result(status(installer)? == .File, "run from the repository root")?;
+    require_result(
+        status(join(sample, "build.cv"))? == .File,
+        "small benchmark sources are missing"
+    )?;
+    let compiler = selected_compiler([])?;
+    require_result(
+        compiler == canonical(join(root, "build/release/bin/carven"))?,
+        "run verification with this checkout's Stage 2 compiler"
+    )?;
+    let work = join(root, "build/tests/toolchain");
+    let prefix = join(work, "installed toolchain");
+    let entries = join(work, "command entries");
+    let project = join(work, "consumer project");
+    let relocated = join(work, "relocated toolchain");
+    let archive = join(work, "carven-toolchain.tar.gz");
+
+    // The fixed output directory contains only this verification's products.
+    invoke_with("/bin/rm", ["-rf", work], {})?;
+    create_directories(work)?;
+    verify_marker(join(work, "marker"))?;
+    verify_bootstrap(root, compiler, work)?;
+    let installation: Vector<String> = [
+        "interpret",
+        installer,
+        "--",
+        prefix,
+        "--bin-dir",
+        entries,
+    ];
+    command(compiler, installation, root, join(work, "install-first.log"))?;
+    let identity = read_text(join(prefix, ".carven-toolchain"))?;
+    require_result(!identity.is_empty(), "installation did not publish a bundle identity")?;
+    command(compiler, installation, root, join(work, "install-update.log"))?;
+    require_result(
+        identity == read_text(join(prefix, ".carven-toolchain"))?,
+        "installing unchanged products changed the bundle identity"
+    )?;
+    verify_bundle(root, prefix, work, "installed")?;
+    verify_sources(prefix)?;
+    verify_run(root, prefix, work)?;
+    for name in programs {
+        require_result(
+            canonical(join(entries, name))? == canonical(join(prefix, f"bin/{name}"))?,
+            f"command entry does not select the installed {name}"
+        )?;
+    }
+
+    let other_entries = join(work, "unrelated command entries");
+    let other_entry = join(other_entries, "carven");
+    create_directories(other_entries)?;
+    write_text(other_entry, "user command")?;
+    rejected_command(
+        compiler,
+        ["interpret", installer, "--", prefix, "--bin-dir", other_entries],
+        root,
+        join(work, "install-collision.log"),
+        "refusing to replace an unrelated command entry"
+    )?;
+    require_result(
+        read_text(other_entry)? == "user command"
+        && read_text(join(prefix, ".carven-toolchain"))? == identity,
+        "an unrelated command or the installed bundle changed after a rejected update"
+    )?;
+
+    // Exercise the public command link and the installed SDK from another project.
+    let installed = join(entries, "carven");
+    let version_log = join(work, "installed-version.log");
+    command(installed, ["--version"], work, version_log)?;
+    let version = read_text(version_log)?;
+    require_result(!version.is_empty(), "installed compiler did not report its version")?;
+    verify_driver_header(installed, prefix, root, work)?;
+    verify_consumer(installed, sample, project, work, "consumer")?;
+    verify_reflection(installed, work)?;
+    verify_clean(installed, project, work)?;
+
+    let collision = join(work, "existing archive.tar.gz");
+    let sidecar = f"{collision}.sha256";
+    let target = join(work, "absent sidecar target");
+    require_result(symlink_new(target, sidecar)?, "could not create a dangling sidecar link")?;
+    rejected_command(
+        compiler,
+        ["interpret", installer, "--", "--archive", collision],
+        root,
+        join(work, "archive-collision.log"),
+        "archive output already exists"
+    )?;
+    require_result(
+        link_status(collision)? == .Missing
+        && link_status(sidecar)? == .Other
+        && link_status(target)? == .Missing,
+        "a rejected archive export changed an existing dangling sidecar or created an archive"
+    )?;
+
+    command(
+        compiler,
+        ["interpret", installer, "--", "--archive", archive],
+        root,
+        join(work, "archive.log")
+    )?;
+    let verify: Vector<String> = if linux {
+        ["-c", f"{archive}.sha256"]
+    } else {
+        ["-a", "256", "-c", f"{archive}.sha256"]
+    };
+    command(
+        if linux { "/usr/bin/sha256sum" } else { "/usr/bin/shasum" },
+        verify,
+        work,
+        join(work, "archive-checksum.log")
+    )?;
+    create_directories(relocated)?;
+    command(
+        "/usr/bin/tar",
+        ["-xzf", archive, "-C", relocated],
+        work,
+        join(work, "archive-extract.log")
+    )?;
+    let relocated_log = join(work, "relocated-version.log");
+    command(join(relocated, "bin/carven"), ["--version"], work, relocated_log)?;
+    require_result(
+        read_text(relocated_log)? == version,
+        "relocating the archive changed the compiler version"
+    )?;
+    require_result(
+        read_text(join(relocated, ".carven-toolchain"))? == identity,
+        "relocating the archive changed the bundle identity"
+    )?;
+    verify_bundle(root, relocated, work, "relocated")?;
+    verify_examples(root, relocated, work)?;
+    verify_consumer(
+        join(relocated, "bin/carven"),
+        sample,
+        join(work, "relocated consumer"),
+        work,
+        "relocated-consumer"
+    )?;
+    try {
+        verify_generated_paths(root, installed, join(work, "generated-paths"))?;
+    } catch {
+        GeneratedPathError(error) => throw VerificationError {
+            message: error.message,
+            cause: .GeneratedPaths(error),
+        },
+    }
+    try {
+        verify_reuse(root, compiler, join(work, "native-reuse"))?;
+    } catch {
+        ReuseError(error) => throw VerificationError {
+            message: error.message,
+            cause: .NativeReuse(error),
+        },
+    }
+    println(
+        "Toolchain verification passed: bootstrap, install, update, consumer build, and relocated archive."
+    );
+    println(f"Products and logs: {work}");
+}

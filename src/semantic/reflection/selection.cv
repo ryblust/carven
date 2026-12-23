@@ -1,0 +1,88 @@
+import .metadata using reflected_type_kind;
+import frontend.parsing.tree using { MatchForm, PatternID }
+import semantic.body.context using { BodyInput, BodyState }
+import semantic.program.model using { CheckedPatternID, ValueID }
+import semantic.program.standard using meta_module;
+import semantic.type.enumeration using { selected_case, unit_enum }
+import semantic.type.forms using TypeRef;
+import semantic.type.query using { body_type_model, field_name, shape }
+import source.text using CompileError;
+
+enum ReflectedMatch {
+    Ordinary,
+    Deferred(TypeRef),
+    Case(usize),
+}
+
+private const fn category_pattern(input: BodyInput, pattern: PatternID) -> bool {
+    match input.syntax.patterns[pattern.index].kind {
+        .Wildcard => return true,
+        .Case(_, _, children) => return children.is_empty(),
+        .Or(children) => {
+            for child in children {
+                if !category_pattern(input, child) => return false;
+            }
+            return true;
+        },
+        _ => return false,
+    }
+}
+
+const fn reflected_match(
+    input: BodyInput,
+    form: MatchForm,
+    state: BodyState,
+    subject: ValueID
+) -> ReflectedMatch throw CompileError {
+    if form.stage != .Static => return .Ordinary;
+    let value = addressof(state.output.expressions[subject.index]);
+    match value->kind {
+        .Field(owner, member) => {
+            let metadata = addressof(state.output.expressions[owner.index]);
+            let model = body_type_model(input);
+            match metadata->kind {
+                .Metadata(.Type(query)) if field_name(
+                    model,
+                    metadata->value_type,
+                    member
+                ) == "kind" => {
+                    match shape(model, value->value_type) {
+                        .Enum(id) if model.declarations[id.index].module == meta_module
+                            && model.declarations[id.index].name == "TypeKind" => {},
+                        _ => return .Ordinary,
+                    }
+                    if !unit_enum(model, value->value_type) => return .Ordinary;
+                    // A guard or binding still uses ordinary static selection.
+                    for arm in form.arms {
+                        match arm.guard {
+                            .None if category_pattern(input, arm.pattern) => {},
+                            _ => return .Ordinary,
+                        }
+                    }
+                    match shape(model, query.subject) {
+                        .Parameter(_) => return .Deferred(query.subject),
+                        _ => {},
+                    }
+                    let kind = reflected_type_kind(model, query.subject);
+                    return .Case(selected_case(model, value->value_type, kind, form.span)?);
+                },
+                _ => return .Ordinary,
+            }
+        },
+        _ => return .Ordinary,
+    }
+}
+
+const fn matches_category(state: BodyState, pattern: CheckedPatternID, selected: usize) -> bool {
+    match state.output.patterns[pattern.index].kind {
+        .Wildcard => return true,
+        .EnumCase(item, _) => return item == selected,
+        .Or(children) => {
+            for child in children {
+                if matches_category(state, child, selected) => return true;
+            }
+            return false;
+        },
+        _ => return false,
+    }
+}

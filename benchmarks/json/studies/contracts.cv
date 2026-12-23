@@ -1,0 +1,193 @@
+import .support using { Fixture, JSONFailure, capture, number, require, sha256, tool }
+import runner.samples using fields;
+import std::fs using {
+    FileError,
+    create_directories,
+    filename,
+    join,
+    read_bytes,
+    read_text,
+    write_bytes
+}
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::process using { ProcessError, run_with }
+
+fn append_frame(&frames: Vector<u8>, document: [u8]) throw JSONFailure {
+    let size = document.length();
+    require(size <= 0xffffff, "corpus frame exceeds its three-byte length field")?;
+    frames.push(size as u8);
+    frames.push((size >> 8) as u8);
+    frames.push((size >> 16) as u8);
+    frames.append(document);
+}
+
+private fn witness_frames() -> Vector<u8> throw JSONFailure {
+    var frames: Vector<u8> = [];
+    for text in [
+        "{\"duplicate\":[1.02001234567890123456789E+999],\"an independently owned field name\":\"independently owned text beyond SSO\",\"dupli\\u0063ate\":-0}",
+        "{\"long-number-with-exponent\":-17.12345678901234567890123456789e-123456789}",
+        "{\"escaped\":\"\\u0000\\r\\t\\\\\\uD83D\\uDE00\",\"control\":\"\\u001f\",\"slash\":\"\\/\"}",
+        "{\"d\":\"\\uD800\\u0041\"}",
+        "{\"d\":\"\\uDC00\"}",
+        "{\"d\":\"\\uD800\\uD00x\"}",
+        "{\"missing\":[1,2]",
+        "{\"split\":1e+}"
+    ] {
+        append_frame(&frames, text.bytes)?;
+    }
+    let invalid: Vector<Vector<u8>> = [
+        [0xf0, 0x8f, 0xbf, 0xbf],
+        [0xed, 0xa0, 0x80],
+        [0xf4, 0x90, 0x80, 0x80],
+        [0xe2, 0x82]
+    ];
+    for index in 0..invalid.length() {
+        var document = Vector<u8>::from_slice("{\"invalid\":\"".bytes);
+        document.append(invalid[index]);
+        if index < 3 => document.append("\"}".bytes);
+        append_frame(&frames, document)?;
+    }
+    var newline = Vector<u8>::from_slice("[\"".bytes);
+    for _ in 0..31 {
+        newline.push(0x61);
+    }
+    newline.append("\n\"]".bytes);
+    append_frame(&frames, newline)?;
+    for depth in 64usize..66 {
+        var document: Vector<u8> = [];
+        for _ in 0..depth {
+            document.push(0x5b);
+        }
+        document.append("null".bytes);
+        for _ in 0..depth {
+            document.push(0x5d);
+        }
+        append_frame(&frames, document)?;
+    }
+    return frames;
+}
+
+private fn write_stdout(program: str, args: [String], output: str) throw JSONFailure {
+    try {
+        let code = run_with(
+            program,
+            args,
+            {
+                stdout: output,
+                stderr: f"{output}.stderr",
+                ...
+            }
+        )?;
+        require(code == 0, f"{program} exited with status {code}; see {output}.stderr")?;
+    } catch {
+        ProcessError(.System(code)) => throw JSONFailure {
+            message: f"cannot run '{program}' for {output}: system error {code}"
+        },
+    }
+}
+
+private fn check_set(
+    work: str,
+    path: str,
+    count: u64,
+    input_sha: str,
+    expected: str
+) -> JSONValue throw JSONFailure + JSONValueError {
+    let left = f"{path}.carven.txt";
+    let right = f"{path}.cpp.txt";
+    write_stdout(join(work, "carven/build/release/bin/corpus"), [path, "contract"], left)?;
+    write_stdout(join(work, "cpp/build/release/bin/stages"), ["contract", path], right)?;
+    // Keep both byte streams on disk. Some frozen corpora exceed 100 MiB.
+    write_stdout(tool("cmp")?, [left, right], f"{path}.comparison")?;
+    let line_count = fields(capture(tool("wc")?, ["-l", left], f"{path}.lines")?);
+    require(
+        !line_count.is_empty() && number(line_count[0])? == count,
+        f"wrong row count in {left}"
+    )?;
+    let output_sha = sha256(left, f"{path}.sha256")?;
+    require(expected.is_empty() || output_sha == expected, f"historical output changed in {left}")?;
+    var result = JSONValue::object();
+    result.set("cases", JSONValue::unsigned_integer(count))?;
+    result.set("input_sha256", JSONValue::string(input_sha))?;
+    result.set("output_sha256", JSONValue::string(output_sha))?;
+    return result;
+}
+
+private fn check_fixtures(
+    work: str,
+    path: str,
+    cases: [Fixture]
+) -> JSONValue throw FileError + JSONFailure + JSONValueError {
+    var frames: Vector<u8> = [];
+    for item in cases {
+        append_frame(&frames, read_bytes(item.path)?)?;
+    }
+    write_bytes(path, frames)?;
+    return check_set(work, path, cases.length() as u64, sha256(path, f"{path}.sha256")?, "")?;
+}
+
+fn fixture_gate(work: str, name: str, cases: [Fixture]) -> JSONValue throw JSONFailure {
+    try {
+        require(
+            !name.is_empty() && name != "." && name != ".." && filename(name) == name,
+            "invalid supplemental corpus name"
+        )?;
+        let directory = join(work, "contracts");
+        create_directories(directory)?;
+        return check_fixtures(work, join(directory, name), cases)?;
+    } catch {
+        FileError(error) => throw JSONFailure { message: error.message },
+        JSONValueError(_) => throw JSONFailure { message: f"invalid corpus result for {name}" },
+    }
+}
+
+fn contract_gate(
+    work: str,
+    baseline: str,
+    corpus: str,
+    cases: [Fixture]
+) -> JSONValue throw JSONFailure {
+    try {
+        let fixtures = join(work, "contracts");
+        create_directories(fixtures)?;
+        let receipts = JSONValue::parse(read_text(baseline)?)?;
+        var summary = JSONValue::object();
+        for (name, receipt) in receipts.members()? {
+            require(
+                !name.is_empty() && name != "." && name != ".." && filename(name) == name,
+                f"invalid corpus name '{name}'"
+            )?;
+            let path = join(fixtures, name);
+            write_stdout(tool("gzip")?, ["-dc", join(corpus, f"{name}.gz")], path)?;
+            let digest = sha256(path, f"{path}.sha256")?;
+            require(
+                digest == receipt.get_str("input_sha256")?,
+                f"historical input changed in {path}"
+            )?;
+            let known = receipt.get("output_sha256")?;
+            summary.set(
+                name,
+                check_set(work, path, receipt.get_u64("lines")?, digest, known.get_str("carven")?)?
+            )?;
+        }
+        let edges = join(fixtures, "ownership-and-edge-cases");
+        write_bytes(edges, witness_frames()?)?;
+        summary.set(
+            "ownership-and-edge-cases",
+            check_set(work, edges, 15, sha256(edges, f"{edges}.sha256")?, "")?
+        )?;
+        if !cases.is_empty() {
+            summary.set(
+                "timed-workloads",
+                check_fixtures(work, join(fixtures, "timed-workloads"), cases)?
+            )?;
+        }
+        return summary;
+    } catch {
+        FileError(error) => throw JSONFailure { message: error.message },
+        JSONValueError(_) => throw JSONFailure { message: f"invalid corpus receipt in {baseline}" },
+        JSONParseError(error) => throw JSONFailure {
+            message: f"cannot parse corpus receipt {baseline} at byte {error.offset}"
+        },
+    }
+}

@@ -1,0 +1,214 @@
+import .enumeration using { finish_projection, payload_projection }
+import .literal using quote_text;
+import .output using ModuleDependencies;
+import .spelling using { numeric_case, tuple_member }
+import backend.target.name using display_name;
+import backend.target.plan using {
+    TargetPlanView,
+    field_spelling,
+    name_spelling,
+    type_ref,
+    type_spelling
+}
+import semantic.program.model using CheckedProgramView;
+import semantic.type.canonical using TypeID;
+import source.order using later_first;
+
+const fn display_dependencies(
+    program: CheckedProgramView,
+    id: TypeID,
+    &types: Vector<TypeID>
+) -> void {
+    for found in types {
+        if found.index == id.index => return;
+    }
+    types.push(id);
+    match program.types[id.index].kind {
+        .Record(index) => {
+            if program.records[index].kind == .Struct {
+                for field in program.records[index].fields {
+                    display_dependencies(program, field.value_type, &types);
+                }
+            }
+        },
+        .Enum(index) => {
+            for item in program.enums[index].cases {
+                for field in item.payload {
+                    display_dependencies(program, field, &types);
+                }
+            }
+        },
+        .Tuple(elements) => {
+            let count = elements.length().min(64);
+            for element in elements.slice(0, count) {
+                display_dependencies(program, element, &types);
+            }
+        },
+        .Vector(element)
+            | .Slice(element)
+            | .Array(element, _)
+            | .Range(element) => display_dependencies(program, element, &types),
+        _ => {},
+    }
+}
+
+private const fn display_signature(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    id: TypeID,
+    name: str,
+    &output: String
+) -> void {
+    output.append_format(f"static void {name}(::carven::runtime::DisplayWriter& w, const ");
+    output.append(type_spelling(plan, type_ref(id)));
+    output.append("&");
+    let observed = match program.types[id.index].kind {
+        .Record(index) =>
+            program.records[index].kind != .Class && !program.records[index].fields.is_empty(),
+        .Tuple(elements) => !elements.is_empty(),
+        .Enum(index) => !program.enums[index].cases.is_empty(),
+        _ => true,
+    };
+    if observed => output.append(" v");
+    output.append(", ::std::size_t depth) noexcept");
+}
+
+private const fn display_text(&output: String, text: str) -> void {
+    output.append("w.text(");
+    quote_text(&output, text);
+    output.append(");");
+}
+
+private const fn write_displays(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    types: [TypeID],
+    &output: String,
+    &dependencies: ModuleDependencies
+) {
+    var names = Vector<String>::with_capacity(types.length());
+    for id in types {
+        names.push(display_name(program, id));
+    }
+    let order = later_first(names);
+    for index in order {
+        display_signature(program, plan, types[index], names[index], &output);
+        output.append(";\n");
+    }
+    for display in order {
+        let id = types[display];
+        display_signature(program, plan, id, names[display], &output);
+        output.append(" {\n    if (w.truncate_at_limit(depth)) return;\n    ");
+        match program.types[id.index].kind {
+            .Builtin(_)
+                | .CppNamed(_)
+                | .CppQuery(_)
+                | .Pointer(_, _)
+                | .Operation(_, _) => output.append("w.scalar(v, depth);"),
+            .Callable(_) => {
+                output.append("static_cast<void>(v);\n    ");
+                display_text(&output, "<opaque>");
+            },
+            .Record(index) => {
+                let name = program.declarations[program.records[index].declaration.index].name;
+                if program.records[index].kind == .Class {
+                    display_text(&output, name);
+                } else {
+                    dependencies.nominal(name_spelling(plan, plan.names.records[index]));
+                    display_text(&output, f"{name} {{");
+                    for field in 0..program.records[index].fields.length() {
+                        output.append("\n    w.line(depth + 1); ");
+                        display_text(&output, f"{program.records[index].fields[field].name}: ");
+                        let type = program.records[index].fields[field].value_type;
+                        let name = display_name(program, type);
+                        let member = field_spelling(plan, index, field);
+                        output.append_format(f"\n    {name}(w, v.{member}, depth + 1); ");
+                        display_text(&output, ",");
+                    }
+                    output.append("\n    ");
+                    if !program.records[index].fields.is_empty() =>
+                        output.append("w.line(depth); ");
+                    display_text(&output, "}");
+                }
+            },
+            .Enum(index) => {
+                dependencies.nominal(name_spelling(plan, plan.names.enums[index]));
+                for item in 0..program.enums[index].cases.length() {
+                    if item != 0 => output.append("\n    ");
+                    output.append("if (");
+                    match program.enums[index].profile {
+                        .Payload => output.append_format(f"v.carven_data.index() == {item}"),
+                        .Numeric(profile) => {
+                            let enumeration = name_spelling(plan, plan.names.enums[index]);
+                            output.append("v == ");
+                            numeric_case(&output, enumeration, profile.values[item]);
+                        },
+                    }
+                    output.append(") {\n        ");
+                    display_text(
+                        &output,
+                        f"{program.declarations[
+                                program.enums[index].declaration.index
+                            ].name}::{program.enums[index].cases[item].name}"
+                    );
+                    let payload: [TypeID] = program.enums[index].cases[item].payload;
+                    if !payload.is_empty() {
+                        output.push(' ');
+                        display_text(&output, "(");
+                        for field in 0..payload.length() {
+                            output.append("\n        w.line(depth + 1); ");
+                            output.append_format(f"{display_name(program, payload[field])}(w, ");
+                            payload_projection(plan, index, item, &output);
+                            output.append("v");
+                            finish_projection(plan, index, item, field, &output);
+                            output.append(", depth + 1); ");
+                            display_text(&output, ",");
+                        }
+                        output.append("\n        w.line(depth); ");
+                        display_text(&output, ")");
+                    }
+                    output.append("\n        return;\n    }");
+                }
+            },
+            .Tuple(elements) => {
+                display_text(&output, "(");
+                let count = elements.length().min(64);
+                for index in 0..count {
+                    output.append("\n    w.line(depth + 1); ");
+                    let name = display_name(program, elements[index]);
+                    output.append_format(f"{name}(w, v");
+                    tuple_member(&output, index);
+                    output.append(", depth + 1); ");
+                    display_text(&output, ",");
+                }
+                if count < elements.length() {
+                    output.append("\n    w.line(depth + 1); ");
+                    display_text(&output, "...,");
+                }
+                output.append("\n    ");
+                if count != 0 => output.append("w.line(depth); ");
+                display_text(&output, ")");
+            },
+            .Vector(element) | .Slice(element) | .Array(element, _) => {
+                output.append_format(f"w.sequence(v, {display_name(program, element)}, depth);");
+            },
+            .Range(element) => output.append_format(
+                f"w.range(v, {display_name(program, element)}, depth);"
+            ),
+        }
+        output.append("\n}\n");
+    }
+}
+
+const fn display_prelude(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    displays: [TypeID],
+    &dependencies: ModuleDependencies,
+    &text: String
+) {
+    if displays.is_empty() => return;
+    text.append("\nnamespace carven::generated {\n\n");
+    write_displays(program, plan, displays, &text, &dependencies);
+    text.append("\n}\n");
+}

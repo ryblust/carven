@@ -1,0 +1,273 @@
+import evaluation.execution.model using { Input, State, Transfer, transfer_error, step }
+import evaluation.value.real using real_bits;
+import evaluation.value.storage using { ObjectID, byte_at, length }
+import semantic.type.canonical using { BinaryOperation, IntegerInfo, UnaryOperation, integer_info }
+import source.text using { CompileError, Span, compile_error }
+import std::ascii using is_digit;
+
+private const fn width_mask(info: IntegerInfo) -> u64 {
+    assert(info.width > 0 && info.width <= 64, "integer execution requires a valid width");
+    return if info.width == 64 { ~0u64 } else { (1u64 << (info.width as u64)) - 1 };
+}
+
+private const fn negative(info: IntegerInfo, bits: u64) -> bool =>
+    info.signed && (bits & (1u64 << ((info.width - 1) as u64))) != 0;
+
+const fn evaluate_unary(
+    operation: UnaryOperation,
+    info: IntegerInfo,
+    bits: u64,
+    span: Span
+) -> u64 throw CompileError {
+    let mask = width_mask(info);
+    return match operation {
+        .Negate => (0u64 - bits) & mask,
+        .BitNot => ~bits & mask,
+        .Not => throw compile_error(span, "logical negation is not an integer operation"),
+    };
+}
+
+const fn evaluate_binary(
+    operation: BinaryOperation,
+    info: IntegerInfo,
+    left: u64,
+    right: u64,
+    span: Span
+) -> u64 throw CompileError {
+    let mask = width_mask(info);
+    let first = left & mask;
+    let second = right & mask;
+    return match operation {
+        .Add => (first + second) & mask,
+        .Subtract => (first - second) & mask,
+        .Multiply => (first * second) & mask,
+        .BitAnd => first & second,
+        .BitOr => first | second,
+        .BitXor => first ^ second,
+        .Divide | .Remainder => {
+            if second == 0 => throw compile_error(span, "division by zero");
+            let first_negative = negative(info, first);
+            let second_negative = negative(info, second);
+            let first_magnitude = if first_negative { (0u64 - first) & mask } else { first };
+            let second_magnitude = if second_negative { (0u64 - second) & mask } else { second };
+            // Unsigned magnitudes also cover MIN / -1 without overflowing a signed host value.
+            let magnitude = if operation == .Divide {
+                first_magnitude / second_magnitude
+            } else {
+                first_magnitude % second_magnitude
+            };
+            let result_negative = if operation == .Divide {
+                first_negative != second_negative
+            } else {
+                first_negative
+            };
+            if result_negative {
+                (0u64 - magnitude) & mask
+            } else {
+                magnitude & mask
+            }
+        },
+        .ShiftLeft | .ShiftRight => {
+            // Both operands have the same checked type; negative counts encode above its width.
+            if second >= info.width as u64 =>
+                throw compile_error(span, "shift count is outside the integer type width");
+            if operation == .ShiftLeft {
+                (first << second) & mask
+            } else if second == 0 || !negative(info, first) {
+                first >> second
+            } else {
+                (first >> second) | (mask ^ (mask >> second))
+            }
+        },
+        _ => throw compile_error(span, "this operation does not produce an integer value"),
+    };
+}
+
+const fn compare(operation: BinaryOperation, info: IntegerInfo, left: u64, right: u64) -> bool {
+    let mask = width_mask(info);
+    // Flipping the sign bit maps signed ordering to unsigned ordering at every width.
+    let sign = if info.signed { 1u64 << ((info.width - 1) as u64) } else { 0u64 };
+    let first = (left & mask) ^ sign;
+    let second = (right & mask) ^ sign;
+    return match operation {
+        .Equal => first == second,
+        .NotEqual => first != second,
+        .Less => first < second,
+        .LessEqual => first <= second,
+        .Greater => first > second,
+        .GreaterEqual => first >= second,
+        _ => {
+            assert(false, "integer comparison requires a comparison operation");
+        },
+    };
+}
+
+const fn convert(bits: u64, source: IntegerInfo, target: IntegerInfo) -> u64 {
+    let source_mask = width_mask(source);
+    let value = bits & source_mask;
+    let extended = if negative(source, value) { value | ~source_mask } else { value };
+    return extended & width_mask(target);
+}
+
+// Widening f32 to f64 is exact. Align the leading bit to bit 63, then discard
+// the fractional bits before checking the magnitude against the target range.
+const fn truncate_integer(
+    value: f64,
+    target: IntegerInfo,
+    source: usize,
+    span: Span
+) -> u64 throw Transfer {
+    let raw = real_bits(value);
+    let exponent = (raw >> 52) & 0x7ff;
+    if exponent < 1023 => return 0;
+    let mask = width_mask(target);
+    let negative = raw >> 63 != 0;
+    if exponent < 1023 + (target.width as u64) {
+        let significand = (raw & ((1u64 << 52) - 1)) | (1u64 << 52);
+        let magnitude = (significand << 11) >> (63 - (exponent - 1023));
+        if negative {
+            if target.signed && magnitude <= (mask >> 1) + 1 => return (0u64 - magnitude) & mask;
+        } else if !target.signed || magnitude <= mask >> 1 {
+            return magnitude;
+        }
+    }
+    throw transfer_error(source, span, "floating-point value is outside the integer range");
+}
+
+enum ParsedInteger {
+    Invalid,
+    Value(u64),
+}
+
+const fn parse_integer(
+    input: Input,
+    info: IntegerInfo,
+    value: ObjectID,
+    span: Span,
+    &state: State
+) -> ParsedInteger throw Transfer {
+    let mask = width_mask(info);
+    let count = length(state.result.memory, value);
+    if count == 0 => return .Invalid;
+    var index = 0usize;
+    var negative_input = false;
+    if byte_at(state.result.memory, value, 0) == 45 {
+        step(input, span, &state)?;
+        if !info.signed || count == 1 => return .Invalid;
+        negative_input = true;
+        index = 1;
+    }
+    let limit = if info.signed {
+        let sign = 1u64 << ((info.width - 1) as u64);
+        if negative_input {
+            sign
+        } else {
+            sign - 1
+        }
+    } else {
+        mask
+    };
+    let tens = limit / 10;
+    let last = limit % 10;
+    var magnitude = 0u64;
+    while index < count {
+        step(input, span, &state)?;
+        let byte = byte_at(state.result.memory, value, index);
+        if !is_digit(byte) => return .Invalid;
+        let digit = (byte - 48) as u64;
+        if magnitude > tens || (magnitude == tens && digit > last) => return .Invalid;
+        magnitude = magnitude * 10 + digit;
+        index += 1;
+    }
+    return .Value(if negative_input { (0u64 - magnitude) & mask } else { magnitude });
+}
+
+const test "Numbers: integer execution wraps values at their declared width" {
+    try {
+        let signed_byte = integer_info(.I8);
+        check(evaluate_binary(.Add, signed_byte, 127, 1, {})? == 128);
+        check(evaluate_unary(.Negate, signed_byte, 128, {})? == 128);
+        check(evaluate_unary(.BitNot, signed_byte, 0, {})? == 255);
+        check(evaluate_binary(.Subtract, integer_info(.U8), 0, 1, {})? == 255);
+        check(evaluate_binary(.Multiply, integer_info(.U64), 0x8000000000000000, 2, {})? == 0);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Numbers: signed division preserves truncation and the MIN overflow contract" {
+    try {
+        let byte = integer_info(.I8);
+        check(evaluate_binary(.Divide, byte, 249, 2, {})? == 253);
+        check(evaluate_binary(.Remainder, byte, 249, 2, {})? == 255);
+        check(evaluate_binary(.Divide, byte, 7, 254, {})? == 253);
+        check(evaluate_binary(.Remainder, byte, 7, 254, {})? == 1);
+        let wide = integer_info(.I64);
+        check(evaluate_binary(.Divide, wide, 0x8000000000000000, ~0u64, {})? == 0x8000000000000000);
+        check(evaluate_binary(.Remainder, wide, 0x8000000000000000, ~0u64, {})? == 0);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Numbers: signed ordering, right shifts and casts use the source sign" {
+    let byte = integer_info(.I8);
+    let unsigned_byte = integer_info(.U8);
+    let wide = integer_info(.I64);
+    check(compare(.Less, wide, 0x8000000000000000, 0));
+    check(compare(.Greater, integer_info(.U64), 0x8000000000000000, 0));
+    check(convert(255, byte, integer_info(.U64)) == ~0u64);
+    check(convert(255, unsigned_byte, wide) == 255);
+    check(convert(0x8000, integer_info(.I16), wide) == 0xffffffffffff8000);
+    check(convert(0xfffffffffffffffe, wide, unsigned_byte) == 254);
+    try {
+        check(evaluate_binary(.ShiftRight, byte, 129, 1, {})? == 192);
+        check(evaluate_binary(.ShiftRight, unsigned_byte, 129, 1, {})? == 64);
+        check(evaluate_binary(.ShiftRight, wide, 0x8000000000000000, 0, {})? == 0x8000000000000000);
+        check(evaluate_binary(.ShiftLeft, byte, 127, 1, {})? == 254);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Numbers: invalid division and shift counts diagnose the executing operation" {
+    let span = Span {
+        start: 7,
+        end: 11
+    };
+    let operations: [BinaryOperation; 4] = [.Divide, .Remainder, .ShiftLeft, .ShiftRight];
+    for operation in operations {
+        let division = operation == .Divide || operation == .Remainder;
+        let rejected = try {
+            evaluate_binary(
+                operation,
+                integer_info(.I8),
+                1,
+                if division { 0u64 } else { 8u64 },
+                span
+            )?;
+            false
+        } catch {
+            CompileError(error) => {
+                check(error.span.start == 7 && error.span.end == 11);
+                check(
+                    error.message
+                    == if division {
+                        "division by zero"
+                    } else {
+                        "shift count is outside the integer type width"
+                    }
+                );
+                true
+            },
+        };
+        check(rejected);
+    }
+    let negative_count = try {
+        evaluate_binary(.ShiftRight, integer_info(.I64), 1, ~0u64, span)?;
+        false
+    } catch {
+        CompileError(error) => error.message == "shift count is outside the integer type width",
+    };
+    check(negative_count);
+}

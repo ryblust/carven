@@ -1,0 +1,134 @@
+import .protocol using Outbox;
+import tools.workspace.project using project_root;
+import tools.workspace.state using { DocumentIdentity, Workspace }
+import tools.workspace.uri using contains_path;
+import std::collections using Lookup;
+import std::fs using { FileError, parent }
+import std::json using { JSONValue, JSONValueError }
+
+enum AnalysisContext {
+    Ready(String, JSONValue),
+    Unavailable(String),
+}
+
+const fn analysis_context(
+    workspace: Workspace,
+    path: str,
+    sdk: str,
+    roots: [String],
+    target: str,
+) -> AnalysisContext throw JSONValueError {
+    var root = parent(path);
+    var configuration = JSONValue::object();
+    match workspace.project(path) {
+        .Standalone => {
+            if contains_path(sdk, path) => root = sdk;
+            else {
+                var selected = 0usize;
+                for candidate in roots {
+                    if contains_path(candidate, path) && candidate.byte_length() > selected {
+                        root = candidate;
+                        selected = candidate.byte_length();
+                    }
+                }
+                try {
+                    root = project_root(root)?;
+                } catch {
+                    FileError(_) => return .Unavailable("Project input is unavailable"),
+                }
+            }
+            configuration.set("target", JSONValue::string(""))?;
+        },
+        .Declared(project) => {
+            configuration.set("target", JSONValue::string(target))?;
+            let model = project.model;
+            if model.kind() == .Null =>
+                return .Unavailable("The project declaration is unavailable");
+            root = model.get_string("root")?;
+            if model.has("profile")? => configuration.set("profile", model.get("profile")?)?;
+            if model.has("cxx")? => configuration.set("cxx", model.get("cxx")?)?;
+            if target.is_empty() {
+                configuration.set("declaration", &&model)?;
+            } else {
+                for declaration in model.elements_at("targets")? {
+                    if declaration.get_str("name")? != target => continue;
+                    let selected = declaration;
+                    configuration.set("declaration", &&selected)?;
+                    return .Ready(&&root, &&configuration);
+                }
+                return .Unavailable("The selected build target does not exist");
+            }
+        },
+    }
+    return .Ready(&&root, &&configuration);
+}
+
+private const fn related_location(
+    uri: str,
+    &&range: JSONValue,
+    message: str
+) -> JSONValue throw JSONValueError {
+    var location = JSONValue::object();
+    location.set("uri", JSONValue::string(uri))?;
+    location.set("range", &&range)?;
+    var item = JSONValue::object();
+    item.set("location", &&location)?;
+    item.set("message", JSONValue::string(message))?;
+    return item;
+}
+
+const fn publish_diagnostics(
+    &outbox: Outbox,
+    document: DocumentIdentity,
+    issues: [JSONValue],
+    versioned: bool
+) throw JSONValueError {
+    var diagnostics = JSONValue::array();
+    for issue in issues {
+        if issue.get_str("path")? != document.path => continue;
+        let range = issue.get("range")?;
+        if range.kind() == .Null => continue;
+        var diagnostic = JSONValue::object();
+        diagnostic.set("range", &&range)?;
+        let warning = issue.has("severity")? && issue.get_str("severity")? == "warning";
+        diagnostic.set("severity", JSONValue::integer(if warning { 2 } else { 1 }))?;
+        if issue.has("condition")? && issue.get("condition")?.kind() != .Null {
+            var related = JSONValue::array();
+            related.push(
+                related_location(document.uri, issue.get("condition")?, "Static condition")?
+            )?;
+            diagnostic.set("relatedInformation", &&related)?;
+        } else if issue.has("related")? {
+            var related = JSONValue::array();
+            for site in issue.elements_at("related")? {
+                related.push(
+                    related_location(document.uri, site.get("range")?, site.get_str("message")?)?
+                )?;
+            }
+            diagnostic.set("relatedInformation", &&related)?;
+        }
+        diagnostic.set("source", JSONValue::string("carven"))?;
+        diagnostic.set("message", issue.get("message")?)?;
+        if issue.has("code")? => diagnostic.set("code", issue.get("code")?)?;
+        diagnostics.push(&&diagnostic)?;
+    }
+    var params = JSONValue::object();
+    params.set("uri", JSONValue::string(document.uri))?;
+    if versioned => params.set("version", JSONValue::integer(document.version))?;
+    params.set("diagnostics", &&diagnostics)?;
+    var message = JSONValue::object();
+    message.set("jsonrpc", JSONValue::string("2.0"))?;
+    message.set("method", JSONValue::string("textDocument/publishDiagnostics"))?;
+    message.set("params", &&params)?;
+    outbox.send(message)?;
+}
+
+const fn diagnostic_overlays(result: JSONValue) -> Lookup<Vector<String>> throw JSONValueError {
+    if !result.has("used_overlays")? => return .Missing;
+    let used = result.elements_at("used_overlays")?;
+    var inputs = Vector<String>::with_capacity(used.length());
+    for item in used {
+        inputs.push(item.as_string()?);
+    }
+    return .Found(&&inputs);
+}

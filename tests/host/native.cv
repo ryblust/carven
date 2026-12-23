@@ -1,0 +1,432 @@
+import evaluation.execution.entry using { execute, execute_function }
+import evaluation.execution.model using Evaluation;
+import evaluation.native.model using { ExecutionInput, limited_input, standard_input }
+import evaluation.value.freeze using FrozenView;
+import evaluation.value.transfer using copy_value;
+import project.model using ModuleError;
+import project.prepare using prepare_sources;
+import semantic.program.analyze using analyze;
+import semantic.program.model using { AnalysisFailure, FunctionID }
+import source.text using span_bytes;
+import "../../src/evaluation/native/value.hpp" using carven::evaluation::native;
+import "../fixtures/host/lifecycle.hpp" using carven::testing::fixtures::lifecycle;
+import "../fixtures/host/real.hpp" using carven::testing::fixtures::real;
+
+private fn retained_result(&&result: Evaluation) -> bool {
+    var retained = &&result;
+    copy_value(&retained.memory, retained.value);
+    return lifecycle::live() as i32 == 2 && retained.output.is_empty();
+}
+
+private const fn fixture_input(budget: usize) -> ExecutionInput =>
+    limited_input(budget, .Linked(lifecycle::catalog()));
+
+private fn verify_real_execution(source: str, input: ExecutionInput, static_output: str) {
+    try {
+        let project = prepare_sources(
+            [
+                {
+                    path: "main.cv",
+                    bytes: Vector<u8>::from_slice(source.bytes)
+                }
+            ],
+            "main.cv"
+        )?;
+        let analysis = analyze(project.modules, project.entry, input, .Tests)?;
+        check(analysis.output.text(.Standard) == static_output);
+        let entry = match analysis.program.view().entry {
+            .Present(function) => function,
+            .Absent => { fail("the floating representation fixture requires an entry"); },
+        };
+        check(
+            execute_function(
+                analysis.program,
+                {
+                    function: entry,
+                    arguments: FrozenView::empty()
+                },
+                .Static,
+                input
+            )?.output.is_empty()
+        );
+        check(execute(analysis.program, [], input)?.output.is_empty());
+    } catch {
+        ModuleError(error) => fail(error.message),
+        AnalysisFailure(failure) => {
+            for issue in failure.issues {
+                match issue {
+                    .Source(error) => fail(error.error.message),
+                    .Unavailable(error) => fail(error.message),
+                    .Interrupted(_) | .Report(_) | .Diagnostic(_) | .Uncaught(_) => fail(
+                        "floating representation execution did not complete normally"
+                    ),
+                }
+            }
+        },
+    }
+}
+
+test "Hosting: real formatting checks the operation and host limits before delivery" {
+    let header = r"""
+        import "src/evaluation/native/real.hpp";
+        import(cpp) const fn render(single: bool, bits: u64, sign: u32, alternate: bool,
+            precision: i32, presentation: u32, limit: usize) -> String =
+            ::carven::evaluation::native::format_real;
+        """;
+    let source = r"""
+        const saved = render(false, 0x3ff0000000000000, 43, false, 2, 102, 5);
+        const fn main() {
+            assert(saved == "+1.00");
+            assert(render(true, 0x80000000, 0, false, 1, 102, 4) == "-0.0");
+            assert(f"{1.25:🙂^6.2f}" == "🙂1.25🙂");
+            assert(f"{-1.25:+08.2f}" == "-0001.25");
+        }
+        """;
+    for host in [native::CatalogMode::Standard, native::CatalogMode::ProjectQuery] {
+        let input = limited_input(10000, .Linked(native::standard_catalog(host)));
+        verify_real_execution(f"{header}\n{source}", input, "");
+        for (arguments, invalid) in [
+            ("false, 0, 0, false, 2, 102, 3", false),
+            ("false, 0, 0, false, 65536, 102, 100000", false),
+            ("false, 0, 0, false, 2, 999, 100", true),
+        ] {
+            let text = f"{header}\nconst result = render({arguments});";
+            try {
+                let project = prepare_sources(
+                    [
+                        {
+                            path: "main.cv",
+                            bytes: Vector<u8>::from_slice(text.bytes)
+                        }
+                    ],
+                    "main.cv"
+                )?;
+                analyze(project.modules, project.entry, input, .Tests)?;
+                fail("invalid or oversized native result was accepted");
+            } catch {
+                ModuleError(error) => fail(error.message),
+                AnalysisFailure(failure) => {
+                    require(failure.issues.length() == 1);
+                    match failure.issues[0] {
+                        .Interrupted(issue) => check(!invalid && issue.limit == .Construction),
+                        .Unavailable(issue) => check(
+                            invalid && issue.message == "invalid floating format specification"
+                        ),
+                        .Source(error) => fail(error.error.message),
+                        _ => fail("expected a format or budget refusal at render"),
+                    }
+                },
+            }
+        }
+    }
+}
+
+test "Hosting: the standard catalog transfers f64 representations as owned scalars" {
+    let source = r"""
+        import "src/evaluation/native/value.hpp";
+        import(cpp) const fn real_bits(value: f64) -> u64 = ::carven::evaluation::native::real_bits;
+        const zero: f64 = 0;
+        const negative_zero = -zero;
+        const one: f64 = 1;
+        const saved = real_bits(negative_zero);
+        const fn main() {
+            assert(real_bits(zero) == 0);
+            assert(saved == 0x8000000000000000u64);
+            assert(real_bits(negative_zero) == saved);
+            assert(real_bits(one) == 0x3ff0000000000000u64);
+            assert(real_bits(-one) == 0xbff0000000000000u64);
+            assert(real_bits(one / zero) == 0x7ff0000000000000u64);
+            assert(real_bits(one / negative_zero) == 0xfff0000000000000u64);
+        }
+        """;
+    verify_real_execution(source, standard_input(100000), "");
+}
+
+test "Hosting: f64 freezing and static arguments preserve zero and NaN bit patterns" {
+    let source = r"""
+        import "src/evaluation/native/value.hpp";
+        import "tests/fixtures/host/real.hpp";
+        import(cpp) const fn real_bits(value: f64) -> u64 = ::carven::evaluation::native::real_bits;
+        import(cpp) const fn from_bits(value: u64) -> f64 = ::carven::testing::fixtures::real::from_bits;
+        const positive_zero = from_bits(0u64);
+        const negative_zero = from_bits(0x8000000000000000u64);
+        const first_nan = from_bits(0x7ff8000000001234u64);
+        const second_nan = from_bits(0x7ff8000000001235u64);
+        private const fn stamp(value: f64) -> u64 {
+            println("instance");
+            return real_bits(value);
+        }
+        const fn specialized(const value: f64) -> u64 {
+            const bits = stamp(value);
+            return bits;
+        }
+        const fn main() {
+            for expected in [
+                0u64, 0x8000000000000000u64,
+                0x3ff0000000000000u64, 0xbff0000000000000u64,
+                1u64, 0x8000000000000001u64,
+                0x7fefffffffffffffu64, 0x7ff0000000000000u64, 0xfff0000000000000u64,
+                0x7ff8000000001234u64, 0x7ff8000000001235u64, 0xfff8000000001234u64,
+            ] {
+                let original = from_bits(expected);
+                let copied = original;
+                let moved = &&copied;
+                assert(real_bits(original) == expected);
+                assert(real_bits(moved) == expected);
+            }
+            assert(specialized(positive_zero) == 0);
+            assert(specialized(negative_zero) == 0x8000000000000000u64);
+            assert(specialized(first_nan) == 0x7ff8000000001234u64);
+            assert(specialized(second_nan) == 0x7ff8000000001235u64);
+            assert(specialized(positive_zero) == 0);
+            assert(specialized(first_nan) == 0x7ff8000000001234u64);
+        }
+        """;
+    verify_real_execution(
+        source,
+        limited_input(100000, .Linked(real::catalog())),
+        "instance\ninstance\ninstance\ninstance\n"
+    );
+}
+
+private const lifecycle_source = r"""
+    import "tests/fixtures/host/lifecycle.hpp" using carven::testing::fixtures::lifecycle;
+    enum Stop { Now }
+
+    fn failing() throw Stop {
+        let owned = lifecycle::make(4);
+        throw .Now;
+    }
+
+    fn update() {
+        let discarded = lifecycle::make(3);
+        &&discarded;
+        assert(lifecycle::live() as i32 == 0);
+
+        let first = lifecycle::make(7);
+        var copied = first;
+        assert(!(lifecycle::same(first, copied) as bool));
+        (&copied).add(2);
+        assert(first.value as i32 == 7);
+        assert(copied.value as i32 == 9);
+        var moved = &&copied;
+        moved = lifecycle::make(11);
+        assert(moved.value as i32 == 11);
+    }
+
+    fn main() {
+        update();
+        assert(lifecycle::live() as i32 == 0);
+        try { failing()?; } catch { Stop(_) => {}, }
+        assert(lifecycle::live() as i32 == 0);
+    }
+    """;
+
+test "Hosting: native owners preserve Copy Write Take and failure cleanup" {
+    try {
+        let project = prepare_sources(
+            [
+                {
+                    path: "main.cv",
+                    bytes: Vector<u8>::from_slice(lifecycle_source.bytes)
+                }
+            ],
+            "main.cv"
+        )?;
+        let input = fixture_input(10000);
+        let analysis = analyze(project.modules, project.entry, input, .Tests)?;
+        let result = execute(analysis.program, [], input)?;
+        check(result.output.is_empty());
+        check(lifecycle::live() as i32 == 0);
+    } catch {
+        ModuleError(error) => fail(error.message),
+        AnalysisFailure(failure) => {
+            for issue in failure.issues {
+                match issue {
+                    .Source(error) => fail(error.error.message),
+                    .Unavailable(error) => fail(error.message),
+                    .Interrupted(_) | .Report(_) | .Diagnostic(_) | .Uncaught(_) => fail(
+                        "native owner execution did not complete normally"
+                    ),
+                }
+            }
+        },
+    }
+}
+
+test "Hosting: native results retain their facilities and interruption drops owners" {
+    let source = r"""
+        import "tests/fixtures/host/lifecycle.hpp" using carven::testing::fixtures::lifecycle;
+        fn produce() -> lifecycle::Tracked => lifecycle::make(7);
+        fn main() { let owned = lifecycle::make(9); while {} }
+        """;
+    try {
+        let project = prepare_sources(
+            [
+                {
+                    path: "main.cv",
+                    bytes: Vector<u8>::from_slice(source.bytes)
+                }
+            ],
+            "main.cv"
+        )?;
+        let input = fixture_input(10000);
+        let analysis = analyze(project.modules, project.entry, input, .Tests)?;
+        let view = analysis.program.view();
+        var selected = FunctionID { index: view.functions.length() };
+        for index in 0..view.functions.length() {
+            let definition = view.callables[view.functions[index].callable.index].definition;
+            if view.declarations[definition.index].name == "produce" => selected = { index: index };
+        }
+        assert(selected.index < view.functions.length());
+        check(
+            retained_result(
+                execute_function(
+                    analysis.program,
+                    {
+                        function: selected,
+                        arguments: FrozenView::empty()
+                    },
+                    .Interpreted,
+                    fixture_input(10000)
+                )?
+            )
+        );
+        check(lifecycle::live() as i32 == 0);
+        var interrupted = false;
+        try {
+            execute(analysis.program, [], fixture_input(100))?;
+        } catch {
+            AnalysisFailure(failure) => {
+                for issue in failure.issues {
+                    match issue {
+                        .Interrupted(_) => { interrupted = true; },
+                        .Source(error) => fail(error.error.message),
+                        .Unavailable(error) => fail(error.message),
+                        .Report(_) | .Diagnostic(_) | .Uncaught(_) => fail(
+                            "the loop must stop at the execution budget"
+                        ),
+                    }
+                }
+            },
+        }
+        check(interrupted);
+        check(lifecycle::live() as i32 == 0);
+    } catch {
+        ModuleError(error) => fail(error.message),
+        AnalysisFailure(failure) => {
+            for issue in failure.issues {
+                match issue {
+                    .Source(error) => fail(error.error.message),
+                    .Unavailable(error) => fail(error.message),
+                    .Interrupted(_) | .Report(_) | .Diagnostic(_) | .Uncaught(_) => fail(
+                        "native result preparation must complete"
+                    ),
+                }
+            }
+        },
+    }
+}
+
+test "Hosting: type dependencies reject native environment effects before invoking them" {
+    let allowed = r"""
+        import "tests/fixtures/host/lifecycle.hpp";
+        import(cpp) const fn extent() -> usize = ::carven::testing::fixtures::lifecycle::effect;
+        const value = extent();
+        fn main() { assert(value == 2); }
+        """;
+    let source = r"""
+        import "tests/fixtures/host/lifecycle.hpp";
+        import(cpp) const fn extent() -> usize = ::carven::testing::fixtures::lifecycle::effect;
+        fn main() { let values: [u8; extent()] = [0; 2]; }
+        """;
+    var before = lifecycle::effect_count() as i32;
+    var value_ready = false;
+    var unavailable = false;
+    try {
+        let value_project = prepare_sources(
+            [
+                {
+                    path: "main.cv",
+                    bytes: Vector<u8>::from_slice(allowed.bytes)
+                }
+            ],
+            "main.cv"
+        )?;
+        analyze(value_project.modules, value_project.entry, fixture_input(10000), .Tests)?;
+        check(lifecycle::effect_count() as i32 == before + 1);
+        value_ready = true;
+        before = lifecycle::effect_count() as i32;
+        let project = prepare_sources(
+            [
+                {
+                    path: "main.cv",
+                    bytes: Vector<u8>::from_slice(source.bytes)
+                }
+            ],
+            "main.cv"
+        )?;
+        analyze(project.modules, project.entry, fixture_input(10000), .Tests)?;
+    } catch {
+        ModuleError(error) => fail(error.message),
+        AnalysisFailure(failure) => {
+            for issue in failure.issues {
+                match issue {
+                    .Unavailable(issue) => {
+                        if !value_ready => fail(issue.message);
+                        unavailable = true;
+                    },
+                    .Source(error) => fail(error.error.message),
+                    .Interrupted(_) | .Report(_) | .Diagnostic(_) | .Uncaught(_) => fail(
+                        "the native call must be refused before its environment effect"
+                    ),
+                }
+            }
+        },
+    }
+    check(unavailable);
+    check(lifecycle::effect_count() as i32 == before);
+}
+
+test "Interop: static native shape checks complete nested enum codes before binding" {
+    let source = r"""
+        export struct NativeRecord { value: NativeCode }
+
+        enum Early: i16 { Code = initialize() }
+        export enum NativeCode: i16 { Answer = -34 }
+
+        private import(cpp) const fn missing() -> NativeRecord = ::fixture::missing;
+
+        const fn initialize() -> i16 {
+            missing();
+            return 1i16;
+        }
+
+        fn main() {}
+        """;
+    try {
+        let project = prepare_sources(
+            [
+                {
+                    path: "main.cv",
+                    bytes: Vector<u8>::from_slice(source.bytes)
+                }
+            ],
+            "main.cv"
+        )?;
+        analyze(project.modules, project.entry, standard_input(10000), .Tests)?;
+        fail("a native call requires a registered implementation");
+    } catch {
+        ModuleError(error) => fail(error.message),
+        AnalysisFailure(failure) => {
+            require(failure.issues.length() == 1);
+            match failure.issues[0] {
+                .Unavailable(issue) => check(
+                    str::from_utf8_unchecked(span_bytes(source.bytes, issue.span))
+                    == "missing()"
+                ),
+                _ => fail("native binding must report unavailability at the call"),
+            }
+        },
+    }
+}

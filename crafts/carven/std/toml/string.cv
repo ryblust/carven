@@ -1,6 +1,7 @@
 import .syntax using { error, spaces, newline }
+import std::ascii using hex_value;
 import std::simd.scan using { one_of, byte_range, set_union, find_from }
-import std::toml using TOMLError;
+import std::toml using TOMLParseError;
 
 private const basic_stops = set_union(byte_range(0, 0x1f), one_of([0x22, 0x5c, 0x7f]));
 private const literal_stops = set_union(byte_range(0, 0x1f), one_of([0x27, 0x7f]));
@@ -9,27 +10,23 @@ private const fn unicode_escape(
     bytes: [u8],
     &offset: usize,
     const count: usize
-) -> char throw TOMLError {
+) -> char throw TOMLParseError {
     var value: u32 = 0;
     for _ in 0..count {
         if offset == bytes.length() => throw error(.UnexpectedEnd, offset);
-        let digit: u32 = match bytes[offset] {
-            0x30..=0x39 => (bytes[offset] - 0x30) as u32,
-            0x41..=0x46 => (bytes[offset] - 0x41 + 10) as u32,
-            0x61..=0x66 => (bytes[offset] - 0x61 + 10) as u32,
-            _ => throw error(.InvalidUnicode, offset),
+        let digit: u32 = match hex_value(bytes[offset]) {
+            .Found(part) => part as u32,
+            .Missing => throw error(.InvalidUnicode, offset),
         };
         value = (value << 4) | digit;
         offset += 1;
     }
-    if value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) => throw error(
-        .InvalidUnicode,
-        offset - count
-    );
+    if value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) =>
+        throw error(.InvalidUnicode, offset - count);
     return char::from_u32_unchecked(value);
 }
 
-private const fn escape(bytes: [u8], &offset: usize) -> char throw TOMLError {
+private const fn escape(bytes: [u8], &offset: usize) -> char throw TOMLParseError {
     if offset == bytes.length() => throw error(.UnexpectedEnd, offset);
     let byte = bytes[offset];
     offset += 1;
@@ -47,7 +44,7 @@ private const fn escape(bytes: [u8], &offset: usize) -> char throw TOMLError {
     };
 }
 
-private const fn line_continuation(bytes: [u8], &offset: usize) -> bool throw TOMLError {
+private const fn line_continuation(bytes: [u8], &offset: usize) -> bool throw TOMLParseError {
     if offset == bytes.length() => return false;
     match bytes[offset] {
         0x20 | 0x09 | 0x0a | 0x0d => {},
@@ -71,7 +68,7 @@ private const fn read_contents(
     &offset: usize,
     const quote: u8,
     const multiline: bool
-) -> String throw TOMLError {
+) -> String throw TOMLParseError {
     var result = String {};
     while {
         let start = offset;
@@ -134,7 +131,7 @@ private const fn read_quoted(
     &offset: usize,
     const quote: u8,
     const multiline_allowed: bool
-) -> String throw TOMLError {
+) -> String throw TOMLParseError {
     offset += 1;
     const if multiline_allowed {
         if bytes.length() - offset >= 2 && bytes[offset] == quote && bytes[offset + 1] == quote {
@@ -152,7 +149,7 @@ const fn read_string(
     bytes: [u8],
     &offset: usize,
     const multiline_allowed: bool
-) -> String throw TOMLError {
+) -> String throw TOMLParseError {
     if bytes[offset] == 0x22 => return read_quoted(bytes, &offset, 0x22, multiline_allowed)?;
     return read_quoted(bytes, &offset, 0x27, multiline_allowed)?;
 }

@@ -1,0 +1,11 @@
+private const fn rotate_bits() -> u32 {
+    var result = 0u32;
+    for index in 0usize..1000 {
+        result = ((result << 1) | (result >> 31)) ^ (index as u32);
+    }
+    return result;
+}
+
+private const answer = rotate_bits();
+
+private fn main() => println(answer);

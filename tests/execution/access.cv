@@ -1,0 +1,580 @@
+import compilation.analysis using { analyze_project, source_project }
+import compilation.report using CompilationFailure;
+import evaluation.execution.model using ExecutionStage;
+import evaluation.execution.stack using { bind_local, clean_temporary_scope, machine }
+import evaluation.native.model using limited_input;
+import evaluation.value.freeze using load;
+import evaluation.value.storage using {
+    ChildIDs,
+    Memory,
+    address_alive,
+    bits,
+    element,
+    object_type,
+    storage_address,
+    store,
+    temporary_mark
+}
+import evaluation.value.transfer using assign;
+import semantic.program.model using AnalysisError;
+import tests.support.analysis using { expect_program_rejection, source_diagnostic }
+import tests.support.execution using { execute_test, interpret }
+
+test "Access: erased address text preserves established subobject relations" {
+    let source = r"""
+        struct Pair { first: f64, second: i32 }
+        struct Record { pair: Pair, count: i32 }
+        const fn nullness() -> String {
+            let value = 0;
+            return f"{addressof(value) as ptr<void>:p}/{nullptr as ptr<void>:p}";
+        }
+        const frozen = nullness();
+        fn main() {
+            let value = Record { Pair { 1, 2 }, 3 };
+            let root = addressof(value) as ptr<void>;
+            let first = addressof(value.pair.first) as ptr<void>;
+            let second = addressof(value.pair.second) as ptr<void>;
+            let last = addressof(value.count) as ptr<void>;
+            let shared = (Pair { 1, 4 }, 5);
+            let child = addressof(shared.0) as ptr<void>;
+            let member = addressof(shared.0.second) as ptr<void>;
+            println(frozen, root == first, root != second, child != member, f"{root}" == f"{first:p}",
+                f"{second:p}" == f"{root:p}.0.1", f"{last:p}" == f"{root:p}.1");
+        }
+        """;
+    let input = limited_input(1000000, .Empty);
+    try {
+        let output = interpret(source.bytes, [], input)?;
+        check(output.text(.Standard) == "const@nonnull/const@null true true true true true true\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+    for probe in [
+        r#"fn main() { let v = [1, 2]; println(f"{addressof(v[0]) as ptr<void>:p}"); }"#,
+        r#"fn main() { let v = (1, 2); println(f"{addressof(v.1) as ptr<void>:p}"); }"#,
+    ] {
+        try {
+            interpret(probe.bytes, [], input)?;
+            fail("address formatting needs a known relation to its owner");
+        } catch {
+            CompilationFailure(failure) => check(
+                source_diagnostic(
+                    failure
+                ).message == "pointer address representation is not known during execution"
+            ),
+        }
+    }
+}
+
+test "Access: source-produced frozen slices retain one canonical backing and remain independent" {
+    try {
+        let analysis = analyze_project(
+            source_project(
+                r"""
+            struct Views { left: [i32], right: [i32] }
+            const data: Vector<i32> = [7, 11, 13];
+            const shared: Views = Views { left: data.slice(0, 2), right: data.slice(1, 3) };
+            fn main() {}
+            """.bytes
+            )?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        check(analysis.output.is_empty());
+        let program = analysis.program.view();
+        let count = program.constants.roots().length();
+        var selected = count;
+        var owner = count;
+        for declaration in program.declarations {
+            if declaration.name == "shared" || declaration.name == "data" {
+                match declaration.kind {
+                    .Constant(id) => {
+                        if declaration.name == "shared" {
+                            selected = id.index;
+                        } else {
+                            owner = id.index;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        require(selected < count && owner < count);
+        var memory = Memory {};
+        let roots = load(program.constants, &memory);
+        let root = roots[selected];
+        let left = element(memory, root, 0);
+        let right = element(memory, root, 1);
+        let slot = element(memory, roots[owner], 1);
+        let value_type = object_type(memory, slot.index);
+        let replacement = store(
+            &memory,
+            {
+                value_type: value_type,
+                kind: .Integer(99)
+            }
+        );
+        assign(&memory, slot, replacement);
+        check(bits(memory, element(memory, left, 1)) == 99);
+        check(bits(memory, element(memory, right, 0)) == 99);
+        let independent = load(program.constants, &memory);
+        check(bits(memory, element(memory, element(memory, independent[selected], 0), 1)) == 11);
+    } catch {
+        CompilationFailure(_) => fail("source constant graph must retain shared backing"),
+    }
+}
+
+test "Access: local and Write stores preserve lexical backing through copied view values" {
+    let source = r"""
+        struct View { text: str }
+        const fn store(value: View, &slot: str) { slot = value.text; }
+        const fn observe(first: String, &second: String) -> str {
+            let view = first.as_str();
+            second.append("!");
+            return view;
+        }
+        const fn main() {
+            let owner: String = "external";
+            var other: String = "other";
+            var slot: str = "";
+            if true {
+                let descriptor = View { text: owner.as_str() };
+                store(descriptor, &slot);
+            }
+            println(slot);
+            println(observe(owner, &other));
+            println(other);
+
+            var selected: [i32] = [];
+            var values: Vector<i32> = [7, 8];
+            selected = values;
+            println(selected[0], selected[1]);
+            selected = [];
+            values.push(9);
+            println(values.length());
+            for value in [10, 11].slice() { println(value); }
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let expected = "external\nexternal\nother!\n7 8\n3\n10\n11\n";
+        check(execute_test(program, .Static, 10000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 10000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Access: Write effects preserve field separation through helpers and recursion" {
+    let source = r"""
+        class Printer {
+            data: String,
+            output: String,
+            const fn new() -> Printer => { data: "name", output: "" };
+            private const fn read(self) -> str => self.data.as_str();
+            private const fn write(&self, text: str) { self.output.append(text); }
+            const fn run(&self) {
+                let name = self.read();
+                self.write("head:");
+                self.write(name);
+                println(self.output);
+            }
+        }
+        struct Views { first: str, second: str }
+        struct Outer { inner: Views }
+        const fn wrap(value: Views) -> Outer => { inner: value };
+        const fn first(value: Outer) -> str => value.inner.first;
+        struct Buffers { source: String, output: String }
+        const fn append(&output: String, text: str) { output.append(text); }
+        const fn emit(&buffers: Buffers, text: str) { append(&buffers.output, text); }
+        const fn relay(depth: usize, &buffers: Buffers, text: str) -> void {
+            if depth == 0 { emit(&buffers, text); }
+            else { relay(depth - 1, &buffers, text); }
+        }
+        const fn observe(flag: bool) {
+            var rows: Vector<Buffers> = [{ source: "kept", output: "" }];
+            let view = rows[0].source.as_str();
+            if flag { rows[0].output.append("a"); }
+            else { rows[0].output.append("b"); }
+            rows[0].output.append("!");
+            println(view, rows[0].output);
+        }
+        struct Fault { text: str }
+        const fn raise(text: str) -> i32 throw Fault { throw Fault { text: text }; }
+        const fn main() {
+            var buffers = Buffers { source: "ok", output: "" };
+            relay(2, &buffers, buffers.source.as_str());
+            println(buffers.output);
+            observe(true);
+            var printer = Printer::new();
+            printer.run();
+            var left: String = "left";
+            var right: String = "right";
+            let selected = first(wrap({ first: left.as_str(), second: right.as_str() }));
+            right.append("!");
+            let caught = try { raise(right.as_str())? } catch { Fault(_) => 42, };
+            right.append("!");
+            println(selected, right, caught);
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let expected = "ok\nkept a!\nhead:name\nleft right!! 42\n";
+        check(execute_test(program, .Static, 10000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 10000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+
+    expect_program_rejection(
+        r"""
+        struct Views { first: str, second: str }
+        enum Fault { Value(Views) }
+        fn raise(value: Views) throw Fault {
+            throw .Value({ first: value.second, second: value.first });
+        }
+        fn recover(value: Views) -> Views =>
+            try {
+                raise(value)?;
+                value
+            } catch {
+                Fault(.Value(pair)) => pair,
+            };
+        fn main() {
+            var left: String = "left";
+            var right: String = "right";
+            let selected = recover({ first: left.as_str(), second: right.as_str() });
+            right.append("!");
+            println(selected.first);
+        }
+        """
+    );
+    expect_program_rejection(
+        r"""
+        class Printer {
+            data: String,
+            output: String,
+            fn new() -> Printer => { data: "name", output: "" };
+            private fn read(self) -> str => self.data.as_str();
+            private fn write(&self, text: str) { self.data.append(text); }
+            fn run(&self) {
+                let name = self.read();
+                self.write("head:");
+                self.write(name);
+                println(self.output);
+            }
+        }
+        fn main() { var printer = Printer::new(); printer.run(); }
+        """
+    );
+    expect_program_rejection(
+        r"""
+        struct Buffers { source: String, output: String }
+        fn grow(&text: String) { text.append("!"); }
+        fn change(&buffers: Buffers, text: str) {
+            grow(&buffers.source);
+            println(text);
+        }
+        fn main() {
+            var buffers = Buffers { source: "ok", output: "" };
+            change(&buffers, buffers.source.as_str());
+        }
+        """
+    );
+    expect_program_rejection(
+        r"""
+        struct Node { children: Vector<Node>, text: String }
+        fn change(&node: Node) -> void {
+            if node.children.is_empty() { node.text.append("!"); }
+            else { change(&node.children[0]); }
+        }
+        fn main() {
+            var root = Node {
+                children: [Node { children: [], text: "ok" }],
+                text: ""
+            };
+            let view = root.children[0].text.as_str();
+            change(&root);
+            println(view);
+        }
+        """
+    );
+}
+
+test "Access: Take transfers owners through returns projections and restored loop bindings" {
+    let source = r"""
+        struct View { text: str }
+        struct Pair { first: String, second: String }
+        class Output {
+            text: String,
+            const fn new(text: str) -> Output => { text: text };
+            const fn finish(&&self) -> String => (&&self).text;
+        }
+        const fn relay(&&value: String) -> String => value;
+        const fn copy_read(value: String) -> String => &&(value as String);
+        const fn drop_view(&&value: str) {}
+        const fn external(&&value: View) -> str => value.text;
+        const fn choose_external(&&unused: String, view: str) -> str => view;
+        const fn preserved_view(owner: String) -> str =>
+            choose_external(String::from_str("discarded"), owner.as_str());
+        const fn combine(first: i32, &&second: i32) -> i32 => first + second;
+        const fn identity(value: i32) -> i32 => value;
+        const fn main() {
+            var text: String = "first";
+            let moved = relay(&&text);
+            text = "second";
+            println(moved, text);
+            text = relay(&&text);
+            var index = 0;
+            while index < 3 {
+                text = relay(&&text);
+                index += 1;
+            }
+            println(text, index);
+            let copy = copy_read(text);
+            println(text, copy);
+
+            let pair = Pair { first: "chosen", second: "remaining" };
+            println((&&pair).first);
+            let output = Output::new("finished");
+            println((&&output).finish());
+
+            var backing: String = "view";
+            let view = backing.as_str();
+            drop_view(&&view);
+            backing.append(" released");
+            println(external({ text: backing.as_str() }));
+            println(preserved_view(backing));
+
+            let number = 4;
+            println(combine(identity(number), &&number));
+
+            let selected = 9;
+            if false { let skipped = &&selected; }
+            println(selected);
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let expected = "first second\nsecond 3\nsecond second\nchosen\nfinished\nview released\nview released\n8\n9\n";
+        check(execute_test(program, .Static, 10000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 10000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Access: prefix update actions share integer assignment and single place evaluation" {
+    let source = r"""
+        const fn index(&calls: usize) -> usize {
+            ++calls;
+            return 0;
+        }
+        const fn main() {
+            var calls = 0usize;
+            var values: [i8; 1] = [127];
+            ++values[index(&calls)];
+            println(values[0], calls);
+            --values[index(&calls)];
+            println(values[0], calls);
+            var minimum = -128i8;
+            --minimum;
+            var byte = 0u8;
+            --byte;
+            var direction = 0;
+            if true => ++direction;
+            if true => --direction;
+            let result = if true { ++direction; direction } else { -1 };
+            println(minimum, byte, direction, result);
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let expected = "-128 1\n127 2\n127 255 1 1\n";
+        check(execute_test(program, .Static, 10000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 10000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+    for invalid in [
+        "fn main() { let value = 1; ++value; }",
+        "fn read(value: i32) { --value; } fn main() {}",
+        "fn main() { var value = true; ++value; }",
+        "fn main() { var value = String {}; --value; }",
+    ] {
+        expect_program_rejection(invalid);
+    }
+}
+
+test "Access: pointer values preserve target access and select an address before later effects" {
+    let source = r"""
+        struct Point { first: i32, second: i32 }
+        struct Handle { target: ptr<&i32> }
+        const empty: ptr<i32> = nullptr;
+        const fn read(value: ptr<i32>) -> i32 {
+            if value == nullptr => return -1;
+            return *value;
+        }
+        const fn first_pointer(values: [i32; 2]) -> ptr<i32> => addressof(values[0]);
+        const fn positive(value: ptr<i32>) -> bool => value != nullptr && *value > 0;
+        const fn snapshot(value: i32, ignored: i32) -> i32 => value;
+        const fn discard(&&value: i32) -> i32 => 0;
+        const fn write_field(handle: Handle) {
+            if handle.target != nullptr { *handle.target += 1; }
+        }
+        const fn write_index(handles: [ptr<&i32>; 2]) {
+            if handles[0] != nullptr { *handles[0] += 1; }
+        }
+        const fn retarget(&slot: ptr<&i32>, target: ptr<&i32>) -> i32 {
+            slot = target;
+            return 5;
+        }
+        const fn is_empty(const value: ptr<i32>) -> bool => value == nullptr;
+        const fn main() {
+            println(empty == nullptr, read(empty));
+            var point = Point { first: 3, second: 4 };
+            let pointer = addressof(&point);
+            pointer->first += 2;
+            let readonly: ptr<Point> = if true { pointer } else { addressof(point) };
+            if readonly == (if true { pointer } else { pointer }) {
+                println(readonly->first, pointer->second);
+            }
+            point = Point { first: 8, second: 9 };
+            println(pointer->first);
+
+            var first = 1;
+            var second = 20;
+            var slot = addressof(&first);
+            *slot += retarget(&slot, addressof(&second));
+            if slot != nullptr { println(first, second, *slot); }
+
+            let erased = pointer as ptr<void>;
+            let field = addressof(point.first) as ptr<void>;
+            let restored = erased as ptr<Point>;
+            if restored != nullptr { println(erased == field, restored->second); }
+
+            let outer = addressof(slot);
+            let selected = *outer;
+            if selected != nullptr { *selected += 2; }
+            println(second);
+            write_field({ target: addressof(&second) });
+            let handles: [ptr<&i32>; 2] = [addressof(&second), nullptr];
+            write_index(handles);
+            println(second);
+            var values = [10, 11];
+            let element = addressof(&values[0]);
+            *element += 1;
+            println(values[0], values[1]);
+            println(is_empty(nullptr));
+            println(positive(first_pointer([4, 5])), read(first_pointer([4, 5])));
+            var copied = 5;
+            let captured = addressof(&copied);
+            println(snapshot(*captured, discard(&&copied)));
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let expected = "true -1\n5 4\n8\n6 20 20\ntrue 9\n22\n24\n11 11\ntrue\ntrue 4\n5\n";
+        check(execute_test(program, .Static, 20000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 20000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Access: execution rejects pointers whose original storage identity has ended" {
+    for source in [
+        "const fn main() { var pointer: ptr<i32> = nullptr; if true { let value = 7; pointer = addressof(value); } if pointer != nullptr { println(*pointer); } }",
+        "const fn main() { var value = 3; let pointer = addressof(value); let moved = &&value; value = 4; if pointer != nullptr { println(*pointer); } }",
+        "const fn local() -> ptr<i32> { let value = 5; return addressof(value); } const fn main() { let pointer = local(); if pointer != nullptr { println(*pointer); } }",
+        "const fn first(values: [i32; 2]) -> ptr<i32> =>\n    addressof(values[0]); const fn main() { let pointer = first([1, 2]); if pointer != nullptr { println(*pointer); } }",
+        "const fn consume(&&value: i32) -> i32 => value + 1; const fn main() { var value = 3; let pointer = addressof(&value); *pointer = consume(&&value); }",
+        "const fn discard(&&value: i32) -> i32 => 0; const fn set(&slot: i32, ignored: i32) { slot = 9; } const fn main() { var value = 3; let pointer = addressof(&value); set(&*pointer, discard(&&value)); }",
+        "struct Record { values: Vector<i32> } const fn discard(&&value: Record) -> i32 => 0; const fn read(value: Record, ignored: i32) -> usize => value.values.length(); const fn main() { var value = Record { values: [1] }; let pointer = addressof(&value); println(read(*pointer, discard(&&value))); }",
+        "const fn main() { var values: Vector<i32> = [7]; let pointer = addressof(values[0]); values.clear(); if pointer != nullptr { println(*pointer); } }",
+    ] {
+        try {
+            let checked = analyze_project(
+                source_project(source.bytes)?,
+                limited_input(1000000, .Empty),
+                .Tests
+            )?;
+            assert(checked.output.is_empty(), "this test helper expects no static output");
+            let program = (&&checked).program;
+            const for stage in [ExecutionStage::Static, .Interpreted] {
+                try {
+                    execute_test(program, stage, 10000)?;
+                    fail("dereference must reject an expired address");
+                } catch {
+                    AnalysisError(error) => check(
+                        error.error.message == "pointer target storage is no longer alive"
+                    ),
+                }
+            }
+        } catch {
+            CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        }
+    }
+}
+
+test "Access: a binding retains its new temporary owner through cleanup" {
+    var running = machine(limited_input(1000000, .Empty), .Interpreted);
+    let child = store(
+        &running.state.result.memory,
+        {
+            kind: .Integer(42),
+            ...
+        }
+    );
+    let address = storage_address(running.state.result.memory, child);
+    bind_local(&running, 0, address, false);
+    let mark = temporary_mark(running.state.result.memory);
+    let owner = store(
+        &running.state.result.memory,
+        {
+            kind: .Elements(ChildIDs::listed([child])),
+            ...
+        }
+    );
+    let root = storage_address(running.state.result.memory, owner);
+    clean_temporary_scope(&running, mark, .Missing);
+    check(
+        address_alive(running.state.result.memory, root)
+        && bits(running.state.result.memory, element(running.state.result.memory, owner, 0)) == 42
+    );
+}

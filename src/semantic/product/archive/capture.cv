@@ -1,0 +1,482 @@
+import .layouts using capture_layouts;
+import .model using { DefinitionArchive, DefinitionWork, LayoutDemand, RootAttachment }
+import .pack using archive_product;
+import .partitions using { ArchivedCandidates, base_pack, retain_partitions }
+import .preparation using { PreparationBodies, capture_preparation }
+import project.model using ParsedModule;
+import project.publication using ModuleNames;
+import semantic.callable.contracts using definition_source;
+import semantic.callable.product using { SourceContracts, SourceProduct }
+import semantic.product.codec.atoms using { write_callable_id, write_callables, write_static_roots }
+import semantic.product.codec.binary using { ProductError, Writer }
+import semantic.product.codec.contracts using write_callable_contract;
+import semantic.product.codec.frames using { finish_frame, write_frame }
+import semantic.product.fingerprint.types using write_callable;
+import semantic.product.proof.binding using { BoundObservations, ProofScope, expected_input }
+import semantic.product.proof.evidence using { EvidenceSnapshot, StructuralEvidence }
+import semantic.product.proof.qualification using { current_scope, declared, interface_scope }
+import semantic.product.reference.capture using {
+    ReferenceRecords,
+    append_input_producer,
+    append_producer,
+    collect_references,
+    reference_records,
+    rollback_observation_slots,
+    write_bound_input_frames,
+    write_input_frames,
+    write_local_references,
+    write_references
+}
+import semantic.product.reference.context using { Encoder, ReferenceTable }
+import semantic.product.reference.identity using { definition_key, source_digest }
+import semantic.program.catalog using { CatalogView, declared_callable, signature_fact }
+import semantic.program.inputs using { InputEvidence, Inputs, fixed_input, same_evidence }
+import semantic.program.model using { CallableContract, CallableID, CheckedBody, StaticValues }
+import semantic.type.forms using { FailureRef, TypeRef }
+import std::collections using { ByteDigest, HashMap, Lookup }
+
+private const fn inputs_current(inputs: Inputs, evidence: EvidenceSnapshot) -> bool {
+    if !inputs.complete() => return false;
+    for input in inputs.view() {
+        // Construction observed these fixed facts in this session; imported
+        // interfaces validated them before delivery. Serialization is not a
+        // second cross-session admission. Unsettled observations still match.
+        if fixed_input(input) => continue;
+        if !same_evidence(input.expected, evidence.fingerprint(input.read.subject)) => return false;
+    }
+    return true;
+}
+
+private const fn producers(&output: Vector<CallableID>, inputs: Inputs) {
+    for input in inputs.view() {
+        append_input_producer(&output, input.read.subject);
+    }
+}
+
+// This packet owns encoded bytes only while the archive assigns graph slots.
+// Callable IDs never escape into the serialized reference domain.
+private struct CapturedInterface {
+    callable: CallableID,
+    original: CallableID,
+    module: usize,
+    scope: ProofScope,
+    producers: Vector<CallableID>,
+    runtime_callees: Vector<CallableID>,
+    declaration: bool,
+    payload: Vector<u8>,
+}
+
+private const fn interface_key(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    callable: CallableID
+) -> String {
+    if declared(catalog, callable) =>
+        return definition_key(catalog.declarations, catalog.callables[callable.index].definition);
+    var identity = Writer::new();
+    write_callable(&identity, catalog, modules, callable);
+    var digest = ByteDigest::new();
+    digest.update(identity.view());
+    let (first, second) = digest.value();
+    return f"@{first:016x}{second:016x}";
+}
+
+// Local edges use archive slots. The same key resolves a target if its source
+// partition has moved to another pack since this record was published.
+private const fn write_edges(
+    &output: Writer,
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    edges: [CallableID],
+    slots: [usize],
+    retained: [bool]
+) -> bool {
+    var local: Vector<usize> = [];
+    var external: Vector<String> = [];
+    var complete = true;
+    for callable in edges {
+        let slot = slots[callable.index];
+        if slot != ~0usize {
+            local.push(slot);
+            continue;
+        }
+        let definition = catalog.callables[callable.index].definition;
+        match catalog.declarations[definition.index].origin {
+            .Source(origin) if origin.source < retained.length() && retained[origin.source] =>
+                external.push(interface_key(modules, catalog, callable)),
+            _ => { complete = false; },
+        }
+    }
+    output.count(local.length());
+    for slot in local {
+        output.count(slot);
+    }
+    output.count(external.length());
+    for key in external {
+        output.text(key);
+    }
+    return complete;
+}
+
+// One archive capture owns both reference tables and the evidence snapshot.
+// A failed candidate rolls back the shared tables before the next candidate.
+private class Capture {
+    encoder: Encoder,
+    records: ReferenceRecords,
+    evidence: EvidenceSnapshot,
+    catalog: CatalogView,
+    roots: [RootAttachment],
+    values: StaticValues,
+    partitioned: bool,
+    frames: Vector<CapturedInterface>,
+
+    const fn new(
+        modules: [ParsedModule],
+        catalog: CatalogView,
+        roots: [RootAttachment],
+        values: StaticValues,
+        bound_count: usize,
+        base_length: usize,
+        &facts: StructuralEvidence,
+        partitioned: bool
+    ) -> Capture => {
+        encoder: {
+            output: Writer::archive(),
+            references: ReferenceTable::new(),
+            modules: modules,
+            declarations: catalog.declarations,
+            ...
+        },
+        records: reference_records(bound_count, base_length),
+        evidence: EvidenceSnapshot::sharing(modules, catalog, values, &facts),
+        catalog: catalog,
+        roots: roots,
+        values: values,
+        partitioned: partitioned,
+        ...
+    };
+
+    private const fn capture_frame(
+        &self,
+        callable: CallableID,
+        product: SourceProduct,
+        contract: CallableContract<TypeRef, FailureRef>,
+        observations: BoundObservations,
+        restored: ptr<CheckedBody<TypeRef, Vector<FailureRef>>>
+    ) -> CapturedInterface throw ProductError {
+        if product.state != .Complete || contract.state != .Closed =>
+            throw ProductError { message: "the source definition has not completed publication", };
+        let catalog = self.catalog;
+        let definition = catalog.callables[callable.index].definition;
+        let origin = definition_source(catalog.declarations, definition);
+        self.encoder.source = origin.source;
+        self.encoder.origin = origin.span;
+        self.encoder.references.truncate(5, 0);
+        self.encoder.references.truncate(6, 0);
+        self.records.groups[5].clear();
+        self.records.groups[6].clear();
+
+        write_callable_id(&self.encoder, callable);
+        let identity_payload = finish_frame(&self.encoder);
+        write_callable_contract(&self.encoder, contract);
+        self.encoder.output.boolean(product.demands.preparation);
+        write_static_roots(&self.encoder, product.demands.constant_reads);
+        write_callables(&self.encoder, product.summary.callees);
+        let interface_payload = finish_frame(&self.encoder);
+        let preparation_payload = capture_preparation(
+            &self.encoder,
+            catalog,
+            self.values,
+            callable,
+            product,
+            observations,
+            restored
+        );
+
+        var dependencies: Vector<CallableID> = [];
+        let original = declared_callable(catalog, definition);
+        let head = if original.index == callable.index {
+            signature_fact(catalog.signature_facts, callable)
+        } else { InputEvidence::Missing };
+        if original.index != callable.index => append_producer(&dependencies, original);
+        var scope = ProofScope::Observations;
+        let inputs = match product.interface_proof {
+            .Source => {
+                if !inputs_current(product.inputs, self.evidence) => throw ProductError {
+                    message: "definition input evidence is incomplete or changed",
+                };
+                producers(&dependencies, product.inputs);
+                if self.partitioned => scope = interface_scope(
+                    self.encoder.modules,
+                    catalog,
+                    callable,
+                    product,
+                    contract
+                );
+                write_input_frames(
+                    &self.encoder,
+                    &self.records.observations,
+                    product.inputs,
+                    .Found(callable),
+                    head
+                )
+            },
+            .Imported(proof) => {
+                for use in proof.inputs.changing {
+                    let input = expected_input(proof.inputs, observations, use, .Found(callable));
+                    if !same_evidence(
+                        input.expected,
+                        self.evidence.fingerprint(input.read.subject)
+                    ) =>
+                        throw ProductError {
+                            message: "definition input evidence is incomplete or changed",
+                        };
+                }
+                if self.partitioned && !product.demands.preparation =>
+                    scope = current_scope(catalog, callable, proof, observations);
+                write_bound_input_frames(
+                    &self.encoder,
+                    &self.records,
+                    proof.inputs,
+                    observations,
+                    &dependencies,
+                    callable,
+                    head
+                )
+            },
+            .Deferred(_) => throw ProductError {
+                message: "a deferred proof must bind before publication"
+            },
+        };
+        collect_references(&self.encoder, catalog, self.roots, &self.records)?;
+        for root in self.encoder.references.values(5) {
+            for attachment in self.roots {
+                if attachment.id.index == root && attachment.request.inputs.complete() {
+                    if !inputs_current(attachment.request.inputs, self.evidence) =>
+                        throw ProductError {
+                            message: "a static recipe changed after its source proof",
+                        };
+                    producers(&dependencies, attachment.request.inputs);
+                }
+            }
+        }
+
+        var references = Writer::archive();
+        write_local_references(&references, self.records);
+        var identity_output = Writer::archive();
+        write_frame(&identity_output, identity_payload);
+        var interface_output = Writer::archive();
+        write_frame(&interface_output, interface_payload);
+        let digest = source_digest(self.encoder.modules, catalog, callable);
+        var frame = Writer::archive();
+        frame.integer(digest.0);
+        frame.integer(digest.1);
+        frame.count(origin.span.start as usize);
+        frame.count(origin.span.end as usize);
+        frame.count(references.position());
+        frame.append(references.view());
+        frame.count(inputs.length());
+        frame.append(inputs);
+        frame.count(identity_output.position());
+        frame.append(identity_output.view());
+        frame.count(interface_output.position());
+        frame.append(interface_output.view());
+        frame.count(preparation_payload.length());
+        frame.append(preparation_payload);
+        return {
+            callable: callable,
+            original: original,
+            module: origin.source,
+            scope: scope,
+            producers: &&dependencies,
+            runtime_callees: product.summary.callees,
+            declaration: original.index == callable.index,
+            payload: frame.finish(),
+        };
+    }
+
+    const fn append(
+        &self,
+        callable: CallableID,
+        contracts: SourceContracts,
+        contract: CallableContract<TypeRef, FailureRef>,
+        restored: ptr<CheckedBody<TypeRef, Vector<FailureRef>>>,
+        &work: DefinitionWork
+    ) {
+        let counts: [usize; 5] = [
+            self.encoder.references.length(0),
+            self.encoder.references.length(1),
+            self.encoder.references.length(2),
+            self.encoder.references.length(3),
+            self.encoder.references.length(4),
+        ];
+        let observation_count = self.records.observations.length();
+        let observation_checkpoint = self.records.mapped.length();
+        try {
+            self.frames.push(
+                self.capture_frame(
+                    callable,
+                    contracts.products[callable.index],
+                    contract,
+                    contracts.observations,
+                    restored
+                )?
+            );
+        } catch {
+            ProductError(error) => {
+                rollback_observation_slots(&self.records, observation_checkpoint);
+                self.records.observations.truncate(observation_count);
+                for group in 0usize..5 {
+                    self.encoder.references.truncate(group, counts[group]);
+                    self.records.groups[group].truncate(counts[group]);
+                }
+                self.encoder.output.clear();
+                self.encoder.uses.clear();
+                let owner = definition_key(
+                    self.catalog.declarations,
+                    self.catalog.callables[callable.index].definition
+                );
+                work.rejected.push(f"{owner}: {error.message}");
+            },
+        }
+    }
+
+    const fn finish(
+        &self,
+        demands: [LayoutDemand],
+        retained: [bool],
+        &work: DefinitionWork
+    ) -> DefinitionArchive throw ProductError {
+        let catalog = self.catalog;
+        let modules = self.encoder.modules;
+        // An application inherits the source's forall proof, not a duplicate copy
+        // of its observations. Both owners must survive this publication together.
+        var declarations: Vector<bool> = [];
+        for _ in catalog.callables {
+            declarations.push(false);
+        }
+        for frame in self.frames {
+            if frame.declaration => declarations[frame.callable.index] = true;
+        }
+        var position = self.frames.length();
+        while position != 0 {
+            position -= 1;
+            if self.frames[position].declaration
+                || declarations[self.frames[position].original.index] =>
+                continue;
+            let owner = definition_key(
+                catalog.declarations,
+                catalog.callables[self.frames[position].callable.index].definition
+            );
+            work.rejected.push(f"{owner}: application source proof was not published");
+            self.frames.remove(position);
+        }
+        var slots: Vector<usize> = [];
+        for _ in catalog.callables {
+            slots.push(~0usize);
+        }
+        for index in 0..self.frames.length() {
+            slots[self.frames[index].callable.index] = index;
+        }
+        var references = Writer::archive();
+        write_references(&references, self.records);
+        var output = Writer::archive();
+        output.count(references.position());
+        output.append(references.view());
+        var observations = Writer::archive();
+        self.records.observations.write(&observations);
+        output.count(observations.position());
+        output.append(observations.view());
+
+        output.count(self.frames.length());
+        var owners: Vector<bool> = [];
+        for _ in modules {
+            owners.push(false);
+        }
+        for frame in self.frames {
+            owners[frame.module] = true;
+            let definition = catalog.callables[frame.callable.index].definition;
+            let application = if frame.declaration { String {} } else { interface_key(
+                    modules,
+                    catalog,
+                    frame.callable
+                ) };
+            output.text(definition_key(catalog.declarations, definition));
+            output.text(application);
+            output.boolean(true);
+            let complete = write_edges(&output, modules, catalog, frame.producers, slots, retained);
+            write_edges(&output, modules, catalog, frame.runtime_callees, slots, retained);
+            output.byte(if complete { frame.scope as u8 } else { 0u8 });
+            output.text(modules[frame.module].name);
+            output.append(frame.payload);
+        }
+
+        let layouts = capture_layouts(modules, catalog, demands, retained, &work)?;
+        var archive = archive_product(output.view(), layouts);
+        for source in 0..owners.length() {
+            if owners[source] => archive.owners.push(modules[source].name);
+        }
+        work.encoded_interfaces = self.frames.length();
+        return archive;
+    }
+}
+
+const fn capture_definitions(
+    names: ModuleNames,
+    retained_index: ptr<HashMap<String, usize>>,
+    catalog: CatalogView,
+    contracts: SourceContracts,
+    roots: [RootAttachment],
+    values: StaticValues,
+    preparations: Lookup<PreparationBodies>,
+    demands: [LayoutDemand],
+    partitioned: bool,
+    retained: [bool],
+    archived: ArchivedCandidates,
+    &facts: StructuralEvidence,
+    &work: DefinitionWork
+) -> DefinitionArchive throw ProductError {
+    let modules = names.modules();
+    let partitions = retain_partitions(archived, names, retained, retained_index)?;
+    // Retention preserves the base reference and observation tables verbatim.
+    // They were decoded first, so their slots are exactly the identity prefix.
+    let base_length = if partitions.is_empty() { 0usize } else {
+        archived.observations.slots(base_pack(archived.prior)).length()
+    };
+    var capture = Capture::new(
+        modules,
+        catalog,
+        roots,
+        values,
+        contracts.observations.length(),
+        base_length,
+        &facts,
+        partitioned
+    );
+    for index in 0..catalog.callables.length() {
+        if index >= contracts.products.length() => continue;
+        match catalog.declarations[catalog.callables[index].definition.index].origin {
+            .Source(origin) => {
+                if partitioned && retained[origin.source] => continue;
+            },
+            .Provided => continue,
+        }
+        match catalog.callables[index].product {
+            .Ready(contract) if contract.state == .Closed => {
+                let callable = CallableID { index: index };
+                let restored = match preparations {
+                    .Found(bodies) => bodies.body(callable),
+                    .Missing => nullptr,
+                };
+                capture.append(callable, contracts, contract, restored, &work);
+            },
+            _ => {},
+        }
+    }
+    var archive = capture.finish(demands, retained, &work)?;
+    for pack in partitions {
+        work.retained_partitions += pack.owners.length();
+    }
+    archive.retained = &&partitions;
+    return archive;
+}

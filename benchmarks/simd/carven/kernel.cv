@@ -1,0 +1,18 @@
+import std::simd using f32x8;
+import std::simd.floats using load_floats;
+import std::simd.scan using { byte_range, count_where }
+
+private const digits = byte_range(48, 57);
+
+fn count_digits(bytes: [u8]) -> u64 => count_where(bytes, digits) as u64;
+
+fn count_above(values: [f32], threshold: f32) -> usize {
+    var remaining = values;
+    var count = 0usize;
+    while remaining.length() >= 8 {
+        count += (f32x8::load(remaining, 0) > threshold).count();
+        remaining = remaining.slice(8, remaining.length());
+    }
+    let tail = load_floats(remaining, 0);
+    return count + ((tail.value > threshold) & tail.active).count();
+}

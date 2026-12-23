@@ -1,0 +1,43 @@
+import backend.lowering.collection using CollectionPlan;
+import backend.lowering.delivery using { BindingUses, BodyExit }
+import backend.lowering.prepare using PreparationView;
+import semantic.program.model using {
+    CheckedBinding,
+    CheckedControl,
+    CheckedExpression,
+    CheckedPattern,
+    CheckedRegion,
+    ValueID,
+}
+import semantic.type.canonical using TypeID;
+
+// The statement and value emitters borrow the same body and enclosing return contract.
+struct BodyView {
+    call_scope: str,
+    binding_names: [String],
+    uses: BindingUses,
+    bindings: [CheckedBinding<TypeID>],
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    patterns: [CheckedPattern<TypeID>],
+    controls: [CheckedControl<TypeID, Vector<TypeID>>],
+    regions: [CheckedRegion],
+    preparation: PreparationView,
+    collection: CollectionPlan,
+    result: TypeID,
+    failures: [TypeID],
+    asynchronous: bool,
+    native_sites: bool,
+    source: usize,
+    exit: BodyExit,
+}
+
+const fn has_transport(context: BodyView) -> bool =>
+    context.asynchronous
+    || !context.failures.is_empty()
+    || match context.exit {
+        .Function(stops) => stops,
+        .Test => false
+    };
+
+const fn needs_statements(context: BodyView, id: ValueID) -> bool =>
+    context.preparation.requirements[id.index].statements == .Statements;

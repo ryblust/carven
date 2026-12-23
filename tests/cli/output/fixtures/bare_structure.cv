@@ -1,3 +1,0 @@
-struct PublicItem {
-    value: i32,
-}

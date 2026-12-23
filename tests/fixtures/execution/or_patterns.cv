@@ -1,0 +1,69 @@
+enum Choice {
+    First(i32, i32),
+    Second(i32, i32),
+    Empty,
+}
+
+enum Text {
+    First(String),
+    Second(String),
+    Empty,
+}
+
+struct Fault {
+    pair: (i32, i32)
+}
+
+const fn select(value: Choice) -> i32 =>
+    match value {
+        .First(first, second) | .Second(second, first) => first * 10 + second,
+        .Empty => 0,
+    };
+
+const fn view(value: Text) -> str =>
+    match value {
+        .First(text) | .Second(text) => text.as_str(),
+        .Empty => "",
+    };
+
+const fn reject(&calls: i32) -> bool {
+    calls += 1;
+    return false;
+}
+
+private const fn main() {
+    println(select(.First(4, 2)));
+    println(select(.Second(4, 2)));
+    println(select(.Empty));
+    println(
+        match (0, 7) {
+            (selected, 0) | (0, selected) => selected,
+            _ => -1,
+        }
+    );
+    let values: [i32; 2] = [1, 8];
+    println(
+        match values {
+            [0 | 1, value] => value,
+            _ => -1,
+        }
+    );
+
+    var calls = 0;
+    let selected = match (0, 0) {
+        (value, 0) | (0, value) if reject(&calls) => value,
+        _ => 99,
+    };
+    println(selected, calls);
+
+    let first = Text::First(String::from_str("first backing"));
+    let second = Text::Second(String::from_str("second backing"));
+    println(view(first));
+    println(view(second));
+    try {
+        throw Fault { pair: (0, 7) };
+    } catch {
+        Fault(Fault { pair: (value, 0) | (0, value) }) => println(value),
+        Fault(_) => println(-1),
+    }
+}

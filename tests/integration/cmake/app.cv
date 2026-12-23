@@ -1,0 +1,5 @@
+import std::fs using join;
+
+fn main() {
+    println(join("folder", "file"));
+}

@@ -1,0 +1,748 @@
+import compilation.analysis using analyze_project;
+import compilation.report using CompilationFailure;
+import evaluation.execution.entry using {
+    FunctionActivation,
+    admit_host_arguments,
+    advance_host_function,
+    finish_host_function,
+    prepare_host_function,
+    program_view,
+}
+import evaluation.execution.model using { Evaluation, ExecutionRequest, Transfer }
+import evaluation.execution.wait using { cancel_native, wait_native }
+import evaluation.native.model using { ExecutionInput, NativeHost, execution_input }
+import evaluation.native.pending using NativeProgress;
+import evaluation.native.request using native_access;
+import evaluation.native.value using {
+    describe_provider_failure,
+    describe_provider_result,
+    leaf_shape,
+    provider_opaque_name,
+    provider_result_shape,
+}
+import evaluation.value.codec using { admitted, export_value, import_value }
+import evaluation.value.storage using { Memory, ObjectID, object_type }
+import evaluation.value.tape using { Atom, ValueBudget, ValueError, ValueView }
+import output.capture using CapturedOutput;
+import output.diagnostic using plain_text;
+import project.discovery using { Discovery, provided_source }
+import project.model using { Compilation, ModuleError, project_error }
+import project.path using module_name;
+import project.prepare using parse_module;
+import semantic.callable.contracts using { call_parameter, function_contract }
+import semantic.callable.hosting using hosting_signature;
+import semantic.callable.provider using provider_contract;
+import semantic.program.model using {
+    AnalysisFailure,
+    AnalysisPurpose,
+    CheckedProgramView,
+    DeclID,
+    FunctionID,
+    ReportMessage,
+    entry_policy
+}
+import semantic.program.product using CheckedProgram;
+import semantic.type.canonical using TypeID;
+import source.text using { SourceInfo, SourceSnapshot, Span, position_in, source_byte_limit }
+import std::collections using HashMap;
+import "binding.hpp" using carven::evaluation::native;
+import "resolver.hpp";
+import "slot.hpp";
+
+private struct Fault {
+    category: u8,
+    message: String,
+    file: String,
+    line: u32,
+    column: u32,
+}
+
+private enum Invocation {
+    Returned(Vector<Atom>),
+    Raised(Vector<Atom>),
+    Cancelled,
+}
+
+private struct SourceInput {
+    module: String,
+    origin: String,
+    text: String,
+}
+
+private struct Batch {
+    sources: Vector<SourceInput>,
+    resolver: usize,
+}
+
+private struct Loaded {
+    program: CheckedProgram,
+    module: String,
+}
+
+private const fn host_input(catalog: native::Catalog) -> ExecutionInput {
+    if catalog.empty() as bool => return execution_input(1000000, .Empty);
+    return execution_input(1000000, .Linked(catalog));
+}
+
+private import(cpp) const fn publish(handle: usize, &&value: Loaded) -> void =
+::carven::hosting::detail::publish;
+
+private import(cpp) const fn borrow(handle: usize) -> ptr<Loaded> =
+::carven::hosting::detail::borrow;
+
+private import(cpp) const fn write(handle: usize, error: bool, text: String) -> void =
+::carven::hosting::detail::output;
+
+private struct ResolvedSource {
+    present: bool,
+    source: SourceInput,
+}
+
+private import(cpp) const fn resolve_source(handle: usize, name: String) -> ResolvedSource =
+::carven::hosting::detail::resolve;
+
+private import(cpp) const fn publish_call(handle: usize, &&activation: FunctionActivation) -> void =
+::carven::hosting::detail::publish_call;
+
+private import(cpp) const fn has_call(handle: usize) -> bool =
+::carven::hosting::detail::has_call;
+
+private import(cpp) const fn take_call(handle: usize) -> FunctionActivation =
+::carven::hosting::detail::take_call;
+
+private const fn emit(handle: usize, captured: CapturedOutput) {
+    for chunk in captured.chunks() {
+        write(handle, chunk.stream == .Error, chunk.bytes);
+    }
+}
+
+// The C++ API reports one-based positions with u32 fields.
+private const fn host_position(value: usize) -> u32 =>
+    if value > source_byte_limit { source_byte_limit as u32 } else { value as u32 };
+
+private const fn module_fault(category: u8, error: ModuleError) -> Fault {
+    var fault = Fault {
+        category: category,
+        message: error.message,
+        file: error.path,
+        ...
+    };
+    match error.location {
+        .Source(_, position) => {
+            fault.line = host_position(position.line);
+            fault.column = host_position(position.column);
+        },
+        .Path => {},
+    }
+    return fault;
+}
+
+private const fn source_fault(source: SourceInfo, span: Span, message: str) -> Fault {
+    let position = position_in(source, span.start as usize);
+    return {
+        category: 5u8,
+        message: message,
+        file: source.path,
+        line: host_position(position.line),
+        column: host_position(position.column),
+    };
+}
+
+private const fn report_detail(report: ReportMessage, condition: str, block_note: str) -> String {
+    let message = match report {
+        .Present(text) => text,
+        .Absent => condition,
+    };
+    return if block_note.is_empty() { message } else { f"{message}\n{block_note}" };
+}
+
+private const fn compilation_fault(failure: CompilationFailure) -> Fault {
+    for issue in failure.issues {
+        match issue {
+            .Source(error) | .Unavailable(error, _) | .Interrupted(error, _) => return module_fault(
+                1u8,
+                error
+            ),
+            .Diagnostic(message) => return {
+                category: 5u8,
+                message: plain_text(message),
+                ...
+            },
+            .Report(report) => return {
+                category: 1u8,
+                message: report_detail(report.message, report.condition, report.block_note),
+                file: report.site.path,
+                line: host_position(report.site.position.line),
+                column: host_position(report.site.position.column),
+            },
+        }
+    }
+    return {
+        category: 1u8,
+        message: "source analysis failed",
+        ...
+    };
+}
+
+private const fn execution_fault(view: CheckedProgramView, failure: AnalysisFailure) -> Fault {
+    for issue in failure.issues {
+        match issue {
+            .Source(error) => return source_fault(
+                view.sources[error.module],
+                error.error.span,
+                error.error.message
+            ),
+            .Unavailable(error) => return source_fault(
+                view.sources[error.source],
+                error.span,
+                error.message
+            ),
+            .Interrupted(error) => return source_fault(
+                view.sources[error.source],
+                error.span,
+                "execution limit exhausted"
+            ),
+            .Uncaught(entry) => return source_fault(
+                view.sources[entry.source],
+                entry.span,
+                f"failure '{entry.name}': {entry.payload}"
+            ),
+            .Diagnostic(message) => return {
+                category: 5u8,
+                message: plain_text(message),
+                ...
+            },
+            .Report(report) => return source_fault(
+                view.sources[report.source],
+                report.span,
+                report_detail(report.message, report.condition, report.block_note)
+            ),
+        }
+    }
+    return {
+        category: 5u8,
+        message: "source execution failed",
+        ...
+    };
+}
+
+private const fn checked_name(name: str) throw Fault {
+    var path: String = "src/";
+    for byte in name.bytes {
+        path.push(if byte == 0x2e { '/' } else { char::from_u32_unchecked(byte as u32) });
+    }
+    path.append(".cv");
+    try {
+        if module_name(path)? != name => throw Fault {
+            message: "invalid source module path",
+            ...
+        };
+    } catch {
+        ModuleError(error) => throw module_fault(0u8, error),
+    }
+}
+
+private export(cpp) const fn validate_module(name: String) throw Fault => checked_name(name)?;
+
+private const fn snapshot(source: SourceInput) -> SourceSnapshot => {
+    path: source.origin,
+    bytes: Vector<u8>::from_slice(source.text.bytes),
+};
+
+private const purpose = AnalysisPurpose::Hosted;
+
+private const fn prepare_batch(
+    entry: String,
+    batch: Batch
+) -> Compilation throw Fault + ModuleError {
+    checked_name(entry)?;
+    var available = HashMap<String, usize>::new();
+    for index in 0..batch.sources.length() {
+        let name = batch.sources[index].module;
+        checked_name(name)?;
+        let row = index;
+        if !available.insert(&&name, &&row) => throw Fault {
+            message: f"duplicate source module '{batch.sources[index].module}'",
+            ...
+        };
+    }
+    if !available.contains(entry) => throw Fault {
+        message: "entry module is not in the source batch",
+        ...
+    };
+
+    var discovery = Discovery::with_entries(entry, entry_policy(purpose));
+    for source in batch.sources {
+        discovery.include_root(source.module);
+    }
+    while {
+        match discovery.next()? {
+            .Complete => return discovery.finish(),
+            .Load(request) => {
+                let source = if !request.source_required {
+                    provided_source(request.name)
+                } else {
+                    let existing = available.find(request.name);
+                    if existing != nullptr {
+                        snapshot(batch.sources[*existing])
+                    } else {
+                        let result = resolve_source(batch.resolver, request.name);
+                        if !result.present => throw discovery.attach(
+                            request,
+                            project_error(
+                                request.name,
+                                f"cannot find source for module '{request.name}'"
+                            )
+                        );
+                        if result.source.module != request.name => throw Fault {
+                            message: f"resolver returned module '{result.source.module}' for '{request.name}'",
+                            ...
+                        };
+                        snapshot(result.source)
+                    }
+                };
+                let parsed = parse_module(request.name, &&source)?;
+                discovery.supply(&&parsed);
+            },
+        }
+    }
+}
+
+private const fn admit_providers(view: CheckedProgramView, catalog: native::Catalog) throw Fault {
+    if catalog.empty() as bool => return;
+    let runtime = program_view(view);
+    for index in 0..view.functions.length() {
+        var definition = DeclID {};
+        match view.functions[index].body {
+            .Native(native) => {
+                match native.link {
+                    .Provider(owner) => { definition = owner; },
+                    .Symbol => continue,
+                }
+            },
+            _ => continue,
+        }
+        let declaration = view.declarations[definition.index];
+        match declaration.scope {
+            .Module => {},
+            _ => continue,
+        }
+        var parameters = native::provider_parameters();
+        var result = native::result_types();
+        var failure = native::result_types();
+        let (name, signature, kind, width, signed, asynchronous) = match provider_contract(
+            view,
+            { index: index }
+        ) {
+            .Found(provider) => {
+                let contract = function_contract(view.callables, view.functions[index]);
+                for parameter in contract.parameters {
+                    let access = native_access(parameter.access);
+                    let carrier = provider_opaque_name(runtime, parameter.value_type);
+                    if !carrier.is_empty() {
+                        (&parameters).add_native(carrier.as_str(), access);
+                    } else {
+                        let (kind, width, signed) = leaf_shape(view.types, parameter.value_type);
+                        (&parameters).add(kind, width, signed, access);
+                    }
+                }
+                if !contract.failures.is_empty() {
+                    try {
+                        describe_provider_failure(
+                            runtime,
+                            contract.failures[0],
+                            provider.source,
+                            Span {},
+                            &failure
+                        )?;
+                    } catch {
+                        Transfer(_) | ExecutionRequest(_) => throw Fault {
+                            category: 3u8,
+                            message: f"unsupported native failure layout: {provider.name}",
+                            ...
+                        },
+                    }
+                }
+                let (kind, width, signed) = provider_result_shape(runtime, contract.result);
+                try {
+                    describe_provider_result(
+                        runtime,
+                        contract.result,
+                        provider.source,
+                        Span {},
+                        &result
+                    )?;
+                } catch {
+                    Transfer(_) | ExecutionRequest(_) => throw Fault {
+                        category: 3u8,
+                        message: f"unsupported native result layout: {provider.name}",
+                        ...
+                    },
+                }
+                (provider.name, provider.signature, kind, width, signed, contract.asynchronous)
+            },
+            .Missing => (
+                f"{declaration.module}.{declaration.name}",
+                String {},
+                8u8,
+                0usize,
+                false,
+                false
+            ),
+        };
+        let accepted = catalog.accepts_provider(
+            name.as_str(),
+            signature.as_str(),
+            parameters,
+            kind,
+            width,
+            signed,
+            result,
+            failure,
+            asynchronous
+        ) as bool;
+        if !accepted => throw Fault {
+            category: 3u8,
+            message: f"host binding does not match the native declaration: {name}",
+            ...
+        };
+    }
+}
+
+private export(cpp) const fn validate_providers(slot: usize, catalog: native::Catalog) throw Fault {
+    if catalog.empty() as bool => return;
+    let loaded = borrow(slot);
+    if loaded == nullptr => throw Fault {
+        category: 2u8,
+        message: "program handle is unavailable",
+        ...
+    };
+    admit_providers(loaded->program.view(), catalog)?;
+}
+
+private export(cpp) const fn load(
+    slot: usize,
+    output: usize,
+    module: String,
+    batch: Batch,
+    catalog: native::Catalog
+) throw Fault {
+    let project = try {
+        prepare_batch(module, batch)?
+    } catch {
+        ModuleError(error) => throw module_fault(1u8, error),
+    };
+    try {
+        let analyzed = analyze_project(project, host_input(catalog), purpose)?;
+        emit(output, analyzed.output);
+        admit_providers(analyzed.program.view(), catalog)?;
+        let value = Loaded {
+            program: (&&analyzed).program,
+            module: module
+        };
+        publish(slot, &&value);
+    } catch {
+        CompilationFailure(failure) => {
+            emit(output, failure.output);
+            throw compilation_fault(failure);
+        },
+    }
+}
+
+private const fn value_view(program: CheckedProgramView, native: NativeHost) -> ValueView => {
+    sources: program.sources,
+    types: program.types,
+    declarations: program.declarations,
+    records: program.records,
+    enums: program.enums,
+    parameters: program.type_forms.parameters,
+    native: native,
+};
+
+private const fn failure_type(view: CheckedProgramView, type: TypeID) -> bool =>
+    match view.types[type.index].kind {
+        .Record(_) | .Enum(_) => admitted(value_view(view, .Empty), type, false),
+        _ => false,
+    };
+
+private const fn publish_failure(
+    view: CheckedProgramView,
+    function: FunctionID,
+    result: Evaluation,
+    &budget: ValueBudget
+) -> Vector<Atom> throw Fault + ValueError {
+    let type = object_type(result.memory, result.value.index);
+    let signature = function_contract(view.callables, view.functions[function.index]);
+    for failure in signature.failures {
+        if failure.index != type.index => continue;
+        match export_value(value_view(view, .Empty), result.memory, result.value, type, &budget)? {
+            .Found(value) => return value,
+            .Missing => break,
+        }
+    }
+    throw Fault {
+        category: 5u8,
+        message: "source returned an unsupported failure payload",
+        ...
+    };
+}
+
+// Only the private C++ bridge consumes these descriptors.
+private struct Selection {
+    index: usize,
+    arity: usize,
+    asynchronous: bool,
+}
+
+private struct Arguments {
+    values: Vector<Atom>,
+    count: usize,
+}
+
+private export(cpp) const fn select(slot: usize, name: String) -> Selection throw Fault {
+    let loaded = borrow(slot);
+    if loaded == nullptr => throw Fault {
+        category: 2u8,
+        message: "program handle is unavailable",
+        ...
+    };
+    let view = loaded->program.view();
+    for index in 0..view.functions.length() {
+        let function = view.functions[index];
+        let declaration = view.declarations[view.callables[function.callable.index].definition.index];
+        if declaration.module != loaded->module
+            || declaration.name != name
+            || declaration.visibility == .Private =>
+            continue;
+        match declaration.scope {
+            .Module => {},
+            _ => continue,
+        }
+        let signature = function_contract(view.callables, function);
+        if signature.parameters.length() != function.parameters.length()
+            || !admitted(value_view(view, .Empty), signature.result, true) =>
+            throw Fault {
+                category: 3u8,
+                message: "expected a function with supported runtime parameters and result",
+                ...
+            };
+        for parameter in signature.parameters {
+            if parameter.stage != .Runtime
+                || (parameter.access != .Read && parameter.access != .Take)
+                || !admitted(value_view(view, .Empty), parameter.value_type, false) =>
+                throw Fault {
+                    category: 3u8,
+                    message: "expected a supported runtime Read or Take parameter",
+                    ...
+                };
+        }
+        for failure in signature.failures {
+            if !failure_type(view, failure) => throw Fault {
+                category: 3u8,
+                message: "expected a declared nominal failure with supported values",
+                ...
+            };
+        }
+        match function.body {
+            .Source(_) => return {
+                index: index,
+                arity: function.parameters.length(),
+                asynchronous: signature.asynchronous
+            },
+            _ => throw Fault {
+                category: 3u8,
+                message: "function does not own a Source body",
+                ...
+            },
+        }
+    }
+    throw Fault {
+        category: 2u8,
+        message: f"visible source function '{name}' was not found",
+        ...
+    };
+}
+
+private export(cpp) const fn replacement_signature(
+    slot: usize,
+    index: usize
+) -> String throw Fault {
+    let loaded = borrow(slot);
+    if loaded == nullptr || index >= loaded->program.view().functions.length() => throw Fault {
+        category: 2u8,
+        message: "function handle is unavailable",
+        ...
+    };
+    return hosting_signature(loaded->program.view(), { index: index });
+}
+
+private export(cpp) const fn begin(
+    slot: usize,
+    call: usize,
+    output: usize,
+    index: usize,
+    arguments: Arguments,
+    steps: usize,
+    catalog: native::Catalog,
+    effects: bool
+) throw Fault {
+    let loaded = borrow(slot);
+    if loaded == nullptr => throw Fault {
+        category: 2u8,
+        message: "function handle is unavailable",
+        ...
+    };
+    let view = loaded->program.view();
+    let function = FunctionID { index };
+    let arity = view.functions[index].parameters.length();
+    if arguments.count != arity => throw Fault {
+        category: 4u8,
+        message: "hosted argument count does not match the function",
+        ...
+    };
+
+    var input = host_input(catalog);
+    let values = value_view(view, input.native);
+    var memory = Memory {};
+    var position = 0usize;
+    var roots = Vector<ObjectID>::with_capacity(arity);
+    for argument in 0..arity {
+        let parameter = call_parameter(
+            view.callables,
+            view.functions,
+            .Instance(function),
+            argument
+        );
+        let root = match import_value(
+            values,
+            parameter.value_type,
+            arguments.values,
+            &position,
+            &memory
+        ) {
+            .Found(root) => root,
+            .Missing => throw Fault {
+                category: 4u8,
+                message: "argument does not match its declared hosted type",
+                ...
+            },
+        };
+        roots.push(root);
+    }
+    if position != arguments.values.length() => throw Fault {
+        category: 4u8,
+        message: "unexpected values after hosted arguments",
+        ...
+    };
+    if steps != ~0usize => input.runtime_limits.steps = .Limited(steps);
+
+    try {
+        let activation = prepare_host_function(view, function, &&memory, roots, input, effects)?;
+        publish_call(call, &&activation);
+    } catch {
+        AnalysisFailure(failure) => {
+            emit(output, failure.output);
+            throw execution_fault(view, failure);
+        },
+    }
+}
+
+private const fn progress(status: NativeProgress) -> u8 =>
+    match status {
+        .Runnable => 0u8,
+        .Waiting => 1u8,
+        .Finished => 2u8,
+    };
+
+private export(cpp) const fn poll(slot: usize, call: usize, quantum: usize) -> u8 throw Fault {
+    let loaded = borrow(slot);
+    if loaded == nullptr || !has_call(call) => throw Fault {
+        category: 2u8,
+        message: "function activation is unavailable",
+        ...
+    };
+    var activation = take_call(call);
+    if !admit_host_arguments(&activation) => throw Fault {
+        category: 4u8,
+        message: "native argument object is no longer alive",
+        ...
+    };
+    let finished = advance_host_function(loaded->program, &activation, quantum);
+    publish_call(call, &&activation);
+    return progress(finished);
+}
+
+private export(cpp) const fn finish(
+    slot: usize,
+    call: usize,
+    output: usize,
+    index: usize,
+    limits: ValueBudget
+) -> Invocation throw Fault {
+    let loaded = borrow(slot);
+    if loaded == nullptr || !has_call(call) => throw Fault {
+        category: 2u8,
+        message: "function activation is unavailable",
+        ...
+    };
+    let view = loaded->program.view();
+    let function = FunctionID { index };
+    let activation = take_call(call);
+    try {
+        let executed = finish_host_function(view, &&activation)?;
+        let disposition = executed.disposition;
+        let result = (&&executed).result;
+        emit(output, result.output);
+        var budget = limits;
+        match disposition {
+            .Cancelled => return .Cancelled,
+            .Raised => return .Raised(publish_failure(view, function, result, &budget)?),
+            .Returned => {},
+        }
+        let signature = function_contract(view.callables, view.functions[index]);
+        match export_value(
+            value_view(view, .Empty),
+            result.memory,
+            result.value,
+            signature.result,
+            &budget
+        )? {
+            .Found(value) => return .Returned(value),
+            .Missing => throw Fault {
+                category: 5u8,
+                message: "source result did not match its checked type",
+                ...
+            },
+        }
+    } catch {
+        AnalysisFailure(failure) => {
+            emit(output, failure.output);
+            throw execution_fault(view, failure);
+        },
+        ValueError(error) => throw Fault {
+            category: 5u8,
+            message: error.message,
+            ...
+        },
+    }
+}
+
+private export(cpp) const fn drain(call: usize, output: usize, quantum: usize) -> u8 {
+    if !has_call(call) => return progress(.Finished);
+    var activation = take_call(call);
+    let status = cancel_native(&activation.execution, quantum);
+    if status == .Finished {
+        emit(output, activation.execution.state.result.output);
+    } else {
+        publish_call(call, &&activation);
+    }
+    return progress(status);
+}
+
+private export(cpp) const fn wait(call: usize, limited: bool, deadline: i64) -> bool {
+    if !has_call(call) => return false;
+    let activation = take_call(call);
+    let ready = wait_native(activation.execution, limited, deadline);
+    publish_call(call, &&activation);
+    return ready;
+}

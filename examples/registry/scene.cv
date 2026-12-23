@@ -1,0 +1,125 @@
+import .catalog using { register, UnknownKey }
+import std::json using { JSONValue, JSONParseError, JSONValueError }
+import std::meta using { active_case, CaseInfo, construct }
+
+private enum SceneError {
+    Invalid,
+    Version,
+    Duplicate
+}
+
+private class Health {
+    value: i64,
+
+    const fn new(hp: i64) -> Health throw SceneError {
+        if hp < 0 || hp > 100 => throw .Invalid;
+        return { value: hp };
+    }
+
+    const fn hp(self) -> i64 => self.value;
+}
+
+private struct Sprite {
+    asset: String
+}
+
+private struct AudioSource {
+    clip: String,
+    looping: bool
+}
+
+private enum Component {
+    Health(Health),
+    Sprite(Sprite),
+    Reset,
+    AudioSource(AudioSource)
+}
+
+private const fn key(c: CaseInfo) -> String =>
+    match c.name {
+        "Health" => "hp",
+        "Sprite" => "image",
+        "Reset" => "clear",
+        "AudioSource" => "audio",
+        _ => { assert(false, "missing scene key"); },
+    };
+
+private const table = register<Component, String>(key);
+
+fn list_components() {
+    for entry in table {
+        println(entry.key);
+    }
+}
+
+private const fn read<T>(data: JSONValue) -> T throw SceneError + JSONValueError {
+    const if T is Health => return Health::new(data.get_i64("hp")?)?;
+    else if T is Sprite => return Sprite { asset: data.get_string("asset")? };
+    else if T is AudioSource => return AudioSource {
+        clip: data.get_string("clip")?,
+        looping: data.get_bool("looping")?
+    };
+    else {
+        const {
+            assert(false, "missing scene decoder");
+        }
+    }
+}
+
+private const fn reject_duplicate_keys(data: JSONValue) throw JSONValueError + SceneError {
+    let members = data.members()?;
+    for i in 0..members.length() {
+        for j in 0..i {
+            if members[i].0 == members[j].0 => throw SceneError::Duplicate;
+        }
+    }
+}
+
+private const fn decode(
+    key: str,
+    data: JSONValue
+) -> Component throw SceneError + JSONValueError + UnknownKey {
+    const for entry in table {
+        if entry.key == key {
+            const match entry.payload_count {
+                0 => return construct<Component>(entry.index, ()),
+                1 => return construct<Component>(entry.index, (read(data)?,)),
+                _ => {
+                    const {
+                        assert(false, "layout outside protocol");
+                    }
+                },
+            }
+        }
+    }
+    throw UnknownKey {};
+}
+
+private const fn load_scene(text: str) -> Component throw SceneError + UnknownKey {
+    try {
+        let data = JSONValue::parse(text)?;
+        reject_duplicate_keys(data)?;
+        let version = data.get_i64("v")?;
+        if version != 1 && version != 2 => throw SceneError::Version;
+        let name = data.get_str("type")?;
+        let key = if version == 1 && name == "health" { "hp" } else { name };
+        return decode(key, data)?;
+    } catch {
+        JSONParseError(_) => throw SceneError::Invalid,
+        JSONValueError(_) => throw SceneError::Invalid,
+    }
+}
+
+const fn describe_scene(text: str) -> String {
+    try {
+        match load_scene(text)? {
+            .Reset => return "reset",
+            .AudioSource(a) => return f"audio {a.clip} {a.looping}",
+            .Sprite(s) => return f"asset {s.asset}",
+            .Health(h) => return f"hp {h.hp()}",
+        }
+    } catch {
+        SceneError(error) => return f"scene {active_case(error).name}",
+        UnknownKey(_) => return "scene unknown",
+    }
+}

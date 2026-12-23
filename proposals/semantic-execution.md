@@ -1,160 +1,93 @@
-# Semantic execution extensions
+# Address observations in semantic execution
 
-- **Status:** Exploration
-- **Scope:** Additional address observations and retained reference graphs
+**Status** · Exploration
 
 ## Summary
 
-Extend the shared semantic executor at the following boundaries. Each slice has
-its own admission, lifetime, and validation requirements.
-
-| Slice | Design status | Remaining work |
-| --- | --- | --- |
-| Additional address observations (`OPEN-03`) | Exploration | Select an observation and its stability domain |
-| Retained reference graphs (`DEFER-01`) | Deferred | Select a static-data consumer requiring shared nodes or cycles |
+A program can format a pointer, compare the resulting strings and use the
+answer to choose an array length. Decide whether any additional address
+information should be observable during compilation or interpretation, and
+how long that information remains meaningful.
 
 ## Context
 
-Structured control executes in constant initializers, array extents, `const fn`,
-`const` blocks, and static tests. Static parameters, `const if`, and `const for`
-produce residual runtime bodies. Arrays, tuples, structures, payload enums,
-String, Vector, and slices have admitted execution and retained-value paths. Byte
-and character traversal share text backing and borrowing rules.
-
-Interpretation and explicit static execution share semantic operations and the
-executor. Supported input, clocks, waits, and timeout composition execute
-through compiler-host adapters. `const fn` declares static execution capability;
-observable work belongs to the selected stage. Type dependency queries restrict
-host effects, and retaining a completed constant has separate publication rules.
-Native C++ inputs may be present, but semantic execution does not load their
-code or run their global initialization.
-
-Hosted execution binds native capabilities through typed contracts. The same
-Carven declarations supply generated native interfaces and interpreted service
-calls. `carven build` interprets `build.cv`; `std::build` owns target declarations,
-object reuse, native subprocess scheduling, and linking. These implemented
-capabilities do not admit arbitrary native code or retained live host resources
-into static execution.
-
-Execution places use domain and object identities with projection paths.
-Static erased-pointer formatting produces fixed null/non-null text; interpreted
-formatting produces execution-local object and projection labels. Pointer
-comparison and restoration use established address relations, including
-standard-layout first-field relations. Equal C-string contents share immutable
-program-lifetime backing within one linkage domain, including across generated
-modules and artifacts. Known C strings select execution backing by canonical
-contents. Numeric addresses, target-layout queries, and identity guarantees
-across execution environments remain outside these contracts.
-
-Address-observation and graph-retention designs must preserve invalidation by
-Take and scope exit; reinitialization cannot revive old pointers. Source
-admission, executed-path support, and result publication remain separate checks.
+Static formatting of an erased pointer distinguishes null from non-null.
+The interpreter can label addresses whose relationship it knows. For
+example, the [address tests](../tests/execution/access.cv) compare the label
+of a record with that of its first field. A tuple element can have an
+unknown relationship to its container. Distinct labels in that case could
+falsely imply distinct addresses.
 
 ## Design
 
-### Ownership and slice dependencies
+Choose an observation by the question a consumer needs answered.
 
-Compiler analysis publishes callable identities, captures, lifetime and failure
-contracts, and stage admission. The shared semantic executor interprets those
-facts using logical values and places. Builtin operations retain their bounded
-execution contracts; compiler-host adapters implement admitted host interactions.
-Runtime Craft supplies shared native representations and execution support for
-generated programs. Standard Craft and user source compose the admitted APIs.
-
-Address observations select their own identity and stability contract;
-retained graphs require a consumer needing shared nodes or cycles.
-
-### Address observation
-
-Choose the relationship being observed before choosing its representation:
-
-| Candidate | Contract to define |
+| Candidate | What it must define |
 | --- | --- |
-| Debug identity | Execution domain, object, projection, and stability interval |
-| Execution-environment virtual address | Null, copying, conversion, subobject relations, reuse, and observations after invalidation |
-| Target-layout virtual memory | Alignment, address width, field offsets, byte access, and provenance |
-| Native bridge | ABI, synchronization, reentry, permissions, lifetime, and failure |
+| Debug identity | Which object or projection a label denotes, and when it may change |
+| Virtual address within an execution | Null, aliases, conversion, address reuse and invalidated targets |
+| Target memory layout | Target address width, alignment, field offsets, byte access and storage origin |
+| Native bridge | ABI, permissions, lifetime, synchronization, reentry and failure |
 
-Represent source addresses with execution identities and established subobject
-relations. Keep access permissions separate from address equality. Canonicalize
-projections that share an address and define comparison and display after target
-invalidation. Keep compiler-host pointers private to the executor.
+Preserve established address relationships independently of access rights.
+Erasing a read-only C string to `ptr<void>` must preserve the address without
+granting Write access. Equal C string literals share backing within a linkage
+domain, including across generated modules. Keep compiler-host addresses
+private. Assignment to a live owner, transfer and destruction have different
+effects on existing pointers. Reinitialization cannot revive an old target.
 
-Address text can be compared or used in control flow, so formatting still has an
-observable contract. A C-string converted to `ptr<void>` and then formatted is a
-candidate probe. Conversion must preserve its target and permissions without
-creating an object or granting Write access.
-
-### Required and interpreted observation policies
-
-Stronger address observations have three candidate boundaries in required
-execution:
-
-- Retain the current fixed null/non-null static display without object identity.
-- Permit diagnostic or debug output through an output boundary that does not
-  return an ordinary value.
-- Permit address text as an ordinary constant, defining whether it describes the
-  compile-time environment and its stability within one execution, across
-  repeated compilations, and across targets.
-
-Define any stronger interpreted display separately, preserving established
-address equality and C-string backing identity.
-
-An address observation can become text or an integer, choose a branch, or
-determine an array extent before freezing. Apply restrictions at the observation
-or track its dependencies through those uses. Result-pointer rejection alone
-does not cover them.
+A restriction applied only when freezing a pointer misses information that
+has already influenced text, control flow or a type. Either restrict the
+observation at its source or follow its dependencies through each such use.
 
 ## Open decisions
 
-### OPEN-03 — Select an observation and execution-mode policy
+### OPEN-03 — What can each execution mode reveal?
 
-Specify the observed relationship, permissions, invalidation behavior, and
-stability interval, and choose its required and interpreted admission. Preserve
-the established C-string identity within each linkage domain. State whether an
-ordinary result can carry the observation and how retained-result restrictions
-are enforced.
+For static execution, compare keeping the current display, offering richer
+diagnostic output with no program-visible return value, and returning a
+stronger identity as ordinary text. For each choice specify whether the
+program may retain the result and whether it stays stable within a call,
+across roots, between compilations or across targets.
+
+Evaluate interpreter labels separately. Decide how comparison and display
+behave after invalidation and when a relationship is unknown. Test these
+cases without dereferencing a dangling pointer. A proposed numeric address
+also needs a rule for conversions and reuse of storage.
 
 ## Deferred work
 
 ### DEFER-01 — Shared or cyclic static graphs
 
-- **Reason deferred:** Retained alias identity, cycles, and access permissions
-  require an explicit source contract.
-- **Reactivation condition:** A static-data consumer needs shared nodes or cycles
-  and can state its roots, relationships, and permissions.
+Revisit when a consumer needs a retained graph and can identify its roots,
+shared nodes, cycles and access permissions. Existing frozen slices already
+preserve relationships to their backing storage. A new use should explain
+which additional relationship needs to survive.
 
-Retain a root-reachable closure of eligible objects with shared node identity and
-valid typed subobject projections. Define promotable targets, admitted cycles,
-external resources, and escaping mutable aliases. Promotion cannot repair a
-pointer already dangling during execution. The address-observation policy must
-agree with the relationships preserved by retention.
+- Specify eligible targets, typed projections, mutable aliases, external
+  resources and graph limits. Promotion cannot repair a dangling pointer.
+- Identify reachable nodes before connecting edges. Validate closure and
+  permissions before publishing the graph. The observable relationships
+  must agree with the address policy.
+- Assign target symbols and relocations during lowering. Reconstruct the
+  graph with C++20 static initialization across modules, without runtime
+  setup or embedded executor identities.
 
-A graph needs node identities, staged node and edge construction, and publication
-checks for a closed graph; a pointer alternative in the recursive constant tree
-is insufficient. Analysis owns canonical publication. Lowering assigns target
-symbols and relocations; compiler-host addresses and execution coordinates never
-become target pointers.
-
-Validate shared and separate equal-valued nodes, subobjects, closed and escaping
-roots, dangling targets, admitted cycles, access permissions, and resource limits.
-Native reconstruction must establish C++20 static initialization across modules
-without silently adding runtime initialization. Observe alias relationships and
-backing lifetimes in the generated program.
+Compare a shared node with two equal-valued independent nodes. Cover subobjects,
+permitted cycles, escaping aliases, invalid targets, resource exhaustion and
+the lifetime of reconstructed backing in native code.
 
 ## Validation
 
-Address cases cover equal-valued independent objects, copied-pointer aliases,
-assignment visibility, Take followed by reinitialization, exactly-once target
-selection, Read and Write observations, failure and region cleanup, and literal
-identity across modules. Define and test invalid-pointer display and comparison
-without dereferencing a dangling pointer. If the selected scope includes payload
-positions, test invalidation after variant replacement.
+Exercise aliases, distinct equal-valued owners, first-field projections,
+Read and Write access, assignment, Take followed by reinitialization, scope
+exit and failure cleanup. Check that selecting a target with a side effect
+evaluates it once. Include variant replacement if payload addresses are in
+scope. Use [the C string fixture](../tests/fixtures/codegen/cstring.cv) for
+literal identity across modules and test separate compilation products.
 
-For the common valid subset, required, interpreted, and generated native execution
-need separate evidence. Required and interpreted execution share an executor and
-cannot establish independent correctness merely by agreeing. Check promised
-address relations within each environment, then compare environment-independent
-results. Do not strip all address text from comparisons in a way that hides alias
-errors. Preserve source contracts for copying, cleanup, typed failure, and resource
-stops while implementing the selected observation.
+Check each mode against its own expected relationships. Static evaluation
+and interpretation share an executor, so agreement alone is weak evidence.
+Use native execution as an independent check for shared guarantees. Preserve
+alias distinctions when comparing output, along with failure and budget
+outcomes.

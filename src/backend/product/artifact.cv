@@ -1,0 +1,251 @@
+import evaluation.value.storage using ObjectID;
+import semantic.program.model using { CheckedEntry, CheckedProgramView, FunctionID }
+import semantic.type.canonical using { ProvidedFunction, TypeKind, simd_layout }
+import std::collections using ByteDigest;
+import std::compiler using NominalLayout;
+
+enum EmissionKind {
+    Program,
+    Tests
+}
+
+// Independently linkable products retain their own reflection implementations.
+const fn shares_enum_metadata(kind: EmissionKind, entry: CheckedEntry) -> bool =>
+    kind == .Tests
+    || match entry {
+        .Present(_) => true,
+        .Absent => false,
+    };
+
+enum RuntimeContext {
+    Generated,
+    Local,
+    Shared,
+}
+
+// Frozen file identity and dependencies, independent of its emitted text.
+struct Artifact {
+    path: String,
+    role: ArtifactRole,
+    source: String,
+    dependencies: Vector<String>,
+    inputs: Vector<String>,
+    // Values read during emission, addressed by stable semantic identity.
+    value_inputs: Vector<String>,
+    // Complete numeric case tables supplied by the executable product.
+    enum_metadata: Vector<String>,
+    // Only unconditional header inputs can establish transitive coverage.
+    covers_inputs: bool,
+    headers: Vector<String>,
+    provided_headers: Vector<String>,
+    provided_types: Vector<String>,
+    nominal_layouts: Vector<NominalLayout>,
+    runtime_headers: Vector<String>,
+    implementation_digest: String,
+    archive_abi: String,
+    root_entry: bool,
+    // Can participate in the compiler-owned explicit native include domain.
+    closed_native: bool,
+}
+
+const fn implementation_digest(text: str) -> String {
+    var digest = ByteDigest::new();
+    digest.update(text.bytes);
+    let (first, second) = digest.value();
+    return f"{first:016x}{second:016x}";
+}
+
+// A module publication contains no session-local semantic identifiers.
+struct ArtifactText {
+    path: String,
+    text: String,
+}
+
+struct ModuleProduct {
+    owner: String,
+    artifacts: Vector<Artifact>,
+    files: Vector<ArtifactText>,
+}
+
+// Prepared bodies retain semantic references until their module is rendered.
+struct ModuleBody {
+    path: String,
+    references: Vector<FunctionID>,
+    forwards: Vector<usize>,
+    // A generated implementation can name exactly the functions it uses.
+    // Authored C++ may also refer to other declarations in an imported module.
+    local_signatures: bool,
+    constants: Vector<ObjectID>,
+    value_inputs: Vector<String>,
+    enum_metadata: Vector<String>,
+    runtime_headers: Vector<String>,
+    text: String,
+}
+
+enum ArtifactRole {
+    GeneratedHeader,
+    NativeSource,
+}
+
+const runtime_header_path = "carven/runtime.hpp";
+const types_header_path = "carven/types.hpp";
+const scoped_types_path = "carven/private/types.hpp";
+const runtime_compatibility_path = "carven/runtime-compatibility.hpp";
+const explicit_native_headers = "CARVEN_DETAIL_EXPLICIT_NATIVE_HEADERS";
+// Common Runtime declarations and inline support required by the generated
+// types header. Operation leaves use each artifact's own runtime_headers.
+const runtime_declarations: [String] = [
+    "carven/runtime/call/passing.hpp",
+    "carven/runtime/collection/array.hpp",
+    "carven/runtime/collection/range.hpp",
+    "carven/runtime/collection/vector.hpp",
+    "carven/runtime/execution/operation.hpp",
+    "carven/runtime/io/print.hpp",
+    "carven/runtime/numeric/numeric.hpp",
+    "carven/runtime/simd/types.hpp",
+    "carven/runtime/text/c_string.hpp",
+    "carven/runtime/text/scalar.hpp",
+    "carven/runtime/text/value.hpp",
+    "carven/runtime/text/view.hpp",
+    "carven/runtime/value/deferred.hpp",
+    "carven/runtime/value/outcome.hpp",
+    "carven/runtime/value/tuple.hpp",
+    "carven/runtime/value/void.hpp",
+];
+
+const callable_header = "carven/runtime/call/callable.hpp";
+const diagnostic_observe_header = "carven/runtime/diagnostics/observe.hpp";
+const diagnostic_report_header = "carven/runtime/diagnostics/report.hpp";
+const testing_header = "carven/runtime/testing/testing.hpp";
+const testing_async_header = "carven/runtime/testing/async.hpp";
+const execution_child_header = "carven/runtime/execution/child.hpp";
+const execution_composition_header = "carven/runtime/execution/composition.hpp";
+const execution_header = "carven/runtime/execution/execution.hpp";
+const execution_timeout_header = "carven/runtime/execution/timeout.hpp";
+const entry_header = "carven/runtime/execution/entry.hpp";
+const display_header = "carven/runtime/display/display.hpp";
+const format_header = "carven/runtime/format/format.hpp";
+const format_writer_header = "carven/runtime/format/writer.hpp";
+const numeric_float_header = "carven/runtime/numeric/float.hpp";
+const scalar_check_header = "carven/runtime/text/checked.hpp";
+const numeric_parse_header = "carven/runtime/numeric/parse.hpp";
+private const simd_header = "carven/runtime/simd/simd.hpp";
+
+// Opaque C++ retains the ambient Runtime environment.
+const runtime_compatibility: [String] = [
+    execution_header,
+    execution_child_header,
+    entry_header,
+    format_header,
+    numeric_parse_header,
+    simd_header,
+    testing_header,
+];
+
+const execution_layout = 1u8;
+private const simd_definition = 2u8;
+private const native_context = 4u8;
+private const callable_layout = 8u8;
+private const api_string_layout = 16u8;
+private const api_vector_layout = 32u8;
+const api_outcome_layout = 64u8;
+// Unqualified lookup and decltype can depend on more than the spelling's owner.
+const ambient_lookup = 128u8;
+
+const fn type_header_demands(kind: TypeKind, complete: bool, public_api: bool) -> u8 =>
+    match kind {
+        .CppNamed(name) => match name.scope {
+            .Global => native_context,
+            .Module(_) => native_context | ambient_lookup,
+        },
+        .CppQuery(_) => native_context | ambient_lookup,
+        .Operation(_, _) if complete => execution_layout,
+        .Callable(_) => callable_layout,
+        .Builtin(.String) if public_api => api_string_layout,
+        .Vector(_) if public_api => api_vector_layout,
+        .Builtin(type) if complete => match simd_layout(type) {
+            .Present(_) => simd_definition,
+            .Absent => 0u8,
+        },
+        _ => 0u8,
+    };
+
+const fn needs_native_context(demands: u8) -> bool => (demands & native_context) != 0;
+
+const fn runtime_type_headers(layouts: u8) -> Vector<String> {
+    var headers: Vector<String> = [];
+    if (layouts & execution_layout) != 0 => headers.push(execution_header);
+    if (layouts & simd_definition) != 0 => headers.push(simd_header);
+    if (layouts & api_outcome_layout) != 0 => headers.push("carven/runtime/value/outcome.hpp");
+    if (layouts & api_string_layout) != 0 => headers.push("carven/runtime/text/string.hpp");
+    if (layouts & api_vector_layout) != 0 => headers.push("carven/runtime/collection/vector.hpp");
+    if (layouts & callable_layout) != 0 => headers.push(callable_header);
+    return headers;
+}
+
+const fn require_runtime_header(&headers: Vector<String>, header: str) {
+    for prior in headers {
+        if prior.as_str() == header => return;
+    }
+    headers.push(header);
+}
+
+const fn angle_includes(&text: String, paths: [String]) {
+    for path in paths {
+        text.append_format(f"#include <{path}>\n");
+    }
+}
+
+const fn provided_runtime(function: ProvidedFunction) -> (str, str) =>
+    match function {
+        .ReadInput => ("::carven::runtime::io::read_input", "carven/runtime/io/stdin.hpp"),
+        .CancelRequested => ("::carven::runtime::execution::cancel_requested", execution_header),
+        .CancelPoint => ("::carven::runtime::execution::cancel_point", execution_header),
+        .YieldOnce => ("::carven::runtime::execution::yield_once", execution_header),
+        .Checkpoint => ("::carven::runtime::execution::checkpoint", execution_header),
+        .MonotonicNow => ("::carven::runtime::execution::now", "carven/runtime/execution/time.hpp"),
+        .WaitUntil => (
+            "::carven::runtime::execution::sleep_until",
+            "carven/runtime/execution/time.hpp"
+        ),
+    };
+
+const fn module_artifact(program: CheckedProgramView, source: usize, header: bool) -> String {
+    var path: String = "modules/";
+    for byte in program.sources[source].module.bytes {
+        if byte == 0x2e => path.push('/');
+        else => path.push(char::from_u32_unchecked(byte as u32));
+    }
+    path.append(if header { ".hpp" } else { ".cpp" });
+    return path;
+}
+
+const fn native_headers(
+    program: CheckedProgramView,
+    shared: [bool],
+    local: [bool]
+) -> Vector<String> {
+    var result: Vector<String> = [];
+    for source in 0..program.native_headers.length() {
+        if !shared[source] && (local.is_empty() || !local[source]) => continue;
+        result.append(program.native_headers[source]);
+    }
+    return result;
+}
+
+const enum_metadata_policy_key = "enum-metadata-policy";
+
+const fn enum_member_key(enumeration: str, member: str) -> String => f"{enumeration}::{member}";
+const fn enum_profile_key(enumeration: str) -> String => f"enum-profile:{enumeration}";
+const fn enum_first_key(enumeration: str) -> String => f"enum-first:{enumeration}";
+
+const fn frozen_boolean_key(root: str) -> String => f"frozen-boolean:{root}";
+
+const fn frozen_integer_key(root: str) -> String => f"frozen-integer:{root}";
+
+const fn constants_artifact(program: CheckedProgramView, source: usize) -> String {
+    if source == program.sources.length() => return "carven/constants.hpp";
+    let path = module_artifact(program, source, true);
+    let stem = str::from_utf8_unchecked(path.bytes.slice(0, path.byte_length() - 4));
+    return f"{stem}.constants.hpp";
+}

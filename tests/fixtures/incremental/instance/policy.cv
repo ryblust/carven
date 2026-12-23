@@ -1,0 +1,4 @@
+import std::simd.scan using one_of;
+
+const vector_scan = true;
+const accepted = one_of("ab".bytes);

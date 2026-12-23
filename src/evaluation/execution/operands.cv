@@ -1,0 +1,1001 @@
+import .arithmetic using { available_depth, scalar_body }
+import .body using input;
+import .call using { check_callee, stable_read }
+import .callable using callable_target;
+import .constant using { project_constant, read_constant }
+import .expr using { apply, integer_binary }
+import .model using {
+    ExecutionRequest,
+    Input,
+    Transfer,
+    check_depth,
+    require_codes,
+    selected,
+    step,
+    step_at,
+    tracing
+}
+import .report using {
+    observation_work,
+    observe_report_comparison,
+    observe_report_logic,
+    require_report_context,
+}
+import .selection using stops;
+import .stack using {
+    bind_integer,
+    local_slot,
+    Completion,
+    OperandPhase,
+    acquire_address,
+    acquire_result,
+    Machine,
+    push,
+    pop_value,
+    push_value,
+    truncate_values,
+    execution_context,
+    execution_depth,
+}
+import .task using { enqueue, observe_child }
+import .wait using await_operation;
+import evaluation.operation.integer using compare;
+import evaluation.value.access using { integer_type, sequence_offset, require_sequence }
+import evaluation.value.storage using {
+    Address,
+    Arguments,
+    ObjectID,
+    Memory,
+    bits,
+    byte_at,
+    byte_backing,
+    element,
+    length,
+    object_slot,
+    own_storage,
+    object_type,
+    store,
+    truth
+}
+import semantic.body.operand using { OperandView, closed_cpp_operands }
+import semantic.callable.equations using canonical_equation;
+import semantic.program.model using {
+    CallTarget,
+    CheckedBindingTarget,
+    CheckedStatement,
+    CheckedOperand,
+    OperandUse,
+    ValueID
+}
+import semantic.type.canonical using {
+    AssignmentOperation,
+    assignment_binary,
+    IntegerInfo,
+    TypeID,
+    integer_info,
+    is_comparison
+}
+import semantic.type.contents using has;
+import source.text using Span;
+import std::collections using Lookup;
+
+private const fn complete_value(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    id: ValueID,
+    base: usize,
+    use: OperandUse
+) -> Completion throw Transfer + ExecutionRequest {
+    let end = machine.tasks[machine.current].values.length();
+    let value = try {
+        apply(
+            source,
+            id,
+            Arguments::of(machine.tasks[machine.current].values.slice(base, end)),
+            use,
+            &machine.state
+        )?
+    } catch {
+        ExecutionRequest(.EnumCode(_)) => {
+            push(&machine, activation, .Operands(id, end - base, base, use, .Next));
+            rethrow;
+        },
+    };
+    match source.expressions[id.index].kind {
+        .Binary(operation, _, _) if is_comparison(operation) =>
+            observe_report_comparison(source, &machine, activation, id, value, base),
+        _ => {},
+    }
+    truncate_values(&machine, base);
+    push_value(&machine, value);
+    return .Completed;
+}
+
+private const fn invoke(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    id: ValueID,
+    target: CallTarget,
+    base: usize
+) -> Completion throw Transfer + ExecutionRequest =>
+    match target {
+        .Instance(function) if source.expressions[id.index].dispatch
+            && machine.state.stage == .Static => {
+            push(
+                &machine,
+                activation,
+                .AwaitInstance({
+                    dispatch:true,
+                    target:target,
+                    base:base,
+                    source:source.source,
+                    span:source.expressions[id.index].span,
+                    mode:.Execute
+                })
+            );
+            throw ExecutionRequest::Instance(source.program.functions[function.index].callable);
+        },
+        .Instance(function) => {
+            push(
+                &machine,
+                activation,
+                .Invoke({
+                    target: function,
+                    base: base,
+                    source: source.source,
+                    span: source.expressions[id.index].span,
+                    mode: if canonical_equation(
+                        source.program.callables,
+                        source.program.functions[function.index].callable
+                    ).asynchronous {
+                        .Construct(source.expressions[id.index].value_type)
+                    } else {
+                        .Execute
+                    }
+                })
+            );
+            .Queued
+        },
+        .Source(callable) => {
+            check_callee(
+                source.program,
+                machine,
+                callable,
+                source.source,
+                source.expressions[id.index].span
+            )?;
+            check_depth(
+                source.source,
+                source.expressions[id.index].span,
+                execution_depth(machine)
+            )?;
+            push(
+                &machine,
+                activation,
+                .AwaitInstance({
+                    dispatch: source.expressions[id.index].dispatch,
+                    target: .Source(callable),
+                    base: base,
+                    source: source.source,
+                    span: source.expressions[id.index].span,
+                    mode: if canonical_equation(source.program.callables, callable).asynchronous {
+                        .Construct(source.expressions[id.index].value_type)
+                    } else {
+                        .Execute
+                    },
+                })
+            );
+            throw ExecutionRequest::Instance(callable);
+        },
+    };
+
+private const fn complete_operation(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    id: ValueID,
+    base: usize,
+    use: OperandUse
+) -> Completion throw Transfer + ExecutionRequest {
+    if !source.program.pending_enum_codes.is_empty() {
+        match source.expressions[id.index].kind {
+            .EnumCase(_, _) => require_enum_code(
+                source,
+                &machine,
+                activation,
+                id,
+                base,
+                use,
+                source.expressions[id.index].value_type
+            )?,
+            .Cast(_, _) => {
+                let target = source.expressions[id.index].value_type;
+                match source.program.types[target.index].kind {
+                    .Builtin(kind) if integer_info(kind).width != 0 => {
+                        let operand = machine.tasks[machine.current].values[base].object;
+                        require_enum_code(
+                            source,
+                            &machine,
+                            activation,
+                            id,
+                            base,
+                            use,
+                            object_type(machine.state.result.memory, operand.index)
+                        )?;
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    return match source.expressions[id.index].kind {
+        .Child(_) => {
+            observe_child(source, &machine, activation, id, false)?;
+            .Queued
+        },
+        .Call(target, _) => invoke(source, &machine, activation, id, target, base)?,
+        .Invoke(_, _) => {
+            let callee = machine.tasks[machine.current].values[base];
+            let selected = callable_target(
+                &machine.state.result.memory,
+                callee,
+                source.source,
+                source.expressions[id.index].span
+            )?;
+            match selected.receiver {
+                .Found(receiver) => { machine.tasks[machine.current].values[base] = receiver; },
+                .Missing => { machine.tasks[machine.current].values.remove(base); },
+            }
+            invoke(source, &machine, activation, id, selected.target, base)?
+        },
+        .Await(_) => await_operation(source, &machine, activation, id, base)?,
+        .Binary(operation, _, second) => {
+            if operation == .And || operation == .Or {
+                let value = pop_value(&machine);
+                let selected = truth(machine.state.result.memory, value.object);
+                if stops(operation, selected) {
+                    if !selected =>
+                        observe_report_logic(source, &machine, activation, id, selected, false);
+                    machine.tasks[machine.current].values.push(value);
+                    .Completed
+                } else {
+                    let observed = match observation_work(source, machine, activation, id) {
+                        .Found(_) => true,
+                        .Missing => false,
+                    };
+                    push(
+                        &machine,
+                        activation,
+                        if observed { .ReportLogicalRight(id, second, selected) } else {
+                            .Acquired(second, .Value)
+                        }
+                    );
+                    // Starting a short-circuit right operand must not restart
+                    // the native descent budget through complete_operation.
+                    let completion = begin_expression(
+                        source,
+                        &machine,
+                        activation,
+                        second,
+                        .Value,
+                        0
+                    )?;
+                    if completion == .Completed {
+                        machine.tasks[machine.current].pending.pop();
+                        acquire_result(source, &machine, second, .Value)?;
+                        if observed {
+                            let values: [Address] = machine.tasks[machine.current].values;
+                            let value = values.last();
+                            if !truth(machine.state.result.memory, value.object) =>
+                                observe_report_logic(
+                                    source,
+                                    &machine,
+                                    activation,
+                                    id,
+                                    selected,
+                                    true
+                                );
+                        }
+                    }
+                    completion
+                }
+            } else {
+                complete_value(source, &machine, activation, id, base, use)?
+            }
+        },
+        _ => complete_value(source, &machine, activation, id, base, use)?,
+    };
+}
+
+private const fn require_enum_code(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    expression: ValueID,
+    base: usize,
+    use: OperandUse,
+    type: TypeID
+) throw ExecutionRequest {
+    match source.program.types[type.index].kind {
+        .Enum(index) => try {
+            require_codes(
+                source.program,
+                index,
+                source.source,
+                source.expressions[expression.index].span
+            )?;
+        } catch {
+            ExecutionRequest(.EnumCode(_)) => {
+                // Retain evaluated operands below the request so they execute only once.
+                let count = machine.tasks[machine.current].values.length() - base;
+                push(&machine, activation, .Operands(expression, count, base, use, .Next));
+                rethrow;
+            },
+        },
+        _ => {},
+    }
+}
+
+private const fn local_address(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    id: usize
+) -> Address {
+    let slot = local_slot(machine.tasks[machine.current], activation, id);
+    match machine.tasks[machine.current].bindings[slot].storage {
+        .Owned(address) | .Borrowed(address) => return address,
+        .Integer(value) => {
+            let object = store(
+                &machine.state.result.memory,
+                {
+                    value_type: source.bindings[id].value_type,
+                    kind: .Integer(value)
+                }
+            );
+            let address = own_storage(&machine.state.result.memory, object);
+            machine.tasks[machine.current].bindings[slot].storage = .Owned(address);
+            return address;
+        },
+    }
+}
+
+// A small arithmetic tree cannot suspend or observe intermediate addresses.
+// Bound the lookahead and native stack independently of source nesting.
+private const arithmetic_depth = 4usize;
+
+// Read an existing sequence without constructing an independent receiver.
+// Fixed arrays can require a budgeted copy, even for a length query.
+private const fn local_sequence(source: Input, id: ValueID) -> bool =>
+    match source.expressions[id.index].kind {
+        .Local(_) =>
+            match source.program.types[source.expressions[id.index].value_type.index].kind {
+                .Slice(_) | .Vector(_) | .Builtin(.String) | .Builtin(.Str) => true,
+                _ => false,
+            },
+        _ => false,
+    };
+
+private const fn sequence_operand(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    id: ValueID
+) -> ObjectID throw Transfer {
+    let span = source.expressions[id.index].span;
+    step(source, span, &machine.state)?;
+    let local = match source.expressions[id.index].kind {
+        .Local(i) => i,
+        _ => { assert(false, "direct sequence read requires a local"); },
+    };
+    let address = local_address(source, &machine, activation, local);
+    return selected(source.source, span, machine.state.result.memory, address)?;
+}
+
+// Only continuous evaluation can cross a projection. Arithmetic alone
+// was already one dispatch in observed and time-sliced execution.
+private const fn immediate(
+    source: Input,
+    id: ValueID,
+    type: TypeID,
+    depth: usize,
+    project: bool
+) -> bool =>
+    source.expressions[id.index].value_type.index == type.index
+    && match source.expressions[id.index].kind {
+        .Local(_) | .Integer(_) => true,
+        .Binary(_, left, right) if depth > 0 =>
+            immediate(source, left, type, depth - 1, project)
+            && immediate(source, right, type, depth - 1, project),
+        .Intrinsic(.SequenceLength, args) | .Intrinsic(.StringByteLength, args) if project =>
+            local_sequence(source, args[0]),
+        .Index(base, .At(index)) if project && depth > 0 =>
+            local_sequence(source, base)
+            && immediate(
+                source,
+                index,
+                source.expressions[index.index].value_type,
+                depth - 1,
+                project
+            ),
+        _ => false,
+    };
+
+// Both checked subscripts and read-only cursors consume a snapshot.
+// Neither needs an address for the selected byte or integer.
+const fn sequence_integer(
+    memory: Memory,
+    sequence: ObjectID,
+    index: usize,
+    source: usize,
+    span: Span
+) -> u64 throw Transfer {
+    require_sequence(memory, sequence, source, span)?;
+    return if byte_backing(memory, sequence) {
+        byte_at(memory, sequence, index) as u64
+    } else {
+        bits(memory, element(memory, sequence, index))
+    };
+}
+
+private const fn project_integer(
+    source: ptr<Input>,
+    &machine: Machine,
+    activation: usize,
+    id: ValueID,
+    cursor: Lookup<(usize, u64)>
+) -> u64 throw Transfer {
+    assert(source != nullptr);
+    let span = source->expressions[id.index].span;
+    return match source->expressions[id.index].kind {
+        .Intrinsic(.SequenceLength, args) | .Intrinsic(.StringByteLength, args) => {
+            let sequence = sequence_operand(*source, &machine, activation, args[0])?;
+            require_sequence(machine.state.result.memory, sequence, source->source, span)?;
+            length(machine.state.result.memory, sequence) as u64
+        },
+        .Index(base, .At(index)) => {
+            let sequence = sequence_operand(*source, &machine, activation, base)?;
+            let index_type = integer_type(
+                source->program,
+                source->expressions[index.index].value_type
+            );
+            let offset = integer_operand(source, &machine, activation, index, index_type, cursor)?;
+            let position = sequence_offset(
+                offset,
+                index_type,
+                length(machine.state.result.memory, sequence),
+                source->source,
+                span
+            )?;
+            sequence_integer(machine.state.result.memory, sequence, position, source->source, span)?
+        },
+        _ => {assert(false, "expected a sequence projection");},
+    };
+}
+
+private const fn integer_operand(
+    source: ptr<Input>,
+    &machine: Machine,
+    activation: usize,
+    id: ValueID,
+    info: IntegerInfo,
+    cursor: Lookup<(usize, u64)>
+) -> u64 throw Transfer {
+    assert(source != nullptr);
+    let span = source->expressions[id.index].span;
+    step_at(source->source, span, &machine.state)?;
+    return match source->expressions[id.index].kind {
+        .Integer(value) => value,
+        .Local(local) => match cursor {
+            .Found((holder, value)) if holder == local => value,
+            _ => {
+                let slot = local_slot(machine.tasks[machine.current], activation, local);
+                match machine.tasks[machine.current].bindings[slot].storage {
+                    .Integer(value) => value,
+                    .Owned(held) | .Borrowed(held) => {
+                        let value = selected(
+                            source->source,
+                            span,
+                            machine.state.result.memory,
+                            held
+                        )?;
+                        bits(machine.state.result.memory, value)
+                    },
+                }
+            },
+        },
+        .Binary(operation, left, right) => {
+            let first = integer_operand(source, &machine, activation, left, info, cursor)?;
+            let second = integer_operand(source, &machine, activation, right, info, cursor)?;
+            integer_binary(source->source, operation, info, first, second, span)?
+        },
+        _ => project_integer(source, &machine, activation, id, cursor)?,
+    };
+}
+
+// A finite host slice or a preparation selector must retain its
+// continuations. Never fuse across an observable dispatch boundary.
+const fn continuous(machine: Machine, activation: usize, bounded: bool) -> bool =>
+    !bounded
+    && !tracing(machine.state)
+    && machine.state.branches.is_empty()
+    && match machine.tasks[machine.current].activations[activation].mode {
+        .Execute => true,
+        .Select(_) => false,
+    };
+
+// A condition consumes its comparison directly. Neither the operands
+// nor the boolean result need addressable storage.
+const fn immediate_condition(source: Input, machine: Machine, id: ValueID) -> bool {
+    let call = addressof(source.expressions[id.index]);
+    match call->kind {
+        .Call(.Instance(target), args) if !call->dispatch && args.length() == 1 => {
+            if available_depth(source, machine) == 0 => return false;
+            let type = source.expressions[args[0].index].value_type;
+            if integer_type(source.program, type).width == 0
+                || !immediate(source, args[0], type, arithmetic_depth, true) =>
+                return false;
+            match scalar_body(source, target, 1, type) {
+                .Missing => return false,
+                .Found(region) => {
+                    let child = input(source.program, .Function(target));
+                    // The cursor supplies the only local. No child expression
+                    // may resolve a binding against the caller's frame.
+                    if child.source != source.source || child.bindings.length() != 1 =>
+                        return false;
+                    let statements: [CheckedStatement] = child.regions[region.index].statements;
+                    if statements.length() != 1 => return false;
+                    return match statements[0].kind {
+                        .Return(value) => condition_tree(child, value, arithmetic_depth),
+                        _ => false,
+                    };
+                },
+            }
+        },
+        _ => return condition_tree(source, id, arithmetic_depth),
+    }
+}
+
+private const fn condition_tree(source: Input, id: ValueID, depth: usize) -> bool =>
+    match source.expressions[id.index].kind {
+        .Unary(.Not, inner) if depth > 0 => condition_tree(source, inner, depth - 1),
+        .Binary(op, left, right) if depth > 0 && (op == .And || op == .Or) =>
+            condition_tree(source, left, depth - 1) && condition_tree(source, right, depth - 1),
+        .Binary(op, left, right) if is_comparison(op) => {
+            let type = source.expressions[left.index].value_type;
+            integer_type(source.program, type).width != 0
+            && immediate(source, left, type, arithmetic_depth, true)
+            && immediate(source, right, type, arithmetic_depth, true)
+        },
+        _ => false,
+    };
+
+const fn compare_integers(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    id: ValueID,
+    cursor: Lookup<(usize, u64)>
+) -> bool throw Transfer {
+    step(source, source.expressions[id.index].span, &machine.state)?;
+    match source.expressions[id.index].kind {
+        .Call(.Instance(target), args) => {
+            let type = source.expressions[args[0].index].value_type;
+            let word = integer_operand(
+                addressof(source),
+                &machine,
+                activation,
+                args[0],
+                integer_type(source.program, type),
+                cursor
+            )?;
+            let function = addressof(source.program.functions[target.index]);
+            let region = match function->body {
+                .Source(body) => body.region,
+                _ => { assert(false, "expected a checked predicate body"); },
+            };
+            let child = input(source.program, .Function(target));
+            let statement = addressof(child.regions[region.index].statements[0]);
+            step(source, source.expressions[id.index].span, &machine.state)?;
+            step(child, statement->span, &machine.state)?;
+            match statement->kind {
+                .Return(value) => return compare_integers(
+                    child,
+                    &machine,
+                    activation,
+                    value,
+                    .Found((function->parameters[0].local_id, word))
+                )?,
+                _ => assert(false, "expected a predicate result"),
+            }
+        },
+        .Unary(.Not, inner) =>
+            return !compare_integers(source, &machine, activation, inner, cursor)?,
+        .Binary(op, left, right) if op == .And || op == .Or => {
+            let value = compare_integers(source, &machine, activation, left, cursor)?;
+            if stops(op, value) => return value;
+            return compare_integers(source, &machine, activation, right, cursor)?;
+        },
+        .Binary(op, left, right) => {
+            let info = integer_type(source.program, source.expressions[left.index].value_type);
+            let first = integer_operand(
+                addressof(source),
+                &machine,
+                activation,
+                left,
+                info,
+                cursor
+            )?;
+            let second = integer_operand(
+                addressof(source),
+                &machine,
+                activation,
+                right,
+                info,
+                cursor
+            )?;
+            return compare(op, info, first, second);
+        },
+        _ => assert(false, "expected an immediate comparison"),
+    }
+}
+
+const fn immediate_binding(source: Input, target: CheckedBindingTarget, value: ValueID) -> bool {
+    let type = source.bindings[target.holder].value_type;
+    return integer_type(source.program, type).width != 0
+        && immediate(source, value, type, arithmetic_depth, true);
+}
+
+const fn initialize_integer(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    target: CheckedBindingTarget,
+    value: ValueID,
+    cursor: Lookup<(usize, u64)>
+) -> void throw Transfer {
+    let type = source.bindings[target.holder].value_type;
+    let info = integer_type(source.program, type);
+    let initial = integer_operand(addressof(source), &machine, activation, value, info, cursor)?;
+    bind_integer(&machine, target.holder, initial);
+}
+
+// No temporary owner or pending assignment is needed when a local's new
+// value is computed entirely from immediate inputs. Commit only on success.
+const fn immediate_assignment(
+    source: Input,
+    target: ValueID,
+    value: ValueID,
+    project: bool
+) -> bool {
+    match source.expressions[target.index].kind {
+        .Local(_) => {},
+        _ => return false,
+    }
+    let type = source.expressions[target.index].value_type;
+    return integer_type(source.program, type).width != 0
+        && immediate(source, value, type, arithmetic_depth, project);
+}
+
+const fn commit_integer(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    target: ValueID,
+    operation: AssignmentOperation,
+    value: ValueID,
+    cursor: Lookup<(usize, u64)>
+) -> void throw Transfer {
+    let local = match source.expressions[target.index].kind {
+        .Local(id) => id,
+        _ => { assert(false, "immediate assignment has a local target"); },
+    };
+    let info = integer_type(source.program, source.expressions[target.index].value_type);
+    let span = source.expressions[target.index].span;
+    step(source, span, &machine.state)?;
+    let binding = local_slot(machine.tasks[machine.current], activation, local);
+    let stored = machine.tasks[machine.current].bindings[binding].storage;
+    let prior = match stored {
+        .Integer(n) => n,
+        .Owned(held) | .Borrowed(held) => {
+            let object = selected(source.source, span, machine.state.result.memory, held)?;
+            if operation == .Set { 0u64 } else { bits(machine.state.result.memory, object) }
+        },
+    };
+    let right = integer_operand(addressof(source), &machine, activation, value, info, cursor)?;
+    let next = if operation == .Set {
+        right
+    } else {
+        integer_binary(source.source, assignment_binary(operation), info, prior, right, span)?
+    };
+    match stored {
+        .Integer(_) => { machine.tasks[machine.current].bindings[binding].storage = .Integer(
+                next
+            ); },
+        .Owned(held) | .Borrowed(held) => {
+            let slot = object_slot(machine.state.result.memory, held.object.index);
+            machine.state.result.memory.values.payloads[slot].kind = .Integer(next);
+        },
+    }
+}
+
+const fn begin_expression(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    id: ValueID,
+    use: OperandUse,
+    depth: usize
+) -> Completion throw Transfer + ExecutionRequest {
+    match source.expressions[id.index].kind {
+        .Binary(_, _, _) => {
+            // Integer arithmetic preserves the operand type. Comparisons,
+            // conversions and calls keep their usual observation boundaries.
+            let type = source.expressions[id.index].value_type;
+            let info = integer_type(source.program, type);
+            if info.width != 0 && immediate(source, id, type, arithmetic_depth, depth != 0) {
+                let value = integer_operand(
+                    addressof(source),
+                    &machine,
+                    activation,
+                    id,
+                    info,
+                    .Missing
+                )?;
+                let result = store(
+                    &machine.state.result.memory,
+                    {
+                        value_type: type,
+                        kind: .Integer(value)
+                    }
+                );
+                push_value(&machine, result);
+                return .Completed;
+            }
+        },
+        _ => {},
+    }
+    step(source, source.expressions[id.index].span, &machine.state)?;
+    return match source.expressions[id.index].kind {
+        .Local(local_id) => {
+            let held = local_address(source, &machine, activation, local_id);
+            selected(
+                source.source,
+                source.expressions[id.index].span,
+                machine.state.result.memory,
+                held
+            )?;
+            machine.tasks[machine.current].values.push(held);
+            .Completed
+        },
+        .Constant(reference) => {
+            push(&machine, activation, .ProjectedConstant(id));
+            read_constant(
+                source.program,
+                &machine,
+                activation,
+                {
+                    id: reference.root,
+                    source: source.source,
+                    span: source.expressions[id.index].span,
+                    purpose: machine.state.purpose,
+                    ...
+                }
+            )?;
+            machine.tasks[machine.current].pending.pop();
+            project_constant(source, &machine, id)?;
+            .Completed
+        },
+        .Control(id) => {
+            // A region used as an expression owes its caller a value, even
+            // when the region itself checks statements (a frozen block).
+            match source.controls[id.index].kind {
+                .Region(body) => push(&machine, activation, .Region(body, .Value)),
+                _ => push(&machine, activation, .Control(id)),
+            }
+            .Queued
+        },
+        .Propagate(value) => {
+            push(&machine, activation, .Propagate);
+            push(&machine, activation, .Expression(value, use));
+            .Queued
+        },
+        .Freeze(frozen) => {
+            let context = execution_context(machine);
+            machine.state.stage = .Static;
+            if frozen.block_note.is_empty() => machine.state.report_context = .None;
+            push(&machine, activation, .Freeze(context, frozen.block_note));
+            push(
+                &machine,
+                activation,
+                .Operands(id, 0, machine.tasks[machine.current].values.length(), use, .Next)
+            );
+            .Queued
+        },
+        .Report(report) => {
+            require_report_context(source, id, machine.state)?;
+            push(&machine, activation, .ReportCondition(id, {}));
+            match report.condition {
+                .Present(value) => push(&machine, activation, .Expression(value, .Value)),
+                .Absent => {},
+            }
+            .Queued
+        },
+        _ => {
+            let base = machine.tasks[machine.current].values.length();
+            let operands = operand_view(source, &machine, activation, id, 0, base, use, .Next)?;
+            if operands.length() == 0 {
+                complete_operation(source, &machine, activation, id, base, use)?
+            } else if depth != 0 {
+                deliver_operands(
+                    source,
+                    &machine,
+                    activation,
+                    id,
+                    0,
+                    base,
+                    use,
+                    operands,
+                    depth - 1
+                )?
+            } else {
+                push(&machine, activation, .Operands(id, 0, base, use, .Next));
+                .Queued
+            }
+        },
+    };
+}
+
+// A new solution can invalidate a concrete contract while a prepared
+// body still refers to its instance. Resume the same operand boundary,
+// without charging another step or replaying any completed argument.
+private const fn operand_view(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    id: ValueID,
+    index: usize,
+    base: usize,
+    use: OperandUse,
+    phase: OperandPhase
+) -> OperandView<TypeID> throw ExecutionRequest {
+    match source.expressions[id.index].kind {
+        .Call(target, _) if machine.state.stage == .Static => {
+            let callable = match target {
+                .Instance(function) => source.program.functions[function.index].callable,
+                .Source(key) => key,
+            };
+            match source.program.callables[callable.index].product {
+                .Ready(_) => {},
+                _ => {
+                    push(&machine, activation, .Operands(id, index, base, use, phase));
+                    throw .Contract(callable);
+                },
+            }
+        },
+        _ => {},
+    }
+    return OperandView<TypeID>::of(
+        source.expressions[id.index].kind,
+        closed_cpp_operands(
+            source.expressions[id.index].kind,
+            source.program.types,
+            source.expressions[id.index].value_type
+        ),
+        source.program.callables,
+        source.program.functions,
+        use
+    );
+}
+
+private const fn execution_operand(
+    source: Input,
+    id: ValueID,
+    operands: OperandView<TypeID>,
+    index: usize
+) -> CheckedOperand {
+    let operand = operands.at(index);
+    if operand.use != .Read => return operand;
+    match source.expressions[id.index].kind {
+        .Call(target, _) => {
+            let argument_index = operand.value.index;
+            if source.expressions[argument_index].has_place
+                && !has(
+                    source.program.type_contents,
+                    source.expressions[argument_index].value_type,
+                    .Storage
+                )
+                && stable_read(source.program, target, index) =>
+                return {
+                    value: operand.value,
+                    use: .Place
+                };
+        },
+        _ => {},
+    }
+    return operand;
+}
+
+// Reconstruct the view only when resuming. Ordinary descent already has it.
+const fn resume_operands(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    id: ValueID,
+    start: usize,
+    base: usize,
+    use: OperandUse,
+    phase: OperandPhase,
+    depth: usize
+) -> Completion throw Transfer + ExecutionRequest {
+    let operands = operand_view(source, &machine, activation, id, start, base, use, phase)?;
+    var index = start;
+    if phase == .Acquire {
+        let operand = execution_operand(source, id, operands, index);
+        acquire_result(source, &machine, operand.value, operand.use)?;
+        index += 1;
+    }
+    return deliver_operands(source, &machine, activation, id, index, base, use, operands, depth)?;
+}
+
+private const fn deliver_operands(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    id: ValueID,
+    start: usize,
+    base: usize,
+    use: OperandUse,
+    operands: OperandView<TypeID>,
+    depth: usize
+) -> Completion throw Transfer + ExecutionRequest {
+    var index = start;
+    while index < operands.length() {
+        let operand = execution_operand(source, id, operands, index);
+        match source.expressions[operand.value.index].kind {
+            .Local(local) => {
+                // A local read cannot suspend. Deliver its checked address at
+                // this operand boundary without staging an unfinished result.
+                step(source, source.expressions[operand.value.index].span, &machine.state)?;
+                let held = local_address(source, &machine, activation, local);
+                acquire_address(source, &machine, operand.value, operand.use, held)?;
+                index += 1;
+                continue;
+            },
+            .Null | .Integer(_) | .Floating(_) | .Character(_) | .Boolean(_) | .Text(_) => {
+                step(source, source.expressions[operand.value.index].span, &machine.state)?;
+                let value = apply(
+                    source,
+                    operand.value,
+                    Arguments::of([]),
+                    operand.use,
+                    &machine.state
+                )?;
+                // The literal has just produced a fresh root, without observing any place.
+                push_value(&machine, value);
+                index += 1;
+                continue;
+            },
+            _ => {},
+        }
+        push(&machine, activation, .Operands(id, index, base, use, .Acquire));
+        let completion = begin_expression(
+            source,
+            &machine,
+            activation,
+            operand.value,
+            operand.use,
+            depth
+        )?;
+        if completion == .Queued {
+            return .Queued;
+        }
+        machine.tasks[machine.current].pending.pop();
+        acquire_result(source, &machine, operand.value, operand.use)?;
+        index += 1;
+    }
+    return complete_operation(source, &machine, activation, id, base, use)?;
+}

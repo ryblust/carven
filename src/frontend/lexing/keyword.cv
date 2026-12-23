@@ -1,0 +1,61 @@
+import .token using TokenKind;
+import std::collections using StaticIndex;
+
+private struct Keyword {
+    text: str,
+    kind: TokenKind,
+}
+
+private const keywords: [Keyword] = [
+    { "fn", .Fn },
+    { "let", .Let },
+    { "var", .Var },
+    { "return", .Return },
+    { "if", .If },
+    { "else", .Else },
+    { "while", .While },
+    { "break", .Break },
+    { "continue", .Continue },
+    { "struct", .Struct },
+    { "enum", .Enum },
+    { "true", .True },
+    { "false", .False },
+    { "import", .Import },
+    { "using", .Using },
+    { "as", .As },
+    { "private", .Private },
+    { "export", .Export },
+    { "async", .Async },
+    { "await", .Await },
+    { "catch", .Catch },
+    { "class", .Class },
+    { "const", .Const },
+    { "for", .For },
+    { "in", .In },
+    { "is", .Is },
+    { "match", .Match },
+    { "nullptr", .Nullptr },
+    { "rethrow", .Rethrow },
+    { "test", .Test },
+    { "throw", .Throw },
+    { "try", .Try },
+];
+
+private const index = StaticIndex<str>::new(const for keyword in keywords => keyword.text);
+
+const fn classify(text: str) -> TokenKind =>
+    match index.find(text) {
+        .Found(position) => keywords[position].kind,
+        .Missing => .Identifier,
+    };
+
+test "Lexer: keyword lookup distinguishes vocabulary from identifiers" {
+    for keyword in keywords {
+        check(classify(keyword.text) == keyword.kind);
+    }
+    check(classify("returning") == .Identifier);
+    check(classify("identifier_long_enough_to_wrap_the_hash_331") == .Identifier);
+    check(classify("While") == .Identifier);
+    check(classify("testing") == .Identifier);
+    check(classify("") == .Identifier);
+}

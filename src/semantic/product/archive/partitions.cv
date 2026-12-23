@@ -1,0 +1,253 @@
+import .interfaces using { ArchivedInterfaces, read_interfaces }
+import .layouts using read_layouts;
+import .model using { ArchiveView, CandidateHeader, DefinitionArchive, InterfacePartition }
+import .pack using { archive_parts, archive_product }
+import project.names using RetainedModules;
+import project.publication using ModuleNames;
+import semantic.product.codec.binary using { ArchiveRange, ProductError, Writer }
+import semantic.product.proof.observations using ObservationBank;
+import semantic.product.reference.restore using { ReferenceGraph, bytes_at }
+import std::collections using { HashMap, HashSet }
+
+struct InterfaceDomain {
+    archive: ArchivedInterfaces,
+    graph: ReferenceGraph,
+    positions: Vector<usize>,
+}
+
+// The scheduler uses one current graph. Each node retains its pack-local
+// decoding domain, even when a producer now comes from a different pack.
+struct ArchivedCandidates {
+    prior: DefinitionArchive,
+    domains: Vector<InterfaceDomain>,
+    headers: Vector<CandidateHeader>,
+    packs: Vector<usize>,
+    origins: Vector<usize>,
+    observations: ObservationBank,
+}
+
+const fn empty_candidates() -> ArchivedCandidates => {
+    observations: ObservationBank::new(),
+    ...
+};
+
+const fn pack_view(archive: DefinitionArchive, pack: usize) -> ArchiveView => {
+    bytes: if pack == 0 { archive.bytes } else { archive.retained[pack - 1].bytes }
+};
+
+const fn pack_owners(archive: DefinitionArchive, pack: usize) -> [String] =>
+    if pack == 0 { archive.owners } else { archive.retained[pack - 1].owners };
+
+// A publication rewrites its working pack and may keep a single immutable
+// base. Updating one owner cannot strand a previous working pack in the index.
+const fn base_pack(archive: DefinitionArchive) -> usize => archive.retained.length();
+
+private const fn key(header: CandidateHeader) -> str =>
+    if header.declaration { header.owner.as_str() } else { header.application_key.as_str() };
+
+private const fn position(indices: HashMap<String, usize>, name: String) -> usize {
+    let found = indices.find(name);
+    return if found != nullptr { *found } else { ~0usize };
+}
+
+private const fn relocate_edges(
+    domain: InterfaceDomain,
+    indices: HashMap<String, usize>,
+    local: [usize],
+    external: [String]
+) -> (Vector<usize>, bool) {
+    var edges: Vector<usize> = [];
+    var complete = true;
+    for slot in local {
+        let global = domain.positions[slot];
+        let target = if global != ~0usize {
+            global
+        } else {
+            position(indices, key(domain.archive.candidates[slot]))
+        };
+        if target == ~0usize {
+            complete = false;
+        } else {
+            edges.push(target);
+        }
+    }
+    for name in external {
+        let target = position(indices, name);
+        if target == ~0usize {
+            complete = false;
+        } else {
+            edges.push(target);
+        }
+    }
+    return (&&edges, complete);
+}
+
+const fn collect_candidates(
+    archive: DefinitionArchive,
+    partitioned: bool
+) -> ArchivedCandidates throw ProductError {
+    if archive.retained.length() > 1 =>
+        throw ProductError { message: "an archive has multiple bases" };
+    var result = empty_candidates();
+    result.prior = archive;
+    var indices = HashMap<String, usize>::new();
+    var owners = HashSet<String>::new();
+    for pack in 0..archive.retained.length() + 1 {
+        let view = pack_view(archive, pack);
+        let headers = read_interfaces(view)?;
+        var active = HashSet<String>::new();
+        for owner in pack_owners(archive, pack) {
+            let name = owner;
+            let key = owner;
+            if !owners.insert(&&name) || !active.insert(&&key) =>
+                throw ProductError { message: "a source interface partition has multiple owners", };
+        }
+        var positions: Vector<usize> = [];
+        for header in headers.candidates {
+            if !header.available || (partitioned && !active.contains(header.module)) {
+                positions.push(~0usize);
+                continue;
+            }
+            let index = result.headers.length();
+            positions.push(index);
+            let name: String = key(header);
+            if name.is_empty() || !indices.insert(&&name, &&index) => throw ProductError {
+                message: "multiple interface records publish the same identity",
+            };
+            result.headers.push(header);
+            result.packs.push(pack);
+        }
+        let graph = ReferenceGraph::read(view, headers.references)?;
+        result.domains.push({
+            archive: &&headers,
+            graph: &&graph,
+            positions: &&positions,
+        });
+    }
+
+    var pack = result.domains.length();
+    while pack != 0 {
+        pack -= 1;
+        result.observations.append(
+            pack,
+            pack_view(archive, pack).bytes,
+            result.domains[pack].archive.observations
+        )?;
+    }
+    for index in 0..result.headers.length() {
+        let pack = result.packs[index];
+        let header = addressof(result.headers[index]);
+        result.origins.push(
+            if header->declaration { index } else { position(indices, header->owner) }
+        );
+        let (producers, complete) = relocate_edges(
+            result.domains[pack],
+            indices,
+            header->producers,
+            header->external_producers
+        );
+        let (callees, _) = relocate_edges(
+            result.domains[pack],
+            indices,
+            header->runtime_callees,
+            header->external_callees
+        );
+        if !complete => result.headers[index].scope = .Observations;
+        result.headers[index].producers = &&producers;
+        result.headers[index].runtime_callees = &&callees;
+    }
+
+    return result;
+}
+
+private const fn copy_blob(
+    &output: Writer,
+    base: ArchiveView,
+    span: ArchiveRange
+) throw ProductError {
+    let bytes = bytes_at(base, span)?;
+    output.count(bytes.length());
+    output.append(bytes);
+}
+
+private const fn retained_base(
+    base: ArchiveView,
+    headers: ArchivedInterfaces,
+    keep: RetainedModules
+) -> Vector<u8> throw ProductError {
+    var interfaces = Writer::archive();
+    copy_blob(&interfaces, base, headers.references)?;
+    copy_blob(&interfaces, base, headers.observations)?;
+    interfaces.count(headers.candidates.length());
+    var active = HashSet<String>::new();
+    for header in headers.candidates {
+        if header.available && keep.contains(header.module) {
+            interfaces.append(bytes_at(base, header.record)?);
+            let owner = header.owner;
+            active.insert(&&owner);
+        } else {
+            // Producer edges can still name this slot. Its identity is enough
+            // to find the current owner without retaining its obsolete proof.
+            interfaces.text(header.owner);
+            interfaces.text(header.application_key);
+            interfaces.boolean(false);
+        }
+    }
+    let parts = archive_parts(base)?;
+    let layouts = read_layouts(base)?;
+    if layouts.is_empty() =>
+        return archive_product(interfaces.view(), bytes_at(base, parts.layouts)?).bytes;
+    var records: Vector<ArchiveRange> = [];
+    for layout in layouts {
+        if active.contains(layout.owner) => records.push(layout.record);
+    }
+    var output = Writer::archive();
+    copy_blob(&output, base, layouts[0].references)?;
+    output.count(records.length());
+    for record in records {
+        output.append(bytes_at(base, record)?);
+    }
+    return archive_product(interfaces.view(), output.view()).bytes;
+}
+
+const fn retain_partitions(
+    archived: ArchivedCandidates,
+    names: ModuleNames,
+    retained: [bool],
+    retained_index: ptr<HashMap<String, usize>>
+) -> Vector<InterfacePartition> throw ProductError {
+    var any = false;
+    for selected in retained {
+        if selected {
+            any = true;
+            break;
+        }
+    }
+    if !any => return [];
+    let keep = RetainedModules::new(names, retained, retained_index);
+    let prior = archived.prior;
+    let pack = base_pack(prior);
+    let previous = pack_owners(prior, pack);
+    var owners: Vector<String> = [];
+    for owner in previous {
+        if keep.contains(owner) => owners.push(owner);
+    }
+    if owners.is_empty() => return [];
+    let base = pack_view(prior, pack);
+    if owners.length() < previous.length() => return [
+        {
+            owners: &&owners,
+            bytes: retained_base(base, archived.domains[pack].archive, keep)?,
+            ...
+        }
+    ];
+    let identity = if pack == 0 { prior.identity } else { prior.retained[pack - 1].identity };
+    let bytes = Vector<u8>::from_slice(base.bytes);
+    return [
+        {
+            identity: &&identity,
+            owners: &&owners,
+            bytes: &&bytes
+        }
+    ];
+}

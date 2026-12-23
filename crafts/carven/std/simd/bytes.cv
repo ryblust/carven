@@ -1,4 +1,6 @@
-// Explicit 32-byte logical operations; no runtime dispatch.
+import std::simd using { mask32, u8x16, u8x32 }
+
+// Use `active` to exclude zero padding in the final block, especially when searching for zero.
 export struct ByteBlock {
     value: u8x32,
     active: mask32,
@@ -6,14 +8,15 @@ export struct ByteBlock {
     length: usize,
 }
 
-export const fn block_count(bytes: [u8]) -> usize {
+// Counts a partial final block as one block.
+export const fn byte_block_count(bytes: [u8]) -> usize {
     let full = bytes.length() / 32;
     if bytes.length() % 32 == 0 => return full;
     return full + 1;
 }
 
-// offset may equal length: the returned block is empty and has no active lanes.
-export const fn load_block(bytes: [u8], offset: usize) -> ByteBlock {
+// The offset may equal the input length. In that case no lanes are active.
+export const fn load_bytes(bytes: [u8], offset: usize) -> ByteBlock {
     let value = u8x32::load_partial(bytes, offset, 0);
     var count = bytes.length() - offset;
     if count > 32 => count = 32;
@@ -27,20 +30,76 @@ export const fn load_block(bytes: [u8], offset: usize) -> ByteBlock {
 
 export const fn count_byte(bytes: [u8], needle: u8) -> usize {
     var count: usize = 0;
-    for index in 0..block_count(bytes) {
-        let block = load_block(bytes, index * 32);
+    for index in 0..byte_block_count(bytes) {
+        let block = load_bytes(bytes, index * 32);
         count += ((block.value == needle) & block.active).count();
     }
     return count;
 }
 
+// Returns the first matching byte offset, or the input length if there is no match.
 export const fn find_byte(bytes: [u8], needle: u8) -> usize {
-    for index in 0..block_count(bytes) {
-        let block = load_block(bytes, index * 32);
-        let matched = (block.value == needle) & block.active;
-        if matched.any() => return block.offset + matched.first_or(32);
+    var remaining = bytes;
+    while remaining.length() >= 32 {
+        let matched = u8x32::load(remaining, 0) == needle;
+        if matched.any() => return bytes.length() - remaining.length() + matched.first_or(0);
+        remaining = remaining.slice(32, remaining.length());
+
+        // Only skip groups with no hits. Resolve the first hit in address order.
+        const blocks = 4usize;
+        const width = blocks * 32;
+        while remaining.length() >= width {
+            var parts = [mask32::prefix(0); blocks];
+            var matches = mask32::prefix(0);
+            const for block in 0..blocks {
+                parts[block] = u8x32::load(remaining, block * 32) == needle;
+                matches = matches | parts[block];
+            }
+            if matches.any() {
+                const for block in 0..blocks {
+                    if parts[block].any() => return bytes.length() - remaining.length() + block * 32
+                    + parts[block].first_or(0);
+                }
+            }
+            remaining = remaining.slice(width, remaining.length());
+        }
+    }
+
+    var offset = bytes.length() - remaining.length();
+    for byte in remaining {
+        if byte == needle => return offset;
+        offset += 1;
     }
     return bytes.length();
+}
+
+export const fn equal_bytes(left: [u8], right: [u8]) -> bool {
+    let length = left.length();
+    if length != right.length() => return false;
+    if length == 0 => return true;
+    if left[0] != right[0] => return false;
+
+    var offset: usize = 1;
+    if length >= 16 {
+        offset = 0;
+        while length - offset >= 32 {
+            if !(u8x32::load(left, offset) == u8x32::load(right, offset)).all() => return false;
+            offset += 32;
+        }
+        if length - offset >= 16 {
+            if !(u8x16::load(left, offset) == u8x16::load(right, offset)).all() => return false;
+            offset += 16;
+        }
+        if offset == length => return true;
+        // The final block overlaps bytes already checked and ends at the boundary.
+        let last = length - 16;
+        return (u8x16::load(left, last) == u8x16::load(right, last)).all();
+    }
+    while offset < length {
+        if left[offset] != right[offset] => return false;
+        offset += 1;
+    }
+    return true;
 }
 
 export const fn ascii_digit(bytes: u8x32) -> mask32 => (bytes >= 0x30) & (bytes <= 0x39);

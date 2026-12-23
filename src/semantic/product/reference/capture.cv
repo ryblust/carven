@@ -1,0 +1,401 @@
+import .context using { Encoder, domain_index }
+import .identity using { definition_key }
+import semantic.callable.contracts using { definition_source }
+import semantic.product.archive.model using { RootAttachment }
+import semantic.product.codec.atoms using { write_bound_type_id }
+import semantic.product.codec.binary using { ProductError, Writer }
+import semantic.product.codec.body using { write_instance_arguments }
+import semantic.product.codec.frames using { EncodedFrame, finish_frame, flush_frame, write_frame }
+import semantic.product.codec.roots using {
+    write_source_occurrence,
+    write_static_root,
+    write_static_root_context
+}
+import semantic.product.codec.types using {
+    write_bound_kind,
+    write_callable_application,
+    write_failure_set,
+    write_type_kind
+}
+import semantic.product.proof.binding using { BoundInputs, BoundObservations }
+import semantic.product.proof.observations using {
+    ObservationWriter,
+    observation_encoding,
+    set_query_environment,
+    write_expected_input
+}
+import semantic.program.catalog using { CatalogView }
+import semantic.program.inputs using {
+    ExpectedInput,
+    InputEvidence,
+    InputSubject,
+    Inputs,
+    same_evidence
+}
+import semantic.program.model using { CallableID, StaticRootID }
+import semantic.type.forms using { BoundKind, nominal_instance }
+import source.text using span_bytes;
+import std::collections using { ByteDigest, Lookup }
+
+struct ReferenceRecords {
+    groups: [Vector<EncodedFrame>; 7],
+    observations: ObservationWriter,
+    base_length: usize,
+    bound_slots: Vector<usize>,
+    mapped: Vector<usize>,
+}
+
+const fn reference_records(bound_count: usize, base_length: usize) -> ReferenceRecords {
+    var result = ReferenceRecords {
+        base_length: base_length,
+        observations: ObservationWriter::new(),
+        ...
+    };
+    for _ in 0..bound_count {
+        result.bound_slots.push(~0usize);
+    }
+    return result;
+}
+
+const fn rollback_observation_slots(&records: ReferenceRecords, checkpoint: usize) {
+    while records.mapped.length() > checkpoint {
+        let slot = records.mapped.pop();
+        records.bound_slots[slot] = ~0usize;
+    }
+}
+
+const fn static_input(subject: InputSubject) -> bool =>
+    match subject {
+        .Static(_, _)
+            | .RootLookup(_, _)
+            | .RootType(_)
+            | .Property(_, _, _)
+            | .Proof(_, _, _) => true,
+        _ => false,
+    };
+
+const fn append_producer(&output: Vector<CallableID>, callable: CallableID) {
+    for previous in output {
+        if previous.index == callable.index => return;
+    }
+    output.push(callable);
+}
+
+const fn append_input_producer(&output: Vector<CallableID>, subject: InputSubject) {
+    match subject {
+        .Callable(callable, facet) if facet == .Failures || facet == .Access =>
+            append_producer(&output, callable),
+        _ => {},
+    }
+}
+
+// The interface already delivers its own normalized signature. Preserve the
+// actual read and its demand without recording a second copy of that fact.
+private const fn write_owner_signature(
+    &output: Writer,
+    input: ExpectedInput,
+    owner: Lookup<CallableID>,
+    head: InputEvidence
+) -> bool {
+    match (input.read.subject, owner, head) {
+        (.Callable(id, .Signature), .Found(callable), .Known(_, _))
+        if id.index == callable.index && same_evidence(input.expected, head) => {
+            output.byte(if input.read.demand == .Require { 4u8 } else { 3u8 });
+            return true;
+        },
+        _ => return false,
+    }
+}
+
+const fn write_input_frames(
+    &encoder: Encoder,
+    &observations: ObservationWriter,
+    inputs: Inputs,
+    owner: Lookup<CallableID>,
+    head: InputEvidence
+) -> Vector<u8> {
+    var phases: [Writer; 2] = [Writer::archive(), Writer::archive()];
+    for input in inputs.view() {
+        if write_owner_signature(&phases[0], input, owner, head) => continue;
+        match observation_encoding(input.read.subject, owner) {
+            .Inline => {
+                let phase = if static_input(input.read.subject) { 1usize } else { 0usize };
+                phases[phase].byte(0);
+                write_expected_input(&encoder, input);
+                flush_frame(&phases[phase], &encoder);
+            },
+            .SharedStructure => {
+                phases[0].byte(1);
+                phases[0].count(observations.intern(&encoder, input));
+            },
+            .SharedQuery => {
+                phases[1].byte(1);
+                phases[1].count(observations.intern(&encoder, input));
+            },
+            .OwnerQuery => {
+                var template = input;
+                set_query_environment(&template, .Module);
+                phases[1].byte(2);
+                phases[1].count(observations.intern(&encoder, template));
+            },
+        }
+    }
+    return write_input_phases(phases);
+}
+
+const fn write_bound_input_frames(
+    &encoder: Encoder,
+    &records: ReferenceRecords,
+    proof: BoundInputs,
+    observations: BoundObservations,
+    &dependencies: Vector<CallableID>,
+    callable: CallableID,
+    head: InputEvidence
+) -> Vector<u8> {
+    var phases: [Writer; 2] = [Writer::archive(), Writer::archive()];
+    let shared = observations.inputs();
+    for phase in 0usize..2 {
+        for use in proof.phases[phase] {
+            match use {
+                .Local(slot) => {
+                    let input = proof.locals[slot];
+                    if phase == 0
+                        && write_owner_signature(&phases[0], input, .Found(callable), head) =>
+                        continue;
+                    append_input_producer(&dependencies, input.read.subject);
+                    phases[phase].byte(0);
+                    write_expected_input(&encoder, input);
+                    flush_frame(&phases[phase], &encoder);
+                },
+                .Shared(slot) | .Owner(slot) => {
+                    // Contract edges survive even when their evidence is settled.
+                    if phase == 0 =>
+                        append_input_producer(&dependencies, shared[slot].read.subject);
+                    let tag = match use {
+                        .Owner(_) => 2u8,
+                        _ => 1u8
+                    };
+                    if records.bound_slots[slot] == ~0usize {
+                        let identity = observations.identity(slot);
+                        records.bound_slots[slot] = if identity < records.base_length {
+                            records.observations.inherit(identity)
+                        } else { records.observations.intern(&encoder, shared[slot]) };
+                        records.mapped.push(slot);
+                    }
+                    phases[phase].byte(tag);
+                    phases[phase].count(records.bound_slots[slot]);
+                },
+            }
+        }
+    }
+    return write_input_phases(phases);
+}
+
+private const fn write_input_phases(phases: [Writer; 2]) -> Vector<u8> {
+    var output = Writer::archive();
+    for phase in phases {
+        output.count(phase.position());
+        output.append(phase.view());
+    }
+    return output.finish();
+}
+
+private const fn write_root_record(
+    &encoder: Encoder,
+    &observations: ObservationWriter,
+    catalog: CatalogView,
+    roots: [RootAttachment],
+    index: usize
+) throw ProductError {
+    let key = catalog.roots.sources[index].key;
+    match key.environment {
+        .Instance(_) | .Test(_) => throw ProductError {
+            message: "an execution-local root is not a source definition input",
+        },
+        _ => {},
+    }
+    let previous_source = encoder.source;
+    let previous_origin = encoder.origin;
+    var owner = catalog.declarations.length();
+    match key.environment {
+        .Callable(callable) => { owner = catalog.callables[callable.index].definition.index; },
+        _ => match key.site {
+            .Expression(expression) => {
+                let span = encoder.modules[expression.source].syntax.expressions[expression.initializer.index].span;
+                var width = ~0usize;
+                for declaration in 0..catalog.declarations.length() {
+                    match catalog.declarations[declaration].origin {
+                        .Source(origin) if origin.source == expression.source
+                            && origin.span.start <= span.start
+                            && origin.span.end >= span.end => {
+                            if origin.span.end as usize - (origin.span.start as usize) < width {
+                                owner = declaration;
+                                width = origin.span.end as usize - origin.span.start as usize;
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        },
+    }
+    if owner == catalog.declarations.length() =>
+        throw ProductError { message: "a static definition has no stable source owner", };
+
+    let origin = definition_source(catalog.declarations, { index: owner });
+    encoder.source = origin.source;
+    encoder.origin = origin.span;
+    write_source_occurrence(&encoder, key);
+    let key_frame = finish_frame(&encoder);
+    var attachment = roots.length();
+    for at in 0..roots.length() {
+        if roots[at].id.index == index => attachment = at;
+    }
+    var inputs: Vector<u8> = [];
+    var payload = EncodedFrame {};
+    // A suspended region still needs the source bindings of its iteration.
+    if attachment != roots.length()
+        && (!roots[attachment].request.inputs.complete()
+            || !roots[attachment].request.suspended.is_empty())
+    {
+        attachment = roots.length();
+    }
+    if attachment != roots.length() {
+        inputs = write_input_frames(
+            &encoder,
+            &observations,
+            roots[attachment].request.inputs,
+            .Missing,
+            .Missing
+        );
+        write_static_root(&encoder, catalog, roots[attachment].request.root);
+        write_static_root_context(&encoder, roots[attachment].request.context);
+        payload = finish_frame(&encoder);
+    }
+
+    encoder.output.boolean(attachment != roots.length());
+    encoder.output.text(definition_key(catalog.declarations, { index: owner }));
+    encoder.output.text(encoder.modules[encoder.source].name);
+    var digest = ByteDigest::new();
+    digest.update(span_bytes(encoder.modules[encoder.source].source.bytes, encoder.origin));
+    let hash = digest.value();
+    encoder.output.integer(hash.0);
+    encoder.output.integer(hash.1);
+    var constant = String {};
+    for declaration in 0..catalog.declarations.length() {
+        match catalog.declarations[declaration].kind {
+            .Constant(id) if id.index == index => {
+                constant = definition_key(catalog.declarations, { index: declaration });
+            },
+            _ => {},
+        }
+    }
+    encoder.output.text(constant);
+    encoder.output.count(encoder.origin.start as usize);
+    encoder.output.count(encoder.origin.end as usize);
+    write_frame(&encoder.output, key_frame);
+    encoder.output.count(inputs.length());
+    encoder.output.append(inputs);
+    write_frame(&encoder.output, payload);
+    encoder.source = previous_source;
+    encoder.origin = previous_origin;
+}
+
+// The traversal adds only referenced identities. Hash buckets and construction
+// states are rebuilt by the current owners, never serialized.
+const fn collect_references(
+    &encoder: Encoder,
+    catalog: CatalogView,
+    roots: [RootAttachment],
+    &records: ReferenceRecords
+) throw ProductError {
+    var changed = true;
+    while changed {
+        changed = false;
+        for group in 0usize..7 {
+            while records.groups[group].length() < encoder.references.length(group) {
+                changed = true;
+                let index = encoder.references.value(group, records.groups[group].length());
+                match group {
+                    0 => encoder.output.text(
+                        definition_key(catalog.declarations, { index: index })
+                    ),
+                    1 => write_callable_application(&encoder, catalog.callable_applications[index]),
+                    2 => {
+                        let kind = catalog.types[index].kind;
+                        let nominal = match kind {
+                            .Record(_) | .Enum(_) => true,
+                            _ => false,
+                        };
+                        encoder.output.boolean(nominal);
+                        if nominal {
+                            let instance = nominal_instance(catalog.type_forms, { index: index });
+                            if instance == nullptr => throw ProductError {
+                                message: "a nominal type has no definition application",
+                            };
+                            write_bound_type_id(&encoder, instance->application);
+                        } else {
+                            write_type_kind(&encoder, kind);
+                        }
+                    },
+                    3 => {
+                        let kind: BoundKind = match catalog.type_forms.nodes[index].kind {
+                            .Apply(application) => .Apply({
+                                definition: application.definition,
+                                arguments: application.arguments,
+                                members: .Unprepared,
+                            }),
+                            other => other,
+                        };
+                        write_bound_kind(&encoder, kind);
+                    },
+                    4 => write_failure_set(&encoder, catalog.type_forms.failure_sets[index]),
+                    5 => write_root_record(&encoder, &records.observations, catalog, roots, index)?,
+                    6 => write_instance_arguments(
+                        &encoder,
+                        {
+                            callable: catalog.functions[index].callable,
+                            arguments: Vector<StaticRootID>::from_slice(
+                                catalog.instances.arguments[index]
+                            ),
+                        }
+                    ),
+                    _ => assert(false, "reference groups have an explicit domain"),
+                }
+                let frame = finish_frame(&encoder);
+                if group < 5 {
+                    for use in frame.uses {
+                        if domain_index(use.domain) >= 5 => throw ProductError {
+                            message: "a shared identity recipe retains a consumer-local reference",
+                        };
+                    }
+                }
+                records.groups[group].push(&&frame);
+            }
+        }
+    }
+}
+
+const fn write_references(&output: Writer, records: ReferenceRecords) {
+    write_reference_groups(&output, records, 0, 5);
+}
+
+const fn write_local_references(&output: Writer, records: ReferenceRecords) {
+    write_reference_groups(&output, records, 5, 7);
+}
+
+private const fn write_reference_groups(
+    &output: Writer,
+    records: ReferenceRecords,
+    first: usize,
+    end: usize
+) {
+    for index in first..end {
+        let group = records.groups[index];
+        output.count(group.length());
+        for record in group {
+            write_frame(&output, record);
+        }
+    }
+}

@@ -1,0 +1,141 @@
+import .command using ProjectRequest;
+import .diagnostic using render;
+import .model using { DriverError, from_load }
+import compilation.product using { ProductError, compile_product }
+import compilation.publication using write_product;
+import compilation.report using CompilationFailure;
+import compilation.request using ProductRequest;
+import evaluation.native.model using { ExecutionInput, execution_input }
+import project.model using LoadError;
+import std::build using { BuildError, BuildPlan }
+import std::build.actions using run_command;
+import std::build.command using Command;
+import std::compiler using { CompilerError, NominalLayout }
+import std::compiler.timing using { begin_phase, end_phase }
+import std::fs using { FileError, canonical, join }
+import "../evaluation/native/build.hpp" using carven::evaluation::native;
+
+private import(cpp) const fn build_catalog(
+    command: Command,
+    query: bool
+) -> native::Catalog = ::carven::evaluation::native::build_catalog;
+
+const fn host_binding(name: str) -> bool => native::host_binding(name) as bool;
+
+const fn publish(request: ProductRequest) throw LoadError + CompilationFailure + ProductError {
+    var result = compile_product(request, host_binding)?;
+    match result {
+        .Current => {},
+        .Files(&product) => {
+            product.output.publish();
+            begin_phase("Artifact writing");
+            write_product(&product)?;
+            end_phase("Artifact writing");
+        },
+        .Preview(_, _) => assert(false, "a file destination publishes a product"),
+    }
+}
+
+private const fn failed(error: DriverError) -> CompilerError => {
+    message: "carven compile failed with exit code 1",
+    diagnostics: render(error),
+};
+
+private export(cpp) const fn compile(
+    root: String,
+    &&sources: Vector<String>,
+    directory: String,
+    no_entry: bool,
+    needs_entry: bool,
+    state: String,
+    testing: bool,
+    &&roots: Vector<String>,
+    &&excluded: Vector<String>,
+    &&checked: Vector<String>,
+    independent: bool,
+    &&layouts: Vector<NominalLayout>,
+    archive: bool,
+    &&manifests: Vector<String>,
+    &&digests: Vector<String>
+) throw CompilerError {
+    assert(manifests.length() == digests.length());
+    var implementations: Vector<(String, String)> = [];
+    for i in 0..manifests.length() {
+        implementations.push((manifests[i], digests[i]));
+    }
+    try {
+        publish({
+            root: root,
+            sources: &&sources,
+            destination: .Directory(directory),
+            mode: if testing { .Tests(
+                    .Found({
+                        roots: &&roots,
+                        excluded: &&excluded,
+                        checked: &&checked,
+                        independent: independent
+                    })
+                ) } else if no_entry { .Library(state) }
+            else if needs_entry { .Executable(state) }
+            else { .Program(state) },
+            layouts: &&layouts,
+            implementations: if archive { .Found(&&implementations) } else { .Missing },
+            ...
+        })?;
+    } catch {
+        LoadError(error) => throw failed(from_load(error)),
+        CompilationFailure(failure) => {
+            print(failure.output.text(.Standard));
+            var diagnostics = failure.output.text(.Error);
+            diagnostics.append(render(.Compilation(failure.issues)));
+            throw CompilerError {
+                message: "carven compile failed with exit code 1",
+                diagnostics: diagnostics,
+            };
+        },
+        ProductError(.Invalid(message)) => throw failed(.Product(message)),
+        ProductError(.IO(error)) => throw failed(.Filesystem(error)),
+    }
+}
+
+private export(cpp) const fn project(plan: BuildPlan, command: Command) throw BuildError =>
+    run_command(plan, command)?;
+
+const fn build_input(budget: usize, command: Command) -> ExecutionInput {
+    let query = command.mode == .Query;
+    var input = execution_input(budget, .Linked(build_catalog(command, query)));
+    input.live_output = !query;
+    input.script_diagnostics = true;
+    return input;
+}
+
+const fn script_input(input: ExecutionInput) -> ExecutionInput {
+    var result = input;
+    result.native = .Linked(
+        build_catalog(
+            {
+                mode:.Build,
+                ...
+            },
+            false
+        )
+    );
+    return result;
+}
+
+const fn project_failure(request: ProjectRequest, failure: LoadError) -> DriverError {
+    if request.source == "build.cv" {
+        match failure {
+            .IO(issue) => {
+                let expected = try {
+                    join(canonical(".")?, request.source)
+                } catch {
+                    FileError(_) => String {},
+                };
+                if issue.path == expected => return .ProjectScript(issue);
+            },
+            _ => {},
+        }
+    }
+    return from_load(failure);
+}

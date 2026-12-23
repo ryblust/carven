@@ -1,0 +1,152 @@
+import std::core using NumberParseError;
+import std::fs using { FileError, read_bytes }
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::time using { TimePoint, TimeRangeError }
+import std::utf using UTF8Error;
+import "memory.hpp" using json_probe;
+
+private import(cpp) fn begin() = ::json_probe::begin;
+private import(cpp) fn end() = ::json_probe::end;
+private import(cpp) fn show() = ::json_probe::show;
+
+private const fn accepted(bytes: [u8]) -> u64 =>
+    try {
+        JSONValue::validate_bytes(bytes)?;
+        1u64
+    } catch {
+        JSONParseError(_) | UTF8Error(_) => 0u64,
+    };
+
+private const fn parse(bytes: [u8]) -> JSONValue =>
+    try {
+        JSONValue::parse_bytes(bytes)?
+    } catch {
+        JSONParseError(_) | UTF8Error(_) => {
+            assert(false, "an owning-tree workload must be valid JSON");
+        },
+    };
+
+private const fn checksum(value: JSONValue) -> u64 throw JSONValueError {
+    var total = 1u64;
+    match value.kind() {
+        .Number => { total += value.number_text()?.byte_length() as u64; },
+        .String => { total += value.as_str()?.byte_length() as u64; },
+        .Array => {
+            for item in value.elements()? {
+                total += checksum(item)?;
+            }
+        },
+        .Object => {
+            for (key, item) in value.members()? {
+                total += key.byte_length() as u64 + checksum(item)?;
+            }
+        },
+        _ => {},
+    }
+    return total;
+}
+
+private const fn field_bytes(value: JSONValue) -> str throw JSONValueError =>
+    if value.kind() == .Number { value.number_text()? } else { value.as_str()? };
+
+private const fn selected_field(document: JSONValue, key: str) -> u64 throw JSONValueError {
+    let records = document.elements_at("records")?;
+    if records.is_empty() => return 0;
+    let entries = records[0].members()?;
+    var index = entries.length();
+    while index > 0 {
+        index -= 1;
+        if entries[index].0.as_str() != key => continue;
+        var hash = 0xcbf29ce484222325u64;
+        for byte in field_bytes(entries[index].1)?.bytes {
+            hash = (hash ^ (byte as u64)) * 0x100000001b3u64;
+        }
+        return hash;
+    }
+    return 0;
+}
+
+private const fn selected(bytes: [u8], key: str) -> u64 =>
+    try {
+        selected_field(parse(bytes), key)?
+    } catch {
+        JSONValueError(_) => 0u64,
+    };
+
+private const fn elapsed(start: TimePoint) -> i64 throw TimeRangeError =>
+    start.elapsed()?.nanoseconds;
+
+private fn retained(bytes: [u8], count: u64, batch: u64, const mode: str) throw TimeRangeError {
+    assert(batch != 0 && count % batch == 0);
+    var documents = Vector<JSONValue>::with_capacity(batch as usize);
+    var total = 0u64;
+    var time = 0i64;
+    for _ in 0..(count / batch) {
+        const if mode == "build" => begin();
+        let start = TimePoint::now();
+        for _ in 0..batch {
+            let value = parse(bytes);
+            const if mode != "walk" {
+                if value.kind() == .Object => total += 1;
+            }
+            documents.push(&&value);
+        }
+        const if mode == "build" {
+            time += elapsed(start)?;
+            end();
+        } else if mode == "walk" {
+            begin();
+            let traversal = TimePoint::now();
+            for document in documents {
+                total += try {
+                    checksum(document)?
+                } catch {
+                    JSONValueError(_) => {
+                        assert(false, "a node must match its JSON kind");
+                    },
+                };
+            }
+            time += elapsed(traversal)?;
+            end();
+        } else {
+            begin();
+        }
+        let release = TimePoint::now();
+        documents.clear();
+        const if mode == "drop" {
+            time += elapsed(release)?;
+            end();
+        }
+    }
+    show();
+    println(count, time, total);
+}
+
+private fn main(args) throw FileError + NumberParseError + TimeRangeError {
+    let mode = args[0].as_str();
+    let count = u64::parse(args[1].as_str())?;
+    let bytes = read_bytes(args[2])?;
+    if mode == "scan" || mode == "pick" {
+        var total = 0u64;
+        let start = TimePoint::now();
+        if mode == "scan" {
+            for _ in 0..count {
+                total += accepted(bytes);
+            }
+        } else {
+            let key = args[4].as_str();
+            for _ in 0..count {
+                total += selected(bytes, key);
+            }
+        }
+        println(count, elapsed(start)?, total);
+        return;
+    }
+    let batch = u64::parse(args[3].as_str())?;
+    match mode {
+        "build" => retained(bytes, count, batch, "build")?,
+        "walk" => retained(bytes, count, batch, "walk")?,
+        "drop" => retained(bytes, count, batch, "drop")?,
+        _ => assert(false, "unknown JSON benchmark stage"),
+    }
+}

@@ -1,0 +1,6 @@
+import .scan using measure;
+
+private fn main() {
+    let (length, vector) = measure("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabX".bytes);
+    println(length, vector);
+}

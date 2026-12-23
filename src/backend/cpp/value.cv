@@ -1,0 +1,1988 @@
+import .aggregate using { payload_value, record_value, tuple_value }
+import .application using { cpp_operation, emit_call, intrinsic }
+import .binary using emit_binary;
+import .context using { BodyView, has_transport, needs_statements }
+import .defaults using emit_default;
+import .display using display_dependencies;
+import .enumeration using { construction, finish_construction }
+import .format using format_body;
+import .literal using {
+    c_string_literal,
+    site_initializer,
+    floating_literal,
+    source_site,
+    text_view
+}
+import .output using BodyOutput;
+import .pattern using scalar_test;
+import .pool using PoolWriter;
+import .spelling using {
+    carrier_type,
+    continuation_depth,
+    end_list,
+    finish_stage,
+    indent,
+    index_owns_elements,
+    integer_literal,
+    is_integer,
+    is_void,
+    list_depth,
+    list_element,
+    numbered,
+    numeric_case,
+    owned_type,
+    product_field,
+    stage_break,
+    type_name,
+}
+import .success using { plain_success, success_name, write_success_namespace }
+import backend.lowering.call using { CallArgument, enum_index, reads_snapshot }
+import backend.lowering.comparison using { Equality, equality }
+import backend.lowering.composition using batch_inputs;
+import backend.lowering.delivery using {
+    taken_place,
+    copies_element,
+    copies_failure_payload,
+    copies_exact_value,
+    reads_iteration_source,
+    reads_return_slot,
+    readonly_storage,
+    reads_conversion,
+    construct_return_value,
+    direct_result,
+    fresh_automatic_result,
+    scalar_data,
+    snapshot_data,
+    self_contained_transfer,
+    source_producer,
+    terminal_result,
+    transferable_box,
+}
+import backend.lowering.initialization using {
+    Append,
+    Construction,
+    Initialization,
+    Materialization,
+    MaterializedValue,
+    materialized,
+    has_slot,
+}
+import backend.lowering.operand using {
+    immediate_literal,
+    predicate_read,
+    plan_record,
+    simple_place,
+    tuple_transfers,
+}
+import backend.lowering.prepare using runtime_instance;
+import backend.product.artifact using {
+    display_header,
+    execution_composition_header,
+    execution_timeout_header,
+}
+import backend.target.constant using { constant_object, frozen_scalar }
+import backend.target.name using display_name;
+import backend.target.plan using {
+    TargetPlanView,
+    type_ref,
+    call_name,
+    function_name,
+    name_spelling,
+    output_name,
+}
+import evaluation.value.freeze using FrozenView;
+import evaluation.value.storage using ObjectID;
+import semantic.body.operand using delivery;
+import semantic.callable.contracts using { call_stable_read, function_contract }
+import semantic.program.handoff using dispatch_worker;
+import semantic.program.lookup using lookup_cases;
+import semantic.program.model using {
+    CallTarget,
+    CheckedIfBranch,
+    CheckedOperand,
+    CheckedOptionalValue,
+    CheckedProgramView,
+    FunctionID,
+    OperandUse,
+    RegionID,
+    StaticReference,
+    ValueDelivery,
+    ValueID,
+}
+import semantic.type.canonical using {
+    aggregate_display,
+    BinaryOperation,
+    CppName,
+    SimdControl,
+    TypeID,
+    c_string_type,
+    intrinsic_failure,
+    is_cpp,
+}
+import semantic.type.contents using has;
+import source.text using Span;
+import std::collections using Lookup;
+
+// A checked expression can transfer control when its result is materialized.
+enum ValueTransport {
+    Plain,
+    Failure(TypeID),
+    Outcome([TypeID], bool, bool),
+    Completion([TypeID]),
+}
+
+const fn write_materialized(&output: BodyOutput, value: MaterializedValue) {
+    write_materialized_value(&output, value, true);
+}
+
+// A by-value destination can read an independent snapshot without transferring its storage.
+const fn write_snapshot(&output: BodyOutput, value: MaterializedValue) {
+    match value {
+        .Owned(slot) => output.text.append(output.slots.copied(slot)),
+        _ => write_materialized_value(&output, value, false),
+    }
+}
+
+private const fn write_materialized_value(
+    &output: BodyOutput,
+    value: MaterializedValue,
+    transfer: bool
+) {
+    match value {
+        .Owned(slot) => output.slots.storage(slot),
+        .Success(slot) if transfer => output.slots.storage(slot),
+        _ => {},
+    }
+    let moved = transfer
+        && match value {
+            .Owned(_) | .Deferred(_) | .Success(_) => true,
+            .Borrowed(_) | .Condition(_) | .Unit => false,
+        };
+    if moved => output.text.append("::std::move(");
+    match value {
+        .Condition(id) => numbered(&output.text, "static_cast<bool>(cv_condition", id, ")"),
+        .Owned(id) | .Borrowed(id) => numbered(&output.text, "t", id, ""),
+        .Deferred(id) => numbered(&output.text, "*t", id, ""),
+        .Success(id) => numbered(&output.text, "t", id, ".success_if()->value"),
+        .Unit => output.text.append("::carven::runtime::Void{}"),
+    }
+    if moved => output.text.append(")");
+}
+
+private const fn static_integer(constants: FrozenView, id: ObjectID) -> u64 =>
+    match constants.values()[id.index].kind {
+        .Integer(value) => value,
+        _ => {
+            assert(false, "a checked static index has an integer value");
+        },
+    };
+
+const fn simd_runtime_input(control: SimdControl, index: usize) -> bool =>
+    match control {
+        .Runtime => true,
+        .Static(selected) => index != selected,
+    };
+
+enum ResultScope {
+    Function(usize),
+    Factory,
+}
+
+// The statement driver controls the lifetime of entries. Expression rendering
+// reads those entries while borrowing the current checked body.
+class ValueEmitter {
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    materializations: Vector<Materialization>,
+
+    const fn immediate_predicate(self, context: BodyView, id: ValueID) -> bool {
+        if self.has_prepared(id) => return false;
+        return match predicate_read(self.program, context.expressions, id) {
+            .Local(_) | .Literal => true,
+            .Compare(_, left, right) =>
+                self.immediate_predicate(context, left) && self.immediate_predicate(context, right),
+            .Negate(value) | .Field(value, _) => self.immediate_predicate(context, value),
+            .Statements => false,
+        };
+    }
+    deferred_locals: Vector<usize>,
+
+    const fn new(program: CheckedProgramView, plan: TargetPlanView) -> ValueEmitter => {
+        program: program,
+        plan: plan,
+        ...
+    };
+
+    const fn initialization(self, context: BodyView) -> Initialization =>
+        Initialization::new(
+            self.plan,
+            context.preparation,
+            context.bindings,
+            context.expressions,
+            self.materializations,
+            context.native_sites,
+            context.asynchronous,
+            context.source
+        );
+
+    const fn call_construction(self, context: BodyView, id: ValueID) -> Construction =>
+        self.initialization(context).call_construction(self.program, id, .Ordinary);
+
+    const fn append(self, context: BodyView, receiver: ValueID, value: ValueID) -> Append =>
+        self.initialization(context).append(self.program, receiver, value);
+
+    const fn direct_slice(self, context: BodyView, inputs: [ValueID]) -> bool =>
+        self.initialization(context).direct_slice(self.program, inputs);
+
+    const fn element_construction(
+        self,
+        context: BodyView,
+        values: [ValueID],
+        fields: [TypeID]
+    ) -> Construction =>
+        self.initialization(context).element_construction(self.program, values, fields);
+
+    const fn reset(&self) {
+        self.materializations.clear();
+        self.deferred_locals.clear();
+    }
+
+    const fn write_type(self, &text: String, value_type: TypeID) {
+        type_name(self.plan, &text, value_type);
+    }
+
+    const fn write_lookup(self, &text: String, result: TypeID) {
+        let cases = lookup_cases(self.program.types, self.program.enums, result);
+        let enumeration = cases.enumeration;
+        let name = name_spelling(self.plan, self.plan.names.enums[enumeration]);
+        let payload = self.program.enums[enumeration].cases[cases.found].payload.slice();
+        construction(self.plan, name, enumeration, cases.found, payload, &text);
+        text.append("{*cv_position, {}}");
+        finish_construction(self.plan, enumeration, cases.found, &text);
+        text.append(" : ");
+        construction(self.plan, name, enumeration, cases.missing, [], &text);
+        text.append("{}");
+        finish_construction(self.plan, enumeration, cases.missing, &text);
+    }
+
+    const fn failure_operand(self, type: TypeID, pointer: str, boxed: bool) -> String =>
+        if copies_failure_payload(self.program, type, boxed) { f"*{pointer}" }
+        else { f"::std::move(*{pointer})" };
+
+    const fn write_site(self, &text: String, source: usize, span: Span) {
+        source_site(&text, self.program.sources[source], span);
+    }
+
+    const fn write_cpp_name(self, &text: String, name: CppName<TypeID>) {
+        match name.scope {
+            .Global => text.append("::"),
+            .Module(index) => {
+                text.append(name_spelling(self.plan, self.plan.names.native_scopes[index]));
+                text.append("::");
+            },
+        }
+        for index in 0..name.parts.length() {
+            if index != 0 => text.append("::");
+            text.append(name.parts[index].name);
+            if !name.parts[index].arguments.is_empty() {
+                text.append("<");
+                for argument in 0..name.parts[index].arguments.length() {
+                    if argument != 0 => text.append(", ");
+                    type_name(self.plan, &text, name.parts[index].arguments[argument]);
+                }
+                text.append(">");
+            }
+        }
+    }
+
+    const fn write_call(self, &output: BodyOutput, context: BodyView, target: FunctionID) {
+        output.dependencies.function(self.program, target);
+        let name = call_name(self.plan, context.call_scope, target, context.binding_names);
+        output.text.append(name_spelling(self.plan, name));
+    }
+
+    private const fn write_callee(self, &output: BodyOutput, target: FunctionID) {
+        output.dependencies.function(self.program, target);
+        output.text.append(name_spelling(self.plan, function_name(self.plan, target)));
+    }
+
+    const fn can_call_success(self, context: BodyView, target: FunctionID) -> bool =>
+        plain_success(self.program, self.plan, context, target);
+
+    const fn write_success_callee(self, &output: BodyOutput, target: FunctionID) {
+        var seen = false;
+        for call in output.success_calls {
+            if call.index == target.index {
+                seen = true;
+                break;
+            }
+        }
+        if !seen => output.success_calls.push(target);
+        output.text.append("(::");
+        write_success_namespace(self.plan, &output.text, target);
+        output.text.append("::");
+        output.text.append(success_name(self.plan, target));
+        output.text.append(")");
+    }
+
+    const fn write_simd_template(self, &text: String, context: BodyView, id: ValueID) {
+        let constants = self.program.constants;
+        let object = match context.expressions[id.index].kind {
+            .Constant(reference) => constant_object(constants, reference),
+            _ => {
+                assert(false, "static SIMD controls are frozen before target emission");
+            },
+        };
+        text.append("<");
+        match constants.values()[object.index].kind {
+            .Integer(value) => text.append_format(f"{value}"),
+            .Elements(elements) => {
+                for index in 0..elements.length() {
+                    if index != 0 => text.append(", ");
+                    text.append_format(f"{static_integer(constants, elements.at(index))}");
+                }
+            },
+            _ => assert(false, "a checked SIMD control is an integer or fixed index array"),
+        }
+        text.append(">");
+    }
+
+    const fn transport(self, context: BodyView, id: ValueID) -> ValueTransport =>
+        match context.expressions[id.index].kind {
+            .Intrinsic(operation, arguments) => match intrinsic_failure(operation) {
+                .Operand(index) => .Failure(context.expressions[arguments[index].index].value_type),
+                .None => .Plain,
+            },
+            .Call(target, _) => {
+                let function = runtime_instance(target);
+                let signature = function_contract(
+                    self.program.callables,
+                    self.program.functions[function.index]
+                );
+                if !signature.asynchronous
+                    && (!signature.failures.is_empty() || signature.stops_test)
+                {
+                    .Outcome(
+                        signature.failures,
+                        signature.stops_test,
+                        source_producer(self.program, function)
+                    )
+                } else { .Plain }
+            },
+            .Invoke(callee, _) => match self.program.types[
+                context.expressions[callee.index].value_type.index
+            ].kind {
+                .Callable(signature) => .Outcome(signature.failures, true, false),
+                _ => {
+                    assert(false, "an indirect call has a callable view type");
+                },
+            },
+            .Child(.Await(local)) => .Completion(
+                self.completion_failures(context.bindings[local].value_type)
+            ),
+            .Await(operand) => {
+                assert(context.asynchronous, "await is prepared in an async body");
+                .Completion(self.completion_failures(context.expressions[operand.index].value_type))
+            },
+            _ => .Plain,
+        };
+
+    private const fn completion_failures(self, value_type: TypeID) -> [TypeID] =>
+        match self.program.types[value_type.index].kind {
+            .Operation(_, failures) => failures,
+            _ => {
+                assert(false, "await consumes a checked operation type");
+            },
+        };
+
+    const fn write_bound_value(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        operand: CheckedOperand,
+        temporary: usize,
+        depth: usize
+    ) -> MaterializedValue {
+        let id = operand.value;
+        let expression = addressof(context.expressions[id.index]);
+        if self.unit_type(expression->value_type) {
+            self.discard_result(&output, context, id, depth);
+            return .Unit;
+        }
+        let start = output.text.byte_length();
+        indent(&output.text, depth);
+        let use = operand.use;
+        let selected = delivery(self.program.type_contents, *expression, use);
+        let native_read = use == .Read
+            && self.plan.types.adaptive_read[expression->value_type.index];
+        let reference = native_read || selected == .Read || selected == .Write;
+        output.text.append("[[maybe_unused]] ");
+        let qualifier = output.text.byte_length();
+        let tracked = !reference
+            && (use == .Read
+                || reads_iteration_source(self.program, expression->value_type)
+                || readonly_storage(self.program, expression->value_type));
+        if native_read {
+            self.read_storage_type(&output, context, id);
+            output.text.append(" ");
+        } else {
+            match selected {
+                .Read => output.text.append("const auto& "),
+                .Write => output.text.append("auto& "),
+                .Copy | .Move | .Owned => owned_type(
+                    self.plan,
+                    self.program.types,
+                    &output.text,
+                    expression->value_type,
+                    tracked
+                ),
+            }
+        }
+        output.text.append_format(f"t{temporary} = ");
+        let begin = output.text.byte_length();
+        // Take still consumes the source. This slot owns an exact snapshot
+        // before any later operand or native conversion is evaluated.
+        if selected == .Move && self.copies_input(context, id, expression->value_type) =>
+            self.materialize_value(&output, context, id);
+        else if selected == .Owned && !native_read => self.snapshot(&output, context, id);
+        else => self.unprepared_delivery(&output, context, id, selected);
+        var literal = String {};
+        if tracked && expression->temporary_backings.is_empty() && expression->pending.is_empty() {
+            match expression->kind {
+                .Integer(_) | .Boolean(_) | .Character(_) | .Floating(_) | .Null => {
+                    literal = str::from_utf8_unchecked(
+                        output.text.bytes.slice(begin, output.text.byte_length())
+                    );
+                },
+                _ => {},
+            }
+        }
+        output.text.append(";\n");
+        if tracked =>
+            output.slots.record(temporary, start, qualifier, output.text.byte_length(), &&literal);
+        return if reference { .Borrowed(temporary) } else { .Owned(temporary) };
+    }
+
+    const fn write_factory(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        value: ValueID,
+        captured: bool
+    ) {
+        let depth = continuation_depth(output.text);
+        output.text.append(if captured { "[&]() noexcept {" } else { "[]() noexcept {" });
+        stage_break(&output.text, depth);
+        output.text.append("return ");
+        self.value(&output, context, value);
+        output.text.push(';');
+        end_list(&output.text, depth);
+    }
+
+    const fn unit_type(self, value: TypeID) -> bool => is_void(self.program.types, value);
+
+    const fn write_plain_return(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        value: ValueID,
+        first_local: usize
+    ) {
+        match self.prepared(value) {
+            .Found(prepared) if self.copies_input(context, value, context.result) => {
+                write_snapshot(&output, prepared);
+                return;
+            },
+            .Found(.Owned(local)) if local >= first_local => {
+                let expression = addressof(context.expressions[value.index]);
+                if reads_return_slot(self.program, expression->value_type, context.result) {
+                    write_snapshot(&output, .Owned(local));
+                    return;
+                }
+                if fresh_automatic_result(self.program, *expression, context.result) {
+                    output.slots.storage(local);
+                    numbered(&output.text, "t", local, "");
+                    return;
+                }
+            },
+            _ => {},
+        }
+        // An exact snapshot needs no outer conversion. Keep the reference
+        // cast for named records so cleanup cannot alias the return object.
+        if self.copies_input(context, value, context.result) {
+            let expression = addressof(context.expressions[value.index]);
+            match expression->kind {
+                .Field(_, _) | .Index(_, _) if expression->has_place =>
+                    self.snapshot(&output, context, value),
+                _ if reads_conversion(self.program, expression->value_type, context.result) =>
+                    self.snapshot(&output, context, value),
+                _ => self.deliver_result(&output, context, value),
+            }
+            return;
+        }
+        let convert = construct_return_value(self.program, context.result);
+        if convert {
+            output.text.append("static_cast<");
+            self.write_type(&output.text, context.result);
+            output.text.append(">(");
+        }
+        self.deliver_result(&output, context, value);
+        if convert => output.text.append(")");
+    }
+
+    // A checked take of a local may initialize an exact result by copy.
+    // Prepared values retain their original evaluation point and storage.
+    const fn deliver_result(self, &output: BodyOutput, context: BodyView, value: ValueID) {
+        match taken_place(context.expressions, value, context.result) {
+            .Present(source) if !self.has_prepared(value)
+                && !self.has_prepared(source)
+                && self.copies_input(context, source, context.result) => {
+                match context.expressions[source.index].kind {
+                    .Local(binding) => {
+                        // The success factory captures its source. Only a named
+                        // automatic in this return scope could be elided.
+                        if has_transport(context) || self.is_deferred(binding) =>
+                            self.local(&output, context, binding);
+                        else => self.unprepared_delivery(&output, context, source, .Copy);
+                        return;
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+        self.deliver(&output, context, value, .Value);
+    }
+
+    // An exact by-value consumer can read an already staged copy-transparent value.
+    const fn write_prepared_snapshot(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        value: ValueID,
+        destination: TypeID
+    ) -> bool =>
+        match self.prepared(value) {
+            .Found(prepared) if self.copies_input(context, value, destination) => {
+                write_snapshot(&output, prepared);
+                true
+            },
+            _ => false,
+        };
+
+    const fn transferable_payload(self, type: TypeID) -> bool =>
+        transferable_box(self.program, type);
+
+    const fn scalar_success(self, context: BodyView, value: ValueID) -> Lookup<MaterializedValue> =>
+        if !context.asynchronous
+            && !context.failures.is_empty()
+            && context.expressions[value.index].value_type.index == context.result.index
+            && scalar_data(self.program, context.result)
+        { self.prepared(value) } else { .Missing };
+
+    const fn checkpoint(self) -> usize => self.materializations.length();
+
+    const fn restore(&self, checkpoint: usize) => self.materializations.truncate(checkpoint);
+
+    const fn record(&self, value: ValueID, storage: MaterializedValue) {
+        self.materializations.push({
+            value: value,
+            storage: storage
+        });
+    }
+
+    const fn has_prepared(self, id: ValueID) -> bool =>
+        has_slot(self.materializations, id);
+
+    const fn prepared(self, id: ValueID) -> Lookup<MaterializedValue> =>
+        materialized(self.materializations, id);
+
+    const fn require_prepared(self, id: ValueID) -> MaterializedValue =>
+        match self.prepared(id) {
+            .Found(value) => value,
+            .Missing => { assert(false, "the expression has a prepared value"); },
+        };
+
+    const fn defer_local(&self, local: usize) {
+        self.deferred_locals.push(local);
+    }
+
+    const fn is_deferred(self, local: usize) -> bool => self.deferred_locals.contains(local);
+
+    const fn read_storage_type(self, &output: BodyOutput, context: BodyView, id: ValueID) -> void {
+        // A conversion constructs the destination just like a source call
+        // or an aggregate. Preserve the original category of its operand.
+        let operand = addressof(context.expressions[id.index]);
+        if !operand->has_place && !self.has_prepared(id) {
+            match operand->kind {
+                .Call(_, _) | .Cast(_, _) | .Construct(_) | .EnumCase(_, _) | .Tuple(_) =>
+                    return output.text.append("const auto"),
+                _ => {},
+            }
+        }
+        output.text.append(
+            "::carven::runtime::ReadArgumentStorage<::carven::runtime::NativeValue<decltype(("
+        );
+        self.raw_value(&output, context, id);
+        output.text.append("))>>");
+    }
+
+    const fn read_storage(self, &output: BodyOutput, context: BodyView, id: ValueID) -> void {
+        if self.plan.types.adaptive_read[context.expressions[id.index].value_type.index] {
+            // The prepared slot already applied native Read delivery and owns
+            // any temporary backing. Reuse it without copying its contents.
+            if self.has_prepared(id) {
+                output.text.append("const auto& ");
+            } else {
+                self.read_storage_type(&output, context, id);
+                output.text.append(" ");
+            }
+        } else {
+            output.text.append(
+                if context.expressions[id.index].has_place
+                    && has(
+                        self.program.type_contents,
+                        context.expressions[id.index].value_type,
+                        .Storage
+                    )
+                {
+                    "const auto& "
+                } else {
+                    "const auto "
+                }
+            );
+        }
+    }
+
+    private const fn constant_value(self, &output: BodyOutput, reference: StaticReference) {
+        let value = constant_object(self.program.constants, reference);
+        output.dependencies.constant(self.program, value);
+        output.text.append(PoolWriter::reference(self.program, self.plan, reference, value));
+    }
+
+    // Only a value consumer may replace a frozen place with its bits.
+    private const fn scalar_snapshot(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: ValueID
+    ) -> bool {
+        let expression = addressof(context.expressions[id.index]);
+        if !expression->temporary_backings.is_empty() => return false;
+        match expression->kind {
+            .Constant(reference) if reference.projection.is_empty() => {
+                match frozen_scalar(self.program, reference.root) {
+                    .Boolean(value_type, bit) if value_type.index == expression->value_type.index => {
+                        output.dependencies.boolean_literal(
+                            self.program.frozen_roots[reference.root.index].key
+                        );
+                        output.text.append(if bit { "true" } else { "false" });
+                        return true;
+                    },
+                    .Integer(value_type, bits) if value_type.index == expression->value_type.index => {
+                        output.dependencies.integer_literal(
+                            self.program.frozen_roots[reference.root.index].key
+                        );
+                        integer_literal(self.plan, &output.text, value_type, bits);
+                        return true;
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+        return false;
+    }
+
+    const fn local(self, &output: BodyOutput, context: BodyView, id: usize) -> void {
+        let deferred = self.is_deferred(id);
+        if deferred => output.text.append("(*");
+        output.text.append(context.binding_names[id]);
+        if deferred => output.text.append(")");
+    }
+
+    const fn emit_prepared(self, &output: BodyOutput, id: ValueID, transfer: bool) -> bool {
+        match self.prepared(id) {
+            .Found(value) => write_materialized_value(&output, value, transfer),
+            .Missing => return false,
+        }
+        return true;
+    }
+
+    private const fn emit_borrowed(self, &output: BodyOutput, id: ValueID) -> bool {
+        match self.prepared(id) {
+            .Found(.Owned(slot)) => {
+                output.slots.borrowed(slot);
+                numbered(&output.text, "t", slot, "");
+            },
+            .Found(value) => write_materialized_value(&output, value, false),
+            .Missing => return false,
+        }
+        return true;
+    }
+
+    // A const reference to the exact stored type keeps the address of the slot.
+    // Native conversion operators can observe the category of their receiver.
+    const fn read_input(self, &output: BodyOutput, context: BodyView, id: ValueID) =>
+        self.read_reference(&output, context, id, context.expressions[id.index].value_type);
+
+    const fn read_reference(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: ValueID,
+        destination: TypeID
+    ) {
+        if context.expressions[id.index].value_type.index != destination.index
+            || self.plan.types.native_values[destination.index]
+            || !self.emit_borrowed(&output, id) =>
+            self.value(&output, context, id);
+    }
+
+    const fn deliver(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: ValueID,
+        use: OperandUse
+    ) -> void {
+        if self.emit_prepared(&output, id, true) => return;
+        self.unprepared_delivery(
+            &output,
+            context,
+            id,
+            delivery(self.program.type_contents, context.expressions[id.index], use)
+        );
+    }
+
+    const fn unprepared_delivery(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: ValueID,
+        selected: ValueDelivery
+    ) -> void {
+        if (selected == .Copy || selected == .Owned)
+            && self.scalar_snapshot(&output, context, id) =>
+            return;
+        match selected {
+            .Copy => {
+                output.text.append("static_cast<const ");
+                type_name(self.plan, &output.text, context.expressions[id.index].value_type);
+                output.text.append("&>(");
+                self.snapshot(&output, context, id);
+                output.text.append(")");
+            },
+            .Move if !context.native_sites
+                && self.copies_input(context, id, context.expressions[id.index].value_type) =>
+                self.materialize_value(&output, context, id),
+            .Move => {
+                output.text.append("::std::move(");
+                self.materialize_value(&output, context, id);
+                output.text.append(")");
+            },
+            .Read | .Write | .Owned => self.materialize_value(&output, context, id),
+        }
+    }
+
+    private const fn index(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: ValueID,
+        use: OperandUse
+    ) -> void {
+        match context.expressions[id.index].kind {
+            .Index(base, position) => {
+                let input = addressof(context.expressions[base.index]);
+                let owning = index_owns_elements(self.program.types, input->value_type);
+                let place = context.expressions[id.index].has_place;
+                let fixed = match (context.collection, input->kind) {
+                    (.Fixed(local, _, _, _), .Local(binding)) => local == binding,
+                    _ => false,
+                };
+                let access = match self.program.types[input->value_type.index].kind {
+                    .Slice(_) => "::carven::runtime::checked_slice_index(",
+                    .Vector(_) if !fixed => "::carven::runtime::checked_vector_index(",
+                    _ => "::carven::runtime::checked_array_index(",
+                };
+                // Direct calls may evaluate their arguments in either order.
+                // A temporary owner still needs a scope for element extraction.
+                let direct = place
+                    && match position {
+                        .At(at) =>
+                            (immediate_literal(self.program.types, context.expressions[at.index])
+                                || ((self.has_prepared(base)
+                                        || simple_place(
+                                            self.program.types,
+                                            context.expressions,
+                                            base
+                                        ))
+                                    && (self.has_prepared(at)
+                                        || simple_place(
+                                            self.program.types,
+                                            context.expressions,
+                                            at
+                                        )))),
+                        _ => true,
+                    };
+                let temporary = owning && !input->has_place;
+                let move_element = temporary
+                    && !copies_element(
+                        self.program,
+                        input->value_type,
+                        context.expressions[id.index].value_type
+                    );
+                let write = owning && use == .Place;
+                let depth = if direct { 0usize } else { continuation_depth(output.text) };
+                if direct {
+                    output.text.append(access);
+                    if owning && !write => output.text.append("::std::as_const(");
+                } else {
+                    output.text.append(
+                        if place { "([&]() -> decltype(auto) {" } else { "([&]() {" }
+                    );
+                    stage_break(&output.text, depth);
+                    output.text.append(
+                        if write { "auto& cv_base = " } else if temporary {
+                            "auto&& cv_base = "
+                        } else if owning { "const auto& cv_base = " } else { "const auto cv_base = " }
+                    );
+                }
+                if write => self.place(&output, context, base);
+                else if temporary => self.value(&output, context, base);
+                else if !self.emit_borrowed(&output, base) =>
+                    self.materialize_value(&output, context, base);
+                if direct {
+                    if owning && !write => output.text.push(')');
+                    output.text.append(", ");
+                } else {
+                    output.text.push(';');
+                    stage_break(&output.text, depth);
+                    output.text.append("const auto cv_index = ");
+                }
+                match position {
+                    .At(at) => self.snapshot(&output, context, at),
+                    .First => output.text.append("0"),
+                    .Last => output.text.append("::carven::runtime::last_index"),
+                }
+                if !direct {
+                    output.text.push(';');
+                    stage_break(&output.text, depth);
+                    output.text.append("return ");
+                    if move_element => output.text.append("::std::move(");
+                    output.text.append(access);
+                    output.text.append("cv_base, cv_index");
+                }
+                output.text.append(", ");
+                site_initializer(
+                    &output.text,
+                    self.program.sources[context.source],
+                    context.expressions[id.index].span
+                );
+                output.text.push(')');
+                if move_element => output.text.push(')');
+                if !direct => finish_stage(&output.text, depth);
+            },
+            _ => assert(false, "index emission requires a checked index operation"),
+        }
+    }
+
+    private const fn field(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        base: ValueID,
+        field: usize,
+        use: OperandUse
+    ) {
+        let type = context.expressions[base.index].value_type;
+        output.text.push('(');
+        match use {
+            .Place => self.place(&output, context, base),
+            .Observe if self.emit_borrowed(&output, base) => {},
+            .Observe => self.snapshot(&output, context, base),
+            _ => self.value(&output, context, base),
+        }
+        output.text.append(")");
+        product_field(&output.text, self.plan, type_ref(type), field);
+    }
+
+    const fn place(self, &output: BodyOutput, context: BodyView, id: ValueID) -> void {
+        if self.emit_prepared(&output, id, true) => return;
+        match context.expressions[id.index].kind {
+            .Dereference(pointer) => {
+                output.text.append("(*(");
+                self.observe_operand(&output, context, pointer);
+                output.text.append("))");
+            },
+            .Local(local) => self.local(&output, context, local),
+            .Constant(reference) => self.constant_value(&output, reference),
+            .Field(base, field) => self.field(&output, context, base, field, .Place),
+            .Index(_, _) => self.index(&output, context, id, .Place),
+            .Cpp(arguments) => match self.program.types[
+                context.expressions[id.index].value_type.index
+            ].kind {
+                .CppQuery(query) => cpp_operation(
+                    self,
+                    &output,
+                    context,
+                    query,
+                    {
+                        values: arguments,
+                        receiver_place: true
+                    }
+                ),
+                _ => assert(false, "native places retain their unique type query"),
+            },
+            _ => assert(false, "checked writes require a tracked place"),
+        }
+    }
+
+    const fn dispatch_call(self, &output: BodyOutput, id: FunctionID) {
+        let worker = dispatch_worker(self.program, id);
+        let signature = function_contract(self.program.callables, self.program.functions[id.index]);
+        output.text.append("::carven::runtime::parallel::ordered_map<");
+        carrier_type(self.plan, &output.text, .Outcome, signature.result, signature.failures);
+        let prepared = signature.parameters.length() == 5;
+        if prepared {
+            let job = function_contract(
+                self.program.callables,
+                self.program.functions[worker.index]
+            );
+            match self.program.types[signature.parameters[1].value_type.index].kind {
+                .Callable(load) => output.text.append(
+                    if load.result.index == job.parameters[0].value_type.index { ", false" } else { ", true" }
+                ),
+                _ => assert(false, "dispatch has a checked loader"),
+            }
+        }
+        output.text.append(">(");
+        let parameter = signature.parameters[if prepared { 2usize } else { 1usize }];
+        self.function_value(&output, parameter.value_type, .Instance(worker));
+        output.text.append(", ");
+    }
+
+    private const fn function_value(self, &output: BodyOutput, result: TypeID, target: CallTarget) {
+        let function = runtime_instance(target);
+        let signature = function_contract(
+            self.program.callables,
+            self.program.functions[function.index]
+        );
+        var needs_adapter = false;
+        for index in 0..self.program.functions[function.index].parameters.length() {
+            let source = self.program.functions[function.index].parameters[index].source_index;
+            let parameter = signature.parameters[source];
+            let type = parameter.value_type;
+            if parameter.access == .Read
+                && call_stable_read(self.program.callables, self.program.functions, target, index)
+                && (!has(self.program.type_contents, type, .Storage)
+                    || self.plan.types.adaptive_read[type.index])
+            {
+                needs_adapter = true;
+                break;
+            }
+        }
+        self.write_type(&output.text, result);
+        output.text.append(if needs_adapter { "::from_function<&" } else { "{&" });
+        self.write_callee(&output, function);
+        output.text.append(if needs_adapter { ">()" } else { "}" });
+    }
+
+    private const fn callable_backing(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: ValueID
+    ) -> void {
+        match self.prepared(id) {
+            .Found(.Owned(local)) | .Found(.Borrowed(local)) => {
+                output.slots.storage(local);
+                numbered(&output.text, "t", local, "");
+            },
+            .Found(.Deferred(local)) => numbered(&output.text, "*t", local, ""),
+            .Found(.Success(local)) => {
+                output.slots.storage(local);
+                numbered(&output.text, "t", local, ".success_if()->value");
+            },
+            _ => self.place(&output, context, id),
+        }
+    }
+
+    const fn binary_comparison(
+        self,
+        context: BodyView,
+        operation: BinaryOperation,
+        left: ValueID,
+        right: ValueID
+    ) -> Equality {
+        if operation != .Equal && operation != .NotEqual => return .Values;
+        return equality(
+            self.program,
+            self.plan.types.native_values,
+            context.expressions,
+            left,
+            right
+        );
+    }
+
+    const fn native_comparison_operand(self, context: BodyView, value: ValueID) -> bool {
+        let kind = self.program.types[context.expressions[value.index].value_type.index].kind;
+        return is_cpp(kind) && !c_string_type(kind);
+    }
+
+    private const fn region_value(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        region: RegionID
+    ) -> void {
+        match context.regions[region.index].result {
+            .Present(value) => self.value(&output, context, value),
+            .Absent => assert(false, "direct value regions have a checked tail result"),
+        }
+    }
+
+    private const fn conditional_value(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        branches: [CheckedIfBranch],
+        otherwise: RegionID
+    ) -> void {
+        if branches.is_empty() {
+            self.region_value(&output, context, otherwise);
+            return;
+        }
+        output.text.append("(");
+        self.snapshot(&output, context, branches[0].condition);
+        let depth = list_depth(output.text, 2);
+        stage_break(&output.text, depth);
+        output.text.append("? ");
+        self.region_value(&output, context, branches[0].body);
+        stage_break(&output.text, depth);
+        output.text.append(": ");
+        self.conditional_value(&output, context, branches.slice(1, branches.length()), otherwise);
+        output.text.append(")");
+    }
+
+    const fn value(self, &output: BodyOutput, context: BodyView, id: ValueID) {
+        if !self.emit_prepared(&output, id, true) => self.materialize_value(&output, context, id);
+    }
+
+    const fn iteration_source(self, &output: BodyOutput, context: BodyView, id: ValueID) {
+        if reads_iteration_source(self.program, context.expressions[id.index].value_type) {
+            match self.prepared(id) {
+                .Found(value) => {
+                    write_snapshot(&output, value);
+                    return;
+                },
+                .Missing => {},
+            }
+        }
+        self.value(&output, context, id);
+    }
+
+    private const fn copies_exactly(self, source: TypeID, destination: TypeID) -> bool =>
+        copies_exact_value(self.program, source, destination);
+
+    const fn copies_input(self, context: BodyView, id: ValueID, destination: TypeID) -> bool =>
+        !self.plan.fragment_contexts[context.source]
+        && self.copies_exactly(context.expressions[id.index].value_type, destination);
+
+    // Both slots own the value at its source evaluation point. A borrowed
+    // place still needs a snapshot before a later operand can change it.
+    const fn saved_input(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: ValueID,
+        destination: TypeID,
+        const read: bool
+    ) -> Lookup<String> {
+        match self.prepared(id) {
+            .Found(storage) => {
+                if context.expressions[id.index].value_type.index != destination.index =>
+                    return .Missing;
+                let observe = read && readonly_storage(self.program, destination);
+                if !observe && !snapshot_data(self.program, destination) => return .Missing;
+                return match storage {
+                    .Owned(slot) => .Found(output.slots.copied(slot)),
+                    .Borrowed(slot) if observe
+                        && context.expressions[id.index].has_place
+                        && has(self.program.type_contents, destination, .Storage) =>
+                        .Found(f"t{slot}"),
+                    .Success(slot) => .Found(f"t{slot}.success_if()->value"),
+                    _ => .Missing,
+                };
+            },
+            .Missing => return .Missing,
+        }
+    }
+
+    const fn prepared_call_input(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        operand: CallArgument
+    ) {
+        let value = operand.value;
+        if operand.borrows_prepared {
+            if self.plan.fragment_contexts[context.source] || !self.emit_borrowed(&output, value) =>
+                write_materialized_value(&output, self.require_prepared(value), false);
+        }
+        else if reads_snapshot(operand) || operand.copy =>
+            self.initialize_value(&output, context, value, operand.parameter_type);
+        else => self.value(&output, context, value);
+    }
+
+    const fn stage_read(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: ValueID,
+        index: usize,
+        depth: usize
+    ) -> String {
+        let type = context.expressions[id.index].value_type;
+        match self.saved_input(&output, context, id, type, true) {
+            .Found(input) => return input,
+            .Missing => {},
+        }
+        let name = f"a{index}";
+        stage_break(&output.text, depth);
+        self.read_storage(&output, context, id);
+        output.text.append_format(f"{name} = ");
+        self.value(&output, context, id);
+        output.text.push(';');
+        return name;
+    }
+
+    // An exact scalar or view can initialize its destination from the prepared
+    // lvalue. Owners and native conversions retain their original value category.
+    const fn initialize_value(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: ValueID,
+        destination: TypeID
+    ) {
+        match self.prepared(id) {
+            .Found(prepared) => {
+                if self.copies_exactly(context.expressions[id.index].value_type, destination) {
+                    write_snapshot(&output, prepared);
+                } else => write_materialized(&output, prepared);
+            },
+            .Missing => {
+                // Take still consumes the source. An exact snapshot can be
+                // initialized from the local without a C++ move.
+                match context.expressions[id.index].kind {
+                    .Take(operand) if !self.has_prepared(operand)
+                        && self.copies_input(context, operand, destination) => {
+                        self.materialize_value(&output, context, operand);
+                    },
+                    // Project an independent snapshot without consuming the prepared owner.
+                    .Field(base, field) if self.copies_input(context, id, destination) =>
+                        self.field(&output, context, base, field, .Observe),
+                    _ => {
+                        if !self.scalar_snapshot(&output, context, id) =>
+                            self.materialize_value(&output, context, id);
+                    },
+                }
+            },
+        }
+    }
+
+    const fn snapshot(self, &output: BodyOutput, context: BodyView, id: ValueID) =>
+        self.initialize_value(&output, context, id, context.expressions[id.index].value_type);
+
+    // Built-in observations read a saved descriptor or borrow its backing owner.
+    // The prepared slot keeps the original evaluation point and storage lifetime.
+    const fn observe_operand(self, &output: BodyOutput, context: BodyView, id: ValueID) {
+        match self.program.types[context.expressions[id.index].value_type.index].kind {
+            .Pointer(_, _) | .Slice(_) | .Builtin(.Str) => self.snapshot(&output, context, id),
+            .Array(_, _) | .Vector(_) | .Builtin(.String)
+            if self.emit_borrowed(&output, id) => {},
+            _ => self.value(&output, context, id),
+        }
+    }
+
+    // A text observation copies the descriptor or borrows its owner for this expression.
+    const fn text_operand(self, &output: BodyOutput, context: BodyView, id: ValueID) {
+        match self.program.types[context.expressions[id.index].value_type.index].kind {
+            .Builtin(.Str) => self.snapshot(&output, context, id),
+            _ => {
+                output.text.append("(::carven::generated::cv_text)(");
+                let stored = match self.program.types[context.expressions[id.index].value_type.index].kind {
+                    .Builtin(.String) => self.emit_borrowed(&output, id),
+                    _ => self.emit_prepared(&output, id, false),
+                };
+                if !stored => self.materialize_value(&output, context, id);
+                output.text.push(')');
+            },
+        }
+    }
+
+    const fn discard_result(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: ValueID,
+        depth: usize
+    ) {
+        let prepared = self.prepared(id);
+        // Transport has already checked the result carrier and scheduled cleanup.
+        match prepared {
+            .Found(.Unit) | .Found(.Success(_)) => return,
+            _ => {},
+        }
+        indent(&output.text, depth);
+        // An unprepared void intrinsic already is a statement. Keep the
+        // explicit discard for materialized or value-returning expressions.
+        match (prepared, context.expressions[id.index].kind) {
+            (.Missing, .Intrinsic(_, _)) if self.unit_type(
+                context.expressions[id.index].value_type
+            ) => {
+                self.raw_value(&output, context, id);
+                output.text.append(";\n");
+                return;
+            },
+            _ => {},
+        }
+        output.text.append("static_cast<void>(");
+        match prepared {
+            .Found(value) => write_snapshot(&output, value),
+            // A discarded unit uses the surrounding full expression for cleanup.
+            .Missing if is_void(self.program.types, context.expressions[id.index].value_type) =>
+                self.raw_value(&output, context, id),
+            .Missing => self.materialize_value(&output, context, id),
+        }
+        output.text.append(");\n");
+    }
+
+    private const fn materialize_value(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: ValueID
+    ) -> void {
+        // Source unit has storage even when the selected callable uses native void.
+        let wrapped = match self.program.types[context.expressions[id.index].value_type.index].kind {
+            .Builtin(.Void) | .CppQuery(_) => true,
+            _ => false,
+        };
+        if wrapped => output.text.append(
+            "::carven::runtime::materialize_native([&]() -> decltype(auto) { return ("
+        );
+        self.raw_value(&output, context, id);
+        if wrapped => output.text.append("); })");
+    }
+
+    private const fn cold_operation(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        type: TypeID,
+        name: str,
+        header: str,
+        extra_types: [TypeID],
+        inputs: [ValueID],
+        duration: CheckedOptionalValue,
+        batching: bool,
+        destination: str,
+    ) {
+        output.dependencies.runtime(header);
+        output.text.append_format(f"::carven::runtime::execution::{name}<");
+        match self.program.types[type.index].kind {
+            .Operation(result, failures) => {
+                if self.unit_type(result) => output.text.append("void");
+                else => self.write_type(&output.text, result);
+                for extra in extra_types {
+                    output.text.append(", ");
+                    self.write_type(&output.text, extra);
+                }
+                for failure in failures {
+                    output.text.append(", ");
+                    self.write_type(&output.text, failure);
+                }
+            },
+            _ => assert(false, "cold composition has a checked operation type"),
+        }
+        output.text.append(">(");
+        output.text.append(destination);
+        for index in 0..inputs.length() {
+            if index != 0 || !destination.is_empty() => output.text.append(", ");
+            let input = inputs[index];
+            let validate = match duration {
+                .Absent => match self.program.types[
+                    context.expressions[input.index].value_type.index
+                ].kind {
+                    .Operation(success, _) => match self.program.types[success.index].kind {
+                        .Builtin(.Char) => true,
+                        _ => false,
+                    },
+                    _ => false,
+                },
+                .Present(_) => false,
+            };
+            if validate {
+                output.text.append("::carven::runtime::execution::composition_operand<true>(");
+            } else if batching {
+                output.text.append("::carven::runtime::execution::batch_composition_operand(");
+            }
+            self.deliver(&output, context, input, .Take);
+            if validate {
+                output.text.append(", ");
+                self.write_site(
+                    &output.text,
+                    context.source,
+                    context.expressions[input.index].span
+                );
+            }
+            if validate || batching => output.text.append(")");
+        }
+        match duration {
+            .Present(value) => {
+                output.text.append(", ");
+                self.deliver(&output, context, value, .Value);
+            },
+            .Absent => {},
+        }
+        output.text.append(")");
+    }
+
+    const fn join_activation(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        operation: ValueID,
+        inputs: [ValueID],
+        destination: str
+    ) =>
+        self.cold_operation(
+            &output,
+            context,
+            context.expressions[operation.index].value_type,
+            if destination.is_empty() { "activate_batch" } else { "when_all_into" },
+            execution_composition_header,
+            [],
+            inputs,
+            .Absent,
+            destination.is_empty(),
+            destination
+        );
+
+    private const fn element_value(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        container: TypeID,
+        value: ValueID
+    ) {
+        let source = context.expressions[value.index].value_type;
+        if copies_element(self.program, container, source) =>
+            return self.snapshot(&output, context, value);
+        // Native result types are settled by C++. Only an exact element
+        // initialization can use its scalar transfer rule.
+        if is_cpp(self.program.types[source.index].kind) {
+            match (self.program.types[container.index].kind, self.prepared(value)) {
+                (.Array(item, _), .Found(.Owned(slot))) if item.index == source.index => {
+                    output.slots.storage(slot);
+                    output.text.append_format(f"::carven::runtime::transfer_native(t{slot})");
+                    return;
+                },
+                _ => {},
+            }
+        }
+        self.value(&output, context, value);
+    }
+
+    private const fn vector_body(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        result: TypeID,
+        elements: [ValueID],
+        depth: usize
+    ) {
+        stage_break(&output.text, depth);
+        self.write_type(&output.text, result);
+        output.text.append(" cv_elements;");
+        stage_break(&output.text, depth);
+        output.text.append_format(f"cv_elements.reserve({elements.length()});");
+        for element in elements {
+            stage_break(&output.text, depth);
+            output.text.append("cv_elements.push(");
+            self.element_value(&output, context, result, element);
+            output.text.append(");");
+        }
+        stage_break(&output.text, depth);
+        output.text.append("return cv_elements");
+    }
+
+    // Both a function and a typed result factory can own ordered operands.
+    // Nested expressions still need a local scope to limit their lifetimes.
+    const fn return_body(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: ValueID,
+        destination: TypeID,
+        scope: ResultScope
+    ) -> bool {
+        let expression = addressof(context.expressions[id.index]);
+        if self.has_prepared(id) || !terminal_result(*expression, destination) => return false;
+        let (depth, factory) = match scope {
+            .Factory => (continuation_depth(output.text), true),
+            .Function(level) => (level, false),
+        };
+        match expression->kind {
+            .Format(form) if factory => {
+                format_body(self.program.types, self, &output, context, form);
+                return true;
+            },
+            _ if context.native_sites || self.plan.fragment_contexts[context.source] =>
+                return false,
+            .Binary(op, left, right) if scalar_data(self.program, destination)
+                && !self.native_comparison_operand(context, left)
+                && !self.native_comparison_operand(context, right) =>
+                emit_binary(
+                    self,
+                    self.program,
+                    &output,
+                    context,
+                    destination,
+                    op,
+                    left,
+                    right,
+                    expression->span,
+                    depth
+                ),
+            .Call(.Instance(target), _) if !expression->dispatch
+                && direct_result(self.program, *expression, destination, false) =>
+                emit_call(self, &output, context, id, .Instance(target), .Return(depth)),
+            .VectorLiteral(elements) if !elements.is_empty()
+                && direct_result(self.program, *expression, destination, false) =>
+                self.vector_body(&output, context, destination, elements, depth),
+            _ if self.initialization(context).aggregate_input(self.program, id)
+                && (factory || self_contained_transfer(self.program, destination)) => {
+                if !self.aggregate(&output, context, id, depth) => return false;
+            },
+            _ => return false,
+        }
+        output.text.append(";\n");
+        if factory => indent(&output.text, depth - 1);
+        return true;
+    }
+
+    private const fn aggregate(
+        self,
+        &output: BodyOutput,
+        context: BodyView,
+        id: ValueID,
+        return_depth: usize
+    ) -> bool {
+        let expression = addressof(context.expressions[id.index]);
+        let result = expression->value_type;
+        match expression->kind {
+            .Construct(inputs) => match self.program.types[result.index].kind {
+                .Record(record) => {
+                    let plan = plan_record(
+                        self.program,
+                        self.plan.hosted_records,
+                        context.expressions,
+                        record,
+                        inputs,
+                        context.native_sites || self.plan.fragment_contexts[context.source]
+                    );
+                    record_value(
+                        self,
+                        &output,
+                        context,
+                        self.program,
+                        self.plan,
+                        record,
+                        plan,
+                        self.initialization(context).record_construction(
+                            self.program,
+                            record,
+                            plan
+                        ),
+                        return_depth
+                    );
+                },
+                _ => assert(false, "checked construction has a record type"),
+            },
+            .EnumCase(item, arguments) => {
+                let enumeration = enum_index(self.program.types, result);
+                match self.program.enums[enumeration].profile {
+                    .Numeric(profile) => {
+                        if return_depth != 0 => return false;
+                        let name = name_spelling(self.plan, self.plan.names.enums[enumeration]);
+                        output.dependencies.enum_member(
+                            name,
+                            self.program.enums[enumeration].cases[item].name
+                        );
+                        numeric_case(&output.text, name, profile.values[item]);
+                    },
+                    .Payload => payload_value(
+                        self,
+                        &output,
+                        context,
+                        self.plan,
+                        enumeration,
+                        item,
+                        self.program.enums[enumeration].cases[item].payload,
+                        arguments,
+                        return_depth
+                    ),
+                }
+            },
+            .Tuple(elements) => { match self.program.types[result.index].kind {
+                    .Builtin(.Void) => {
+                        if return_depth != 0 => return false;
+                        output.text.append("::carven::runtime::Void{}");
+                    },
+                    .Tuple(fields) => {
+                        let transfers = tuple_transfers(
+                            self.program,
+                            context.expressions,
+                            elements,
+                            fields,
+                            context.native_sites || self.plan.fragment_contexts[context.source]
+                        );
+                        tuple_value(
+                            self,
+                            &output,
+                            context,
+                            result,
+                            fields,
+                            elements,
+                            transfers,
+                            return_depth
+                        );
+                    },
+                    _ => assert(false, "tuple construction has a tuple type"),
+                }
+            },
+            _ => return false,
+        }
+        return true;
+    }
+
+    const fn raw_value(self, &output: BodyOutput, context: BodyView, id: ValueID) -> void {
+        let expression = addressof(context.expressions[id.index]);
+        let result = expression->value_type;
+        match expression->kind {
+            .Null => {
+                output.text.append("static_cast<");
+                self.write_type(&output.text, result);
+                output.text.append(">(nullptr)");
+            },
+            .AddressOf(operand) => {
+                output.text.append("static_cast<");
+                self.write_type(&output.text, result);
+                output.text.append(">(::std::addressof(");
+                self.place(&output, context, operand);
+                output.text.append("))");
+            },
+            .Dereference(_) => self.place(&output, context, id),
+            .Default => emit_default(self.program, self.plan, &output, result),
+            .Integer(number) => integer_literal(self.plan, &output.text, result, number),
+            .Floating(bits) => {
+                let single = match self.program.types[result.index].kind {
+                    .Builtin(.F32) => true,
+                    _ => false,
+                };
+                floating_literal(&output.text, single, bits);
+            },
+            .Character(value) => output.text.append_format(f"char32_t({value as u32}U)"),
+            .Text(text) => {
+                match self.program.types[result.index].kind {
+                    .CppNamed(_) if c_string_type(self.program.types[result.index].kind) =>
+                        c_string_literal(&output.text, text),
+                    .Builtin(.String) => {
+                        output.text.append("::carven::runtime::String::from_str(");
+                        text_view(&output.text, text);
+                        output.text.push(')');
+                    },
+                    _ => text_view(&output.text, text),
+                }
+            },
+            .Boolean(enabled) => output.text.append(if enabled { "true" } else { "false" }),
+            .Local(local) => self.local(&output, context, local),
+            .Child(operation) => match operation {
+                .Await(local) => {
+                    output.text.append("co_await ");
+                    output.text.append(context.binding_names[local]);
+                    output.text.append(".observe()");
+                },
+                .Close(local) => {
+                    output.text.append("co_await ::carven::runtime::execution::close(");
+                    output.text.append(context.binding_names[local]);
+                    output.text.append(")");
+                },
+                .Cancel(local) => {
+                    output.text.append("::carven::runtime::execution::cancel(");
+                    output.text.append(context.binding_names[local]);
+                    output.text.push(')');
+                },
+                .Wait(children) => {
+                    output.text.append("co_await ::carven::runtime::execution::wait_ready(");
+                    for index in 0..children.length() {
+                        if index != 0 => output.text.append(", ");
+                        output.text.append(context.binding_names[children[index]]);
+                    }
+                    output.text.append(")");
+                },
+            },
+            .Await(operand) => {
+                output.text.append("co_await (");
+                self.deliver(&output, context, operand, .Take);
+                output.text.append(")");
+            },
+            .Compose(policy, inputs) => {
+                let name = match policy {
+                    .WhenAll => "when_all",
+                    .WhenAny => "when_any",
+                    .FirstSuccessful => "first_successful",
+                };
+                self.cold_operation(
+                    &output,
+                    context,
+                    result,
+                    name,
+                    execution_composition_header,
+                    [],
+                    inputs,
+                    .Absent,
+                    policy == .WhenAll
+                    && batch_inputs(self.program, context.source, context.expressions, inputs),
+                    ""
+                );
+            },
+            .Timeout(timeout) => self.cold_operation(
+                &output,
+                context,
+                result,
+                "timeout",
+                execution_timeout_header,
+                [timeout.timeout_failure, timeout.range_failure],
+                [timeout.operation],
+                .Present(timeout.duration),
+                false,
+                ""
+            ),
+            .Constant(reference) => self.constant_value(&output, reference),
+            .Freeze(_) | .Metadata(_) => assert(
+                false,
+                "static producers finish before target emission"
+            ),
+            .Take(value) => self.deliver(&output, context, value, .Take),
+            .Call(target, _) => emit_call(
+                self,
+                &output,
+                context,
+                id,
+                target,
+                if context.expressions[id.index].dispatch { .Dispatch } else { .Value }
+            ),
+            .FunctionValue(target) => self.function_value(&output, result, target),
+            .ClosureView(target, value, stateless) => {
+                let array = match self.program.types[result.index].kind {
+                    .Array(_, _) => true,
+                    _ => false,
+                };
+                if array => output.text.append("::carven::runtime::adopt_closure_array<");
+                self.write_type(&output.text, result);
+                output.text.append(
+                    if array {
+                        if stateless { ", true, &" } else { ", false, &" }
+                    } else if stateless {
+                        "::from_stateless_function<&"
+                    } else {
+                        "::from_object<&"
+                    }
+                );
+                self.write_callee(&output, runtime_instance(target));
+                output.text.append(">(");
+                self.callable_backing(&output, context, value);
+                output.text.append(")");
+            },
+            .Invoke(callee, arguments) => {
+                output.text.append("(");
+                self.read_input(&output, context, callee);
+                output.text.append(")(");
+                for index in 0..arguments.length() {
+                    if index != 0 => output.text.append(", ");
+                    let argument = arguments[index];
+                    if argument.use == .Read => self.read_input(&output, context, argument.value);
+                    else => self.value(&output, context, argument.value);
+                }
+                output.text.append(")");
+            },
+            .CallableWiden(value) => {
+                let array = match self.program.types[result.index].kind {
+                    .Array(_, _) => true,
+                    _ => false,
+                };
+                if array => output.text.append("::carven::runtime::adopt_array<");
+                self.write_type(&output.text, result);
+                output.text.append(if array { ", false>(" } else { "{" });
+                self.callable_backing(&output, context, value);
+                output.text.append(if array { ")" } else { "}" });
+            },
+            .Format(form) => {
+                output.text.append("([&]() {");
+                format_body(self.program.types, self, &output, context, form);
+                output.text.append("}())");
+            },
+            .Print(arguments, mode) => {
+                let stream = name_spelling(self.plan, output_name(self.plan, mode.stream));
+                let depth = continuation_depth(output.text);
+                output.text.append("([&]() {");
+                var names: Vector<String> = [];
+                for index in 0..arguments.length() {
+                    names.push(self.stage_read(&output, context, arguments[index], index, depth));
+                }
+                for index in 0..arguments.length() {
+                    if index != 0 {
+                        stage_break(&output.text, depth);
+                        output.text.append_format(
+                            f"::carven::runtime::detail::print_character(' ', {stream});"
+                        );
+                    }
+                    stage_break(&output.text, depth);
+                    let type = context.expressions[arguments[index].index].value_type;
+                    if aggregate_display(self.program.types[type.index].kind) {
+                        display_dependencies(self.program, type, &output.displays);
+                        output.dependencies.runtime(display_header);
+                        let name = display_name(self.program, type);
+                        output.text.append_format(
+                            f"::carven::runtime::detail::print_bytes({stream}, ::carven::runtime::display_text(::carven::runtime::structural_display({names[index]}, ::carven::generated::{name})));"
+                        );
+                    } else {
+                        match self.program.types[type.index].kind {
+                            .CppNamed(_) | .CppQuery(_) | .Pointer(_, _) | .Callable(_) => {
+                                output.dependencies.runtime(display_header);
+                                output.text.append_format(
+                                    f"::carven::runtime::detail::print_bytes({stream}, ::carven::runtime::display_text(::carven::runtime::structural_display({names[index]}, ::carven::runtime::ScalarDisplay{{}})));"
+                                );
+                            },
+                            _ => output.text.append_format(
+                                f"(::carven::generated::cv_show)({stream}, {names[index]});"
+                            ),
+                        }
+                    }
+                }
+                if mode.newline {
+                    stage_break(&output.text, depth);
+                    output.text.append_format(
+                        f"::carven::runtime::detail::print_character('\\n', {stream});"
+                    );
+                }
+                end_list(&output.text, depth);
+                output.text.append("())");
+            },
+            .Unary(operation, operand) => {
+                if operation == .Negate
+                    && is_integer(self.program.types, context.expressions[operand.index].value_type)
+                {
+                    output.text.append("::carven::runtime::integer_negate(");
+                    self.snapshot(&output, context, operand);
+                    output.text.append(")");
+                } else {
+                    self.write_type(&output.text, result);
+                    output.text.append(
+                        match operation {
+                            .Negate => "(-(",
+                            .Not => "(!(",
+                            .BitNot => "(~("
+                        }
+                    );
+                    self.snapshot(&output, context, operand);
+                    output.text.append("))");
+                }
+            },
+            .Binary(operation, left, right) => emit_binary(
+                self,
+                self.program,
+                &output,
+                context,
+                result,
+                operation,
+                left,
+                right,
+                context.expressions[id.index].span,
+                0
+            ),
+            .Field(base, field) => self.field(&output, context, base, field, .Value),
+            .Index(_, _) => self.index(&output, context, id, .Read),
+            .Construct(_) | .EnumCase(_, _) | .Tuple(_) => {
+                self.aggregate(&output, context, id, 0);
+            },
+            .Control(control) => {
+                assert(
+                    !needs_statements(context, id),
+                    "statement controls are prepared before use"
+                );
+                output.text.append("static_cast<");
+                self.write_type(&output.text, result);
+                output.text.append(">(");
+                match context.controls[control.index].kind {
+                    .Region(region) => match context.regions[region.index].result {
+                        .Present(value) => self.value(&output, context, value),
+                        .Absent => assert(false, "a direct selected region has a result"),
+                    },
+                    .If(branches, otherwise) => {
+                        match otherwise {
+                            .Present(region) => self.conditional_value(
+                                &output,
+                                context,
+                                branches,
+                                region
+                            ),
+                            .Absent => assert(false, "direct value if has a checked else result"),
+                        }
+                    },
+                    .Match(subject, arms) => {
+                        output.text.append("((");
+                        self.snapshot(&output, context, subject);
+                        output.text.append(")");
+                        scalar_test(
+                            self.plan,
+                            context.patterns[arms[0].pattern.index],
+                            &output.text
+                        );
+                        let depth = list_depth(output.text, 2);
+                        stage_break(&output.text, depth);
+                        output.text.append("? ");
+                        self.region_value(&output, context, arms[0].body);
+                        stage_break(&output.text, depth);
+                        output.text.append(": ");
+                        self.region_value(&output, context, arms[1].body);
+                        output.text.push(')');
+                    },
+                    _ => assert(false, "direct control requires a selected value"),
+
+                }
+                output.text.append(")");
+            },
+            .Propagate(_) => assert(
+                false,
+                "propagated failures must be prepared in their source scope"
+            ),
+            .Array(elements) => {
+                self.write_type(&output.text, result);
+                output.text.append("{");
+                let depth = list_depth(output.text, elements.length());
+                for index in 0..elements.length() {
+                    list_element(&output.text, depth, index);
+                    self.element_value(&output, context, result, elements[index]);
+                }
+                end_list(&output.text, depth);
+            },
+            .Range(begin, end, inclusive) => {
+                self.write_type(&output.text, result);
+                output.text.append("{");
+                self.element_value(&output, context, result, begin);
+                output.text.append(", ");
+                self.element_value(&output, context, result, end);
+                output.text.append(if inclusive { ", true}" } else { ", false}" });
+            },
+            .VectorLiteral(elements) => {
+                if elements.is_empty() {
+                    self.write_type(&output.text, result);
+                    output.text.append("{}");
+                    return;
+                }
+                let depth = list_depth(output.text, elements.length());
+                output.text.append("([&]() {");
+                self.vector_body(&output, context, result, elements, depth);
+                finish_stage(&output.text, depth);
+            },
+            .Cpp(arguments) => {
+                match self.program.types[result.index].kind {
+                    .CppQuery(query) => cpp_operation(
+                        self,
+                        &output,
+                        context,
+                        query,
+                        {
+                            values: arguments,
+                            ...
+                        }
+                    ),
+                    _ => assert(false, "native operations retain their unique type query"),
+                }
+            },
+            .Cast(operand, .FloatToInteger) => {
+                output.text.append("::carven::runtime::integer_from_float<");
+                self.write_type(&output.text, result);
+                output.text.append(">(");
+                self.deliver(&output, context, operand, .Value);
+                output.text.append(", ");
+                self.write_site(&output.text, context.source, expression->span);
+                output.text.push(')');
+            },
+            .Cast(operand, kind) => {
+                let target = result;
+                let source = context.expressions[operand.index].value_type;
+                let external = match (
+                    self.program.types[target.index].kind,
+                    self.program.types[source.index].kind
+                ) {
+                    (.CppNamed(_) | .CppQuery(_), _) | (_, .CppNamed(_) | .CppQuery(_)) => true,
+                    _ => false,
+                };
+                if is_void(self.program.types, target) && kind == .Explicit {
+                    output.text.append("static_cast<void>(");
+                    self.deliver(&output, context, operand, .Value);
+                    output.text.append(")");
+                } else if kind == .Explicit {
+                    output.text.append("static_cast<");
+                    self.write_type(&output.text, target);
+                    output.text.append(">(");
+                    if reads_conversion(self.program, source, target) {
+                        self.snapshot(&output, context, operand);
+                    } else => self.deliver(&output, context, operand, .Value);
+                    output.text.append(")");
+                } else if external || source.index == target.index {
+                    self.write_type(&output.text, target);
+                    output.text.append("{");
+                    self.deliver(&output, context, operand, .Value);
+                    output.text.append("}");
+                } else {
+                    match self.program.types[target.index].kind {
+                        .Builtin(.String) => {
+                            output.text.append("::carven::runtime::String::from_str(");
+                            self.text_operand(&output, context, operand);
+                            output.text.push(')');
+                        },
+                        .Slice(_) => {
+                            output.text.append("::carven::runtime::slice(");
+                            self.observe_operand(&output, context, operand);
+                            output.text.append(")");
+                        },
+                        .Builtin(.Str) => self.text_operand(&output, context, operand),
+                        _ => {
+                            self.write_type(&output.text, target);
+                            output.text.append("{");
+                            self.value(&output, context, operand);
+                            output.text.append("}");
+                        },
+                    }
+                }
+            },
+            .Intrinsic(operation, arguments) => intrinsic(
+                self,
+                &output,
+                context,
+                id,
+                operation,
+                arguments
+            ),
+            .Report(_) => assert(false, "reports are prepared in their source scope"),
+        }
+    }
+}

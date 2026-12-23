@@ -1,0 +1,51 @@
+import std::collections using { ByteDigest, HashMap, HashSet, digest, hash_bytes, hash_text }
+
+test "Map copies own their keys and can be mutated independently" {
+    var source: String = "é\0key";
+    var original = HashMap<String, usize>::new();
+    let key = source;
+    check(original.insert(&&key, 42));
+    source.clear();
+    var copy = original;
+    let value = copy.find_mut("é\0key");
+    if value != nullptr {
+        *value = 43;
+    } else {
+        fail("missing key");
+    }
+    check(original.remove("é\0key") == .Found(42));
+    check(copy.remove("é\0key") == .Found(43));
+}
+
+test "Compound keys preserve element order and reject a duplicate" {
+    const expected_hash = digest(([20, 22], true));
+    let compound_key: ([i32; 2], bool) = ([20, 22], true);
+    check(digest(compound_key) == expected_hash);
+    var compound = HashSet<([i32; 2], bool)>::new();
+    let first_key = compound_key;
+    let same_key = compound_key;
+    check(compound.insert(&&first_key));
+    check(!compound.insert(&&same_key));
+    check(compound.contains(compound_key) && !compound.contains(([22, 20], true)));
+}
+
+const test "A digest can be copied and updated across empty chunks" {
+    let text = "é\0key";
+    check(hash_text(text) == hash_bytes(text.bytes));
+    check(hash_text("") == hash_bytes([]));
+
+    var whole = ByteDigest::new();
+    whole.update([0u8, 255u8, 65u8]);
+    var chunks = ByteDigest::new();
+    chunks.update([]);
+    chunks.update([0u8]);
+    chunks.update([255u8, 65u8]);
+    check(chunks.value() == whole.value());
+
+    let snapshot = chunks.value();
+    var copied_digest = chunks;
+    copied_digest.update([9u8]);
+    whole.update([9u8]);
+    check(copied_digest.value() == whole.value());
+    check(chunks.value() == snapshot && chunks.value() != copied_digest.value());
+}

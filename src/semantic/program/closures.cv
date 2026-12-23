@@ -1,0 +1,233 @@
+import .catalog using { Catalog, CatalogView, require_callable, reserve_callable }
+import .model using {
+    BodyEnvironment,
+    CallableContract,
+    CallableID,
+    ClosureRegistration,
+    ConstructionRequest,
+    DeclID,
+    DeclarationSource,
+    ParameterContract,
+}
+import frontend.parsing.tree using { ExprID, GenericParameterKind }
+import semantic.body.context using BodyInput;
+import semantic.body.scope using scope_view;
+import semantic.program.access using ConflictSet;
+import semantic.type.canonical using RecordOrigin;
+import semantic.type.forms using { ArgumentRef, FailureRef, FieldForm, TypeRef }
+import semantic.type.graph using { append_use, prepare_applications }
+import semantic.type.identity using { application, intern_bound, require_application }
+import std::collections using Lookup;
+
+const fn closure_site(catalog: CatalogView, module: usize, site: ExprID) -> Lookup<usize> {
+    let sites = catalog.closure_sites;
+    if sites == nullptr => return .Missing;
+    let entry = sites->find((module, site.index));
+    if entry == nullptr => return .Missing;
+    return .Found(*entry);
+}
+
+private const fn closure_owner(catalog: CatalogView, owner: DeclID, record: bool) -> Lookup<usize> {
+    if catalog.closures.is_empty() || owner.index < catalog.closures.first().record.index =>
+        return .Missing;
+    var first = 0usize;
+    var end = catalog.closures.length();
+    while first < end {
+        let middle = first + (end - first) / 2;
+        let declaration = if record { catalog.closures[middle].record }
+        else { catalog.closures[middle].definition };
+        if owner.index == declaration.index => return .Found(middle);
+        if owner.index < declaration.index => end = middle;
+        else => first = middle + 1;
+    }
+    return .Missing;
+}
+
+const fn closure_source(catalog: CatalogView, definition: DeclID) -> Lookup<usize> =>
+    closure_owner(catalog, definition, false);
+
+private const fn closure_record(catalog: CatalogView, type: TypeRef) -> Lookup<usize> {
+    if catalog.closures.is_empty() => return .Missing;
+    let missing = DeclID { index: catalog.declarations.length() };
+    let owner = match type {
+        .Bound(id) => match catalog.type_forms.nodes[id.index].kind {
+            .Apply(key) => key.definition,
+            _ => missing,
+        },
+        .Concrete(id) => match catalog.types[id.index].kind {
+            .Record(record) => catalog.records[record].declaration,
+            _ => missing,
+        },
+    };
+    return closure_owner(catalog, owner, true);
+}
+
+const fn closure_target(
+    catalog: CatalogView,
+    type: TypeRef
+) -> Lookup<CallableID> throw ConstructionRequest =>
+    match closure_record(catalog, type) {
+        .Missing => .Missing,
+        .Found(source) => .Found(
+            require_callable(
+                catalog,
+                {
+                    definition: catalog.closures[source].definition,
+                    owner: .Type(type),
+                    arguments: []
+                },
+                .Identity
+            )?
+        ),
+    };
+
+const fn closure_stateless(catalog: CatalogView, type: TypeRef) -> bool =>
+    match closure_record(catalog, type) {
+        .Found(source) => catalog.closures[source].capture_access.is_empty(),
+        .Missing => false,
+    };
+
+// Only Write capture fields are initialized from an address selected by formation.
+const fn closure_write_field(catalog: CatalogView, type: TypeRef, field: usize) -> bool =>
+    match closure_record(catalog, type) {
+        .Found(source) => catalog.closures[source].capture_access[field] == .Write,
+        .Missing => false,
+    };
+
+const fn closure_type(catalog: CatalogView, type: TypeRef) -> bool =>
+    match closure_record(catalog, type) {
+        .Found(_) => true,
+        .Missing => false,
+    };
+
+const fn closure_environment(
+    catalog: CatalogView,
+    source: usize,
+    arguments: [ArgumentRef]
+) -> TypeRef throw ConstructionRequest =>
+    .Bound(require_application(catalog.type_forms, catalog.closures[source].record, arguments)?);
+
+const fn closure_input(input: BodyInput, source: usize) -> BodyInput {
+    var result = input;
+    result.lexical = input.catalog.closures[source].lexical;
+    result.enclosing = scope_view(input.catalog.closures[source].enclosing);
+    return result;
+}
+
+const fn closure_head(
+    catalog: CatalogView,
+    source: usize
+) -> CallableContract<TypeRef, FailureRef> => {
+    state: .HeadReady,
+    parameters: catalog.closures[source].parameters,
+    result: catalog.closures[source].result,
+    failures: catalog.closures[source].failures,
+    failure_explicit: catalog.closures[source].failure_explicit,
+    constant: true,
+    conflicts: ConflictSet::empty(),
+    stable_reads: if catalog.closures[source].capture_access.is_empty() { [] } else { [true] },
+    ...
+};
+
+const fn reserve_closure(&catalog: Catalog, request: ClosureRegistration) {
+    let record = DeclID { index: catalog.output.declarations.length() };
+    let definition = DeclID { index: record.index + 1 };
+    let name: String = f"$closure_{request.site.index}";
+    let origin = DeclarationSource {
+        source: request.module,
+        span: request.span,
+        name_span: request.span,
+        signature_span: request.span,
+    };
+    let module = catalog.scopes[request.module].name;
+    let nominal = catalog.output.type_forms.definitions.length();
+
+    let arguments = request.arguments;
+    for offset in 0..2usize {
+        catalog.output.declarations.push({
+            name: name,
+            module: module,
+            visibility: .Private,
+            scope: if offset == 0 { .Module } else { .Receiver(record) },
+            origin: .Source(origin),
+            kind: if offset == 0 { .Nominal(nominal) } else { .Function({}) },
+        });
+        catalog.bound_source_ends.push(request.span.end as usize);
+        catalog.output.type_forms.parameters.push([]);
+    }
+    for index in 0..arguments.length() {
+        catalog.output.type_forms.parameters[record.index].push({
+            name: f"argument_{index}",
+            kind: match arguments[index] {
+                .Type(_) => GenericParameterKind::Type,
+                .Failures(_) => GenericParameterKind::Failures,
+            },
+            span: request.span,
+            ...
+        });
+    }
+    let first_capture = arguments.length() - request.capture_access.length();
+    var fields: Vector<FieldForm> = [];
+    var layout = RecordOrigin::Closure;
+    for index in first_capture..arguments.length() {
+        let type = intern_bound(
+            &catalog.output.type_forms,
+            .Parameter({
+                owner: record,
+                index: index
+            })
+        );
+        if request.capture_access[index - first_capture] == .Write =>
+            layout = .ClosureWithWriteCapture;
+        fields.push({
+            name: f"$capture_{index - first_capture}",
+            type: append_use(&catalog.output.type_forms, type, request.module, request.span),
+            span: request.span,
+        });
+    }
+    catalog.output.type_forms.definitions.push({
+        declaration: record,
+        body: .Record(.Struct, &&fields),
+        origin: layout,
+        ...
+    });
+
+    let environment = application(&catalog.output.type_forms, record, arguments);
+    prepare_applications(&catalog.output.type_forms);
+    let callable = reserve_callable(
+        &catalog,
+        {
+            definition: definition,
+            owner: .Type(environment),
+            arguments: []
+        }
+    );
+    catalog.output.declarations[definition.index].kind = .Function(callable);
+    var parameters: Vector<ParameterContract<TypeRef>> = [
+        {
+            value_type: environment,
+            access: .Read,
+            stage: .Runtime
+        },
+    ];
+    parameters.append(request.parameters);
+    let site = (request.module, request.site.index);
+    let index = catalog.closures.length();
+    catalog.closure_sites.insert(&&site, &&index);
+    catalog.closures.push({
+        module: request.module,
+        site: request.site,
+        enclosing: request.enclosing,
+        lexical: request.lexical,
+        owners: request.owners,
+        record: record,
+        definition: definition,
+        capture_access: request.capture_access,
+        parameters: &&parameters,
+        result: request.result,
+        infers_result: request.infers_result,
+        failures: request.failures,
+        failure_explicit: request.failure_explicit,
+        ...
+    });
+}

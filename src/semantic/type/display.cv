@@ -1,0 +1,450 @@
+import .canonical using { BuiltinType, builtin_name }
+import .forms using { ArgumentRef, FailureRef, FailureTerm, TypeRef, nominal_instance }
+import .query using {
+    TypeModel,
+    callable_view,
+    extent_value,
+    field_type,
+    is_c_string,
+    operation_failure_terms,
+    query_model,
+    prove_same_type,
+    shape
+}
+import semantic.failure.graph using read_terms;
+import semantic.program.model using {
+    Declaration,
+    CallableID,
+    ConstructionRequest,
+    ParameterContract
+}
+import source.text using { CompileError, Span }
+import std::collections using Lookup;
+
+enum TypeSpelling {
+    Known(String),
+    Unavailable,
+    Limited,
+}
+
+private enum DisplayFailure {
+    Unformed,
+    Limited,
+    Pending(CallableID),
+}
+
+private const fn append(&text: String, value: str, &remaining: usize) throw DisplayFailure {
+    if value.byte_length() > remaining => throw .Limited;
+    remaining -= value.byte_length();
+    text.append(value);
+}
+
+private const fn display_builtin(kind: BuiltinType) -> str throw DisplayFailure {
+    let name = builtin_name(kind);
+    if name.is_empty() => throw .Unformed;
+    return name;
+}
+
+private const fn contains_type(
+    model: TypeModel,
+    values: [TypeRef],
+    type: TypeRef,
+    &remaining: usize
+) -> bool throw DisplayFailure {
+    for previous in values {
+        if remaining == 0 => throw .Limited;
+        remaining -= 1;
+        match prove_same_type(model, previous, type) {
+            .Yes => return true,
+            .No => {},
+            .Pending => throw .Unformed,
+        }
+    }
+    return false;
+}
+
+private const fn completed_failures(
+    model: TypeModel,
+    terms: [FailureTerm],
+    &remaining: usize
+) -> Vector<TypeRef> throw DisplayFailure {
+    var types: Vector<TypeRef> = [];
+    for term in terms {
+        if remaining == 0 => throw .Limited;
+        remaining -= 1;
+        let type = match term.atom {
+            .Type(type) => type,
+            .Parameter(_) => { throw .Unformed; },
+            .Callable(callable) => { throw .Pending(callable); },
+        };
+        if contains_type(model, term.excluded, type, &remaining)?
+            || contains_type(model, types, type, &remaining)? =>
+            continue;
+        types.push(type);
+    }
+    return types;
+}
+
+private const fn failure_names(
+    model: TypeModel,
+    types: [TypeRef],
+    depth: usize,
+    qualified: bool,
+    &text: String,
+    &remaining: usize
+) throw DisplayFailure {
+    append(&text, "throw ", &remaining)?;
+    if types.is_empty() => append(&text, "()", &remaining)?;
+    for index in 0..types.length() {
+        if index != 0 => append(&text, " + ", &remaining)?;
+        describe(model, types[index], depth + 1, qualified, &text, &remaining)?;
+    }
+}
+
+private const fn arguments(
+    model: TypeModel,
+    values: [ArgumentRef],
+    omit_empty_failures: bool,
+    depth: usize,
+    qualified: bool,
+    &text: String,
+    &remaining: usize
+) -> void throw DisplayFailure {
+    if values.is_empty() => return;
+    append(&text, "<", &remaining)?;
+    var written = 0usize;
+    for argument in values {
+        let types = match argument {
+            .Type(_) => Vector<TypeRef> {},
+            .Failures(reference) => completed_failures(
+                model,
+                read_terms(model.forms, model.callables, [reference], .Closed, model.inputs),
+                &remaining
+            )?,
+        };
+        match argument {
+            .Failures(_) if omit_empty_failures && types.is_empty() => continue,
+            _ => {},
+        }
+        if written != 0 => append(&text, ", ", &remaining)?;
+        match argument {
+            .Type(value) => describe(model, value, depth + 1, qualified, &text, &remaining)?,
+            .Failures(_) => failure_names(model, types, depth, qualified, &text, &remaining)?,
+        }
+        written += 1;
+    }
+    append(&text, ">", &remaining)?;
+}
+
+private const fn callable_types(
+    model: TypeModel,
+    parameters: [ParameterContract<TypeRef>],
+    result: TypeRef,
+    depth: usize,
+    qualified: bool,
+    &text: String,
+    &remaining: usize
+) -> void throw DisplayFailure {
+    append(&text, "(", &remaining)?;
+    for index in 0..parameters.length() {
+        if index != 0 => append(&text, ", ", &remaining)?;
+        let parameter = parameters[index];
+        if parameter.stage == .Static => append(&text, "const ", &remaining)?;
+        match parameter.access {
+            .Read => {},
+            .Write => append(&text, "&", &remaining)?,
+            .Take => append(&text, "&&", &remaining)?,
+        }
+        describe(model, parameter.value_type, depth + 1, qualified, &text, &remaining)?;
+    }
+    append(&text, ") -> ", &remaining)?;
+    describe(model, result, depth + 1, qualified, &text, &remaining)?;
+}
+
+private const fn nominal_name(
+    &text: String,
+    declaration: Declaration,
+    qualified: bool,
+    &remaining: usize
+) throw DisplayFailure {
+    if qualified && !declaration.module.is_empty() {
+        append(&text, declaration.module, &remaining)?;
+        append(&text, "::", &remaining)?;
+    }
+    append(&text, declaration.name, &remaining)?;
+}
+
+private const fn describe(
+    model: TypeModel,
+    value: TypeRef,
+    depth: usize,
+    qualified: bool,
+    &text: String,
+    &remaining: usize
+) -> void throw DisplayFailure {
+    if remaining == 0 || depth == 64 => throw .Limited;
+    remaining -= 1;
+    match value {
+        .Bound(id) => {
+            match model.forms.nodes[id.index].kind {
+                .Apply(application) => {
+                    nominal_name(
+                        &text,
+                        model.declarations[application.definition.index],
+                        qualified,
+                        &remaining
+                    )?;
+                    let operation = match model.declarations[application.definition.index].kind {
+                        .Operation => true,
+                        _ => false,
+                    };
+                    arguments(
+                        model,
+                        application.arguments,
+                        operation,
+                        depth,
+                        qualified,
+                        &text,
+                        &remaining
+                    )?;
+                    return;
+                },
+                _ => {},
+            };
+        },
+        .Concrete(id) => {
+            let instance = nominal_instance(model.forms, id);
+            if instance != nullptr {
+                describe(
+                    model,
+                    .Bound(instance->application),
+                    depth + 1,
+                    qualified,
+                    &text,
+                    &remaining
+                )?;
+                return;
+            }
+        },
+    }
+    match shape(model, value) {
+        .Builtin(kind) => append(&text, display_builtin(kind)?, &remaining)?,
+        .Parameter(parameter) => append(
+            &text,
+            model.forms.parameters[parameter.owner.index][parameter.index].name,
+            &remaining
+        )?,
+        .Pointer(child, access) => {
+            append(&text, if access == .Write { "ptr<&" } else { "ptr<" }, &remaining)?;
+            describe(model, child, depth + 1, qualified, &text, &remaining)?;
+            append(&text, ">", &remaining)?;
+        },
+        .Slice(child) => {
+            append(&text, "[", &remaining)?;
+            describe(model, child, depth + 1, qualified, &text, &remaining)?;
+            append(&text, "]", &remaining)?;
+        },
+        .Array(child, extent) => {
+            let count = match extent_value(model, extent) {
+                .Known(count) => count,
+                .Pending => throw .Unformed,
+            };
+            append(&text, "[", &remaining)?;
+            describe(model, child, depth + 1, qualified, &text, &remaining)?;
+            append(&text, f"; {count}]", &remaining)?;
+        },
+        .Tuple(count) => {
+            append(&text, "(", &remaining)?;
+            for index in 0..count {
+                if index != 0 => append(&text, ", ", &remaining)?;
+                describe(
+                    model,
+                    field_type(model, value, index),
+                    depth + 1,
+                    qualified,
+                    &text,
+                    &remaining
+                )?;
+            }
+            if count == 1 => append(&text, ",", &remaining)?;
+            append(&text, ")", &remaining)?;
+        },
+        .Record(definition, _, _) | .Enum(definition) => nominal_name(
+            &text,
+            model.declarations[definition.index],
+            qualified,
+            &remaining
+        )?,
+        .Vector(child) | .Range(child) => {
+            let name: str = match shape(model, value) {
+                .Vector(_) => "Vector<",
+                _ => "Range<"
+            };
+            append(&text, name, &remaining)?;
+            describe(model, child, depth + 1, qualified, &text, &remaining)?;
+            append(&text, ">", &remaining)?;
+        },
+        .Operation(result) => {
+            append(&text, "Operation<", &remaining)?;
+            describe(model, result, depth + 1, qualified, &text, &remaining)?;
+            let types = completed_failures(
+                model,
+                operation_failure_terms(model, value),
+                &remaining
+            )?;
+            if !types.is_empty() {
+                append(&text, ", ", &remaining)?;
+                failure_names(model, types, depth, qualified, &text, &remaining)?;
+            }
+            append(&text, ">", &remaining)?;
+        },
+        .Callable => match callable_view(model, value) {
+            .Found(signature) => {
+                append(&text, "fn", &remaining)?;
+                callable_types(
+                    model,
+                    signature.parameters,
+                    signature.result,
+                    depth,
+                    qualified,
+                    &text,
+                    &remaining
+                )?;
+                let types = completed_failures(model, signature.failures, &remaining)?;
+                if !types.is_empty() {
+                    append(&text, " ", &remaining)?;
+                    failure_names(model, types, depth, qualified, &text, &remaining)?;
+                } else {}
+            },
+            .Missing => throw .Unformed,
+        },
+        .CppNamed if is_c_string(model, value) => append(&text, "const char*", &remaining)?,
+        .CppNamed | .CppQuery => throw .Unformed,
+    }
+}
+
+const fn spell_type(model: TypeModel, value: TypeRef, budget: usize) -> TypeSpelling =>
+    diagnostic_name(model, value, budget, false);
+
+private const fn diagnostic_name(
+    model: TypeModel,
+    value: TypeRef,
+    budget: usize,
+    qualified: bool
+) -> TypeSpelling {
+    var text = String {};
+    var remaining = budget;
+    try {
+        // A failed candidate can request a description. Presentation must not
+        // add observations to the caller's semantic proof.
+        describe(query_model(model), value, 0, qualified, &text, &remaining)?;
+        return .Known(&&text);
+    } catch {
+        DisplayFailure(error) => return match error {
+            .Unformed | .Pending(_) => .Unavailable,
+            .Limited => .Limited,
+        },
+    }
+}
+
+// A closure's receiver is its implicit environment. Closure identity remains
+// nominal for the checker and for reflection.
+const fn spell_closure(
+    input: TypeModel,
+    parameters: [ParameterContract<TypeRef>],
+    result: TypeRef,
+    failures: [FailureRef],
+    failures_known: bool,
+    budget: usize
+) -> TypeSpelling {
+    let model = query_model(input);
+    var text = String {};
+    var remaining = budget;
+    try {
+        append(&text, "closure ", &remaining)?;
+        callable_types(model, parameters, result, 0, false, &text, &remaining)?;
+        if failures_known {
+            let types: Lookup<Vector<TypeRef>> = try {
+                .Found(
+                    completed_failures(
+                        model,
+                        read_terms(model.forms, model.callables, failures, .Closed, model.inputs),
+                        &remaining
+                    )?
+                )
+            } catch {
+                DisplayFailure(error) => match error {
+                    .Limited => { throw DisplayFailure::Limited; },
+                    .Unformed | .Pending(_) => .Missing,
+                },
+            };
+            match types {
+                .Found(types) => {
+                    if !types.is_empty() {
+                        append(&text, " ", &remaining)?;
+                        failure_names(model, types, 0, false, &text, &remaining)?;
+                    }
+                },
+                .Missing => append(&text, " throw …", &remaining)?,
+            }
+        } else {
+            append(&text, " throw …", &remaining)?;
+        }
+        return .Known(&&text);
+    } catch {
+        DisplayFailure(error) => return match error {
+            .Unformed | .Pending(_) => .Unavailable,
+            .Limited => .Limited,
+        },
+    }
+}
+
+// Reflection contributes semantic evidence; unlike diagnostic presentation it
+// keeps the caller's tracked type queries.
+const fn metadata_type_name(
+    model: TypeModel,
+    value: TypeRef
+) -> TypeSpelling throw ConstructionRequest {
+    var text = String {};
+    var remaining = 65536usize;
+    try {
+        describe(model, value, 0, false, &text, &remaining)?;
+        return .Known(&&text);
+    } catch {
+        DisplayFailure(error) => return match error {
+            .Unformed => .Unavailable,
+            .Limited => .Limited,
+            .Pending(callable) => { throw .Contract(callable, .Failures); },
+        },
+    }
+}
+
+const fn type_mismatch(
+    span: Span,
+    model: TypeModel,
+    expected: TypeRef,
+    actual: TypeRef
+) -> CompileError {
+    let wanted = spell_type(model, expected, 256);
+    let found = spell_type(model, actual, 256);
+    let message: String = match (wanted, found) {
+        (.Known(left), .Known(right)) if left == right =>
+            match (
+                diagnostic_name(model, expected, 512, true),
+                diagnostic_name(model, actual, 512, true)
+            ) {
+                (.Known(a), .Known(b)) if a != b => f"expected '{a}', found '{b}'",
+                _ => f"different types share the spelling '{left}'",
+            },
+        (.Known(wanted), .Known(found)) => f"expected '{wanted}', found '{found}'",
+        (.Known(wanted), _) => f"value does not have the expected type '{wanted}'",
+        (_, .Known(found)) => f"value of type '{found}' does not match the expected type",
+        _ => "value type does not match its expected type",
+    };
+    return {
+        code: .TypeMismatch,
+        span: span,
+        message: &&message,
+        ...
+    };
+}

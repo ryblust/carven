@@ -194,18 +194,23 @@ struct HostServiceAdapter<Contract, Result(Arguments...)> final {
         return std::make_unique<Pending>(host, std::move(*pending));
     }
 
-    template<auto Start = nullptr>
+    template<auto Start = nullptr, bool Transfer = false>
     static auto call(
         void* context,
         HostCallContext* host,
         std::size_t index,
-        std::span<const HostCallAccess>,
+        std::span<const HostCallAccess> accesses,
         bool opaque_result,
         std::span<const HostValue> arguments,
         HostLimits limits,
         std::span<const HostNativeType> native_types
     ) noexcept -> std::expected<HostInvocationResult, HostError> {
-        auto values = HostArgumentDecoder<Arguments...>::decode(arguments, limits, native_types);
+        auto values = HostArgumentDecoder<Arguments...>::decode(
+            arguments,
+            limits,
+            native_types,
+            Transfer ? accesses : std::span<const HostCallAccess>()
+        );
         if (!values) {
             return std::unexpected(std::move(values.error()));
         }
@@ -251,6 +256,7 @@ auto host_service(Binding& binding) noexcept -> HostServiceBinding {
     const auto native = carven::runtime::hosting::detail::ServiceAccess::registration(binding);
     return HostServiceAccess::make(
         {.contract = HostSourceContract<Contract, typename Contract::Signature>::contract(
+             Contract::name,
              carven::runtime::hosting::detail::ServiceAccess::accesses(binding),
              carven::runtime::hosting::detail::ServiceAccess::native_types(binding),
              carven::runtime::hosting::detail::ServiceAccess::signature(binding)
@@ -259,7 +265,8 @@ auto host_service(Binding& binding) noexcept -> HostServiceBinding {
          .call = Adapter::template call<>,
          .cancel = nullptr,
          .native = native,
-         .static_effects = std::nullopt}
+         .static_effects = std::nullopt,
+         .vm_call = Adapter::template call<nullptr, true>}
     );
 }
 
@@ -281,6 +288,7 @@ auto host_async_service(Contract service, void* context) noexcept -> HostService
     static const typename Contract::Start native_start = Adapter::template request<Start>;
     return HostServiceAccess::make(
         {.contract = HostSourceContract<Contract, typename Contract::Signature>::contract(
+             Contract::name,
              service.parameter_accesses,
              service.native_types,
              service.source_signature
@@ -290,6 +298,7 @@ auto host_async_service(Contract service, void* context) noexcept -> HostService
          .cancel = Cancel,
          .native =
              carven::runtime::hosting::detail::ServiceAccess::asynchronous<Contract>(&native_start),
-         .static_effects = std::nullopt}
+         .static_effects = std::nullopt,
+         .vm_call = Adapter::template call<Start, true>}
     );
 }

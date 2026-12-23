@@ -24,16 +24,17 @@ struct Range final {
 
         constexpr auto operator++() noexcept -> Iterator& {
             // Test before increment so a closed interval can include the type maximum.
-            if (current == last) {
+            if (inclusive && current == last) {
                 finished = true;
             } else {
                 ++current;
-                finished = !inclusive && current == last;
             }
             return *this;
         }
 
-        constexpr auto operator!=(Sentinel) const noexcept -> bool { return !finished; }
+        constexpr auto operator!=(Sentinel) const noexcept -> bool {
+            return inclusive ? !finished : current < last;
+        }
     };
 
     constexpr auto begin() const noexcept -> Iterator {
@@ -41,7 +42,7 @@ struct Range final {
             .current = first,
             .last = last,
             .inclusive = inclusive,
-            .finished = first > last || (!inclusive && first == last)
+            .finished = first > last
         };
     }
 

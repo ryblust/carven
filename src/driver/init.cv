@@ -1,0 +1,69 @@
+import .model using DriverError;
+import std::build using valid_target_name;
+import std::fs using {
+    FileError,
+    create_directories,
+    filename,
+    join,
+    link_status,
+    read_text,
+    resolve,
+    write_text_new
+}
+
+private const main_source = "fn main() {\n    println(\"Hello, Carven!\");\n}\n";
+
+private const fn build_source(name: str) -> String {
+    var source: String = "import std::build using project;\n\n";
+    source.append("project({\n    targets: [\n        {\n");
+    source.append_format(f"            name: \"{name}\",\n");
+    source.append("            sources: [\"src/main.cv\"],\n            ...\n        }\n");
+    source.append("    ],\n    ...\n})?;\n");
+    return source;
+}
+
+// Identical files allow a retry after an interrupted initialization.
+private const fn available(path: str, content: str) throw DriverError + FileError {
+    match link_status(path)? {
+        .Missing => return,
+        .File => {
+            if read_text(path)? == content => return;
+        },
+        _ => {},
+    }
+    throw DriverError::Product(f"cannot initialize project: '{path}' already exists");
+}
+
+private const fn publish(path: str, content: str) throw DriverError + FileError {
+    if !write_text_new(path, content)? => available(path, content)?;
+}
+
+const fn initialize(directory: str) throw DriverError + FileError {
+    let root = resolve(directory)?;
+    let name = filename(root);
+    if !valid_target_name(name) => throw DriverError::Product(
+        f"cannot use '{name}' as a project name: use letters, digits, '-' or '_'"
+    );
+    let source_directory = join(root, "src");
+    for path in [root, source_directory] {
+        match link_status(path)? {
+            .Missing | .Directory => {},
+            _ => throw DriverError::Product(
+                f"cannot initialize project: '{path}' must be a directory"
+            ),
+        }
+    }
+    let build = join(root, "build.cv");
+    let main = join(source_directory, "main.cv");
+    let script = build_source(name);
+    available(build, script)?;
+    available(main, main_source)?;
+    create_directories(source_directory)?;
+    publish(main, main_source)?;
+    let ignore = join(root, ".gitignore");
+    if link_status(ignore)? == .Missing {
+        write_text_new(ignore, "/build/\n")?;
+    }
+    publish(build, script)?;
+    println(f"Initialized {name} in {root}");
+}

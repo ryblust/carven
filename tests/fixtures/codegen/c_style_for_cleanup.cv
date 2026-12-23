@@ -1,0 +1,25 @@
+import "native_callables.hpp";
+
+struct LoopFailure {}
+
+private fn fail_step() throw LoopFailure {
+    println("failed step");
+    throw LoopFailure {};
+}
+
+private fn main() {
+    var index = 0;
+    for let outer = ::native_callables::Cleanup(false); index < 3; ++index, println("step") {
+        let inner = ::native_callables::Cleanup(true);
+        if index == 0 => continue;
+        break;
+    }
+    try {
+        for let outer = ::native_callables::Cleanup(false); true; fail_step()? {
+            let inner = ::native_callables::Cleanup(true);
+            continue;
+        }
+    } catch {
+        LoopFailure(_) => println("caught"),
+    }
+}

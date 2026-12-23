@@ -1,0 +1,51 @@
+import .model using DriverError;
+import .project using host_binding;
+import backend.product.artifact using ArtifactText;
+import compilation.product using { ProductError, compile_product }
+import compilation.report using CompilationFailure;
+import compilation.request using ProductRequest;
+import project.model using LoadError;
+import std::compiler.timing using { begin_phase, end_phase }
+import std::io using { StdoutError, write_stdout }
+import "report.hpp" using carven::driver::report;
+
+private const fn write_preview(files: [ArtifactText]) throw DriverError {
+    if files.is_empty() {
+        eprintln("No C++ for the selected roots. Use --stdout=all to inspect support files.");
+        return;
+    }
+    begin_phase("Artifact writing");
+    try {
+        for index in 0..files.length() {
+            let separator: str = if index == 0 { "" } else { "\n" };
+            write_stdout(f"{separator}// {files[index].path}\n")?;
+            write_stdout(files[index].text)?;
+        }
+    } catch {
+        StdoutError(issue) => throw .Filesystem({
+            operation: .Write,
+            path: "stdout",
+            cause: .System(issue.code),
+            message: "cannot write generated C++ to stdout",
+        }),
+    }
+    end_phase("Artifact writing");
+}
+
+// Native static calls and their child processes can bypass captured output.
+fn preview(
+    request: ProductRequest
+) throw DriverError + LoadError + CompilationFailure + ProductError {
+    let output = report::reserve_output() as i32;
+    if output < 0 => throw DriverError::Product("cannot reserve stdout for generated C++");
+    var result = compile_product(request, host_binding)?;
+    match result {
+        .Preview(files, &captured) => {
+            captured.publish();
+            if !(report::restore_output(output) as bool) =>
+                throw DriverError::Product("cannot restore stdout");
+            write_preview(files)?;
+        },
+        _ => assert(false, "a preview has no filesystem destination"),
+    }
+}

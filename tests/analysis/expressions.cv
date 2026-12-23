@@ -1,0 +1,475 @@
+import frontend.lexing.scan using lex;
+import frontend.parsing.parse using parse;
+import frontend.parsing.tree using SourceStage;
+import source.text using { CompileError, Span, span_bytes }
+
+const test "Parser: parser shares static controls across statements, expressions and branch tails" {
+    let source = r"""
+        fn select(const flag: bool, value: i32, const count: usize) -> i32 {
+            const offset = 2;
+            let selected = const if flag { value + offset } else { 0 };
+            const if flag { println(selected); } else { println(0); }
+            const match flag { true => println(selected), false => {} }
+            const for index: usize in 0..count { println(index); }
+            for index in 0..count { println(index); }
+            return const match flag { true => selected, false => 0 };
+        }
+        fn nested(const flag: bool) -> i32 => if true {
+            const if flag { 1 } else { 0 }
+        } else { 0 };
+        """;
+    try {
+        let syntax = parse(source.bytes, lex(source.bytes)?)?;
+        check(!syntax.functions[0].constant);
+        let stages = [SourceStage::Static, .Runtime, .Static];
+        for index in 0..stages.length() {
+            check(syntax.functions[0].parameters[index].stage == stages[index]);
+        }
+
+        var static_ifs = 0usize;
+        var runtime_ifs = 0usize;
+        var static_matches = 0usize;
+        for value in syntax.expressions {
+            match value.kind {
+                .If(form) => {
+                    if form.stage == .Static {
+                        static_ifs += 1;
+                        let start = form.span.start as usize;
+                        check(
+                            str::from_utf8_unchecked(
+                                source.bytes.slice(start, start + 5)
+                            ) == "const"
+                        );
+                    } else {
+                        runtime_ifs += 1;
+                        check(
+                            match form.branches[0].body.tail {
+                                .Value(tail) => match syntax.expressions[tail.index].kind {
+                                    .If(inner) => inner.stage == .Static,
+                                    _ => false,
+                                },
+                                _ => false,
+                            }
+                        );
+                    }
+                },
+                .Match(form) => {
+                    check(form.stage == .Static);
+                    static_matches += 1;
+                },
+                _ => {},
+            }
+        }
+        check(static_ifs == 3 && runtime_ifs == 1 && static_matches == 2);
+        match syntax.functions[0].body {
+            .Source(body) => {
+                let loop_stages = [SourceStage::Static, .Runtime];
+                for index in 0..loop_stages.length() {
+                    check(
+                        match body[index + 4].kind {
+                            .For(form) => {
+                                let named = match syntax.binding_targets[form.target.index].kind {
+                                    .Name(name) => name == "index",
+                                    _ => false,
+                                };
+                                form.stage == loop_stages[index] && named && form.body.length() == 1
+                            },
+                            _ => false,
+                        }
+                    );
+                }
+            },
+            _ => fail("static controls remain source statements"),
+        }
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Parser: static parameters require Read access" {
+    let source = "fn select(const &value: i32) {}";
+    try {
+        parse(source.bytes, lex(source.bytes)?)?;
+        fail("a static parameter with Write access must be rejected");
+    } catch {
+        CompileError(error) => check(error.message == "static parameters require Read access"),
+    }
+}
+
+const test "Parser: parser shares async declaration modifiers and await operand precedence" {
+    let source = r"""
+        async fn action() -> i32 => 1;
+        const async fn static_action() -> i32 => 2;
+        async const fn reversed() -> i32 => 3;
+        fn synchronous() {}
+        async fn consume() {
+            let completed = await action()?;
+            let grouped = await (action()?);
+            let member = (await action()).value;
+            let operand = await action().value;
+        }
+        async test "runtime" { await action(); }
+        const async test "static" { await static_action(); }
+        async const test { await reversed(); }
+        class Task { async fn run(self) -> i32 => await action(); }
+        """;
+    try {
+        let syntax = parse(source.bytes, lex(source.bytes)?)?;
+        require(syntax.functions.length() == 6 && syntax.tests.length() == 3);
+        check(syntax.functions[0].asynchronous && !syntax.functions[0].constant);
+        check(syntax.functions[1].asynchronous && syntax.functions[1].constant);
+        check(syntax.functions[2].asynchronous && syntax.functions[2].constant);
+        check(!syntax.functions[3].asynchronous);
+        check(syntax.functions[5].asynchronous);
+        check(syntax.tests[0].asynchronous && syntax.tests[0].stage == .Runtime);
+        check(syntax.tests[1].asynchronous && syntax.tests[1].stage == .Static);
+        check(syntax.tests[2].asynchronous && syntax.tests[2].stage == .Static);
+        match syntax.functions[4].body {
+            .Source(body) => {
+                for index in 0..body.length() {
+                    let value = match body[index].kind {
+                        .Bind(_, _, _, expression) => expression,
+                        _ => fail("an await example must retain its binding"),
+                    };
+                    let matched = match syntax.expressions[value.index].kind {
+                        .Propagate(awaited) if index == 0 => match syntax.expressions[
+                            awaited.index
+                        ].kind {
+                            .Await(operand) => match syntax.expressions[operand.index].kind {
+                                .Call(_, _) => true,
+                                _ => false,
+                            },
+                            _ => false,
+                        },
+                        .Await(group) if index == 1 => match syntax.expressions[group.index].kind {
+                            .Group(inner) => match syntax.expressions[inner.index].kind {
+                                .Propagate(_) => true,
+                                _ => false,
+                            },
+                            _ => false,
+                        },
+                        .Field(group, part) if index == 2 && part.name == "value" =>
+                            match syntax.expressions[group.index].kind {
+                                .Group(inner) => match syntax.expressions[inner.index].kind {
+                                    .Await(_) => true,
+                                    _ => false,
+                                },
+                                _ => false,
+                            },
+                        .Await(operand) if index == 3 => match syntax.expressions[
+                            operand.index
+                        ].kind {
+                            .Field(_, part) => part.name == "value",
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    check(matched);
+                }
+            },
+            _ => fail("the async source body must remain source syntax"),
+        }
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Parser: parser accepts container and record operations with an explicit native boundary" {
+    let source = r"""
+        import <vendor/read.hpp>;
+        import "vendor/config.hpp";
+        export import(cpp) fn read(path: str) -> (String, i32) = ::vendor::read;
+        enum Kind { Word, Number }
+        struct Token { kind: Kind, text: String }
+        fn main(args) {
+            var tokens: Vector<Token> = [];
+            tokens.push(Token { kind: Kind::Word, text: "hello 我\n\t\0\"\\" });
+            let active = true;
+            if active {
+                tokens[0].text.append("?");
+            } else if tokens.is_empty() {
+                tokens.push(Token { kind: Kind::Number, text: "empty" });
+            } else {
+                tokens[0].text.append(".");
+            }
+            let nested = Vector<Vector<u8>>::new();
+            let result = read(args[0]);
+            var index: usize = 0;
+            ++index;
+            --index;
+            if true => ++index;
+            if true => --index;
+            let stepped = if true { ++index; index } else { 0usize };
+            while index < tokens.length() {
+                tokens[index].text.append("!");
+                index += 1usize;
+                if index == 2 { break; }
+                continue;
+            }
+            println(result.1);
+            println((7u8 & 3u8) as i32);
+        }
+        """;
+    try {
+        let syntax = parse(source.bytes, lex(source.bytes)?)?;
+        require(syntax.headers.length() == 2);
+        check(
+            match syntax.headers[0].path {
+                .Angle(path) => path == "vendor/read.hpp",
+                _ => false
+            }
+        );
+        check(
+            match syntax.headers[1].path {
+                .Quoted(path) => path == "vendor/config.hpp",
+                _ => false
+            }
+        );
+        check(syntax.records[0].name == "Token");
+        check(syntax.enums[0].name == "Kind");
+        var decoded = false;
+        for value in syntax.expressions {
+            match value.kind {
+                .Text(text) => {
+                    if text == "hello 我\n\t\0\"\\" {
+                        decoded = true;
+                    }
+                },
+                _ => {},
+            }
+        }
+        check(decoded);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Parser: incomplete bindings, empty payloads and chained operators fail at the offending token" {
+    for (before, token, after) in [
+        ("fn main() { let x = 1 ", "}", ""),
+        ("enum Code { Empty(", ")", " }"),
+        ("fn main() { println(1 < 2 ", "==", " true); }"),
+        ("fn main() { let values = 0..1", "..", "2; }"),
+    ] {
+        let source = f"{before}{token}{after}";
+        try {
+            let tokens = lex(source.bytes)?;
+            try {
+                parse(source.bytes, tokens)?;
+                fail(f"accepted invalid syntax: {source}");
+            } catch {
+                CompileError(error) => {
+                    check(error.span.start as usize == before.byte_length(), source);
+                    check(
+                        error.span.end as usize == before.byte_length() + token.byte_length(),
+                        source
+                    );
+                },
+            }
+        } catch {
+            CompileError(error) => fail(error.message),
+        }
+    }
+}
+
+test "Parser: parser rejects invalid imports and unsupported declaration or expression syntax" {
+    check_match_parser();
+    for source in [
+        "fn main() {} import values using answer;",
+        "import values using answer as ; fn main() {}",
+        "import <provider.hpp> using vendor::{ Thing }; fn main() {}",
+        "import <provider.hpp> using {}; fn main() {}",
+        "import <provider.hpp> using vendor::* as local; fn main() {}",
+        "import <provider.hpp> using vendor::; fn main() {}",
+        "import(cpp) fn target() = vendor::target;",
+        "import values using * as selected; fn main() {}",
+        "import values using {} fn main() {}",
+        "fn main() { let value = match; }",
+        "enum Value { Some(i32,, bool) } fn main() {}",
+        "struct Empty<> {} fn main() {}",
+        "enum Missing<throw> { None } fn main() {}",
+        "struct Bound<T:> { value: T } fn main() {}",
+        "fn main() { let value: ptr<throw Error> = nullptr; }",
+        "fn main() { let value: ptr<&throw ()> = nullptr; }",
+        "fn main() { let value: Operation<i32, throw (Error)> = pending(); }",
+        "fn main() { let value: Operation<i32, throw Error +> = pending(); }",
+        "const value; fn main() {}",
+        "const _ = 1; fn main() {}",
+        "fn main() { const value = ; }",
+        "fn answer() -> i32 => 42",
+        "fn main() { match true { &(value) => {} } }",
+        "fn main() { match true { &.Value => {} } }",
+        "fn main() { match true { &&value => {} } }",
+        "fn main() { match value { { &&field } => {} } }",
+        "fn main() { match value { { &field: other } => {} } }",
+        "fn main() { var value = 0; let copy = ++value; }",
+        "fn main() { var value = 0; value++; }",
+        "fn main() { var value = 0; ++value + 1; }",
+    ] {
+        let rejected = try {
+            parse(source.bytes, lex(source.bytes)?)?;
+            false
+        } catch {
+            CompileError(_) => true,
+        };
+        check(rejected);
+    }
+}
+
+private const fn check_match_parser() {
+    let source = r"""
+        enum Item { Empty, Data((i32, bool), String) }
+        fn choose(value: Item) -> i32 =>
+            match value {
+                Item::Data((number, true), _) if number > 0 => {
+                    let offset = 2;
+                    number + offset
+                },
+                .Data((_, false), _) => -1,
+                .Empty => 0,
+                _ => 1,
+            };
+        fn main() {
+            var value = Item::Data((7, true), "source");
+            var remaining = 0;
+            match value {
+                .Data((number, _), &text) => {
+                    remaining = number;
+                    text.append("!");
+                    println(text);
+                },
+                .Empty => return,
+            }
+            while remaining > 0 {
+                match remaining {
+                    -1 => break,
+                    _ => { remaining -= 1; continue; },
+                }
+            }
+            let number = match (true, 7) {
+                (true, selected) => selected,
+                (_, _) => 0,
+            };
+            match "source" { "source" => println(number), _ => {} }
+        }
+        """;
+    try {
+        let syntax = parse(source.bytes, lex(source.bytes)?)?;
+        require(syntax.enums.length() == 1);
+        require(syntax.enums[0].cases.length() == 2);
+        check(syntax.enums[0].cases[1].payload.length() == 2);
+        var has_qualified_case = false;
+        var has_contextual_case = false;
+        var has_tuple = false;
+        var has_read_binding = false;
+        var has_write_binding = false;
+        for pattern in syntax.patterns {
+            match pattern.kind {
+                .Case(.Explicit(_), name, _) => {
+                    if name == "Data" => has_qualified_case = true;
+                },
+                .Case(.Inferred, name, _) => {
+                    if name == "Data" => has_contextual_case = true;
+                },
+                .Tuple(_) => {
+                    has_tuple = true;
+                },
+                .Binding(_, access) => {
+                    if access == .Read => has_read_binding = true;
+                    if access == .Write => has_write_binding = true;
+                },
+                _ => {},
+            }
+        }
+        check(has_qualified_case && has_contextual_case && has_tuple);
+        check(has_read_binding && has_write_binding);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Parser: parser shares payload, guarded match and tuple syntax in constant execution" {
+    check_match_parser();
+}
+
+const test "Parser: parser preserves repeat elements and count expressions" {
+    let source = r"""
+        fn main() {
+            let values = [element(); count()];
+            let empty = [1; 0];
+            let nested = [[2; 1]; 3];
+            let listed = [1, 2,];
+        }
+        """;
+    try {
+        let syntax = parse(source.bytes, lex(source.bytes)?)?;
+        match syntax.functions[0].body {
+            .Source(body) => {
+                require(body.length() == 4);
+                for index in 0..body.length() {
+                    let value = match body[index].kind {
+                        .Bind(_, _, _, value) => value,
+                        _ => fail("an array example must retain its binding"),
+                    };
+                    check(
+                        match syntax.expressions[value.index].kind {
+                            .Repeat(element, count) if index < 3 => {
+                                let count_span = syntax.expressions[count.index].span;
+                                let text = str::from_utf8_unchecked(
+                                    span_bytes(source.bytes, count_span)
+                                );
+                                if index == 0 {
+                                    text == "count()"
+                                } else if index == 1 {
+                                    text == "0"
+                                } else {
+                                    text == "3"
+                                    && match syntax.expressions[element.index].kind {
+                                        .Repeat(_, _) => true,
+                                        _ => false,
+                                    }
+                                }
+                            },
+                            .Elements(values) => index == 3 && values.length() == 2,
+                            _ => false,
+                        }
+                    );
+                }
+            },
+            _ => fail("array examples have a source body"),
+        }
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Parser: parser reads nested record fields, shorthand and omission" {
+    let source = r"""
+        struct Span { start: usize, end: usize }
+        struct Region { span: Span }
+        fn main() {
+            var value = Region { span: Span { start: 1usize, end: 2usize } };
+            match value {
+                Region { span: Span { end: &last, ... } } => { last += 1usize; },
+            }
+            match value { { span: { &start, end } } => { start += end; }, }
+        }
+        """;
+    try {
+        let syntax = parse(source.bytes, lex(source.bytes)?)?;
+        check(syntax.records.length() == 2);
+        var has_omission = false;
+        for pattern in syntax.patterns {
+            match pattern.kind {
+                .Record(_, _, rest) => {
+                    if rest => has_omission = true;
+                },
+                _ => {},
+            }
+        }
+        check(has_omission);
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+

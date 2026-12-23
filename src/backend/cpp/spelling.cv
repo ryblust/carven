@@ -1,0 +1,230 @@
+import backend.target.plan using {
+    TargetCarrier,
+    TargetPlanView,
+    TargetTypeRef,
+    carrier_ref,
+    field_spelling,
+    type_ref,
+    type_spelling
+}
+import backend.target.type using ProductLayout;
+import semantic.type.canonical using { BinaryOperation, Type, TypeID, integer_info, is_cpp }
+
+// Tuple is a nested aggregate. Only the Runtime's generic consumers need
+// an indexed accessor. Generated code already knows the field position.
+const fn tuple_member(&text: String, index: usize) {
+    for _ in 0..index {
+        text.append(".tail");
+    }
+    text.append(".head");
+}
+
+const fn product_field(&text: String, plan: TargetPlanView, type: TargetTypeRef, index: usize) {
+    match plan.types.layouts[type.index] {
+        .Nested => tuple_member(&text, index),
+        .Record(record) => {
+            text.push('.');
+            text.append(field_spelling(plan, record, index));
+        },
+        .Flat => assert(false, "field projection requires a product layout"),
+    }
+}
+
+// Braces follow physical storage. Evaluation, transfer and cleanup remain
+// with the expression that supplied each field.
+const fn begin_fields(&text: String, layout: ProductLayout) {
+    if layout != .Nested => text.push('{');
+}
+
+const fn next_field(&text: String, layout: ProductLayout, index: usize) {
+    if index != 0 => text.append(", ");
+    if layout == .Nested => text.push('{');
+}
+
+const fn end_fields(&text: String, layout: ProductLayout, count: usize) {
+    if layout != .Nested {
+        text.push('}');
+        return;
+    }
+    if count != 0 => text.append(", ");
+    text.append("{}");
+    for _ in 0..count {
+        text.push('}');
+    }
+}
+
+// Break only at known statement and list boundaries. Never reparse emitted C++.
+// A staged expression has a statement per input and a final return.
+// Keep single-input wrappers compact. Lists of values have their own layout.
+const fn begin_stage(&text: String, inputs: usize) -> usize {
+    let depth = if inputs > 1 { continuation_depth(text) } else { 0usize };
+    text.append("([&]() {");
+    return depth;
+}
+
+const fn stage_break(&text: String, depth: usize) {
+    if depth == 0 => text.push(' ');
+    else {
+        if text.is_empty() || text.bytes.last() != 10 => text.push('\n');
+        indent(&text, depth);
+    }
+}
+
+const fn finish_stage(&text: String, depth: usize) {
+    text.push(';');
+    if depth == 0 => text.push(' ');
+    end_list(&text, depth);
+    text.append("())");
+}
+
+const fn list_depth(text: str, count: usize) -> usize {
+    if count >= 4 => return continuation_depth(text);
+    let size = text.byte_length();
+    if count < 2 || size < 96 => return 0;
+    if text.bytes.slice(size - 96, size).contains(10) => return 0;
+    return continuation_depth(text);
+}
+
+const fn continuation_depth(text: str) -> usize {
+    var line = text.byte_length();
+    while line != 0 && text.bytes[line - 1] != 10 {
+        line -= 1;
+    }
+    var start = line;
+    while start < text.byte_length() && text.bytes[start] == 32 {
+        start += 1;
+    }
+    return (start - line) / 4 + 1;
+}
+
+const fn list_element(&text: String, depth: usize, index: usize) {
+    if index != 0 => text.append(if depth == 0 { ", " } else { "," });
+    if depth != 0 {
+        text.push('\n');
+        indent(&text, depth);
+    }
+}
+
+const fn end_list(&text: String, depth: usize) {
+    if depth != 0 {
+        text.push('\n');
+        indent(&text, depth - 1);
+    }
+    text.push('}');
+}
+
+const fn parameter_separator(&text: String, index: usize, count: usize) {
+    if count < 3 {
+        if index != 0 => text.append(", ");
+    } else {
+        if index != 0 => text.push(',');
+        text.append("\n    ");
+    }
+}
+
+const fn numbered(&text: String, prefix: str, id: usize, suffix: str) {
+    text.append_format(f"{prefix}{id}{suffix}");
+}
+
+const fn type_name(plan: TargetPlanView, &text: String, id: TypeID) {
+    text.append(type_spelling(plan, type_ref(id)));
+}
+
+const fn integer_literal(plan: TargetPlanView, &text: String, id: TypeID, bits: u64) {
+    text.append("static_cast<");
+    type_name(plan, &text, id);
+    text.append_format(f">({bits}ULL)");
+}
+
+// Fixed-base enum conversion first converts the normalized bits to the underlying type.
+const fn numeric_case(&text: String, name: str, bits: u64) {
+    text.append_format(f"static_cast<{name}>({bits}ULL)");
+}
+
+const fn is_integer(types: [Type], id: TypeID) -> bool =>
+    match types[id.index].kind {
+        .Builtin(kind) => integer_info(kind).width != 0,
+        _ => false,
+    };
+
+const fn is_void(types: [Type], id: TypeID) -> bool =>
+    match types[id.index].kind {
+        .Builtin(.Void) => true,
+        _ => false,
+    };
+
+const fn index_owns_elements(types: [Type], expression_type: TypeID) -> bool =>
+    match types[expression_type.index].kind {
+        .Array(_, _) | .Vector(_) => true,
+        .Slice(_) => false,
+        _ => {
+            assert(false, "a checked index selects an owning sequence or borrowed slice");
+        },
+    };
+
+const fn owned_type(
+    plan: TargetPlanView,
+    types: [Type],
+    &text: String,
+    id: TypeID,
+    immutable: bool
+) {
+    if immutable => text.append("const ");
+    if is_cpp(types[id.index].kind) => type_name(plan, &text, id);
+    else => text.append("auto");
+    text.append(" ");
+}
+
+const fn integer_operation(operation: BinaryOperation) -> (str, bool) =>
+    match operation {
+        .Add => ("integer_add", false),
+        .Subtract => ("integer_subtract", false),
+        .Multiply => ("integer_multiply", false),
+        .Divide => ("integer_divide", true),
+        .Remainder => ("integer_remainder", true),
+        .ShiftLeft => ("integer_left_shift", true),
+        .ShiftRight => ("integer_right_shift", true),
+        _ => ("", false),
+    };
+
+const fn binary_symbol(operation: BinaryOperation) -> str =>
+    match operation {
+        .Add => " + ",
+        .Subtract => " - ",
+        .Multiply => " * ",
+        .Divide => " / ",
+        .Remainder => " % ",
+        .Equal => " == ",
+        .NotEqual => " != ",
+        .Less => " < ",
+        .LessEqual => " <= ",
+        .Greater => " > ",
+        .GreaterEqual => " >= ",
+        .And => " && ",
+        .Or => " || ",
+        .BitAnd => " & ",
+        .BitOr => " | ",
+        .BitXor => " ^ ",
+        .ShiftLeft => " << ",
+        .ShiftRight => " >> ",
+    };
+
+const fn carrier_type(
+    plan: TargetPlanView,
+    &text: String,
+    kind: TargetCarrier,
+    result: TypeID,
+    failures: [TypeID]
+) {
+    text.append(type_spelling(plan, carrier_ref(plan, kind, result, failures)));
+}
+
+const fn indent(&text: String, depth: usize) {
+    for _ in 0..depth {
+        text.append("    ");
+    }
+}
+
+const fn return_keyword(&text: String, asynchronous: bool) {
+    text.append(if asynchronous { "co_return " } else { "return " });
+}

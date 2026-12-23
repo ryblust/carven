@@ -1,0 +1,84 @@
+import evaluation.execution.stack using { Machine, machine }
+import evaluation.execution.wait using { cancel_native, wait_native }
+import evaluation.native.model using limited_input;
+import evaluation.native.pending using {
+    AwaitNative,
+    NativeProgress,
+    advance_pending,
+    timer,
+    wait_clock
+}
+import evaluation.value.storage using { Address, storage_address, store }
+import "../fixtures/host/pending.hpp" using carven::testing::fixtures::pending;
+
+private const fn external(&vm: Machine) -> Address {
+    let operation = pending::external();
+    let value = store(
+        &vm.state.result.memory,
+        {
+            value_type: {},
+            kind: .Pending(&&operation)
+        }
+    );
+    return storage_address(vm.state.result.memory, value);
+}
+
+private const fn park(&vm: Machine, address: Address) -> NativeProgress {
+    let id = vm.native_waits.length();
+    if id == vm.tasks.length() => vm.tasks.push({});
+    let wait = AwaitNative {
+        held: address,
+        ...
+    };
+    vm.tasks[id].status = .Native;
+    vm.tasks[id].pending.push({
+        activation: 0,
+        kind: .AwaitNative(wait)
+    });
+    vm.native_waits.push(id);
+    var status = advance_pending(wait, vm.state);
+    while status == .Runnable {
+        status = advance_pending(wait, vm.state);
+    }
+    return status;
+}
+
+// HostSession polls. Its blocking-wait and bounded cleanup primitives also serve
+// embedders that drive an activation themselves.
+test "Hosting: external waiters hand control back and cleanup respects the caller's budget" {
+    var vm = machine(limited_input(10000, .Empty), .Interpreted);
+    let siblings = 3usize;
+    let budget = 2usize;
+    for _ in 0..siblings {
+        let address = external(&vm);
+        require(park(&vm, address) == .Waiting);
+    }
+    check(!wait_native(vm, false, 0));
+    check(!wait_native(vm, true, wait_clock() + 1000000000));
+
+    let initial = pending::completions() as usize;
+    var completed = initial;
+    let limit = wait_clock() + 1000000000;
+    while {
+        let progress = cancel_native(&vm, budget);
+        let now = pending::completions() as usize;
+        require(now - completed <= budget);
+        completed = now;
+        if progress == .Finished => break;
+        require(wait_clock() < limit);
+    }
+    check(completed - initial == siblings);
+}
+
+test "Hosting: blocking wait can use a timer alongside an externally driven provider" {
+    var vm = machine(limited_input(10000, .Empty), .Interpreted);
+    let external_wait = external(&vm);
+    require(park(&vm, external_wait) == .Waiting);
+    let deadline = wait_clock() + 5000000;
+    let alarm = timer(deadline, {}, &vm.state);
+    if park(&vm, alarm) == .Waiting => check(wait_native(vm, true, deadline));
+    let limit = wait_clock() + 1000000000;
+    while cancel_native(&vm, 2) != .Finished {
+        require(wait_clock() < limit);
+    }
+}

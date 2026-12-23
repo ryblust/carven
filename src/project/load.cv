@@ -1,0 +1,512 @@
+import .discovery using { Discovery, provided_source }
+import .model using { Compilation, LoadError, ModuleError, project_error }
+import .path using { module_name, source_candidates }
+import .prepare using parse_module_input;
+import .publication using PublishedProject;
+import frontend.lexing.concrete using ConcreteTokens;
+import source.file using { SourceLimit, read_source_bytes }
+import source.text using { SourceSnapshot, source_byte_limit }
+import std::compiler.installation using { ToolchainLayoutError, layout_message, root }
+import std::compiler.timing using { begin_phase, end_phase }
+import std::fs using {
+    FileError,
+    canonical,
+    create_directories,
+    join,
+    parent,
+    remove,
+    resolve,
+    status,
+    write_text,
+}
+import std::process using { ProcessError, environment, executable }
+import std::utf using { ends_with, starts_with }
+
+private const fn canonical_source_path(path: str) -> String throw LoadError =>
+    try {
+        canonical(path)?
+    } catch {
+        FileError(error) => throw .IO(error),
+    };
+
+struct SourceFiles {
+    root: str,
+    // Selected toolchain root containing crafts/. Empty permits project-only input.
+    sdk: str,
+    overlays: [SourceSnapshot],
+}
+
+const fn toolchain() -> String throw LoadError {
+    begin_phase("Source collection");
+    let program = try {
+        executable()?
+    } catch {
+        ProcessError(error) => throw .Toolchain(error),
+    };
+    let sdk = try {
+        root(program)?
+    } catch {
+        FileError(error) => throw .IO(error),
+        ToolchainLayoutError(error) => throw .Resources(layout_message(error)),
+    };
+    end_phase("Source collection");
+    return sdk;
+}
+
+private const fn relative_path(root: str, path: str) -> str throw ModuleError {
+    let prefix: String = if ends_with(root, "/") { root } else { f"{root}/" };
+    if !starts_with(path, prefix) {
+        throw project_error(path, "a module source must remain inside its source root");
+    }
+    return str::from_utf8_unchecked(path.bytes.slice(prefix.byte_length(), path.byte_length()));
+}
+
+// A dependency opened by navigation keeps its Craft identity even when it is
+// outside the project's source directory.
+const fn source_name(files: SourceFiles, path: str) -> String throw ModuleError {
+    if !files.sdk.is_empty() {
+        try {
+            let name = module_name(relative_path(files.sdk, path)?)?;
+            if starts_with(name, "crafts.carven.") => return name;
+        } catch {
+            ModuleError(_) => {},
+        }
+    }
+    return module_name(relative_path(files.root, path)?)?;
+}
+
+struct SourceLocation {
+    path: String,
+    overlay: ptr<SourceSnapshot>,
+}
+
+private const fn overlay(files: SourceFiles, path: str) -> ptr<SourceSnapshot> {
+    for index in 0..files.overlays.length() {
+        if files.overlays[index].path == path => return addressof(files.overlays[index]);
+    }
+    return nullptr;
+}
+
+const fn locate_source(
+    files: SourceFiles,
+    name: str
+) -> SourceLocation throw LoadError + ModuleError {
+    let base = if starts_with(name, "crafts.carven.") {
+        if files.sdk.is_empty() =>
+            throw LoadError::Resources("a standard Craft root has not been selected");
+        files.sdk
+    } else {
+        files.root
+    };
+    var found = SourceLocation {};
+
+    for candidate in source_candidates(name) {
+        var identity = String {};
+        var edited: ptr<SourceSnapshot> = nullptr;
+        try {
+            identity = resolve(join(base, candidate))?;
+            edited = overlay(files, identity);
+            if edited == nullptr && status(identity)? != .File => continue;
+        } catch {
+            FileError(error) => throw LoadError::IO(error),
+        }
+        let matches = try {
+            module_name(relative_path(base, identity)?)? == name
+        } catch {
+            ModuleError(_) => false,
+        };
+        if !matches => continue;
+        if !found.path.is_empty() && found.path != identity {
+            throw project_error(candidate, f"multiple sources define module '{name}'");
+        }
+        found = {
+            path: &&identity,
+            overlay: edited
+        };
+    }
+
+    if found.path.is_empty() =>
+        throw project_error(name, f"cannot find source for module '{name}'");
+    return found;
+}
+
+// Paths and the single standard Craft root are selected by the input owner.
+const fn module_source(
+    files: SourceFiles,
+    name: str,
+    byte_budget: usize
+) -> SourceSnapshot throw LoadError {
+    let byte_limit = byte_budget.min(source_byte_limit);
+    try {
+        begin_phase("Source collection");
+        let location = locate_source(files, name)?;
+        let edited = location.overlay;
+        end_phase("Source collection");
+        begin_phase("Source loading");
+        let bytes = try {
+            if edited != nullptr {
+                if edited->bytes.length() > byte_limit => throw SourceLimit {
+                    path: location.path,
+                    limit: byte_limit,
+                };
+                edited->bytes
+            } else {
+                read_source_bytes(location.path, byte_limit)?
+            }
+        } catch {
+            SourceLimit(limit) => {
+                end_phase("Source loading");
+                throw .Limit(limit);
+            },
+            FileError(error) => {
+                end_phase("Source loading");
+                throw .IO(error);
+            },
+        };
+        end_phase("Source loading");
+        return {
+            path: (&&location).path,
+            bytes: &&bytes,
+        };
+    } catch {
+        ModuleError(error) => {
+            end_phase("Source collection");
+            throw .Source(error);
+        },
+    }
+}
+
+private const fn load_sources_collect(
+    paths: [String],
+    root: str,
+    sdk: str,
+    overlays: [SourceSnapshot],
+    const imports_only: bool,
+    concrete: ptr<&ConcreteTokens>
+) -> PublishedProject throw LoadError {
+    try {
+        begin_phase("Source collection");
+        if paths.is_empty() =>
+            throw project_error(root, "a compilation requires at least one source root");
+        let project_root = canonical_source_path(root)?;
+        let files = SourceFiles {
+            root: project_root,
+            sdk: sdk,
+            overlays: overlays,
+        };
+        var roots: Vector<String> = [];
+        for path in paths {
+            let source_file = canonical_source_path(join(project_root, path))?;
+            let name = source_name(files, source_file)?;
+            if locate_source(files, name)?.path != source_file {
+                throw project_error(path, "a source root does not match its logical module");
+            }
+            roots.push(name);
+        }
+
+        var discovery = Discovery::new(roots[0]);
+        for index in 1..roots.length() {
+            discovery.include_root(roots[index]);
+        }
+        while {
+            let next = const if imports_only { discovery.next_import() } else { discovery.next()? };
+            end_phase("Source collection");
+            match next {
+                .Complete => return discovery.publish(),
+                .Load(request) => {
+                    let source = if request.source_required {
+                        try {
+                            module_source(files, request.name, source_byte_limit)?
+                        } catch {
+                            LoadError(.Source(error)) => throw discovery.attach(request, error),
+                        }
+                    } else {
+                        provided_source(request.name)
+                    };
+                    let module = parse_module_input(
+                        request.name,
+                        &&source,
+                        if concrete != nullptr
+                            && request.name == roots[0]
+                        { concrete } else { nullptr }
+                    )?;
+                    begin_phase("Source collection");
+                    discovery.supply(&&module);
+                },
+            }
+        }
+    } catch {
+        ModuleError(error) => {
+            end_phase("Source collection");
+            throw .Source(error);
+        },
+    }
+}
+
+const fn load_project_concrete_from(
+    entry: str,
+    root: str,
+    sdk: str,
+    overlays: [SourceSnapshot],
+    &concrete: ConcreteTokens
+) -> Compilation throw LoadError =>
+    (load_sources_collect([entry], root, sdk, overlays, false, addressof(&concrete))?).take();
+
+const fn load_sources_from(paths: [String], root: str, sdk: str) -> Compilation throw LoadError =>
+    (load_sources_collect(paths, root, sdk, [], false, nullptr)?).take();
+
+const fn load_product_sources(
+    paths: [String],
+    root: str,
+    sdk: str
+) -> PublishedProject throw LoadError =>
+    load_sources_collect(paths, root, sdk, [], false, nullptr)?;
+
+// Formatting follows authored imports without requiring target semantics.
+const fn load_imports(paths: [String], root: str, sdk: str) -> Compilation throw LoadError =>
+    (load_sources_collect(paths, root, sdk, [], true, nullptr)?).take();
+
+const fn load_sources(paths: [String], root: str) -> Compilation throw LoadError =>
+    load_sources_from(paths, root, toolchain()?)?;
+
+const fn load_project(entry_path: str, root: str) -> Compilation throw LoadError =>
+    load_sources([entry_path], root)?;
+
+const fn load_project_from(
+    entry_path: str,
+    root: str,
+    sdk: str,
+    overlays: [SourceSnapshot]
+) -> Compilation throw LoadError =>
+    (load_sources_collect([entry_path], root, sdk, overlays, false, nullptr)?).take();
+
+const test "Modules: opened SDK sources retain their logical Craft identity" {
+    let files = SourceFiles {
+        root: "/work",
+        sdk: "/sdk",
+        overlays: []
+    };
+    try {
+        check(source_name(files, "/work/src/frontend/scan.cv")? == "frontend.scan");
+        check(source_name(files, "/sdk/crafts/carven/std/fs.cv")? == "crafts.carven.std.fs");
+        let standalone = SourceFiles {
+            root: "/sdk/crafts/carven/std",
+            sdk: "/sdk",
+            overlays: [],
+        };
+        check(source_name(standalone, "/sdk/crafts/carven/std/fs.cv")? == "crafts.carven.std.fs");
+    } catch {
+        ModuleError(error) => fail(error.message),
+    }
+}
+
+test "Modules: source overlays and disk reads share identity and byte limits" {
+    try {
+        let scratch = environment("CARVEN_TEST_TMPDIR")?;
+        let base: str = if scratch.is_empty() { "build" } else { scratch.as_str() };
+        var suffix = 0usize;
+        var root = String {};
+        while true {
+            root = resolve(join(base, f"source_input_{suffix}"))?;
+            if status(root)? == .Missing => break;
+            suffix += 1;
+        }
+        let directory = join(root, "src");
+        create_directories(directory)?;
+        let path = join(directory, "value.cv");
+        let disk = "fn disk() {}";
+        write_text(path, disk)?;
+        let files = SourceFiles {
+            root: root,
+            sdk: "",
+            overlays: []
+        };
+        let source = module_source(files, "value", disk.byte_length())?;
+        check(source.path == path);
+        check(str::from_utf8_unchecked(source.bytes) == disk);
+        let limited = try {
+            module_source(files, "value", disk.byte_length() - 1)?;
+            false
+        } catch {
+            LoadError(.Limit(limit)) => limit.path == path && limit.limit == disk.byte_length() - 1,
+        };
+        check(limited);
+
+        let overlays: [SourceSnapshot; 2] = [
+            {
+                path: path,
+                bytes: Vector<u8>::from_slice("fn overlay() {}".bytes)
+            },
+            {
+                path: join(directory, "fresh.cv"),
+                bytes: Vector<u8>::from_slice("fn fresh() {}".bytes),
+            },
+        ];
+        let edited = SourceFiles {
+            root: root,
+            sdk: "",
+            overlays: overlays
+        };
+        let overlay = module_source(edited, "value", 64)?;
+        check(overlay.path == path);
+        check(str::from_utf8_unchecked(overlay.bytes) == "fn overlay() {}");
+        let fresh = module_source(edited, "fresh", 64)?;
+        check(fresh.path == overlays[1].path);
+        check(str::from_utf8_unchecked(fresh.bytes) == "fn fresh() {}");
+        let overlay_limited = try {
+            module_source(edited, "value", 2)?;
+            false
+        } catch {
+            LoadError(.Limit(limit)) => limit.path == path && limit.limit == 2,
+        };
+        check(overlay_limited);
+
+        let duplicate: [SourceSnapshot; 2] = [
+            overlays[0],
+            {
+                path: join(root, "value.cv"),
+                bytes: []
+            },
+        ];
+        let ambiguous = try {
+            module_source(
+                {
+                    root: root,
+                    sdk: "",
+                    overlays: duplicate
+                },
+                "value",
+                64
+            )?;
+            false
+        } catch {
+            LoadError(.Source(_)) => true,
+        };
+        check(ambiguous);
+
+        let sdk = join(root, "sdk");
+        let standard: [SourceSnapshot; 2] = [
+            {
+                path: join(root, "crafts/carven/std/value.cv"),
+                bytes: Vector<u8>::from_slice("fn project_copy() {}".bytes),
+            },
+            {
+                path: join(sdk, "crafts/carven/std/value.cv"),
+                bytes: Vector<u8>::from_slice("fn sdk_copy() {}".bytes),
+            },
+        ];
+        let selected = module_source(
+            {
+                root: root,
+                sdk: sdk,
+                overlays: standard
+            },
+            "crafts.carven.std.value",
+            64
+        )?;
+        check(selected.path == standard[1].path);
+        check(str::from_utf8_unchecked(selected.bytes) == "fn sdk_copy() {}");
+        check(remove(path)?);
+        check(remove(directory)?);
+        check(remove(root)?);
+    } catch {
+        FileError(_) => fail("the owned source fixture must support file operations"),
+        ProcessError(_) => fail("the source fixture workspace must be readable"),
+        LoadError(.Limit(_)) => fail("the source fits its input budget"),
+        LoadError(_) => fail("a supplied source must resolve through its source root"),
+    }
+}
+
+test "Toolchain: toolchain resources follow installed and development executable layouts" {
+    try {
+        let scratch = environment("CARVEN_TEST_TMPDIR")?;
+        let base: str = if scratch.is_empty() { "build" } else { scratch.as_str() };
+        var suffix = 0usize;
+        var layout_root = String {};
+        while true {
+            layout_root = resolve(join(base, f"toolchain_layout_{suffix}"))?;
+            if status(layout_root)? == .Missing => break;
+            suffix += 1;
+        }
+
+        let installed = join(layout_root, "installed");
+        let bin = join(installed, "bin");
+        let crafts = join(installed, "crafts/carven");
+        create_directories(bin)?;
+        create_directories(crafts)?;
+        let program = join(bin, "carven");
+        write_text(program, "")?;
+        check(root(program)? == installed);
+
+        let development = join(layout_root, "development");
+        let sources = join(development, "src");
+        let library = join(development, "crafts/carven");
+        let output = join(development, "build/release/bin");
+        create_directories(sources)?;
+        create_directories(library)?;
+        create_directories(output)?;
+        let source = join(sources, "carven.cv");
+        let driver = join(output, "carven");
+        write_text(source, "")?;
+        write_text(driver, "")?;
+        check(root(driver)? == development);
+
+        let bootstrap = join(development, "build/bootstrap");
+        let published = join(bootstrap, "bin/carven");
+        let workspace = join(bootstrap, "workspace");
+        let snapshot = join(workspace, "build/release/bin/carven");
+        let snapshot_source = join(workspace, "src/carven.cv");
+        let snapshot_library = join(workspace, "crafts/carven");
+        for directory in [
+            parent(published),
+            parent(snapshot),
+            parent(snapshot_source),
+            snapshot_library
+        ] {
+            create_directories(directory)?;
+        }
+        for path in [published, snapshot, snapshot_source] {
+            write_text(path, "")?;
+        }
+        check(root(published)? == development);
+        check(root(snapshot)? == workspace);
+        for path in [
+            published,
+            parent(published),
+            snapshot,
+            parent(snapshot),
+            parent(parent(snapshot)),
+            parent(parent(parent(snapshot))),
+            snapshot_source,
+            parent(snapshot_source),
+            snapshot_library,
+            parent(snapshot_library),
+            workspace,
+            bootstrap,
+        ] {
+            check(remove(path)?);
+        }
+
+        check(remove(driver)?);
+        check(remove(output)?);
+        check(remove(parent(output))?);
+        check(remove(parent(parent(output)))?);
+        check(remove(source)?);
+        check(remove(sources)?);
+        check(remove(library)?);
+        check(remove(parent(library))?);
+        check(remove(development)?);
+        check(remove(program)?);
+        check(remove(bin)?);
+        check(remove(crafts)?);
+        check(remove(parent(crafts))?);
+        check(remove(installed)?);
+        check(remove(layout_root)?);
+    } catch {
+        FileError(_) => fail("toolchain layouts must support their declared resource paths"),
+        ProcessError(_) => fail("the toolchain fixture workspace must be readable"),
+        ToolchainLayoutError(_) => fail(
+            "installed and development layouts must resolve their own resources"
+        ),
+    }
+}

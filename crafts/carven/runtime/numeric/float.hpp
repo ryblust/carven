@@ -3,6 +3,7 @@
 #include <carven/runtime/diagnostics/report.hpp>
 
 #include <bit>
+#include <cmath>
 #include <concepts>
 #include <cstdint>
 #include <optional>

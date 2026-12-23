@@ -1,0 +1,320 @@
+import callable.suite using run_callable;
+import compiler.compile using run_compile;
+import compiler.hosting_replay using run_hosting_replay;
+import compiler.incremental using run_incremental;
+import compiler.native_producer using run_native_producer;
+import compiler.script_arguments using run_script_arguments;
+import compiler.script_pch using run_script_pch;
+import compiler.standalone_pch using run_standalone_pch;
+import compiler.suite using run_build;
+import compiler.timings using run_timings;
+import compiler.workspace using { claim_replay, release_replay }
+import runner.options using product_cases;
+import runner.products using run_products;
+import runner.support using { BenchmarkError, executable, launch }
+import runner.workspace using new_report;
+import std::compiler.installation using { compiler, layout_message }
+import std::fs using { FileError, canonical, join, parent, status }
+import std::meta using active_case;
+import std::process using ProcessError;
+import std::utf using starts_with;
+
+private fn usage() {
+    println("carven interpret run.cv -- DOMAIN [options]");
+    println("carven run --release carven-bench -- DOMAIN [options]");
+    println("Use the Release driver for repeated runs and large input digests.");
+    println("  simd, control       Carven and C++; optional Rust and Swift (--swiftc)");
+    println("  async               Carven and C++; optional Tokio and async_simple");
+    println("  json                Carven; optional Glaze and Python DOM");
+    println("  json owned|libraries|construction|width|encoding [options]  Deep JSON comparisons");
+    println(
+        "  text                Carven and C++ strings; search adds optional Rust, --swiftc, --go and --stringzilla"
+    );
+    println(
+        "  editor [analysis|typing|dependency|contracts|revisions] [LSP [OTHER_LSP]]   Measure edit-to-diagnostic latency"
+    );
+    println("  callable            Carven and C++ callable dispatch");
+    println("  runtime             All SIMD, control, async, and JSON product cases");
+    println("  compile, single, small, daily, self [COMPILER] [--work DIR]");
+    println("  timings semantic|scripts [--compiler PATH] [--baseline PATH] [--rounds N]");
+    println("  incremental [COMPILER [CASE]] [--work DIR]");
+    println("  shared-unit [--workspace DIR]");
+    println("  header-shadow COMPILER PROJECT TARGET UNIT HEADER [--parent]");
+    println("  script-arguments BASELINE_COMPILER CANDIDATE_COMPILER WORK_DIRECTORY");
+    println("  script-pch [COMPILER] [--reverse] [--check]   Compare cold Debug PCH");
+    println("  standalone-pch OFF_COMPILER ON_COMPILER [--reverse] [--check]");
+    println("  native-producer [KIT | COMPILER] [--jobs N] [--require-shared] [--warm-only]");
+    println(
+        "  hosting-replay [--check] [--reverse] PREPARED_PLAN   Replay cold Hosting native builds"
+    );
+    println("  test-units ORDINARY_GENERATED TEST_GENERATED   Compare emitted test instances");
+    println("  test-suite COMPILER PROJECT   Run cold and warm full tests in a fresh project copy");
+    println("  test-suite build-test COMPILER PROJECT [--build-group NAME] [--test-group NAME]");
+    println(
+        "  test-suite nodes PROJECT TARGET PHASE-clang.csv [...]   Account for shared executable objects"
+    );
+    println("Matrix options: [COMPILER], --rounds N, --minimum-ms N, --work DIR, --cases CASE...");
+    println("Callable options: [COMPILER], --rounds N, --minimum-ms N, --cases CASE...");
+    println("Run from benchmarks/. Reports default to ../build/reports/benchmarks/.");
+}
+
+private fn has_option(args: [String], name: str) -> bool {
+    for arg in args {
+        if arg == name || starts_with(arg, f"{name}=") => return true;
+    }
+    return false;
+}
+
+private fn compare(project: str, suite: str, args: [String]) throw FileError + BenchmarkError {
+    var options: Vector<String> = [];
+    if !args.is_empty() && !starts_with(args[0], "-") => options.push("--carven");
+    options.append(args);
+    run_products(project, options, suite)?;
+}
+
+private fn release_after_failure(replay: str) {
+    try {
+        release_replay(replay)?;
+    } catch {
+        FileError(error) => eprintln(error.message),
+    }
+}
+
+private fn compiler_benchmark(
+    project: str,
+    suite: str,
+    args: [String]
+) throw FileError + BenchmarkError {
+    var positional: Vector<String> = [];
+    var requested = String {};
+    var index = 0usize;
+    while index < args.length() {
+        let argument = args[index];
+        index += 1;
+        if argument == "--work" {
+            if !requested.is_empty()
+                || index == args.length()
+                || args[index].is_empty()
+                || starts_with(args[index], "--") =>
+                throw BenchmarkError::Failed("--work needs one directory");
+            requested = args[index];
+            index += 1;
+        } else if starts_with(argument, "--work=") {
+            if !requested.is_empty() || argument == "--work=" =>
+                throw BenchmarkError::Failed("--work needs one directory");
+            requested = str::from_utf8_unchecked(argument.bytes.slice(7, argument.byte_length()));
+        } else {
+            if starts_with(argument, "--") => throw BenchmarkError::Usage;
+            positional.push(argument);
+        }
+    }
+    if positional.length() > (if suite == "incremental" { 2usize } else { 1usize }) =>
+        throw BenchmarkError::Usage;
+
+    let compiler = canonical(
+        executable(if positional.is_empty() { "carven" } else { positional[0] })?
+    )?;
+    let replay = if requested.is_empty() { String {} } else { claim_replay(
+            project,
+            suite,
+            requested
+        )? };
+
+    try {
+        let report = new_report(project, suite)?;
+        match suite {
+            "single" | "small" | "self" | "daily" => run_build(
+                project,
+                suite,
+                compiler,
+                report,
+                replay
+            )?,
+            "compile" => run_compile(project, compiler, report, replay)?,
+            "incremental" => run_incremental(
+                project,
+                compiler,
+                if positional.length() == 2 { positional[1].as_str() } else { "" },
+                report,
+                replay
+            )?,
+            _ => assert(false, "registered compiler benchmark"),
+        }
+    } catch {
+        FileError(_) | BenchmarkError(_) => {
+            release_after_failure(replay);
+            rethrow;
+        },
+    }
+    release_replay(replay)?;
+}
+
+private fn dispatch(args: [String]) throw FileError + ProcessError + BenchmarkError {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        usage();
+        return;
+    }
+    let project = canonical(".")?;
+    if status(join(project, "run.cv"))? != .File
+        || status(join(project, "compiler/fixtures/small/build.cv"))? != .File =>
+        throw BenchmarkError::Failed("run from the benchmarks directory");
+    let suite = args[0].as_str();
+    let rest = args.slice(1, args.length());
+    if suite == "json" && !rest.is_empty() {
+        let study = rest[0].as_str();
+        if study == "owned"
+            || study == "libraries"
+            || study == "construction"
+            || study == "width"
+            || study == "encoding"
+        {
+            let script = f"json/studies/{study}.cv";
+            let help = has_option(rest, "--help") || has_option(rest, "-h");
+            var command: Vector<String> = if help {
+                ["interpret", script, "--"]
+            } else {
+                ["run", "--release", script, "--"]
+            };
+            command.append(rest.slice(1, rest.length()));
+            if !help {
+                let option = if study == "libraries" { "--work" } else { "--output" };
+                if !has_option(rest, option) {
+                    let report = new_report(project, f"json-{study}")?;
+                    command.push(option);
+                    command.push(
+                        join(report, if study == "libraries" { "work" } else { "comparison.json" })
+                    );
+                }
+            }
+            if launch(
+                compiler()?,
+                command,
+                {
+                    directory: project,
+                    ...
+                }
+            )? != 0 =>
+                throw BenchmarkError::Failed(f"{script} failed");
+            return;
+        }
+    }
+    if !product_cases(suite).is_empty() {
+        compare(project, suite, rest)?;
+        return;
+    }
+    if suite == "editor" {
+        let scenario = !rest.is_empty()
+            && (rest[0] == "analysis"
+                || rest[0] == "typing"
+                || rest[0] == "dependency"
+                || rest[0] == "contracts"
+                || rest[0] == "revisions");
+        let servers = if scenario { rest.slice(1, rest.length()) } else { rest };
+        if servers.length() > 2 =>
+            throw BenchmarkError::Failed("editor accepts up to two language server paths");
+        let name: String = if scenario { f"editor-{rest[0]}" } else { "editor" };
+        let report = new_report(project, name)?;
+        var command: Vector<String> = [
+            "run",
+            "--release",
+            "benchmarks/editor/diagnostics.cv",
+            "--",
+            report
+        ];
+        if scenario => command.push(rest[0]);
+        if servers.is_empty() => command.push(executable("carven-lsp")?);
+        for program in servers {
+            command.push(canonical(program)?);
+        }
+        if launch(
+            compiler()?,
+            command,
+            {
+                directory: parent(project),
+                ...
+            }
+        )? != 0 =>
+            throw BenchmarkError::Failed("editor benchmark failed");
+        return;
+    }
+    if suite == "callable" {
+        let host = compiler()?;
+        if has_option(rest, "--help") || has_option(rest, "-h") {
+            if launch(
+                host,
+                ["interpret", "callable/compare.cv", "--", "--help"],
+                {
+                    directory: project,
+                    ...
+                }
+            )? != 0 =>
+                throw BenchmarkError::Failed("cannot read callable comparison usage");
+            return;
+        }
+        run_callable(project, host, new_report(project, suite)?, rest)?;
+        return;
+    }
+    match suite {
+        "single" | "small" | "self" | "daily" | "compile" | "incremental" =>
+            compiler_benchmark(project, suite, rest)?,
+        "hosting-replay" => run_hosting_replay(project, rest)?,
+        "timings" => run_timings(project, rest)?,
+        "script-arguments" => run_script_arguments(project, rest)?,
+        "script-pch" => run_script_pch(project, rest)?,
+        "standalone-pch" => run_standalone_pch(project, rest)?,
+        "native-producer" => run_native_producer(project, rest)?,
+        "shared-unit" | "test-suite" | "test-units" | "header-shadow" => {
+            let script = match suite {
+                "header-shadow" => "compiler/header_shadow.cv",
+                "test-suite" => "compiler/tests.cv",
+                "test-units" => "compiler/test_units.cv",
+                _ => "compiler/shared_unit.cv",
+            };
+            let help = has_option(rest, "--help") || has_option(rest, "-h");
+            var command: Vector<String> = if help {
+                ["interpret", script, "--"]
+            } else {
+                ["run", "--release", script, "--"]
+            };
+            command.append(rest);
+            if launch(
+                compiler()?,
+                command,
+                {
+                    directory: project,
+                    ...
+                }
+            )? != 0 =>
+                throw BenchmarkError::Failed(f"{script} failed");
+        },
+        _ => {
+            usage();
+            throw BenchmarkError::Failed(f"unknown benchmark domain '{suite}'");
+        },
+    }
+}
+
+private fn main(args) throw BenchmarkError + FileError + ProcessError {
+    try {
+        dispatch(args)?;
+    } catch {
+        BenchmarkError(error) => {
+            match error {
+                .Usage => usage(),
+                .Failed(message) => eprintln(message),
+                .Process(action, .System(code)) => eprintln(f"{action}: process error {code}"),
+                .SDK(cause) => eprintln(layout_message(cause)),
+                .Time(action, _) => eprintln(f"{action}: time outside the supported range"),
+                .Edit(path, _) => eprintln(f"cannot replace an empty fragment in {path}"),
+                .ParseEvidence(path, cause) =>
+                    eprintln(f"{path}: {active_case(cause.kind).name} at byte {cause.offset}"),
+                .Evidence(path, cause) => eprintln(f"{path}: {active_case(cause).name}"),
+            }
+            rethrow;
+        },
+        FileError(error) => {
+            eprintln(error.message);
+            rethrow;
+        },
+    }
+}

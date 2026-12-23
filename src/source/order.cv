@@ -1,0 +1,27 @@
+import std::core using swap;
+import std::order using { lexical_less, sorted_indices_by }
+
+private const fn greater<T>(left: T, right: T) -> bool {
+    const if T is String => return lexical_less(right, left);
+    else => return right < left;
+}
+
+// Reverse a stable descending permutation so later equal sites take precedence.
+const fn later_first<T>(keys: [T]) -> Vector<usize> {
+    var order = sorted_indices_by(keys, greater);
+    for i in 0..order.length() / 2 {
+        let j = order.length() - 1 - i;
+        swap(&order[i], &order[j]);
+    }
+    return order;
+}
+
+const test "Source: ordering keeps byte order and puts later equal keys first" {
+    check(lexical_less("123456789abcdefgé", "123456789abcdefg界"));
+    check(lexical_less("0123456789abcdef", "0123456789abcdefa"));
+    check(!lexical_less("0123456789abcdefg", "0123456789abcdefg"));
+    let keys: [u32; 18] = [1, 1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 1, 0];
+    let order = later_first(keys);
+    check(order[0] == 17 && order[1] == 2);
+    check(order[2] == 16 && order[3] == 1 && order[4] == 0);
+}

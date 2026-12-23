@@ -1,0 +1,339 @@
+import .fingerprint using {
+    MetadataFrameError,
+    append_part,
+    metadata_key,
+    read_part,
+    signature_key
+}
+import .platform using { cached_text, directory, file_error, resolve, scan_headers }
+import std::build using BuildError;
+import std::collections using { HashMap, HashSet, Lookup }
+import std::fs using { FileError, parent, single_link_path, status, write_text_atomic }
+import std::meta using active_case;
+import std::utf using { ends_with, starts_with }
+
+const fn inside(path: str, root: str) -> bool {
+    var current: String = path;
+    while !current.is_empty() {
+        if current == root => return true;
+        let next = parent(current);
+        if next == current => break;
+        current = next;
+    }
+    return false;
+}
+
+struct SearchEntries {
+    paths: Vector<String>,
+    aliases: Vector<String>,
+}
+
+struct SearchInventory {
+    roots: String,
+    paths: Vector<String>,
+}
+
+struct SearchDelta {
+    previous: String,
+    added: Vector<String>,
+}
+
+// The overlay may only project direct descendants of its generated root.
+const fn direct_view(entries: SearchEntries, root: str) -> bool {
+    if !entries.aliases.is_empty() => return false;
+    let prefix = f"{root}/";
+    for path in entries.paths {
+        if !starts_with(path, prefix) => return false;
+    }
+    return true;
+}
+
+const fn search_inventory(
+    roots: [String],
+    excluded: str,
+    artifacts: HashSet<String>,
+    &inventories: HashMap<String, SearchEntries>
+) -> Lookup<SearchInventory> throw BuildError {
+    // Resolve aliases before comparing coverage: recursive scans do not follow
+    // nested directory symlinks, while an explicitly selected symlink root does.
+    var identities = HashSet<String>::with_capacity(roots.length());
+    var namespaces: Vector<String> = [];
+    var context: Vector<String> = [];
+    for root in roots {
+        let resolved = resolve(root)?;
+        // Distinct aliases can exchange targets while the set of physical
+        // roots remains the same. Preserve the identity of each lookup slot.
+        context.append([root, resolved]);
+        let identity = resolved;
+        if identities.insert(&&identity) => namespaces.push(&&resolved);
+    }
+
+    // Preserve every selected namespace identity, including covered roots, so a
+    // symlink retarget cannot disappear merely because its target is nested.
+    var paths: Vector<String> = [];
+    for root in namespaces {
+        let kind = try {
+            status(root)?
+        } catch {
+            FileError(error) => throw file_error(error),
+        };
+        context.append([root, active_case(kind).name]);
+        var covered = false;
+        for other in namespaces {
+            if root == other || !inside(root, other) => continue;
+            // An ancestor scan excludes build; an explicit root inside build
+            // therefore still needs its own scan. Roots inside build cover peers.
+            if !inside(root, excluded) || inside(other, excluded) {
+                covered = true;
+                break;
+            }
+        }
+        if covered && (kind == .Directory || kind == .Missing) => continue;
+        let found = inventories.find(root);
+        if found != nullptr {
+            if !found->aliases.is_empty() => context.push(metadata_key(found->aliases));
+            paths.append(found->paths);
+            continue;
+        }
+        // Explicit inputs below the work root remain inputs. Ancestor
+        // searches exclude compiler and build products from their inventory.
+        let excluded_root = if inside(root, excluded) { "" } else { excluded };
+        match scan_headers({
+            root: root,
+            recursive: true,
+            excluded_root: excluded_root
+        })? {
+            .Found(entries) => {
+                let count = entries.length();
+                if count == 0 => return .Missing;
+                let version = entries[count - 1];
+                let tracks_aliases = version == "carven-native-search-v2";
+                if !tracks_aliases && version != "carven-native-search-v1" => return .Missing;
+                var selected: SearchEntries = {};
+                for path in entries.slice(0, count - 1) {
+                    // Alias records are not filesystem paths. Any change to
+                    // their complete graph must retire the lookup context.
+                    if !path.is_empty() && path.bytes[0] == 0 {
+                        if !tracks_aliases => return .Missing;
+                        selected.aliases.push(path);
+                    } else if !artifacts.contains(path) {
+                        selected.paths.push(path);
+                    }
+                }
+                if tracks_aliases {
+                    if selected.aliases.is_empty() => return .Missing;
+                    context.push(metadata_key(selected.aliases));
+                }
+                paths.append(selected.paths);
+                let key = root;
+                inventories.insert(&&key, &&selected);
+            },
+            .Missing => return .Missing,
+        }
+    }
+    return .Found({
+        roots: metadata_key(context),
+        paths: &&paths
+    });
+}
+
+const fn search_identity(
+    roots: [String],
+    excluded: str,
+    artifacts: HashSet<String>,
+    &inventories: HashMap<String, SearchEntries>
+) -> Lookup<String> throw BuildError =>
+    match search_inventory(roots, excluded, artifacts, &inventories)? {
+        .Missing => .Missing,
+        .Found(inventory) => .Found(metadata_key([inventory.roots, metadata_key(inventory.paths)])),
+    };
+
+private const receipt_prefix = "carven-native-search-receipt-v2\n";
+private const ordinary_prefix = "carven-native-ordinary-search-v1\n";
+private const replay_prefix = "carven-native-search-replay-v1\n";
+
+private const fn record(identity: str, roots: str, paths: [String]) -> String {
+    var data: String = receipt_prefix;
+    append_part(&data, identity);
+    append_part(&data, roots);
+    for path in paths {
+        append_part(&data, path);
+    }
+    return data;
+}
+
+private const fn previous_paths(
+    saved: str,
+    identity: str,
+    roots: str,
+    size: usize
+) -> Lookup<HashSet<String>> {
+    if identity.is_empty() || !starts_with(saved, receipt_prefix) => return .Missing;
+    try {
+        var offset = receipt_prefix.byte_length();
+        if read_part(saved, &offset)? != identity || read_part(saved, &offset)? != roots =>
+            return .Missing;
+        var previous = HashSet<String>::with_capacity(size);
+        while offset < saved.byte_length() {
+            let path: String = read_part(saved, &offset)?;
+            previous.insert(&&path);
+        }
+        return .Found(&&previous);
+    } catch {
+        MetadataFrameError(_) => return .Missing,
+    }
+}
+
+private const fn ordinary_paths(saved: str, identity: str) -> HashSet<String> {
+    if !starts_with(saved, ordinary_prefix) => return HashSet<String>::new();
+    try {
+        var offset = ordinary_prefix.byte_length();
+        if read_part(saved, &offset)? != identity => return HashSet<String>::new();
+        var paths = HashSet<String>::new();
+        while offset < saved.byte_length() {
+            let path: String = read_part(saved, &offset)?;
+            paths.insert(&&path);
+        }
+        return paths;
+    } catch {
+        MetadataFrameError(_) => return HashSet<String>::new(),
+    }
+}
+
+private const fn ordinary_record(identity: str, paths: HashSet<String>) -> String {
+    if paths.is_empty() => return "";
+    var result: String = ordinary_prefix;
+    append_part(&result, identity);
+    for path in paths.values() {
+        append_part(&result, path);
+    }
+    return result;
+}
+
+private const fn refresh_ordinary(known: HashSet<String>) -> HashSet<String> {
+    var paths = HashSet<String>::with_capacity(known.length());
+    for path in known.values() {
+        if single_link_path(path) != path => continue;
+        let key = path;
+        paths.insert(&&key);
+    }
+    return paths;
+}
+
+private const fn receipt_parts(saved: str) -> (str, str) {
+    if !starts_with(saved, replay_prefix) => return (saved, "");
+    try {
+        var offset = replay_prefix.byte_length();
+        let ordinary = read_part(saved, &offset)?;
+        return (str::from_utf8_unchecked(saved.bytes.slice(offset, saved.byte_length())), ordinary);
+    } catch {
+        MetadataFrameError(_) => return ("", ""),
+    }
+}
+
+private const fn with_ordinary(receipt: str, ordinary: str) -> String {
+    if ordinary.is_empty() => return receipt;
+    var result: String = replay_prefix;
+    append_part(&result, ordinary);
+    result.append(receipt);
+    return result;
+}
+
+// Complete dependency files cover positive file lookups. A directory can
+// reserve a whole namespace, so deleting it can enable a new lookup without
+// removing any recorded dependency.
+const fn context_identity(
+    path: str,
+    native: str,
+    inventory: SearchInventory,
+    complete_dependencies: bool,
+    replay: bool,
+    &delta: SearchDelta
+) -> String throw BuildError {
+    directory(parent(path))?;
+    let roots = metadata_key([native, inventory.roots]);
+    let receipt = f"{path}.search";
+    var identity = signature_key([path], []);
+    var current = record(identity, roots, inventory.paths);
+    let saved = cached_text(receipt);
+    let parts = receipt_parts(saved);
+    let known = if replay { ordinary_paths(parts.1, identity) } else { HashSet<String>::new() };
+    if !identity.is_empty() && current == parts.0 {
+        if !known.is_empty() {
+            let refreshed = refresh_ordinary(known);
+            if refreshed.length() != known.length() {
+                try {
+                    write_text_atomic(
+                        receipt,
+                        with_ordinary(current, ordinary_record(identity, refreshed))
+                    )?;
+                } catch {
+                    FileError(error) => throw file_error(error),
+                }
+            }
+        }
+        return identity;
+    }
+    var retains = false;
+    var confirmed = HashSet<String>::new();
+    if complete_dependencies || replay {
+        match previous_paths(parts.0, identity, roots, inventory.paths.length()) {
+            .Missing => {},
+            .Found(previous) => {
+                var added: Vector<String> = [];
+                var remaining = HashSet<String>::new();
+                for path in inventory.paths {
+                    if previous.contains(path) {
+                        let key = path;
+                        remaining.insert(&&key);
+                    } else {
+                        added.push(path);
+                    }
+                }
+                var removed_directory = false;
+                var safe = replay;
+                for old in previous.values() {
+                    if remaining.contains(old) => continue;
+                    if ends_with(old, "/") => removed_directory = true;
+                    if !known.contains(old) => safe = false;
+                }
+                retains = complete_dependencies && added.is_empty() && !removed_directory;
+                if replay {
+                    for item in added {
+                        if single_link_path(item) != item {
+                            safe = false;
+                        } else {
+                            let key = item;
+                            confirmed.insert(&&key);
+                        }
+                    }
+                    if safe {
+                        delta = {
+                            previous: identity,
+                            added: &&added,
+                        };
+                    } else {
+                        confirmed = HashSet<String>::new();
+                    }
+                }
+            },
+        }
+    }
+    try {
+        if !retains {
+            // Publish the new epoch first. An interrupted publication leaves
+            // a receipt signed by a different context and forces validation.
+            write_text_atomic(path, roots)?;
+            identity = signature_key([path], []);
+            if identity.is_empty() => throw BuildError {
+                message: f"cannot record native compile context '{path}'",
+                ...
+            };
+            current = record(identity, roots, inventory.paths);
+        }
+        write_text_atomic(receipt, with_ordinary(current, ordinary_record(identity, confirmed)))?;
+        return identity;
+    } catch {
+        FileError(error) => throw file_error(error),
+    }
+}

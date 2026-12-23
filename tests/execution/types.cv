@@ -1,0 +1,340 @@
+import compilation.analysis using { analyze_project, check_project, check_source, source_project }
+import compilation.report using CompilationFailure;
+import evaluation.native.model using limited_input;
+import project.model using ModuleError;
+import project.prepare using prepare_sources;
+import semantic.program.model using AnalysisError;
+import source.text using SourceSnapshot;
+import tests.support.analysis using {
+    collection_project,
+    expect_program_rejection,
+    source_diagnostic
+}
+import tests.support.execution using execute_test;
+
+test "Types: class representation stays lexical and construction remains explicit" {
+    let defaults = r"""
+        enum Stage { Value(i32) }
+        class Counter {
+            value: i32,
+            const fn read_default() -> i32 {
+                let value = Counter { ... };
+                return value.value;
+            }
+        }
+        class State {
+            stage: Stage,
+            count: i32,
+            text: String,
+            values: Vector<i32>,
+            const fn new() -> State => { stage: Stage::Value(7), ... };
+            const fn from_defaults() -> State => { ... };
+            const fn report(self) {
+                println(
+                    match self.stage { .Value(value) => value, },
+                    self.count,
+                    self.text.byte_length(),
+                    self.values.length()
+                );
+            }
+        }
+        const saved = State::new();
+        const fn main() {
+            println(Counter::read_default());
+            saved.report();
+            State::from_defaults().report();
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(defaults.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let expected = "0\n7 0 0 0\n0 0 0 0\n";
+        check(execute_test(program, .Static, 10000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 10000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+    let prelude = r"""
+        class Cell {
+            value: i32,
+
+            fn new() -> Cell => { value: 1 };
+            fn read(self) -> i32 => self.secret();
+            private fn secret(self) -> i32 => self.value;
+        }
+        """;
+    for body in [
+        "fn inspect(value: Cell) -> i32 => value.value; fn main() {}",
+        "fn construct() -> Cell => Cell { value: 2 }; fn main() {}",
+        "fn construct() -> Cell => Cell { ... }; fn main() {}",
+        "fn main() { let value = Cell::new(); println(value.secret()); }",
+        "struct Envelope { values: [Cell; 1] } fn main() { let value = Envelope {}; }",
+        "fn main() { let value = Cell::new(); match value { Cell { value } => println(value), } }",
+        "fn main() { let value = Cell::new(); println(value == value); }",
+    ] {
+        let source = f"{prelude}{body}";
+        expect_program_rejection(source.as_str());
+    }
+    expect_program_rejection(
+        "class Cell { value: i32, text: String, fn new() -> Cell => { value: 1 }; } fn main() {}"
+    );
+}
+
+test "Types: generic nominal instances share construction matching and frozen execution" {
+    let source = r"""
+        import std::collections using valid_key;
+        struct Box<T> { value: T }
+        enum Result<T> { Data(T), End }
+        struct Keyed<T: valid_key> { value: T }
+        struct Node<T> { value: T, next: ptr<Node<T>> }
+        enum Tree<T> { Empty, Branch(T, Vector<Tree<T>>) }
+        const fn copy_tree(value: Tree<i32>) -> Tree<i32> => value;
+        const fn saved_tree() -> Tree<i32> {
+            let local: Tree<i32> = .Branch(3, [.Empty]);
+            return copy_tree(local);
+        }
+        const frozen: Box<Result<Box<i32>>> = Box<Result<Box<i32>>> {
+            value: Result<Box<i32>>::Data(Box<i32> { value: 42 })
+        };
+        const fn main() {
+            let number = Box<i32> { value: 7 };
+            let text = Box<String> { value: "text" };
+            let nested = Box<Box<i32>> { value: Box<i32> { value: 9 } };
+            println(number.value, text.value, nested.value.value);
+            let left: Result<i32> = .Data(5);
+            let right = Result<String>::Data("payload");
+            println(
+                match left { .Data(value) => value, .End => 0, },
+                match right { .Data(value) => value.byte_length(), .End => 0usize, }
+            );
+            println(match frozen.value { .Data(value) => value.value, .End => 0, });
+            let keyed = Keyed<(i32, str)> { value: (3, "key") };
+            println(keyed.value.0, keyed.value.1);
+            let node = Node<i32> { value: 7, next: nullptr };
+            println(node.value);
+            println(match saved_tree() { .Empty => 0usize, .Branch(_, children) => children.length(), });
+        }
+        """;
+    try {
+        assert(
+            check_source(
+                r"""
+            import std::async using Operation;
+            struct Pending<T, throw E> { value: Operation<T, throw E> }
+            enum Problem { Failed }
+            fn discard(&&value: Pending<i32, throw Problem>) {}
+            fn main() {}
+            """.bytes,
+                limited_input(1000000, .Empty)
+            )?.is_empty(),
+            "this test helper expects no static output"
+        );
+        let checked = analyze_project(
+            collection_project(source),
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let expected = "7 text 9\n5 7\n42\n3 key\n7\n1\n";
+        check(execute_test(program, .Static, 20000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 20000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Types: generic nominal aliases preserve module Craft and surface identity" {
+    try {
+        let project = prepare_sources(
+            [
+                SourceSnapshot {
+                    path: "src/main.cv",
+                    bytes: Vector<u8>::from_slice(
+                        r"""
+                    import local using Wrapped as Local;
+                    import records::api using { Box as PublicBox, Result as PublicResult, frozen }
+                    const fn main() {
+                        let same: PublicBox<i32> = frozen;
+                        let wrapped = Local<i32> {
+                            value: PublicResult<PublicBox<i32>>::Data(PublicBox<i32> { value: 13 })
+                        };
+                        println(same.value, match wrapped.value {
+                            .Data(value) => value.value,
+                            .End => 0,
+                        });
+                    }
+                    """.bytes
+                    )
+                },
+                SourceSnapshot {
+                    path: "src/local.cv",
+                    bytes: Vector<u8>::from_slice(
+                        r"""
+                    import records::api using { Box, Result }
+                    struct Wrapped<T> { value: Result<Box<T>> }
+                    """.bytes
+                    )
+                },
+                SourceSnapshot {
+                    path: "crafts/records/api.cv",
+                    bytes: Vector<u8>::from_slice(
+                        r"""
+                    export struct Box<T> { value: T }
+                    export enum Result<T> { Data(T), End }
+                    export const frozen: Box<i32> = Box<i32> { value: 11 };
+                    """.bytes
+                    )
+                },
+            ],
+            "src/main.cv"
+        )?;
+        let analysis = analyze_project(project, limited_input(1000000, .Empty), .Tests)?;
+        check(analysis.output.is_empty());
+        check(execute_test(analysis.program, .Static, 20000)?.output.text(.Standard) == "11 13\n");
+        check(
+            execute_test(analysis.program, .Interpreted, 20000)?.output.text(.Standard) == "11 13\n"
+        );
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+    try {
+        check_project(
+            prepare_sources(
+                [
+                    SourceSnapshot {
+                        path: "src/main.cv",
+                        bytes: Vector<u8>::from_slice(
+                            ("import records::api using Public; fn main() {}").bytes
+                        )
+                    },
+                    SourceSnapshot {
+                        path: "crafts/records/api.cv",
+                        bytes: Vector<u8>::from_slice(
+                            r"""
+                private struct Secret { value: i32 }
+                export struct Public<T> { hidden: Secret }
+                """.bytes
+                        )
+                    },
+                ],
+                "src/main.cv"
+            )?,
+            limited_input(1000000, .Empty)
+        )?;
+        fail("invalid project was accepted");
+    } catch {
+        ModuleError(error) => check(error.path.as_str() == "crafts/records/api.cv"),
+        CompilationFailure(failure) => {
+            check(failure.output.is_empty());
+            require(failure.issues.length() == 1);
+            let error = source_diagnostic(failure);
+            check(error.path.as_str() == "crafts/records/api.cv");
+        },
+    }
+}
+
+test "Types: generic owners preserve multiple parameters and method parameter scope" {
+    let source = r"""
+        const fn pair<A, B>(&&left: A, &&right: B) -> (A, B) => (&&left, &&right);
+        const fn read_length<T>(values: [T]) -> usize => values.length();
+        struct T {}
+        class Parcel<T> {
+            value: T,
+            const fn new(&&value: T) -> Parcel<T> => { value: &&value };
+            const fn tag<U>(self, &&value: U) -> U => value;
+            const fn take(&&self) -> T => (&&self).value;
+        }
+        const fn main() -> void {
+            let text = "ready" as String;
+            let values: [i32; 2] = [3, 4];
+            let product = pair(&&text, &&values);
+            println(read_length(product.1), product.0);
+            let stored = "payload" as String;
+            let parcel = Parcel<String>::new(&&stored);
+            let number = 9;
+            let tag = parcel.tag<i32>(&&number);
+            let extracted = parcel.take();
+            println(tag, extracted);
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let expected = "2 ready\n9 payload\n";
+        check(execute_test(program, .Static, 20000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 20000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Types: predicates and comparisons share scalar text aggregate and enum behavior" {
+    let source = r"""
+        import std::collections using { digest, same }
+        const fn hashed<T>(value: T) -> u64 => digest(value);
+        enum Inner { Value(i32), Empty }
+        enum Outer { Data((Inner, [i32; 2])), Empty }
+        const fn main() -> void {
+            let text = "é\0我" as String;
+            let nested: ([i16; 2], (bool, str)) = ([-2, 3], (true, "é\0"));
+            println(hashed(-128i8));
+            println(hashed(text), hashed(text.as_str()), text == text.as_str());
+            println(hashed(nested));
+            let first: Outer = .Data((.Value(4), [1, 2]));
+            let other: Outer = .Data((.Value(4), [1, 2]));
+            let different: Outer = .Data((.Value(5), [1, 2]));
+            println(same(first, other), first == different);
+        }
+        """;
+    // Fixed FNV-1a byte streams, independent of the compiler under test.
+    let expected = "613511054313398546\n12192239168433222396 12192239168433222396 true\n11925689689841656776\ntrue false\n";
+    try {
+        let checked = analyze_project(
+            collection_project(source),
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        check(execute_test(program, .Static, 20000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 20000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Types: empty-case comparison still requires equality for every payload" {
+    for comparison in ["value == Choice::Empty", "Choice::Empty != value"] {
+        let source = f"enum Choice {{ Empty, Values(Vector<i32>) }} fn same(value: Choice) -> bool => {comparison}; fn main() {{}}";
+        try {
+            check_source(source.bytes, limited_input(1000000, .Empty))?;
+            fail("an empty alternative cannot supply the enum's equality");
+        } catch {
+            CompilationFailure(failure) => {
+                assert(failure.output.is_empty(), "the invalid comparison performs no effects");
+                assert(failure.issues.length() == 1, "the invalid comparison has one source issue");
+                match failure.issues[0] {
+                    .Source(_) => {},
+                    _ => fail("the invalid comparison must fail source checking"),
+                }
+            },
+        }
+    }
+}

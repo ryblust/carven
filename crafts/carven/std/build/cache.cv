@@ -1,0 +1,298 @@
+import .fingerprint using { Signatures, fingerprint, metadata_key, signature_key }
+import .objects using { ObjectFile, current_dependencies, object_file, publish_object }
+import .platform using { canonical, read_environment, resolve }
+import .search using inside;
+import std::build using BuildError;
+import std::collections using { HashMap, Lookup }
+import std::fs using {
+    FileError,
+    FileLock,
+    copy_file_if_different,
+    create_directories,
+    join,
+    link_status,
+    parent,
+    signature,
+    write_text_atomic
+}
+import std::process using operating_system;
+import std::utf using { ends_with, starts_with }
+
+struct SDKCache {
+    root: String,
+    sdk: String,
+    inputs: HashMap<String, String>,
+    directories: Vector<(String, String)>,
+    observed: bool,
+    hits: usize,
+}
+
+struct SDKDirectories {
+    paths: Vector<String>,
+    stamp: String,
+}
+
+const fn sdk_directories(sdk: str, inventory: [String]) -> SDKDirectories {
+    if inventory.is_empty() => return {};
+    var paths: Vector<String> = [sdk];
+    for path in inventory {
+        if path != sdk && ends_with(path, "/") => paths.push(path);
+    }
+    let stamp = signature_key(paths, []);
+    return {
+        paths: &&paths,
+        stamp: stamp
+    };
+}
+
+private const fn current_directories(directories: SDKDirectories) -> bool =>
+    !directories.stamp.is_empty() && signature_key(directories.paths, []) == directories.stamp;
+
+private const fn cache_root(project: str) -> String {
+    if operating_system() != .MacOS => return "";
+    return try {
+        let configured = read_environment("XDG_CACHE_HOME")?;
+        let home = if configured.is_empty() { read_environment("HOME")? } else { "" };
+        let base: String = if !configured.is_empty() { configured } else if starts_with(home, "/") {
+            join(home, "Library/Caches")
+        } else { "" };
+        if !starts_with(base, "/") { "" } else {
+            let root = join(resolve(base)?, "carven/native-sdk-v1");
+            let cwd = canonical(".")?;
+            if inside(root, project)
+                || inside(project, root)
+                || inside(root, cwd)
+                || inside(cwd, root)
+            { "" } else { root }
+        }
+    } catch {
+        BuildError(_) => "",
+    };
+}
+
+const fn new_sdk_cache(project: str) -> SDKCache => {
+    root: cache_root(project),
+    inputs: HashMap<String, String>::new(),
+    ...
+};
+
+// Reuse the already discovered SDK inventory. Directory stamps witness
+// mutations of positive and negative include lookup slots during Clang.
+const fn observe_sdk(&cache: SDKCache, sdk: str, paths: [String], directories: SDKDirectories) {
+    if cache.sdk == sdk || cache.root.is_empty() || paths.is_empty() => return;
+    cache.sdk = sdk;
+    cache.inputs = HashMap<String, String>::new();
+    cache.directories.clear();
+    cache.observed = false;
+    try {
+        for path in paths {
+            let physical = canonical(path)?;
+            let kind = link_status(physical)?;
+            let stamp = signature(physical)?;
+            if stamp.is_empty() => return;
+            if kind == .Directory {
+                cache.directories.push((physical, stamp));
+            } else if kind == .File {
+                cache.inputs.insert(&&physical, &&stamp);
+            } else => return;
+        }
+        cache.observed = current_directories(directories);
+    } catch {
+        BuildError(_) | FileError(_) => {},
+    }
+}
+
+private const fn valid_inputs(
+    cache: SDKCache,
+    paths: [String]
+) -> bool throw FileError + BuildError {
+    if !cache.observed || paths.is_empty() => return false;
+    for (directory, stamp) in cache.directories {
+        if signature(directory)? != stamp => return false;
+    }
+    for path in paths {
+        let physical = canonical(path)?;
+        let observed = cache.inputs.find(physical);
+        if observed == nullptr || signature(path)? != *observed => return false;
+    }
+    return true;
+}
+
+private const fn stored_object(
+    source: ObjectFile,
+    arguments: [String],
+    flag: str,
+    root: str
+) -> ObjectFile {
+    let path = source.source;
+    return object_file(&&path, arguments, root, root, flag, "", source.package_headers);
+}
+
+// An input edit retires a receipt in the same slot. The inventory and native
+// compiler signatures are validated by the receipt, not used as path names.
+const fn sdk_cache_key(
+    cache: SDKCache,
+    sdk: str,
+    object: ObjectFile,
+    arguments: [String],
+    flag: str
+) -> String {
+    if cache.root.is_empty()
+        || !object.prefix.is_empty()
+        || inside(cache.root, sdk)
+        || inside(sdk, cache.root) =>
+        return "";
+    return fingerprint(
+        [],
+        [object.source, metadata_key(arguments), flag, metadata_key(object.package_headers)]
+    );
+}
+
+private const fn usable_slot(slot: str) -> bool throw FileError + BuildError =>
+    link_status(slot)? == .Directory && resolve(slot)? == slot;
+
+struct SDKClaim {
+    slot: String,
+    lease: FileLock,
+    stamp: String,
+}
+
+enum SDKCheckout {
+    Hit,
+    Compile(Lookup<SDKClaim>),
+    Busy(String),
+}
+
+private const fn copy_cached_sdk(
+    &cache: SDKCache,
+    stored: ObjectFile,
+    target: ObjectFile,
+    identity: str,
+    directories: SDKDirectories
+) -> bool throw FileError {
+    if link_status(stored.state_file)? != .File
+        || link_status(stored.path)? != .File
+        || link_status(stored.dependency_file)? != .File =>
+        return false;
+    var observed = Signatures::new();
+    var paths: Vector<String> = [];
+    if current_dependencies(stored, identity, &observed, &paths) == 0 => return false;
+    write_text_atomic(target.state_file, "")?;
+    copy_file_if_different(stored.path, target.path)?;
+    copy_file_if_different(stored.dependency_file, target.dependency_file)?;
+    var confirmed = Signatures::new();
+    if current_dependencies(stored, identity, &confirmed, &paths) == 0
+        || !current_directories(directories) =>
+        return false;
+    cache.hits += 1;
+    return true;
+}
+
+// Hold the exclusive lease from the decision to compile through publication.
+// Published objects still allow concurrent readers.
+const fn checkout_sdk(
+    &cache: SDKCache,
+    key: str,
+    target: ObjectFile,
+    arguments: [String],
+    flag: str,
+    identity: str,
+    directories: SDKDirectories
+) -> SDKCheckout {
+    // Without a complete directory inventory there is nothing to validate
+    // or publish, so do not create a slot or claim a lease.
+    if key.is_empty() || directories.stamp.is_empty() => return .Compile(.Missing);
+    try {
+        let slot = join(cache.root, key);
+        if link_status(slot)? == .Missing {
+            if resolve(slot)? != slot => return .Compile(.Missing);
+            create_directories(slot)?;
+        }
+        if !usable_slot(slot)? => return .Compile(.Missing);
+        let stored = stored_object(target, arguments, flag, slot);
+        let lock = join(slot, ".lock");
+        if link_status(stored.state_file)? == .File {
+            match FileLock::acquire(lock, false, false)? {
+                .Missing => {},
+                .Found(reader) => {
+                    let hit = copy_cached_sdk(&cache, stored, target, identity, directories)?;
+                    reader.close()?;
+                    if hit => return .Hit;
+                },
+            }
+        }
+        match FileLock::acquire(lock, true, false)? {
+            .Missing => return .Busy(lock),
+            .Found(lease) => {
+                if !usable_slot(slot)? => return .Compile(.Missing);
+                // Another producer may have published since the first lookup.
+                if copy_cached_sdk(&cache, stored, target, identity, directories)? => return .Hit;
+                let stamp = signature(slot)?;
+                if stamp.is_empty() => return .Compile(.Missing);
+                return .Compile(
+                    .Found({
+                        slot: slot,
+                        lease: lease,
+                        stamp: stamp,
+                    })
+                );
+            },
+        }
+    } catch {
+        FileError(_) | BuildError(_) => return .Compile(.Missing),
+    }
+}
+
+// Only an idle scheduler waits. A vanished or unusable slot is optional.
+const fn wait_for_sdk(path: str) {
+    try {
+        if !usable_slot(parent(path))? => return;
+        match FileLock::acquire(path, true, true)? {
+            .Found(lease) => lease.close()?,
+            .Missing => {},
+        }
+    } catch {
+        FileError(_) | BuildError(_) => {},
+    }
+}
+
+const fn save_sdk(
+    cache: SDKCache,
+    claim: SDKClaim,
+    source: ObjectFile,
+    arguments: [String],
+    flag: str,
+    identity: str,
+    paths: [String]
+) {
+    try {
+        if !valid_inputs(cache, paths)? => return;
+        let slot = claim.slot;
+        if !usable_slot(slot)? || signature(slot)? != claim.stamp => return;
+        let stored = stored_object(source, arguments, flag, slot);
+        for path in [stored.state_file, stored.path, stored.dependency_file] {
+            match link_status(path)? {
+                .Missing | .File => {},
+                _ => return,
+            }
+        }
+        var observed = Signatures::new();
+        var accepted: Vector<String> = [];
+        if link_status(stored.state_file)? == .File
+            && link_status(stored.path)? == .File
+            && link_status(stored.dependency_file)? == .File
+            && current_dependencies(stored, identity, &observed, &accepted) != 0 =>
+            return;
+        // Retire the receipt before changing either artifact and publish it last
+        // while the same exclusive claim is still held.
+        write_text_atomic(stored.state_file, "")?;
+        copy_file_if_different(source.path, stored.path)?;
+        copy_file_if_different(source.dependency_file, stored.dependency_file)?;
+        var published = Signatures::new();
+        var inputs = Vector<String>::from_slice(paths);
+        if !published.key(paths, []).is_empty() && valid_inputs(cache, paths)? =>
+            publish_object(stored, identity, &published, &inputs)?;
+    } catch {
+        FileError(_) | BuildError(_) => {},
+    }
+}

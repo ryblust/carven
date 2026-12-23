@@ -1,0 +1,12 @@
+import std::build using project;
+
+project({
+    targets: [
+        {
+            name: "hello",
+            sources: ["main.cv"],
+            ...
+        }
+    ],
+    ...
+})?;

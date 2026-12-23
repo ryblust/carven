@@ -1,0 +1,333 @@
+import .support using { JSONFailure, replace_once }
+import std::fs using { FileError, join, read_text, write_text }
+import std::utf using find;
+
+enum ConstructionVariant {
+    Baseline,
+    CloseEvent,
+    CompletedChild,
+    EmptyObject,
+    EmptyObjectInline,
+}
+
+const fn construction_variant(name: str) -> ConstructionVariant throw JSONFailure =>
+    match name {
+        "close_event" => .CloseEvent,
+        "completed_child" => .CompletedChild,
+        "empty_object" => .EmptyObject,
+        "empty_object_inline" => .EmptyObjectInline,
+        _ => throw JSONFailure { message: f"unknown JSON construction variant '{name}'" },
+    };
+
+const fn construction_name(variant: ConstructionVariant) -> str =>
+    match variant {
+        .Baseline => "baseline",
+        .CloseEvent => "close_event",
+        .CompletedChild => "completed_child",
+        .EmptyObject => "empty_object",
+        .EmptyObjectInline => "empty_object_inline",
+    };
+
+private struct SourceEdit {
+    before: str,
+    after: str,
+}
+
+private const close_event_source = r"""
+
+    // The tree builder already knows which close token its loop is waiting for.
+    const fn consume_object_end(bytes: [u8], &state: SyntaxState) -> bool {
+        assert(state.expectation == .ObjectFirst || state.expectation == .ObjectSeparator);
+        skip_space(bytes, &state.offset);
+        if state.offset == bytes.length() || bytes[state.offset] != 0x7d => return false;
+        resume_parent(&state);
+        return true;
+    }
+
+    """;
+
+private const empty_object_source = r"""
+
+    // The caller has just received ObjectBegin, including the normal depth check.
+    const fn consume_empty_object(bytes: [u8], &state: SyntaxState) -> bool {
+        if state.offset == bytes.length() || bytes[state.offset] != 0x7d => return false;
+        resume_parent(&state);
+        return true;
+    }
+
+    """;
+
+private const empty_object_inline_source = r"""
+
+    // The tree builder has received ObjectBegin and confirmed the adjacent close.
+    const fn finish_empty_object(&state: SyntaxState) {
+        resume_parent(&state);
+    }
+
+    """;
+
+private const return_child_source = """
+    \u{20}   // Build each child before placing it in the owning container.
+        private const fn read_value(
+            bytes: [u8],
+            &state: SyntaxState,
+            event: SyntaxEvent
+        ) -> JSONValue throw JSONParseError {
+            match event {
+                .Null => return { node: .Null },
+                .Boolean(value) => return { node: .Boolean(value) },
+                .Number(start, end) => return {
+                    node: .Number(String::from_utf8_unchecked(bytes.slice(start, end)))
+                },
+                .StringBegin(is_key) => {
+                    assert(is_key == false);
+                    var text = String {};
+                    read_string_contents(bytes, &state.offset, &state.strings, &text)?;
+                    return { node: .Text(&&text) };
+                },
+                .ArrayBegin => {
+                    var result: Vector<JSONValue> = [];
+                    while {
+                        let element = next_event(bytes, &state)?;
+                        match element {
+                            .ArrayEnd => return { node: .Array(&&result) },
+                            _ => result.push(JSONValue::read_value(bytes, &state, element)?),
+                        }
+                    }
+                },
+                .ObjectBegin => {
+                    var result: Vector<(String, JSONValue)> = [];
+                    while {
+                        match next_event(bytes, &state)? {
+                            .ObjectEnd => return { node: .Object(&&result) },
+                            .StringBegin(is_key) => {
+                                assert(is_key);
+                                var key = String {};
+                                read_string_contents(bytes, &state.offset, &state.strings, &key)?;
+                                let element = next_event(bytes, &state)?;
+                                result.push((&&key, JSONValue::read_value(bytes, &state, element)?));
+                            },
+                            _ => assert(false),
+                        }
+                    }
+                },
+                _ => assert(false),
+            }
+        }
+
+    """;
+
+private const close_event_edits: [SourceEdit] = [
+    {
+        "SyntaxEvent, next_event, validate_number",
+        "SyntaxEvent, consume_object_end, next_event, validate_number",
+    },
+    {
+        """
+            \u{20}               var result: Vector<(String, JSONValue)> = [];
+                            while {
+                                match next_event(bytes, &state)? {
+                                    .ObjectEnd => {
+                                        destination = { node: .Object(&&result) };
+                                        return;
+                                    },
+            """,
+        """
+            \u{20}               var result: Vector<(String, JSONValue)> = [];
+                            while !consume_object_end(bytes, &state) {
+                                match next_event(bytes, &state)? {
+            """,
+    },
+    {
+        """
+            \u{20}                           JSONValue::read_value(bytes, &state, element, &result[index].1)?;
+                                    },
+                                    _ => assert(false),
+                                }
+                            }
+                        },
+            """,
+        """
+            \u{20}                           JSONValue::read_value(bytes, &state, element, &result[index].1)?;
+                                    },
+                                    _ => assert(false),
+                                }
+                            }
+                            destination = { node: .Object(&&result) };
+                            return;
+                        },
+            """,
+    },
+];
+
+private const completed_child_edits: [SourceEdit] = [
+    {
+        """
+            \u{20}       var result = JSONValue::null();
+                    JSONValue::read_value(text.bytes, &state, event, &result)?;
+            """,
+        "        let result = JSONValue::read_value(text.bytes, &state, event)?;",
+    },
+];
+
+private const empty_object_edits: [SourceEdit] = [
+    {
+        "SyntaxEvent, next_event, validate_number",
+        "SyntaxEvent, consume_empty_object, next_event, validate_number",
+    },
+    {
+        """
+            \u{20}           .ObjectBegin => {
+                            var result: Vector<(String, JSONValue)> = [];
+            """,
+        """
+            \u{20}           .ObjectBegin => {
+                            if consume_empty_object(bytes, &state) {
+                                destination = JSONValue::object();
+                                return;
+                            }
+                            var result: Vector<(String, JSONValue)> = [];
+            """,
+    },
+];
+
+private const empty_object_inline_edits: [SourceEdit] = [
+    {
+        "SyntaxEvent, next_event, validate_number",
+        "SyntaxEvent, finish_empty_object, next_event, validate_number",
+    },
+    {
+        """
+            \u{20}           .ObjectBegin => {
+                            var result: Vector<(String, JSONValue)> = [];
+            """,
+        """
+            \u{20}           .ObjectBegin => {
+                            let offset = state.offset;
+                            if offset < bytes.length() && bytes[offset] == 0x7d {
+                                finish_empty_object(&state);
+                                destination = JSONValue::object();
+                                return;
+                            }
+                            var result: Vector<(String, JSONValue)> = [];
+            """,
+    },
+];
+
+private const fn edits_for(variant: ConstructionVariant) -> [SourceEdit] =>
+    match variant {
+        .CloseEvent => close_event_edits,
+        .CompletedChild => completed_child_edits,
+        .EmptyObject => empty_object_edits,
+        .EmptyObjectInline => empty_object_inline_edits,
+        .Baseline => [],
+    };
+
+private const fn syntax_for(variant: ConstructionVariant) -> str =>
+    match variant {
+        .CloseEvent => close_event_source,
+        .EmptyObject => empty_object_source,
+        .EmptyObjectInline => empty_object_inline_source,
+        .Baseline | .CompletedChild => "",
+    };
+
+private const fn completed_children(text: str) -> String throw JSONFailure {
+    let anchor = "    // Establish a container's child slot";
+    let start = match find(text, anchor) {
+        .Found(offset) => offset,
+        .Missing => throw JSONFailure {
+            message: "completed_child requires the historic JSON child-slot builder"
+        },
+    };
+    let tail = str::from_utf8_unchecked(text.bytes.slice(start, text.byte_length()));
+    let end = match find(tail, "\n}\n") {
+        .Found(offset) => start + offset,
+        .Missing => throw JSONFailure {
+            message: "completed_child cannot locate the historic JSON child-slot builder's end"
+        },
+    };
+    let before = str::from_utf8_unchecked(text.bytes.slice(0, start));
+    let after = str::from_utf8_unchecked(text.bytes.slice(end, text.byte_length()));
+    return f"{before}{return_child_source}{after}";
+}
+
+// This applies the original experiment to a private copy of its paired Standard Craft.
+fn edit_construction(variant: ConstructionVariant, standard: str) throw JSONFailure + FileError {
+    if variant == .Baseline => return;
+    let source = join(standard, "json.cv");
+    var text = read_text(source)?;
+    if variant == .CompletedChild => text = completed_children(text)?;
+    for edit in edits_for(variant) {
+        text = try {
+            replace_once(text, edit.before, edit.after)?
+        } catch {
+            JSONFailure(error) => throw JSONFailure {
+                message: f"{construction_name(variant)}: {error.message}: {edit.before}"
+            },
+        };
+    }
+    let addition = syntax_for(variant);
+    if !addition.is_empty() {
+        let syntax = join(standard, "json/syntax.cv");
+        write_text(syntax, f"{read_text(syntax)?}{addition}")?;
+    }
+    write_text(source, text)?;
+}
+
+struct ConstructionWitness {
+    name: String,
+    bytes: Vector<u8>,
+}
+
+private const fn witness(name: str, text: str) -> ConstructionWitness => {
+    name: name,
+    bytes: Vector<u8>::from_slice(text.bytes),
+};
+
+private const fn depth_witness(name: str, depth: usize, text: str) -> ConstructionWitness {
+    var bytes = Vector<u8>::with_capacity(depth * 2 + text.byte_length());
+    for _ in 0..depth {
+        bytes.push(0x5b);
+    }
+    bytes.append(text.bytes);
+    for _ in 0..depth {
+        bytes.push(0x5d);
+    }
+    return {
+        name: name,
+        bytes: &&bytes
+    };
+}
+
+const fn empty_object_witnesses() -> Vector<ConstructionWitness> =>
+    [
+        witness("root", "{}"),
+        witness("padded", " \t{ \r\n } \n"),
+        witness("array_siblings", "[{}, 0, {\"child\":{}}, {}, { }]"),
+        witness("object_siblings", "{\"first\":{},\"second\":1,\"third\":{}}"),
+        witness("object_duplicate", "{\"same\":{},\"same\":{\"value\":-0E+0},\"same\":{}}"),
+        depth_witness("last_allowed_depth", 63, "{}"),
+        depth_witness("first_rejected_depth", 64, "{}"),
+        depth_witness("spaced_at_limit", 63, "{ \t\n}"),
+        witness("close_across_block", "                               {}"),
+        witness("open_at_block_start", "                                {}"),
+        witness("missing_close", "{"),
+        witness("missing_padded_close", "{ \r\n"),
+        {
+            name: "invalid_whitespace",
+            bytes: [0x7b, 0x0b, 0x7d]
+        },
+        {
+            name: "embedded_nul",
+            bytes: [0x7b, 0, 0x7d]
+        },
+        witness("missing_outer_close", "{\"child\":{}"),
+        witness("missing_object_separator", "{\"first\":{} \"second\":0}"),
+        witness("missing_array_separator", "[{}{}]"),
+        witness("unexpected_object_trailing_comma", "{\"child\":{},}"),
+        witness("trailing_document", "{} {}"),
+        {
+            name: "bad_utf8_after_close",
+            bytes: [0x7b, 0x7d, 0xff]
+        },
+    ];

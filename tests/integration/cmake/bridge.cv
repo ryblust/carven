@@ -1,0 +1,3 @@
+import math::api using answer;
+
+private export(cpp) fn calculate() -> i32 => answer();

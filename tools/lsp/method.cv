@@ -1,0 +1,63 @@
+import std::collections using StaticIndex;
+
+enum DocumentMethod {
+    Symbols,
+    Tokens,
+    Definition,
+    References,
+    PrepareRename,
+    Rename,
+    Hover,
+    Completion,
+    SignatureHelp,
+}
+
+enum Method {
+    Initialize,
+    Initialized,
+    Exit,
+    Shutdown,
+    Open,
+    Change,
+    Close,
+    Watch,
+    WorkspaceSymbols,
+    Document(DocumentMethod),
+    Cancel,
+    Execute,
+    SetTrace,
+    Unknown,
+}
+
+private const methods: [(str, Method)] = [
+    ("initialize", .Initialize),
+    ("initialized", .Initialized),
+    ("exit", .Exit),
+    ("shutdown", .Shutdown),
+    ("textDocument/didOpen", .Open),
+    ("textDocument/didChange", .Change),
+    ("textDocument/didClose", .Close),
+    ("workspace/didChangeWatchedFiles", .Watch),
+    ("workspace/symbol", .WorkspaceSymbols),
+    ("textDocument/semanticTokens/full", .Document(.Tokens)),
+    ("textDocument/semanticTokens/range", .Document(.Tokens)),
+    ("textDocument/documentSymbol", .Document(.Symbols)),
+    ("textDocument/definition", .Document(.Definition)),
+    ("textDocument/references", .Document(.References)),
+    ("textDocument/prepareRename", .Document(.PrepareRename)),
+    ("textDocument/rename", .Document(.Rename)),
+    ("textDocument/hover", .Document(.Hover)),
+    ("textDocument/completion", .Document(.Completion)),
+    ("textDocument/signatureHelp", .Document(.SignatureHelp)),
+    ("$/cancelRequest", .Cancel),
+    ("workspace/executeCommand", .Execute),
+    ("$/setTrace", .SetTrace),
+];
+
+private const method_index = StaticIndex<str>::new(const for method in methods => method.0);
+
+const fn parse_method(name: str) -> Method =>
+    match method_index.find(name) {
+        .Found(index) => methods[index].1,
+        .Missing => .Unknown,
+    };

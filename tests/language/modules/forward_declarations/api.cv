@@ -1,8 +1,0 @@
-import .types using { Model, Choice, Code, Failure }
-
-fn inspect(
-    model: Model,
-    _: Choice,
-    _: Code,
-    callback: fn(Model) -> Model,
-) -> Model throw Failure => callback(model);

@@ -1,0 +1,341 @@
+import .nulls using { NullFact, NullProjection, join_nulls, same_nulls }
+import .place using { ContainedReference, PlaceOrigin, merge_references, same_reference }
+import semantic.failure.graph using same_term;
+import semantic.program.model using RegionID;
+import semantic.type.forms using FailureTerm;
+import source.text using Span;
+
+struct NullPlace {
+    local: usize,
+    path: Vector<NullProjection>,
+    revision: usize,
+}
+
+// An ordinary binding's own place follows from its id.
+enum LocalPlaces {
+    Own,
+    Aliases(Vector<PlaceOrigin>),
+}
+
+// Fixed type and access facts belong to the checked binding and signature.
+// Flow snapshots carry only the binding identity and its changing state.
+struct Local {
+    id: usize,
+    scope: RegionID,
+    available: bool,
+    child_handled: bool,
+    places: LocalPlaces,
+    borrows: Vector<ContainedReference>,
+    holds: Vector<ContainedReference>,
+    nulls: Vector<NullFact>,
+    null_places: Vector<NullPlace>,
+    revision: usize,
+    exposed: bool,
+}
+
+enum ExitKind {
+    Normal,
+    Retain(usize),
+    Break,
+    Continue,
+    Failure(FailureTerm, Vector<ContainedReference>, Span),
+}
+
+struct FlowExit {
+    kind: ExitKind,
+    locals: Vector<Local>
+}
+
+const fn exit_index(flow: [FlowExit], kind: ExitKind) -> usize {
+    for index in 0..flow.length() {
+        if same_exit(flow[index].kind, kind) => return index;
+    }
+    return flow.length();
+}
+
+private const fn same_exit(left: ExitKind, right: ExitKind) -> bool =>
+    match left {
+        .Normal => match right {
+            .Normal => true,
+            _ => false
+        },
+        .Retain(index) => match right {
+            .Retain(other) => index == other,
+            _ => false,
+        },
+        .Break => match right {
+            .Break => true,
+            _ => false
+        },
+        .Continue => match right {
+            .Continue => true,
+            _ => false
+        },
+        .Failure(value, _, span) => match right {
+            .Failure(other, _, source) =>
+                same_term(value, other) && span.start == source.start && span.end == source.end,
+            _ => false,
+        },
+    };
+
+const fn merge_locals(&locals: Vector<Local>, source: [Local]) {
+    let common = locals.length().min(source.length());
+    for index in 0..common {
+        assert(locals[index].id == source[index].id, "flow joins share a lexical binding prefix");
+        assert(
+            locals[index].scope.index == source[index].scope.index,
+            "a binding retains its lexical scope"
+        );
+        locals[index].available = locals[index].available && source[index].available;
+        locals[index].child_handled = locals[index].child_handled && source[index].child_handled;
+        merge_references(&locals[index].borrows, source[index].borrows);
+        merge_references(&locals[index].holds, source[index].holds);
+        join_nulls(&locals[index].nulls, source[index].nulls);
+        locals[index].exposed = locals[index].exposed || source[index].exposed;
+        if source[index].revision > locals[index].revision => locals[index].revision = source[
+            index
+        ].revision;
+    }
+}
+
+// A single continuation has no exit key. Reachability is independent of
+// the number of live bindings, including at the start of a function.
+class LocalPath {
+    present: bool,
+    locals: Vector<Local>,
+
+    const fn absent() -> LocalPath => {
+        present: false,
+        locals: []
+    };
+
+    const fn from_locals(&&locals: Vector<Local>) -> LocalPath => {
+        present: true,
+        locals: &&locals
+    };
+
+    const fn reachable(self) -> bool => self.present;
+
+    const fn merge(&self, locals: [Local]) {
+        if self.present => merge_locals(&self.locals, locals);
+        else => self = LocalPath::from_locals(Vector<Local>::from_slice(locals));
+    }
+
+    const fn join(&self, &&other: LocalPath) {
+        if !other.present => return;
+        if self.present => merge_locals(&self.locals, other.locals);
+        else => self = &&other;
+    }
+
+    const fn resume(&&self, &locals: Vector<Local>) -> bool {
+        if !self.present => return false;
+        locals = (&&self).locals;
+        return true;
+    }
+}
+
+private const fn merged_exit(left: ExitKind, right: ExitKind) -> ExitKind =>
+    match left {
+        .Failure(value, retained, span) => match right {
+            .Failure(_, borrows, _) => {
+                var combined = retained;
+                merge_references(&combined, borrows);
+                .Failure(value, &&combined, span)
+            },
+            _ => left,
+        },
+        _ => left,
+    };
+
+const fn merge_exit(&flow: Vector<FlowExit>, kind: ExitKind, locals: [Local]) {
+    let index = exit_index(flow, kind);
+    if index == flow.length() {
+        flow.push({
+            kind: kind,
+            locals: Vector<Local>::from_slice(locals)
+        });
+    } else {
+        join_exit(&flow[index], kind, locals);
+    }
+}
+
+private const fn join_exit(&exit: FlowExit, kind: ExitKind, locals: [Local]) {
+    merge_locals(&exit.locals, locals);
+    let combined = merged_exit(exit.kind, kind);
+    exit.kind = &&combined;
+}
+
+// A region already joins every continue into one exit. It precedes
+// fallthrough in source order. Without a continue the live frame is ready.
+const fn loop_successor(
+    &flow: Vector<FlowExit>,
+    &&exits: Vector<FlowExit>,
+    &locals: Vector<Local>,
+    normal: bool
+) -> bool {
+    var next = normal;
+    var incoming = reverse_exits(&&exits);
+    while !incoming.is_empty() {
+        var exit = incoming.pop();
+        match exit.kind {
+            .Continue => {
+                if normal => merge_locals(&exit.locals, locals);
+                locals = (&&exit).locals;
+                next = true;
+                continue;
+            },
+            .Break => { exit.kind = .Normal; },
+            _ => {},
+        }
+        merge_owned_exit(&flow, &&exit);
+    }
+    return next;
+}
+
+private const fn merge_owned_exit(&flow: Vector<FlowExit>, &&incoming: FlowExit) {
+    let index = exit_index(flow, incoming.kind);
+    if index == flow.length() {
+        flow.push(&&incoming);
+    } else {
+        join_exit(&flow[index], incoming.kind, incoming.locals);
+    }
+}
+
+// Pop from the back to consume the original order without shifting all remaining exits.
+const fn reverse_exits(&&source: Vector<FlowExit>) -> Vector<FlowExit> {
+    if source.length() < 2 => return source;
+    var remaining = &&source;
+    var reversed: Vector<FlowExit> = [];
+    reversed.reserve(remaining.length());
+    while !remaining.is_empty() {
+        reversed.push(remaining.pop());
+    }
+    return reversed;
+}
+
+const fn merge_flow(&flow: Vector<FlowExit>, source: [FlowExit]) {
+    for incoming in source {
+        merge_exit(&flow, incoming.kind, incoming.locals);
+    }
+}
+
+// A producer that has already merged equal exits can hand off its entire flow.
+const fn merge_joined_flow(&flow: Vector<FlowExit>, &&source: Vector<FlowExit>) {
+    if source.is_empty() => return;
+    if flow.is_empty() {
+        flow = &&source;
+    } else {
+        var reversed = reverse_exits(&&source);
+        while !reversed.is_empty() {
+            merge_owned_exit(&flow, reversed.pop());
+        }
+    }
+}
+
+const test "Access: moving joined exits retains same-key and distinct-key paths" {
+    let term = FailureTerm {
+        atom: .Type(.Concrete({ index: 0 })),
+        ...
+    };
+    let first = ExitKind::Failure(
+        term,
+        [],
+        {
+            start: 1,
+            end: 2
+        }
+    );
+    let second = ExitKind::Failure(
+        term,
+        [],
+        {
+            start: 2,
+            end: 3
+        }
+    );
+    let third = ExitKind::Failure(
+        term,
+        [],
+        {
+            start: 3,
+            end: 4
+        }
+    );
+    let unavailable = Local {
+        available: false,
+        revision: 2,
+        ...
+    };
+    let available = Local {
+        available: true,
+        ...
+    };
+
+    var flow: Vector<FlowExit> = [];
+    var prior: Vector<FlowExit> = [];
+    merge_exit(&prior, first, [unavailable]);
+    merge_exit(&prior, second, [available]);
+    merge_joined_flow(&flow, &&prior);
+
+    var added: Vector<FlowExit> = [];
+    merge_exit(&added, third, [available]);
+    merge_exit(&added, first, [available]);
+    merge_joined_flow(&flow, &&added);
+
+    require(flow.length() == 3);
+    check(same_exit(flow[0].kind, first));
+    check(same_exit(flow[1].kind, second));
+    check(same_exit(flow[2].kind, third));
+    check(!flow[0].locals[0].available);
+    check(flow[1].locals[0].available);
+    check(flow[0].locals[0].revision == 2);
+    check(flow[2].locals[0].available);
+}
+
+const fn single_flow(kind: ExitKind, locals: [Local]) -> Vector<FlowExit> =>
+    [
+        {
+            kind: kind,
+            locals: Vector<Local>::from_slice(locals)
+        }
+    ];
+
+const fn local_prefix(locals: [Local], count: usize) -> [Local] {
+    let length = count.min(locals.length());
+    return locals.slice(0, length);
+}
+
+const fn trim_flow(&flow: Vector<FlowExit>, count: usize) {
+    for index in 0..flow.length() {
+        flow[index].locals.truncate(count);
+    }
+}
+
+const fn same_locals(left: [Local], right: [Local]) -> bool {
+    if left.length() != right.length() => return false;
+    for index in 0..left.length() {
+        if left[index].id != right[index].id
+            || left[index].available != right[index].available
+            || left[index].child_handled != right[index].child_handled
+            || left[index].exposed != right[index].exposed
+            || left[index].borrows.length() != right[index].borrows.length()
+            || left[index].holds.length() != right[index].holds.length()
+            || !same_nulls(left[index].nulls, right[index].nulls) =>
+            return false;
+        for origin in left[index].borrows {
+            var found = false;
+            for other in right[index].borrows {
+                if same_reference(origin, other) => found = true;
+            }
+            if !found => return false;
+        }
+        for origin in left[index].holds {
+            var found = false;
+            for other in right[index].holds {
+                if same_reference(origin, other) => found = true;
+            }
+            if !found => return false;
+        }
+    }
+    return true;
+}

@@ -1,0 +1,8 @@
+import .fragment_owner using { native_value, owner_integer, owner_text }
+import .fragment_plain using { next_value, plain_integer, plain_text }
+
+private fn main() {
+    let first = next_value();
+    let second = native_value();
+    println(plain_text(1), owner_text(2), owner_integer(3), plain_integer(4), first, second);
+}

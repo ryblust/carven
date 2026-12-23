@@ -1,20 +1,29 @@
-# Aggregates
+# Aggregate types
 
-This page defines classes, structures, arrays, tuples, owning vectors, enums, and their construction.
+[Documentation](../README.md) · [Contents](README.md) · [中文](../zh/language/aggregates.md)
 
-- [Ordinary value classes](#ordinary-value-classes)
-- [Contextual construction](#contextual-construction)
-- [Structures and arrays](#structures-and-arrays)
-- [Tuples](#tuples)
-- [Enums](#enums)
-- [Owning vectors](#owning-vectors)
+Use a struct to name each field or a tuple to group a few values by position. Choose an array for a fixed number of elements and `Vector<T>` for a sequence that can grow. An enum lets you represent alternatives. A class lets you control access to its fields.
+
+## Structs
+
+Each struct declaration defines a distinct type, even if another struct has the same fields. Access fields by name. When creating a value, supply the fields in declaration order or name them individually. In either form, give each field exactly one value of the expected type.
+
+With named fields, you can end the list with `...` to use the default value of each omitted field. Only those fields need defaults. Write `...` once, with no comma after it. The compiler rejects unknown or duplicate names and extra values.
+
+The program evaluates the values you supply once each, in the order you write them. It then initializes the omitted fields in declaration order. Use `T {}` to initialize all fields with their defaults.
+
+```carven run
+struct Config { attempts: i32, enabled: bool, label: String }
+let empty = Config {};                    // 0, false, empty String
+let named = Config { attempts: 3, enabled: true, label: {} };
+let positional = Config { 3, true, String {} };
+let partial: Config = { enabled: true, ... };
+println(empty.attempts, named.attempts, positional.attempts); // 0 3 3
+```
 
 ## Ordinary value classes
 
-The conventional associated factory is `Type::new(...)`. It is an ordinary
-function returning a completed value; its spelling supplies no allocation,
-implicit invocation, or lifecycle behavior. Factories with a specific role retain
-names such as `from_str`, `parse`, and `open`.
+Use a class when callers should work through operations rather than read or write its fields. A struct exposes its fields; a class keeps them private. Both hold ordinary values that can be copied or transferred.
 
 An ordinary `class` is an encapsulated nominal value. Declaring one adds no heap
 allocation, reference identity, inheritance, virtual dispatch, or custom
@@ -22,44 +31,52 @@ copy/move/destruction hooks.
 Field types determine copying, ownership, stored borrows, and destruction through
 the nominal product rules.
 
-```carven
+```carven run
 class Counter {
     value: i32,
-    fn new(value: i32) -> Counter => { value: value };
-    fn read(self) -> i32 => self.value;
+
+    const fn new(value: i32) -> Counter => { value: value };
+    const fn read(self) -> i32 => self.value;
     fn increment(&self) { self.value += 1; }
 }
-var counter = Counter::new(3);
+
+const initial = Counter::new(3);
+var counter = initial;
 counter.increment();
-check(counter.read() == 4);
+println(counter.read()); // 4
 ```
 
-Fields can be selected and the representation can be constructed only within the
-lexical body of the defining class. This authority applies to other values of
-that same class and to lambdas written in its operations. It does not extend to
-module peers or called free functions. Ordinary `fn` follows the class audience;
-`private fn` is accessible only within that exact class body. Operations do not
-enter the module namespace, and fields and operations share one unique-name
-namespace. There is no member overloading or implicit `self` lookup.
+Only code inside the class body can access fields or construct an instance
+directly. This includes access to other instances of the same class and code
+inside lambdas defined in its methods or associated functions. A free function
+has no such access, even if it belongs to the same module or a method calls it.
+
+Methods and associated functions have the same visibility as the class by
+default. A `private fn` is accessible only inside that class body. Their names
+belong to the class and do not enter the module namespace. Fields, methods
+and associated functions must have distinct names. There is no member
+overloading or implicit `self` lookup.
+
+A factory such as `Type::new(...)` returns a completed value. The name `new` is a convention for an ordinary associated function; other factories can use names such as `parse`, `open`, or `from_str`.
 
 Associated operations use `Type::name(...)`; synchronous associated operations
 also permit `Type::name` to select their ordinary callable value. Instance operations use
 `expression.name(...)`. The receiver is evaluated once, before explicit arguments,
 and binds through the ordinary Read/Write/Take rules according to untyped
-`self`, `&self`, or `&&self`. The fixed name is contextual to the first class
-operation parameter; `self` remains an ordinary identifier elsewhere. An
+`self`, `&self`, or `&&self`. The name `self` has special meaning in a class operation’s parameter list.
+It can only appear as the first parameter there. Outside that list, `self`
+is an ordinary identifier. An
 operation without this receiver is associated; there is no `static` keyword.
 An associated operation may be `async fn` and uses ordinary cold-operation and
 await rules with its explicit inputs. Async operations with an instance receiver
 are not admitted.
 Write preserves the original updatable place. Take consumes the complete owner.
-Explicit arguments still require matching access markers. An instance operation
+A named owner passed as a Take argument requires `&&`. A fresh temporary can be passed directly. An instance operation
 cannot be selected as a standalone value.
 
 An operation inherits its class's type and failure-set parameters. It may declare
 additional parameters, inferred from explicit arguments or supplied after its
-name, such as `value.forward<U>(...)`. Generic bodies are checked once against
-those parameters. A concrete associated operation without additional parameters
+name, such as `value.forward<U>(...)`. Independent checks apply at the definition. Checks that need a concrete type apply to each instance. A concrete associated operation without additional parameters
 can be selected as an ordinary callable value.
 
 In-body representation construction supplies every field explicitly; an empty
@@ -83,13 +100,34 @@ Local constant expressions retain their defining class's representation access;
 constant results remain subject to ordinary freezing rules. Class representation
 patterns, nested class declarations, and C++ import/export methods are invalid.
 
+## Type checks at instantiation
+
+A `struct` or `class` can include a `const` block. The compiler checks each concrete type once. A parameter declaration alone can trigger the check, even in an unused function. Use a [predicate on the parameter](functions.md) for a single requirement or a block to check several conditions separately.
+
+```carven run
+import std::meta using supports;
+
+struct Slot<T> {
+    const { assert(supports<T>(.Copy)); }
+    value: T,
+}
+
+let n = Slot<i32> { value: 42 };
+println(n.value); // 42
+```
+
+A type block can print, but it cannot read the host environment. A concrete
+type mentioned only in a discarded `const if` or `const match` arm must
+still pass its checks. Its output appears only at the first selected use
+of that type. If no use is selected, the compiler discards the output.
+
 ## Contextual construction
 
 A construction can omit its type when the expression already has a known
 expected type: `return { value: 1 };` in a function returning a record is checked
 as construction of that record. Named fields, the trailing `...` default marker,
-and empty initialization are supported; positional construction retains its explicit type. Empty initialization
-follows the [default-initialization rules](#structures-and-arrays), including
+and empty initialization are supported. In a known target context, a positional list supplies the fields in declaration order. Empty initialization
+follows the [default-initialization rules](#default-initialization), including
 in-class construction of an empty class. Contextual construction checks class
 representation access, fields, ownership, borrowing, and static-execution admission.
 
@@ -109,53 +147,31 @@ an empty branch block; write `({})` for an empty construction arm. A braced
 function, conditional, or try body is a block, whose final expression may
 itself be a contextual construction.
 
-## Structures and arrays
-
-A structure is a nominal product with ordered, uniquely named fields. Field
-access selects by name. Positional construction maps supplied values to fields
-in declaration order; named construction maps each initializer to its declared
-field. Positional construction and named construction without a default marker
-require every field exactly once. A trailing `...` in a named initializer list
-requests type default initialization for every omitted field, regardless of its
-position in the declaration. Only omitted fields need a default. The marker is
-last and appears at most once; it has no following comma. Supplied expressions
-execute once in source order, followed by omitted fields in declaration order.
-An empty `T {}` requests default
-initialization of the whole value, with fields initialized in declaration order.
-Duplicate, unknown, extra, or incompatible initializers are invalid.
-
-```carven
-struct Config { attempts: i32, enabled: bool, label: String }
-let empty = Config {};                    // 0, false, empty String
-let named = Config { attempts: 3, enabled: true, label: {} };
-let positional = Config { 3, true, String {} };
-let partial = Config { enabled: true, ... }; // attempts: 0, label: empty String
-let contextual: Config = { enabled: true, ... };
-```
+## Default initialization
 
 Default initialization is a type operation with these values:
 
-| Type | Default |
-| --- | --- |
-| Integer or floating-point | Zero (positive floating-point zero) |
-| `bool` | `false` |
-| `char` | Unicode scalar U+0000 |
-| `str` or `String` | Empty text; String owns its independent storage |
-| `ptr<T>` or `ptr<&T>` | Null pointer, subject to ordinary non-null checks |
-| `[T]` | Empty read-only slice |
-| `Vector<T>` | Empty owning sequence; no element default is required |
-| `Range<T>` | Empty exclusive range from zero to zero |
-| `[T; N]` | N independently default-initialized elements |
-| `void` | The unit value `()` |
-| Tuple | Each element recursively default-initialized |
-| Structure | All fields recursively default-initialized |
-| External C++ type | Native value initialization, validated by C++ |
+| Type                      | Default                                               |
+| ------------------------- | ----------------------------------------------------- |
+| Integer or floating-point | Zero (positive floating-point zero)                   |
+| `bool`                    | `false`                                               |
+| `char`                    | Unicode scalar U+0000                                 |
+| `str` or `String`         | Empty text; String owns its independent storage       |
+| `ptr<T>` or `ptr<&T>`     | Null pointer, subject to ordinary non-null checks     |
+| `[T]`                     | Empty read-only slice                                 |
+| `Vector<T>`               | Empty owning sequence; no element default is required |
+| `Range<T>`                | Empty exclusive range from zero to zero               |
+| `[T; N]`                  | N independently default-initialized elements          |
+| `void`                    | The unit value `()`                                   |
+| Tuple                     | Each element recursively default-initialized          |
+| Structure                 | All fields recursively default-initialized            |
+| External C++ type         | Native value initialization, validated by C++         |
 
 A zero-length array requires no element default. Ordinary classes, numeric and payload enums,
 callable values and views, and entry or iteration-only opaque types have
 no default value. A structure or nonempty array containing such a type also has
 no default value and must be constructed explicitly. Carven does not select an enum
-case or invent a callable target. `CV-TYPE-DEFAULT-INITIALIZATION` identifies a
+case or invent a callable target. A diagnostic identifies a
 requested default that is unavailable. External constructors and their effects
 follow the native boundary's requirements.
 
@@ -177,6 +193,8 @@ Default construction does not extend borrowed lifetimes or relax access rules.
 Constant results follow the freezing rules; default owning text remains
 an owning value during execution. Native defaults remain delegated to C++ and
 are outside Carven's interpreter and constant executor.
+
+## Fixed arrays
 
 An array type has one element type and a constant nonnegative extent. A
 zero-length array type is valid and still carries its element type. A
@@ -202,6 +220,17 @@ is checked and determines the element type but is not executed. No element
 default is required. If an element fails, construction stops and already
 constructed elements follow ordinary cleanup rules. Literal expansion is bounded
 by the compiler's construction budgets.
+
+```carven run
+fn next_value(&next: i32) -> i32 {
+    next += 1;
+    return next;
+}
+
+var next = 0;
+let samples = [next_value(&next); 4];
+println(samples.length(), samples[3]); // 4 4
+```
 
 Array indexing accepts an integer index. A constant negative index or one
 greater than or equal to the extent is diagnosed before lowering. A dynamic
@@ -235,10 +264,10 @@ element keeps its logical position in a nonempty tuple.
 
 Local `let`, `var`, and `const` declarations accept recursive tuple targets:
 
-```carven
+```carven run
 var (number, _, (text,)): (i32, void, (str,)) = (42, (), ("ready",));
 number += 1;
-check(text == "ready");
+println(number, text); // 43 ready
 ```
 
 The target must match the initializer's arity and nesting. Each named runtime
@@ -285,13 +314,12 @@ iteration. Recursive products and enums may contain vectors of their own values.
 Copying creates independent owned contents; raw pointer elements still copy their
 addresses. Taking a complete vector makes the source unavailable.
 
-```carven
+```carven run
 var numbers: Vector<i32> = [10, 20, 30];
 numbers.push(40);
 let removed = numbers.remove(1);
-check(removed == 20);
 let tail: [i32] = numbers.slice(1, 3);
-check(tail[0] == 30);
+println(removed, tail[0]); // 20 30
 ```
 
 An expected Vector type supplies the element type for comma-separated and repeat
@@ -300,20 +328,29 @@ expression independently, under the array literal evaluation rules. Without
 Vector context, literals retain their fixed-array type. Existing arrays and
 slices require `Vector<T>::from_slice(values)` to copy their elements into an owner.
 
-| Operation | Access and result |
-| --- | --- |
-| `Vector<T>::new()` | Empty owner, zero capacity |
-| `Vector<T>::from_slice(values: [T])` | Independent owning copy of the elements |
-| `Vector<T>::with_capacity(minimum: usize)` | Empty owner with at least the requested capacity |
-| `v.length()` / `v.is_empty()` | Read; `usize` / `bool` |
-| `v.capacity()` | Read; capacity in elements |
-| `v.reserve(minimum: usize)` | Write; ensure minimum total capacity, preserving contents |
-| `v.push(value)` / `v.push(&&value)` | Write; copy or transfer an element into the end |
-| `v.append(values: [T])` | Write; append independent copies of the slice's elements in order |
-| `v.remove(index)` | Write; return the removed owner and preserve remaining order |
-| `v.clear()` | Write; destroy all elements and retain capacity |
-| `v.slice()` | Read; borrowed `[T]` |
-| `v.slice(start: usize, end: usize)` | Read; borrowed half-open subrange |
+| Operation                                                 | Access and result                                                                |
+| --------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `Vector<T>::new() -> Vector<T>`                           | Empty owner, zero capacity                                                       |
+| `Vector<T>::from_slice(values: [T]) -> Vector<T>`         | Independent owning copy of the elements                                          |
+| `Vector<T>::with_capacity(minimum: usize) -> Vector<T>`   | Empty owner with at least the requested capacity                                 |
+| `v.length() -> usize` / `v.is_empty() -> bool`            | Read; element count / empty query                                                |
+| `v.capacity() -> usize`                                   | Read; capacity in elements                                                       |
+| `v.reserve(minimum: usize) -> void`                       | Write; ensure minimum total capacity, preserving contents                        |
+| `v.push(value: T) -> void` / `v.push(&&value: T) -> void` | Write; copy or transfer an element into the end                                  |
+| `v.append(values: [T])`                                   | Write; append independent copies of the slice elements                           |
+| `v.remove(index) -> T`                                    | Write; extract an element and preserve remaining order; any scalar integer index |
+| `v.clear() -> void`                                       | Write; destroy all elements and retain capacity                                  |
+| `v.slice() -> [T]`                                        | Read; borrowed full range                                                        |
+| `v.slice(start: usize, end: usize) -> [T]`                | Read; borrowed half-open subrange                                                |
+
+The [`Vector` API](../standard/api/core.md#vector) also lists `contains`,
+`index_of`, `first`, `last`, `pop` and `truncate`. See
+[Project and transfer](ownership.md#project-and-transfer) for an example
+that swaps the first and last elements and then removes the last one.
+
+An index must be nonnegative and less than `length()`. An invalid `remove`
+index terminates the program at runtime. During required static execution,
+the compiler reports the error. These methods declare no typed failures.
 
 `Vector<T> {}` and contextual empty construction also produce the empty default;
 no element default is required. Capacity growth factors are unspecified. Appending
@@ -343,16 +380,7 @@ explicit named storage type. Raw pointers keep their ordinary target contracts.
 `Vector<bool>` uses ordinary elements and supports `[bool]` views. There is no raw
 pointer extraction or uninitialized-storage API.
 
-For source elements, construction, copying, transfer, mutation, extraction,
-and slicing work in native, interpreted, and constant execution, including capacity queries,
-reservation, and capacity construction. Completed constants preserve Vector
-ownership, element types, contents, and capacity. A slice retained at initializer
-completion has immutable static backing; ordinary runtime slices still borrow.
-Copying a retained Vector creates independent element storage before mutation.
-Native execution supports the declared native element operations. Interpretation
-requires supported element values and explicit host contracts for native leaves.
-Registered native leaves cannot be retained in constants. Execution limits bound
-aggregate storage, reserved capacity, and work.
+Vector operations, including capacity operations, support native, interpreted, and constant execution for supported element values. Executing native element operations in the semantic executor requires the corresponding host bindings; native leaves cannot be frozen as constant results. Retained values and slices follow the [freezing rules](constants.md) and [execution budgets](constants.md).
 
 ## Enums
 
@@ -371,6 +399,19 @@ case can be selected as a constructor function with Read parameters when its
 payload values support copying; a nullary case is a value. Direct construction
 uses ordinary value construction: a complete Take can supply a payload whose
 Copy capability is unavailable.
+
+```carven run
+enum Status { Ready, Busy }
+enum Reply { Empty, Number(i32) }
+
+let status = Status::Busy;
+let reply: Reply = .Number(42);
+println(status as i32); // 1
+match reply {
+    .Empty => println("empty"),
+    .Number(value) => println(value),
+}
+```
 
 Contextual `.Case(arguments)` and `.Case` forms require an expected enum type
 that identifies the owner. Such context may come from a typed binding, return,

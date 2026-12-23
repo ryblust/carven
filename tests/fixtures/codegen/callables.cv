@@ -1,0 +1,39 @@
+struct Rejected {
+    value: i32
+}
+struct Other {}
+
+private fn first(value: i32) -> i32 throw Rejected {
+    if value < 0 => throw Rejected { value };
+    return value + 1;
+}
+
+private fn second(value: i32) -> i32 throw Rejected => value + 2;
+
+private fn apply(value: i32, transform: fn(i32) -> i32) -> i32 => transform(value);
+
+private fn main() throw Rejected + Other {
+    var offset = 3;
+    let saved = [offset](value: i32) => value + offset;
+    let advance = [&offset](delta: i32) { offset += delta; };
+    advance(7);
+    println(saved(4), apply(4, [offset](value) => value + offset));
+
+    var target: fn(i32) -> i32 throw Rejected = first;
+    let copy = target;
+    let wide: fn(i32) -> i32 throw Rejected + Other = target;
+    target = second;
+    println(copy(5)?, wide(5)?);
+    let rejected = try {
+        wide(
+            if true {
+                target = first;
+                -9
+            } else { 0 }
+        )?
+    } catch {
+        Rejected(error) => error.value,
+        Other(_) => 0,
+    };
+    println(rejected);
+}

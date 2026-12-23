@@ -1,5 +1,0 @@
-import .right using RightLeaf;
-
-struct LeftWrap {
-    right: RightLeaf,
-}

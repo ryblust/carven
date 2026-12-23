@@ -1,0 +1,828 @@
+import .interpolation using {
+    HoleLexemes,
+    InterpolationHole,
+    InterpolationScan,
+    PartSequence,
+    next_part,
+    part_cursor
+}
+import .token using { Token, TokenKind }
+import .unit using { after_trivia, ordinary_token }
+import source.text using { CompileError, Span, byte_span, empty_span }
+import std::ascii using { hex_value, is_alphanumeric }
+import std::simd.scan using { find_from, one_of }
+import std::utf using { UTF8Error, UnicodeScalarError, decode_utf8_prefix }
+
+private const quoted_events = one_of("\"\\\r\n".bytes);
+
+private const c_string_events = one_of("\"\\\r\n\0".bytes);
+
+private const raw_events = one_of("\"\r\n".bytes);
+
+private const line_events = one_of("\r\n".bytes);
+
+private const escape_events = one_of("\\".bytes);
+
+private const interpolation_events = one_of("\"\\\r\n{}".bytes);
+
+private const specification_events = one_of("\\\r\n{}".bytes);
+
+private const content_events = one_of("\\{}".bytes);
+
+private struct TextLiteral {
+    end: usize,
+    raw: bool,
+    multiline: bool,
+    interpolated: bool,
+    body: Span,
+}
+
+private struct LiteralScalar {
+    end: usize,
+    value: char,
+}
+
+private enum Indentation {
+    Blank,
+    Prefix(Span),
+}
+
+private const fn error(start: usize, end: usize, message: str) -> CompileError => {
+    span: byte_span(start, end),
+    message: message,
+    ...
+};
+
+const fn starts_text(bytes: [u8], start: usize) -> bool {
+    if bytes[start] == 0x22 => return true;
+    if start + 1 == bytes.length() => return false;
+    return match bytes[start] {
+        0x72 => bytes[start + 1] == 0x22 || bytes[start + 1] == 0x23,
+        0x66 | 0x63 => bytes[start + 1] == 0x22,
+        _ => false,
+    };
+}
+
+private const fn newline_width(bytes: [u8], offset: usize) -> usize {
+    if bytes[offset] == 0x0a => return 1;
+    if bytes[offset] == 0x0d && offset + 1 < bytes.length() && bytes[offset + 1] == 0x0a {
+        return 2;
+    }
+    return 0;
+}
+
+private const fn horizontal_end(bytes: [u8], start: usize, end: usize) -> usize {
+    var offset = start;
+    while offset < end && (bytes[offset] == 0x20 || bytes[offset] == 0x09) {
+        offset += 1;
+    }
+    return offset;
+}
+
+private const fn read_escape(bytes: [u8], start: usize) -> LiteralScalar throw CompileError {
+    var offset = start + 1;
+    if offset == bytes.length() => throw error(start, offset, "unterminated escape");
+    let byte = bytes[offset];
+    offset += 1;
+    let value = match byte {
+        0x27 => '\'',
+        0x22 => '"',
+        0x5c => '\\',
+        0x6e => '\n',
+        0x72 => '\r',
+        0x74 => '\t',
+        0x30 => '\0',
+        0x75 => {
+            if offset == bytes.length() || bytes[offset] != 0x7b {
+                throw error(start, offset, "a Unicode escape requires '\\u{...}'");
+            }
+            offset += 1;
+            var scalar = 0u32;
+            var digits = 0usize;
+            while offset < bytes.length() && bytes[offset] != 0x7d {
+                let digit = bytes[offset];
+                let nibble = match hex_value(digit) {
+                    .Found(part) => part as u32,
+                    .Missing => throw error(
+                        start,
+                        offset + 1,
+                        "invalid hexadecimal Unicode escape"
+                    ),
+                };
+                digits += 1;
+                if digits > 6 => throw error(
+                    start,
+                    offset + 1,
+                    "a Unicode escape accepts at most six hexadecimal digits"
+                );
+                scalar = scalar * 16 + nibble;
+                offset += 1;
+            }
+            if digits == 0 || offset == bytes.length() {
+                throw error(start, offset, "a Unicode escape requires digits and a closing '}'");
+            }
+            offset += 1;
+            try {
+                char::from_u32(scalar)?
+            } catch {
+                UnicodeScalarError(_) => throw error(
+                    start,
+                    offset,
+                    "a Unicode escape must denote a Unicode scalar"
+                ),
+            }
+        },
+        _ => throw error(start, offset, "unsupported escape"),
+    };
+    return {
+        end: offset,
+        value: value
+    };
+}
+
+private const fn read_character(bytes: [u8], start: usize) -> LiteralScalar throw CompileError {
+    var offset = start + 1;
+    var count = 0usize;
+    var value = '\0';
+    while offset < bytes.length() && bytes[offset] != 0x27 {
+        if bytes[offset] == 0x0a || bytes[offset] == 0x0d {
+            let width = newline_width(bytes, offset);
+            throw error(
+                offset,
+                offset + if width == 0 { 1usize } else { width },
+                "a character literal cannot contain a physical line ending"
+            );
+        }
+        let scalar = if bytes[offset] == 0x5c {
+            read_escape(bytes, offset)?
+        } else {
+            try {
+                match decode_utf8_prefix(bytes.slice(offset, bytes.length()))? {
+                    .Scalar(character, width) => LiteralScalar {
+                        end: offset + width,
+                        value: character
+                    },
+                    .End => throw error(start, offset, "unterminated character literal"),
+                }
+            } catch {
+                UTF8Error(cause) => {
+                    var end = offset + cause.offset;
+                    if end < bytes.length() => end += 1;
+                    throw error(
+                        offset + cause.sequence_start,
+                        end,
+                        "a character literal must contain valid UTF-8"
+                    );
+                },
+            }
+        };
+        count += 1;
+        if count > 1 => throw error(
+            offset,
+            scalar.end,
+            "a character literal must contain exactly one Unicode scalar"
+        );
+        value = scalar.value;
+        offset = scalar.end;
+    }
+
+    if offset == bytes.length() => throw error(start, offset, "unterminated character literal");
+    if count == 0 => throw error(
+        start,
+        offset + 1,
+        "a character literal must contain exactly one Unicode scalar"
+    );
+    return {
+        end: offset + 1,
+        value: value
+    };
+}
+
+const fn scan_character(bytes: [u8], start: usize) -> usize throw CompileError =>
+    read_character(bytes, start)?.end;
+
+const fn decode_character(bytes: [u8], span: Span) -> char throw CompileError =>
+    read_character(bytes.slice(0, span.end as usize), span.start as usize)?.value;
+
+private const fn next_event(
+    bytes: [u8],
+    start: usize,
+    raw: bool,
+    interpolated: bool,
+    c_string: bool,
+    const simd: bool
+) -> usize {
+    const if simd {
+        return if raw {
+            find_from(bytes, start, raw_events)
+        } else if interpolated {
+            find_from(bytes, start, interpolation_events)
+        } else if c_string {
+            find_from(bytes, start, c_string_events)
+        } else {
+            find_from(bytes, start, quoted_events)
+        };
+    } else {
+        var offset = start;
+        while offset < bytes.length() {
+            let byte = bytes[offset];
+            if byte == 0x22
+                || byte == 0x0a
+                || byte == 0x0d
+                || (c_string && byte == 0)
+                || (!raw && byte == 0x5c)
+                || (interpolated && (byte == 0x7b || byte == 0x7d)) =>
+                break;
+            offset += 1;
+        }
+        return offset;
+    }
+}
+
+private const fn closes(bytes: [u8], start: usize, quotes: usize, hashes: usize) -> bool {
+    if bytes.length() - start < quotes + hashes => return false;
+    for index in 0..quotes {
+        if bytes[start + index] != 0x22 => return false;
+    }
+    for index in 0..hashes {
+        if bytes[start + quotes + index] != 0x23 => return false;
+    }
+    return true;
+}
+
+private const fn text_part_count(start: usize, end: usize) -> usize =>
+    if start == end { 0usize } else { 1usize };
+
+private const fn read_specification(
+    bytes: [u8],
+    start: usize,
+    depth: usize,
+    const simd: bool,
+    const collect: bool,
+    &scan: InterpolationScan,
+    &offset: usize
+) -> usize throw CompileError {
+    var count = 0usize;
+    var text_start = start;
+    while offset < bytes.length() {
+        const if simd {
+            offset = find_from(bytes, offset, specification_events);
+        } else {
+            while offset < bytes.length()
+                && bytes[offset] != 0x7b
+                && bytes[offset] != 0x7d
+                && bytes[offset] != 0x5c
+                && bytes[offset] != 0x0d
+                && bytes[offset] != 0x0a
+            {
+                offset += 1;
+            }
+        }
+        if offset == bytes.length() => break;
+        match bytes[offset] {
+            0x7d => {
+                const if collect => count += text_part_count(text_start, offset);
+                offset += 1;
+                return count;
+            },
+            0x7b => {
+                const if collect => count += text_part_count(text_start, offset) + 1;
+                offset = read_hole(bytes, offset, depth + 1, simd, collect, &scan)?;
+                text_start = offset;
+            },
+            0x5c => {
+                offset = read_escape(bytes, offset)?.end;
+            },
+            _ => throw error(
+                offset,
+                offset + 1,
+                "a format specification cannot contain a physical line ending"
+            ),
+        }
+    }
+    throw error(start, bytes.length(), "unterminated format specification");
+}
+
+private const fn identifier_byte(byte: u8) -> bool =>
+    is_alphanumeric(byte) || byte == 0x5f;
+
+private const fn structural_token_end(bytes: [u8], offset: usize) -> usize {
+    var end = offset + 1;
+    if bytes[offset] == 0x3a && end < bytes.length() && bytes[end] == 0x3a => return end + 1;
+    if identifier_byte(bytes[offset]) {
+        while end < bytes.length() && identifier_byte(bytes[end]) {
+            end += 1;
+        }
+    }
+    return end;
+}
+
+private const fn record_error(&scan: InterpolationScan, cause: CompileError) -> HoleLexemes {
+    let index = scan.data.errors.length();
+    scan.data.errors.push(cause);
+    return .Error(index);
+}
+
+private const fn finish_hole_tokens(
+    bytes: [u8],
+    end: usize,
+    start: usize,
+    fragment: usize,
+    lexemes: HoleLexemes,
+    const simd: bool,
+    &scan: InterpolationScan
+) -> HoleLexemes {
+    let result = match lexemes {
+        .Error(_) => lexemes,
+        .Tokens(_) => try {
+            if fragment != 0 {
+                // A C++ fragment is opaque to tokenization. The hole's structural scan
+                // still follows Carven delimiters and quotes to locate the bounded input.
+                let bounded = bytes.slice(0, end);
+                var offset = fragment;
+                var previous = TokenKind::End;
+                while offset < end {
+                    let token = token_at(bounded, offset, previous, simd, false, false, &scan)?;
+                    scan.pending_tokens.push(token);
+                    previous = token.kind;
+                    offset = after_trivia(bounded, token.span.end as usize, simd);
+                }
+            }
+            let first = scan.data.tokens.length();
+            let pending: [Token] = scan.pending_tokens;
+            scan.data.tokens.append(pending.slice(start, pending.length()));
+            scan.data.tokens.push({
+                kind: .End,
+                span: empty_span(end)
+            });
+            HoleLexemes::Tokens({
+                start: first,
+                end: scan.data.tokens.length()
+            })
+        } catch {
+            CompileError(cause) => record_error(&scan, cause),
+        },
+    };
+    scan.pending_tokens.truncate(start);
+    return result;
+}
+
+private const fn read_hole(
+    bytes: [u8],
+    start: usize,
+    depth: usize,
+    const simd: bool,
+    const collect: bool,
+    &scan: InterpolationScan
+) -> usize throw CompileError {
+    if depth > 512 => throw error(start, start + 1, "interpolation nesting limit exceeded");
+    let hole = scan.data.holes.length();
+    let tokens = scan.pending_tokens.length();
+    const if collect => scan.data.holes.push({});
+    var lexemes = HoleLexemes::Tokens({});
+    var fragment = 0usize;
+    var recording = collect;
+    var offset = start + 1;
+    var previous = TokenKind::End;
+    var delimiters: Vector<u8> = [];
+    while offset < bytes.length() {
+        offset = after_trivia(bytes, offset, simd);
+        if offset == bytes.length() => break;
+        let byte = bytes[offset];
+        if delimiters.is_empty()
+            && (byte == 0x7d
+                || (byte == 0x3a && (offset + 1 == bytes.length() || bytes[offset + 1] != 0x3a)))
+        {
+            const if collect {
+                lexemes = finish_hole_tokens(bytes, offset, tokens, fragment, lexemes, simd, &scan);
+            }
+            offset += 1;
+            let specification_start = scan.data.holes.length();
+            let specification_count = if byte == 0x3a {
+                read_specification(bytes, offset, depth, simd, collect, &scan, &offset)?
+            } else {
+                0usize
+            };
+            const if collect {
+                scan.data.holes[hole] = {
+                    span: byte_span(start, offset),
+                    lexemes: lexemes,
+                    specification_start: specification_start,
+                    specification_count: specification_count,
+                    next: scan.data.holes.length(),
+                };
+            }
+            return offset;
+        }
+        if byte == 0x28 || byte == 0x5b || byte == 0x7b => delimiters.push(byte);
+        else if byte == 0x29 || byte == 0x5d || byte == 0x7d {
+            let expected = match byte {
+                0x29 => 0x28u8,
+                0x5d => 0x5bu8,
+                _ => 0x7bu8
+            };
+            if delimiters.is_empty() || delimiters.last() != expected =>
+                throw error(offset, offset + 1, "unmatched delimiter in interpolation hole");
+            delimiters.pop();
+        }
+        if byte == 0x27 || starts_text(bytes, offset) {
+            let token = quoted_token(bytes, offset, depth + 1, simd, collect, &scan)?;
+            const if collect {
+                if recording {
+                    scan.pending_tokens.push(token);
+                    previous = token.kind;
+                }
+            }
+            offset = token.span.end as usize;
+            continue;
+        }
+        const if collect {
+            if recording && byte == 0x23 {
+                fragment = offset;
+                recording = false;
+            }
+            if recording {
+                try {
+                    let token = ordinary_token(bytes, offset, previous, simd)?;
+                    scan.pending_tokens.push(token);
+                    previous = token.kind;
+                    offset = token.span.end as usize;
+                    continue;
+                } catch {
+                    CompileError(cause) => {
+                        lexemes = record_error(&scan, cause);
+                        recording = false;
+                    },
+                }
+            }
+        }
+        offset = structural_token_end(bytes, offset);
+    }
+    throw error(start, bytes.length(), "unterminated interpolation hole");
+}
+
+private const fn read_literal(
+    bytes: [u8],
+    start: usize,
+    depth: usize,
+    const simd: bool,
+    const collect: bool,
+    &scan: InterpolationScan
+) -> TextLiteral throw CompileError {
+    if depth > 512 => throw error(start, start + 1, "interpolation nesting limit exceeded");
+    let c_string = bytes[start] == 0x63;
+    let raw = bytes[start] == 0x72;
+    let interpolated = bytes[start] == 0x66;
+    var offset = start + if raw || interpolated || c_string { 1usize } else { 0usize };
+    var hashes = 0usize;
+    while raw && offset < bytes.length() && bytes[offset] == 0x23 {
+        hashes += 1;
+        offset += 1;
+    }
+    if offset == bytes.length() || bytes[offset] != 0x22 =>
+        throw error(start, offset, "a raw string delimiter requires a quote");
+    let multiline = !c_string && closes(bytes, offset, 3, 0);
+    let quotes = if multiline { 3usize } else { 1usize };
+    offset += quotes;
+    if multiline {
+        if offset == bytes.length() =>
+            throw error(start, offset, "a multiline string must open with a line ending");
+        let width = newline_width(bytes, offset);
+        if width == 0 =>
+            throw error(offset, offset + 1, "a multiline string must open with LF or CRLF");
+        offset += width;
+    }
+
+    let body_start = offset;
+    var line_start = offset;
+    var text_start = offset;
+    let literal = scan.data.literals.length();
+    let first = scan.data.holes.length();
+    var count = 0usize;
+    const if collect {
+        if interpolated => scan.data.literals.push({});
+    }
+    while offset < bytes.length() {
+        offset = next_event(bytes, offset, raw, interpolated, c_string, simd);
+        if offset == bytes.length() => break;
+        if bytes[offset] == 0x22 && closes(bytes, offset, quotes, hashes) {
+            var end = offset;
+            if multiline {
+                if horizontal_end(bytes, line_start, offset) != offset => throw error(
+                    offset,
+                    offset + quotes + hashes,
+                    "a multiline closing delimiter must start on its own line"
+                );
+                end = line_start;
+                if end > body_start {
+                    end -= 1;
+                    if end > body_start && bytes[end - 1] == 0x0d => end -= 1;
+                }
+            }
+            const if collect {
+                if interpolated {
+                    count += text_part_count(text_start, end);
+                    scan.data.literals[literal] = {
+                        start: start,
+                        multiline: multiline,
+                        parts: {
+                            body: byte_span(body_start, end),
+                            holes: {
+                                start: first,
+                                end: scan.data.holes.length()
+                            },
+                            count: count
+                        }
+                    };
+                }
+            }
+            return {
+                end: offset + quotes + hashes,
+                raw: raw,
+                multiline: multiline,
+                interpolated: interpolated,
+                body: byte_span(body_start, end)
+            };
+        }
+        if bytes[offset] == 0x0a || bytes[offset] == 0x0d {
+            let width = newline_width(bytes, offset);
+            if !multiline || width == 0 => throw error(
+                offset,
+                offset + 1,
+                "literal line endings require multiline text and LF or CRLF"
+            );
+            offset += width;
+            line_start = offset;
+        } else if c_string && bytes[offset] == 0 {
+            throw error(offset, offset + 1, "C string literals cannot contain a NUL byte");
+        } else if !raw && bytes[offset] == 0x5c {
+            let escape = read_escape(bytes, offset)?;
+            if c_string && escape.value == '\0' =>
+                throw error(offset, escape.end, "C string literals cannot contain a NUL byte");
+            offset = escape.end;
+        } else if interpolated && (bytes[offset] == 0x7b || bytes[offset] == 0x7d) {
+            if offset + 1 < bytes.length() && bytes[offset + 1] == bytes[offset] {
+                offset += 2;
+            } else {
+                if bytes[offset] == 0x7d =>
+                    throw error(offset, offset + 1, "unmatched '}' in interpolation text");
+                const if collect => count += text_part_count(text_start, offset) + 1;
+                offset = read_hole(bytes, offset, depth + 1, simd, collect, &scan)?;
+                text_start = offset;
+            }
+        } else => offset += 1;
+    }
+    throw error(start, bytes.length(), "unterminated string literal");
+}
+
+private const fn merge_indent(bytes: [u8], prefix: Span, &result: Indentation) {
+    match result {
+        .Blank => {
+            result = .Prefix(prefix);
+        },
+        .Prefix(previous) => {
+            var length = 0usize;
+            while length < previous.end as usize - previous.start as usize
+                && length < prefix.end as usize - prefix.start as usize
+                && bytes[previous.start as usize + length] == bytes[prefix.start as usize + length]
+            {
+                length += 1;
+            }
+            result = .Prefix(byte_span(previous.start as usize, previous.start as usize + length));
+        },
+    }
+}
+
+private const fn common_indent(
+    bytes: [u8],
+    parts: PartSequence,
+    holes: [InterpolationHole]
+) -> Indentation {
+    var result = Indentation::Blank;
+    var leading = true;
+    var prefix = Span {};
+    var cursor = part_cursor(parts, holes);
+    while {
+        match next_part(&cursor) {
+            .End => return result,
+            .Hole(_) => {
+                if leading => merge_indent(bytes, prefix, &result);
+                leading = false;
+            },
+            .Text(span) => {
+                var offset = span.start as usize;
+                if leading && prefix.start == prefix.end => prefix = empty_span(offset);
+                while offset < span.end as usize {
+                    let end = find_from(bytes.slice(0, span.end as usize), offset, line_events);
+                    if leading {
+                        let content = horizontal_end(bytes, offset, end);
+                        prefix = byte_span(prefix.start as usize, content);
+                        if content != end {
+                            merge_indent(bytes, prefix, &result);
+                            leading = false;
+                        }
+                    }
+                    if end == span.end as usize => break;
+                    offset = end + newline_width(bytes, end);
+                    prefix = empty_span(offset);
+                    leading = true;
+                }
+            },
+        }
+    }
+}
+
+private const fn append_content(
+    bytes: [u8],
+    body: Span,
+    raw: bool,
+    escaped_braces: bool,
+    &output: String
+) throw CompileError {
+    var offset = body.start as usize;
+    while offset < body.end as usize {
+        let stop = if raw {
+            body.end as usize
+        } else {
+            if escaped_braces {
+                find_from(bytes.slice(0, body.end as usize), offset, content_events)
+            } else {
+                find_from(bytes.slice(0, body.end as usize), offset, escape_events)
+            }
+        };
+        output.append(str::from_utf8_unchecked(bytes.slice(offset, stop)));
+        if stop == body.end as usize => return;
+        if bytes[stop] == 0x5c {
+            let escape = read_escape(bytes, stop)?;
+            output.push(escape.value);
+            offset = escape.end;
+        } else {
+            output.push(if bytes[stop] == 0x7b { '{' } else { '}' });
+            offset = stop + 2;
+        }
+    }
+}
+
+class TextDecoder {
+    raw: bool,
+    multiline: bool,
+    escaped_braces: bool,
+    indent: Indentation,
+    leading: bool,
+
+    const fn for_literal(
+        bytes: [u8],
+        raw: bool,
+        multiline: bool,
+        interpolated: bool,
+        parts: PartSequence,
+        holes: [InterpolationHole]
+    ) -> TextDecoder => {
+        raw: raw,
+        multiline: multiline,
+        escaped_braces: interpolated,
+        indent: if multiline { common_indent(bytes, parts, holes) } else { .Blank },
+        leading: multiline
+    };
+
+    const fn for_specification() -> TextDecoder => { ... };
+
+    const fn after_hole(&self) {
+        self.leading = false;
+    }
+
+    const fn decode(&self, bytes: [u8], body: Span) -> String throw CompileError {
+        var output = String {};
+        if !self.multiline {
+            append_content(bytes, body, self.raw, self.escaped_braces, &output)?;
+            return output;
+        }
+        var start = body.start as usize;
+        while start < body.end as usize {
+            let end = find_from(bytes.slice(0, body.end as usize), start, line_events);
+            var content = start;
+            if self.leading {
+                match self.indent {
+                    .Blank => {
+                        content = horizontal_end(bytes, start, end);
+                    },
+                    .Prefix(prefix) => {
+                        while content < end
+                            && content - start < prefix.end as usize - prefix.start as usize
+                            && bytes[content] == bytes[prefix.start as usize + content - start]
+                        {
+                            content += 1;
+                        }
+                    },
+                }
+            }
+            append_content(bytes, byte_span(content, end), self.raw, self.escaped_braces, &output)?;
+            self.leading = false;
+            if end == body.end as usize => break;
+            output.push('\n');
+            self.leading = true;
+            start = end + newline_width(bytes, end);
+        }
+        return output;
+    }
+}
+
+private const fn quoted_token(
+    bytes: [u8],
+    start: usize,
+    depth: usize,
+    const simd: bool,
+    const collect: bool,
+    &scan: InterpolationScan
+) -> Token throw CompileError {
+    let byte = bytes[start];
+    if byte == 0x27 => return {
+        kind: .Character,
+        span: byte_span(start, scan_character(bytes, start)?)
+    };
+    let literal = read_literal(bytes, start, depth, simd, collect, &scan)?;
+    return {
+        kind: if byte == 0x63 {
+            .CStringLiteral
+        } else if literal.interpolated {
+            .Interpolation
+        } else {
+            .Text
+        },
+        span: byte_span(start, literal.end)
+    };
+}
+
+private const fn header_name(bytes: [u8], start: usize) -> Token throw CompileError {
+    let angle = bytes[start] == 0x3c;
+    let closing: u8 = if angle { 0x3e } else { 0x22 };
+    var end = start + 1;
+    var null_byte = false;
+    while end < bytes.length()
+        && bytes[end] != closing
+        && bytes[end] != 0x0d
+        && bytes[end] != 0x0a
+    {
+        null_byte = null_byte || bytes[end] == 0;
+        end += 1;
+    }
+    if end == bytes.length() || bytes[end] != closing =>
+        throw error(start, end, "unterminated C++ header name");
+    if end == start + 1 => throw error(start, end + 1, "a C++ header name must not be empty");
+    if null_byte => throw error(start, end + 1, "a C++ header name must not contain a null byte");
+    return {
+        kind: if angle { .CppAngleHeaderName } else { .CppQuoteHeaderName },
+        span: byte_span(start, end + 1),
+    };
+}
+
+const fn token_at(
+    bytes: [u8],
+    start: usize,
+    previous: TokenKind,
+    const simd: bool,
+    const collect: bool,
+    header: bool,
+    &scan: InterpolationScan
+) -> Token throw CompileError {
+    if start == bytes.length() => return {
+        kind: .End,
+        span: empty_span(start)
+    };
+    if header && (bytes[start] == 0x3c || bytes[start] == 0x22) =>
+        return header_name(bytes, start)?;
+    if bytes[start] == 0x27 || starts_text(bytes, start) =>
+        return quoted_token(bytes, start, 0, simd, collect, &scan)?;
+    return ordinary_token(bytes, start, previous, simd)?;
+}
+
+const fn decode_text(bytes: [u8], span: Span) -> String throw CompileError {
+    var scan = InterpolationScan {};
+    let literal = read_literal(
+        bytes.slice(0, span.end as usize),
+        span.start as usize,
+        0,
+        true,
+        false,
+        &scan
+    )?;
+    if literal.interpolated => throw error(
+        span.start as usize,
+        span.end as usize,
+        "an ordinary text literal is required here"
+    );
+    let body = literal.body;
+    if body.start == body.end => return String {};
+    var decoder = TextDecoder::for_literal(
+        bytes,
+        literal.raw,
+        literal.multiline,
+        false,
+        {
+            body: body,
+            ...
+        },
+        []
+    );
+    return decoder.decode(bytes, body)?;
+}

@@ -1,0 +1,28 @@
+import .command using CLIError;
+import compilation.report using CompilationIssue;
+import project.model using { LoadError, ModuleError }
+import source.file using SourceLimit;
+import std::fs using FileError;
+import std::process using ProcessError;
+
+enum DriverError {
+    Usage(CLIError, String),
+    Source(ModuleError),
+    Compilation(Vector<CompilationIssue>),
+    IO(FileError),
+    ProjectScript(FileError),
+    InputLimit(SourceLimit),
+    Toolchain(ProcessError),
+    Resources(String),
+    Product(String),
+    Filesystem(FileError),
+}
+
+const fn from_load(error: LoadError) -> DriverError =>
+    match error {
+        .Source(diagnostic) => .Source(diagnostic),
+        .Limit(limit) => .InputLimit(limit),
+        .IO(failure) => .IO(failure),
+        .Toolchain(failure) => .Toolchain(failure),
+        .Resources(message) => .Resources(message),
+    };

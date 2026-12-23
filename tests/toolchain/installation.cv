@@ -1,0 +1,24 @@
+import std::compiler.installation using { ToolchainLayoutError, layout_message, root }
+import std::fs using { FileError, canonical, join }
+import std::process using { ProcessError, executable }
+
+private struct VerificationError {
+    message: String,
+}
+
+private fn main() throw FileError + ProcessError + VerificationError {
+    let project = canonical(".")?;
+    let compiler = canonical(executable()?)?;
+    let sdk = try {
+        root(compiler)?
+    } catch {
+        ToolchainLayoutError(error) => throw VerificationError { message: layout_message(error) },
+    };
+    if sdk != project {
+        let message = f"Stage 2 compiler '{compiler}' selects SDK root '{sdk}' instead of '{project}'";
+        eprintln("tests/toolchain/installation.cv:", message);
+        throw VerificationError { message: &&message };
+    }
+    println("Stage 2 compiler", compiler);
+    println("Stage 2 SDK", join(sdk, "crafts"));
+}

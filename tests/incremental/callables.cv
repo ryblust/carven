@@ -1,0 +1,42 @@
+import .project using { VerificationError, fixture_project, build, execute }
+import std::fs using { FileError, join, write_text }
+import std::process using ProcessError;
+
+fn verify_callables(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "callables")?;
+    write_text(
+        join(work, "main.cv"),
+        "import operations using calculate;\nfn main() => println(calculate(3));\n"
+    )?;
+    let operations = join(work, "operations.cv");
+    let functions = "fn first(x: i32) -> i32 => x + 1;\nfn second(x: i32) -> i32 => x * 2;\n";
+    let start = "fn calculate(x: i32) -> i32 { var bias = 2; let apply: fn(i32) -> i32 = ";
+    let end = "; bias += 3; return apply(x) + saved(x); }\n";
+    for (label, target, capture, expected) in [
+        ("original", "first", "bias", "9\n"),
+        ("rebound", "second", "bias", "11\n"),
+        ("write-capture", "second", "&bias", "14\n"),
+    ] {
+        write_text(
+            operations,
+            f"{functions}{start}{target}; let saved = [{capture}](n: i32) => bias + n{end}"
+        )?;
+        build(compiler, work, label, true)?;
+        execute(work, expected)?;
+    }
+    write_text(
+        operations,
+        f"{functions}{start}first; let saved = [bias](n: i32) {{ bias += n; return bias; }}{end}"
+    )?;
+    build(compiler, work, "readonly-capture", false)?;
+    execute(work, "14\n")?;
+    write_text(
+        operations,
+        f"{functions}{start}first; let saved = [bias](n: i32) => bias + n{end}"
+    )?;
+    build(compiler, work, "restored", true)?;
+    execute(work, "9\n")?;
+}

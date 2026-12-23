@@ -1,0 +1,141 @@
+import .body using DotMethod;
+import .declarations using { declared_nominal, declared_operation }
+import .factories using { BuiltinMember, factory_completions }
+import frontend.parsing.tree using { GenericParameterKind, PathPart }
+import project.model using ParsedModule;
+import semantic.program.catalog using { CatalogView, declared_callable, function_source_index }
+import semantic.program.model using LexicalOwner;
+import semantic.program.resolution using { lookup, visible_operation }
+import semantic.type.binding using nominal_parameters;
+import semantic.type.formation using { check_parameter_kinds, check_type_arguments }
+import semantic.type.forms using NominalInput;
+import source.text using { CompileError, Span, span_text }
+import std::collections using Lookup;
+
+struct AssociatedMembers {
+    nominal: Lookup<NominalInput>,
+    methods: Vector<DotMethod>,
+    factories: Vector<BuiltinMember>,
+    limited: bool,
+}
+
+const fn associated_members(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    module: usize,
+    part: PathPart,
+    marker: Span,
+    call: str,
+    &remaining: usize
+) -> AssociatedMembers throw CompileError {
+    var result = AssociatedMembers {};
+    let id = lookup(catalog, module, part.name, part.span)?;
+    if id.index == catalog.declarations.length() {
+        let scope = addressof(catalog.scopes[module]);
+        result.limited = scope->explicit_names.contains(part.name) || !scope->wildcards_complete;
+        return result;
+    }
+    if !part.arguments.is_empty() {
+        var kinds: Vector<GenericParameterKind> = [];
+        for argument in part.arguments {
+            kinds.push(
+                match argument {
+                    .Type(_) | .Projection(_) => .Type,
+                    .Failures(_) => .Failures
+                }
+            );
+        }
+        match catalog.declarations[id.index].kind {
+            .Nominal(_) => match declared_nominal(catalog, id) {
+                .Found(source) => check_parameter_kinds(
+                    nominal_parameters(modules, catalog, id, source)?,
+                    kinds,
+                    part.span
+                )?,
+                .Missing => {
+                    result.limited = true;
+                },
+            },
+            .Function(_) => return result,
+            _ => check_type_arguments(catalog, id, kinds, part.span)?,
+        }
+    }
+
+    match catalog.declarations[id.index].kind {
+        .Vector => {
+            let element = if part.arguments.is_empty() { "T" } else {
+                match part.arguments[0] {
+                    .Type(type) => span_text(
+                        modules[module].source.bytes,
+                        modules[module].syntax.types[type.index].span
+                    ),
+                    .Projection(expr) => span_text(
+                        modules[module].source.bytes,
+                        modules[module].syntax.expressions[expr.index].span
+                    ),
+                    .Failures(_) => "T",
+                }
+            };
+            result.factories = factory_completions(.Vector, part.name, element, call);
+        },
+        .Type(type) => match catalog.types[type.index].kind {
+            .Builtin(kind) => { result.factories = factory_completions(
+                    .Builtin(kind),
+                    part.name,
+                    "",
+                    call
+                ); },
+            _ => {},
+        },
+        .Nominal(_) => match declared_nominal(catalog, id) {
+            .Found(.Enum(source, index)) => { result.nominal = .Found(.Enum(source, index)); },
+            .Found(.Record(source, index)) if id.index < catalog.operations_by_owner.length() => {
+                var lexical = LexicalOwner::Module;
+                if source == module {
+                    for function in modules[module].syntax.functions {
+                        if marker.start < function.span.start || marker.end > function.span.end =>
+                            continue;
+                        match function.owner {
+                            .Associated(record) | .Receiver(record) if record.index == index => {
+                                lexical = .Class(id);
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+
+                for operation in catalog.operations_by_owner[id.index] {
+                    if remaining == 0 {
+                        result.limited = true;
+                        break;
+                    }
+                    --remaining;
+                    if !visible_operation(catalog, module, lexical, .Associated(id), operation) =>
+                        continue;
+                    match declared_operation(catalog, operation) {
+                        .Found(declaration) => {
+                            let callable = declared_callable(catalog, operation);
+                            let origin = catalog.function_sources[function_source_index(
+                                    catalog,
+                                    callable
+                                )];
+                            let function = modules[source].syntax.functions[origin.declaration];
+                            result.methods.push({
+                                function: origin.declaration,
+                                name: catalog.declarations[operation.index].name,
+                                declaration: declaration,
+                                empty_arguments: function.parameters.is_empty()
+                                    && function.generic_parameters.is_empty(),
+                            });
+                        },
+                        .Missing => { result.limited = true; },
+                    }
+                }
+            },
+            .Found(_) => {},
+            .Missing => { result.limited = true; },
+        },
+        _ => {},
+    }
+    return result;
+}

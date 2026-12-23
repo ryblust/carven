@@ -1,0 +1,768 @@
+import .canonical using EnumProfile;
+import .extent using declare_extents;
+import .forms using {
+    failure_terms,
+    failure_term,
+    ArgumentRef,
+    CaseForm,
+    FieldForm,
+    NominalBody,
+    NominalInput,
+    TypeParameterContract,
+    TypeRef,
+    TypeUseID,
+    type_form_view,
+    failure_term_count,
+}
+import .graph using { append_use, type_ref, prepare_applications }
+import .identity using application;
+import .syntax using {
+    Owner,
+    parameter_contracts,
+    bind_type,
+    UseScope,
+    bind_annotation_uses,
+    bind_record_qualifier,
+    bind_expression_uses,
+    bind_function_uses,
+    bind_statement_uses,
+}
+import .validation using validate_growth;
+import frontend.parsing.tree using {
+    Function,
+    Statement,
+    TypeAnnotation,
+    Visibility,
+    fixed_signature
+}
+import project.model using ParsedModule;
+import semantic.callable.contracts using definition_source;
+import semantic.program.catalog using {
+    Catalog,
+    CatalogView,
+    FunctionSource,
+    builtin,
+    catalog_view,
+    function_source_index
+}
+import semantic.program.closures using closure_source;
+import semantic.program.model using { AnalysisError, CallableID, DeclID, StaticExpression }
+import semantic.program.visibility using visible_on_surface;
+import source.text using { CompileError, Span, compile_error }
+import std::collections using HashSet;
+
+private const fn visible_argument(
+    catalog: Catalog,
+    module: usize,
+    visibility: Visibility,
+    argument: ArgumentRef,
+    span: Span
+) -> void throw CompileError {
+    match argument {
+        .Type(type) => visible_type(catalog, module, visibility, type, span)?,
+        .Failures(parts) => {
+            let failure_view = failure_terms(type_form_view(catalog.output.type_forms), parts);
+            for term_index in 0..failure_term_count(failure_view) {
+                let term = failure_term(failure_view, term_index);
+                match term.atom {
+                    .Type(type) => visible_type(catalog, module, visibility, type, span)?,
+                    .Parameter(_) | .Callable(_) => {},
+                }
+                for type in term.excluded {
+                    visible_type(catalog, module, visibility, type, span)?;
+                }
+            }
+        },
+    }
+}
+
+private const fn visible_type(
+    catalog: Catalog,
+    module: usize,
+    visibility: Visibility,
+    reference: TypeRef,
+    span: Span
+) -> void throw CompileError {
+    match reference {
+        .Concrete(_) => {},
+        .Bound(id) => match catalog.output.type_forms.nodes[id.index].kind {
+            .Parameter(_) => {},
+            .Apply(value) => {
+                if !visible_on_surface(
+                    catalog_view(catalog),
+                    value.definition,
+                    module,
+                    visibility
+                ) =>
+                    throw compile_error(
+                        span,
+                        "a type references a declaration with narrower visibility"
+                    );
+                for argument in value.arguments {
+                    visible_argument(catalog, module, visibility, argument, span)?;
+                }
+            },
+            .Pointer(type, _) | .Slice(type) | .Array(type, _) => visible_type(
+                catalog,
+                module,
+                visibility,
+                type,
+                span
+            )?,
+            .Tuple(types) => {
+                for type in types {
+                    visible_type(catalog, module, visibility, type, span)?;
+                }
+            },
+            .Callable(signature) => {
+                for parameter in signature.parameters {
+                    visible_type(catalog, module, visibility, parameter.value_type, span)?;
+                }
+                visible_type(catalog, module, visibility, signature.result, span)?;
+                visible_argument(catalog, module, visibility, .Failures(signature.failures), span)?;
+            },
+            .Cpp(name) => {
+                for part in name.parts {
+                    for type in part.arguments {
+                        visible_type(catalog, module, visibility, type, span)?;
+                    }
+                }
+            },
+            .CppQuery(query) => {
+                match query.operation {
+                    .Name(name) | .Call(name) | .Construct(name) => {
+                        for part in name.parts {
+                            for type in part.arguments {
+                                visible_type(catalog, module, visibility, type, span)?;
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                for operand in query.operands {
+                    visible_type(catalog, module, visibility, operand.value_type, span)?;
+                }
+            },
+        },
+    }
+}
+
+private const fn explicit_type(
+    modules: [ParsedModule],
+    module: usize,
+    owner: Owner,
+    annotation: TypeAnnotation,
+    span: Span,
+    &catalog: Catalog
+) -> TypeUseID throw CompileError =>
+    match annotation {
+        .Explicit(type) => bind_type(modules, module, owner, type, &catalog, 0)?,
+        .Inferred => throw compile_error(span, "record fields require an explicit type"),
+    };
+
+private const fn bind_record(
+    modules: [ParsedModule],
+    module: usize,
+    index: usize,
+    declaration: DeclID,
+    &catalog: Catalog
+) -> NominalBody throw CompileError {
+    var fields: Vector<FieldForm> = [];
+    var names = HashSet<String>::new();
+    let visibility = if modules[module].syntax.records[index].kind == .Class {
+        Visibility::Private
+    } else {
+        modules[module].syntax.records[index].visibility
+    };
+    for source in modules[module].syntax.records[index].fields {
+        let name = source.name;
+        if !names.insert(&&name) => throw compile_error(source.span, "duplicate record field name");
+        let type = explicit_type(
+            modules,
+            module,
+            .Definition(declaration),
+            source.value_type,
+            source.span,
+            &catalog
+        )?;
+        visible_type(
+            catalog,
+            module,
+            visibility,
+            type_ref(type_form_view(catalog.output.type_forms), type),
+            source.span
+        )?;
+        fields.push({
+            name: source.name,
+            type: type,
+            span: source.span
+        });
+    }
+
+    for operation in catalog.output.declarations {
+        let member = match operation.scope {
+            .Associated(owner) | .Receiver(owner) => owner.index == declaration.index,
+            .Module => false,
+        };
+        if !member => continue;
+        let name = operation.name;
+        if !names.insert(&&name) => throw compile_error(
+            match operation.origin {
+                .Source(location) => location.span,
+                .Provided => modules[module].syntax.records[index].span,
+            },
+            "class fields and operations must have distinct names"
+        );
+    }
+
+    return .Record(modules[module].syntax.records[index].kind, &&fields);
+}
+
+private const fn bind_enum(
+    modules: [ParsedModule],
+    module: usize,
+    index: usize,
+    declaration: DeclID,
+    &catalog: Catalog
+) -> NominalBody throw CompileError {
+    var cases: Vector<CaseForm> = [];
+    var names = HashSet<String>::new();
+    var has_initializers = false;
+    for source in modules[module].syntax.enums[index].cases {
+        let name = source.name;
+        if !names.insert(&&name) =>
+            throw compile_error(source.name_span, "duplicate enum case name");
+        var payload: Vector<TypeUseID> = [];
+        for type in source.payload {
+            let bound = bind_type(modules, module, .Definition(declaration), type, &catalog, 0)?;
+            visible_type(
+                catalog,
+                module,
+                modules[module].syntax.enums[index].visibility,
+                type_ref(type_form_view(catalog.output.type_forms), bound),
+                source.span
+            )?;
+            payload.push(bound);
+        }
+        match source.initializer {
+            .Value(_) => { has_initializers = true; },
+            .None => {},
+        }
+        cases.push({
+            name: source.name,
+            name_span: source.name_span,
+            payload: &&payload,
+            initializer: source.initializer,
+        });
+    }
+
+    if cases.is_empty() => throw compile_error(
+        modules[module].syntax.enums[index].span,
+        "empty enums are not supported yet"
+    );
+    var payload = false;
+    for item in cases {
+        if !item.payload.is_empty() => payload = true;
+    }
+
+    let underlying = modules[module].syntax.enums[index].underlying;
+    let signature_span = modules[module].syntax.enums[index].signature_span;
+    let profile = if payload {
+        match underlying {
+            .Explicit(_) => throw compile_error(
+                signature_span,
+                "payload enums cannot declare an underlying type"
+            ),
+            .Inferred => {},
+        }
+        if has_initializers {
+            for item in cases {
+                match item.initializer {
+                    .Value(expression) => throw compile_error(
+                        modules[module].syntax.expressions[expression.index].span,
+                        "payload enum case cannot declare a numeric initializer"
+                    ),
+                    .None => {},
+                }
+            }
+        }
+        EnumProfile<TypeUseID>::Payload
+    } else {
+        if !modules[module].syntax.enums[index].generic_parameters.is_empty() =>
+            throw compile_error(
+                signature_span,
+                "type-parameterized numeric enums are not supported"
+            );
+        let underlying = match underlying {
+            .Explicit(type) => bind_type(
+                modules,
+                module,
+                .Definition(declaration),
+                type,
+                &catalog,
+                0
+            )?,
+            .Inferred => append_use(
+                &catalog.output.type_forms,
+                .Concrete(builtin(catalog_view(catalog), .I32)),
+                module,
+                signature_span
+            ),
+        };
+        EnumProfile<TypeUseID>::Numeric(underlying)
+    };
+    return .Enum({
+        profile: profile,
+        cases: &&cases,
+        has_initializers: has_initializers,
+    });
+}
+
+private const fn source_input(catalog: Catalog, index: usize) -> NominalInput =>
+    match catalog.output.type_forms.definitions[index].body {
+        .Unbound(input) => input,
+        _ => {
+            assert(false, "a nominal definition binds its source once");
+        },
+    };
+
+// A head query can bind the selected declaration without forming its layout.
+const fn nominal_parameters(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    owner: DeclID,
+    source: NominalInput
+) -> Vector<TypeParameterContract> throw CompileError =>
+    match source {
+        .Record(module, index) => parameter_contracts(
+            catalog,
+            module,
+            owner,
+            modules[module].syntax.records[index].generic_parameters
+        )?,
+        .Enum(module, index) => parameter_contracts(
+            catalog,
+            module,
+            owner,
+            modules[module].syntax.enums[index].generic_parameters
+        )?,
+    };
+
+const fn initialize_type_bindings(
+    modules: [ParsedModule],
+    &catalog: Catalog
+) -> void throw AnalysisError {
+    assert(catalog.output.type_forms.parameters.is_empty(), "generic contracts are bound once");
+    for _ in catalog.output.declarations {
+        catalog.output.type_forms.parameters.push([]);
+        catalog.bound_source_ends.push(0);
+    }
+    for module in 0..modules.length() {
+        assert(
+            catalog.scopes[module].type_expressions.is_empty(),
+            "source type slots are initialized once"
+        );
+        for _ in modules[module].syntax.types {
+            catalog.scopes[module].type_expressions.push(.Unbound);
+        }
+    }
+
+    var required: Vector<DeclID> = [];
+    var seen = HashSet<usize>::new();
+    // Every head is available before binding any application, including forward
+    // references and parameters of an otherwise unused definition.
+    for index in 0..catalog.output.type_forms.definitions.length() {
+        let source = source_input(catalog, index);
+        let owner = catalog.output.type_forms.definitions[index].declaration;
+        try {
+            let parameters = nominal_parameters(modules, catalog_view(catalog), owner, source)?;
+            for parameter in parameters {
+                for predicate in parameter.predicates {
+                    let key = predicate.index;
+                    if seen.insert(&&key) => required.push(predicate);
+                }
+            }
+            catalog.output.type_forms.parameters[owner.index] = &&parameters;
+        } catch {
+            CompileError(error) => throw AnalysisError {
+                module: definition_source(catalog.output.declarations, owner).source,
+                error: error
+            },
+        }
+    }
+
+    for index in 0..catalog.function_sources.length() {
+        let source = catalog.function_sources[index];
+        let owner = catalog.callables[source.callable.index].definition;
+        let location = definition_source(catalog.output.declarations, owner);
+        try {
+            let parameters = parameter_contracts(
+                catalog_view(catalog),
+                location.source,
+                owner,
+                modules[location.source].syntax.functions[source.declaration].generic_parameters
+            )?;
+            for parameter in parameters {
+                for predicate in parameter.predicates {
+                    let key = predicate.index;
+                    if seen.insert(&&key) => required.push(predicate);
+                }
+            }
+            catalog.output.type_forms.parameters[owner.index] = &&parameters;
+        } catch {
+            CompileError(error) => throw AnalysisError {
+                module: location.source,
+                error: error
+            },
+        }
+    }
+    catalog.output.type_forms.predicates = !required.is_empty();
+    for predicate in required {
+        let location = definition_source(catalog.output.declarations, predicate);
+        try {
+            check_predicate(modules, &catalog, predicate, location.source)?;
+        } catch {
+            CompileError(error) => throw AnalysisError {
+                module: location.source,
+                error: error
+            },
+        }
+    }
+}
+
+// Resolve result types only after all generic parameters are in scope. A
+// parameter may shadow the spelling of an imported alias for bool.
+private const fn check_predicate(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    predicate: DeclID,
+    module: usize
+) throw CompileError {
+    let id = match catalog.output.declarations[predicate.index].kind {
+        .Function(id) => id,
+        _ => {
+            assert(false, "a predicate is bound to a source function");
+        },
+    };
+    let input = catalog.function_sources[function_source_index(catalog_view(catalog), id)];
+    let f = addressof(modules[module].syntax.functions[input.declaration]);
+    let parameters = catalog.output.type_forms.parameters[predicate.index];
+    let valid = f->constant
+        && !f->asynchronous
+        && f->parameters.is_empty()
+        && parameters.length() == 1
+        && parameters[0].kind == .Type
+        && match f->failures {
+            .Explicit(types) => types.is_empty(),
+            _ => true,
+        };
+    match f->result {
+        .Explicit(result) if valid => {
+            let use = bind_type(modules, module, .Definition(predicate), result, &catalog, 0)?;
+            match type_ref(type_form_view(catalog.output.type_forms), use) {
+                .Concrete(type) if type.index == builtin(catalog_view(catalog), .Bool).index =>
+                    return,
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    throw compile_error(f->span, "predicate requires a synchronous const fn<T>() -> bool");
+}
+
+const fn bind_type_definitions(
+    modules: [ParsedModule],
+    &catalog: Catalog
+) -> void throw AnalysisError {
+    initialize_type_bindings(modules, &catalog)?;
+    for index in 0..catalog.output.type_forms.definitions.length() {
+        bind_nominal_source(modules, &catalog, index)?;
+    }
+
+    for source in catalog.function_sources {
+        let owner = catalog.callables[source.callable.index].definition;
+        let location = definition_source(catalog.output.declarations, owner);
+        let function = modules[location.source].syntax.functions[source.declaration];
+        try {
+            bind_function_uses(modules, location.source, owner, function, ~0usize, &catalog)?;
+            catalog.bound_source_ends[owner.index] = function.span.end as usize;
+        } catch {
+            CompileError(error) => throw AnalysisError {
+                module: location.source,
+                error: error
+            },
+        }
+    }
+
+    // Unclaimed source uses belong to module declarations and test bodies.
+    for module in 0..modules.length() {
+        try {
+            let scope = UseScope { module, .Module, ~0usize };
+            // Preserve control ownership before the fallback binds detached type syntax.
+            if !catalog.output.type_forms.blocks.is_empty() {
+                for item in modules[module].syntax.constants {
+                    bind_expression_uses(modules, scope, item.initializer, &catalog)?;
+                }
+                for block in modules[module].syntax.const_blocks {
+                    bind_expression_uses(modules, scope, block, &catalog)?;
+                }
+                for scenario in modules[module].syntax.tests {
+                    bind_statement_uses(modules, scope, scenario.body, false, &catalog)?;
+                }
+            }
+            for pattern in modules[module].syntax.patterns {
+                match pattern.kind {
+                    .Record(.Explicit(id), _, _) => bind_record_qualifier(
+                        modules,
+                        scope,
+                        id,
+                        &catalog
+                    )?,
+                    _ => {},
+                }
+            }
+            for index in 0..modules[module].syntax.types.length() {
+                match catalog.scopes[module].type_expressions[index] {
+                    .Unbound => {
+                        bind_type(modules, module, .Module, { index: index }, &catalog, 0)?;
+                    },
+                    .Bound(_) | .FailureParameter(_) | .RecordQualifier(_) => {},
+                }
+            }
+        } catch {
+            CompileError(error) => throw AnalysisError {
+                module: module,
+                error: error
+            },
+        }
+    }
+}
+
+private const fn bind_nominal_source(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    index: usize
+) -> void throw AnalysisError {
+    match catalog.output.type_forms.definitions[index].body {
+        .Unbound(_) => {},
+        _ => return,
+    }
+    let source = source_input(catalog, index);
+    let declaration = catalog.output.type_forms.definitions[index].declaration;
+    var module = 0usize;
+    try {
+        let body = match source {
+            .Record(owner, syntax) => {
+                module = owner;
+                bind_record(modules, module, syntax, declaration, &catalog)?
+            },
+            .Enum(owner, syntax) => {
+                module = owner;
+                bind_enum(modules, module, syntax, declaration, &catalog)?
+            },
+        };
+        catalog.output.type_forms.definitions[index].body = &&body;
+        declare_extents(&catalog.output.type_forms, index);
+    } catch {
+        CompileError(error) => throw AnalysisError {
+            module: module,
+            error: error
+        },
+    }
+}
+
+// Source binding creates child uses before their parent. Newly reached nominal
+// bodies append their uses here; unrelated declarations retain unbound bodies.
+private const fn bind_referenced_nominals(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    first: usize
+) -> void throw AnalysisError {
+    var next = first;
+    while next < catalog.output.type_forms.uses.length() {
+        let reference = catalog.output.type_forms.uses[next].type;
+        next += 1;
+        let nominal = match reference {
+            .Bound(id) => match catalog.output.type_forms.nodes[id.index].kind {
+                .Apply(application) => match catalog.output.declarations[
+                    application.definition.index
+                ].kind {
+                    .Nominal(index) => index,
+                    _ => catalog.output.type_forms.definitions.length(),
+                },
+                _ => catalog.output.type_forms.definitions.length(),
+            },
+            .Concrete(_) => catalog.output.type_forms.definitions.length(),
+        };
+        if nominal != catalog.output.type_forms.definitions.length() {
+            bind_nominal_source(modules, &catalog, nominal)?;
+        }
+    }
+    validate_growth(&catalog)?;
+    prepare_applications(&catalog.output.type_forms);
+}
+
+const fn bind_callable_uses(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    callable: CallableID,
+    end: usize
+) -> void throw AnalysisError {
+    let definition = catalog.callables[callable.index].definition;
+    match closure_source(catalog_view(catalog), definition) {
+        .Found(_) => return,
+        .Missing => {},
+    }
+    let source = catalog.function_sources[function_source_index(catalog_view(catalog), callable)];
+    let location = definition_source(catalog.output.declarations, definition);
+    let function = modules[location.source].syntax.functions[source.declaration];
+    let limit = if end > function.span.end as usize { function.span.end as usize } else { end };
+    if catalog.bound_source_ends[definition.index] >= limit => return;
+    let first = catalog.output.type_forms.uses.length();
+    bind_source_uses(modules, &catalog, definition, location.source, function, limit)?;
+    bind_referenced_nominals(modules, &catalog, first)?;
+    catalog.bound_source_ends[definition.index] = limit;
+}
+
+private const fn bind_source_uses(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    definition: DeclID,
+    module: usize,
+    function: Function,
+    limit: usize
+) throw AnalysisError {
+    match catalog.output.declarations[definition.index].scope {
+        .Associated(owner) | .Receiver(owner) => match catalog.output.declarations[
+            owner.index
+        ].kind {
+            .Nominal(index) => bind_nominal_source(modules, &catalog, index)?,
+            _ => {},
+        },
+        .Module => {},
+    }
+    try {
+        bind_function_uses(modules, module, definition, function, limit, &catalog)?;
+    } catch {
+        CompileError(error) => throw AnalysisError {
+            module: module,
+            error: error
+        },
+    }
+}
+
+// An observation owns fresh declaration heads. Bind the requested signatures
+// together before closing their reachable nominal uses. No callable runs here.
+const fn bind_observed_signatures(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    selected: [FunctionSource]
+) throw AnalysisError {
+    initialize_type_bindings(modules, &catalog)?;
+    let first = catalog.output.type_forms.uses.length();
+    for source in selected {
+        let definition = catalog.callables[source.callable.index].definition;
+        let location = definition_source(catalog.output.declarations, definition);
+        let end = location.signature_span.end as usize;
+        let start = catalog.output.type_forms.nodes.length();
+        bind_source_uses(
+            modules,
+            &catalog,
+            definition,
+            location.source,
+            modules[location.source].syntax.functions[source.declaration],
+            end
+        )?;
+        catalog.bound_source_ends[definition.index] = end;
+        if catalog.queries == nullptr => continue;
+        let reader = catalog.queries->extent_reader;
+        if reader == nullptr || !reader->observes(location.source) => continue;
+        let syntax = addressof(modules[location.source].syntax);
+        if !fixed_signature(*syntax, syntax->functions[source.declaration]) => continue;
+        // Only associate recipes introduced by this signature. The reader
+        // validates the original input before lending any completed length.
+        for index in start..catalog.output.type_forms.nodes.length() {
+            match catalog.output.type_forms.nodes[index].kind {
+                .Array(_, .Source(site)) if site.module == location.source => {
+                    let span = syntax->expressions[site.expression.index].span;
+                    if span.start >= location.signature_span.start
+                        && span.end <= location.signature_span.end =>
+                        reader->bind(
+                            site.expression.index,
+                            .Found({
+                                environment: .Signature,
+                                owner: location.name_span.start,
+                                span: span
+                            })
+                        );
+                },
+                _ => {},
+            }
+        }
+    }
+    bind_referenced_nominals(modules, &catalog, first)?;
+}
+
+const fn bind_module_body_uses(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    module: usize,
+    statements: [Statement]
+) -> void throw AnalysisError {
+    let first = catalog.output.type_forms.uses.length();
+    try {
+        bind_statement_uses(modules, { module, .Module, ~0usize }, statements, false, &catalog)?;
+    } catch {
+        CompileError(error) => throw AnalysisError {
+            module: module,
+            error: error
+        },
+    }
+    if first != catalog.output.type_forms.uses.length() =>
+        bind_referenced_nominals(modules, &catalog, first)?;
+}
+
+enum RootUses {
+    Annotation,
+    Initializer,
+}
+
+const fn bind_root_uses(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    source: StaticExpression,
+    uses: RootUses
+) -> void throw AnalysisError {
+    let first = catalog.output.type_forms.uses.length();
+    let scope = UseScope {
+        module: source.source,
+        owner: .Module,
+        end: ~0usize
+    };
+    try {
+        bind_annotation_uses(modules, scope, source.annotation, &catalog)?;
+        if uses == .Initializer =>
+            bind_expression_uses(modules, scope, source.initializer, &catalog)?;
+    } catch {
+        CompileError(error) => throw AnalysisError {
+            module: source.source,
+            error: error
+        },
+    }
+    if first != catalog.output.type_forms.uses.length() {
+        bind_referenced_nominals(modules, &catalog, first)?;
+    }
+}
+
+const fn bind_nominal_declaration(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    definition: DeclID
+) -> void throw AnalysisError {
+    let first = catalog.output.type_forms.uses.length();
+    match catalog.output.declarations[definition.index].kind {
+        .Nominal(index) => bind_nominal_source(modules, &catalog, index)?,
+        _ => assert(false, "a source nominal request names a nominal declaration"),
+    }
+    bind_referenced_nominals(modules, &catalog, first)?;
+}

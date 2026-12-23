@@ -1,4 +1,6 @@
-// Eight f32 lanes use the same load, mask and ordinary operator contracts as bytes.
+import std::simd using { f32x8, mask8 }
+
+// Only the first `length` lanes contain input values. The remaining lanes are zero and inactive.
 export struct FloatBlock {
     value: f32x8,
     active: mask8,
@@ -6,14 +8,16 @@ export struct FloatBlock {
     length: usize,
 }
 
-export const fn block_count(values: [f32]) -> usize {
+// Counts a partial final block as one block.
+export const fn float_block_count(values: [f32]) -> usize {
     let full = values.length() / 8;
     if values.length() % 8 == 0 => return full;
     return full + 1;
 }
 
-export const fn load_block(values: [f32], offset: usize) -> FloatBlock {
-    let value = f32x8::load_partial(values, offset, 0.0);
+// The offset counts elements and may equal the input length. In that case no lanes are active.
+export const fn load_floats(values: [f32], offset: usize) -> FloatBlock {
+    let value = f32x8::load_partial(values, offset, 0);
     var count = values.length() - offset;
     if count > 8 => count = 8;
     return {

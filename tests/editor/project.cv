@@ -1,0 +1,529 @@
+import .client using {
+    ProbeFailure,
+    ProbeResult,
+    at,
+    cancel_request,
+    edit,
+    expect,
+    locate,
+    message,
+    open_document,
+    send_messages,
+    symbol_range
+}
+import .watches using { WatchProof, retirement_count, watch_ack, watch_answer }
+import tools.lsp.protocol using ProtocolError;
+import tools.lsp.worker using { WorkerChannels, WorkerError, WorkerPolicy, supervise }
+import tools.workspace.frame using { FrameDecoder, FrameError }
+import tools.workspace.uri using uri_from_path;
+import std::async using { cancel, close, wait_ready }
+import std::channel using ByteChannel;
+import std::fs using { FileError, create_directories, join, read_text, remove, status, write_text }
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::process using { Process, ProcessError }
+import std::utf using { UTF8Error, contains }
+
+async fn verify_project_query(&&compiler: String, &&root: String) throw ProbeFailure {
+    try {
+        create_directories(root)?;
+        write_text(join(root, "main.cv"), "private fn main() {}\n")?;
+        let config = join(root, "build.cv");
+        let marker = join(root, "query-marker");
+        remove(marker)?;
+        let plan = "project({ targets: [{ name: \"sample\", sources: [\"main.cv\"], ... }], ... })?;";
+        write_text(config, f"import std::build using project;\n{plan}\n")?;
+
+        let jobs = ByteChannel::new(1);
+        let events = ByteChannel::new(1);
+        let channels = WorkerChannels {
+            jobs: jobs,
+            events: events
+        };
+        let policy = WorkerPolicy {
+            timeout: 30s,
+            byte_limit: 1024 * 1024
+        };
+        async let worker = supervise(String {}, &&compiler, channels, policy);
+        for expected in ["complete", "failed"] {
+            var job = JSONValue::object();
+            job.set("kind", JSONValue::string("project"))?;
+            job.set("job", JSONValue::integer(1))?;
+            job.set("root", JSONValue::string(root))?;
+            let request = job.to_json()?;
+            expect(
+                jobs.try_send(Vector<u8>::from_slice(request.bytes)),
+                "could not start project discovery"
+            )?;
+            async let waiting = events.receive();
+            let (ready, _) = await wait_ready(waiting, worker);
+            if ready == 1 {
+                cancel(waiting);
+                await close(waiting);
+                await worker?;
+                throw .Mismatch("project discovery stopped before reporting a result");
+            }
+            let response = await waiting;
+            await close(waiting);
+            match response {
+                .End => throw .Mismatch("project discovery omitted its terminal result"),
+                .Data(bytes) => {
+                    expect(
+                        !bytes.is_empty() && bytes[0] == 1,
+                        "expected a project discovery event"
+                    )?;
+                    let outcome = JSONValue::parse_bytes(bytes.slice(1, bytes.length()))?;
+                    expect(
+                        outcome.get_str("kind")? == "project"
+                        && outcome.get_str("state")? == expected,
+                        f"project discovery did not report '{expected}'"
+                    )?;
+                },
+            }
+            if expected == "complete" {
+                let restricted = r"""
+                    import std::build using project;
+                    import std::fs using write_text;
+                    write_text("query-marker", "unrestricted")?;
+                    """;
+                write_text(config, f"{restricted}\n{plan}\n")?;
+            }
+        }
+        jobs.close();
+        await worker?;
+        expect(status(marker)? == .Missing, "project discovery changed a workspace file")?;
+    } catch {
+        FileError(error) => throw .File(error),
+        WorkerError(error) => throw .Worker(error),
+        JSONParseError(error) => throw .JSON(error),
+        UTF8Error(error) => throw .UTF8(error),
+        JSONValueError(error) => throw .Value(error),
+    }
+}
+
+private const project_source = "fn main() {\n    let value: i32 = 1;\n    let copied = value;\n}\n";
+
+private struct ProjectClient {
+    decoder: FrameDecoder,
+    proof: WatchProof,
+    first_uri: String,
+    second_uri: String,
+}
+
+private async fn project_response(
+    process: Process,
+    &&input: ProjectClient,
+    id: i64
+) -> (ProjectClient, JSONValue) throw ProbeFailure {
+    var client = &&input;
+    try {
+        while {
+            match await process.read(65536)? {
+                .End => throw .Mismatch("LSP ended during a project refresh"),
+                .Data(bytes) => {
+                    var answer = JSONValue::null();
+                    for text in client.decoder.feed(bytes)? {
+                        let value = JSONValue::parse(text)?;
+                        if !value.has("id")? => continue;
+                        if value.has("method")? {
+                            let ack = watch_answer(value, &client.proof)?;
+                            if ack.kind() != .Null => await send_messages(process, [ack])?;
+                        } else {
+                            expect(
+                                answer.kind() == .Null && value.get_i64("id")? == id,
+                                "the project probe expects one response to its outstanding request"
+                            )?;
+                            answer = value;
+                        }
+                    }
+                    if answer.kind() != .Null => return (&&client, &&answer);
+                },
+            }
+        }
+    } catch {
+        FrameError(error) => throw .Frame(error),
+        JSONParseError(error) => throw .JSON(error),
+        JSONValueError(error) => throw .Value(error),
+        ProcessError(error) => throw .Process(error),
+        UTF8Error(error) => throw .UTF8(error),
+    }
+}
+
+private const fn project_initialize(roots: [String]) -> JSONValue throw JSONValueError {
+    var params = JSONValue::object();
+    var folders = JSONValue::array();
+    for root in roots {
+        var folder = JSONValue::object();
+        folder.set("uri", JSONValue::string(uri_from_path(root)))?;
+        folder.set("name", JSONValue::string(root))?;
+        folders.push(&&folder)?;
+    }
+    params.set("workspaceFolders", &&folders)?;
+    var initialization = JSONValue::object();
+    initialization.set("target", JSONValue::string("app"))?;
+    params.set("initializationOptions", &&initialization)?;
+    var watches = JSONValue::object();
+    watches.set("dynamicRegistration", JSONValue::boolean(true))?;
+    watches.set("relativePatternSupport", JSONValue::boolean(true))?;
+    var workspace = JSONValue::object();
+    var edits = JSONValue::object();
+    edits.set("documentChanges", JSONValue::boolean(true))?;
+    workspace.set("workspaceEdit", &&edits)?;
+    workspace.set("didChangeWatchedFiles", &&watches)?;
+    var capabilities = JSONValue::object();
+    capabilities.set("workspace", &&workspace)?;
+    params.set("capabilities", &&capabilities)?;
+    return message("initialize", &&params, 1)?;
+}
+
+private const fn watched(path: str, kind: i64) -> JSONValue throw JSONValueError {
+    var change = JSONValue::object();
+    change.set("uri", JSONValue::string(uri_from_path(path)))?;
+    change.set("type", JSONValue::integer(kind))?;
+    var changes = JSONValue::array();
+    changes.push(&&change)?;
+    var params = JSONValue::object();
+    params.set("changes", &&changes)?;
+    return message("workspace/didChangeWatchedFiles", &&params, 0)?;
+}
+
+private async fn project_hover(
+    process: Process,
+    &&input: ProjectClient,
+    second: bool,
+    id: i64,
+    available: bool
+) -> ProjectClient throw ProbeFailure {
+    try {
+        let point = locate(project_source, "copied = value", 9)?;
+        let uri = if second { input.second_uri } else { input.first_uri };
+        await send_messages(process, [message("textDocument/hover", at(uri, point)?, id)?])?;
+        let (client, response) = await project_response(process, &&input, id)?;
+        if available {
+            expect(!response.has("error")?, response.to_json()?)?;
+            let content = response.get("result")?.get("contents")?.get_string("value")?;
+            expect(
+                contains(content, "Type: i32"),
+                "the selected project must yield a typed hover"
+            )?;
+        } else {
+            let error = response.get("error")?;
+            expect(
+                error.get_i64("code")? == -32803
+                && error.get_string("message")? == "The selected build target does not exist",
+                "hover must reflect the refreshed project's changed build target"
+            )?;
+        }
+        return client;
+    } catch {
+        JSONValueError(error) => throw .Value(error),
+        ProcessError(error) => throw .Process(error),
+        ProtocolError(error) => throw .Protocol(error),
+    }
+}
+
+private const provider_source = "fn amount() -> i32 => 42;\n";
+
+private const fn same_range(actual: JSONValue, expected: JSONValue) -> bool throw JSONValueError {
+    for side in ["start", "end"] {
+        let point = actual.get(side)?;
+        let goal = expected.get(side)?;
+        if point.get_u64("line")? != goal.get_u64("line")?
+            || point.get_u64("character")? != goal.get_u64("character")? =>
+            return false;
+    }
+    return true;
+}
+
+// main.cv on disk has no import. Only this unsaved version binds amount,
+// and the second project's open main.cv belongs to a different snapshot.
+private async fn verify_rename(
+    process: Process,
+    &&input: ProjectClient,
+    &&provider: String,
+    &&script: String
+) -> ProjectClient throw ProbeFailure {
+    let source = r"""
+        import .provider using amount;
+        fn other() -> i32 => 0;
+        fn main() { let local = other; println("😀", amount()); }
+        """;
+    var client = &&input;
+    let uri = client.first_uri;
+    try {
+        let plan = uri_from_path(script);
+        let saved = read_text(script)?;
+        let place = at(uri, locate(source, "amount()", 2)?)?;
+        let prepare = place;
+        await send_messages(
+            process,
+            [
+                open_document(plan, saved, 1)?,
+                edit(uri, source, 6)?,
+                message("textDocument/prepareRename", &&prepare, 101)?
+            ]
+        )?;
+        let (ready, first) = await project_response(process, &&client, 101)?;
+        client = &&ready;
+        expect(!first.has("error")?, first.to_json()?)?;
+        let proposed = first.get("result")?;
+        let called = symbol_range(source, "amount()", 0, 6)?;
+        expect(
+            proposed.get_str("placeholder")? == "amount"
+            && same_range(proposed.get("range")?, called)?,
+            "prepareRename must describe the use under the cursor"
+        )?;
+        for (id, name) in [
+            (102i64, "sum"),
+            (103, "sum"),
+            (104, "local"),
+            (105, "total"),
+            (106, "total")
+        ] {
+            var params = place;
+            params.set("newName", JSONValue::string(name))?;
+            var batch = Vector<JSONValue>::new();
+            if id == 105 => batch.push(edit(plan, "// different project", 2)?);
+            if id == 106 => batch.push(edit(plan, saved, 3)?);
+            batch.push(message("textDocument/rename", &&params, id)?);
+            if id == 102 => batch.push(cancel_request(id)?);
+            if id == 103 => batch.push(edit(uri, source, 7)?);
+            await send_messages(process, &&batch)?;
+            let (next, response) = await project_response(process, &&client, id)?;
+            client = &&next;
+            if id != 106 {
+                if id == 105 => expect(
+                    contains(response.get("error")?.get_str("message")?, "build.cv"),
+                    "an unsaved plan must explain why rename is unavailable"
+                )?;
+                let expected: i64 = if id == 102 { -32800 } else if id == 103 { -32801 } else { -32803 };
+                expect(
+                    !response.has("result")? && response.get("error")?.get_i64("code")? == expected,
+                    response.to_json()?
+                )?;
+                continue;
+            }
+            expect(!response.has("error")?, response.to_json()?)?;
+            let result = response.get("result")?;
+            let files = result.elements_at("documentChanges")?;
+            expect(!result.has("changes")? && files.length() == 2, "expected two document edits")?;
+            var saw_use = false;
+            var saw_declaration = false;
+            for change in files {
+                let doc = change.get("textDocument")?;
+                let replacements = change.elements_at("edits")?;
+                for item in replacements {
+                    expect(item.get_str("newText")? == name, "wrong replacement")?;
+                }
+                if doc.get_str("uri")? == uri {
+                    let imported = symbol_range(source, "using amount", 6, 6)?;
+                    saw_use = doc.get_i64("version")? == 7
+                        && replacements.length() == 2
+                        && same_range(replacements[0].get("range")?, imported)?
+                        && same_range(replacements[1].get("range")?, called)?;
+                } else {
+                    let declared = symbol_range(provider_source, "amount", 0, 6)?;
+                    saw_declaration = doc.get_str("uri")? == uri_from_path(provider)
+                        && doc.get("version")?.kind() == .Null
+                        && replacements.length() == 1
+                        && same_range(replacements[0].get("range")?, declared)?;
+                }
+            }
+            expect(saw_use && saw_declaration, response.to_json()?)?;
+        }
+        return client;
+    } catch {
+        FileError(error) => throw .File(error),
+        JSONValueError(error) => throw .Value(error),
+        ProcessError(error) => throw .Process(error),
+        ProtocolError(error) => throw .Protocol(error),
+    }
+}
+
+async fn project_conversation(process: Process, &&workspace: String) -> ProbeResult {
+    try {
+        let base = join(workspace, "editor-refresh");
+        let first = join(base, "first");
+        let second = join(base, "second");
+        let scan = join(base, "inventory");
+        let child = join(scan, "added");
+        let optional = join(base, "optional");
+        let pending = join(optional, "pending.txt");
+        let unit = join(child, "unit.cv");
+        let config = join(base, "first.settings");
+        let unrelated = join(base, "second.settings");
+        for dir in [first, second, scan] {
+            create_directories(dir)?;
+        }
+        for path in [pending, optional, unit, child] {
+            remove(path)?;
+        }
+        // The first document belongs to a declared child of the opened folder.
+        write_text(
+            join(base, "build.cv"),
+            r"""
+            import std::build using project;
+            project({ targets: [{ name: "outer", sources: ["first/main.cv"], ... }], ... })?;
+            """
+        )?;
+        write_text(config, "app")?;
+        write_text(unrelated, "app")?;
+        write_text(
+            join(first, "build.cv"),
+            r"""
+            import std::build using { project, source_files }
+            import std::fs using read_text;
+            let settings = read_text("../first.settings")?;
+            let members = source_files({ trees: ["../inventory"], ... })?;
+            let name = if settings == "optional" {
+                read_text("../optional/pending.txt")?
+            } else if !members.is_empty() { "renamed" } else { settings };
+            project({ targets: [{ name: name, sources: ["main.cv"], ... }], ... })?;
+            """
+        )?;
+        write_text(
+            join(second, "build.cv"),
+            r"""
+            import std::build using project;
+            import std::fs using read_text;
+            let name = read_text("../second.settings")?;
+            project({ targets: [{ name: name, sources: ["main.cv"], ... }], ... })?;
+            """
+        )?;
+        let one = join(first, "main.cv");
+        let two = join(second, "main.cv");
+        let provider = join(first, "provider.cv");
+        write_text(provider, provider_source)?;
+        write_text(one, project_source)?;
+        write_text(two, project_source)?;
+        let first_uri = uri_from_path(one);
+        let second_uri = uri_from_path(two);
+        await send_messages(process, [project_initialize([base, second])?])?;
+        let (connected, initialized) = await project_response(
+            process,
+            {
+                decoder: FrameDecoder::new(16 * 1024 * 1024),
+                proof: {
+                    parent: uri_from_path(base),
+                    scan: uri_from_path(scan),
+                    ...
+                },
+                first_uri: first_uri,
+                second_uri: second_uri,
+            },
+            1
+        )?;
+        expect(!initialized.has("error")?, "two workspace folders must initialize together")?;
+        expect(
+            initialized.get("result")?.get("capabilities")?.get("renameProvider")?.get_bool(
+                "prepareProvider"
+            )?,
+            "rename preparation must be available"
+        )?;
+        var client = &&connected;
+        await send_messages(
+            process,
+            [
+                message("initialized", JSONValue::object(), 0)?,
+                open_document(first_uri, project_source, 1)?,
+                open_document(second_uri, project_source, 1)?,
+            ]
+        )?;
+        client = await project_hover(process, &&client, false, 2, true)?;
+        client = await project_hover(process, &&client, true, 3, true)?;
+        var search = JSONValue::object();
+        search.set("query", JSONValue::string("main"))?;
+        await send_messages(process, [message("workspace/symbol", &&search, 90)?])?;
+        let (updated, hits) = await project_response(process, &&client, 90)?;
+        client = &&updated;
+        var first_count = 0usize;
+        var second_count = 0usize;
+        for hit in hits.elements_at("result")? {
+            if hit.get_str("name")? != "main" => continue;
+            let uri = hit.get("location")?.get_string("uri")?;
+            if uri == first_uri => first_count += 1;
+            if uri == second_uri => second_count += 1;
+        }
+        expect(
+            first_count == 1 && second_count == 1,
+            "overlapping roots keep both declarations exactly once"
+        )?;
+        expect(
+            client.proof.configuration && client.proof.membership,
+            "the client must watch external inputs"
+        )?;
+
+        // Without a notification for this input, querying the second project would change its target.
+        write_text(unrelated, "renamed")?;
+        write_text(config, "renamed")?;
+        await send_messages(process, [watched(config, 2)?, watched(config, 2)?])?;
+        client = await project_hover(process, &&client, false, 4, false)?;
+        write_text(config, "app")?;
+        await send_messages(process, [watched(config, 2)?])?;
+        client = await project_hover(process, &&client, false, 5, true)?;
+
+        create_directories(child)?;
+        write_text(unit, "const member = 1;\n")?;
+        await send_messages(process, [watched(child, 1)?])?;
+        client = await project_hover(process, &&client, false, 6, false)?;
+        remove(unit)?;
+        remove(child)?;
+        await send_messages(process, [watched(child, 3)?])?;
+        client = await project_hover(process, &&client, false, 7, true)?;
+
+        client.proof.answer = .Reject;
+        write_text(config, "optional")?;
+        await send_messages(process, [watched(config, 2)?])?;
+        client = await project_hover(process, &&client, false, 8, true)?;
+        expect(
+            client.proof.missing
+            && client.proof.ancestor
+            && !client.proof.previous.is_empty()
+            && !client.proof.rejected.is_empty(),
+            "the client must decline a replacement for an active watch"
+        )?;
+        expect(retirement_count(client.proof) == 0, "a refusal must keep the old watch")?;
+
+        client.proof.answer = .Hold;
+        write_text(config, "optional")?;
+        await send_messages(process, [watched(config, 2)?])?;
+        client = await project_hover(process, &&client, false, 80, true)?;
+        expect(
+            !client.proof.pending.is_empty()
+            && client.proof.pending != client.proof.rejected
+            && retirement_count(client.proof) == 0,
+            "the old watch must stay active while a replacement waits for confirmation"
+        )?;
+        let accepted = JSONValue::string(client.proof.pending);
+        await send_messages(process, [watch_ack(accepted, true)?, watch_ack(accepted, true)?])?;
+        client = await project_hover(process, &&client, false, 81, true)?;
+        expect(retirement_count(client.proof) == 1, "confirmation must retire the old watch once")?;
+
+        create_directories(optional)?;
+        write_text(pending, "renamed")?;
+        await send_messages(process, [watched(optional, 1)?])?;
+        client = await project_hover(process, &&client, false, 9, false)?;
+
+        write_text(config, "app")?;
+        await send_messages(process, [watched(config, 2)?])?;
+        client = await project_hover(process, &&client, false, 10, true)?;
+        client = await project_hover(process, &&client, true, 11, true)?;
+        let declaration = provider;
+        client = await verify_rename(process, &&client, &&declaration, join(first, "build.cv"))?;
+        expect(
+            read_text(one)? == project_source && read_text(provider)? == provider_source,
+            "only the client may apply proposed edits"
+        )?;
+        await send_messages(process, [message("shutdown", JSONValue::null(), 12)?])?;
+        let (_, shutdown) = await project_response(process, &&client, 12)?;
+        expect(shutdown.get("result")?.kind() == .Null, "project probe must shut down normally")?;
+        await send_messages(process, [message("exit", JSONValue::null(), 0)?])?;
+        process.close_input()?;
+        expect(await process.wait()? == 0, "project probe must exit after shutdown")?;
+        return .Complete;
+    } catch {
+        ProbeFailure(error) => return .Failed(error),
+        FileError(error) => return .Failed(.File(error)),
+        JSONValueError(error) => return .Failed(.Value(error)),
+        ProcessError(error) => return .Failed(.Process(error)),
+    }
+}

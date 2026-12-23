@@ -1,0 +1,111 @@
+import .command using command;
+import .observation using { Analyzer, limited }
+import .parsing using parse_cache_budget;
+import .rename using editor_rename;
+import .session using { Opening, ProjectSession, open_project, profile_selection, session_version }
+import tools.workspace.frame using { FrameDecoder, FrameError, encode }
+import tools.workspace.query using parse_query_kind;
+import std::io using { StdinError, StdoutError, stdin, write_stdout }
+import std::json using { JSONValue, JSONParseError, JSONValueError }
+import std::utf using UTF8Error;
+import <cstdlib>;
+
+private import(cpp) fn finish(code: i32) -> void = ::std::exit;
+
+private enum AnalyzerError {
+    Input(StdinError),
+    Output(StdoutError),
+    Frame(FrameError),
+    JSON(JSONParseError),
+    Value(JSONValueError),
+    UTF8(UTF8Error),
+}
+
+private const fn without_optional(
+    result: JSONValue,
+    keep_previews: bool
+) -> JSONValue throw JSONValueError {
+    var reduced = JSONValue::object();
+    for (key, value) in result.members()? {
+        if key == "array_extents"
+            || (!keep_previews && (key == "constant_previews" || key == "file_links")) =>
+            continue;
+        let owned = value;
+        reduced.set(key, &&owned)?;
+    }
+    return reduced;
+}
+
+private async fn main(args) throw AnalyzerError {
+    let scripts = args.length() == 1 && args[0] == "--analysis";
+    if !args.is_empty() && !scripts {
+        let status = await command(Vector<String>::from_slice(args));
+        finish(status);
+        return;
+    }
+    await serve(scripts)?;
+}
+
+private async fn serve(scripts: bool) throw AnalyzerError {
+    try {
+        var decoder = FrameDecoder::new(16 * 1024 * 1024);
+        var session = ProjectSession::new();
+        var analyzer = Analyzer::new(parse_cache_budget);
+        while {
+            match await stdin().read(65536)? {
+                .End => {
+                    decoder.finish()?;
+                    return;
+                },
+                .Data(bytes) => {
+                    let messages = decoder.feed(bytes)?;
+                    for text in messages {
+                        let request = JSONValue::parse(text)?;
+                        if scripts {
+                            let opening: Opening = if request.get_u64("version")? == session_version
+                                && !request.has("revision")?
+                            {
+                                await open_project(
+                                    request.has("standard")?,
+                                    profile_selection(request)?
+                                )
+                            } else { .Existing };
+                            write_stdout(encode(session.answer(&analyzer, request, opening)?))?;
+                            continue;
+                        }
+                        var result = match parse_query_kind(
+                            request.get("query")?.get_str("kind")?
+                        ) {
+                            .PrepareRename | .Rename => {
+                                let input = request;
+                                await editor_rename(&&input)?
+                            },
+                            _ => analyzer.observe(request)?,
+                        };
+                        let limit = request.get_u64("input_bytes")? as usize;
+                        var body = result.to_json()?;
+                        if body.byte_length() > limit && result.has("array_extents")? {
+                            result = without_optional(result, true)?;
+                            body = result.to_json()?;
+                        }
+                        if body.byte_length() > limit
+                            && (result.has("constant_previews")? || result.has("file_links")?)
+                        {
+                            let mandatory = without_optional(result, false)?;
+                            body = mandatory.to_json()?;
+                        }
+                        if body.byte_length() > limit => body = limited(request)?.to_json()?;
+                        write_stdout(encode(body))?;
+                    }
+                },
+            }
+        }
+    } catch {
+        StdinError(error) => throw .Input(error),
+        StdoutError(error) => throw .Output(error),
+        FrameError(error) => throw .Frame(error),
+        JSONParseError(error) => throw .JSON(error),
+        JSONValueError(error) => throw .Value(error),
+        UTF8Error(error) => throw .UTF8(error),
+    }
+}

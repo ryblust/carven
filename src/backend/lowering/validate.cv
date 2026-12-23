@@ -1,0 +1,277 @@
+import backend.target.tree using { TargetExprID, TargetFunctionView, TargetScopeID }
+
+private const fn visible(
+    function: TargetFunctionView,
+    declared: TargetScopeID,
+    used: TargetScopeID
+) -> bool {
+    var scope = used;
+    while scope.index != declared.index {
+        if scope.index == 0 => return false;
+        scope = function.scopes[scope.index].parent;
+    }
+    return true;
+}
+
+private const fn valid_expression(
+    function: TargetFunctionView,
+    id: TargetExprID,
+    scope: TargetScopeID
+) {
+    assert(id.index < function.expressions.length(), "a target expression reference exists");
+    assert(
+        visible(function, function.expressions[id.index].scope, scope),
+        "a target expression stays within its construction scope"
+    );
+}
+
+const fn validate(function: TargetFunctionView, transported: bool) {
+    for index in 0..function.scopes.length() {
+        assert(
+            function.scopes[index].parent.index <= index,
+            "target scopes form an enclosing tree"
+        );
+    }
+    for expression in function.expressions {
+        let scope = expression.scope;
+        match expression.kind {
+            .Local(local) => {
+                assert(local.index < function.locals.length(), "a target local reference exists");
+                assert(
+                    visible(function, function.locals[local.index].scope, scope),
+                    "a local reference cannot escape its construction scope"
+                );
+            },
+            .Construct(_, values)
+                | .StaticCall(_, _, values) => {
+                for value in values {
+                    valid_expression(function, value, scope);
+                }
+            },
+            .Call(callee, values) | .Method(callee, _, values) => {
+                valid_expression(function, callee, scope);
+                for value in values {
+                    valid_expression(function, value, scope);
+                }
+            },
+            .Cast(_, value)
+                | .FloatToInteger(_, value, _)
+                | .Copy(_, value)
+                | .Field(value, _, _)
+                | .Move(value)
+                | .Dereference(value)
+                | .AddressOf(value)
+                | .Not(value)
+                | .BitNot(value)
+                | .FailureIf(value, _, _)
+                | .SuccessValue(value)
+                | .OutcomeFailure(_, value) => valid_expression(function, value, scope),
+            .Equal(left, right) | .Binary(_, left, right) => {
+                valid_expression(function, left, scope);
+                valid_expression(function, right, scope);
+            },
+            .Factory(factory) => valid_expression(function, factory.value, scope),
+            .Boolean(_)
+                | .Integer(_)
+                | .Floating(_, _)
+                | .TextView(_)
+                | .SourceSite(_)
+                | .Null
+                | .Name(_) => {},
+        }
+    }
+    for sequence in function.sequences {
+        for statement in sequence.statements {
+            assert(
+                statement.index < function.statements.length(),
+                "a target statement reference exists"
+            );
+            assert(
+                function.statements[statement.index].scope.index == sequence.scope.index,
+                "a sequence does not introduce a cleanup scope"
+            );
+        }
+    }
+    for statement in function.statements {
+        let scope = statement.scope;
+        match statement.kind {
+            .Sequence(sequence) => {
+                assert(sequence.index < function.sequences.length(), "a target sequence exists");
+                assert(
+                    function.sequences[sequence.index].scope.index == scope.index,
+                    "a sequence preserves its enclosing scope"
+                );
+            },
+            .Block(sequence) | .Loop(sequence) => {
+                assert(sequence.index < function.sequences.length(), "a target block exists");
+                assert(
+                    function.scopes[
+                        function.sequences[sequence.index].scope.index
+                    ].parent.index == scope.index,
+                    "a block introduces exactly its selected child scope"
+                );
+            },
+            .For(local, iterable, sequence, snapshot) => {
+                valid_expression(function, iterable, scope);
+                assert(local.index < function.locals.length(), "a loop binding exists");
+                assert(sequence.index < function.sequences.length(), "a loop body exists");
+                let body_scope = function.sequences[sequence.index].scope;
+                assert(
+                    function.scopes[body_scope.index].parent.index == scope.index,
+                    "a loop body introduces its selected cleanup scope"
+                );
+                assert(
+                    function.locals[local.index].scope.index == body_scope.index,
+                    "a loop binding belongs to its iteration scope"
+                );
+                match function.locals[local.index].storage {
+                    .ConstAuto => {},
+                    .ConstReference => assert(!snapshot, "an iteration snapshot owns its binding"),
+                    _ => assert(false, "a loop binding retains its selected Read storage"),
+                }
+            },
+            .Break | .Continue | .Trap(_, _) => {},
+            .Declare(local, initial) => {
+                assert(
+                    local.index < function.locals.length(),
+                    "a declaration selects target storage"
+                );
+                assert(
+                    function.locals[local.index].scope.index == scope.index,
+                    "a local is declared in its selected cleanup scope"
+                );
+                match initial {
+                    .Absent => {},
+                    .Present(value) => valid_expression(function, value, scope),
+                }
+            },
+            .Initialize(local, value) => {
+                assert(
+                    local.index < function.locals.length(),
+                    "an initializer selects target storage"
+                );
+                assert(
+                    visible(function, function.locals[local.index].scope, scope),
+                    "initialization occurs within the result owner's scope"
+                );
+                match function.locals[local.index].storage {
+                    .Deferred(_) => {},
+                    _ => assert(false, "an initializer factory targets selected deferred storage"),
+                }
+                valid_expression(function, value, scope);
+            },
+            .DiscardResult(value) => valid_expression(function, value, scope),
+            .Assign(place, value) => {
+                valid_expression(function, place, scope);
+                valid_expression(function, value, scope);
+            },
+            .Emplace(local, value) => {
+                assert(
+                    local.index < function.locals.length(),
+                    "a receiver selects existing storage"
+                );
+                assert(
+                    visible(function, function.locals[local.index].scope, scope),
+                    "a failure receiver encloses its delivery"
+                );
+                valid_expression(function, value, scope);
+            },
+            .IfPointer(local, initial, body) => {
+                valid_expression(function, initial, scope);
+                assert(local.index < function.locals.length(), "a pointer condition has a binding");
+                assert(body.index < function.sequences.length(), "a pointer condition has a body");
+                let body_scope = function.sequences[body.index].scope;
+                assert(
+                    function.scopes[body_scope.index].parent.index == scope.index
+                    && function.locals[local.index].scope.index == body_scope.index,
+                    "a pointer condition exposes its binding only to its body"
+                );
+                match function.locals[local.index].storage {
+                    .Pointer => {},
+                    _ => assert(false, "a pointer condition binds a pointer"),
+                }
+            },
+            .If(condition, yes, no) => {
+                valid_expression(function, condition, scope);
+                assert(
+                    yes.index < function.statements.length(),
+                    "a conditional has a selected body"
+                );
+                assert(
+                    function.statements[yes.index].scope.index == scope.index,
+                    "a conditional body belongs to its enclosing scope"
+                );
+                match function.statements[yes.index].kind {
+                    .Block(_) => {},
+                    _ => assert(false, "a target conditional selects an explicit cleanup block"),
+                }
+                match no {
+                    .Absent => {},
+                    .Present(statement) => {
+                        assert(
+                            statement.index < function.statements.length(),
+                            "an else body exists"
+                        );
+                        assert(
+                            function.statements[statement.index].scope.index == scope.index,
+                            "an else body belongs to its enclosing scope"
+                        );
+                        match function.statements[statement.index].kind {
+                            .Block(_) => {},
+                            _ => assert(false, "a target else selects an explicit cleanup block"),
+                        }
+                    },
+                }
+            },
+            .Return(value) => match value {
+                .Absent => {},
+                .Present(value) => valid_expression(function, value, scope),
+            },
+            .ReturnLocal(local) => {
+                assert(!transported, "a local return targets the direct function result");
+                assert(
+                    local.index < function.locals.length(),
+                    "a local return selects existing target storage"
+                );
+                assert(
+                    function.locals[local.index].scope.index == scope.index,
+                    "a local return uses its final preparation scope"
+                );
+                match function.locals[local.index].storage {
+                    .Auto | .ConstAuto => {},
+                    _ => assert(false, "a local return selects automatic owned storage"),
+                }
+            },
+            .Goto(label) => {
+                assert(
+                    label.index < function.labels.length(),
+                    "a transfer has a selected destination"
+                );
+                assert(
+                    visible(function, function.labels[label.index].scope, scope),
+                    "a transfer does not enter a cleanup scope"
+                );
+            },
+            .Label(label) => {
+                assert(label.index < function.labels.length(), "a target label exists");
+                assert(
+                    function.labels[label.index].scope.index == scope.index,
+                    "a label is placed in its selected scope"
+                );
+            },
+        }
+    }
+    for index in 0..function.labels.length() {
+        var declarations = 0usize;
+        var referenced = false;
+        for statement in function.statements {
+            match statement.kind {
+                .Label(label) if label.index == index => { declarations += 1; },
+                .Goto(label) if label.index == index => { referenced = true; },
+                _ => {},
+            }
+        }
+        assert(declarations <= 1, "a target label has one placement");
+        assert(!referenced || declarations == 1, "a target transfer has a placed destination");
+    }
+}

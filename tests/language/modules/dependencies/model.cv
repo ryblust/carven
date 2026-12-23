@@ -1,5 +1,0 @@
-struct Model {
-    value: i32,
-}
-
-fn make_model(value: i32) -> Model => { value: value };

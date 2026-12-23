@@ -1,0 +1,381 @@
+import .doc using documentation_command;
+import .index using { Binding, Catalog, coverage, refresh_catalog }
+import .inspect using { Result, inventory, select, standard_query }
+import .operations using OperationReport;
+import .presentation using present;
+import .rename using rename;
+import .search using { Filter, module_label }
+import .symbols using category;
+import cli.help using HelpPage;
+import cli.terminal using stdout_width;
+import semantic.program.standard using standard_exports;
+import tools.workspace.files using { SourceScope, include_plan }
+import tools.workspace.plan using read_plan;
+import tools.workspace.project using { document_sdk, project_root, standalone_project }
+import tools.workspace.uri using contains_path;
+import std::build.command using ProfileSelection;
+import std::compiler.installation using { ToolchainLayoutError, root }
+import std::fs using { FileError, canonical, join, parent, resolve, status }
+import std::json using { JSONValue, JSONValueError, encode }
+import std::process using { OperatingSystem, Process, ProcessError, executable, operating_system }
+import std::utf using { ends_with, starts_with }
+
+private const kinds: [str] = [
+    category(.Function),
+    category(.Method),
+    category(.Field),
+    category(.Struct),
+    category(.Class),
+    category(.Enum),
+    category(.Case),
+    category(.Constant),
+    category(.Test),
+    category(.Module),
+    "type",
+];
+
+private const fn kind_help() -> String {
+    var text: String = "Kinds: ";
+    for i in 0..kinds.length() {
+        if i != 0 => text.append(", ");
+        text.append(kinds[i]);
+    }
+    text.append(". Use -- before a literal name.");
+    return text;
+}
+
+private const budget = 64usize * 1024 * 1024;
+
+private const fn help(inspect: bool) -> String {
+    var page = HelpPage::new(
+        if inspect {"Inspect the current project."} else {"Find declarations in project sources."},
+        stdout_width()
+    );
+    var rows: Vector<(String, String)> = [];
+    if inspect {
+        page.usage(["carven inspect [file | module | name] [options]"]);
+        page.prose("Without a selection, show the active plan and source coverage.");
+        rows.push(("--at <line:column>", "Resolve a file position (one-based Unicode scalars)."));
+        rows.push(
+            (
+                "--operations",
+                "Show comparisons, defaults and binding copies in direct call instances at --at."
+            )
+        );
+        rows.push(("--refs", "List references to a name or a file position (--at)."));
+    } else {
+        page.usage(["carven search [kind] [name] [options]"]);
+        page.prose(kind_help());
+        rows.push(("--exact", "Match the complete name, including case."));
+        rows.push(("--kind <kind>", "Select a kind. The positional word is then a name."));
+    }
+    rows.push(("--module <name>", "Select a module by its canonical name."));
+    rows.push(("--target <name>", "Restrict results to one target and its imports."));
+    rows.push(("--std", "Include Standard Craft sources and built-in declarations."));
+    rows.push(("--private, --bare, --export", "Filter by declaration visibility."));
+    rows.push(("--json", "Print a versioned JSON result."));
+    rows.push(("-h, --help", "Show this help."));
+    page.table("Options", rows);
+    return page.finish();
+}
+
+private struct Usage {
+    message: String
+}
+
+// Usage errors can occur before the output flag. Respect the literal-name boundary.
+private const fn json_output(args: [String]) -> bool {
+    for arg in args {
+        if arg == "--" => return false;
+        if arg == "--json" => return true;
+    }
+    return false;
+}
+
+private const fn options(args: [String]) -> Filter throw Usage {
+    var filter = Filter {
+        inspect: args[0] == "inspect",
+        ...
+    };
+    var literal = false;
+    var shorthand = String {};
+    var index = 1usize;
+    while index < args.length() {
+        let arg = args[index].as_str();
+        index += 1;
+        if !literal && arg == "--" {
+            literal = true;
+        } else if !literal && arg == "--json" {
+            continue;
+        } else if !literal && filter.inspect && arg == "--refs" {
+            filter.refs = true;
+        } else if !literal && filter.inspect && arg == "--operations" {
+            filter.operations = true;
+        } else if !literal && !filter.inspect && arg == "--exact" {
+            filter.exact = true;
+        } else if !literal && arg == "--std" {
+            filter.standard = true;
+        } else if !literal
+            && ((!filter.inspect && arg == "--kind")
+                || (filter.inspect && arg == "--at")
+                || arg == "--target"
+                || arg == "--module")
+        {
+            if index == args.length() || args[index].is_empty() || starts_with(args[index], "-") =>
+                throw Usage { message:f"{arg} requires a value" };
+            let value = args[index];
+            index += 1;
+            if (arg == "--at" && !filter.at.is_empty())
+                || (arg == "--target" && !filter.target.is_empty())
+                || (arg == "--module" && !filter.module.is_empty())
+                || (arg == "--kind" && !filter.kind.is_empty()) =>
+                throw Usage { message: f"{arg} may only be specified once" };
+            if arg == "--at" => filter.at = value;
+            else if arg == "--target" => filter.target = value;
+            else if arg == "--module" => filter.module = value;
+            else {
+                if !kinds.contains(value.as_str()) =>
+                    throw Usage { message:f"unknown declaration kind '{value}'" };
+                filter.kind = value;
+            }
+        } else if !literal && (arg == "--private" || arg == "--bare" || arg == "--export") {
+            if !filter.visibility.is_empty() => throw Usage { message:"select one visibility" };
+            filter.visibility = str::from_utf8_unchecked(arg.bytes.slice(2, arg.byte_length()));
+        } else if !literal && starts_with(arg, "-") =>
+            throw Usage { message:f"unknown option '{arg}'" };
+        else if !literal
+            && !filter.inspect
+            && shorthand.is_empty()
+            && filter.name.is_empty()
+            && kinds.contains(arg) =>
+            shorthand = arg;
+        else if filter.name.is_empty() => filter.name = arg;
+        else => throw Usage { message:"expected a single selection" };
+    }
+    if !shorthand.is_empty() {
+        if filter.kind.is_empty() => filter.kind = &&shorthand;
+        else if filter.name.is_empty() => filter.name = &&shorthand;
+        else => throw Usage { message: "expected a single selection" };
+    }
+    if filter.kind == "module" && !filter.visibility.is_empty() =>
+        throw Usage { message: "visibility filters apply to declarations within a module" };
+    if filter.operations && filter.at.is_empty() =>
+        throw Usage { message: "--operations requires --at" };
+    if filter.operations && filter.refs =>
+        throw Usage { message: "select either --operations or --refs" };
+    return filter;
+}
+
+const async fn load_plan(
+    &&directory: String,
+    &&program: String,
+    selection: ProfileSelection
+) -> JSONValue throw FileError + ProcessError + JSONValueError {
+    if status(join(directory, "build.cv"))? != .File => return standalone_project(directory)?;
+    let suffix = if operating_system() == .Windows {".exe"} else {""};
+    let compiler = join(parent(program), f"carven{suffix}");
+    var arguments: Vector<String> = ["query"];
+    match selection {
+        .Project => {},
+        .Override(profile) => arguments.push(
+            if profile == .Release { "--release" } else { "--debug" }
+        ),
+    }
+    let process = Process::spawn_in(compiler, arguments, directory)?;
+    match await read_plan(process, budget) {
+        .Complete(result) => return result,
+        .Limited => {
+            process.terminate()?;
+            let _ = await process.wait()?;
+        },
+        .Failed(_) => {},
+    }
+    return JSONValue::object();
+}
+
+private const fn failure(json: bool, message: str) -> i32 {
+    if json {
+        try {
+            let report = Result {
+                version:1,
+                error:message,
+                state:"partial",
+                target_native_inputs:-1,
+                ...
+            };
+            println(encode(report)?.to_json()?);
+        } catch {
+            JSONValueError(_) => eprintln(message),
+        }
+    } else => eprintln(f"error: {message}");
+    return 2;
+}
+
+const async fn command(&&args: Vector<String>) -> i32 {
+    if args[0] == "doc" => return documentation_command(args, budget);
+    if args[0] == "rename" => return await rename(&&args);
+    let json = json_output(args);
+    try {
+        let inspect = args[0] == "inspect";
+        if !inspect && args[0] != "search" => throw Usage { message:"expected search or inspect" };
+        if args.length() == 2 && (args[1] == "--help" || args[1] == "-h") {
+            print(help(inspect));
+            return 0;
+        }
+        var filter = options(args)?;
+        if inspect && ends_with(filter.name, ".cv") {
+            filter.file = resolve(filter.name)?;
+            filter.name.clear();
+        }
+        if !filter.at.is_empty() && filter.file.is_empty() =>
+            throw Usage { message:"--at requires a file" };
+        if !filter.at.is_empty() && (!filter.visibility.is_empty() || !filter.module.is_empty()) =>
+            throw Usage { message:"a position cannot be combined with declaration filters" };
+        if filter.refs && filter.name.is_empty() && filter.at.is_empty() =>
+            throw Usage { message:"--refs requires a declaration" };
+        let program = canonical(executable()?)?;
+        let sdk = root(program)?;
+        let directory = project_root(canonical(".")?)?;
+        let input = directory;
+        let plan = await load_plan(&&input, &&program, .Project)?;
+        var scope = SourceScope {
+            roots: [directory],
+            ...
+        };
+        if filter.inspect && standard_query(filter) && filter.module.is_empty() {
+            for entry in standard_exports() {
+                if entry.visibility == .Export && filter.name == module_label(entry.module.name) {
+                    if filter.refs => throw Usage { message:"--refs requires a declaration" };
+                    filter.module = filter.name;
+                    filter.name.clear();
+                    break;
+                }
+            }
+        }
+        let standard = starts_with(filter.module, "std::") || starts_with(filter.name, "std::");
+        // Positions resolve their imports through the selected document SDK.
+        // Directory discovery is only needed to browse or focus the SDK itself.
+        if !filter.at.is_empty() {
+            if sdk != directory && contains_path(join(sdk, "crafts/carven/std"), filter.file) =>
+                scope.standard = sdk;
+        } else if filter.standard || standard {
+            let craft = "crafts/carven/std/core.cv";
+            if sdk != directory
+                && (!filter.target.is_empty() || status(join(directory, craft))? != .File) =>
+                scope.standard = sdk;
+        }
+        var profile: String = "standalone";
+        var found = filter.target.is_empty();
+        if plan.has("project")? {
+            let project = plan.get("project")?;
+            if project.has("profile")? => profile = project.get_string("profile")?;
+            include_plan(&scope, directory, project)?;
+            for target in project.elements_at("targets")? {
+                if target.get_str("name")? == filter.target => found = true;
+            }
+        } else {
+            profile = "target ownership unknown";
+        }
+        if !found => throw Usage { message:f"unknown target '{filter.target}'" };
+        var catalog = Catalog {};
+        var binding = Binding::new(
+            if filter.at.is_empty() { String {} } else { filter.file },
+            filter.target,
+            filter.refs,
+            if !filter.at.is_empty() { document_sdk(directory, sdk, filter.file) as String }
+            else if standard && scope.standard.is_empty() { directory }
+            else { sdk }
+        );
+        refresh_catalog(&catalog, scope, JSONValue::array(), budget, binding.requested())?;
+        var owners = coverage(&catalog, directory, plan, &binding)?;
+        var result = Result {
+            version:1,
+            root:directory,
+            sdk:sdk,
+            profile:profile,
+            target:filter.target,
+            target_native_inputs:owners.target_native,
+            state:"complete",
+            ...
+        };
+        if !plan.has("project")? =>
+            result.issues.push("project plan unavailable, showing directory declarations");
+        result.issues.append(catalog.incomplete);
+        result.issues.append(owners.missing);
+        for file in catalog.files {
+            if file.issues != 0 =>
+                result.issues.push(f"recovered declarations from {file.info.path}");
+        }
+        let summary = inspect
+            && filter.name.is_empty()
+            && filter.file.is_empty()
+            && filter.module.is_empty()
+            && filter.target.is_empty()
+            && filter.visibility.is_empty();
+        if !filter.module.is_empty() {
+            var known = false;
+            for file in catalog.files {
+                if module_label(file.info.module) == filter.module => known = true;
+            }
+            if !known && standard_query(filter) {
+                for entry in standard_exports() {
+                    if entry.visibility == .Export
+                        && module_label(entry.module.name) == filter.module =>
+                        known = true;
+                }
+            }
+            if !known => result.error = "unknown_module";
+        }
+        var operations = OperationReport {
+            state: "unavailable",
+            ...
+        };
+        if !summary && result.error.is_empty() =>
+            select(&binding, &result, &catalog, &owners, &filter, &operations)?;
+        if !result.issues.is_empty() && result.state == "complete" => result.state = "partial";
+        if json {
+            inventory(&result, catalog, owners, filter, summary);
+            var output = encode(result)?;
+            if filter.operations => output.set("operations", encode(operations)?)?;
+            println(output.to_json()?);
+        } else {
+            present(result, catalog, owners, filter, summary, operations);
+        }
+        return if result.error.is_empty() {0} else {2};
+    } catch {
+        Usage(issue) => return failure(json, issue.message),
+        FileError(issue) => return failure(json, issue.message),
+        ProcessError(_) => return failure(json, "cannot run the project query"),
+        ToolchainLayoutError(_) => return failure(json, "incomplete analyzer installation"),
+        JSONValueError(_) => return failure(json, "invalid project response"),
+    }
+}
+
+test "Search: an explicit kind leaves positional words available as names" {
+    try {
+        let before = options(["search", "fn", "--kind", "struct"])?;
+        let after = options(["search", "--kind", "struct", "fn"])?;
+        check(before.name == "fn" && before.kind == "struct");
+        check(before.name == after.name && before.kind == after.kind);
+        check(options(["search", "fn", "--", "struct"])?.kind == "fn");
+        check(options(["search", "--", "fn"])?.kind.is_empty());
+    } catch {
+        Usage(error) => fail(error.message),
+    }
+    try {
+        options(["inspect", "--module", "a", "--module", "b"])?;
+        fail("a second module would mask the first selection");
+    } catch {
+        Usage(error) => check(error.message == "--module may only be specified once"),
+    }
+}
+
+test "Inspect: observed operations need an explicit position" {
+    try {
+        check(options(["inspect", "main.cv", "--at", "4:3", "--operations"])?.operations);
+        options(["inspect", "main.cv", "--operations"])?;
+        fail("missing position accepted");
+    } catch {
+        Usage(error) => check(error.message == "--operations requires --at"),
+    }
+}

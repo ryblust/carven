@@ -1,0 +1,313 @@
+/* Shared code blocks, inline code, syntax colors, and authored comparisons. */
+pre {
+  margin: 0;
+  padding: 16px var(--space-5);
+  font-family: var(--mono);
+  font-weight: var(--code-weight);
+  font-size: var(--code-size);
+  line-height: var(--code-leading);
+  overflow-x: auto;
+  max-width: 100%;
+  tab-size: 4;
+}
+
+pre.shiki {
+  background: transparent !important;
+}
+
+pre code {
+  font-family: inherit;
+}
+
+.code-wrap {
+  position: relative;
+  min-width: 0;
+}
+
+.code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  min-height: 45px;
+  padding: var(--space-1) 6px var(--space-1) var(--space-4);
+  border-bottom: 1px solid var(--line-soft);
+  color: var(--quiet);
+  font-size: var(--text-xs);
+  letter-spacing: 0.04em;
+}
+
+.copy-button,
+.run-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  min-width: 44px;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  padding: 6px var(--space-3);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  transition:
+    color 0.18s,
+    border-color 0.18s,
+    background 0.18s;
+}
+
+.copy-button:hover,
+.run-button:hover {
+  color: var(--text);
+  background: var(--bg-soft);
+  border-color: var(--line-soft);
+}
+
+.code-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.run-button::before {
+  content: '';
+  width: 16px;
+  height: 16px;
+  background: currentColor;
+  mask: url('../assets/icons/play.svg') center / contain no-repeat;
+}
+
+.run-button[data-running]::before {
+  mask-image: url('../assets/icons/stop.svg');
+}
+
+.code-run-result {
+  padding: 16px var(--space-5);
+  border-top: 1px solid var(--line);
+  background: var(--bg-soft);
+}
+
+.prose .code-run-status,
+.prose .code-run-label {
+  margin: 0;
+  color: var(--quiet);
+  font-size: var(--text-xs);
+}
+
+.prose .code-run-label {
+  margin-top: 16px;
+  color: var(--prose);
+}
+
+.code-run-result pre {
+  max-height: 20rem;
+  padding: 8px 0 0;
+  white-space: pre;
+}
+
+/* Inline and fenced code in article and search content. */
+.prose code:not(pre code),
+.article-header > p code,
+.search-results code {
+  color: var(--prose);
+  background: var(--bg-soft);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  padding: 1px 5px;
+  font-family: var(--mono);
+  font-size: var(--code-size);
+  font-weight: var(--code-weight);
+  overflow-wrap: anywhere;
+}
+
+.prose :is(h1, h2, h3, h4, h5, h6) code:not(pre code) {
+  color: inherit;
+  background: none;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  font-size: 0.9em;
+  font-weight: inherit;
+  line-height: inherit;
+}
+
+.prose pre,
+.prose .code-wrap {
+  background: var(--surface) !important;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  corner-shape: var(--corner-shape);
+  margin-block: var(--space-5);
+}
+
+.prose .code-wrap {
+  overflow: hidden;
+}
+
+.prose .code-wrap pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: transparent !important;
+}
+
+/* Authored comparisons remain readable before JavaScript loads. */
+.code-comparison {
+  margin-block: var(--space-6);
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  corner-shape: var(--corner-shape);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.comparison-switch {
+  display: flex;
+  gap: var(--space-2);
+  margin-bottom: 20px;
+}
+
+.comparison-switch button {
+  min-height: 44px;
+  padding: var(--space-2) 18px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--muted);
+}
+
+.comparison-switch button:hover {
+  color: var(--text);
+}
+
+.comparison-switch button[aria-pressed='true'] {
+  color: var(--text);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.code-comparison pre {
+  height: 22.5rem;
+  overflow: auto;
+}
+
+.code-comparison [data-code-choice] > p {
+  color: var(--muted);
+  font-size: var(--text-base);
+}
+
+@media (max-width: 800px) {
+  pre {
+    padding-inline: var(--space-4);
+  }
+
+  .code-comparison {
+    padding: var(--space-3);
+  }
+}
+
+.code-head {
+  background: var(--bg-soft);
+  color: var(--prose);
+}
+
+.code-head > span {
+  font-family: var(--sans);
+  font-size: var(--text-sm);
+  letter-spacing: 0;
+}
+
+.copy-button::before {
+  content: '';
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  background: currentColor;
+  mask: url('../assets/icons/copy.svg') center / contain no-repeat;
+}
+
+.copy-button[data-copied]::before {
+  mask-image: url('../assets/icons/check.svg');
+}
+
+/* Theme colors are supplied by the build-time highlighter. */
+.shiki.has-highlighted .line {
+  display: inline-block;
+  min-width: 100%;
+}
+
+.shiki .line.highlighted {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.shiki,
+.shiki span[style],
+.code-morph-token[style] {
+  color: light-dark(var(--shiki-light), var(--shiki-dark)) !important;
+}
+
+.prose pre code {
+  counter-reset: code-line;
+}
+
+.prose pre .line::before {
+  counter-increment: code-line;
+  content: counter(code-line) / '';
+  display: inline-block;
+  width: 2ch;
+  margin-right: 2.5ch;
+  text-align: right;
+  color: var(--quiet);
+  opacity: 0.8;
+  user-select: none;
+}
+
+@media (max-width: 800px) {
+  /* Shiki emits a span per source line. Wrap within it, keeping the
+     original text and line breaks intact for copying and execution. */
+  .prose .shiki code:has(.line) {
+    white-space: normal;
+  }
+
+  .prose .shiki .line {
+    display: block;
+    min-height: 1lh;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    padding-inline-start: 3ch;
+    text-indent: -3ch;
+  }
+
+  .prose .shiki .line::before {
+    margin-right: 1ch;
+    text-indent: 0;
+  }
+
+  .prose .shiki .line:only-child {
+    padding-inline-start: 0;
+    text-indent: 0;
+  }
+
+  .prose .shiki .line:only-child::before {
+    display: none;
+  }
+
+  .prose .code-run-result pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+}
+
+@media (forced-colors: active) {
+  .shiki,
+  .shiki span[style],
+  .code-morph-token[style] {
+    color: CanvasText !important;
+  }
+}

@@ -1,0 +1,132 @@
+import .spelling using { continuation_depth, stage_break }
+import source.text using { SourceInfo, Span, position_in }
+import std::simd using { mask32, u8x32 }
+import std::simd.scan using { ByteSet, find_from, match_set, one_of }
+
+private const quoted_events = one_of("\\\"\n\r\t\0".bytes);
+
+private const octal_digits: [char; 8] = ['0', '1', '2', '3', '4', '5', '6', '7'];
+
+private const fn quoted_event(&output: String, bytes: [u8], plain: usize, event: usize) -> usize {
+    // ASCII events are UTF-8 boundaries; a SIMD block boundary need not be one.
+    output.append(str::from_utf8_unchecked(bytes.slice(plain, event)));
+    match bytes[event] {
+        0x5c => output.append("\\\\"),
+        0x22 => output.append("\\\""),
+        0x0a => output.append("\\n"),
+        0x0d => output.append("\\r"),
+        0x09 => output.append("\\t"),
+        0x00 => output.append("\\000"),
+        byte if byte < 0x20 || byte == 0x7f => {
+            output.push('\\');
+            output.push(octal_digits[(byte >> 6) as usize]);
+            output.push(octal_digits[((byte >> 3) & 7) as usize]);
+            output.push(octal_digits[(byte & 7) as usize]);
+        },
+        _ => assert(false, "quoted events require a C++ escape"),
+    }
+    return event + 1;
+}
+
+const fn write_quoted(&output: String, value: str, const events: ByteSet) {
+    output.append("\"");
+    let bytes = value.bytes;
+    var offset = 0usize;
+    var plain = 0usize;
+    while bytes.length() - offset >= 32 {
+        let matched = match_set(u8x32::load(bytes, offset), events);
+        if matched.any() {
+            var bits = matched.bits();
+            while bits != 0 {
+                let event = offset + mask32::from_bits(bits).first_or(0);
+                plain = quoted_event(&output, bytes, plain, event);
+                bits &= bits - 1;
+            }
+        }
+        offset += 32;
+    }
+    while offset < bytes.length() {
+        let event = find_from(bytes, offset, events);
+        if event == bytes.length() => break;
+        plain = quoted_event(&output, bytes, plain, event);
+        offset = plain;
+    }
+    if plain < bytes.length() {
+        output.append(str::from_utf8_unchecked(bytes.slice(plain, bytes.length())));
+    }
+    output.append("\"");
+}
+
+// Adjacent C++ literals share a single object. Split the original UTF-8,
+// before escaping, and keep paths in preprocessor directives as one token.
+const fn literal_value(&output: String, value: str, const events: ByteSet) {
+    if value.byte_length() <= 192 => return write_quoted(&output, value, events);
+    let depth = continuation_depth(output);
+    var first = 0usize;
+    while first < value.byte_length() {
+        var last = first + 96;
+        if last >= value.byte_length() {
+            last = value.byte_length();
+        }
+        else {
+            while (value.bytes[last] & 0xc0) == 0x80 {
+                last -= 1;
+            }
+        }
+        stage_break(&output, depth);
+        write_quoted(&output, str::from_utf8_unchecked(value.bytes.slice(first, last)), events);
+        first = last;
+    }
+}
+
+const fn binding_text(&output: String, value: str) => literal_value(&output, value, quoted_events);
+
+const fn quote_text(&output: String, value: str) => write_quoted(&output, value, quoted_events);
+
+const fn c_string_literal(&output: String, text: str) {
+    output.append("::carven::runtime::detail::c_string<\"");
+    for byte in text.bytes {
+        // Octal escapes preserve UTF-8 bytes independently of the execution encoding.
+        if byte < 0x20 || byte >= 0x7f || byte == 0x22 || byte == 0x5c {
+            output.push('\\');
+            output.push(octal_digits[(byte >> 6) as usize]);
+            output.push(octal_digits[((byte >> 3) & 7) as usize]);
+            output.push(octal_digits[(byte & 7) as usize]);
+        } else => output.append(str::from_utf8_unchecked([byte]));
+    }
+    output.append("\">()");
+}
+
+const fn write_text_view(&output: String, text: str, const events: ByteSet) {
+    output.append("::std::string_view(");
+    literal_value(&output, text, events);
+    if text.is_empty() {
+        output.push(')');
+    } else {
+        output.append_format(f", {text.byte_length()})");
+    }
+}
+
+const fn text_view(&output: String, text: str) =>
+    write_text_view(&output, text, quoted_events);
+
+const fn source_site(&output: String, source: SourceInfo, span: Span) -> void {
+    output.append("::carven::runtime::SourceSite");
+    site_initializer(&output, source, span);
+}
+
+const fn site_initializer(&output: String, source: SourceInfo, span: Span) {
+    let position = position_in(source, span.start as usize);
+    output.push('{');
+    quote_text(&output, source.path);
+    output.append_format(f", {position.line}, {position.column}");
+    output.append("}");
+}
+
+const fn floating_literal(&output: String, single: bool, bits: u64) {
+    if single {
+        output.append_format(f"::std::bit_cast<float>(::std::uint32_t{{{bits}U}})");
+    } else {
+        output.append_format(f"::std::bit_cast<double>(::std::uint64_t{{{bits}ULL}})");
+    }
+}

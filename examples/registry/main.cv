@@ -1,0 +1,65 @@
+import .scene using { describe_scene, list_components }
+import .wire using describe_wire;
+import std::ascii using hex_value;
+import std::utf using starts_with;
+
+private const fn hex(text: str) -> String {
+    let bytes = text.bytes;
+    if bytes.length() % 2 != 0 => return "invalid hex";
+    var data: Vector<u8> = [];
+    var i = 0usize;
+    while i < bytes.length() {
+        match (hex_value(bytes[i]), hex_value(bytes[i + 1])) {
+            (.Found(a), .Found(b)) => data.push(a * 16 + b),
+            _ => return "invalid hex",
+        }
+        i += 2;
+    }
+    return describe_wire(data);
+}
+
+const test "Scene archives retain old names only in their protocol version" {
+    check(describe_scene(r#"{"v":1,"type":"health","hp":0}"#) == "hp 0");
+    check(describe_scene(r#"{"type":"image","asset":"天空.png","v":2}"#) == "asset 天空.png");
+    check(describe_scene(r#"{"v":2,"type":"clear"}"#) == "reset");
+    check(describe_scene(r#"{"v":2,"type":"health","hp":19}"#) == "scene unknown");
+    check(describe_scene(r#"{"v":2,"type":"hp"}"#) == "scene Invalid");
+    check(describe_scene(r#"{"v":2,"type":"hp","hp":101}"#) == "scene Invalid");
+    check(describe_scene(r#"{"v":2,"type":"hp","hp":false}"#) == "scene Invalid");
+    check(describe_scene(r#"{"v":2,"type":"hp","hp":1,"h\u0070":2}"#) == "scene Duplicate");
+    check(describe_scene(r#"{"v":5,"type":"hp","hp":1}"#) == "scene Version");
+    check(describe_scene(r#"{"v":2,"type":"hp","hp":99}"#) == "hp 99");
+    check(describe_scene("{") == "scene Invalid");
+    check(
+        describe_scene(
+            r#"{"v":2,"type":"audio","clip":"Rain","looping":true}"#
+        ) == "audio Rain true"
+    );
+}
+
+const test "Wire messages distinguish a tuple payload from two separate payloads" {
+    check(hex("10") == "ping");
+    check(hex("1000") == "wire Trailing");
+    check(hex("a3ff01") == "point 255 1");
+    check(hex("290361626300") == "set abc false");
+    check(hex("2902c3a901") == "set é true");
+    check(hex("2902ffff01") == "wire Invalid");
+    check(hex("290377") == "wire Short");
+    check(hex("29026f6b") == "wire Short");
+    check(hex("29026f6b02") == "wire Invalid");
+    check(hex("00") == "wire unknown");
+    check(hex("290001") == "set  true");
+    check(hex("290378797a01") == "set xyz true");
+    check(hex("xx") == "invalid hex");
+}
+
+private fn main(args) {
+    if args.is_empty() => list_components();
+    for arg in args {
+        if starts_with(arg, "{") {
+            println(describe_scene(arg));
+        } else {
+            println(hex(arg));
+        }
+    }
+}

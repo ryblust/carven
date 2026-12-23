@@ -1,0 +1,123 @@
+import frontend.parsing.tree using { ExprID, SourceStage }
+import semantic.name.lookup using NameLookup;
+import semantic.program.model using { CheckedBinding, CheckedOptionalValue, ValueID }
+import semantic.type.forms using TypeRef;
+
+enum LocalParameter {
+    None,
+    Read(usize),
+    Write(usize),
+    Take(usize),
+}
+
+struct ConstantSource {
+    // Valid only in the body that published this lexical binding.
+    checked: CheckedOptionalValue,
+    expression: ExprID,
+    whole_type: TypeRef,
+    projection: Vector<usize>,
+}
+
+// The checked source supplies the projection, never the expansion path.
+enum ElementSource {
+    Frozen,
+    Position(usize),
+}
+
+enum LocalSource {
+    None,
+    // A selected arm or expanded iteration supplies a frozen input.
+    StaticSelection,
+    ExpandedElement(ElementSource, usize),
+    ExpandedInteger(u64),
+    ExpandedCharacter(char),
+    Initializer(ValueID),
+    Constant(ConstantSource),
+    Projection(ParameterProjection),
+}
+
+struct ParameterProjection {
+    name: String,
+    fields: Vector<usize>,
+}
+
+struct Local {
+    value_type: TypeRef,
+    stage: SourceStage,
+    mutable: bool,
+    id: usize,
+    parameter: LocalParameter,
+    source: LocalSource,
+}
+
+// Only these bindings can acquire a value when this lexical region is selected.
+const fn awaits_value(local: Local, binding: CheckedBinding<TypeRef>) -> bool =>
+    local.stage == .Static
+    && match (binding.storage, binding.origin) {
+        (.Runtime, .Selection(.Read)) => match local.source {
+            .StaticSelection | .ExpandedElement(.Position(_), _) => true,
+            _ => false,
+        },
+        (.Runtime, .Parameter(_)) => true,
+        (.Runtime, .Constant) => match local.source {
+            .ExpandedElement(.Position(_), _) => true,
+            _ => false,
+        },
+        _ => false,
+    };
+
+struct PendingLocal {
+    name: String,
+    before: usize,
+    depth: usize,
+}
+
+struct EnclosingScope {
+    pending: [PendingLocal],
+    bindings: [CheckedBinding<TypeRef>],
+    locals: [Local],
+}
+
+struct OwnedScope {
+    bindings: Vector<CheckedBinding<TypeRef>>,
+    locals: Vector<Local>,
+}
+
+const fn scope_view(scope: OwnedScope) -> EnclosingScope => {
+    bindings: scope.bindings,
+    locals: scope.locals,
+    pending: [],
+};
+
+const fn local_spelling(scope: EnclosingScope, index: usize) -> str =>
+    match scope.locals[index].source {
+        .Projection(projection) => projection.name,
+        _ => scope.bindings[scope.locals[index].id].name,
+    };
+
+const fn enclosing_index(scope: EnclosingScope, name: str) -> usize {
+    var search = NameLookup::new(name, scope.locals.length());
+    while search.next() {
+        let index = search.index();
+        if search.matches(local_spelling(scope, index)) => return index;
+    }
+    return scope.locals.length();
+}
+
+// Bindings retain their source identities; only the inner table's local IDs
+// shift when the two lexical metadata tables acquire one owner.
+const fn combined_scope(outer: EnclosingScope, current: EnclosingScope) -> OwnedScope {
+    var bindings = Vector<CheckedBinding<TypeRef>>::from_slice(outer.bindings);
+    let offset = bindings.length();
+    bindings.append(current.bindings);
+    var locals = Vector<Local>::from_slice(outer.locals);
+    for source in current.locals {
+        var local = source;
+        local.id += offset;
+        locals.push(local);
+    }
+    return {
+        bindings: &&bindings,
+        locals: &&locals,
+    };
+}

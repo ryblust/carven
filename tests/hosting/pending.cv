@@ -1,0 +1,45 @@
+import std::async using when_all;
+import std::time using { TimeRangeError, Timeout, timeout }
+
+private import(cpp) async fn request_value(key: i32) -> i32;
+
+struct RejectedRequest {
+    code: i32,
+}
+
+struct ProvidedValue {
+    code: i32,
+    accepted: bool,
+}
+
+private import(cpp) fn checked_value(accepted: bool) -> i32 throw RejectedRequest;
+private import(cpp) fn record_value(code: i32) -> ProvidedValue;
+
+fn record_code(code: i32) -> i32 {
+    let supplied = record_value(code);
+    return if supplied.accepted { supplied.code } else { -1 };
+}
+
+fn checked(accepted: bool) -> i32 throw RejectedRequest => checked_value(accepted)?;
+
+fn recover() -> i32 {
+    try {
+        return checked_value(false)?;
+    } catch {
+        RejectedRequest(error) => return error.code as i32,
+    }
+}
+
+async fn pair() -> i32 {
+    let (left, right) = await when_all(request_value(1), request_value(2));
+    return left * 10 + right;
+}
+
+async fn timed() -> i32 =>
+    try {
+        await timeout(request_value(3), 2ms)?;
+        -1
+    } catch {
+        Timeout(_) => 7,
+        TimeRangeError(_) => -1,
+    };

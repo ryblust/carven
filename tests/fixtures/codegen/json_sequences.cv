@@ -1,0 +1,55 @@
+import std::json using { JSONValueError, encode }
+
+private struct Sequences {
+    rows: Vector<[i32; 2]>,
+    selected: [i32],
+}
+
+private enum Choice {
+    Ready
+}
+
+private const fn nested(first: i32) -> String throw JSONValueError {
+    let values = [0, first, 9, 0];
+    return encode(Sequences {
+        rows: [[first, 2], [3, 4]],
+        selected: values.slice(1, 3)
+    })?.to_json()?;
+}
+
+private const fn rejects_elements(zero: f64) -> bool {
+    let choices: Vector<[Choice; 1]> = [[Choice::Ready]];
+    let rejected_choice = try {
+        encode(choices)?;
+        false
+    } catch {
+        JSONValueError(error) => error == .WrongKind,
+    };
+    let numbers: Vector<[f64; 2]> = [[1, 2], [3, 1 / zero]];
+    let rejected_number = try {
+        encode(numbers.slice(0, numbers.length()))?;
+        false
+    } catch {
+        JSONValueError(error) => error == .NumberConversion,
+    };
+    return rejected_choice && rejected_number;
+}
+
+private const frozen = nested(7)?;
+private const frozen_errors = rejects_elements(0);
+
+fn write_sequences(empty: bool) throw JSONValueError {
+    let array: [i32; 0] = [];
+    let vector: Vector<i32> = [];
+    let choices: [Choice; 0] = [];
+    let first = if empty { 5 } else { 6 };
+    println(frozen);
+    println(nested(first)?);
+    println(
+        encode(array)?.to_json()?,
+        encode(vector.slice(0, 0))?.to_json()?,
+        encode(vector)?.to_json()?,
+        encode(choices)?.to_json()?
+    );
+    println(frozen_errors, rejects_elements(if empty { 0 } else { -0.0 }));
+}

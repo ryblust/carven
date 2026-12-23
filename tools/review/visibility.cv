@@ -1,0 +1,114 @@
+import std::analysis using {
+    AnalysisError,
+    Diagnostics,
+    EditConflict,
+    FileEdit,
+    Function,
+    Inspection,
+    Position,
+    Project,
+    preview_edits,
+    review_plan
+}
+import std::build using BuildProfile;
+import std::fs using { FileError, canonical, join, read_text }
+
+private struct ReviewError {
+    message: String,
+}
+
+private const work = 16000000usize;
+
+private const fn local(item: Function, path: str, result: Inspection) -> bool {
+    if result.native_callers_excluded || result.definitions.length() != 1 => return false;
+    let found = result.definitions[0];
+    if found.path != path
+        || found.span.start != item.selection.start
+        || found.span.end != item.selection.end =>
+        return false;
+    for use in result.references {
+        if use.path != path => return false;
+    }
+    return true;
+}
+
+private const fn clean(result: Diagnostics) -> bool =>
+    result.coverage == .Complete && result.issues.is_empty() && result.unavailable.is_empty();
+
+// Review one source file, never edit it. A same-file caller can still be
+// outside the class. Recheck each candidate separately in every affected root.
+private async fn main(args) throw AnalysisError + FileError + ReviewError {
+    if args.length() < 2 => throw ReviewError { "expected PROJECT FILE [RESERVED_NAME]..." };
+    let path = canonical(join(args[0], args[1]))?;
+    let text = read_text(path)?;
+    let reserved = args.slice(2, args.length());
+    var project = Project::open(args[0])?;
+    var prior: Vector<usize> = [];
+    var verified: Vector<String> = [];
+    for profile in [BuildProfile::Debug, BuildProfile::Release] {
+        let scan = await project.scan_profile(profile, work)?;
+        match scan.profile {
+            .Found(actual) if actual == profile => {},
+            _ => throw AnalysisError::Unavailable,
+        }
+        let plan = review_plan(scan, [], [path])?;
+        if plan.entries.is_empty() => throw AnalysisError::Incomplete(.Partial);
+        let roots = plan.entries;
+        let original = await project.validate_entries(scan.revision, &&roots, [], work)?;
+        if !clean(original) => throw AnalysisError::Unavailable;
+        for index in plan.affected {
+            let source = addressof(scan.modules[index]);
+            if source->path != path => continue;
+            var positions: Vector<Position> = [];
+            var candidates: Vector<usize> = [];
+            for i in 0..source->functions.length() {
+                let item = addressof(source->functions[i]);
+                if item->visibility != "bare"
+                    || item->cpp_import
+                    || item->cpp_export
+                    || item->name == "main"
+                    || reserved.contains(item->name) =>
+                    continue;
+                if profile == .Release && !prior.contains(item->selection.start) => continue;
+                positions.push({ path, item->selection.start, true });
+                candidates.push(i);
+            }
+            let results = await project.inspect(scan.revision, &&positions, work)?;
+            for i in 0..results.length() {
+                let item = addressof(source->functions[candidates[i]]);
+                if results[i].coverage != .Complete || !results[i].source_complete {
+                    println(profile, item->name, "incomplete reference coverage");
+                    continue;
+                }
+                if !local(*item, path, results[i]) => continue;
+                let at = item->signature.start;
+                let edit = FileEdit { { path, text }, [{ { at, at }, "", "private " }] };
+                let trial = try {
+                    preview_edits(scan, [edit])?
+                } catch {
+                    EditConflict(_) => throw ReviewError {
+                        "candidate no longer matches its declaration"
+                    },
+                    _ => rethrow,
+                };
+                let entries = plan.entries;
+                let checked = await project.validate_entries(
+                    scan.revision,
+                    &&entries,
+                    &&trial,
+                    work
+                )?;
+                if !clean(checked) => continue;
+                if profile == .Debug => prior.push(item->selection.start);
+                else => verified.push(f"{path}@{item->selection.start}  {item->name}");
+            }
+        }
+    }
+    await project.close()?;
+    if read_text(path)? != text => throw AnalysisError::Stale;
+    println("Private candidates in Debug and Release source roots");
+    for row in verified {
+        println(row);
+    }
+    println("Check native, host and test consumers separately. No files changed.");
+}

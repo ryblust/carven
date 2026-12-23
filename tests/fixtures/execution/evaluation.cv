@@ -1,0 +1,464 @@
+import std::simd using { mask32, u8x32 }
+
+struct PointerPoint {
+    first: i32,
+    second: i32,
+}
+
+struct PointerHandle {
+    target: ptr<&i32>,
+}
+
+private const empty_pointer: ptr<i32> = nullptr;
+
+private const fn read_pointer(value: ptr<i32>) -> i32 {
+    if value == nullptr => return -1;
+    return *value;
+}
+
+private const fn first_pointer(values: [i32; 2]) -> ptr<i32> => addressof(values[0]);
+
+private const fn trailing_values(values: [i32], &trace: i32) -> [i32] {
+    trace = trace * 10 + 1;
+    return values.slice(1, values.length());
+}
+
+private const fn projected_index(&trace: i32) -> usize {
+    trace = trace * 10 + 2;
+    return 0;
+}
+
+private const fn positive_pointer(value: ptr<i32>) -> bool => value != nullptr && *value > 0;
+
+private const fn pointer_snapshot(value: i32, ignored: i32) -> i32 => value;
+
+private const fn discard_target(&&value: i32) -> i32 => 0;
+
+private const fn write_pointer_field(handle: PointerHandle) {
+    if handle.target != nullptr {
+        *handle.target += 1;
+    }
+}
+
+private const fn write_pointer_index(handles: [ptr<&i32>; 2]) {
+    if handles[0] != nullptr {
+        *handles[0] += 1;
+    }
+}
+
+private const fn retarget_pointer(&slot: ptr<&i32>, target: ptr<&i32>) -> i32 {
+    slot = target;
+    return 5;
+}
+
+private const fn pointer_is_empty(const value: ptr<i32>) -> bool => value == nullptr;
+
+private const fn pointer_examples() {
+    println(empty_pointer == nullptr, read_pointer(empty_pointer));
+    var point = PointerPoint {
+        first: 3,
+        second: 4
+    };
+    let pointer = addressof(&point);
+    pointer->first += 2;
+    let readonly: ptr<PointerPoint> = pointer;
+    println(readonly->first, pointer->second);
+    point = PointerPoint {
+        first: 8,
+        second: 9
+    };
+    println(pointer->first);
+
+    var first = 1;
+    var second = 20;
+    var slot = addressof(&first);
+    *slot += retarget_pointer(&slot, addressof(&second));
+    if slot != nullptr {
+        println(first, second, *slot);
+    }
+
+    let erased = pointer as ptr<void>;
+    let field = addressof(point.first) as ptr<void>;
+    let restored = erased as ptr<PointerPoint>;
+    if restored != nullptr {
+        println(erased == field, restored->second);
+    }
+
+    let outer = addressof(slot);
+    let selected = *outer;
+    if selected != nullptr {
+        *selected += 2;
+    }
+    println(second);
+    write_pointer_field({ target: addressof(&second) });
+    let handles: [ptr<&i32>; 2] = [addressof(&second), nullptr];
+    write_pointer_index(handles);
+    println(second);
+    var values = [10, 11];
+    let element = addressof(&values[0]);
+    *element += 1;
+    println(values[0], values[1]);
+    println(pointer_is_empty(nullptr));
+    var trace = 0;
+    let projected = addressof(trailing_values(values, &trace)[projected_index(&trace)]);
+    println(
+        positive_pointer(first_pointer([4, 5])) && projected == addressof(values[1]) && trace == 12,
+        read_pointer(first_pointer([4, 5]))
+    );
+    var copied = 5;
+    let captured = addressof(&copied);
+    println(pointer_snapshot(*captured, discard_target(&&copied)));
+}
+
+enum FrozenForm {
+    Flag,
+    Value(str)
+}
+
+struct FrozenEntry {
+    name: str,
+    form: FrozenForm,
+    values: [i32]
+}
+
+struct FrozenEmpty {
+    values: [i32]
+}
+
+private const frozen_numbers: Vector<i32> = [7, 11, 13];
+private const frozen_empty = FrozenEmpty {};
+
+private const frozen_entries: [FrozenEntry] = [
+    {
+        name: "é\0我",
+        form: .Value("output.cpp"),
+        values: frozen_numbers.slice(0, 2)
+    },
+    {
+        name: "last",
+        form: .Flag,
+        values: frozen_numbers.slice(1, 3)
+    },
+];
+
+private const fn frozen_first() -> i32 {
+    const offset = 2;
+    return frozen_entries[0].values[0] + offset;
+}
+
+private const fn prepare_static() {
+    println("prepared");
+}
+
+struct Pair {
+    first: i32,
+    second: i32,
+}
+
+enum Choice {
+    Empty,
+    Value(i32),
+}
+
+struct TextPair {
+    text: String,
+    position: i32,
+}
+
+struct Fault {
+    code: i32,
+}
+
+private const fn step(&n: i32, stop: i32) -> i32 throw Fault {
+    n += 1;
+    if n == stop => throw Fault { code: n };
+    return n;
+}
+
+private const fn ordered_text(stop: i32) {
+    var n = 0;
+    try {
+        let text = f"{step(&n, stop)?}/{step(&n, stop)?}";
+        let pair = TextPair {
+            position: step(&n, stop)?,
+            text: f"{text}/{n}"
+        };
+        println(pair.text, pair.position, step(&n, stop)?);
+    } catch {
+        Fault(error) => println("stop", error.code, n),
+    }
+}
+
+fn ready() throw Fault {}
+
+fn fail(code: i32) -> i32 throw Fault {
+    throw Fault { code: code };
+}
+
+const fn twice(value: i32) -> i32 => value * 2;
+
+private const fn shifted(value: i32, const amount: i32) -> i32 {
+    const offset = amount;
+    return value + offset;
+}
+
+private const shifted_answer: i32 = shifted(40, 2);
+
+private const fn update(&first: i32, const amount: i32, &second: i32) {
+    first += amount;
+    second += first;
+}
+
+private const fn select_index(&selections: i32) -> usize {
+    selections += 1;
+    return 0;
+}
+
+private const fn append_alias(&first: String, &second: String) {
+    first.append("x");
+    second.append("y");
+}
+
+private const fn assign_then_fail(value: str, &slot: str) throw Fault {
+    slot = value;
+    throw Fault { code: 13 };
+}
+
+private const written_answer: i32 = if true {
+    var value = 1;
+    update(&value, 1, &value);
+    value
+} else {
+    0
+};
+
+class Counter {
+    value: i32,
+
+    const fn new(value: i32) -> Counter => { value: value };
+    const fn read(self) -> i32 => self.value;
+    const fn plus(self, amount: i32) -> i32 => self.value + amount;
+
+    const fn add(&self, amount: i32) {
+        self.value += amount;
+    }
+}
+
+private const saved_counter: Counter = Counter::new(7);
+private const counter_answer: i32 = saved_counter.read();
+
+private fn observed_counter(&trace: i32) -> Counter {
+    trace = trace * 10 + 1;
+    return Counter::new(5);
+}
+
+private fn observed_amount(&trace: i32) -> i32 {
+    trace = trace * 10 + 2;
+    return 3;
+}
+
+class Buffer {
+    source: String,
+    output: String,
+
+    const fn new(source: str) -> Buffer => {
+        source: source,
+        output: String {}
+    };
+
+    const fn read(self) -> str => self.output.as_str();
+
+    const fn copy_source(&self) {
+        self.emit(self.source.as_str());
+    }
+
+    private const fn emit(&self, text: str) {
+        self.output.append(text);
+    }
+}
+
+private const fn transfer_text(&&value: String) -> String => value;
+
+private const fn release_view(&&_: str) {}
+
+class OwnedOutput {
+    text: String,
+
+    const fn new(text: str) -> OwnedOutput => { text: text as String };
+    const fn finish(&&self) -> String => (&&self).text;
+}
+
+private fn main() {
+    const _ = prepare_static();
+    var scalar = 3;
+    let pair = Pair {
+        first: scalar,
+        second: if true {
+            scalar = 7;
+            2
+        } else {
+            0
+        },
+    };
+    let zero = Pair { ... };
+    var values: Vector<i32> = [1, 2, 3];
+    values.push(4);
+    var total = pair.first + pair.second + zero.first;
+    for value in values.slice(1, 3) {
+        total += value;
+    }
+    let choice = Choice::Value(twice(total));
+    println(
+        match choice {
+            .Empty => 0,
+            .Value(value) => value,
+        }
+    );
+
+    var message = String::from_str("value");
+    message.push(':');
+    message.append(" ready");
+    println(message, 'λ' as u32);
+    println(
+        message
+        == if true {
+            message.append("!");
+            "value: ready!"
+        } else {
+            ""
+        }
+    );
+    println(
+        message,
+        if true {
+            message.append("?");
+            0
+        } else {
+            1
+        }
+    );
+    let captured = TextPair {
+        text: message,
+        position: if true {
+            message.append("#");
+            0
+        } else {
+            1
+        },
+    };
+    println(captured.text, message);
+    let lanes = u8x32::load_partial(message.bytes, 0, 0);
+    let active = mask32::prefix(message.byte_length());
+    println(((lanes == 0x65u8) & active).count());
+
+    let caught = try {
+        (try {
+            ready()?;
+            fail(31)
+        } catch {
+            Fault(error) => error.code + 100,
+        })?
+    } catch {
+        Fault(error) => error.code,
+    };
+    println(caught);
+    ordered_text(0);
+    ordered_text(2);
+    ordered_text(4);
+
+    var positions: [i32; 2] = [1, 100];
+    var position = 0usize;
+    var selections = 0;
+    positions[
+        if true {
+        selections += 1;
+        position
+    } else {
+        1usize
+    }
+    ] += if true {
+        positions[0] = 10;
+        position = 1usize;
+        2
+    } else {
+        0
+    };
+    println(positions[0], positions[1], position, selections);
+    println(frozen_first());
+    println(frozen_entries[0].name);
+    println(frozen_entries[0].name.byte_length());
+    println(frozen_entries[1].values[0]);
+    match frozen_entries[0].form {
+        .Flag => println(0),
+        .Value(path) => println(path),
+    }
+    println(frozen_empty.values.slice(0, 0).length());
+    var copied = frozen_numbers;
+    copied[0] = 99;
+    println(frozen_entries[0].values[0], copied[0]);
+    println(shifted_answer);
+    println(shifted(39, 1 + 1));
+    println(shifted(40, 3));
+
+    println(written_answer);
+
+    var written_pair = Pair {
+        first: 10,
+        second: 0
+    };
+    update(&written_pair.first, 2, &written_pair.first);
+    println(written_pair.first);
+
+    selections = 0;
+    update(&values[select_index(&selections)], 3, &values[0]);
+    println(values[0], selections);
+
+    var owned = TextPair {
+        text: String::from_str("a"),
+        position: 0
+    };
+    append_alias(&owned.text, &owned.text);
+    println(owned.text);
+
+    var written: str = "";
+    try {
+        assign_then_fail(message.as_str(), &written)?;
+    } catch {
+        Fault(_) => {},
+    }
+    println(written);
+
+    var counter = Counter::new(10);
+    let independent = counter;
+    counter.add(2);
+    println(counter.read(), independent.read());
+
+    var trace = 0;
+    println(observed_counter(&trace).plus(observed_amount(&trace)), trace);
+    println(counter_answer);
+    println(counter);
+
+    var buffer = Buffer::new("ok");
+    buffer.copy_source();
+    println(buffer.read());
+
+    var transferred = String::from_str("before");
+    let retained = transfer_text(&&transferred);
+    transferred = String::from_str("after");
+    println(retained, transferred);
+    var rounds = 0;
+    while rounds < 3 {
+        transferred = transfer_text(&&transferred);
+        rounds += 1;
+    }
+    println(transferred, rounds);
+
+    let output = OwnedOutput::new("published");
+    println(output.finish());
+    var backing = String::from_str("released");
+    let view = backing.as_str();
+    release_view(&&view);
+    backing.append(" view");
+    println(backing);
+    pointer_examples();
+}

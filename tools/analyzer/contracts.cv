@@ -1,0 +1,256 @@
+import .index using { Catalog, Membership, register_module }
+import .symbols using { category, summarize, visibility }
+import compilation.reuse using digest;
+import project.load using locate_source;
+import project.model using { LoadError, ModuleError }
+import project.prepare using parse_module_recovering;
+import source.text using { Span, source_info, span_text }
+import std::collections using HashMap;
+import std::json using { JSONValue, JSONValueError, encode }
+import std::utf using starts_with;
+
+private struct Failure {
+    spelling: String,
+    span: Span,
+}
+
+private struct Contract {
+    name: String,
+    kind: String,
+    visibility: String,
+    container: String,
+    selection: Span,
+    signature: Span,
+    explicit: bool,
+    constant: bool,
+    cpp_import: bool,
+    cpp_export: bool,
+    failures: Vector<Failure>,
+}
+
+private struct Consumer {
+    path: String,
+    span: Span,
+}
+
+private struct Module {
+    module: String,
+    path: String,
+    digest: String,
+    imports: Vector<String>,
+    consumers: [Consumer],
+    targets: [String],
+    entry_targets: [String],
+    functions: Vector<Contract>,
+}
+
+// A single directory snapshot supplies both the declaration sites and source dependencies.
+// Spellings are syntax occurrences, not resolved type identities or inferred failures.
+const fn workspace_contracts(
+    &result: JSONValue,
+    catalog: Catalog,
+    owners: [Membership],
+    sdk: str,
+    work: usize
+) throw JSONValueError {
+    var remaining = work;
+    let count = catalog.files.length();
+    var names = HashMap<String, usize>::new();
+    var consumers = Vector<Vector<Consumer>>::with_capacity(count);
+    var issues = catalog.incomplete;
+    for file in catalog.files {
+        let units = 1 + file.imports.length() + file.items.length();
+        if units > remaining {
+            result.set("state", JSONValue::string("limited"))?;
+            return;
+        }
+        remaining -= units;
+        // A limited request must not build a partial reverse index or encode
+        // preceding modules only to discard them at the last failure list.
+        for item in file.items {
+            match item.failures {
+                .Found(spans) => {
+                    if spans.length() > remaining {
+                        result.set("state", JSONValue::string("limited"))?;
+                        return;
+                    }
+                    remaining -= spans.length();
+                },
+                .Missing => {},
+            }
+        }
+        let name = file.info.module;
+        if name.is_empty() || !register_module(&names, &&name, consumers.length(), count) =>
+            issues.push(f"unavailable or ambiguous module: {file.info.path}");
+        consumers.push([]);
+        if file.issues != 0 => issues.push(f"recovered declarations from {file.info.path}");
+    }
+    // Preserve each occurrence, including repeated imports. Ambiguous names
+    // provide no evidence for attributing the site to either candidate.
+    for file in catalog.files {
+        for site in file.imports {
+            let to = names.find(site.module);
+            if to == nullptr {
+                // The SDK is outside the project inventory. Verify the selected
+                // source without importing the whole SDK into the reverse graph.
+                if !sdk.is_empty() && starts_with(site.module, "crafts.carven.") {
+                    try {
+                        let _ = locate_source(
+                            {
+                                root: file.root,
+                                sdk: sdk,
+                                ...
+                            },
+                            site.module
+                        )?;
+                        continue;
+                    } catch {
+                        LoadError(_) | ModuleError(_) => {},
+                    }
+                }
+                issues.push(f"{file.info.path}: missing source for {site.module}");
+            }
+            else if *to == count =>
+                issues.push(f"{file.info.path}: ambiguous source for {site.module}");
+            else => consumers[*to].push({ file.info.path, site.span });
+        }
+    }
+    var modules = JSONValue::array();
+    for i in 0..count {
+        let file = addressof(catalog.files[i]);
+        var row = Module {
+            module: file->info.module,
+            path: file->info.path,
+            digest: digest(file->bytes),
+            consumers: consumers[i],
+            entry_targets: if owners.is_empty() { [] } else { owners[i].entry_targets },
+            targets: if owners.is_empty() { [] } else { owners[i].targets },
+            ...
+        };
+        for site in file->imports {
+            row.imports.push(site.module);
+        }
+        for item in file->items {
+            if item.kind != .Function && item.kind != .Method => continue;
+            var entry = Contract {
+                name: item.name,
+                kind: category(item.kind),
+                visibility: visibility(item),
+                container: item.container,
+                selection: item.selection,
+                signature: item.signature,
+                constant: item.flags.constant,
+                cpp_import: item.flags.cpp_import,
+                cpp_export: item.flags.cpp_export,
+                ...
+            };
+            match item.failures {
+                .Missing => {},
+                .Found(spans) => {
+                    entry.explicit = true;
+                    for span in spans {
+                        entry.failures.push({ span_text(file->bytes, span), span });
+                    }
+                },
+            }
+            row.functions.push(&&entry);
+        }
+        modules.push(encode(row)?)?;
+    }
+    result.set("state", JSONValue::string(if issues.is_empty() { "complete" } else { "partial" }))?;
+    result.set("issues", encode(issues)?)?;
+    result.set("modules", &&modules)?;
+}
+
+test "Analyzer: a workspace snapshot preserves explicit type sites and missing input" {
+    let source = r"""
+        fn infer() {}
+        fn empty() throw () {}
+        fn parse() throw A + B<i32> {}
+        export class Api { fn run(self) {} private fn hide(self) {} }
+        class Local { fn run(self) {} }
+        private class Hidden { fn run(self) {} }
+    """;
+    let parsed = parse_module_recovering(
+        "sample",
+        {
+            path: "sample.cv",
+            bytes: Vector<u8>::from_slice(source.bytes)
+        }
+    );
+    require(parsed.issues.is_empty());
+    var catalog = Catalog {};
+    catalog.files.push({
+        info: source_info("sample.cv", source.bytes, "sample"),
+        bytes: Vector<u8>::from_slice(source.bytes),
+        items: summarize(parsed.module.syntax),
+        ...
+    });
+    try {
+        var reply = JSONValue::object();
+        workspace_contracts(&reply, catalog, [], "", 100)?;
+        check(reply.get_str("state")? == "complete");
+        let items = reply.elements_at("modules")?[0].elements_at("functions")?;
+        require(items.length() == 7);
+        let expected = ["bare", "bare", "bare", "export", "private", "bare", "private"];
+        for i in 0..items.length() {
+            check(items[i].get_str("visibility")? == expected[i]);
+            check(items[i].get_str("kind")? == if i < 3 { "fn" } else { "method" });
+        }
+        check(!items[0].get_bool("explicit")?);
+        check(items[1].get_bool("explicit")? && items[1].elements_at("failures")?.is_empty());
+        let types = items[2].elements_at("failures")?;
+        require(types.length() == 2);
+        check(types[1].get_str("spelling")? == "B<i32>");
+        let total = 1 + catalog.files[0].items.length() + types.length();
+        for work in [total - 1, total] {
+            var response = JSONValue::object();
+            workspace_contracts(&response, catalog, [], "", work)?;
+            check(response.has("modules")? == (work == total));
+            check(response.get_str("state")? == if work == total { "complete" } else { "limited" });
+        }
+        catalog.files[0].imports.push({ "missing", {} });
+        var partial = JSONValue::object();
+        workspace_contracts(&partial, catalog, [], "", 100)?;
+        check(partial.get_str("state")? == "partial");
+    } catch {
+        JSONValueError(_) => fail("unexpected workspace contract response"),
+    }
+}
+
+test "Analyzer: direct consumers keep distinct sites and withdraw ambiguous edges" {
+    var catalog = Catalog {};
+    catalog.files.push({
+        info: source_info("src/model.cv", [], "model"),
+        ...
+    });
+    catalog.files.push({
+        info: source_info("main.cv", [], "main"),
+        imports: [{ "model", { 7, 12 } }, { "model", { 27, 32 } }],
+        ...
+    });
+    try {
+        for conflict in [false, true, false] {
+            if conflict => catalog.files.push({
+                info: source_info("model.cv", [], "model"),
+                ...
+            });
+            var reply = JSONValue::object();
+            workspace_contracts(&reply, catalog, [], "", 5)?;
+            let modules = reply.elements_at("modules")?;
+            let sites = modules[0].elements_at("consumers")?;
+            if conflict {
+                check(reply.get_str("state")? == "partial");
+                check(sites.is_empty() && modules[2].elements_at("consumers")?.is_empty());
+                catalog.files.pop();
+            } else {
+                check(reply.get_str("state")? == "complete");
+                require(sites.length() == 2);
+                check(sites[0].get_str("path")? == "main.cv");
+                check(sites[1].get("span")?.get_u64("start")? == 27);
+            }
+        }
+    } catch {
+        JSONValueError(_) => fail("unexpected direct consumers"),
+    }
+}

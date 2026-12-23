@@ -1,0 +1,52 @@
+import .kernel using { record_fields, record_text_bytes, validate_document }
+import runner.arguments using { ArgumentError, report, sample_count, unknown_case }
+import std::fs using { FileError, read_bytes }
+import std::time using { TimePoint, TimeRangeError }
+
+private fn main(args) throw ArgumentError + FileError + TimeRangeError {
+    if args.length() == 2 && args[0] == "verify" {
+        let input = read_bytes(args[1])?;
+        println(validate_document(input));
+        return;
+    }
+    let iterations = sample_count(args)?;
+    let name = args[0].as_str();
+    let expected: u64 = match name {
+        "events_32_valid" => 1,
+        "events_32_trailing" => 0,
+        "events_32_dom" => 192,
+        "events_32_tree" => 6401,
+        _ => throw unknown_case(name),
+    };
+    var bytes = read_bytes("json/events_32.json")?;
+    if name == "events_32_dom" {
+        assert(record_fields(bytes) == expected, "JSON record fields did not survive parsing");
+        var fields = 0u64;
+        let started = TimePoint::now();
+        for _ in 0..iterations {
+            fields += record_fields(bytes);
+        }
+        return report(started, iterations, fields)?;
+    }
+    if name == "events_32_tree" {
+        assert(record_text_bytes(bytes) == expected, "JSON tree text did not survive parsing");
+        var text = 0u64;
+        let started = TimePoint::now();
+        for _ in 0..iterations {
+            text += record_text_bytes(bytes);
+        }
+        return report(started, iterations, text)?;
+    }
+    if expected == 0 => bytes.push(35);
+    assert(validate_document(bytes) == expected, "JSON document check failed");
+    assert(validate_document("[1e9999,\"é\"]".bytes) == 1, "JSON numeric syntax check failed");
+    assert(validate_document("[01]".bytes) == 0, "JSON accepted malformed numeric syntax");
+    assert(validate_document([34u8, 255u8, 34u8]) == 0, "JSON accepted invalid UTF-8");
+
+    var checksum = 0u64;
+    let started = TimePoint::now();
+    for _ in 0..iterations {
+        checksum += validate_document(bytes);
+    }
+    report(started, iterations, checksum)?;
+}

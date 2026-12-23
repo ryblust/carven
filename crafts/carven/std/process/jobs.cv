@@ -1,0 +1,36 @@
+import std::core using NumberParseError;
+import std::process using { ProcessError, available_parallelism, environment }
+import std::utf using starts_with;
+
+private const budget_variable = "CARVEN_BUILD_JOBS";
+
+private const fn job_count(text: str) -> usize =>
+    try {
+        usize::parse(text)?
+    } catch {
+        NumberParseError(_) => 0usize
+    };
+
+// Zero selects hardware parallelism. A positive `CARVEN_BUILD_JOBS` caps the result.
+export const fn job_limit(requested: usize) -> usize throw ProcessError {
+    let inherited = environment(budget_variable)?;
+    let limit = if requested == 0 { available_parallelism() } else { requested };
+    if inherited.is_empty() => return limit;
+    let cap = job_count(inherited);
+    return if cap > 0 && cap < limit { cap } else { limit };
+}
+
+const fn job_environment(slots: usize) -> String => f"{budget_variable}={slots}";
+
+export const fn is_jobs_option(value: str) -> bool => value == "--jobs" || starts_with(value, "-j");
+
+// Start at `-jN`, `-j` or `--jobs`. A separate count advances the index by one. Missing or
+// invalid counts yield zero.
+export const fn read_job_count(arguments: [String], &index: usize) -> usize {
+    let option = arguments[index].as_str();
+    if option == "-j" || option == "--jobs" {
+        index += 1;
+        return if index < arguments.length() { job_count(arguments[index]) } else { 0usize };
+    }
+    return job_count(str::from_utf8_unchecked(option.bytes.slice(2, option.byte_length())));
+}

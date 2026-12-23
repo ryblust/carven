@@ -1,0 +1,47 @@
+import std::meta using active_case;
+import <cstddef>;
+import <type_traits>;
+
+#[cpp] ---
+namespace numeric_fixture {
+template<typename T>
+auto width(T) noexcept -> std::size_t {
+    return sizeof(std::underlying_type_t<T>);
+}
+
+template<typename T>
+auto signed_underlying(T) noexcept -> bool {
+    return std::is_signed_v<std::underlying_type_t<T>>;
+}
+}
+---
+
+enum Default {
+    Zero,
+    One
+}
+enum Byte: u8 {
+    Zero,
+    One,
+    Two
+}
+enum Word: u16 {
+    Zero,
+    One
+}
+
+const saved: Byte = .Two;
+
+private fn main() {
+    let word: Word = .One;
+    println(
+        ::numeric_fixture::width(Default::One) as usize,
+        ::numeric_fixture::width(saved) as usize,
+        ::numeric_fixture::width(word) as usize
+    );
+    println(
+        ::numeric_fixture::signed_underlying(Default::One) as bool,
+        ::numeric_fixture::signed_underlying(saved) as bool
+    );
+    println(saved as u64, word as u16, active_case(saved).index);
+}

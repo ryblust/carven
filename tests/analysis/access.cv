@@ -1,0 +1,1339 @@
+import compilation.report using CompilationFailure;
+import evaluation.native.model using limited_input;
+import source.text using { CompileError, span_text }
+import tests.support.analysis using {
+    check_test_source,
+    check_tests,
+    source_diagnostic,
+    rejection,
+    expect_rejection,
+    expect_rejection_at,
+    expect_rejection_on,
+    expect_type_mismatch,
+    expect_source_error
+}
+import std::utf using contains;
+
+test "Access: interpolation checks hole expressions and live text backing" {
+    // An empty hole has an insertion point at the closing brace.
+    let empty = r#"fn main() { println(f"{}"); }"#;
+    try {
+        check_tests(empty.bytes)?;
+        fail("an empty interpolation requires an expression");
+    } catch {
+        CompileError(error) => {
+            check(contains(error.message, "expected a value expression"));
+            let offset = error.span.start as usize;
+            require(offset < empty.byte_length());
+            check(error.span.start == error.span.end && empty.bytes[offset] == 0x7d);
+        },
+    }
+    for (source, reason) in [
+        (r#"fn main() { println(f"{missing}"); }"#, "unknown value name"),
+        (r#"fn main() { var value = 1; println(f"{&value}"); }"#, "Read access"),
+        (r#"fn main() { var value = 1; println(f"{&&value}"); }"#, "Read access"),
+        (r#"fn main() { println(f"{1:{"wide"}}"); }"#, "requires an integer"),
+        (r#"fn main() { println(f"{1:{2:03}}"); }"#, "own format specification"),
+        (
+            r#"fn main() { var text: String = ""; text.append_format(); }"#,
+            "one interpolation argument"
+        ),
+        (
+            r#"fn main() { var text: String = ""; text.append_format("value"); }"#,
+            "direct interpolation"
+        ),
+        (r#"fn main() { let text: String = ""; text.append_format(f"value"); }"#, "writable local"),
+        (
+            r#"fn main() { var text: String = ""; text.append_format(f"{text}"); }"#,
+            "contents are borrowed"
+        ),
+        (
+            r#"fn main() { var text: String = ""; text.append_format(f"{text.as_str()}"); }"#,
+            "contents are borrowed"
+        ),
+        (r#"fn main() { match "value" { f"value" => {}, _ => {}, } }"#, "pattern"),
+        (r#"fn main() { let held = f"temporary".as_str(); println(held); }"#, "live backing"),
+        (
+            r#"fn main() { println(if true { String::from_str("temporary").as_str() } else { "literal" }); }"#,
+            "branch-temporary backing"
+        ),
+        (
+            r#"fn main() { println(match true { _ => String::from_str("arrow temporary backing").as_str(), }); }"#,
+            "branch-temporary backing"
+        ),
+        (r#"fn invalid() -> str => f"temporary".as_str(); fn main() {}"#, "returned view"),
+        (
+            r#"struct ViewFailure { text: str } fn invalid() throw ViewFailure { throw ViewFailure { text: f"temporary".as_str() }; } fn main() {}"#,
+            "failure payload"
+        ),
+    ] {
+        expect_source_error(source, reason);
+    }
+    expect_source_error(
+        r"""
+        fn main() {
+            var text: String = "before";
+            let formatted = f"{text.as_str()} {if true {
+                text.append(" after");
+                1
+            } else { 0 }}";
+        }
+        """,
+        "contents are borrowed"
+    );
+}
+
+private const fn operand_views_checked() -> bool {
+    expect_rejection_on(
+        r"""
+        enum E { View(str, i32) }
+        fn main() {
+            var text = String::from_str("before");
+            let kept = E::View(text.as_str(), match true {
+                _ => { text.append(" after"); 1 },
+            });
+        }
+        """,
+        .BorrowConflict,
+        "text.append(\" after\")"
+    );
+    expect_rejection_on(
+        r"""
+        fn main() {
+            var text = String::from_str("before");
+            let kept: (str, i32) = (text.as_str(), match true {
+                _ => { text.append(" after"); 1 },
+            });
+        }
+        """,
+        .BorrowConflict,
+        "text.append(\" after\")"
+    );
+    expect_rejection_on(
+        r"""
+        struct R { text: str, count: i32 }
+        fn main() {
+            var text = String::from_str("before");
+            let kept = R { text: text.as_str(), count: match true {
+                _ => { text.append(" after"); 1 },
+            } };
+        }
+        """,
+        .BorrowConflict,
+        "text.append(\" after\")"
+    );
+    expect_rejection_on(
+        r"""
+        fn consume(text: str, count: i32) {}
+        fn main() {
+            var text = String::from_str("before");
+            consume(text.as_str(), match true {
+                _ => { text.append(" after"); 1 },
+            });
+        }
+        """,
+        .BorrowConflict,
+        "text.append(\" after\")"
+    );
+    expect_rejection_on(
+        r"""
+        fn length(text: String, tag: i32) -> usize => text.byte_length();
+        fn main() {
+            var values: Vector<String> = ["before"];
+            length(values[0], match true {
+                _ => { values.push("after"); 0 },
+            });
+        }
+        """,
+        .StorageInvalidation,
+        "values.push(\"after\")"
+    );
+    expect_rejection_on(
+        r"""
+        fn main() {
+            var values: Vector<i32> = [1];
+            values[0] = match true { _ => { values.push(2); 3 }, };
+        }
+        """,
+        .StorageInvalidation,
+        "values.push(2)"
+    );
+    expect_rejection_on(
+        r"""
+        fn main() {
+            var text: String = "before";
+            let same = text.as_str() == match true {
+                _ => { text.append(" after"); "before" },
+            };
+        }
+        """,
+        .BorrowConflict,
+        "text.append(\" after\")"
+    );
+    expect_rejection_on(
+        r"""
+        fn main() {
+            var outer: Vector<Vector<i32>> = [[1]];
+            let value = outer[0][match true {
+                _ => { outer.push([2]); 0usize },
+            }];
+        }
+        """,
+        .StorageInvalidation,
+        "outer.push([2])"
+    );
+    expect_rejection_on(
+        r"""
+        fn main() {
+            var outer: Vector<Vector<i32>> = [[1]];
+            outer[0].push(match true { _ => { outer.push([2]); 3 }, });
+        }
+        """,
+        .StorageInvalidation,
+        "outer.push([2])"
+    );
+
+    try {
+        check_tests(
+            r"""
+            enum E { View(str, i32) }
+            struct R { text: str, count: i32 }
+            fn consume(text: str, count: i32) {}
+            fn combine(first: i32, second: i32) -> i32 => first * 10 + second;
+            fn length(text: String, tag: i32) -> usize => text.byte_length();
+            fn view_with_tag(owner: String, tag: i32) -> str => owner.as_str();
+            fn tuple_view(pair: (str, i32), tag: i32) -> str => pair.0;
+            fn record_view(record: R) -> str => record.text;
+            fn through_tuple(owner: String) -> str => tuple_view((owner.as_str(), 1), 7);
+            fn through_record(owner: String) -> str {
+                let descriptor = R { text: owner.as_str(), count: 1 };
+                return record_view(descriptor);
+            }
+            fn main() {
+                var text: String = "kept";
+                var other: String = "other";
+                let pair: (str, i32) = (text.as_str(), match true {
+                    _ => { other.append(" changed"); 1 },
+                });
+                let record = R { text: pair.0, count: 2 };
+                let selected = E::View(record.text, match true {
+                    _ => { other.append(" again"); 3 },
+                });
+                consume(record.text, match true {
+                    _ => { other.append(" once more"); 4 },
+                });
+                var scalar = 1;
+                let snapshots: (i32, i32) = (scalar, match true {
+                    _ => { scalar = 2; scalar },
+                });
+                let combined = combine(scalar, match true {
+                    _ => { scalar = 3; 4 },
+                });
+                println(view_with_tag(text, 7), through_tuple(text), through_record(text));
+                var released: String = "temporary view";
+                consume(released.as_str(), 0);
+                released.append(" released");
+                length(released, match true {
+                    _ => { released.append(" remains the same holder"); 0 },
+                });
+                let equal = released == match true {
+                    _ => { released.append(" after the owning snapshot"); "other" },
+                };
+            }
+            """.bytes
+        )?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+    return true;
+}
+
+test "Access: operand collection preserves views without protecting unrelated or completed operands" {
+    check(operand_views_checked());
+}
+
+test "Access: sequence loops preserve scope and borrowed backing" {
+    expect_type_mismatch("fn main() { let values = 1i8..", "2u8", "; }");
+    expect_type_mismatch("fn main() { let value: char = ", "65u32 as char", "; }");
+    expect_type_mismatch("fn main() { var value = String {}; value.push(", "65u32", "); }");
+    expect_rejection_on(
+        "fn main() { var values: Vector<i32> = [1]; for value in values { values.push(value); } }",
+        .StorageInvalidation,
+        "values.push(value)"
+    );
+    expect_rejection_on(
+        r"""
+        fn main() {
+            let first: String = "first";
+            var second: String = "second";
+            var selected = first.as_str();
+            for _ in 0..2 {
+                second.append(" changed");
+                selected = second.as_str();
+                println(selected);
+            }
+        }
+        """,
+        .BorrowConflict,
+        "second.append(\" changed\")"
+    );
+    expect_rejection_on(
+        r"""
+        fn main() {
+            let first: String = "first";
+            var second: String = "second";
+            var selected = first.as_str();
+            var turn = 0;
+            while turn < 2 {
+                turn += 1;
+                if turn == 1 { selected = second.as_str(); continue; }
+                second.append(" changed");
+                println(selected);
+            }
+        }
+        """,
+        .BorrowConflict,
+        "second.append(\" changed\")"
+    );
+    expect_rejection_on(
+        r"""
+        fn main() {
+            let first: String = "first";
+            var second: String = "second";
+            var selected = first.as_str();
+            while true { selected = second.as_str(); break; }
+            second.append(" changed enough to require replacement backing");
+            println(selected);
+        }
+        """,
+        .BorrowConflict,
+        "second.append(\" changed enough to require replacement backing\")"
+    );
+    expect_rejection_on(
+        "fn main() { let values: Vector<i32> = [1]; for value in values { value = 2; } }",
+        .WriteRequired,
+        "value = 2;"
+    );
+    expect_rejection_on(
+        "fn escaped() -> str { let values: Vector<String> = [\"local\"]; for text in values { return text.as_str(); } return \"\"; } fn main() {}",
+        .EscapingView,
+        "return text.as_str();"
+    );
+    for source in [
+        "fn main() { for value in 0..2 {} println(value); }",
+        "fn main() { for value in 1 {} }",
+        "fn main() { let values: Range<bool> = true..false; }",
+        "fn main() { let value: char = 'a'; println(value + value); }",
+    ] {
+        expect_rejection(source);
+    }
+}
+
+test "Access: Write calls retain input alias and backing lifetime constraints" {
+    try {
+        check_tests(
+            r"""
+        struct Row { source: Vector<i32>, output: i32, revision: usize }
+        struct State { rows: Vector<Row>, next_revision: usize }
+        struct Node { value: i32, children: Vector<Node> }
+        fn install(&state: State, index: usize, values: [i32]) {
+            state.rows[index].output = values[0];
+            state.rows[index].revision = state.next_revision;
+            state.next_revision += 1;
+        }
+        fn descend(&node: Node, depth: usize) -> void {
+            if depth == 0 { node.value += 1; }
+            else { descend(&node.children[0], depth - 1); }
+        }
+        fn extend(&output: Vector<Node>, values: Vector<Node>) {
+            for _ in values { output.push({}); }
+            let view = values.slice();
+            output.push({});
+            println(view.length());
+        }
+        fn main() {
+            var state = State { rows: [{ source: [7], ... }], ... };
+            install(&state, 0, state.rows[0].source);
+            var node = Node { children: [{}], ... };
+            descend(&node, 1);
+            var extended: Vector<Node> = [];
+            extend(&extended, node.children);
+            println(state.rows[0].source[0], state.rows[0].output,
+                state.rows[0].revision, state.next_revision, node.children[0].value);
+        }
+        """.bytes
+        )?;
+    } catch {
+        CompileError(_) => fail(
+            "indexed siblings and recursive Write summaries must remain distinct"
+        ),
+    }
+
+    expect_rejection_on(
+        r"""
+        fn inner(first: String, &second: String) {
+            let view = first.as_str();
+            second.append(" changed");
+            println(view);
+        }
+        fn relay(depth: usize, first: String, &second: String) -> void {
+            if depth == 0 { inner(first, &second); }
+            else { relay(depth - 1, first, &second); }
+        }
+        fn main() {
+            var text = String::from_str("original");
+            relay(2, text, &text);
+        }
+        """,
+        .BorrowConflict,
+        "relay(2, text, &text)"
+    );
+    expect_rejection_on(
+        r"""
+        fn change(&value: i32, view: [i32]) { value += 1; println(view[0]); }
+        fn main() {
+            var values: Vector<i32> = [1];
+            change(&values[0], values.slice());
+        }
+        """,
+        .BorrowConflict,
+        "change(&values[0], values.slice())"
+    );
+    expect_rejection_on(
+        r"""
+        fn change(&values: Vector<i32>, &element: i32) { values.push(9); element += 1; }
+        fn main() {
+            var values: Vector<i32> = [1];
+            change(&values, &values[0]);
+        }
+        """,
+        .StorageInvalidation,
+        "change(&values, &values[0])"
+    );
+    expect_rejection_on(
+        r"""
+        struct Node { value: i32, children: Vector<Node> }
+        fn extend(&output: Vector<Node>, values: Vector<Node>) {
+            for _ in values { output.push({}); }
+            let view = values.slice();
+            output.push({});
+            println(view.length());
+        }
+        fn main() {
+            var tree = Node { children: [{ children: [{}], ... }], ... };
+            extend(&tree.children[0].children, tree.children);
+        }
+        """,
+        .BorrowConflict,
+        "extend(&tree.children[0].children, tree.children)"
+    );
+    expect_rejection_on(
+        r"""
+        struct Row { source: Vector<i32>, output: i32 }
+        struct State { rows: Vector<Row> }
+        fn change(&state: State, index: usize, values: [i32]) {
+            state.rows[index].source[0] = values[0] + 1;
+        }
+        fn main() {
+            var state = State { rows: [{ source: [7], ... }] };
+            change(&state, 0, state.rows[0].source);
+        }
+        """,
+        .BorrowConflict,
+        "change(&state, 0, state.rows[0].source)"
+    );
+    expect_rejection_on(
+        r"""
+        struct Row { source: Vector<i32>, output: i32 }
+        struct State { rows: Vector<Row> }
+        fn clear(&state: State, values: [Row]) {
+            state.rows.clear();
+            println(values.length());
+        }
+        fn main() {
+            var state = State { rows: [{ source: [7], ... }] };
+            clear(&state, state.rows);
+        }
+        """,
+        .BorrowConflict,
+        "clear(&state, state.rows)"
+    );
+    for source in [
+        r"""
+        fn main() {
+            var view: [i32] = [];
+            if true {
+                let values: [i32; 1] = [7];
+                view = values;
+            }
+            println(view[0]);
+        }
+        """,
+        r"""
+        fn main() {
+            var view: [i32] = [];
+            view = [7, 8];
+            println(view[0]);
+        }
+        """,
+        r"""
+        fn escape(&slot: str) {
+            let owner = String::from_str("local");
+            slot = owner.as_str();
+        }
+        fn main() {}
+        """,
+        r"""
+        fn edit(&text: String) { text.append("!"); }
+        fn main() {
+            let owner: String = "original";
+            var view = owner.as_str();
+            edit(&view);
+        }
+        """,
+        r"""
+        fn route(&first: str, &alias: str, value: str, &result: str) {
+            first = value;
+            result = alias;
+        }
+        fn main() {
+            var result: str = "";
+            if true {
+                let owner = String::from_str("local");
+                var inner: str = "";
+                route(&inner, &inner, owner.as_str(), &result);
+            }
+            println(result);
+        }
+        """,
+    ] {
+        expect_rejection(source);
+    }
+    expect_rejection("fn change(&value: i32) {} fn main() { var value = 1; change(value); }");
+}
+
+test "Access: continue carries a new loan into the step and break bypasses it" {
+    for (jump, allowed) in [("continue", false), ("break", true)] {
+        let source = f"""
+            fn route(flag: bool) {{
+                var text = String::from_str("item");
+                var view = "";
+                for var i = 0; i < 2; ++i, text.append("!") {{
+                    if flag {{ view = text.as_str(); {jump}; }}
+                    view = "";
+                }}
+                println(view);
+            }}
+            fn main() {{}}
+            """;
+        try {
+            check_tests(source.bytes)?;
+            check(allowed);
+        } catch {
+            CompileError(error) => {
+                if allowed || !contains(error.message, "cannot modify storage") =>
+                    fail(error.message);
+            },
+        }
+    }
+}
+
+test "Access: consuming an owner in a pointer branch prevents a later read" {
+    expect_rejection_at(
+        "struct Pair { first: ptr<i32>, second: ptr<i32> } fn identity(value: ptr<i32>) -> ptr<i32> => value; fn main() { var value = 1; var pair = Pair {}; pair.first = identity(addressof(value)); if pair.first == nullptr {} else { let taken = &&value; println(value); } }",
+        .UseAfterTake,
+        253,
+        258
+    );
+}
+
+test "Access: Take checks source ownership live selections and all continuing paths" {
+    expect_rejection_at(
+        "fn main() { let value = 1; let moved = &&value; println(value); }",
+        .UseAfterTake,
+        56,
+        61
+    );
+    expect_rejection_at(
+        r"""
+        fn discard(&&value: String) -> bool => false;
+        fn route(tag: i32) {
+            let text = String::from_str("item");
+            match tag {
+                1 | 2 if discard(&&text) => {},
+                _ => println(text),
+            }
+        }
+        fn main() {}
+        """,
+        .UseAfterTake,
+        185,
+        189
+    );
+    expect_rejection_at(
+        r"""
+        fn drop(&&value: String) {}
+        fn incomplete(flag: bool) {
+            let value = String::from_str("one path");
+            if flag { drop(&&value); }
+            println(value);
+        }
+        fn main() {}
+        """,
+        .UseAfterTake,
+        145,
+        150
+    );
+    expect_rejection_at(
+        r"""
+        fn drop(&&value: String) {}
+        fn repeat(flag: bool) {
+            let value = String::from_str("backedge");
+            while flag { drop(&&value); }
+        }
+        fn main() {}
+        """,
+        .UseAfterTake,
+        122,
+        127
+    );
+    expect_rejection_at(
+        r"""
+        struct Fault {}
+        fn failing(&&value: String) -> String throw Fault { throw Fault {}; }
+        fn main() {
+            var value = String::from_str("not restored");
+            try { value = failing(&&value)?; } catch {
+                Fault(_) => println(value),
+            }
+        }
+        """,
+        .UseAfterTake,
+        223,
+        228
+    );
+    expect_rejection_at(
+        "fn read(value: i32) { let moved = &&value; } fn main() {}",
+        .OwnerRequired,
+        36,
+        41
+    );
+    expect_rejection_at(
+        "fn write(&value: i32) { let moved = &&value; } fn main() {}",
+        .OwnerRequired,
+        38,
+        43
+    );
+    expect_rejection_at(
+        "fn main() { const value = 1; let moved = &&value; }",
+        .OwnerRequired,
+        43,
+        48
+    );
+    expect_rejection_on(
+        "struct Pair { value: i32 } fn main() { let pair = Pair { value: 1 }; let moved = &&pair.value; }",
+        .OwnerRequired,
+        "pair.value"
+    );
+    expect_rejection_at(
+        "fn main() { let values = [1, 2]; for value in values { let moved = &&value; } }",
+        .OwnerRequired,
+        69,
+        74
+    );
+    expect_rejection_at(
+        "fn main() { match 1 { value => { let moved = &&value; }, } }",
+        .OwnerRequired,
+        47,
+        52
+    );
+    expect_rejection_at(
+        "fn choose(first: i32, &&second: i32) {} fn main() { let value = 1; choose(value, &&value); }",
+        .BorrowConflict,
+        83,
+        88
+    );
+    expect_rejection_at(
+        r"""
+        fn main() {
+            let owner = String::from_str("held");
+            let view = owner.as_str();
+            let moved = &&owner;
+        }
+        """,
+        .BorrowConflict,
+        103,
+        108
+    );
+    expect_rejection_on(
+        r"""
+        fn escaped(&&owner: String) -> str => owner.as_str();
+        fn main() {}
+        """,
+        .EscapingView,
+        "=> owner.as_str();"
+    );
+    expect_rejection_at(
+        r"""
+        fn consume(view: str, &&owner: String) {}
+        fn main() {
+            let owner = String::from_str("held");
+            consume(owner.as_str(), &&owner);
+        }
+        """,
+        .BorrowConflict,
+        126,
+        131
+    );
+    for source in ["fn main() { var value = 1; value = &&value; }",] {
+        expect_rejection(source);
+    }
+}
+
+test "Access: Write pattern permissions and selected storage survive their complete scope" {
+    expect_rejection_at(
+        "fn noop(&value: i32) -> bool => true; fn main() { var value = 1; match value { &selected if noop(&selected) => {}, _ => {}, } }",
+        .BorrowConflict,
+        98,
+        106
+    );
+    expect_rejection_on(
+        "enum Values { Items(Vector<i32>), Empty } fn main() { var value: Values = .Items([1]); match value { .Items(&items) => { value = .Empty; }, _ => {}, } }",
+        .StorageInvalidation,
+        "value = .Empty;"
+    );
+    expect_rejection_on(
+        "struct Window { view: str } fn main() { var backing = String::from_str(\"loan\"); var window = Window {}; match window { { view: &selected } => { selected = backing.as_str(); }, } backing.append(\"!\"); }",
+        .BorrowConflict,
+        "backing.append(\"!\")"
+    );
+    expect_rejection_on(
+        "fn main() { let value = 1; match value { &selected => {}, } }",
+        .WriteRequired,
+        "&selected"
+    );
+    expect_rejection_on(
+        "fn read(value: (i32, i32)) { match value { (&first, _) => {}, } } fn main() {}",
+        .WriteRequired,
+        "&first"
+    );
+    expect_rejection_on("fn main() { match 1 { &selected => {}, } }", .WriteRequired, "&selected");
+    expect_rejection_on(
+        "fn main() { let value = 1; match &&value { &selected => {}, } }",
+        .WriteRequired,
+        "&selected"
+    );
+    expect_rejection_on(
+        "struct Problem { code: i32 } fn main() { try { throw Problem { code: 1 }; } catch { Problem({ code: &selected }) => {}, } }",
+        .WriteRequired,
+        "&selected"
+    );
+    expect_rejection_at(
+        "fn main() { var value = 1; match value { &selected => { let owned = &&selected; }, } }",
+        .OwnerRequired,
+        70,
+        78
+    );
+    expect_rejection_at(
+        "enum Values { Items(Vector<i32>), Empty } fn take(&&value: Values) {} fn main() { var value: Values = .Items([1]); match value { .Items(&items) => { take(&&value); }, _ => {}, } }",
+        .BorrowConflict,
+        156,
+        161
+    );
+    expect_rejection_on(
+        "fn leak() -> str { let owner = String::from_str(\"owned\"); var slot = \"\"; match slot { &selected => { slot = owner.as_str(); return selected; }, } } fn main() { println(leak()); }",
+        .EscapingView,
+        "return selected;"
+    );
+    expect_rejection_on(
+        "fn set(value: str, &slot: str) { slot = value; } fn leak() -> str { let owner = String::from_str(\"owned\"); var slot = \"\"; match slot { &selected => { set(owner.as_str(), &selected); return selected; }, } } fn main() { println(leak()); }",
+        .EscapingView,
+        "return selected;"
+    );
+    for invalid in [
+        "fn main() { var value = (0, 1); match value { (&selected, 0) | (0, selected) => {}, _ => {}, } }",
+    ] {
+        expect_rejection(invalid);
+    }
+}
+
+test "Access: a pointer field requires a non-null proof after a call" {
+    let setup = r"""
+        struct Pair { first: ptr<i32>, second: ptr<i32> }
+        fn identity(value: ptr<i32>) -> ptr<i32> => value;
+        fn main() {
+            var value = 1;
+            var pair = Pair {};
+            pair.first = identity(addressof(value));
+        """;
+    let guarded = f"{setup}if pair.first == nullptr {{}} else {{ println(*pair.first); }} }}";
+    try {
+        check_tests(guarded.bytes)?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+    let unguarded = f"{setup}println(*pair.first); }}";
+    let error = rejection(unguarded);
+    check(span_text(unguarded.bytes, error.span) == "*pair.first");
+}
+
+test "Access: pointer target permissions and local non-null proofs are checked independently" {
+    try {
+        for source in [
+            "struct Node { value: i32, link: ptr<i32> } fn main() { var value = Node {}; value.link = addressof(value.value); }",
+            "fn use(pointer: ptr<i32>) { assert(pointer != nullptr); println(*pointer); } fn main() {}",
+            "fn use(pointer: ptr<i32>) { assert(pointer != nullptr, \"required pointer\"); println(*pointer); } fn main() {}",
+            r#"fn use(pointer: ptr<i32>) { assert(pointer == nullptr, f"{*pointer}"); } fn main() {}"#,
+            "fn use(pointer: ptr<i32>) { require(pointer != nullptr); println(*pointer); } fn main() {}",
+        ] {
+            check_tests(source.bytes)?;
+        }
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+    expect_type_mismatch(
+        "fn main() { let value = 1; let pointer: ptr<&i32> = ",
+        "addressof(value)",
+        "; }"
+    );
+    expect_rejection_on(
+        "fn read(value: ptr<i32>) -> i32 => *value; fn main() {}",
+        .NonNullRequired,
+        "*value"
+    );
+    expect_rejection_on(
+        "fn main() { let value = 1; let pointer = addressof(value); *pointer = 2; }",
+        .WriteRequired,
+        "*pointer = 2;"
+    );
+    expect_rejection_on(
+        "fn main() { let pointer = addressof(1); }",
+        .AddressRequired,
+        "addressof(1)"
+    );
+    expect_rejection_on(
+        "fn main() { const value = 1; let pointer = addressof(value); }",
+        .AddressRequired,
+        "addressof(value)"
+    );
+    expect_rejection_on(
+        "const value = 1; fn main() { let pointer = addressof(value); }",
+        .AddressRequired,
+        "addressof(value)"
+    );
+    expect_rejection_on(
+        "const test { const value = 1; let pointer = addressof(value); } fn main() {}",
+        .AddressRequired,
+        "addressof(value)"
+    );
+    expect_rejection_on(
+        "fn unused(const value: i32) { let pointer = addressof(value); } fn main() {}",
+        .AddressRequired,
+        "addressof(value)"
+    );
+    expect_rejection_on(
+        "fn main() { var value = 1; let pointer = addressof(&value); let taken = &&*pointer; }",
+        .OwnerRequired,
+        "*pointer"
+    );
+    expect_rejection_on(
+        "fn clear(&pointer: ptr<i32>) { pointer = nullptr; } fn use(&pointer: ptr<i32>) { if pointer != nullptr { clear(&pointer); println(*pointer); } } fn main() {}",
+        .NonNullRequired,
+        "*pointer"
+    );
+    expect_rejection_on(
+        "fn clear(&pointer: ptr<i32>) -> bool { pointer = nullptr; return true; } fn use(&pointer: ptr<i32>) { if pointer != nullptr && clear(&pointer) { println(*pointer); } } fn main() {}",
+        .NonNullRequired,
+        "*pointer"
+    );
+    expect_rejection_on(
+        "fn use(pointer: ptr<i32>) { check(pointer != nullptr); println(*pointer); } fn main() {}",
+        .NonNullRequired,
+        "*pointer"
+    );
+    expect_rejection_on(
+        "fn clear(&pointer: ptr<i32>) -> bool { pointer = nullptr; return true; } fn use(&pointer: ptr<i32>) { assert(pointer != nullptr && clear(&pointer)); println(*pointer); } fn main() {}",
+        .NonNullRequired,
+        "*pointer"
+    );
+    expect_rejection_on(
+        "fn assert(value: bool) {} fn use(pointer: ptr<i32>) { assert(pointer != nullptr); println(*pointer); } fn main() {}",
+        .NonNullRequired,
+        "*pointer"
+    );
+    expect_rejection_at(
+        "fn clear(pointer: ptr<&ptr<i32>>) { if pointer != nullptr { *pointer = nullptr; } } fn use(&pointer: ptr<i32>) { if pointer != nullptr { clear(addressof(&pointer)); println(*pointer); } } fn main() {}",
+        .NonNullRequired,
+        173,
+        181
+    );
+    for invalid in [
+        "fn main() { let value = 1; let pointer = addressof(&value); }",
+        "fn main() { let pointer: ptr<void> = nullptr; if pointer != nullptr { let value = *pointer; } }",
+        "fn main() { var value = 1; let pointer = if true { addressof(value) } else { addressof(&value) }; }",
+        "fn consume(&&pointer: ptr<i32>) {} fn main() { var value = 1; let pointer = addressof(&value); consume(&&pointer); }",
+        "fn main() { let value: ptr<&&i32> = nullptr; }",
+    ] {
+        expect_rejection(invalid);
+    }
+}
+
+test "Access: callers of mutually recursive functions preserve alias contracts" {
+    let declarations = r"""
+        fn inspect(first: String, &second: String) {
+            let view = first.as_str();
+            second.append(" changed");
+            println(view);
+        }
+        fn left(depth: usize, first: String, &second: String) -> void {
+            if depth == 0 { inspect(first, &second); }
+            else { right(depth - 1, first, &second); }
+        }
+        fn right(depth: usize, first: String, &second: String) -> void {
+            if depth == 0 { inspect(first, &second); }
+            else { left(depth - 1, first, &second); }
+        }
+        fn route(first: String, &second: String) { left(2, first, &second); }
+        fn main() {
+            var first = String::from_str("first");
+            var second = String::from_str("second");
+        """;
+    var accepted = String::from_str(declarations);
+    accepted.append("route(first, &second); }");
+    try {
+        check_tests(accepted.bytes)?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+    var rejected = String::from_str(declarations);
+    rejected.append("route(first, &first); }");
+    expect_rejection_on(rejected.as_str(), .BorrowConflict, "route(first, &first)");
+}
+
+test "Access: recursive Take transfers a view but cannot lend its own storage" {
+    let source = r"""
+        struct Row { text: str }
+        fn first(d: usize, &&row: Row) -> str => second(d, &&row);
+        fn second(d: usize, &&row: Row) -> str {
+            if d == 0 => return row.text;
+            return first(d - 1, &&row);
+        }
+        fn main() {
+            var owner = String::from_str("text");
+            var other = String::from_str("other");
+            let row = Row { text: owner.as_str() };
+            let view = first(1, &&row);
+        """;
+    var accepted = String::from_str(source);
+    accepted.append("other.append(view); }");
+    try {
+        check_tests(accepted.bytes)?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+    var rejected = String::from_str(source);
+    rejected.append("owner.append(view); }");
+    expect_rejection_on(rejected.as_str(), .BorrowConflict, "owner.append(view)");
+    expect_rejection_on(
+        r"""
+        fn leak(d: usize, &&owner: String) -> str {
+            if d == 0 => return owner.as_str();
+            return leak(d - 1, &&owner);
+        }
+        fn main() { println(leak(1, String::from_str("text"))); }
+        """,
+        .EscapingView,
+        "return owner.as_str();"
+    );
+}
+
+test "Access: lambda parameter conflicts and payload capture aliases are rejected" {
+    for (source, message) in [
+        (
+            r"""
+            fn main() {
+                let value = 1;
+                let callback = [value](value: i32) => value;
+                callback(2);
+            }
+            """,
+            "duplicate lambda parameter"
+        ),
+        (
+            r"""
+            enum Box { Value(i32) }
+
+            fn main() {
+                var box: Box = .Value(1);
+                match box {
+                    .Value(&value) => {
+                        let update = [&value]() { value += 1; };
+                        update();
+                    },
+                }
+            }
+            """,
+            "a selection alias cannot be captured with Write access"
+        ),
+    ] {
+        try {
+            check_tests(source.bytes)?;
+            fail("invalid capture was accepted");
+        } catch {
+            CompileError(error) => check(error.message == message),
+        }
+    }
+}
+
+test "Access: a write capture conflicts with its backing but not a separate owner" {
+    for (owner, allowed) in [("row.text", false), ("other", true)] {
+        let source = f"""
+            struct Row {{ text: String }}
+            fn make(&row: Row) => [&row](view: str) {{
+                row.text.append("!");
+                println(view);
+            }};
+            fn main() {{
+                var row = Row {{ text: String::from_str("a") }};
+                let other = String::from_str("b");
+                let edit = make(&row);
+                edit({owner}.as_str());
+            }}
+            """;
+        try {
+            check_tests(source.bytes)?;
+            check(allowed);
+        } catch {
+            CompileError(error) => {
+                if allowed || !contains(error.message, "cannot modify storage") =>
+                    fail(error.message);
+            },
+        }
+    }
+}
+
+test "Access: clearing a Write capture mutates its backing at invocation" {
+    try {
+        check_tests(
+            r"""
+            fn main() {
+                var text: String = "hello";
+                var items: Vector<i32> = [1];
+                let reset = [&text, &items]() {
+                    text.clear();
+                    items.clear();
+                };
+                reset();
+                assert(text.is_empty() && items.is_empty());
+            }
+            """.bytes
+        )?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+    expect_rejection_on(
+        r"""
+        fn main() {
+            var text: String = "hello";
+            let reset = [&text]() { text.clear(); };
+            let saved = text.as_str();
+            reset();
+            println(saved);
+        }
+        """,
+        .BorrowConflict,
+        "reset()"
+    );
+}
+
+test "Access: Write captures retain their referent across returns and invocation" {
+    try {
+        check_tests(
+            r"""
+            fn capture(&target: i32) => [&target](effect: fn() -> i32) {
+                let before = target;
+                let delta = effect();
+                target += delta;
+                return (before, target);
+            };
+
+            test "Selected closure sees its replacement before the next capture use" {
+                var first = 1;
+                var second = 9;
+                var selected = capture(&first);
+                let replacement = capture(&second);
+                let change = [&selected, replacement]() {
+                    selected = replacement;
+                    return 2;
+                };
+                check(selected(change) == (1, 11));
+                check(first == 1);
+                check(second == 11);
+
+                let callbacks = [selected, selected];
+                let copied = [callbacks]() => callbacks[0]([]() => 3);
+                check(copied() == (11, 14));
+                check(second == 14);
+            }
+            """.bytes
+        )?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+
+    for (source, message) in [
+        (
+            r"""
+            fn escaped() {
+                var target = 1;
+                return [&target]() { target += 1; };
+            }
+            """,
+            "a returned view cannot outlive its backing"
+        ),
+        (
+            r"""
+            fn moved() {
+                var values: Vector<i32> = [1, 2];
+                let append = [&values](item: i32) {
+                    values.push(item);
+                };
+                append(3);
+                return values;
+            }
+            """,
+            "Take conflicts with a live borrowed view"
+        ),
+    ] {
+        try {
+            check_tests(source.bytes)?;
+            fail("invalid capture lifetime was accepted");
+        } catch {
+            CompileError(error) => check(error.message == message),
+        }
+    }
+}
+
+test "Access: adapting and invoking a view retain the backing actually borrowed" {
+    expect_rejection_at(
+        r"""
+            import std::async using Operation;
+            async fn update(&value: i32) { value += 1; }
+            fn factory(&value: i32) -> Operation<void> => update(&value);
+            fn invalid() {
+                let schedule: fn(&i32) -> Operation<void> = factory;
+                var value = 1;
+                let pending = schedule(&value);
+                let moved = &&value;
+            }
+            """,
+        .StorageInvalidation,
+        287,
+        292
+    );
+    expect_rejection_on(
+        r"""
+            fn measure(text: str) => [text]() => text.byte_length();
+            fn run(callback: fn() -> usize, &text: String) {
+                text.clear();
+                println(callback());
+            }
+            fn invalid() {
+                var text = String {};
+                run(measure(text.as_str()), &text);
+            }
+            """,
+        .BorrowConflict,
+        "run(measure(text.as_str()), &text)"
+    );
+    expect_rejection_at(
+        r"""
+            fn read(callback: fn() -> str) -> str => callback();
+            fn own(text: String) => [text]() -> str => text;
+            fn invalid() {
+                let owner = own(String {});
+                var result: str = "";
+                if true {
+                    let view: fn() -> str = owner;
+                    result = read(view);
+                }
+                let moved = &&owner;
+                println(result);
+            }
+            """,
+        .BorrowConflict,
+        281,
+        286
+    );
+    for source in [
+        r"""
+            fn invalid() {
+                let offset = 7;
+                let owner = [offset]() => offset;
+                let pointer = addressof(owner);
+                if pointer == nullptr => return;
+                let view: fn() -> i32 = *pointer;
+            }
+            """,
+    ] {
+        expect_rejection(source);
+    }
+
+    try {
+        check_tests(
+            r"""
+            fn answer() -> i32 => 42;
+            fn empty() -> usize {
+                let value = 1;
+                let owner = [value]() => value;
+                let owners = [owner; 0];
+                let pointer = addressof(owners);
+                if pointer == nullptr => return 0;
+                let views: [fn() -> i32; 0] = *pointer;
+                return views.length();
+            }
+            fn copy_view() -> i32 {
+                let selected: fn() -> i32 = answer;
+                let pointer = addressof(selected);
+                if pointer == nullptr => return 0;
+                let copy: fn() -> i32 = *pointer;
+                return copy();
+            }
+            """.bytes
+        )?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Access: pipelines use the same access markers and loan checks as calls" {
+    for (body, diagnostic) in [
+        ("owned |> retain();", "taking an existing place requires explicit &&"),
+        ("owned |> retain;", "expected a named call after"),
+        ("owned |> write();", "writing an existing place requires explicit &"),
+        ("write(box.value);", "mutation requires a writable local place"),
+        ("write(make());", "mutation requires a writable local place"),
+        ("let fixed = make(); (&fixed) |> write();", "mutation requires a writable local place"),
+        ("(&&box.value) |> retain();", "Take requires a complete source owner"),
+        (
+            "let view = owned.as_str(); (&&owned) |> retain(); println(view);",
+            "Take conflicts with a live borrowed view"
+        ),
+        ("(&&owned) |> retain(); println(owned);", "binding is unavailable after Take"),
+        (
+            "try { (&&owned) |> later(fail_now()?); } catch { Fault(_) => println(owned), }",
+            "binding is unavailable after Take"
+        ),
+    ] {
+        let source = f"""
+            struct Box {{ value: String }}
+            struct Fault {{}}
+            fn retain(&&value: String) -> String => value;
+            fn write(&value: String) {{ value.append(" more"); }}
+            fn make() -> String => "value";
+            fn fail_now() -> i32 throw Fault {{ throw Fault {{}}; }}
+            fn later(&&value: String, number: i32) -> String => value;
+            fn main() {{ var owned = make(); let box = Box {{ value: make() }}; {body} }}
+            """;
+        try {
+            check_tests(source.bytes)?;
+            fail(f"invalid pipeline accepted: {body}");
+        } catch {
+            CompileError(error) => {
+                if !contains(error.message, diagnostic) => fail(f"{body}: {error.message}");
+            },
+        }
+    }
+}
+
+test "Access: exchange checks both writes and the entire selection interval" {
+    expect_rejection_on(
+        r"""
+        import std::core using swap;
+        fn grow(&v: Vector<i32>) -> usize { v.push(3); return 1; }
+        fn main() { var v: Vector<i32> = [1, 2]; swap(&v[0], &v[grow(&v)]); }
+        """,
+        .StorageInvalidation,
+        "grow(&v)"
+    );
+    expect_rejection_on(
+        r"""
+        import std::core using swap;
+        fn main() {
+            var a: [String; 2] = ["a","b"];
+            let s = a[1].as_str();
+            swap(&a[0], &a[1]);
+            println(s);
+        }
+        """,
+        .BorrowConflict,
+        "swap(&a[0], &a[1])"
+    );
+    expect_rejection_on(
+        r"""
+        import std::core using swap;
+        struct Node { children: Vector<Node> }
+        fn main() { var n = Node { [Node { [] }] }; swap(&n, &n.children[0]); }
+        """,
+        .StorageInvalidation,
+        "swap(&n, &n.children[0])"
+    );
+    expect_source_error(
+        r"""
+        import std::core using swap;
+        fn main() {
+            var view: str = "initial";
+            if true {
+                let owner: String = "local";
+                var local = owner.as_str();
+                swap(&local, &view);
+            }
+            println(view);
+        }
+        """,
+        "outlives its holder"
+    );
+    expect_source_error(
+        "import std::core using swap; fn main() { var a = 1; swap(&a, a); }",
+        "requires explicit &"
+    );
+    expect_source_error(
+        "import std::core using swap; fn main() { var a = 1; var b = true; swap(&a, &b); }",
+        "Write argument type"
+    );
+}
+
+test "Access: a conflict identifies the live holder, not a backing owner or pending operand" {
+    let prefix = r"""
+        fn consume(&&s: String) {}
+        fn inspect(s: str, n: i32) {}
+        fn main() {
+            var owner = String::from_str("a");
+            var other = String::from_str("b");
+            let unrelated = other.as_str();
+        """;
+    for (body, holder) in [
+        ("let view = owner.as_str(); owner.append(\"!\");", "view"),
+        ("let kept = owner.as_str(); consume(&&owner);", "kept"),
+        ("var slot = \"\"; slot = owner.as_str(); owner.append(\"!\");", "slot"),
+        ("inspect(owner.as_str(), match true { _ => { owner.append(\"!\"); 1 }, });", ""),
+    ] {
+        let source = f"{prefix}{body} }}";
+        try {
+            check_test_source(source.bytes, limited_input(1000000, .Empty))?;
+            fail(source);
+        } catch {
+            CompilationFailure(failure) => {
+                let issue = source_diagnostic(failure);
+                check(issue.code == .BorrowConflict, issue.message);
+                if holder.is_empty() => check(issue.related.is_empty());
+                else {
+                    require(issue.related.length() == 1, source);
+                    let note = issue.related[0].note;
+                    check(note.role == "borrow_holder");
+                    check(span_text(source.bytes, note.span) == holder, note.message);
+                }
+            },
+        }
+    }
+}

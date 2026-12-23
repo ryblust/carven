@@ -8,11 +8,18 @@
 #include <exception>
 #include <memory>
 #include <new>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
 
 namespace carven::runtime {
+
+class StrCharsView;
+class String;
+
+template<typename Element>
+class Slice;
 
 template<typename... Elements>
 struct Tuple;
@@ -31,19 +38,33 @@ struct SuccessState final {
 template<>
 struct SuccessState<void> final {};
 
-// Generated declarations publish source value semantics before their definitions.
-// Native class representations remain independently stored unless explicitly known.
+// Source forwards identify their type. Its completed layout supplies the storage policy.
+// Native classes can publish a policy directly through the same lookup.
 template<typename Value>
 struct InlineValue : std::bool_constant<[] {
-    if constexpr (requires { carven_inline_value(static_cast<Value*>(nullptr)); }) {
-        return decltype(carven_inline_value(static_cast<Value*>(nullptr)))::value;
+    if constexpr (std::is_pointer_v<Value>) {
+        return true;
+    } else if constexpr (requires { carven_inline_value(static_cast<Value*>(nullptr)); }) {
+        using Policy = decltype(carven_inline_value(static_cast<Value*>(nullptr)));
+        if constexpr (std::same_as<Policy, std::type_identity<Value>>) {
+            return Value::carven_inline_storage;
+        } else {
+            return Policy::value;
+        }
     } else {
-        return std::is_void_v<Value>
-            || std::is_arithmetic_v<Value>
-            || std::is_pointer_v<Value>
-            || std::is_enum_v<Value>;
+        return std::is_void_v<Value> || std::is_arithmetic_v<Value> || std::is_enum_v<Value>;
     }
 }()> {};
+
+// Moving a built-in view copies its descriptor and preserves the original backing.
+template<>
+struct InlineValue<std::string_view> : std::true_type {};
+
+template<>
+struct InlineValue<StrCharsView> : std::true_type {};
+
+template<typename Element>
+struct InlineValue<Slice<Element>> : std::true_type {};
 
 template<typename Element, std::size_t Size>
 struct InlineValue<std::array<Element, Size>> : InlineValue<Element> {};
@@ -81,7 +102,7 @@ public:
     constexpr Payload(Payload&& source) noexcept
         : storage([&]() noexcept -> Storage {
               if constexpr (Inline) {
-                  return transfer(source.storage);
+                  return ::carven::runtime::transfer(source.storage);
               } else {
                   return std::exchange(source.storage, nullptr);
               }
@@ -117,6 +138,14 @@ public:
     }
 };
 
+// A String moves its owned buffer or frozen view without invoking user code.
+// Do not extend this choice to aggregate members or failure payloads.
+template<typename Result>
+inline constexpr bool inline_success = InlineValue<Result>::value || std::same_as<Result, String>;
+
+template<typename Result>
+using SuccessPayload = Payload<SuccessState<Result>, inline_success<Result>>;
+
 } // namespace detail
 
 // A fresh result keeps the selected payload when it enters lexical storage.
@@ -124,14 +153,13 @@ public:
 template<typename Result>
 class SuccessBinding final {
     static_assert(!std::is_void_v<Result>);
-    static constexpr auto inline_success = detail::InlineValue<Result>::value;
     using Success = detail::SuccessState<Result>;
-    using Storage = detail::Payload<Success, inline_success>;
+    using Storage = detail::SuccessPayload<Result>;
     Storage storage;
 
     template<typename Source>
     static auto bind(Source& source) noexcept -> Storage {
-        auto* payload = std::get_if<Storage>(&source.state);
+        auto* payload = std::get_if<Storage>(std::addressof(source.state));
         if (payload == nullptr) {
             std::terminate();
         }

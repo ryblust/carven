@@ -7,6 +7,7 @@
 #endif
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -231,12 +232,34 @@ CARVEN_SIMD_INLINE auto CARVEN_SIMD_CALL shift(Value<Bytes> a) noexcept -> Value
     });
 }
 
+template<std::endian Order>
+constexpr auto pack_byte_lanes(std::uint64_t word) noexcept -> std::uint8_t {
+    static_assert(Order == std::endian::little || Order == std::endian::big);
+    // Route one high bit from each input byte to the top byte in lane order.
+    constexpr auto weights =
+        Order == std::endian::little ? 0x0102040810204080ull : 0x8040201008040201ull;
+    const auto high_bits = (word & 0x8080808080808080ull) >> 7u;
+    return static_cast<std::uint8_t>((high_bits * weights) >> 56u);
+}
+
 template<std::size_t Bytes, bool Float>
 CARVEN_SIMD_INLINE auto CARVEN_SIMD_CALL bits(Value<Bytes> a) noexcept -> std::uint32_t {
     constexpr auto lane_bytes = Float ? sizeof(float) : std::size_t {1};
     auto result = std::uint32_t {0};
-    for (auto i = std::size_t {0}; i < Bytes / lane_bytes; ++i) {
-        result |= static_cast<std::uint32_t>(a.bytes[i * lane_bytes] >> 7u) << i;
+    if constexpr (!Float
+                  && Bytes % 8 == 0
+                  && (std::endian::native == std::endian::little
+                      || std::endian::native == std::endian::big)) {
+        for (auto offset = std::size_t {0}; offset < Bytes; offset += 8) {
+            std::uint64_t word;
+            std::memcpy(&word, a.bytes.data() + offset, sizeof(word));
+            const auto packed = pack_byte_lanes<std::endian::native>(word);
+            result |= static_cast<std::uint32_t>(packed) << offset;
+        }
+    } else {
+        for (auto i = std::size_t {0}; i < Bytes / lane_bytes; ++i) {
+            result |= static_cast<std::uint32_t>(a.bytes[i * lane_bytes] >> 7u) << i;
+        }
     }
     return result;
 }

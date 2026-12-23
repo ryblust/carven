@@ -1,0 +1,200 @@
+import frontend.parsing.tree using TestName;
+import output.capture using CapturedOutput;
+import output.diagnostic using FailureText;
+import project.model using { Compilation, ModuleError, module_error, project_error }
+import semantic.program.model using {
+    AnalysisFailure,
+    EntryFailure,
+    ExecutionLimit,
+    ReportCallSite,
+    ReportIssue,
+    ReportKind,
+    ReportMessage,
+}
+import semantic.program.product using Analysis;
+import source.excerpt using { Excerpt, excerpt, render_excerpt }
+import source.text using { SourcePosition, Span, position }
+
+struct CompilationReportSite {
+    module: String,
+    path: String,
+    span: Span,
+    position: SourcePosition,
+    excerpt: Excerpt,
+}
+
+enum CompilationReportContext {
+    None,
+    Test(CompilationReportSite, TestName),
+}
+
+struct CompilationReportCall {
+    path: String,
+    span: Span,
+    position: SourcePosition,
+}
+
+struct CompilationReport {
+    site: CompilationReportSite,
+    context: CompilationReportContext,
+    kind: ReportKind,
+    condition: String,
+    explanation: String,
+    calls: Vector<CompilationReportCall>,
+    message: ReportMessage,
+    block_note: String,
+}
+
+enum CompilationIssue {
+    Source(ModuleError),
+    Interrupted(ModuleError, ExecutionLimit),
+    Unavailable(ModuleError, Vector<CompilationReportCall>),
+    Report(CompilationReport),
+    Diagnostic(FailureText),
+}
+
+struct CompilationFailure {
+    issues: Vector<CompilationIssue>,
+    output: CapturedOutput,
+}
+
+// Executing a program has a stronger contract than publishing a module.
+// Only ask after semantic analysis, so source failures and static output survive.
+const fn require_entry(project: Compilation, result: Analysis) throw CompilationFailure {
+    match result.program.view().entry {
+        .Present(_) => return,
+        .Absent => {},
+    }
+    for module in project.modules {
+        if module.name != project.entry => continue;
+        var error = project_error(
+            module.source.path,
+            "running a program requires a runtime entry point"
+        );
+        error.help = "use 'carven check' for static checks, or add 'fn main()' or top-level runtime statements";
+        throw CompilationFailure {
+            issues: [.Source(&&error)],
+            output: result.output
+        };
+    }
+    assert(false, "a program request has a source root");
+}
+
+private const fn limit_message(limit: ExecutionLimit) -> str =>
+    match limit {
+        .Steps => "execution step budget exhausted",
+        .Depth => "execution depth exhausted",
+        .Construction => "construction work budget exhausted",
+    };
+
+private const fn report_site(
+    project: Compilation,
+    source: usize,
+    span: Span
+) -> CompilationReportSite => {
+    module: project.modules[source].name,
+    path: project.modules[source].source.path,
+    span: span,
+    position: position(project.modules[source].source.bytes, span.start as usize),
+    excerpt: excerpt(project.modules[source].source.bytes, span),
+};
+
+private const fn located_calls(
+    project: Compilation,
+    sites: [ReportCallSite]
+) -> Vector<CompilationReportCall> {
+    var calls: Vector<CompilationReportCall> = [];
+    for call in sites {
+        let source = addressof(project.modules[call.source].source);
+        calls.push({
+            path: source->path,
+            span: call.span,
+            position: position(source->bytes, call.span.start as usize),
+        });
+    }
+    return calls;
+}
+
+private const fn located_report(project: Compilation, issue: ReportIssue) -> CompilationReport {
+    return {
+        site: report_site(project, issue.source, issue.span),
+        context: match issue.context {
+            .None => .None,
+            .Test(origin) => .Test(report_site(project, origin.source, origin.span), origin.name),
+        },
+        kind: issue.kind,
+        condition: issue.condition,
+        explanation: issue.explanation,
+        calls: located_calls(project, issue.calls),
+        message: issue.message,
+        block_note: issue.block_note,
+    };
+}
+
+private const fn entry_failure(project: Compilation, failure: EntryFailure) -> String {
+    let site = report_site(project, failure.source, failure.span);
+    var text = f"error [CV-INTERPRET-EXECUTION]: typed failure escaped execution without recovery ('{failure.name}')\n";
+    text.append_format(f"  failure: {failure.payload}\n");
+    text.append_format(f"  --> {site.path}:{site.position.line}:{site.position.column}\n");
+    text.append(render_excerpt(site.excerpt, 80));
+    for call in failure.calls {
+        let caller = report_site(project, call.source, call.span);
+        text.append_format(
+            f"  --> {caller.path}:{caller.position.line}:{caller.position.column}\n"
+        );
+        text.append(render_excerpt(caller.excerpt, 80));
+        text.append("  note: while interpreting this function call\n");
+    }
+    return text;
+}
+
+const fn compilation_failure(
+    project: Compilation,
+    failure: AnalysisFailure,
+    prefix: CapturedOutput
+) -> CompilationFailure {
+    var output = CapturedOutput::new();
+    output.append(prefix);
+    output.append(failure.output);
+    var issues: Vector<CompilationIssue> = [];
+    for issue in failure.issues {
+        match issue {
+            .Source(error) => issues.push(
+                .Source(module_error(project.modules[error.module].source, error.error))
+            ),
+            .Interrupted(interruption) => issues.push(
+                .Interrupted(
+                    module_error(
+                        project.modules[interruption.source].source,
+                        {
+                            span: interruption.span,
+                            message: limit_message(interruption.limit),
+                            ...
+                        }
+                    ),
+                    interruption.limit
+                )
+            ),
+            .Unavailable(unavailable) => issues.push(
+                .Unavailable(
+                    module_error(
+                        project.modules[unavailable.source].source,
+                        {
+                            span: unavailable.span,
+                            message: unavailable.message,
+                            ...
+                        }
+                    ),
+                    located_calls(project, unavailable.calls)
+                )
+            ),
+            .Report(report) => issues.push(.Report(located_report(project, report))),
+            .Uncaught(entry) => issues.push(.Diagnostic(.Rendered(entry_failure(project, entry)))),
+            .Diagnostic(text) => issues.push(.Diagnostic(text)),
+        }
+    }
+    return {
+        issues: &&issues,
+        output: &&output,
+    };
+}

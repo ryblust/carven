@@ -1,0 +1,58 @@
+import std::analysis using { AnalysisError, Module, Project, Snapshot }
+
+private struct ReviewError {
+    message: String
+}
+
+private const fn unique(snapshot: Snapshot, name: str) -> usize throw ReviewError {
+    var found = snapshot.modules.length();
+    for i in 0..snapshot.modules.length() {
+        if snapshot.modules[i].name != name => continue;
+        if found != snapshot.modules.length() => throw ReviewError { f"ambiguous module {name}" };
+        found = i;
+    }
+    if found == snapshot.modules.length() => throw ReviewError { f"missing module {name}" };
+    return found;
+}
+
+// Visibility in the source program and an export to C++ are separate contracts.
+private const fn declared(owner: Module, name: str, compiled: bool) -> bool throw ReviewError {
+    var found = false;
+    for item in owner.functions {
+        if !item.container.is_empty() || item.name != name => continue;
+        if found => throw ReviewError { f"ambiguous entry {owner.name}::{name}" };
+        found = true;
+        if compiled && !item.cpp_export => throw ReviewError { f"{name} has no C++ export" };
+        if !compiled && (item.visibility == "private" || item.cpp_import) =>
+            throw ReviewError { f"{name} requires a visible source implementation" };
+    }
+    return found;
+}
+
+// The caller supplies the required compiled entry names. Only the host knows
+// the actual registrations, their types and the services it has authorized.
+private async fn main(args) throw AnalysisError + ReviewError {
+    if args.length() < 5 =>
+        throw ReviewError { "expected PROJECT TARGET COMPILED_MODULE UPDATE_MODULE ENTRY..." };
+    var project = Project::open(args[0])?;
+    let snapshot = await project.scan(16000000)?;
+    await project.close()?;
+    if snapshot.coverage != .Complete => throw AnalysisError::Incomplete(snapshot.coverage);
+
+    let compiled = unique(snapshot, args[2])?;
+    let update = unique(snapshot, args[3])?;
+    if !snapshot.modules[compiled].targets.contains(args[1]) =>
+        throw ReviewError { f"{args[2]} is outside target {args[1]}" };
+    for i in 4..args.length() {
+        let name = args[i];
+        if !declared(snapshot.modules[compiled], name, true)? =>
+            throw ReviewError { f"missing compiled entry {name}" };
+        if !declared(snapshot.modules[update], name, false)? =>
+            throw ReviewError { f"missing required replacement {name}" };
+        println(f"{name} declared on both sides");
+    }
+    for item in snapshot.modules[update].functions {
+        if item.cpp_import => println(f"Review native dependency {item.name}");
+    }
+    println("Verify signatures and permissions in the host.");
+}

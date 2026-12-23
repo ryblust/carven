@@ -1,0 +1,41 @@
+import .project using { VerificationError, fixture_project, build, execute }
+import std::fs using { FileError, join, write_text }
+import std::process using ProcessError;
+
+fn verify_floating_inputs(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "floating")?;
+    write_text(
+        join(work, "main.cv"),
+        "import sample using describe;\nimport settings using { zero, lane }\nfn main() => println(describe(zero, lane));\n"
+    )?;
+    write_text(
+        join(work, "sample.cv"),
+        r"""
+        import std::simd using f32x4;
+        fn describe(const zero: f32, const lane: usize) -> String {
+            let values = f32x4::from_array([zero, 1.25, 2.5, 4.0]);
+            let selected = values.extract(values, lane);
+            return f"{1.0f32 / values.lane(0) < 0.0}/{selected.lane(0):.2f}";
+        }
+        """
+    )?;
+    let settings = join(work, "settings.cv");
+    for (label, zero, lane, output) in [
+        ("initial", "-0.0", 1, "true/1.25\n"),
+        ("sign", "0.0", 1, "false/1.25\n"),
+        ("lane", "0.0", 2, "false/2.50\n"),
+    ] {
+        write_text(settings, f"const zero: f32 = {zero};\nconst lane = {lane}usize;\n")?;
+        build(compiler, work, label, true)?;
+        execute(work, output)?;
+    }
+    write_text(settings, "const zero: f32 = 0.0;\nconst lane = 5usize;\n")?;
+    build(compiler, work, "out-of-range", false)?;
+    execute(work, "false/2.50\n")?;
+    write_text(settings, "const zero: f32 = -0.0;\nconst lane = 1usize;\n")?;
+    build(compiler, work, "restored", true)?;
+    execute(work, "true/1.25\n")?;
+}

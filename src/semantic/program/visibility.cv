@@ -1,0 +1,315 @@
+import .catalog using catalog_view;
+import .closures using closure_type;
+import .catalog using { Catalog, CatalogView }
+import .model using { AnalysisError, DeclID }
+import frontend.parsing.tree using Visibility;
+import project.model using ParsedModule;
+import project.path using domain;
+import semantic.constant.initialization using check_constant_annotation;
+import semantic.constant.roots using root_id;
+import semantic.type.canonical using { CppName, Type, TypeID, same_type }
+import semantic.type.forms using {
+    failure_terms,
+    failure_term_count,
+    failure_term,
+    ArgumentRef,
+    TypeRef,
+    type_form_view
+}
+import semantic.type.graph using application_arguments;
+
+struct Audience {
+    module: String,
+    visibility: Visibility,
+}
+
+private const fn audience_contains(declaration: Audience, surface: Audience) -> bool =>
+    match surface.visibility {
+        .Private => match declaration.visibility {
+            .Private => declaration.module == surface.module,
+            .Craft => domain(declaration.module) == domain(surface.module),
+            .Export => true,
+        },
+        .Craft => match declaration.visibility {
+            .Craft => domain(declaration.module) == domain(surface.module),
+            .Export => true,
+            .Private => false,
+        },
+        .Export => declaration.visibility == .Export,
+    };
+
+const fn visible_on_surface(
+    catalog: CatalogView,
+    target: DeclID,
+    module: usize,
+    visibility: Visibility
+) -> bool =>
+    audience_contains(
+        {
+            module: catalog.declarations[target.index].module,
+            visibility: catalog.declarations[target.index].visibility
+        },
+        {
+            module: catalog.scopes[module].name,
+            visibility: visibility
+        }
+    );
+
+private const fn type_visible(
+    catalog: Catalog,
+    modules: [ParsedModule],
+    surface: Audience,
+    value: TypeID
+) -> bool =>
+    match catalog.output.types[value.index].kind {
+        .Builtin(_) => true,
+        .Vector(element)
+            | .Slice(element)
+            | .Array(element, _)
+            | .Range(element)
+            | .Pointer(element, _) => type_visible(catalog, modules, surface, element),
+        .Operation(success, failures) => {
+            var visible = type_visible(catalog, modules, surface, success);
+            for failure in failures {
+                if !type_visible(catalog, modules, surface, failure) => visible = false;
+            }
+            visible
+        },
+        .Tuple(elements) => {
+            var visible = true;
+            for element in elements {
+                if !type_visible(catalog, modules, surface, element) => visible = false;
+            }
+            visible
+        },
+        .Record(index) => nominal_visible(
+            catalog,
+            modules,
+            surface,
+            catalog.output.records[index].declaration,
+            value
+        ),
+        .Enum(index) => nominal_visible(
+            catalog,
+            modules,
+            surface,
+            catalog.output.enums[index].declaration,
+            value
+        ),
+        .Callable(signature) => {
+            var visible = type_visible(catalog, modules, surface, signature.result);
+            for parameter in signature.parameters {
+                if !type_visible(catalog, modules, surface, parameter.value_type) =>
+                    visible = false;
+            }
+            for failure in signature.failures {
+                if !type_visible(catalog, modules, surface, failure) => visible = false;
+            }
+            visible
+        },
+        .CppNamed(name) => cpp_visible(catalog, modules, surface, name),
+        .CppQuery(query) => {
+            var visible = true;
+            for operand in query.operands {
+                if !type_visible(catalog, modules, surface, operand.value_type) {
+                    visible = false;
+                }
+            }
+            let name_visible = match query.operation {
+                .Name(name) | .Call(name) | .Construct(name) => cpp_visible(
+                    catalog,
+                    modules,
+                    surface,
+                    name
+                ),
+                .Invoke | .Index | .Member(_) | .Method(_) => true,
+            };
+            visible && name_visible
+        },
+    };
+
+private const fn argument_visible(
+    catalog: Catalog,
+    modules: [ParsedModule],
+    surface: Audience,
+    argument: ArgumentRef
+) -> bool =>
+    match argument {
+        .Type(type) => reference_visible(catalog, modules, surface, type),
+        .Failures(parts) => {
+            var visible = true;
+            let failure_view = failure_terms(type_form_view(catalog.output.type_forms), parts);
+            for term_index in 0..failure_term_count(failure_view) {
+                let term = failure_term(failure_view, term_index);
+                match term.atom {
+                    .Type(type) => {
+                        if !reference_visible(catalog, modules, surface, type) => visible = false;
+                    },
+                    .Parameter(_) | .Callable(_) => {},
+                }
+            }
+            visible
+        },
+    };
+
+const fn reference_visible(
+    catalog: Catalog,
+    modules: [ParsedModule],
+    surface: Audience,
+    type: TypeRef
+) -> bool {
+    if closure_type(catalog_view(catalog), type) => return true;
+    return match type {
+        .Concrete(value) => type_visible(catalog, modules, surface, value),
+        .Bound(id) => match catalog.output.type_forms.nodes[id.index].kind {
+            .Parameter(_) => true,
+            .Apply(application) => {
+                let declaration = catalog.output.declarations[application.definition.index];
+                var visible = audience_contains(
+                    {
+                        module: declaration.module,
+                        visibility: declaration.visibility
+                    },
+                    surface
+                );
+                for argument in application.arguments {
+                    if !argument_visible(catalog, modules, surface, argument) {
+                        visible = false;
+                    }
+                }
+                visible
+            },
+            .Pointer(element, _) | .Slice(element) | .Array(element, _) => {
+                reference_visible(catalog, modules, surface, element)
+            },
+            .Tuple(elements) => {
+                var visible = true;
+                for element in elements {
+                    if !reference_visible(catalog, modules, surface, element) => visible = false;
+                }
+                visible
+            },
+            .Callable(signature) => {
+                var visible = reference_visible(catalog, modules, surface, signature.result);
+                for parameter in signature.parameters {
+                    if !reference_visible(catalog, modules, surface, parameter.value_type) =>
+                        visible = false;
+                }
+                visible
+                && argument_visible(catalog, modules, surface, .Failures(signature.failures))
+            },
+            .Cpp(name) => cpp_reference_visible(catalog, modules, surface, name),
+            .CppQuery(query) => {
+                var visible = match query.operation {
+                    .Name(name) | .Call(name) | .Construct(name) => cpp_reference_visible(
+                        catalog,
+                        modules,
+                        surface,
+                        name
+                    ),
+                    _ => true,
+                };
+                for operand in query.operands {
+                    if !reference_visible(catalog, modules, surface, operand.value_type) =>
+                        visible = false;
+                }
+                visible
+            },
+        },
+    };
+
+}
+
+private const fn cpp_reference_visible(
+    catalog: Catalog,
+    modules: [ParsedModule],
+    surface: Audience,
+    name: CppName<TypeRef>
+) -> bool {
+    for part in name.parts {
+        for argument in part.arguments {
+            if !reference_visible(catalog, modules, surface, argument) => return false;
+        }
+    }
+    return true;
+}
+
+private const fn nominal_visible(
+    catalog: Catalog,
+    modules: [ParsedModule],
+    surface: Audience,
+    declaration: DeclID,
+    value: TypeID
+) -> bool {
+    if closure_type(catalog_view(catalog), .Concrete(value)) => return true;
+    let symbol = catalog.output.declarations[declaration.index];
+    if !audience_contains(
+        {
+            module: symbol.module,
+            visibility: symbol.visibility
+        },
+        surface
+    ) =>
+        return false;
+    for instance in catalog.output.type_forms.instances {
+        if !same_type(instance.value_type, value) => continue;
+        for argument in application_arguments(
+            type_form_view(catalog.output.type_forms),
+            instance.application
+        ) {
+            if !argument_visible(catalog, modules, surface, argument) => return false;
+        }
+        return true;
+    }
+    assert(false, "a published nominal type retains its instance identity");
+}
+
+private const fn cpp_visible(
+    catalog: Catalog,
+    modules: [ParsedModule],
+    surface: Audience,
+    name: CppName<TypeID>
+) -> bool {
+    for part in name.parts {
+        for argument in part.arguments {
+            if !type_visible(catalog, modules, surface, argument) => return false;
+        }
+    }
+    return true;
+}
+
+const fn check_constants(
+    modules: [ParsedModule],
+    catalog: Catalog,
+    const partial: bool
+) -> void throw AnalysisError {
+    for source in 0..modules.length() {
+        for declaration in modules[source].syntax.constants {
+            const if partial => check_constant_annotation(source, declaration)?;
+            let id = root_id(catalog.roots.view(), source, declaration.initializer);
+            match catalog.root_types[id.index] {
+                .Resolved(value_type) => {
+                    if !type_visible(
+                        catalog,
+                        modules,
+                        {
+                            module: modules[source].name,
+                            visibility: declaration.visibility,
+                        },
+                        value_type
+                    ) =>
+                        throw AnalysisError {
+                            module: source,
+                            error: {
+                                span: declaration.span,
+                                message: "constant type references a declaration with narrower visibility",
+                                ...
+                            },
+                        };
+                },
+                .Unresolved if partial => {},
+                _ => assert(false, "constant type requests complete before visibility admission"),
+            }
+        }
+    }
+}

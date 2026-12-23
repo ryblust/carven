@@ -1,0 +1,168 @@
+private struct Early {}
+private struct Uncalled {}
+
+private const fn visit(&trace: i32, digit: i32) -> i32 {
+    trace = trace * 10 + digit;
+    return digit;
+}
+
+private const fn target(left: i32, middle: i32, right: i32) -> i32 throw Uncalled =>
+    left + middle + right;
+
+private const fn forward(&trace: i32, condition: bool) -> i32 throw Early =>
+    target(
+        visit(&trace, 1),
+        if condition {
+            throw Early {};
+        } else {
+            throw Early {};
+        },
+        visit(&trace, 2)
+    )?;
+
+private const fn indirect_target(value: i32) -> i32 throw Uncalled => value;
+
+private const fn indirect(condition: bool) -> i32 throw Early {
+    let callable: fn(i32) -> i32 throw Uncalled = indirect_target;
+    return callable(
+        if condition {
+            throw Early {};
+        } else {
+            throw Early {};
+        }
+    )?;
+}
+
+private const fn replace(&slot: str, fail: bool) -> i32 throw Early {
+    slot = "later";
+    if fail => throw Early {};
+    return 7;
+}
+
+private const fn accept(seen: str, value: i32) -> bool => seen == "first" && value == 7;
+
+private const fn account(&delivered: i32, first: i32, second: i32) -> bool {
+    delivered += first * 10 + second;
+    return delivered == 12;
+}
+
+private const fn last_argument(&trace: i32, fail: bool) -> i32 throw Early {
+    if fail => throw Early {};
+    return visit(&trace, 2);
+}
+
+private const fn ordered_discard(fail: bool) -> bool {
+    var trace = 0;
+    var delivered = 0;
+    try {
+        account(&delivered, visit(&trace, 1), last_argument(&trace, fail)?);
+        return !fail && trace == 12 && delivered == 12;
+    } catch {
+        Early(_) => { return fail && trace == 1 && delivered == 0; },
+    }
+}
+
+private const fn ordered_view(fail: bool) -> bool {
+    var slot: str = "first";
+    try {
+        let accepted = accept(slot.as_str(), replace(&slot, fail)?);
+        return accepted && slot == "later" && !fail;
+    } catch {
+        Early(_) => { return fail && slot == "later"; },
+    }
+}
+
+private struct Flags {
+    enabled: bool
+}
+
+private const fn reset(&flags: Flags) -> u8 {
+    flags.enabled = false;
+    return 2;
+}
+
+private const fn clear(&flags: Flags, fail: bool) -> u8 throw Early {
+    let value = reset(&flags);
+    if fail => throw Early {};
+    return value;
+}
+
+private const fn pair(first: u8, second: u8) -> [u8; 2] => [first, second];
+
+private const fn ordered_flags(fail: bool) -> bool {
+    var flags = Flags { enabled: true };
+    let p = addressof(flags);
+    try {
+        let elements = [if p->enabled { 1u8 } else { 0u8 }, clear(&flags, fail)?];
+        flags.enabled = true;
+        let args = pair(if p->enabled { 1u8 } else { 0u8 }, reset(&flags));
+        return elements[0] == 1
+            && elements[1] == 2
+            && args[0] == 1
+            && args[1] == 2
+            && !flags.enabled;
+    } catch {
+        Early(_) => { return fail && !flags.enabled; },
+    }
+}
+
+private struct Batch {
+    first: String,
+    middle: i32,
+    last: String,
+}
+
+private const fn owned(&trace: i32, digit: i32) -> String {
+    visit(&trace, digit);
+    return String::from_str("owned");
+}
+
+private const fn ordered_record() -> bool {
+    var trace = 0;
+    let ordered = Batch {
+        first: owned(&trace, 1),
+        middle: visit(&trace, 2),
+        last: owned(&trace, 3),
+    };
+    if trace != 123 || ordered.first != "owned" || ordered.middle != 2 => return false;
+    trace = 0;
+    let reversed = Batch {
+        last: owned(&trace, 3),
+        middle: visit(&trace, 2),
+        first: owned(&trace, 1),
+    };
+    return trace == 321 && reversed.last == ordered.last;
+}
+
+private const fn verify() -> bool {
+    var trace = 0;
+    let first = try {
+        forward(&trace, true)?
+    } catch {
+        Early(_) => 41,
+    };
+    let second = try {
+        indirect(false)?
+    } catch {
+        Early(_) => 42,
+    };
+    return trace == 1
+        && first == 41
+        && second == 42
+        && ordered_discard(false)
+        && ordered_discard(true)
+        && ordered_view(false)
+        && ordered_view(true)
+        && ordered_record()
+        && ordered_flags(false)
+        && ordered_flags(true);
+}
+
+const test "Failures: a skipped call admits propagation without adding its failures" {
+    return check(verify());
+}
+
+private fn main() {
+    assert(verify());
+    println("terminating arguments verified");
+}

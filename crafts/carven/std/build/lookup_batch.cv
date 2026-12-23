@@ -1,0 +1,398 @@
+import .fingerprint using { metadata_key, signature_key }
+import .objects using { ObjectFile, decode_dependencies }
+import .platform using { canonical, read_text }
+import std::build using BuildError;
+import std::collections using { HashMap, HashSet, Lookup }
+import std::compiler.timing using { begin_phase, end_phase }
+import std::fs using {
+    FileError,
+    create_directory_new,
+    join,
+    parent,
+    remove,
+    single_link_path,
+    write_text_new
+}
+import std::json using { JSONValue, JSONValueError }
+import std::process using { ProcessError, environment_set, process_id, run_with }
+import std::simd.scan using { find_from, one_of }
+import std::utf using { contains, ends_with, starts_with }
+
+const fn lookup_recipe(action: ObjectFile) -> String => metadata_key(action.command);
+
+struct LookupView {
+    view: String,
+    generated: String,
+    overlay: String,
+    inputs: HashSet<String>,
+}
+
+struct LookupProbe {
+    source: String,
+    command: Vector<String>,
+    recipe: String,
+    view: Lookup<LookupView>,
+}
+
+// Every action has its own include set and overlay. Share only physical
+// path observations between actions in this one scanner result.
+private class LookupPaths {
+    resolved: HashMap<String, String>,
+    regular: HashSet<String>,
+
+    const fn new() -> LookupPaths => {
+        resolved: HashMap<String, String>::new(),
+        regular: HashSet<String>::new(),
+    };
+
+    const fn physical(&self, path: String) -> String throw BuildError {
+        let known = self.resolved.find(path);
+        if known != nullptr => return *known;
+        let result = canonical(path)?;
+        let key = path;
+        let value = result;
+        self.resolved.insert(&&key, &&value);
+        return result;
+    }
+
+    const fn direct(&self, path: String) -> bool {
+        if self.regular.contains(path) => return true;
+        if single_link_path(path) != path => return false;
+        let key = path;
+        self.regular.insert(&&key);
+        return true;
+    }
+}
+
+private const fn old_input(
+    &paths: LookupPaths,
+    input: str,
+    cwd: str,
+    view: LookupView
+) -> bool throw FileError + BuildError {
+    let path = join(cwd, input);
+    let prefix = f"{view.view}/";
+    if !starts_with(path, prefix) {
+        let physical = paths.physical(path)?;
+        // An overlay argument can occur in the scanner's reported prerequisites.
+        if physical == view.overlay => return true;
+        // Successful delivery rejects an external spelling that resolves
+        // back into a generated input. Do the same for the lookup witness.
+        return !starts_with(physical, f"{view.generated}/")
+            && !starts_with(physical, prefix)
+            && view.inputs.contains(physical);
+    }
+    let tail = str::from_utf8_unchecked(path.bytes.slice(prefix.byte_length(), path.byte_length()));
+    if tail.is_empty()
+        || starts_with(tail, "/")
+        || starts_with(tail, "../")
+        || starts_with(tail, "./")
+        || contains(tail, "/../")
+        || contains(tail, "/./")
+        || ends_with(tail, "/..")
+        || ends_with(tail, "/.") =>
+        return false;
+    let role = join(view.generated, tail);
+    return view.inputs.contains(role) && paths.direct(role);
+}
+
+// One complete block for each previously verified VFS/PCH action. The
+// bundled scanner keeps this compatibility warning even when Clang suppresses
+// it. Reject any other diagnostic, any extra line, and any ambiguous block.
+private const fn diagnostics_match(text: str, actions: [LookupProbe]) -> bool {
+    var blocks = HashMap<String, String>::new();
+    for action in actions {
+        match action.view {
+            .Missing => {},
+            .Found(view) => {
+                if blocks.contains(action.source)
+                    || contains(action.source, "\n")
+                    || contains(action.source, "\r")
+                    || contains(view.overlay, "\n")
+                    || contains(view.overlay, "\r") =>
+                    return false;
+                let title = f"Diagnostics while scanning dependencies for '{action.source}':\n";
+                var block: String = title;
+                block.append(
+                    "warning: PCH was compiled with different VFS overlay files than are currently in use\n"
+                );
+                block.append("note: PCH has no VFS overlays\n");
+                block.append("note: current translation unit has the following VFS overlays:\n");
+                block.append_format(f"{view.overlay}\n");
+                let path = action.source;
+                blocks.insert(&&path, &&block);
+            },
+        }
+    }
+    if blocks.is_empty() => return text.is_empty();
+    var offset = 0usize;
+    var seen = HashSet<String>::new();
+    while offset < text.byte_length() {
+        let line = find_from(text.bytes, offset, one_of([0x0a]));
+        if line == text.byte_length() => return false;
+        let quoted = "Diagnostics while scanning dependencies for '";
+        if line < offset + quoted.byte_length() + 2 => return false;
+        let name_end = line - 2;
+        let title = str::from_utf8_unchecked(text.bytes.slice(offset, line));
+        if !starts_with(title, quoted) || !ends_with(title, "':") => return false;
+        let path = String::from_utf8_unchecked(
+            text.bytes.slice(offset + quoted.byte_length(), name_end)
+        );
+        let block = blocks.find(path);
+        if block == nullptr || !seen.insert(&&path) => return false;
+        if !starts_with(
+            str::from_utf8_unchecked(text.bytes.slice(offset, text.byte_length())),
+            *block
+        ) =>
+            return false;
+        offset += (*block).byte_length();
+    }
+    return seen.length() == blocks.length();
+}
+
+private const fn command_database(actions: [LookupProbe], cwd: str) -> String throw JSONValueError {
+    var database = JSONValue::array();
+    var index = 0usize;
+    for action in actions {
+        var arguments = JSONValue::array();
+        // The normal object and prefix recipes end in the fixed dependency
+        // target and source/output slots. Give each scanner rule its own name.
+        let name = f"carven-lookup-{index}";
+        var value = false;
+        for entry in 0..action.command.length() {
+            let argument = JSONValue::string(if value { name } else { action.command[entry] });
+            arguments.push(&&argument)?;
+            value = action.command[entry] == "-MT";
+        }
+        var row = JSONValue::object();
+        row.set("directory", JSONValue::string(cwd))?;
+        row.set("file", JSONValue::string(action.source))?;
+        row.set("arguments", &&arguments)?;
+        database.push(&&row)?;
+        index += 1;
+    }
+    return database.to_json()?;
+}
+
+// Preserve scanner order inside each rule and request order across rules.
+// A missing, duplicate or malformed rule invalidates the entire batch.
+private const fn rules(text: str, expected: HashMap<String, usize>) -> Vector<Vector<String>> {
+    var result: Vector<Vector<String>> = [];
+    for _ in 0..expected.length() {
+        result.push([]);
+    }
+    var last = 0usize;
+    while last < text.byte_length() {
+        let colon = find_from(text.bytes, last, one_of([0x3a, 0x0a, 0x0d]));
+        if colon == text.byte_length() || text.bytes[colon] != 0x3a => return [];
+        let key = String::from_utf8_unchecked(text.bytes.slice(last, colon));
+        let action = expected.find(key);
+        if action == nullptr || !result[*action].is_empty() => return [];
+        var end = colon;
+        while end < text.byte_length() {
+            end = find_from(text.bytes, end, one_of([0x0a]));
+            if end == text.byte_length() || text.bytes[end - 1] != 0x5c => break;
+            end += 1;
+        }
+        let inputs = decode_dependencies(str::from_utf8_unchecked(text.bytes.slice(last, end)));
+        if inputs.is_empty() => return [];
+        result[*action] = &&inputs;
+        last = if end == text.byte_length() { end } else { end + 1 };
+    }
+    for row in result {
+        if row.is_empty() => return [];
+    }
+    return result;
+}
+
+private const fn in_scratch(
+    scanner: str,
+    actions: [LookupProbe],
+    cwd: str,
+    scratch: str,
+    before: str,
+    watched: [String],
+    jobs: usize
+) -> Vector<Vector<String>> {
+    let database = join(scratch, "commands.json");
+    let output = join(scratch, "deps.make");
+    let error = join(scratch, "stderr");
+    let result = try {
+        var expected = HashMap<String, usize>::with_capacity(actions.length());
+        for index in 0..actions.length() {
+            let key = f"carven-lookup-{index}";
+            let ordinal = index;
+            expected.insert(&&key, &&ordinal);
+        }
+        let written = write_text_new(database, command_database(actions, cwd)?)?;
+        var retained: Vector<Vector<String>> = [];
+        begin_phase("Scan C++ dependencies");
+        let scanned = try {
+            written
+            && run_with(
+                scanner,
+                [
+                    "-format=make",
+                    "-mode=preprocess",
+                    "-j",
+                    f"{jobs}",
+                    f"-compilation-database={database}"
+                ],
+                {
+                    stdout: output,
+                    stderr: error,
+                    ...
+                }
+            )? == 0
+        } catch {
+            ProcessError(_) => false,
+        };
+        end_phase("Scan C++ dependencies");
+        if scanned && diagnostics_match(read_text(error)?, actions) {
+            begin_phase("Validate C++ dependencies");
+            retained = try {
+                rules(read_text(output)?, expected)
+            } catch {
+                BuildError(_) => [],
+            };
+            end_phase("Validate C++ dependencies");
+            if before != signature_key(watched, []) => retained = [];
+        }
+        &&retained
+    } catch {
+        FileError(_) | JSONValueError(_) | BuildError(_) =>
+            [],
+    };
+    try {
+        remove(database)?;
+        remove(output)?;
+        remove(error)?;
+        remove(scratch)?;
+    } catch {
+        FileError(_) => {},
+    }
+    return result;
+}
+
+private const fn isolated_scan() -> bool {
+    for name in [
+        "CCC_OVERRIDE_OPTIONS",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "DYLD_FALLBACK_FRAMEWORK_PATH",
+        "SOURCE_DATE_EPOCH"
+    ] {
+        if environment_set(name) => return false;
+    }
+    return true;
+}
+
+const fn scan_dependencies(
+    actions: [LookupProbe],
+    scope: str,
+    watched: [String],
+    jobs: usize
+) -> Vector<Vector<String>> {
+    try {
+        if actions.is_empty() => return [];
+        if !isolated_scan() => return [];
+        let driver = actions[0].command[0];
+        let scanner = join(parent(driver), "clang-scan-deps");
+        if canonical(driver)? != canonical(scanner)? => return [];
+        let before = signature_key(watched, []);
+        if before.is_empty() => return [];
+        let cwd = canonical(".")?;
+        for index in 0..4 {
+            let scratch = join(scope, f"lookup-batch-{process_id()}-{index}");
+            if create_directory_new(scratch)? =>
+                return in_scratch(scanner, actions, cwd, scratch, before, watched, jobs);
+        }
+    } catch {
+        FileError(_) | BuildError(_) => return [],
+    }
+    return [];
+}
+
+const fn replay_lookup(
+    actions: [ObjectFile],
+    scope: str,
+    changed: [String],
+    jobs: usize
+) -> HashSet<String> {
+    var probes: Vector<LookupProbe> = [];
+    for action in actions {
+        probes.push({
+            source: action.source,
+            command: action.command,
+            recipe: lookup_recipe(action),
+            ...
+        });
+    }
+    return replay_lookup_probes(probes, scope, changed, [], jobs);
+}
+
+const fn replay_lookup_probes(
+    actions: [LookupProbe],
+    scope: str,
+    changed: [String],
+    inputs: [String],
+    jobs: usize
+) -> HashSet<String> {
+    try {
+        if actions.is_empty() || !isolated_scan() => return HashSet<String>::new();
+        if changed.is_empty() {
+            var retained = HashSet<String>::with_capacity(actions.length());
+            for action in actions {
+                let key = action.recipe;
+                retained.insert(&&key);
+            }
+            return retained;
+        }
+        var additions = HashSet<String>::with_capacity(changed.length());
+        for path in changed {
+            if ends_with(path, "/") || single_link_path(path) != path =>
+                return HashSet<String>::new();
+            let key = path;
+            additions.insert(&&key);
+        }
+        var watched = Vector<String>::from_slice(inputs);
+        watched.append(changed);
+        let before = signature_key(watched, []);
+        if before.is_empty() => return HashSet<String>::new();
+        let cwd = canonical(".")?;
+        let rows = scan_dependencies(actions, scope, watched, jobs);
+        var paths = LookupPaths::new();
+        var unaffected = HashSet<String>::new();
+        for index in 0..rows.length() {
+            let inputs = rows[index];
+            let probe = addressof(actions[index]);
+            var changed = false;
+            for input in inputs {
+                match probe->view {
+                    .Found(view) => {
+                        if !old_input(&paths, input, cwd, view)? {
+                            changed = true;
+                            break;
+                        }
+                        continue;
+                    },
+                    .Missing => {},
+                }
+                if additions.contains(paths.physical(join(cwd, input))?) {
+                    changed = true;
+                    break;
+                }
+            }
+            if !changed {
+                let source = probe->recipe;
+                unaffected.insert(&&source);
+            }
+        }
+        if before != signature_key(watched, []) => return HashSet<String>::new();
+        return unaffected;
+    } catch {
+        FileError(_) | BuildError(_) => return HashSet<String>::new(),
+    }
+}

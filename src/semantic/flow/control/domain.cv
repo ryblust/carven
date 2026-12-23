@@ -1,0 +1,42 @@
+import semantic.program.model using {
+    CheckedExpression,
+    CheckedPattern,
+    CheckedPatternID,
+    StaticRootID
+}
+import semantic.type.forms using { TypeRef, FailureRef }
+import semantic.type.query using TypeModel;
+import source.text using { CompileError, Span, compile_error }
+
+enum Cell {
+    Any,
+    Pattern(CheckedPatternID),
+}
+
+struct CoverageInput {
+    model: TypeModel,
+    patterns: [CheckedPattern<TypeRef>],
+    expressions: [CheckedExpression<TypeRef, Vector<FailureRef>>],
+    span: Span,
+}
+
+struct CoverageBudget {
+    remaining: usize,
+    pending: Vector<StaticRootID>,
+    deferred: bool,
+}
+
+const fn charge(input: CoverageInput, &budget: CoverageBudget, count: usize) throw CompileError {
+    if count > budget.remaining =>
+        throw compile_error(input.span, "pattern coverage exceeded its work budget");
+    budget.remaining -= count;
+}
+
+const fn cell(input: CoverageInput, value: Cell) -> Cell =>
+    match value {
+        .Any => .Any,
+        .Pattern(id) => match input.patterns[id.index].kind {
+            .Wildcard | .Binding(_) => .Any,
+            _ => value,
+        },
+    };

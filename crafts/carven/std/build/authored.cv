@@ -1,0 +1,244 @@
+import .fingerprint using { Signatures, metadata_key, signature_key }
+import .objects using {
+    DependencyPackages,
+    ObjectFile,
+    compile_options,
+    current_dependencies,
+    stable_native_dependencies
+}
+import .platform using { canonical, read_text, write_text }
+import std::build using BuildError;
+import std::collections using HashMap;
+import std::fs using { FileError, copy_file_if_different, create_directory_new, join, remove }
+import std::process using { ProcessError, run_with }
+import std::utf using { contains, starts_with }
+
+struct AuthoredObject {
+    object: ObjectFile,
+    identity: String,
+    compiler: String,
+    stamp: String,
+    proof: String,
+}
+
+private const fn object_stamp(object: ObjectFile) -> String =>
+    signature_key([object.path, object.dependency_file, object.state_file], []);
+
+const fn remember_authored(
+    &objects: HashMap<String, AuthoredObject>,
+    output: str,
+    key: String,
+    object: ObjectFile,
+    identity: String,
+    compiler: String,
+    dependencies: [String]
+) {
+    if objects.contains(key)
+        || dependencies.is_empty()
+        || !stable_native_dependencies(output, dependencies) =>
+        return;
+    let stamp = object_stamp(object);
+    if stamp.is_empty() => return;
+    let donor = AuthoredObject {
+        object: object,
+        identity: identity,
+        compiler: compiler,
+        stamp: stamp,
+        proof: ""
+    };
+    let name = key;
+    objects.insert(&&name, &&donor);
+}
+
+// The paired recipes may disagree about search paths but about no other flag.
+private const fn nonsearch_options(object: ObjectFile) -> Vector<String> {
+    var result: Vector<String> = [];
+    for option in compile_options(object) {
+        if !starts_with(option, "-I") => result.push(option);
+    }
+    return result;
+}
+
+private const fn same_arguments(left: [String], right: [String]) -> bool {
+    if left.length() != right.length() => return false;
+    var index = 0usize;
+    while index < left.length() {
+        if left[index] != right[index] => return false;
+        index += 1;
+    }
+    return true;
+}
+
+const fn authored_key(object: ObjectFile, compiler: str, flag: str) -> String {
+    var arguments = nonsearch_options(object);
+    arguments.append([compiler, flag, object.source, metadata_key(object.package_headers)]);
+    return metadata_key(arguments);
+}
+
+private const fn preprocess(
+    object: ObjectFile,
+    guard: str,
+    output: str,
+    dependencies: str,
+    errors: str
+) -> bool throw ProcessError {
+    var arguments = Vector<String>::from_slice(compile_options(object));
+    arguments.append(
+        [
+            "-E",
+            "-Werror=date-time",
+            "-imacros",
+            guard,
+            "-MD",
+            "-MF",
+            dependencies,
+            "-MT",
+            "object",
+            object.source,
+            "-o",
+            output,
+        ]
+    );
+    return run_with(
+        arguments[0],
+        arguments.slice(1, arguments.length()),
+        {
+            stderr: errors,
+            ...
+        }
+    )?
+    == 0;
+}
+
+private const fn probe_dependencies(
+    &packages: DependencyPackages,
+    path: str,
+    guard: str,
+    prior: [String]
+) -> bool {
+    var observed = packages.read(path);
+    match observed.index_of(guard) {
+        .Missing => return false,
+        .Found(i) => observed.remove(i),
+    }
+    return same_arguments(observed, prior);
+}
+
+private const fn assembler_independent(
+    object: ObjectFile,
+    transcript: str,
+    errors: str
+) -> bool throw ProcessError {
+    var arguments = nonsearch_options(object);
+    // Check the expanded stream: disabling asm on the original source would
+    // change Clang's __has_extension(gnu_asm) and could hide actual assembly.
+    arguments.append(["-fsyntax-only", "-x", "c++-cpp-output", "-fno-gnu-inline-asm", transcript]);
+    return run_with(
+        arguments[0],
+        arguments.slice(1, arguments.length()),
+        {
+            stderr: errors,
+            ...
+        }
+    )?
+    == 0;
+}
+
+private const fn signed_dependencies(&donor: AuthoredObject) -> Vector<String> {
+    if object_stamp(donor.object) != donor.stamp => return [];
+    var observed = Signatures::new();
+    var paths: Vector<String> = [];
+    let count = current_dependencies(donor.object, donor.identity, &observed, &paths);
+    return Vector<String>::from_slice(paths.slice(0, count));
+}
+
+private const fn compare(
+    &donor: AuthoredObject,
+    object: ObjectFile,
+    guard: str,
+    directory: str,
+    direct: bool
+) -> bool throw BuildError + FileError + ProcessError {
+    let prior = signed_dependencies(&donor);
+    if prior.is_empty() => return false;
+    if prior.contains(guard) => return false;
+    let base = join(directory, "base.i");
+    let base_deps = join(directory, "base.d");
+    let runner = join(directory, "runner.i");
+    let runner_deps = join(directory, "runner.d");
+    let errors = join(directory, "clang.stderr");
+    var packages = DependencyPackages::new(donor.object.package_headers);
+    if donor.proof.is_empty() {
+        if !preprocess(donor.object, guard, base, base_deps, errors)?
+            || (direct && !read_text(errors)?.is_empty())
+            || !probe_dependencies(&packages, base_deps, guard, prior) =>
+            return false;
+        let text = read_text(base)?;
+        if text.is_empty() => return false;
+        // Macro expansion and line splicing have already happened. All Clang
+        // asm keywords contain "asm". Leave ambiguous hits to the parser.
+        if contains(text, "asm")
+            && (!assembler_independent(donor.object, base, errors)?
+                || (direct && !read_text(errors)?.is_empty())) =>
+            return false;
+        donor.proof = &&text;
+    }
+    if !preprocess(object, guard, runner, runner_deps, errors)? => return false;
+    if (direct && !read_text(errors)?.is_empty())
+        || !probe_dependencies(&packages, runner_deps, guard, prior)
+        || donor.proof != read_text(runner)?
+        || !same_arguments(signed_dependencies(&donor), prior) =>
+        return false;
+
+    write_text(object.state_file, "")?;
+    copy_file_if_different(donor.object.path, object.path)?;
+    copy_file_if_different(donor.object.dependency_file, object.dependency_file)?;
+    return same_arguments(signed_dependencies(&donor), prior);
+}
+
+// A miss leaves the original source scheduled at its original link position.
+// Probe files are invocation-private. A preexisting path is never opened.
+const fn borrow_authored(
+    &objects: HashMap<String, AuthoredObject>,
+    key: str,
+    object: ObjectFile,
+    compiler: str,
+    sdk: str,
+    direct: bool
+) -> bool {
+    if key.is_empty() => return false;
+    let donor = objects.find_mut(key);
+    if donor == nullptr
+        || donor->object.path == object.path
+        || donor->compiler != compiler
+        || !same_arguments(donor->object.package_headers, object.package_headers)
+        || !same_arguments(nonsearch_options(donor->object), nonsearch_options(object)) =>
+        return false;
+    let guard = try {
+        canonical(join(sdk, "carven/std/build/clock_guard.hpp"))?
+    } catch {
+        BuildError(_) => String {},
+    };
+    if guard.is_empty() => return false;
+    let directory = f"{object.state_file}.proof";
+    let created = try {
+        canonical(object.source)? == object.source && create_directory_new(directory)?
+    } catch {
+        BuildError(_) | FileError(_) => false,
+    };
+    if !created => return false;
+    let matched = try {
+        compare(&*donor, object, guard, directory, direct)?
+    } catch {
+        BuildError(_) | FileError(_) | ProcessError(_) => false,
+    };
+    try {
+        for file in ["base.i", "base.d", "runner.i", "runner.d", "clang.stderr"] {
+            remove(join(directory, file))?;
+        }
+        remove(directory)?;
+    } catch {
+        FileError(_) => {},
+    }
+    return matched;
+}

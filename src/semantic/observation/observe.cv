@@ -1,0 +1,1443 @@
+import .description using {
+    binding_description,
+    describe_declaration,
+    describe_function,
+    describe_source,
+    external_cpp_name,
+    external_description
+}
+import .lexical using {
+    Binding,
+    Input,
+    NamedBinding,
+    Observation,
+    ObservationPurpose,
+    ScopeName,
+    capture_completion_scope,
+    scope_contains,
+    accessible,
+    admit,
+    binding_target,
+    capture_scope,
+    describe_bindings,
+    find_local,
+    incomplete,
+    introduce,
+    publish,
+    source_binding,
+    unavailable,
+    valid_bindings,
+}
+import .members using {
+    NameSignature,
+    SourceType,
+    bind_receiver,
+    describe_member,
+    direct_signature,
+    element_type,
+    enum_case,
+    field_context,
+    known_receiver_method,
+    nominal_type,
+    name_signature,
+    written_type
+}
+import .model using { DefinitionTarget, DocumentFacts, MemberSite, SymbolKind }
+import frontend.parsing.tree using {
+    BranchBody,
+    ExprID,
+    FailureClause,
+    GenericParameter,
+    InterpolationPart,
+    OptionalExpr,
+    PatternID,
+    SourcePath,
+    Statement,
+    SyntaxArgument,
+    SyntaxFile,
+    SyntaxTypeID,
+    TypeAnnotation,
+    initializer_name
+}
+import project.model using { ParsedModule, module_error }
+import semantic.body.context using syntax_view;
+import semantic.program.catalog using { CatalogView, function_source_index }
+import semantic.program.model using DeclID;
+import semantic.program.resolution using { lookup, lookup_operation, qualify_cpp_source_name }
+import semantic.program.standard using associated_factory;
+import semantic.type.canonical using { CppName, TypeID, simd_member }
+import semantic.type.forms using ObservedExtent;
+import source.text using { CompileError, Span, byte_span, span_bytes, trailing_name_span }
+import std::collections using { HashSet, Lookup }
+
+private const fn publish_declaration(
+    input: Input,
+    selected: DeclID,
+    span: Span,
+    &state: Observation
+) {
+    if state.purpose == .Scope => return;
+    if state.purpose == .Constants {
+        let declaration = addressof(input.catalog.declarations[selected.index]);
+        match (declaration->scope, declaration->kind) {
+            (.Module, .Constant(_)) => state.constants.push((span, selected)),
+            _ => {},
+        }
+        return;
+    }
+    publish(&state, span, declaration_binding(input, selected), false);
+    if state.purpose == .Document => describe_declaration(
+        &state.output.descriptions,
+        input.modules,
+        input.catalog,
+        input.catalog.declarations[selected.index]
+    );
+}
+
+private const fn declaration_binding(input: Input, id: DeclID) -> Binding {
+    let declaration = input.catalog.declarations[id.index];
+    var kind = SymbolKind::Type;
+    var asynchronous = false;
+    let readonly = true;
+    match declaration.kind {
+        .Function(callable) => {
+            kind = match declaration.scope {
+                .Module => .Function,
+                .Associated(_) | .Receiver(_) => .Method,
+            };
+            match declaration.origin {
+                .Source(source) => {
+                    let index = function_source_index(input.catalog, callable);
+                    let position = input.catalog.function_sources[index].declaration;
+                    asynchronous = input.modules[source.source].syntax.functions[position].asynchronous;
+                },
+                .Provided => {},
+            }
+        },
+        .Print(_)
+            | .Report(_)
+            | .Meta
+            | .ActiveCase
+            | .MetaField
+            | .Supports
+            | .MetaConstruct
+            | .Dispatch
+            | .AddressOf
+            | .Swap
+            | .Async(_) => {
+            kind = .Function;
+        },
+        .CppName(_) => { kind = .Namespace; },
+        .Constant(_) => {
+            kind = .Constant;
+        },
+        .Nominal(index) => match input.catalog.type_forms.definitions[index].body {
+            .Unbound(source) => match source {
+                .Record(module, record) => {
+                    kind = match input.modules[module].syntax.records[record].kind {
+                        .Struct => .Struct,
+                        .Class => .Class,
+                    };
+                },
+                .Enum(_, _) => {
+                    kind = .Enum;
+                },
+            },
+            _ => {},
+        },
+        _ => {},
+    }
+    let target = match declaration.origin {
+        .Source(source) => DefinitionTarget::Source(
+            input.modules[source.source].source.path,
+            source.name_span
+        ),
+        .Provided => .Provided(declaration.module, declaration.name),
+    };
+    return {
+        available: true,
+        kind: kind,
+        readonly: readonly,
+        asynchronous: asynchronous,
+        target: target,
+    };
+}
+
+private const fn selected_name(
+    input: Input,
+    name: String,
+    span: Span,
+    &state: Observation
+) -> DeclID {
+    try {
+        return lookup(input.catalog, input.module, name, span)?;
+    } catch {
+        CompileError(error) => {
+            state.output.issues.push(module_error(input.modules[input.module].source, error));
+            incomplete(&state);
+            return { index: input.catalog.declarations.length() };
+        },
+    }
+}
+
+private const fn arguments(input: Input, values: [SyntaxArgument], &state: Observation) -> void {
+    for argument in values {
+        if state.output.state == .Limited => return;
+        match argument {
+            .Projection(id) => expression(input, id, &state),
+            .Type(type) => type_use(input, type, &state),
+            .Failures(clause) => failure_clause(input, clause, &state),
+        }
+    }
+}
+
+private const fn associated(input: Input, owner: DeclID, path: SourcePath, &state: Observation) {
+    if path.parts.length() != 2 {
+        incomplete(&state);
+        return;
+    }
+    let member = path.parts[1];
+    let definition = input.catalog.declarations[owner.index];
+    match definition.kind {
+        .Vector => { match associated_factory(.Vector, member.name) {
+                .Found(_) => return,
+                .Missing => {},
+            } },
+        .Type(type) => {
+            match input.catalog.types[type.index].kind {
+                .Builtin(kind) => {
+                    match simd_member(kind, member.name, true) {
+                        .Present(_) => return,
+                        .Absent => {},
+                    }
+                    match associated_factory(.Builtin(kind), member.name) {
+                        .Found(_) => return,
+                        .Missing => {},
+                    }
+                },
+                _ => {},
+            }
+        },
+        .Nominal(index) => {
+            match input.catalog.type_forms.definitions[index].body {
+                .Unbound(source) => {
+                    match source {
+                        .Enum(_, _) => {
+                            if enum_case(input, .Found(source), member.name, member.span, &state) =>
+                                return;
+                        },
+                        .Record(_, _) => {
+                            try {
+                                let selected = lookup_operation(
+                                    input.catalog,
+                                    input.module,
+                                    state.lexical,
+                                    .Associated(owner),
+                                    member.name,
+                                    member.span
+                                )?;
+                                if selected.index != input.catalog.declarations.length() {
+                                    publish_declaration(input, selected, member.span, &state);
+                                    return;
+                                }
+                            } catch {
+                                CompileError(_) => {},
+                            }
+                        },
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    incomplete(&state);
+}
+
+private const fn external_path(
+    input: Input,
+    prefix: CppName<TypeID>,
+    path: SourcePath,
+    span: Span,
+    role: SymbolKind,
+    &state: Observation
+) {
+    // A one-part name is the explicit import selection itself. Keep its source binding.
+    if state.purpose != .Document || path.parts.length() <= 1 => return;
+    let first = path.parts.first();
+    let name = path.parts.last().span;
+    var templated = false;
+    for part in path.parts {
+        if !part.arguments.is_empty() => templated = true;
+    }
+    try {
+        let qualified = qualify_cpp_source_name(prefix, path, name)?;
+        let spelling = if templated {
+            String::from_utf8_unchecked(span_bytes(input.modules[input.module].source.bytes, span))
+        } else { external_cpp_name(qualified) };
+        if spelling.is_empty() => return;
+        let source = match role {
+            .Type => "Carven type reference",
+            .Function => "Carven call target",
+            _ => "Carven value reference",
+        };
+        let description = external_description(
+            state.output.path,
+            name,
+            spelling,
+            f"{source} via import alias {first.name}."
+        );
+        publish(
+            &state,
+            name,
+            {
+                kind: role,
+                target: description.target,
+                ...
+            },
+            false
+        );
+        state.output.descriptions.push(&&description);
+    } catch {
+        CompileError(_) => {},
+    }
+}
+
+private const fn path_use(
+    input: Input,
+    path: SourcePath,
+    span: Span,
+    role: SymbolKind,
+    &state: Observation
+) -> void {
+    for part in path.parts {
+        arguments(input, part.arguments, &state);
+    }
+    if path.parts.is_empty() => return;
+    if path.global {
+        incomplete(&state);
+        return;
+    }
+    let first = path.parts.first();
+    if first.name.is_empty() && capture_completion_scope(&state, first.span, role == .Type) =>
+        return;
+    if role != .Type {
+        let selected = find_local(state.locals, first.name);
+        if selected != state.locals.length() {
+            if !accessible(state, selected) {
+                incomplete(&state);
+                return;
+            }
+            publish(&state, first.span, state.locals[selected].value, false);
+            if path.parts.length() != 1 => incomplete(&state);
+            return;
+        }
+    }
+    let parameter = find_local(state.parameters, first.name);
+    if parameter != state.parameters.length() {
+        if !state.parameters[parameter].value.available {
+            incomplete(&state);
+            return;
+        }
+        publish(&state, first.span, state.parameters[parameter].value, false);
+        if path.parts.length() != 1 => incomplete(&state);
+        return;
+    }
+    let selected = selected_name(input, first.name, first.span, &state);
+    if selected.index == input.catalog.declarations.length() {
+        incomplete(&state);
+        return;
+    }
+    match input.catalog.declarations[selected.index].kind {
+        .CppName(prefix) => {
+            publish_declaration(input, selected, first.span, &state);
+            // The imported prefix is bound and arguments were visited above.
+            // A C++ suffix cannot name another Carven declaration.
+            if state.purpose != .References {
+                external_path(input, prefix, path, span, role, &state);
+                incomplete(&state);
+            }
+            return;
+        },
+        _ => {},
+    }
+    publish_declaration(input, selected, first.span, &state);
+    if path.parts.length() > 1 => associated(input, selected, path, &state);
+}
+
+private const fn type_use(input: Input, id: SyntaxTypeID, &state: Observation) -> void {
+    if !admit(&state) => return;
+    let type = input.syntax.types[id.index];
+    match type.kind {
+        .Named(path) => path_use(input, path, type.span, .Type, &state),
+        .Pointer(type, _) | .Slice(type) => type_use(input, type, &state),
+        .Array(type, extent) => {
+            type_use(input, type, &state);
+            expression(input, extent, &state);
+        },
+        .Callable(signature) => {
+            for parameter in signature.parameters {
+                type_use(input, parameter.value_type, &state);
+            }
+            type_use(input, signature.result, &state);
+            failure_clause(input, signature.failures, &state);
+        },
+        .Tuple(types) => {
+            for type in types {
+                type_use(input, type, &state);
+            }
+        },
+    }
+}
+
+private const fn annotation(input: Input, value: TypeAnnotation, &state: Observation) -> void {
+    match value {
+        .Inferred => {},
+        .Explicit(type) => type_use(input, type, &state),
+    }
+}
+
+private const fn failure_clause(input: Input, value: FailureClause, &state: Observation) -> void {
+    match value {
+        .Inferred => {},
+        .Explicit(types) => {
+            for type in types {
+                type_use(input, type, &state);
+            }
+        },
+    }
+}
+
+private const fn optional(input: Input, value: OptionalExpr, &state: Observation) -> void {
+    match value {
+        .None => {},
+        .Value(id) => expression(input, id, &state),
+    }
+}
+
+private const fn branch(input: Input, body: BranchBody, &state: Observation) -> void {
+    let scope = state.locals.length();
+    statements(input, body.statements, &state);
+    optional(input, body.tail, &state);
+    state.locals.truncate(scope);
+}
+
+private const fn interpolation(
+    input: Input,
+    parts: [InterpolationPart],
+    &state: Observation
+) -> void {
+    for part in parts {
+        match part.kind {
+            .Text(_) => {},
+            .Hole(id, spec) => {
+                expression(input, id, &state);
+                interpolation(input, spec, &state);
+            },
+        }
+    }
+}
+
+// A document needs every member. Reference queries discharge only sites
+// that could refer to the requested declaration.
+private const fn pending_member(&state: Observation, site: MemberSite) {
+    if state.purpose == .Document => incomplete(&state);
+    if state.purpose == .Document || state.purpose == .References =>
+        state.output.members.push(site);
+}
+
+private const fn pattern(input: Input, id: PatternID, start: usize, &state: Observation) -> void {
+    if !admit(&state) => return;
+    let source = input.syntax.patterns[id.index];
+    match source.kind {
+        .Binding(name, access) => introduce(
+            input,
+            name,
+            source.name_span,
+            {
+                start: start,
+                kind: .Variable,
+                readonly: access != .Write
+            },
+            &state
+        ),
+        .Constraint(type) => type_use(input, type, &state),
+        .Tuple(children) | .Array(children) => {
+            for child in children {
+                pattern(input, child, start, &state);
+            }
+        },
+        .Case(type, _, children) => {
+            annotation(input, type, &state);
+            pending_member(
+                &state,
+                {
+                    name: source.name_span,
+                    role: .Found(.EnumCase),
+                    end: source.span.end as usize,
+                    ...
+                }
+            );
+            for child in children {
+                pattern(input, child, start, &state);
+            }
+        },
+        .Record(type, fields, _) => {
+            annotation(input, type, &state);
+            for field in fields {
+                pending_member(
+                    &state,
+                    {
+                        name: trailing_name_span(field.span, field.name),
+                        role: .Found(.Property),
+                        end: source.span.end as usize,
+                        ...
+                    }
+                );
+                pattern(input, field.pattern, start, &state);
+            }
+        },
+        .Or(alternatives) => {
+            let prefix = state.locals.length();
+            var canonical: Vector<NamedBinding> = [];
+            var valid = true;
+            for index in 0..alternatives.length() {
+                state.locals.truncate(prefix);
+                pattern(input, alternatives[index], start, &state);
+                let current = state.locals.slice(prefix, state.locals.length());
+                if index == 0 {
+                    canonical = Vector<NamedBinding>::from_slice(current);
+                } else {
+                    if canonical.length() != current.length() => valid = false;
+                    for binding in current {
+                        let found = find_local(canonical, binding.name);
+                        if found == canonical.length() {
+                            canonical.push(binding);
+                            valid = false;
+                        } else if canonical[found].value.readonly != binding.value.readonly {
+                            valid = false;
+                        }
+                        if !binding.value.available => valid = false;
+                    }
+                }
+            }
+            state.locals.truncate(prefix);
+            state.locals.append(canonical);
+            if !valid => unavailable(&state, start);
+        },
+        .Range(first, last, _) => {
+            let bindings = state.locals;
+            state.locals.truncate(start);
+            optional(input, first, &state);
+            optional(input, last, &state);
+            state.locals = bindings;
+        },
+        _ => {},
+    }
+    if !valid_bindings(state, start) => unavailable(&state, start);
+}
+
+// Preserve context only when its declaration is available. Inferred or
+// generic types can still produce lexical facts without guessing an owner.
+private const fn local_type(
+    input: Input,
+    type: TypeAnnotation,
+    state: Observation
+) -> Lookup<SourceType> =>
+    if state.parameters.is_empty() {
+        written_type(input.module, type)
+    } else {
+        .Missing
+    };
+
+private const fn expression(input: Input, id: ExprID, &state: Observation) -> void =>
+    expected_expression(input, id, .Missing, &state);
+
+private const fn expected_expression(
+    input: Input,
+    id: ExprID,
+    expected: Lookup<SourceType>,
+    &state: Observation
+) -> void => visit_expression(input, id, expected, 0, 0, &state);
+
+private const fn visit_expression(
+    input: Input,
+    id: ExprID,
+    expected: Lookup<SourceType>,
+    call_end: usize,
+    call_arguments: usize,
+    &state: Observation
+) -> void {
+    if !admit(&state) => return;
+    let selected = input.syntax.expressions[id.index];
+    match selected.kind {
+        .Path(path) => {
+            path_use(
+                input,
+                path,
+                selected.span,
+                if call_end == 0 { .Variable } else { .Function },
+                &state
+            );
+            // path_use already resolves qualified declarations (or records
+            // an unresolved path). Only Hover needs the call's signature.
+            if call_end != 0 && path.parts.length() > 1 && state.purpose == .Document =>
+                state.output.members.push({
+                    name: path.parts.last().span,
+                    end: call_end,
+                    ...
+                });
+        },
+        .Group(value) => visit_expression(input, value, expected, call_end, call_arguments, &state),
+        .Unary(_, value) | .Await(value) | .Propagate(value) => expression(input, value, &state),
+        .ForValue(form,item) => {
+            annotation(input, form.value_type, &state);
+            expression(input, form.iterable, &state);
+            let scope = state.locals.length();
+            binding_target(
+                input,
+                form.target,
+                {
+                    start:scope,
+                    kind:.Variable,
+                    readonly:true
+                },
+                &state
+            );
+            expression(input, item, &state);
+            state.locals.truncate(scope);
+        },
+        .Range(left, right, _)
+            | .Binary(_, left, right)
+            | .Index(left, right) => {
+            expression(input, left, &state);
+            expression(input, right, &state);
+        },
+        .Call(callee, values) | .Pipeline(callee, values) => {
+            let context = match input.syntax.expressions[callee.index].kind {
+                .Case(_) => expected,
+                _ => Lookup<SourceType>::Missing,
+            };
+            visit_expression(
+                input,
+                callee,
+                context,
+                selected.span.end as usize,
+                values.length(),
+                &state
+            );
+            let signature = direct_signature(input, callee, values.length(), state);
+            for index in 0..values.length() {
+                let parameter = match signature {
+                    .Found(source) => written_type(
+                        source.module,
+                        input.modules[source.module].syntax.functions[source.function].parameters[index].value_type
+                    ),
+                    .Missing => Lookup<SourceType>::Missing,
+                };
+                expected_expression(input, values[index], parameter, &state);
+            }
+        },
+        .Lambda(lambda) => {
+            let scope = state.locals.length();
+            let enclosing = capture_scope(lambda.captures, &state);
+            for parameter in lambda.parameters {
+                annotation(input, parameter.value_type, &state);
+                let first = state.locals.length();
+                binding_target(
+                    input,
+                    parameter.target,
+                    {
+                        start: scope,
+                        kind: .Parameter,
+                        readonly: parameter.access != .Write,
+                    },
+                    &state
+                );
+                bind_receiver(
+                    input,
+                    parameter.target,
+                    first,
+                    local_type(input, parameter.value_type, state),
+                    .None,
+                    &state
+                );
+                describe_bindings(input, first, parameter.span, &state);
+            }
+            annotation(input, lambda.result, &state);
+            failure_clause(input, lambda.failures, &state);
+            let enclosing_result = state.result_type;
+            state.result_type = lambda.result;
+            statements(input, lambda.body, &state);
+            state.result_type = enclosing_result;
+            state.locals.truncate(scope);
+            state.capture_boundary = enclosing;
+        },
+        .Field(base, member) => {
+            expression(input, base, &state);
+            arguments(input, member.arguments, &state);
+            pending_member(
+                &state,
+                {
+                    name: member.span,
+                    end: if call_end == 0 { selected.span.end as usize } else { call_end },
+                    receiver_method: call_end != 0
+                        && member.arguments.is_empty()
+                        && known_receiver_method(input, base, member.name, call_arguments, state),
+                    ...
+                }
+            );
+        },
+        .Construct(type, fields, _) => {
+            annotation(input, type, &state);
+            let owner = nominal_type(
+                input,
+                match type {
+                    .Inferred => expected,
+                    .Explicit(_) => local_type(input, type, state),
+                }
+            );
+            for field in fields {
+                let (bound, field_type) = field_context(input, owner, field, &state);
+                if !bound {
+                    pending_member(
+                        &state,
+                        {
+                            name: initializer_name(field),
+                            end: selected.span.end as usize,
+                            role: .Found(.Property),
+                            ...
+                        }
+                    );
+                }
+                expected_expression(input, field.value, field_type, &state);
+            }
+        },
+        .PositionalConstruct(type, values) => {
+            annotation(input, type, &state);
+            for value in values {
+                expression(input, value, &state);
+            }
+        },
+        .Elements(values) => {
+            let element = element_type(input, expected);
+            for value in values {
+                expected_expression(input, value, element, &state);
+            }
+        },
+        .Repeat(value, count) => {
+            expected_expression(input, value, element_type(input, expected), &state);
+            expression(input, count, &state);
+        },
+        .Tuple(values) => {
+            for value in values {
+                expression(input, value, &state);
+            }
+        },
+        .Cast(value, type) => {
+            expression(input, value, &state);
+            type_use(input, type, &state);
+        },
+        .Interpolation(parts) => interpolation(input, parts, &state),
+        .If(form) => {
+            for selected in form.branches {
+                expression(input, selected.condition, &state);
+                annotation(input, selected.tested_type, &state);
+                branch(input, selected.body, &state);
+            }
+            match form.otherwise {
+                .None => {},
+                .Value(body) => branch(input, body, &state),
+            }
+        },
+        .Match(form) => {
+            expression(input, form.subject, &state);
+            let scope = state.locals.length();
+            for arm in form.arms {
+                pattern(input, arm.pattern, scope, &state);
+                optional(input, arm.guard, &state);
+                branch(input, arm.body, &state);
+                state.locals.truncate(scope);
+            }
+        },
+        .Try(form) => {
+            branch(input, form.body, &state);
+            let scope = state.locals.length();
+            for arm in form.arms {
+                var canonical: Vector<NamedBinding> = [];
+                var valid = true;
+                for index in 0..arm.alternatives.length() {
+                    state.locals.truncate(scope);
+                    match arm.alternatives[index].kind {
+                        .Wildcard => {},
+                        .Typed(type, selected) => {
+                            type_use(input, type, &state);
+                            pattern(input, selected, scope, &state);
+                        },
+                    }
+                    let current = state.locals.slice(scope, state.locals.length());
+                    if index == 0 {
+                        canonical = Vector<NamedBinding>::from_slice(current);
+                    } else {
+                        if canonical.length() != current.length() => valid = false;
+                        for binding in current {
+                            let found = find_local(canonical, binding.name);
+                            if found == canonical.length() {
+                                canonical.push(binding);
+                                valid = false;
+                            } else if canonical[found].value.readonly != binding.value.readonly {
+                                valid = false;
+                            }
+                            if !binding.value.available => valid = false;
+                        }
+                    }
+                }
+                state.locals.truncate(scope);
+                state.locals.append(canonical);
+                if !valid => unavailable(&state, scope);
+                optional(input, arm.guard, &state);
+                branch(input, arm.body, &state);
+                state.locals.truncate(scope);
+            }
+        },
+        .ConstBlock(block) => {
+            let scope = state.locals.length();
+            statements(input, block.body, &state);
+            state.locals.truncate(scope);
+        },
+        .Case(name) => {
+            let owner = nominal_type(input, expected);
+            let name_span = trailing_name_span(selected.span, name);
+            if !enum_case(input, owner, name, name_span, &state) {
+                pending_member(
+                    &state,
+                    {
+                        name: name_span,
+                        end: if call_end == 0 { selected.span.end as usize } else { call_end },
+                        ...
+                    }
+                );
+            }
+        },
+        _ => {},
+    }
+}
+
+private const fn statements(input: Input, values: [Statement], &state: Observation) -> void {
+    for value in values {
+        if !admit(&state) => return;
+        match value.kind {
+            .Bind(target, kind, type, initializer) => {
+                annotation(input, type, &state);
+                expected_expression(input, initializer, local_type(input, type, state), &state);
+                let start = state.locals.length();
+                binding_target(
+                    input,
+                    target,
+                    {
+                        start: start,
+                        kind: if kind == .Const { .Constant } else { .Variable },
+                        readonly: kind != .Var
+                    },
+                    &state
+                );
+                bind_receiver(
+                    input,
+                    target,
+                    start,
+                    local_type(input, type, state),
+                    .Value(initializer),
+                    &state
+                );
+                let end = match type {
+                    .Explicit(id) =>
+                        input.syntax.types[id.index].span.end as usize,
+                    .Inferred =>
+                        input.syntax.binding_targets[
+                            target.index
+                        ].span.end as usize,
+                };
+                describe_bindings(input, start, byte_span(value.span.start as usize, end), &state);
+                if !valid_bindings(state, start) => unavailable(&state, start);
+            },
+            .ConstBlock(target, initializer) => {
+                expression(input, initializer, &state);
+                let scope = state.locals.length();
+                binding_target(
+                    input,
+                    target,
+                    {
+                        start: scope,
+                        kind: .Constant,
+                        readonly: true
+                    },
+                    &state
+                );
+            },
+            .Assign(left, _, right) => {
+                expression(input, left, &state);
+                expression(input, right, &state);
+            },
+            .Return(selected) => expected_expression(
+                input,
+                selected,
+                local_type(input, state.result_type, state),
+                &state
+            ),
+            .Update(selected, _)
+                | .Throw(selected)
+                | .Expression(selected)
+                | .Control(selected) => expression(input, selected, &state),
+            .While(condition, body) => {
+                optional(input, condition, &state);
+                let scope = state.locals.length();
+                statements(input, body, &state);
+                state.locals.truncate(scope);
+            },
+            .CFor(form) => {
+                let scope = state.locals.length();
+                statements(input, form.initializer, &state);
+                expression(input, form.condition, &state);
+                let header = state.locals.length();
+                statements(input, form.steps, &state);
+                state.locals.truncate(header);
+                statements(input, form.body, &state);
+                state.locals.truncate(scope);
+            },
+            .For(form) => {
+                annotation(input, form.value_type, &state);
+                expression(input, form.iterable, &state);
+                let scope = state.locals.length();
+                binding_target(
+                    input,
+                    form.target,
+                    {
+                        start: scope,
+                        kind: .Variable,
+                        readonly: form.access == .Read
+                    },
+                    &state
+                );
+                statements(input, form.body, &state);
+                state.locals.truncate(scope);
+            },
+            _ => {},
+        }
+    }
+}
+
+private const fn generic_parameters(
+    input: Input,
+    values: [GenericParameter],
+    declared: bool,
+    &state: Observation
+) {
+    for parameter in values {
+        if !admit(&state) => return;
+        var binding = source_binding(
+            input.modules[input.module].source.path,
+            parameter.name_span,
+            .TypeParameter,
+            true,
+            false
+        );
+        if find_local(state.parameters, parameter.name) != state.parameters.length() {
+            binding.available = false;
+            incomplete(&state);
+        }
+        if declared {
+            publish(&state, parameter.name_span, binding, true);
+            if binding.available && state.purpose == .Document => state.output.descriptions.push(
+                binding_description(
+                    input.modules[input.module],
+                    parameter.name_span,
+                    parameter.span
+                )
+            );
+        }
+        state.parameters.push({
+            name: parameter.name,
+            value: binding,
+            ...
+        });
+        if !declared => continue;
+        for bound in parameter.bounds {
+            if !admit(&state) => return;
+            let selected = selected_name(input, bound.name, bound.span, &state);
+            if selected.index == input.catalog.declarations.length() {
+                incomplete(&state);
+                continue;
+            }
+            match input.catalog.declarations[selected.index].kind {
+                .Function(_) => publish_declaration(input, selected, bound.span, &state),
+                _ => incomplete(&state),
+            }
+        }
+    }
+}
+
+private const fn observe_native_imports(input: Input, syntax: SyntaxFile, &state: Observation) {
+    let names = addressof(input.catalog.scopes[input.module].native_names);
+    for header in syntax.headers {
+        match header.selection {
+            .Explicit(selections) => {
+                for selection in selections {
+                    if !admit(&state) => return;
+                    let selected = names->find(selection.local_name);
+                    if selected == nullptr => continue;
+                    let declaration = input.catalog.declarations[selected->index];
+                    let declared_here = match declaration.origin {
+                        .Source(source) => source.name_span.start == selection.local_span.start,
+                        .Provided => false,
+                    };
+                    publish(
+                        &state,
+                        selection.local_span,
+                        declaration_binding(input, *selected),
+                        declared_here
+                    );
+                    if state.purpose == .Document => describe_declaration(
+                        &state.output.descriptions,
+                        input.modules,
+                        input.catalog,
+                        declaration
+                    );
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+private const fn observe_syntax(input: Input, syntax: SyntaxFile, &state: Observation) {
+    let catalog = input.catalog;
+    if state.purpose == .Document || state.purpose == .References {
+        for imported in catalog.imports {
+            if imported.module != input.module => continue;
+            if !admit(&state) => return;
+            let binding = declaration_binding(input, imported.declaration);
+            if state.purpose == .Document => describe_declaration(
+                &state.output.descriptions,
+                input.modules,
+                input.catalog,
+                input.catalog.declarations[imported.declaration.index]
+            );
+            publish(&state, imported.name_span, binding, false);
+            if imported.local_span.start != imported.name_span.start {
+                publish(&state, imported.local_span, binding, true);
+            }
+        }
+        observe_native_imports(input, syntax, &state);
+    }
+
+    for record in syntax.records {
+        if !scope_contains(state, record.span) => continue;
+        if !admit(&state) => return;
+        let kind: SymbolKind = match record.kind {
+            .Struct => .Struct,
+            .Class => .Class
+        };
+        publish(
+            &state,
+            record.name_span,
+            source_binding(state.output.path, record.name_span, kind, true, false),
+            true
+        );
+        if state.purpose == .Document => describe_source(
+            &state.output.descriptions,
+            input.modules[input.module],
+            record.name_span,
+            record.signature_span,
+            record.span.start as usize
+        );
+        generic_parameters(input, record.generic_parameters, true, &state);
+        for field in record.fields {
+            if !admit(&state) => return;
+            publish(
+                &state,
+                field.span,
+                source_binding(state.output.path, field.span, .Property, false, false),
+                true
+            );
+            if state.purpose == .Document =>
+                describe_member(input, input.module, field.span, field.signature_span, &state);
+            annotation(input, field.value_type, &state);
+        }
+        state.parameters.clear();
+    }
+    for declaration in syntax.enums {
+        if !scope_contains(state, declaration.span) => continue;
+        if !admit(&state) => return;
+        publish(
+            &state,
+            declaration.name_span,
+            source_binding(state.output.path, declaration.name_span, .Enum, true, false),
+            true
+        );
+        if state.purpose == .Document => describe_source(
+            &state.output.descriptions,
+            input.modules[input.module],
+            declaration.name_span,
+            declaration.signature_span,
+            declaration.span.start as usize
+        );
+        generic_parameters(input, declaration.generic_parameters, true, &state);
+        annotation(input, declaration.underlying, &state);
+        for item in declaration.cases {
+            if !admit(&state) => return;
+            publish(
+                &state,
+                item.name_span,
+                source_binding(state.output.path, item.name_span, .EnumCase, true, false),
+                true
+            );
+            if state.purpose == .Document =>
+                describe_member(input, input.module, item.name_span, item.span, &state);
+            for type in item.payload {
+                type_use(input, type, &state);
+            }
+        }
+        state.parameters.clear();
+    }
+    for declaration in syntax.constants {
+        if !scope_contains(state, declaration.span) => continue;
+        if !admit(&state) => return;
+        publish(
+            &state,
+            declaration.name_span,
+            source_binding(state.output.path, declaration.name_span, .Constant, true, false),
+            true
+        );
+        if state.purpose == .Document => describe_source(
+            &state.output.descriptions,
+            input.modules[input.module],
+            declaration.name_span,
+            declaration.signature_span,
+            declaration.span.start as usize
+        );
+        annotation(input, declaration.value_type, &state);
+        expected_expression(
+            input,
+            declaration.initializer,
+            local_type(input, declaration.value_type, state),
+            &state
+        );
+    }
+
+    for function in syntax.functions {
+        if !scope_contains(state, function.span) => continue;
+        if !admit(&state) => return;
+        var kind = SymbolKind::Function;
+        match function.owner {
+            .Module => {},
+            .Associated(owner) | .Receiver(owner) => {
+                kind = .Method;
+                let record = syntax.records[owner.index];
+                generic_parameters(input, record.generic_parameters, false, &state);
+                let selected = selected_name(input, record.name, record.name_span, &state);
+                if selected.index != catalog.declarations.length() =>
+                    state.lexical = .Class(selected);
+            },
+        }
+        if function.role == .Named {
+            publish(
+                &state,
+                function.name_span,
+                source_binding(
+                    state.output.path,
+                    function.name_span,
+                    kind,
+                    true,
+                    function.asynchronous
+                ),
+                true
+            );
+            if state.purpose == .Document => describe_function(
+                &state.output.descriptions,
+                input.modules[input.module],
+                function
+            );
+        }
+        generic_parameters(input, function.generic_parameters, true, &state);
+        // Value parameters enter scope at the result, not in parameter types.
+        for parameter in function.parameters {
+            annotation(input, parameter.value_type, &state);
+        }
+        failure_clause(input, function.failures, &state);
+        for parameter in function.parameters {
+            let start = state.locals.length();
+            binding_target(
+                input,
+                parameter.target,
+                {
+                    start: 0,
+                    kind: .Parameter,
+                    readonly: parameter.access != .Write
+                },
+                &state
+            );
+            bind_receiver(
+                input,
+                parameter.target,
+                start,
+                local_type(input, parameter.value_type, state),
+                .None,
+                &state
+            );
+            describe_bindings(input, start, parameter.signature_span, &state);
+        }
+        annotation(input, function.result, &state);
+        state.result_type = function.result;
+        match function.body {
+            .Source(body) => statements(input, body, &state),
+            .Native(_) => {},
+        }
+        state.locals.clear();
+        state.parameters.clear();
+        state.lexical = .Module;
+        state.result_type = .Inferred;
+    }
+
+    for block in syntax.const_blocks {
+        if scope_contains(state, syntax.expressions[block.index].span) =>
+            expression(input, block, &state);
+    }
+    for declared in syntax.tests {
+        if !scope_contains(state, declared.span) => continue;
+        if !admit(&state) => return;
+        statements(input, declared.body, &state);
+        state.locals.clear();
+    }
+}
+
+struct ScopeNames {
+    signature: NameSignature,
+    entries: Vector<ScopeName>,
+    type_position: bool,
+    limited: bool,
+}
+
+private const fn add_module_name(
+    input: Input,
+    name: str,
+    marker: Span,
+    &entries: Vector<ScopeName>,
+    &seen: HashSet<String>,
+    &remaining: usize
+) {
+    if remaining == 0 => return;
+    --remaining;
+    let key: String = name;
+    if name.is_empty() || !seen.insert(&&key) => return;
+    try {
+        let id = lookup(input.catalog, input.module, name, marker)?;
+        if id.index == input.catalog.declarations.length() => return;
+        entries.push({
+            name: name,
+            binding: declaration_binding(input, id),
+        });
+    } catch {
+        CompileError(_) => {},
+    }
+}
+
+const fn observe_scope_names(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    module: usize,
+    marker: Span,
+    call: str,
+    &remaining: usize
+) -> ScopeNames {
+    let input = Input {
+        modules: modules,
+        catalog: catalog,
+        module: module,
+        syntax: syntax_view(modules[module].syntax, modules[module].source.bytes),
+    };
+    var state = Observation {
+        output: {
+            path: modules[module].source.path,
+            state: .Complete,
+            ...
+        },
+        lexical: .Module,
+        purpose: .Scope,
+        member_descriptions: HashSet<(usize, u32, u32)>::new(),
+        remaining: remaining,
+        scope: {
+            target: .Found(marker),
+            ...
+        },
+        ...
+    };
+    observe_syntax(input, modules[module].syntax, &state);
+
+    remaining = state.remaining;
+    var limited = !state.scope.reached || state.output.state == .Limited;
+    let type_position = state.scope.type_position;
+    if !call.is_empty() {
+        if limited || type_position => return {
+            limited: limited,
+            ...
+        };
+        match state.scope.shadowed {
+            .Found(seen) if !seen.contains(call) => return {
+                signature: name_signature(input, call, marker),
+                ...
+            },
+            _ => return {},
+        }
+    }
+    match &state.scope.shadowed {
+        .Found(&seen) => {
+            limited = append_module_scope(input, marker, &state.scope.names, &seen, &remaining)
+                || limited;
+        },
+        .Missing => {
+            var seen = HashSet<String>::new();
+            limited = append_module_scope(input, marker, &state.scope.names, &seen, &remaining)
+                || limited;
+        },
+    }
+    let capture = (&&state).scope;
+    return {
+        signature: .Missing,
+        entries: (&&capture).names,
+        type_position: type_position,
+        limited: limited
+    };
+}
+
+private const fn append_module_scope(
+    input: Input,
+    marker: Span,
+    &entries: Vector<ScopeName>,
+    &seen: HashSet<String>,
+    &remaining: usize
+) -> bool {
+    let catalog = input.catalog;
+    let scope = addressof(catalog.scopes[input.module]);
+    for entry in scope->explicit_names.entries() {
+        if remaining == 0 => break;
+        add_module_name(input, entry.key, marker, &entries, &seen, &remaining);
+    }
+    for entry in scope->declarations.entries() {
+        if remaining == 0 => break;
+        add_module_name(input, entry.key, marker, &entries, &seen, &remaining);
+    }
+    if scope->wildcards_complete {
+        for entry in scope->wildcard_names.entries() {
+            if remaining == 0 => break;
+            add_module_name(input, entry.key, marker, &entries, &seen, &remaining);
+        }
+    }
+    for id in catalog.defaults {
+        if remaining == 0 => break;
+        add_module_name(
+            input,
+            catalog.declarations[id.index].name,
+            marker,
+            &entries,
+            &seen,
+            &remaining
+        );
+    }
+    for entry in scope->native_names.entries() {
+        if remaining == 0 => break;
+        add_module_name(input, entry.key, marker, &entries, &seen, &remaining);
+    }
+    return remaining == 0 || !scope->wildcards_complete;
+}
+
+struct BindingObservations {
+    facts: DocumentFacts,
+    remaining: usize,
+}
+
+const fn observe_module(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    module: usize,
+    budget: usize,
+    purpose: ObservationPurpose
+) -> BindingObservations {
+    let input = Input {
+        modules: modules,
+        catalog: catalog,
+        module: module,
+        syntax: syntax_view(modules[module].syntax, modules[module].source.bytes)
+    };
+    var state = Observation {
+        output: {
+            path: modules[module].source.path,
+            state: .Complete,
+            ...
+        },
+        lexical: .Module,
+        purpose: purpose,
+        member_descriptions: HashSet<(usize, u32, u32)>::new(),
+        remaining: budget,
+        ...
+    };
+    observe_syntax(input, modules[module].syntax, &state);
+    let remaining = state.remaining;
+    return {
+        facts: (&&state).output,
+        remaining: remaining
+    };
+}
+
+struct ConstantTargets {
+    declarations: Vector<DeclID>,
+    references: Vector<(Span, DeclID)>,
+    extents: Vector<ObservedExtent>,
+}
+
+// Reuse the source-binding walker and its shadowing rules without building its
+// descriptions. Own declarations are selected before references in this file.
+const fn observe_constants(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    module: usize,
+    budget: usize
+) -> ConstantTargets {
+    let syntax = addressof(modules[module].syntax);
+    let input = Input {
+        modules: modules,
+        catalog: catalog,
+        module: module,
+        syntax: syntax_view(*syntax, modules[module].source.bytes)
+    };
+    var state = Observation {
+        output: {
+            path: modules[module].source.path,
+            state: .Complete,
+            ...
+        },
+        lexical: .Module,
+        purpose: .Constants,
+        member_descriptions: HashSet<(usize, u32, u32)>::new(),
+        remaining: budget,
+        ...
+    };
+    var declared: Vector<DeclID> = [];
+    for constant in syntax->constants {
+        if !admit(&state) => break;
+        let id = selected_name(input, constant.name, constant.name_span, &state);
+        if id.index == catalog.declarations.length() => continue;
+        let declaration = addressof(catalog.declarations[id.index]);
+        match declaration->origin {
+            .Source(site) if site.source == module
+                && site.name_span.start == constant.name_span.start =>
+                declared.push(id),
+            _ => {},
+        }
+    }
+    if state.remaining != 0 => observe_syntax(input, *syntax, &state);
+    return {
+        declarations: &&declared,
+        extents: [],
+        references: (&&state).constants
+    };
+}

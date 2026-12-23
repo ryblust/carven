@@ -1,0 +1,130 @@
+import .contracts using callable_state;
+import .equations using equation;
+import .product using { SourceContracts, change_selection, source_flow_input }
+import .selection using CallableSelection;
+import project.model using ParsedModule;
+import semantic.failure.graph using { current_terms, intern_failures }
+import semantic.flow.control.reflow using refresh_actual;
+import semantic.program.catalog using { Catalog, catalog_view, update_failures }
+import semantic.program.inputs using ReadPort;
+import semantic.program.model using {
+    AnalysisError,
+    CallableID,
+    ConstructionRequest,
+    ContractDemand,
+    StaticValues
+}
+import semantic.type.forms using { FailureRef, same_failure_ref }
+import source.text using CompileError;
+
+private const fn enqueue(&pending: Vector<usize>, &queued: Vector<bool>, function: usize) {
+    while queued.length() <= function {
+        queued.push(false);
+    }
+    if !queued[function] {
+        queued[function] = true;
+        pending.push(function);
+    }
+}
+
+private const fn unchanged(previous: [FailureRef], failure: FailureRef) -> bool =>
+    previous.length() == 1 && same_failure_ref(previous[0], failure);
+
+private const fn publish_failures(
+    &catalog: Catalog,
+    callable: CallableID,
+    actual: [FailureRef]
+) -> bool {
+    if equation(catalog.callables, callable).failure_explicit => return false;
+    let terms = current_terms(catalog_view(catalog).type_forms, catalog.callables, actual);
+    if terms.is_empty() {
+        if equation(catalog.callables, callable).failures.is_empty() => return false;
+        update_failures(&catalog, callable, []);
+    } else {
+        let failure = intern_failures(&catalog.output.type_forms, { terms: &&terms });
+        if unchanged(equation(catalog.callables, callable).failures, failure) => return false;
+        update_failures(&catalog, callable, [failure]);
+    }
+    return true;
+}
+
+private const fn refresh_product(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    &contracts: SourceContracts,
+    callable: CallableID,
+    values: StaticValues
+) throw AnalysisError + ConstructionRequest {
+    contracts.products[callable.index].dependencies = .Missing;
+    let input = source_flow_input(
+        modules,
+        catalog_view(catalog),
+        callable,
+        values,
+        ReadPort::none()
+    );
+    try {
+        let actual = match contracts.products[callable.index].implementation {
+            .Source(&body) => refresh_actual(input, &body)?,
+            .Native(_) => contracts.products[callable.index].summary.actual,
+            .Provided(_) | .Reserved => {
+                assert(false, "source construction precedes flow replay");
+            },
+        };
+        contracts.products[callable.index].summary.actual = &&actual;
+    } catch {
+        CompileError(error) => throw AnalysisError {
+            module: input.module,
+            error: error
+        },
+    }
+}
+
+// Both preparation and final admission use this one failure solver. A changed
+// callee failure set replays the existing typed product.
+const fn solve_failures(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    &contracts: SourceContracts,
+    selection: CallableSelection,
+    values: StaticValues,
+    demand: ContractDemand,
+    prepared: [bool]
+) throw AnalysisError + ConstructionRequest {
+    change_selection(&contracts);
+    let callables = selection.members();
+    let callers = selection.dependents();
+    var pending: Vector<usize> = [];
+    // The initial prefix is implicit. Allocate a membership table only if
+    // a change can actually wake an already visited caller.
+    var queued: Vector<bool> = [];
+    var first = 0usize;
+    while first < callables.length() || !pending.is_empty() {
+        let selected = if first < callables.length() {
+            let current = first;
+            first += 1;
+            current
+        } else {
+            let current = pending.pop();
+            queued[current] = false;
+            current
+        };
+        let source = callables[selected];
+        // With no failure origin the inferred equation is already at its
+        // least solution. Only admission needs the tracked flow and active nodes.
+        if demand == .Admission
+            && (prepared.is_empty() || !prepared[selected])
+            && callable_state(catalog.callables, source) == .HeadReady
+            && !contracts.products[source.index].demands.failure_flow
+            && contracts.products[source.index].summary.actual.is_empty() =>
+            continue;
+        refresh_product(modules, &catalog, &contracts, source, values)?;
+        let actual: [FailureRef] = contracts.products[source.index].summary.actual;
+        if publish_failures(&catalog, source, actual) {
+            for caller in callers[selected] {
+                if caller >= first => continue;
+                enqueue(&pending, &queued, caller);
+            }
+        }
+    }
+}

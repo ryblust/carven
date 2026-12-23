@@ -1,0 +1,311 @@
+import .admit using { SourceBodyView, source_view }
+import .prepare using scalar_snapshot;
+import backend.target.constant using frozen_scalar;
+import semantic.callable.contracts using function_contract;
+import semantic.program.model using {
+    CheckedControlKind,
+    CheckedExpression,
+    CheckedOptionalValue,
+    CheckedParameter,
+    CheckedProgramView,
+    FunctionID,
+    RegionID,
+    StaticRootID,
+    ValueID,
+}
+import semantic.type.canonical using TypeID;
+import std::collections using Lookup;
+
+struct SelectedLeaf {
+    target: FunctionID,
+    wait: Lookup<BuiltinWait>,
+    result: CheckedOptionalValue,
+    result_type: TypeID,
+}
+
+enum BuiltinWaitKind {
+    YieldOnce,
+    Checkpoint,
+    CancelPoint,
+}
+
+struct BuiltinWait {
+    target: FunctionID,
+    kind: BuiltinWaitKind,
+}
+
+const fn await_operation(
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    operand: ValueID
+) -> ValueID =>
+    match expressions[operand.index].kind {
+        .Take(value) => value,
+        _ => operand,
+    };
+
+const fn builtin_wait(
+    program: CheckedProgramView,
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    operation: ValueID
+) -> Lookup<BuiltinWait> =>
+    match expressions[operation.index].kind {
+        .Call(.Instance(target), arguments) if arguments.is_empty() =>
+            match program.functions[target.index].body {
+                .Provided(.YieldOnce) => .Found({
+                    target: target,
+                    kind: .YieldOnce
+                }),
+                .Provided(.Checkpoint) => .Found({
+                    target: target,
+                    kind: .Checkpoint
+                }),
+                .Provided(.CancelPoint) => .Found({
+                    target: target,
+                    kind: .CancelPoint
+                }),
+                _ => .Missing,
+            },
+        _ => .Missing,
+    };
+
+const fn leaf_body(program: CheckedProgramView, leaf: SelectedLeaf) -> SourceBodyView =>
+    match program.functions[leaf.target.index].body {
+        .Source(body) => source_view(body),
+        _ => {
+            assert(false, "a selected leaf has a checked source body");
+        },
+    };
+
+// Select the effects on one checked path. Conditions may read only frozen
+// booleans and scalar parameters with known snapshots at this call site.
+private enum LeafExit {
+    Next,
+    Return(CheckedOptionalValue),
+    Unknown,
+}
+
+class LeafPath {
+    program: CheckedProgramView,
+    body: SourceBodyView,
+    caller: [CheckedExpression<TypeID, Vector<TypeID>>],
+    parameters: [CheckedParameter],
+    arguments: [ValueID],
+    reads: Vector<StaticRootID>,
+    wait: Lookup<BuiltinWait>,
+    budget: usize,
+
+    private const fn enter(&self) -> bool {
+        if self.budget == 0 => return false;
+        self.budget -= 1;
+        return true;
+    }
+
+    private const fn parameter(self, local: usize) -> Lookup<usize> {
+        for index in 0..self.parameters.length() {
+            if self.parameters[index].local_id == local => return .Found(index);
+        }
+        return .Missing;
+    }
+
+    private const fn condition(&self, id: ValueID, caller: bool) -> Lookup<bool> {
+        if !self.enter() => return .Missing;
+        let expressions = if caller { self.caller } else { self.body.expressions };
+        return match expressions[id.index].kind {
+            .Boolean(value) => .Found(value),
+            .Constant(reference) if reference.projection.is_empty() => {
+                match frozen_scalar(self.program, reference.root) {
+                    .Boolean(_, bit) => {
+                        self.reads.push(reference.root);
+                        .Found(bit)
+                    },
+                    _ => .Missing,
+                }
+            },
+            .Local(local) if !caller => match self.parameter(local) {
+                .Found(index) => self.condition(self.arguments[index], true),
+                .Missing => .Missing,
+            },
+            .Unary(.Not, operand) => match self.condition(operand, caller) {
+                .Found(value) => .Found(!value),
+                .Missing => .Missing,
+            },
+            _ => .Missing,
+        };
+    }
+
+    private const fn scalar(&self, id: ValueID) -> bool {
+        if !self.enter() => return false;
+        let value = addressof(self.body.expressions[id.index]);
+        if !scalar_snapshot(self.program.types, value->value_type)
+            || !value->pending.is_empty()
+            || !value->temporary_backings.is_empty() =>
+            return false;
+        return match value->kind {
+            .Integer(_) | .Floating(_) | .Character(_) | .Boolean(_) | .Constant(_) | .Default =>
+                true,
+            .Local(local) => match self.parameter(local) {
+                .Found(_) => true,
+                .Missing => false,
+            },
+            .Unary(_, operand) => self.scalar(operand),
+            .Binary(_, left, right) => self.scalar(left) && self.scalar(right),
+            _ => false,
+        };
+    }
+
+    // Only a fresh source struct built entirely from scalar snapshots can be
+    // reconstructed at the await site. Its fields own no cleanup or backing.
+    private const fn result(&self, id: ValueID) -> bool {
+        let value = addressof(self.body.expressions[id.index]);
+        match value->kind {
+            .Construct(fields) => {
+                if !self.enter()
+                    || !value->pending.is_empty()
+                    || !value->temporary_backings.is_empty() =>
+                    return false;
+                match self.program.types[value->value_type.index].kind {
+                    .Record(index) => {
+                        let record = addressof(self.program.records[index]);
+                        if record->kind != .Struct || record->origin != .Declared => return false;
+                        for field in fields {
+                            let type = record->fields[field.field].value_type;
+                            if type.index != self.body.expressions[field.value.index].value_type.index
+                                || !self.scalar(field.value) =>
+                                return false;
+                        }
+                        return true;
+                    },
+                    _ => return false,
+                }
+            },
+            _ => return self.scalar(id),
+        }
+    }
+
+    private const fn select_wait(&self, id: ValueID) -> bool {
+        match self.wait {
+            .Found(_) => return false,
+            .Missing => {},
+        }
+        match self.body.expressions[id.index].kind {
+            .Await(operand) => {
+                let operation = await_operation(self.body.expressions, operand);
+                match builtin_wait(self.program, self.body.expressions, operation) {
+                    .Found(wait) => {
+                        self.wait = .Found(wait);
+                        return true;
+                    },
+                    .Missing => return false,
+                }
+            },
+            _ => return false,
+        }
+    }
+
+    private const fn control(&self, kind: CheckedControlKind<TypeID, Vector<TypeID>>) -> LeafExit {
+        match kind {
+            .If(branches, otherwise) => {
+                for branch in branches {
+                    match self.condition(branch.condition, false) {
+                        .Found(true) => return self.region(branch.body),
+                        .Found(false) => {},
+                        .Missing => return .Unknown,
+                    }
+                }
+                return match otherwise {
+                    .Present(body) => self.region(body),
+                    .Absent => .Next,
+                };
+            },
+            .Region(body) => return self.region(body),
+            _ => return .Unknown,
+        }
+    }
+
+    private const fn region(&self, id: RegionID) -> LeafExit {
+        if !self.enter() => return .Unknown;
+        let region = addressof(self.body.regions[id.index]);
+        for statement in region->statements {
+            let exit: LeafExit = match statement.kind {
+                .Return(value) if self.result(value) => .Return(.Present(value)),
+                .Return(value) if self.select_wait(value) => .Return(.Absent),
+                .ReturnVoid => .Return(.Absent),
+                .Expression(value) if self.select_wait(value) => .Next,
+                .Control(id) => self.control(self.body.controls[id.index].kind),
+                _ => .Unknown,
+            };
+            match exit {
+                .Next => {},
+                _ => return exit,
+            }
+        }
+        return match region->result {
+            .Absent => .Next,
+            .Present(_) => .Unknown,
+        };
+    }
+
+    const fn select(
+        program: CheckedProgramView,
+        source: usize,
+        caller: [CheckedExpression<TypeID, Vector<TypeID>>],
+        target: FunctionID,
+        arguments: [ValueID],
+        &reads: Vector<StaticRootID>,
+    ) -> Lookup<SelectedLeaf> {
+        let function = addressof(program.functions[target.index]);
+        var checked = SourceBodyView {};
+        match function->body {
+            .Source(body) => { checked = source_view(body); },
+            _ => return .Missing,
+        }
+        let definition = program.callables[function->callable.index].definition;
+        match program.declarations[definition.index].origin {
+            .Source(origin) if origin.source == source => {},
+            _ => return .Missing,
+        }
+        let signature = function_contract(program.callables, *function);
+        let unit = match program.types[signature.result.index].kind {
+            .Builtin(.Void) => true,
+            _ => false,
+        };
+        if !signature.asynchronous || !signature.failures.is_empty() => return .Missing;
+        match program.types[signature.result.index].kind {
+            .Record(_) => {},
+            _ if !unit && !scalar_snapshot(program.types, signature.result) => return .Missing,
+            _ => {},
+        }
+        for index in 0..arguments.length() {
+            let parameter = signature.parameters[function->parameters[index].source_index];
+            if parameter.access != .Read
+                || !scalar_snapshot(program.types, parameter.value_type)
+                || parameter.value_type.index != caller[arguments[index].index].value_type.index =>
+                return .Missing;
+        }
+        var path = LeafPath {
+            program: program,
+            body: checked,
+            caller: caller,
+            parameters: function->parameters,
+            arguments: arguments,
+            wait: .Missing,
+            budget: 64,
+            ...
+        };
+        let exit = path.region(checked.region);
+        let wait = path.wait;
+        reads = (&&path).reads;
+        var result: CheckedOptionalValue = .Absent;
+        match exit {
+            .Return(value) => { result = value; },
+            .Next if unit => {},
+            _ => return .Missing,
+        }
+        return .Found({
+            target: target,
+            wait: wait,
+            result: result,
+            result_type: signature.result,
+        });
+    }
+}

@@ -1,0 +1,8 @@
+struct Pair {
+    left: i32,
+    right: i32
+}
+fn make_pair() -> Pair => {
+    left: 3,
+    right: 7
+};

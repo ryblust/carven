@@ -1,0 +1,166 @@
+import std::async using cancel_requested as cancellation_pending;
+import std::async using checkpoint as cooperate;
+import std::async using *;
+
+private const async fn mark(&trace: i32, digit: i32) {
+    trace = trace * 10 + digit;
+}
+
+private const async fn scheduled() => await yield_once();
+
+private const async fn fifo() -> i32 {
+    var trace = 0;
+    async let first = mark(&trace, 2);
+    async let second = mark(&trace, 3);
+    let pending = scheduled();
+    trace = 1;
+    await pending;
+    trace = trace * 10 + 4;
+    await first;
+    await second;
+    return trace;
+}
+
+private const async fn loop_exit() -> i32 {
+    var trace = 0;
+    for index in 0..2 {
+        async let child = mark(&trace, 1);
+        cancel(child);
+        if index == 0 => continue;
+        break;
+    }
+    return trace;
+}
+
+private const fn cold_checkpoint() -> Operation<void> => cooperate();
+
+private const async fn cooperative() {
+    await cooperate();
+}
+
+private const async fn worker(&trace: i32, stored: bool) {
+    trace = trace * 10 + 1;
+    if stored {
+        let pending = cold_checkpoint();
+        let moved = &&pending;
+        await moved;
+    } else {
+        await cooperative();
+    }
+    trace = trace * 10 + 3;
+}
+
+private const async fn before_yield() -> bool {
+    var trace = 0;
+    async let child = worker(&trace, false);
+    async let marker = mark(&trace, 2);
+    cancel(child);
+    let (index, cancelled) = await wait_ready(child, marker);
+    await close(child);
+    await marker;
+    return index == 0 && cancelled && trace == 12;
+}
+
+private const async fn during_yield(stored: bool) -> bool {
+    var trace = 0;
+    async let child = worker(&trace, stored);
+    await yield_once();
+    let started = trace == 1;
+    cancel(child);
+    let (_, cancelled) = await wait_ready(child);
+    await close(child);
+    return started && cancelled && trace == 1;
+}
+
+private const async fn ignore_cancellation(&trace: i32) {
+    let _ = cooperate();
+    await scheduled();
+    trace = 9;
+}
+
+private const async fn nonaccepting_yield() -> bool {
+    var trace = 0;
+    async let child = ignore_cancellation(&trace);
+    cancel(child);
+    let (_, cancelled) = await wait_ready(child);
+    await child;
+    return !cancelled && trace == 9;
+}
+
+private const async fn immediate_point() => await cancel_point();
+
+private const async fn observe_point() {
+    await immediate_point();
+}
+
+private const async fn accepts_cancel_immediately() -> bool {
+    async let child = observe_point();
+    cancel(child);
+    let (_, cancelled) = await wait_ready(child);
+    await close(child);
+    return cancelled;
+}
+
+private const fn request_count() -> i32 {
+    var count = 0;
+    for _ in 0..2 {
+        if cancellation_pending() => count += 1;
+    }
+    return count;
+}
+
+private const async fn read_request() -> bool => cancellation_pending();
+
+private const async fn inherited_request() -> bool {
+    let before_start = cancellation_pending();
+    async let descendant = read_request();
+    let inherited = await descendant;
+    return before_start && inherited;
+}
+
+private const async fn request_during_yield(&before: i32) -> i32 {
+    before = request_count();
+    await yield_once();
+    return request_count();
+}
+
+private const async fn requests() -> bool {
+    var before = -1;
+    async let suspended = request_during_yield(&before);
+    await yield_once();
+    cancel(suspended);
+    let after = await suspended;
+
+    async let subtree = inherited_request();
+    async let sibling = read_request();
+    cancel(subtree);
+    let inherited = await subtree;
+    let sibling_requested = await sibling;
+    return before == 0 && after == 2 && inherited && !sibling_requested && !cancellation_pending();
+}
+
+private const async fn exercise() -> (i32, bool, bool, bool, bool, bool, i32) {
+    var trace = 0;
+    await immediate_point();
+    await worker(&trace, true);
+    return (
+        await fifo(),
+        await before_yield(),
+        await during_yield(false),
+        await during_yield(true),
+        await nonaccepting_yield(),
+        await accepts_cancel_immediately(),
+        trace,
+    );
+}
+
+private const observed = await exercise();
+private const requested = await requests();
+
+private async fn main() {
+    assert(observed == (1234, true, true, true, true, true, 13));
+    assert(await exercise() == observed);
+    assert(await loop_exit() == 11);
+    assert(requested && await requests());
+    println("async scheduling verified");
+}

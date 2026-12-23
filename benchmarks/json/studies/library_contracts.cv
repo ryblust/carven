@@ -1,0 +1,137 @@
+import .contracts using append_frame;
+import .library_witnesses using strict_inputs;
+import .measurement using executable;
+import .support using { JSONFailure, capture, require, sha256 }
+import std::fs using { FileError, join, read_text, write_bytes }
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::utf using { lines, starts_with }
+
+private const fn same_tree(reference: str, library: str) -> bool throw JSONParseError {
+    if starts_with(reference, library)
+        && starts_with(
+            str::from_utf8_unchecked(
+                reference.bytes.slice(library.byte_length(), reference.byte_length())
+            ),
+            " | "
+        ) =>
+        return true;
+
+    // The Carven contract emits a canonical tree followed by a separate string probe.
+    // Find that suffix outside a string so embedded pipes in JSON stay in the tree.
+    let bytes = reference.bytes;
+    var quoted = false;
+    var escaped = false;
+    for index in 5..bytes.length() {
+        let byte = bytes[index];
+        if escaped {
+            escaped = false;
+        } else if quoted && byte == 0x5c {
+            escaped = true;
+        } else if byte == 0x22 {
+            quoted = !quoted;
+        } else if !quoted
+            && byte == 0x20
+            && starts_with(str::from_utf8_unchecked(bytes.slice(index, bytes.length())), " | ")
+        {
+            let left = JSONValue::parse(str::from_utf8_unchecked(bytes.slice(5, index)))?;
+            let right = JSONValue::parse(
+                str::from_utf8_unchecked(library.bytes.slice(5, library.byte_length()))
+            )?;
+            return equal_tree(left, right)?;
+        }
+    }
+    return false;
+}
+
+private const fn equal_tree(left: JSONValue, right: JSONValue) -> bool throw JSONParseError =>
+    try {
+        left.to_json()? == right.to_json()?
+    } catch {
+        JSONValueError(_) => false,
+    };
+
+fn strict_contract(
+    work: str,
+    &contracts: JSONValue
+) throw JSONFailure + FileError + JSONValueError {
+    let directory = join(work, "contracts");
+    let input = join(directory, "strict-edges");
+    var data: Vector<u8> = [];
+    let strict = strict_inputs();
+    for edge in strict {
+        append_frame(&data, edge)?;
+    }
+    write_bytes(input, data)?;
+    let reference_path = join(directory, "strict-edges.carven.txt");
+    let reference = capture(
+        join(work, "carven/build/release/bin/corpus"),
+        [input, "contract"],
+        reference_path
+    )?;
+    let cpp = capture(
+        executable(work, "cpp", false),
+        ["contract", input],
+        join(directory, "strict-edges.cpp.txt")
+    )?;
+    require(reference == cpp, "Carven and C++ disagree on strict validation edges")?;
+    let hash = join(work, "sha256.log");
+    var entry = JSONValue::object();
+    entry.set("cases", JSONValue::unsigned_integer(strict.length() as u64))?;
+    entry.set("input_sha256", JSONValue::string(sha256(input, hash)?))?;
+    entry.set("output_sha256", JSONValue::string(sha256(reference_path, hash)?))?;
+    contracts.set("strict-edges", &&entry)?;
+}
+
+fn library_gate(
+    work: str,
+    binary: str,
+    &contracts: JSONValue
+) -> u64 throw JSONFailure + FileError + JSONValueError {
+    let directory = join(work, "contracts");
+    let before = contracts;
+    var total = 0u64;
+    for (name, entry) in before.members()? {
+        let input = join(directory, name);
+        let simd_path = join(directory, f"{name}.simdjson.txt");
+        let yy_path = join(directory, f"{name}.yyjson.txt");
+        let reference = lines(read_text(join(directory, f"{name}.carven.txt"))?);
+        let simd = lines(capture(binary, ["simdjson-contract", input], simd_path)?);
+        let yy = lines(capture(binary, ["yyjson-contract", input], yy_path)?);
+        require(
+            simd.length() == reference.length() && yy.length() == reference.length(),
+            f"{name}: library corpus frame count differs"
+        )?;
+        var admitted = 0u64;
+        for index in 0..reference.length() {
+            let valid = starts_with(reference[index], "ok | ");
+            require(
+                simd[index] == (if valid { "1" } else { "0" }),
+                f"{name} frame {index + 1}: simdjson admission differs"
+            )?;
+            require(
+                starts_with(yy[index], "ok | ") == valid,
+                f"{name} frame {index + 1}: yyjson admission differs"
+            )?;
+            if valid {
+                let match_tree = try {
+                    same_tree(reference[index], yy[index])?
+                } catch {
+                    JSONParseError(_) => false
+                };
+                require(match_tree, f"{name} frame {index + 1}: yyjson tree differs")?;
+                admitted += 1;
+            }
+        }
+        let count = reference.length() as u64;
+        total += count;
+        let hash = join(work, "sha256.log");
+        var result = entry;
+        result.set("admitted", JSONValue::unsigned_integer(admitted))?;
+        result.set("rejected", JSONValue::unsigned_integer(count - admitted))?;
+        result.set("simdjson_sha256", JSONValue::string(sha256(simd_path, hash)?))?;
+        result.set("yyjson_sha256", JSONValue::string(sha256(yy_path, hash)?))?;
+        contracts.set(name, &&result)?;
+        println(f"Verified {name}: {count} frames");
+    }
+    return total;
+}

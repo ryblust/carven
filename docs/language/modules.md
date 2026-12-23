@@ -1,165 +1,86 @@
-# Modules and names
+# Modules and visibility
 
-This page defines compilation units, module resolution, imports, and declaration
-visibility.
+[Documentation](../README.md) · [Contents](README.md) · [中文](../zh/language/modules.md)
 
-## Compilations, crafts, and modules
+## Three import path forms
 
-A compilation is one closed compiler boundary supplied by the driver or build
-system. Its module catalog contains the source batch assembled by that caller and
-the compiler-provided standard modules. Every source input has one canonical
-module path, a nonempty sequence of components matching
-`[A-Za-z_][A-Za-z0-9_]*`, including keyword spellings.
-Deriving canonical module paths from host filenames is driver policy; the
-language rules operate on the resulting paths.
+Put imports at the start of the file. For example, `import std::json using JSONValue;` lets you use `JSONValue` in this module. Other modules must import the name themselves. Importing a module leaves its entry point untouched. Its required compile-time code still runs during analysis.
 
-A leading canonical path of `crafts.<name>.<path>` belongs to the module domain
-anchored by `crafts.<name>`. All other canonical paths belong to the unprefixed
-module domain. The reserved leading form requires both `<name>` and a nonempty
-`<path>`; `crafts` and `crafts.<name>` alone are not complete module paths. A
-non-leading `crafts` component is ordinary. The `crafts.<name>` prefix gives
-modules a craft-qualified domain for name resolution and bare declaration
-visibility within the compilation.
+In a [project](../toolchain/projects.md), `src/model/item.cv` defines
+`model.item`. Use `import model.item using Item;` to select its `Item`.
+Only the top-level `src/` is omitted. For example, `tools/gen/src/item.cv`
+defines `tools.gen.src.item`.
 
-The official craft is `carven`, stored in `crafts/carven/`. Its source
-standard-library modules live under `std/`. The import prefix `std::` selects the
-official logical module domain for source and compiler-provided declarations,
-so `std::utf` names `crafts.carven.std.utf`.
+A Craft is a group of modules under `crafts/<name>/`. Ordinary project
+modules share a separate domain. The form of the import determines where
+lookup starts. For an importer in `crafts/foo/models/user.cv`:
 
-Imports form a prefix at the start of a module. Module imports use one of three
-structured references:
+| Import path | Lookup starts at | Selected file |
+| --- | --- | --- |
+| `std.utf` | The current domain's root | `crafts/foo/std/utf.cv` |
+| `.std.utf` | The importing module's directory | `crafts/foo/models/std/utf.cv` |
+| `json::parser` | The named Craft | `crafts/json/parser.cv` |
+| `std::utf` | The standard library in the `carven` Craft | `crafts/carven/std/utf.cv` |
 
-- `model.user` starts at the importing module's domain root;
-- `.value` starts in the importing module's logical module directory;
-- `json::parser` starts at the external craft `json` and names `crafts.json.parser`.
+The first two forms stay within the current domain. The last two use a
+qualified path, with `std::utf` as shorthand for `carven::std.utf`.
+An import must resolve to an existing module other than the one importing it.
 
-An import with a `using { ... }` list ends with `}` and has no trailing semicolon.
-Single-name and wildcard imports end with `;`.
+Each source has one canonical module path. Components match
+`[A-Za-z_][A-Za-z0-9_]*` and may be keywords. A leading `crafts` requires
+both a Craft name and a module path. A later `crafts` component has no
+special meaning. The compiler checks every explicit root and follows imports
+recursively. Unused candidate files stay outside the analysis.
 
-A module's logical directory is its canonical path without the final module
-name; removing that name does not change the module domain. The reference
-components after `.` are appended to that directory. For example, `.value` in
-`a.b.main` denotes `a.b.value`, and `.value` in `crafts.json.a.b.main` denotes
-`crafts.json.a.b.value`.
-
-Unprefixed and leading-`.` references stay inside the importer's module domain.
-Craft-qualified references select the named craft, with `std::` selecting
-`crafts.carven.std`. The normalized path identifies the module. An absent target
-or source self-import is an error.
-A standard entry combines any supplied source declarations with its
-compiler-provided declarations. Both use ordinary lookup and visibility rules;
-conflicting declarations are errors. `std::core` and `carven::std.core` select the
-same module.
-
-Compiler-provided declarations require no matching source file. Source exports
-require their modules in the source batch. Directory layout does not determine
-whether a declaration is provided or source-defined.
-
-`crafts/carven/std/utf.cv` defines `std::utf`, and
-`crafts/carven/std/simd/bytes.cv` defines `std::simd.bytes`. Each path selects
-one module's declarations. A directory prefix groups paths; it does not import
-sibling or descendant modules.
-
-For an importer at `crafts/foo/models/user.cv`, the three forms select:
-
-| Import | Input module path |
-| --- | --- |
-| `std::utf` | `crafts/carven/std/utf.cv` |
-| `std.utf` | `crafts/foo/std/utf.cv` |
-| `.std.utf` | `crafts/foo/models/std/utf.cv` |
-
-Cross-module selection always requires an explicit import. A selected name
-must be visible to the importer under the declaration rules below. Explicit
-selections cannot collide with a module declaration or select one local name
-twice, and they deterministically shadow same-name wildcard candidates.
-Multiple wildcard providers are ambiguous only when an actual use requires that
-name. Importing a module selects its visible declarations. Imported bindings remain
-local to the importing module. Import declarations have no runtime side effects.
-A declaration is used
-when one of its selected bindings uniquely resolves an actual reference; an
-otherwise unused declaration produces one `CV-LINT-UNUSED-IMPORT` warning.
-
-The same prefix may contain C++ header imports. These supply native
-declarations; a `using` clause also supplies external name lookup. They do not
-resolve Carven modules.
+End a single selection or `using *` with `;`. A list such as
+`using { Point, length }` ends at the closing brace. The same punctuation
+applies to [C++ header imports](../interop/README.md), which supply native
+declarations independently of Carven modules. The linter can report an
+import that no reference uses.
 
 ## Standard modules and defaults
 
-This table lists public compiler-provided exports and default bindings.
+Some standard declarations are built into the compiler and need no source
+file. They follow the same lookup and visibility rules as declarations in
+the module's source. Conflicting declarations are errors.
 
-| Provided module | Exports | Default bindings supplied |
+| Module | Default names | Examples requiring an import |
 | --- | --- | --- |
-| `std::core` | `bool`, `char`, `void`, `str`, `String`; `i8`, `i16`, `i32`, `i64`, `isize`; `u8`, `u16`, `u32`, `u64`, `usize`; `f32`, `f64`; `Vector`, `Range`; `assert`, `addressof` | These listed names |
-| `std::io` | `print`, `println`, `eprint`, `eprintln` | Printing names and source-defined `stdin` |
-| `std::testing` | `check`, `require`, `fail` | These listed names |
-| `std::async` | `Operation`, `cancel_requested`, `cancel_point`, `yield_once`, `wait_ready`, `close`, `when_all`, `when_any`, `first_successful` | None |
-| `std::simd` | `u8x16`, `mask16`, `f32x4`, `mask4`, `u8x32`, `mask32`, `f32x8`, `mask8` | These listed names |
-| `std::time` | `timeout` | None |
-| `std::collections` | `Hash`, `Equal` | These listed names |
+| `std::core` | Scalar types, `str`, `String`, `Vector`, `Range`, `addressof`, `assert` | `swap`, `NumberParseError` |
+| `std::io` | `print`, `println`, `eprint`, `eprintln` | `stdin` |
+| `std::testing` | `check`, `require`, `fail` within tests | |
+| `std::meta` | | `meta`, `field`, `active_case`, `construct`, `supports` |
+| `std::simd` | | Vector and mask type names |
+| `std::async` | | `Operation`, `when_all`, `yield_once` |
 
-Explicit imports of default names use ordinary import usage tracking. Test helpers
-require an active test; `assert` works outside tests.
-
-Standard entries expose compiler-provided declarations and source exports through
-ordinary module paths and import selections. The default `stdin` binding selects
-the same source declaration as an explicit import from `std::io`.
-The associated functions `char::from_u32` and `str::from_utf8` use the same
-declarations as `char_from_u32` and `from_utf8` from `std::utf`.
-
-Crafts are source packages. Import their APIs through module paths such as
-`std::json`, `std::simd.bytes`, and `std::utf`. `std::io` combines
-builtin printing with source input and framing APIs. `std::time` combines
-builtin timeout composition with source time values and waiting APIs.
-A directory alone does not define an importable module.
-
-Importing an operation does not bind the types in its signature. Results and
-failures can be inferred, used, and propagated without naming their types.
-Import a standard type that is not already in scope when naming it in an
-annotation, constructor, or failure handler. For example, duration literals need
-no `Duration` binding, and numeric parsing needs no `NumberParseError` binding;
-explicitly naming those types requires
-imports from `std::time` and `std::core`, respectively.
+Importing a function binds only the selected declaration. You can propagate a parse failure with `u16::parse(text)?`. Naming `NumberParseError` in a catch or signature also requires `import std::core using NumberParseError;`. A module can expose source and built-in declarations under the same lookup rules.
 
 ## Library source organization
 
-A public library entry is an ordinary module containing its exported declarations.
-A capability can occupy one `.cv` file or place implementation modules beside it
-under a matching directory. For example, `std/utf.cv` exports the UTF API, while
-`std/utf/scan.cv` and `std/utf/block.cv` implement scanning. Every file retains its
-ordinary module identity and explicit dependencies.
-
-Use bare declarations for helpers shared within the Craft and `private` for
-helpers confined to one module. Export declarations from the entry that owns their
-public contract. Import selections remain local bindings; they do not re-export
-declarations or turn a parent module into an aggregate of its children.
-
-An independently useful public submodule follows the same rules at its own path.
-`std::simd.bytes` and `std::simd.floats` provide operations for their element
-families; `std::simd.scan` provides byte-set matching and scanning. Public path
-depth follows the capability, while implementation files follow their responsibilities.
+A library's entry module exports its public declarations. For example,
+`std/utf.cv` exports the UTF API and imports helpers from separate modules
+such as `std/utf/scan.cv`. Directories group files without importing them.
+To use a public submodule such as `std::simd.scan`, import it by its own
+path.
 
 ## Import aliases
 
 ```carven
 import std::core using String as Text;
 import std::async using { Operation, when_all as join }
-import std::simd.bytes using load_block as load_bytes;
-import std::simd.floats using load_block as load_floats;
 ```
 
-The export name before `as` is checked against the target module's visibility;
-the alias is the sole local name introduced by that selection. Both are ordinary
-identifiers. Single and list selections share these rules; wildcard imports have
-no alias clause. Distinct local names may select the same entity. Repeating a
-local name is an error even for the same entity. Import aliases are local to their module.
+The name before `as` must be visible in the target module. The name after
+`as` is the only local name introduced by that selection. Both must be
+ordinary identifiers. The alias keeps the original declaration's identity,
+type, access and failure rules. A default binding remains available, so
+`print as write` leaves `print` in scope.
 
-Aliases preserve the selected entity and its type, ownership, failure, and call
-contracts.
-Default bindings are independent: `print as write` does not remove default `print`.
+A single selection or a list item can have an alias. A wildcard cannot.
+You may select the same declaration under different names. Repeating a
+local name is an error, regardless of import order.
 
-Module resolution and name conflicts are independent of import order.
-
-## Declarations and names
+## Declarations and lookup
 
 Modules may declare functions, structures, classes, enums, constants, tests, constant
 blocks, and C++ source fragments. Function, structure, class, enum, and constant names
@@ -206,45 +127,31 @@ A declaration in an inner lexical scope may shadow an outer binding; declaring
 the same name twice in one lexical scope is invalid. Lambda bodies retain their
 capture boundary: free runtime bindings must be captured explicitly.
 
-Named module functions, structures, classes, enums, and module constants use one visibility
-model:
+## Visibility
 
-| Declaration form | Audience |
+Functions, structures, classes, enums and module constants follow the same
+rules. The defining module determines visibility, regardless of the path
+used to import it.
+
+| Declaration form | Who can use it |
 | --- | --- |
-| `private` | Only its defining module |
-| bare (no visibility modifier) | All modules in the same craft (module domain) |
-| `export` | All modules in the compilation, across crafts |
+| `private` | The defining module |
+| No modifier | Modules in the same Craft, or other ordinary project modules for a project declaration |
+| `export` | All modules in the compilation, across Crafts |
 
-Import resolution selects a module; visibility determines which of its
-declarations the importer may select.
+Use the unmodified form to share declarations between ordinary source files.
+Selecting an entry through the hosting API also works without `export`.
+Within expressions, `::` selects type-associated operations, enum cases
+or qualified native names. Refer to imported functions by their local
+names, for example `join(...)` after the alias above.
 
-Visibility follows the defining craft, not the spelling used to import it.
-Official standard-library modules belong to the `carven` craft, including those
-selected through `std::`. Ordinary application modules share the unprefixed
-module domain and can import each other's bare declarations.
-
-Use bare declarations for ordinary project APIs shared between source files.
-Use `export` for APIs consumed from another craft. Merely splitting a project into
-modules or selecting an entry through the hosting API does not require `export`.
-`export(cpp)` requests a generated C++ callable interface and retains the same
-Carven audience as a bare function. Its signature types need no cross-craft
-`export` unless a separate Carven declaration exposes them across crafts.
-The two public boundaries use separate declarations; a declaration cannot combine
-`export` with `export(cpp)`. This keeps each outward API explicit while allowing
-both boundaries to reuse ordinary project code.
-
-Every declaration is visible in its defining module. In expressions, `::`
-selects type-associated operations, enum cases, or qualified native names.
-`char::from_u32_unchecked` selects an associated operation of the `char` type.
-Provided callables such as `print` and imported `when_all` use ordinary
-unqualified lookup.
-
-A declaration surface may refer only to nominal declarations whose audience
-contains the surface's audience. This structural check recursively covers
+A public signature cannot expose a user-defined type that its users cannot name. The type must be visible everywhere the signature is visible. This structural check recursively covers
 function parameters, results, failure sets, nested callable types, structure
 fields, enum payloads and underlying types, arrays, and a module constant's
-type and normalized semantic value. Function bodies and constant-evaluation
-proofs are implementation; identities eliminated by normalization do not enter
-the published surface. A violation uses `CV-TYPE-VISIBILITY-LEAK`.
+type and normalized semantic value. Function bodies and the steps used to compute constants are implementation details. A type eliminated from the completed constant does not become part of its public interface. A violation uses a visibility error.
 Class fields are private to the class body and may use module-private types;
 class operations remain subject to their declared audience.
+
+## Native functions
+
+`import(cpp)` selects a native implementation. Prefix it with `private` to limit Carven calls to this module or `export` to allow calls from other Crafts. `export(cpp)` exposes a C++ entry and keeps ordinary Craft visibility. `private export(cpp)` restricts the Carven name to the module while retaining the C++ interface. A private representation appearing in a generated public C++ signature still affects native consumers. Use separate declarations for a cross-Craft Carven API and a C++ entry. Both can call the same implementation. See [C++ interop](../interop/README.md).

@@ -1,5 +1,0 @@
-const bytes = await stdin().read_all(2000000)?;
-
-const {
-    println(bytes.length());
-}

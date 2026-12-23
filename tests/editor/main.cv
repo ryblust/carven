@@ -1,0 +1,154 @@
+import .client using { ProbeFailure, ProbeResult }
+import .navigation using { Fixture, conversation, fixture }
+import .project using { project_conversation, verify_project_query }
+import tests.support.native using { ProcessFailure, test_workspace }
+import std::async using { cancel, close, wait_ready }
+import std::fs using { FileError, join, parent, read_text, resolve }
+import std::process using { Process, ProcessError, executable, run_with }
+import std::time using { TimeRangeError, sleep }
+import std::utf using { contains, lines }
+
+private enum Probe {
+    Navigation(Fixture),
+    ProjectRefresh(String),
+}
+
+private async fn deadline() -> ProbeFailure {
+    try {
+        await sleep(120s)?;
+        return .Timeout;
+    } catch {
+        TimeRangeError(error) => return .Time(error),
+    }
+}
+
+private async fn reap(process: Process) throw ProbeFailure {
+    try {
+        process.terminate()?;
+    } catch {
+        ProcessError(_) => {},
+    }
+    try {
+        await process.wait()?;
+    } catch {
+        ProcessError(error) => throw .Process(error),
+    }
+}
+
+private async fn probe_conversation(process: Process, &&probe: Probe) -> ProbeResult =>
+    match probe {
+        .Navigation(input) => {
+            let document = input;
+            await conversation(process, &&document)
+        },
+        .ProjectRefresh(workspace) => {
+            let root = workspace;
+            await project_conversation(process, &&root)
+        },
+    };
+
+private fn start_lsp(program: str) -> Process throw ProbeFailure =>
+    try {
+        Process::spawn(program, [])?
+    } catch {
+        ProcessError(error) => throw .Process(error),
+    };
+
+private async fn verify_session(process: Process, &&probe: Probe) throw ProbeFailure {
+    async let running = probe_conversation(process, &&probe);
+    async let timer = deadline();
+    let (ready, _) = await wait_ready(running, timer);
+    if ready == 0 {
+        let result = await running;
+        await close(running);
+        cancel(timer);
+        await close(timer);
+        match result {
+            .Complete => {},
+            .Failed(error) => {
+                await reap(process)?;
+                throw error;
+            },
+        }
+    } else {
+        let error = await timer;
+        await close(timer);
+        try {
+            process.terminate()?;
+        } catch {
+            ProcessError(_) => {},
+        }
+        cancel(running);
+        await close(running);
+        await reap(process)?;
+        throw error;
+    }
+}
+
+// Project workers inherit stderr. Capture only the sessions that deliberately
+// deny a write and watch a missing file, leaving navigation errors visible.
+private fn verify_projects(program: str, compiler: str, workspace: str) throw ProbeFailure {
+    try {
+        let log = join(workspace, "project-errors.log");
+        let code = run_with(
+            executable()?,
+            ["projects", program, compiler, workspace],
+            {
+                stderr: log,
+                ...
+            }
+        )?;
+        let diagnostics = read_text(log)?;
+        var denied = false;
+        var missing = false;
+        var unexpected = code != 0;
+        for line in lines(diagnostics) {
+            if contains(line, "native operation is not permitted in a project query") {
+                denied = true;
+            } else if contains(line, "cannot open '../optional/pending.txt'") {
+                missing = true;
+            } else if contains(line, "error:") {
+                unexpected = true;
+            }
+        }
+        if unexpected || !denied || !missing {
+            eprint(diagnostics);
+            throw .Mismatch(f"project probe exited with {code}, see {log}");
+        }
+    } catch {
+        ProcessError(error) => throw .Process(error),
+        FileError(error) => throw .File(error),
+    }
+}
+
+private async fn main(args) throw ProbeFailure {
+    if args.length() == 4 && args[0] == "projects" {
+        let compiler = args[2];
+        let workspace = args[3];
+        await verify_project_query(&&compiler, join(workspace, "editor-query"))?;
+        let refresh = start_lsp(args[1])?;
+        await verify_session(refresh, .ProjectRefresh(&&workspace))?;
+        return;
+    }
+    // The registered runner also supplies the two companions as build inputs.
+    // The launched LSP locates them using its normal same-directory contract.
+    if args.length() != 3 && args.length() != 5 => throw .Usage;
+    let compiler: String = if args.length() == 5 {
+        args[4]
+    } else {
+        join(parent(args[0]), "carven")
+    };
+    let workspace = try {
+        resolve(test_workspace("build/tests")?)?
+    } catch {
+        FileError(error) => throw .File(error),
+        ProcessFailure(error) => throw .Mismatch(error.message),
+    };
+    let input = fixture(args[1], args[2])?;
+    let navigation = start_lsp(args[0])?;
+    await verify_session(navigation, .Navigation(&&input))?;
+    verify_projects(args[0], compiler, workspace)?;
+    println(
+        "LSP diagnostics, navigation, hover, selective project refresh, and watch replacement verified"
+    );
+}

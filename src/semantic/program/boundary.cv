@@ -1,0 +1,113 @@
+import .model using { CheckedProgramView, DeclID, FunctionID }
+import semantic.callable.contracts using function_contract;
+import semantic.type.canonical using { TypeID, is_c_string_name, valid_cpp_identifier }
+import semantic.type.forms using generic_parameters;
+import std::collections using HashSet;
+import std::utf using { contains, starts_with }
+
+const fn generated_identifier(value: str) -> bool =>
+    valid_cpp_identifier(value) && !contains(value, "__");
+
+const fn cpp_namespace(prefix: str, module: str) -> String {
+    var result: String = prefix;
+    let bytes = module.bytes;
+    var start = 0usize;
+    for end in 0..bytes.length() {
+        if bytes[end] != 0x2e => continue;
+        result.append("::");
+        result.append(public_identifier(str::from_utf8_unchecked(bytes.slice(start, end))));
+        start = end + 1;
+    }
+    result.append("::");
+    result.append(public_identifier(str::from_utf8_unchecked(bytes.slice(start, bytes.length()))));
+    return result;
+}
+
+// A function declarator cannot shield an object-like CRT macro.
+// Object-like macros visible through the generated runtime headers can
+// expand even after a member selector or a namespace qualifier.
+const fn standard_macro(value: str) -> bool =>
+    match value {
+        "stdin" | "stdout" | "stderr" | "errno" | "EOF" | "NULL" | "NAN" | "INFINITY" => true,
+        _ => false,
+    };
+
+const fn public_identifier(value: str) -> String {
+    let bytes = value.bytes;
+    let reserved = bytes.length() >= 2 && bytes[0] == 0x5f && bytes[1] >= 0x41 && bytes[1] <= 0x5a;
+    if !reserved
+        && !standard_macro(value)
+        && !starts_with(value, "cv_escaped_")
+        && generated_identifier(value) =>
+        return value;
+    var encoded: String = "cv_escaped_";
+    for byte in bytes {
+        encoded.append_format(f"{byte:02x}");
+    }
+    return encoded;
+}
+
+const fn boundary_types(program: CheckedProgramView, id: FunctionID) -> Vector<TypeID> {
+    let contract = function_contract(program.callables, program.functions[id.index]);
+    var pending: Vector<TypeID> = [contract.result];
+    for parameter in contract.parameters {
+        pending.push(parameter.value_type);
+    }
+    pending.append(contract.failures);
+    var seen = HashSet<usize>::new();
+    var types: Vector<TypeID> = [];
+    while !pending.is_empty() {
+        let type = pending.pop();
+        let index = type.index;
+        if !seen.insert(&&index) => continue;
+        match program.types[type.index].kind {
+            .CppNamed(name) if !is_c_string_name(name) => types.push(type),
+            .Array(element, _)
+                | .Vector(element)
+                | .Slice(element)
+                | .Pointer(element, _)
+                | .Range(element) => pending.push(element),
+            .Tuple(elements) => pending.append(elements),
+            .Operation(result, failures) => {
+                pending.push(result);
+                pending.append(failures);
+            },
+            .Callable(shape) => {
+                for parameter in shape.parameters {
+                    pending.push(parameter.value_type);
+                }
+                pending.push(shape.result);
+                pending.append(shape.failures);
+            },
+            .Record(index) => {
+                if program.records[index].origin != .Declared => continue;
+                types.push(type);
+                if program.records[index].kind != .Struct => continue;
+                for field in program.records[index].fields {
+                    pending.push(field.value_type);
+                }
+            },
+            .Enum(index) => {
+                types.push(type);
+                for item in program.enums[index].cases {
+                    pending.append(item.payload);
+                }
+            },
+            _ => {},
+        }
+    }
+    return types;
+}
+
+// A specialized instance has no single declaration-wide C++ spelling.
+const fn boundary_owner(program: CheckedProgramView, type: TypeID) -> DeclID {
+    let absent = DeclID { index: program.declarations.length() };
+    let owner = match program.types[type.index].kind {
+        .Record(index) => program.records[index].declaration,
+        .Enum(index) => program.enums[index].declaration,
+        _ => absent,
+    };
+    if owner.index == absent.index || !generic_parameters(program.type_forms, owner).is_empty() =>
+        return absent;
+    return owner;
+}

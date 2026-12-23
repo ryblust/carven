@@ -1,0 +1,1056 @@
+import .canonical using CppName;
+import .extent using bound_extent;
+import .formation using check_type_arguments;
+import .forms using {
+    constrain_type,
+    ArgumentRef,
+    FailureRef,
+    FailureTerm,
+    TypeRef,
+    TypeUseID,
+    TypeParameter,
+    TypeParameterContract,
+    generic_parameters,
+    type_form_view,
+}
+import .graph using { append_use, parameter_dependent, type_ref }
+import .identity using { application, intern_bound, same_parameter }
+import frontend.parsing.tree using {
+    FailureClause,
+    BranchBody,
+    ExprID,
+    GenericParameter,
+    GenericParameterKind,
+    Function,
+    InterpolationPart,
+    SourcePath,
+    Statement,
+    PatternID,
+    OptionalExpr,
+    SyntaxArgument,
+    SyntaxFile,
+    SyntaxTypeID,
+    TypeAnnotation,
+}
+import project.model using ParsedModule;
+import semantic.failure.graph using intern_failures;
+import semantic.program.catalog using {
+    Catalog,
+    CatalogView,
+    builtin,
+    catalog_view,
+    require_declaration_name
+}
+import semantic.program.model using { DeclID, ParameterContract }
+import semantic.program.resolution using { select_cpp_name, lookup }
+import source.text using { CompileError, Span, compile_error }
+import std::collections using { HashSet, Lookup }
+
+enum Owner {
+    Module,
+    Definition(DeclID),
+}
+
+private enum ParameterLookup {
+    Absent,
+    Present(TypeParameter, GenericParameterKind),
+}
+
+private const fn parent_owner(catalog: CatalogView, declaration: DeclID) -> Owner =>
+    match catalog.declarations[declaration.index].scope {
+        .Module => .Module,
+        .Associated(parent) | .Receiver(parent) => .Definition(parent),
+    };
+
+private const fn parameter(catalog: CatalogView, owner: Owner, name: str) -> ParameterLookup {
+    var current = owner;
+    while {
+        match current {
+            .Module => return .Absent,
+            .Definition(declaration) => {
+                let parameters = generic_parameters(catalog.type_forms, declaration);
+                for index in 0..parameters.length() {
+                    if parameters[index].name == name {
+                        return .Present(
+                            {
+                                owner: declaration,
+                                index: index
+                            },
+                            parameters[index].kind
+                        );
+                    }
+                }
+                current = parent_owner(catalog, declaration);
+            },
+        }
+    }
+}
+
+const fn named_type_parameter(
+    catalog: CatalogView,
+    owner: DeclID,
+    name: str
+) -> Lookup<TypeParameter> =>
+    match parameter(catalog, .Definition(owner), name) {
+        .Present(slot, .Type) => .Found(slot),
+        _ => .Missing,
+    };
+
+const fn parameter_contracts(
+    catalog: CatalogView,
+    module: usize,
+    owner: DeclID,
+    parameters: [GenericParameter]
+) -> Vector<TypeParameterContract> throw CompileError {
+    // The current declaration is being bound. Its names come from this
+    // signature, and only enclosing declarations can have published slots.
+    let outer = parent_owner(catalog, owner);
+    var names = HashSet<String>::new();
+    for source in parameters {
+        require_declaration_name(source.name, source.name_span)?;
+        match parameter(catalog, outer, source.name) {
+            .Present(_, _) => throw compile_error(source.span, "duplicate generic parameter name"),
+            .Absent => {},
+        }
+        let name = source.name;
+        if !names.insert(&&name) =>
+            throw compile_error(source.span, "duplicate generic parameter name");
+    }
+
+    var contracts: Vector<TypeParameterContract> = [];
+    for source in parameters {
+        if source.kind == .Failures && !source.bounds.is_empty() => throw compile_error(
+            source.span,
+            "failure-set parameters cannot declare predicate constraints"
+        );
+        var predicates: Vector<DeclID> = [];
+        for constraint in source.bounds {
+            let name = constraint.name;
+            if names.contains(name) =>
+                throw compile_error(constraint.span, "a generic parameter is not a predicate");
+            match parameter(catalog, outer, name) {
+                .Present(_, _) => throw compile_error(
+                    constraint.span,
+                    "a generic parameter is not a predicate"
+                ),
+                .Absent => {},
+            }
+            let selected = lookup(catalog, module, name, constraint.span)?;
+            if selected.index == catalog.declarations.length() =>
+                throw compile_error(constraint.span, "unknown predicate");
+            match catalog.declarations[selected.index].kind {
+                .Function(_) => {
+                    match catalog.declarations[selected.index].origin {
+                        .Source(_) => predicates.push(selected),
+                        .Provided => throw compile_error(
+                            constraint.span,
+                            "a predicate requires a const function declaration"
+                        ),
+                    }
+                },
+                _ => throw compile_error(
+                    constraint.span,
+                    "the selected declaration is not a predicate"
+                ),
+            }
+        }
+        contracts.push({
+            name: source.name,
+            kind: source.kind,
+            predicates: &&predicates,
+            span: source.span
+        });
+    }
+    return contracts;
+}
+
+private const fn parameter_reference(
+    syntax: SyntaxFile,
+    catalog: Catalog,
+    owner: Owner,
+    id: SyntaxTypeID
+) -> ParameterLookup {
+    match syntax.types[id.index].kind {
+        .Named(path) if !path.global
+            && path.parts.length() == 1
+            && path.parts[0].arguments.is_empty() =>
+            return parameter(catalog_view(catalog), owner, path.parts[0].name),
+        _ => {},
+    }
+    return .Absent;
+}
+
+private const fn nominal_failure(
+    catalog: Catalog,
+    id: TypeUseID,
+    span: Span
+) -> void throw CompileError {
+    let reference = type_ref(type_form_view(catalog.output.type_forms), id);
+    let nominal = match reference {
+        .Concrete(value) => match catalog.output.types[value.index].kind {
+            .Record(_) | .Enum(_) => true,
+            _ => false,
+        },
+        .Bound(bound) => match catalog.output.type_forms.nodes[bound.index].kind {
+            .Apply(value) => match catalog.output.declarations[value.definition.index].kind {
+                .Nominal(_) => true,
+                _ => false,
+            },
+            _ => false,
+        },
+    };
+    if !nominal => throw compile_error(span, "a failure payload must be a nominal struct or enum");
+    if parameter_dependent(type_form_view(catalog.output.type_forms), reference) =>
+        throw compile_error(
+            span,
+            "nominal failure payload types cannot depend on generic parameters"
+        );
+}
+
+private const fn bind_failures(
+    modules: [ParsedModule],
+    module: usize,
+    owner: Owner,
+    clause: FailureClause,
+    span: Span,
+    &catalog: Catalog,
+    depth: usize
+) -> FailureRef throw CompileError {
+    var parts: Vector<FailureTerm> = [];
+    match clause {
+        .Inferred => throw compile_error(span, "a failure-set argument must be explicit"),
+        .Explicit(members) => {
+            for member in members {
+                let location = modules[module].syntax.types[member.index].span;
+                match parameter_reference(modules[module].syntax, catalog, owner, member) {
+                    .Present(selected, .Failures) => {
+                        match catalog.scopes[module].type_expressions[member.index] {
+                            .Unbound => {
+                                catalog.scopes[module].type_expressions[
+                                    member.index
+                                ] = .FailureParameter(selected);
+                            },
+                            .FailureParameter(previous) => assert(
+                                same_parameter(previous, selected),
+                                "a source failure name binds once"
+                            ),
+                            .Bound(_) | .RecordQualifier(_) => assert(
+                                false,
+                                "a failure parameter is not an object type"
+                            ),
+                        }
+                        parts.push({
+                            atom: .Parameter(selected),
+                            ...
+                        });
+                    },
+                    .Present(_, .Type) => throw compile_error(
+                        location,
+                        "a type parameter is not a nominal failure payload"
+                    ),
+                    .Absent => {
+                        let type = bind_type(modules, module, owner, member, &catalog, depth + 1)?;
+                        nominal_failure(catalog, type, location)?;
+                        parts.push({
+                            atom: .Type(type_ref(type_form_view(catalog.output.type_forms), type)),
+                            ...
+                        });
+                    },
+                }
+            }
+        },
+    }
+    return intern_failures(&catalog.output.type_forms, { terms: &&parts });
+}
+
+private const fn bind_arguments(
+    modules: [ParsedModule],
+    module: usize,
+    owner: Owner,
+    selected: DeclID,
+    arguments: [SyntaxArgument],
+    span: Span,
+    &catalog: Catalog,
+    depth: usize
+) -> Vector<ArgumentRef> throw CompileError {
+    var bound: Vector<ArgumentRef> = [];
+    for index in 0..arguments.length() {
+        bound.push(
+            match arguments[index] {
+                .Type(id) => {
+                    ArgumentRef::Type(
+                        bind_reference(modules, module, owner, id, &catalog, depth + 1)?
+                    )
+                },
+                .Projection(_) => throw compile_error(
+                    span,
+                    "type projections require a function argument"
+                ),
+                .Failures(clause) => {
+                    let failures = bind_failures(
+                        modules,
+                        module,
+                        owner,
+                        clause,
+                        span,
+                        &catalog,
+                        depth
+                    )?;
+                    ArgumentRef::Failures(failures)
+                },
+            }
+        );
+    }
+    var kinds: Vector<GenericParameterKind> = [];
+    for argument in bound {
+        kinds.push(
+            match argument {
+                .Type(_) => GenericParameterKind::Type,
+                .Failures(_) => GenericParameterKind::Failures,
+            }
+        );
+    }
+    check_type_arguments(catalog_view(catalog), selected, kinds, span)?;
+    if catalog.output.type_forms.predicates {
+        for i in 0..bound.length() {
+            match (bound[i], arguments[i]) {
+                (.Type(type), .Type(id)) => {
+                    let forms = type_form_view(catalog.output.type_forms);
+                    let parameters = generic_parameters(forms, selected);
+                    if i >= parameters.length() => continue;
+                    let site = modules[module].syntax.types[id.index].span;
+                    for predicate in parameters[i].predicates {
+                        catalog.output.type_forms.checks.push({
+                            site: .Explicit,
+                            definition: predicate,
+                            argument: type,
+                            predicate: true,
+                            module: module,
+                            span: site
+                        });
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    return bound;
+}
+
+private const fn bind_cpp_name(
+    modules: [ParsedModule],
+    module: usize,
+    owner: Owner,
+    path: SourcePath,
+    span: Span,
+    &catalog: Catalog,
+    depth: usize
+) -> CppName<TypeRef> throw CompileError {
+    let selected = select_cpp_name(catalog_view(catalog), module, path, span)?;
+    var name = CppName<TypeRef> {
+        scope: .Global,
+        parts: []
+    };
+    match selected {
+        .Name(value) => {
+            name.scope = value.scope;
+            for part in value.parts {
+                var arguments: Vector<TypeRef> = [];
+                for type in part.arguments {
+                    arguments.push(.Concrete(type));
+                }
+                name.parts.push({
+                    name: part.name,
+                    arguments: &&arguments
+                });
+            }
+        },
+        .Absent => throw compile_error(span, "unknown type name"),
+    }
+
+    assert(name.parts.length() >= path.parts.length(), "a native alias retains its path prefix");
+    let prefix = name.parts.length() - path.parts.length();
+    for index in 0..path.parts.length() {
+        var arguments: Vector<TypeRef> = [];
+        for argument in path.parts[index].arguments {
+            match argument {
+                .Type(type) => arguments.push(
+                    bind_reference(modules, module, owner, type, &catalog, depth + 1)?
+                ),
+                .Projection(_) | .Failures(_) => throw compile_error(
+                    span,
+                    "C++ type arguments require ordinary types"
+                ),
+            }
+        }
+        name.parts[prefix + index].arguments = &&arguments;
+    }
+    return name;
+}
+
+private const fn bind_named(
+    modules: [ParsedModule],
+    module: usize,
+    owner: Owner,
+    path: SourcePath,
+    span: Span,
+    &catalog: Catalog,
+    depth: usize
+) -> TypeRef throw CompileError {
+    if path.parts.is_empty() => throw compile_error(span, "a type path requires a name");
+
+    if !path.global {
+        match parameter(catalog_view(catalog), owner, path.parts[0].name) {
+            .Present(selected, kind) => {
+                if path.parts.length() != 1 || !path.parts[0].arguments.is_empty() =>
+                    throw compile_error(
+                        span,
+                        "a generic parameter cannot qualify or apply a type name"
+                    );
+                if kind != .Type =>
+                    throw compile_error(span, "a failure-set parameter is not an object type");
+                return intern_bound(&catalog.output.type_forms, .Parameter(selected));
+            },
+            .Absent => {},
+        }
+        let selected = lookup(catalog_view(catalog), module, path.parts[0].name, span)?;
+        if selected.index != catalog.output.declarations.length() {
+            match catalog.output.declarations[selected.index].kind {
+                .Type(value) => {
+                    if path.parts.length() != 1 || !path.parts[0].arguments.is_empty() =>
+                        throw compile_error(
+                            span,
+                            "this type does not accept arguments or nested type names"
+                        );
+                    return .Concrete(value);
+                },
+                .Nominal(_) | .Vector | .Range | .Operation => {
+                    if path.parts.length() != 1 =>
+                        throw compile_error(span, "a Carven type does not contain nested types");
+                    let arguments = bind_arguments(
+                        modules,
+                        module,
+                        owner,
+                        selected,
+                        path.parts[0].arguments,
+                        span,
+                        &catalog,
+                        depth
+                    )?;
+                    return application(&catalog.output.type_forms, selected, arguments);
+                },
+                .CppName(_) => {},
+                _ => throw compile_error(span, "the selected declaration is not a type"),
+            }
+        }
+    }
+
+    let name = bind_cpp_name(modules, module, owner, path, span, &catalog, depth)?;
+    return intern_bound(&catalog.output.type_forms, .Cpp(&&name));
+}
+
+private const fn bind_reference(
+    modules: [ParsedModule],
+    module: usize,
+    owner: Owner,
+    id: SyntaxTypeID,
+    &catalog: Catalog,
+    depth: usize
+) -> TypeRef throw CompileError {
+    let use = bind_type(modules, module, owner, id, &catalog, depth)?;
+    return type_ref(type_form_view(catalog.output.type_forms), use);
+}
+
+const fn bind_type(
+    modules: [ParsedModule],
+    module: usize,
+    owner: Owner,
+    id: SyntaxTypeID,
+    &catalog: Catalog,
+    depth: usize
+) -> TypeUseID throw CompileError {
+    let span = modules[module].syntax.types[id.index].span;
+    match catalog.scopes[module].type_expressions[id.index] {
+        .Bound(type) => return type,
+        .FailureParameter(_) => throw compile_error(
+            span,
+            "a failure-set parameter is not an object type"
+        ),
+        .RecordQualifier(_) => assert(false, "a generic record qualifier has no type arguments"),
+        .Unbound => {},
+    }
+
+    if depth >= 64 => throw compile_error(span, "type nesting exceeds the supported limit");
+    let reference = match modules[module].syntax.types[id.index].kind {
+        .Named(path) => bind_named(modules, module, owner, path, span, &catalog, depth)?,
+        .Pointer(type, access) => {
+            let child = bind_reference(modules, module, owner, type, &catalog, depth + 1)?;
+            intern_bound(&catalog.output.type_forms, .Pointer(child, access))
+        },
+        .Slice(type) => {
+            let child = bind_reference(modules, module, owner, type, &catalog, depth + 1)?;
+            intern_bound(&catalog.output.type_forms, .Slice(child))
+        },
+        .Array(type, extent) => {
+            let child = bind_reference(modules, module, owner, type, &catalog, depth + 1)?;
+            bind_expression_uses(
+                modules,
+                {
+                    module: module,
+                    owner: owner,
+                    end: span.end as usize
+                },
+                extent,
+                &catalog
+            )?;
+            intern_bound(
+                &catalog.output.type_forms,
+                .Array(child, bound_extent(modules[module].syntax.expressions, module, extent))
+            )
+        },
+        .Callable(signature) => {
+            var parameters: Vector<ParameterContract<TypeRef>> = [];
+            for parameter in signature.parameters {
+                parameters.push({
+                    value_type: bind_reference(
+                        modules,
+                        module,
+                        owner,
+                        parameter.value_type,
+                        &catalog,
+                        depth + 1
+                    )?,
+                    access: parameter.access,
+                    stage: .Runtime,
+                });
+            }
+            let result = bind_reference(
+                modules,
+                module,
+                owner,
+                signature.result,
+                &catalog,
+                depth + 1
+            )?;
+            let failures = match signature.failures {
+                .Inferred => intern_failures(&catalog.output.type_forms, {}),
+                .Explicit(_) =>
+                    bind_failures(
+                        modules,
+                        module,
+                        owner,
+                        signature.failures,
+                        span,
+                        &catalog,
+                        depth
+                    )?,
+            };
+            intern_bound(
+                &catalog.output.type_forms,
+                .Callable({
+                    parameters: &&parameters,
+                    result: result,
+                    failures: failures
+                })
+            )
+        },
+        .Tuple(types) => {
+            var elements: Vector<TypeRef> = [];
+            for type in types {
+                elements.push(bind_reference(modules, module, owner, type, &catalog, depth + 1)?);
+            }
+            if elements.is_empty() {
+                TypeRef::Concrete(builtin(catalog_view(catalog), .Void))
+            } else {
+                intern_bound(&catalog.output.type_forms, .Tuple(&&elements))
+            }
+        },
+    };
+
+    let bound = append_use(&catalog.output.type_forms, reference, module, span);
+    catalog.scopes[module].type_expressions[id.index] = .Bound(bound);
+    return bound;
+}
+
+struct UseScope {
+    module: usize,
+    owner: Owner,
+    end: usize,
+}
+
+const fn bind_annotation_uses(
+    modules: [ParsedModule],
+    scope: UseScope,
+    annotation: TypeAnnotation,
+    &catalog: Catalog
+) -> void throw CompileError {
+    match annotation {
+        .Inferred => {},
+        .Explicit(id) => {
+            if modules[scope.module].syntax.types[id.index].span.start as usize > scope.end =>
+                return;
+            bind_type(modules, scope.module, scope.owner, id, &catalog, 0)?;
+        },
+    }
+}
+
+private const fn bind_argument_uses(
+    modules: [ParsedModule],
+    scope: UseScope,
+    arguments: [SyntaxArgument],
+    span: Span,
+    &catalog: Catalog
+) -> void throw CompileError {
+    for argument in arguments {
+        match argument {
+            .Type(id) => {
+                bind_type(modules, scope.module, scope.owner, id, &catalog, 0)?;
+            },
+            .Projection(id) => bind_expression_uses(modules, scope, id, &catalog)?,
+            .Failures(clause) => {
+                bind_failures(modules, scope.module, scope.owner, clause, span, &catalog, 0)?;
+            },
+        }
+    }
+}
+
+private const fn bind_path_uses(
+    modules: [ParsedModule],
+    scope: UseScope,
+    path: SourcePath,
+    span: Span,
+    &catalog: Catalog
+) -> void throw CompileError {
+    // A qualified constructor names a type even when its method is never called.
+    if !path.global && path.parts.length() > 1 && !path.parts.first().arguments.is_empty() {
+        let head = path.parts.first();
+        match generic_record_declaration(catalog_view(catalog), scope, head.name, span)? {
+            .Found(owner) => {
+                let arguments = bind_arguments(
+                    modules,
+                    scope.module,
+                    scope.owner,
+                    owner,
+                    head.arguments,
+                    span,
+                    &catalog,
+                    0
+                )?;
+                if owner.index < catalog.output.type_forms.blocks.length()
+                    && !catalog.output.type_forms.blocks[owner.index].is_empty()
+                {
+                    let type = application(&catalog.output.type_forms, owner, arguments);
+                    constrain_type(&catalog.output.type_forms, type, scope.module, span, false);
+                }
+            },
+            .Missing => {},
+        }
+    }
+    for part in path.parts {
+        bind_argument_uses(modules, scope, part.arguments, span, &catalog)?;
+    }
+}
+
+private const fn bind_optional_uses(
+    modules: [ParsedModule],
+    scope: UseScope,
+    expression: OptionalExpr,
+    &catalog: Catalog
+) -> void throw CompileError {
+    match expression {
+        .None => {},
+        .Value(id) => bind_expression_uses(modules, scope, id, &catalog)?,
+    }
+}
+
+private const fn bind_branch_uses(
+    modules: [ParsedModule],
+    scope: UseScope,
+    branch: BranchBody,
+    conditional: bool,
+    &catalog: Catalog
+) -> void throw CompileError {
+    bind_statement_uses(modules, scope, branch.statements, conditional, &catalog)?;
+    match branch.tail {
+        .None => {},
+        .Value(id) => {
+            let first = use_start(catalog);
+            bind_expression_uses(modules, scope, id, &catalog)?;
+            if conditional => condition_uses(
+                &catalog,
+                first,
+                modules[scope.module].syntax.expressions[id.index].span
+            );
+        },
+    }
+}
+
+private const fn use_start(catalog: Catalog) -> (usize, usize) =>
+    (catalog.output.type_forms.checks.length(), catalog.output.type_forms.uses.length());
+
+private const fn condition_uses(&catalog: Catalog, first: (usize,usize), span: Span) {
+    for i in first.1..catalog.output.type_forms.uses.length() {
+        let type = catalog.output.type_forms.uses[i].type;
+        if parameter_dependent(type_form_view(catalog.output.type_forms), type) =>
+            catalog.output.type_forms.uses[i].conditional = true;
+    }
+    for i in first.0..catalog.output.type_forms.checks.length() {
+        match catalog.output.type_forms.checks[i].site {
+            .Explicit => { catalog.output.type_forms.checks[i].site = .Conditional(span); },
+            _ => {},
+        }
+    }
+}
+
+private const fn generic_record_declaration(
+    catalog: CatalogView,
+    scope: UseScope,
+    name: String,
+    span: Span
+) -> Lookup<DeclID> throw CompileError {
+    match parameter(catalog, scope.owner, name) {
+        .Present(_, _) => return .Missing,
+        .Absent => {},
+    }
+    let selected = lookup(catalog, scope.module, name, span)?;
+    if selected.index == catalog.declarations.length() => return .Missing;
+    let record = match catalog.declarations[selected.index].kind {
+        .Nominal(index) => match catalog.type_forms.definitions[index].body {
+            .Unbound(.Record(_, _)) | .Record(_, _) => true,
+            _ => false,
+        },
+        _ => false,
+    };
+    if !record || generic_parameters(catalog.type_forms, selected).is_empty() => return .Missing;
+    return .Found(selected);
+}
+
+// A bare generic record name in a pattern selects its declaration. Its
+// concrete field types come from the already-formed subject application.
+const fn bind_record_qualifier(
+    modules: [ParsedModule],
+    scope: UseScope,
+    id: SyntaxTypeID,
+    &catalog: Catalog
+) -> bool throw CompileError {
+    let type = modules[scope.module].syntax.types[id.index];
+    if type.span.start as usize > scope.end => return false;
+    match catalog.scopes[scope.module].type_expressions[id.index] {
+        .RecordQualifier(_) => return true,
+        .Unbound => {},
+        _ => return false,
+    }
+    let path = match type.kind {
+        .Named(path) => path,
+        _ => SourcePath {},
+    };
+    if path.global || path.parts.length() != 1 || !path.parts[0].arguments.is_empty() =>
+        return false;
+    match generic_record_declaration(catalog_view(catalog), scope, path.parts[0].name, type.span)? {
+        .Found(selected) => {
+            catalog.scopes[scope.module].type_expressions[id.index] = .RecordQualifier(selected);
+            return true;
+        },
+        .Missing => return false,
+    }
+}
+
+private const fn bind_pattern_uses(
+    modules: [ParsedModule],
+    scope: UseScope,
+    id: PatternID,
+    &catalog: Catalog
+) -> void throw CompileError {
+    if modules[scope.module].syntax.patterns[id.index].span.start as usize > scope.end => return;
+    match modules[scope.module].syntax.patterns[id.index].kind {
+        .Wildcard
+            | .Binding(_, _)
+            | .Integer(_)
+            | .Floating(_)
+            | .Text(_)
+            | .Character(_)
+            | .Boolean(_) => {},
+        .Constraint(type) => bind_type(modules, scope.module, scope.owner, type, &catalog, 0)?,
+        .Case(annotation, _, children) => {
+            bind_annotation_uses(modules, scope, annotation, &catalog)?;
+            for child in children {
+                bind_pattern_uses(modules, scope, child, &catalog)?;
+            }
+        },
+        .Tuple(children) | .Array(children) | .Or(children) => {
+            for child in children {
+                bind_pattern_uses(modules, scope, child, &catalog)?;
+            }
+        },
+        .Record(annotation, fields, _) => {
+            match annotation {
+                .Explicit(id) => {
+                    if !bind_record_qualifier(modules, scope, id, &catalog)? =>
+                        bind_annotation_uses(modules, scope, annotation, &catalog)?;
+                },
+                .Inferred => {},
+            }
+            for field in fields {
+                bind_pattern_uses(modules, scope, field.pattern, &catalog)?;
+            }
+        },
+        .Range(lower, upper, _) => {
+            bind_optional_uses(modules, scope, lower, &catalog)?;
+            bind_optional_uses(modules, scope, upper, &catalog)?;
+        },
+    }
+}
+
+private const fn bind_interpolation_uses(
+    modules: [ParsedModule],
+    scope: UseScope,
+    parts: [InterpolationPart],
+    &catalog: Catalog
+) -> void throw CompileError {
+    for part in parts {
+        match part.kind {
+            .Text(_) => {},
+            .Hole(value, specification) => {
+                bind_expression_uses(modules, scope, value, &catalog)?;
+                bind_interpolation_uses(modules, scope, specification, &catalog)?;
+            },
+        }
+    }
+}
+
+const fn bind_expression_uses(
+    modules: [ParsedModule],
+    scope: UseScope,
+    id: ExprID,
+    &catalog: Catalog
+) -> void throw CompileError {
+    if modules[scope.module].syntax.expressions[id.index].span.start as usize > scope.end => return;
+    match modules[scope.module].syntax.expressions[id.index].kind {
+        .Integer(_)
+            | .Floating(_)
+            | .Text(_)
+            | .CString(_)
+            | .Character(_)
+            | .Boolean(_)
+            | .Null
+            | .Case(_) => {},
+        .Path(path) => bind_path_uses(
+            modules,
+            scope,
+            path,
+            modules[scope.module].syntax.expressions[id.index].span,
+            &catalog
+        )?,
+        .Interpolation(parts) => bind_interpolation_uses(modules, scope, parts, &catalog)?,
+        .Group(value) | .Unary(_, value) | .Await(value) | .Propagate(value) => {
+            bind_expression_uses(modules, scope, value, &catalog)?;
+        },
+        .Field(value, part) => {
+            bind_expression_uses(modules, scope, value, &catalog)?;
+            bind_argument_uses(
+                modules,
+                scope,
+                part.arguments,
+                modules[scope.module].syntax.expressions[id.index].span,
+                &catalog
+            )?;
+        },
+        .ForValue(form,item) => {
+            bind_annotation_uses(modules, scope, form.value_type, &catalog)?;
+            bind_expression_uses(modules, scope, form.iterable, &catalog)?;
+            let first = use_start(catalog);
+            bind_expression_uses(modules, scope, item, &catalog)?;
+            condition_uses(
+                &catalog,
+                first,
+                modules[scope.module].syntax.expressions[item.index].span
+            );
+        },
+        .Range(left, right, _)
+            | .Binary(_, left, right)
+            | .Index(left, right)
+            | .Repeat(left, right) => {
+            bind_expression_uses(modules, scope, left, &catalog)?;
+            bind_expression_uses(modules, scope, right, &catalog)?;
+        },
+        .Call(callee, arguments) | .Pipeline(callee, arguments) => {
+            bind_expression_uses(modules, scope, callee, &catalog)?;
+            for argument in arguments {
+                bind_expression_uses(modules, scope, argument, &catalog)?;
+            }
+        },
+        .Lambda(lambda) => {
+            for parameter in lambda.parameters {
+                bind_annotation_uses(modules, scope, parameter.value_type, &catalog)?;
+            }
+            bind_annotation_uses(modules, scope, lambda.result, &catalog)?;
+            match lambda.failures {
+                .Inferred => {},
+                .Explicit(_) => {
+                    bind_failures(
+                        modules,
+                        scope.module,
+                        scope.owner,
+                        lambda.failures,
+                        modules[scope.module].syntax.expressions[id.index].span,
+                        &catalog,
+                        0
+                    )?;
+                },
+            }
+            bind_statement_uses(modules, scope, lambda.body, false, &catalog)?;
+        },
+        .Elements(values) | .Tuple(values) => {
+            for value in values {
+                bind_expression_uses(modules, scope, value, &catalog)?;
+            }
+        },
+        .Cast(value, type) => {
+            bind_expression_uses(modules, scope, value, &catalog)?;
+            bind_type(modules, scope.module, scope.owner, type, &catalog, 0)?;
+        },
+        .Construct(annotation, fields, _) => {
+            bind_annotation_uses(modules, scope, annotation, &catalog)?;
+            for field in fields {
+                bind_expression_uses(modules, scope, field.value, &catalog)?;
+            }
+        },
+        .PositionalConstruct(annotation, values) => {
+            bind_annotation_uses(modules, scope, annotation, &catalog)?;
+            for value in values {
+                bind_expression_uses(modules, scope, value, &catalog)?;
+            }
+        },
+        .ConstBlock(block) => bind_statement_uses(modules, scope, block.body, false, &catalog)?,
+        .If(form) => {
+            for branch in form.branches {
+                bind_expression_uses(modules, scope, branch.condition, &catalog)?;
+                bind_annotation_uses(modules, scope, branch.tested_type, &catalog)?;
+                bind_branch_uses(modules, scope, branch.body, form.stage == .Static, &catalog)?;
+            }
+            match form.otherwise {
+                .None => {},
+                .Value(branch) => bind_branch_uses(
+                    modules,
+                    scope,
+                    branch,
+                    form.stage == .Static,
+                    &catalog
+                )?,
+            }
+        },
+        .Match(form) => {
+            bind_expression_uses(modules, scope, form.subject, &catalog)?;
+            for arm in form.arms {
+                bind_pattern_uses(modules, scope, arm.pattern, &catalog)?;
+                bind_optional_uses(modules, scope, arm.guard, &catalog)?;
+                bind_branch_uses(modules, scope, arm.body, form.stage == .Static, &catalog)?;
+            }
+        },
+        .Try(form) => {
+            bind_branch_uses(modules, scope, form.body, false, &catalog)?;
+            for arm in form.arms {
+                for alternative in arm.alternatives {
+                    match alternative.kind {
+                        .Wildcard => {},
+                        .Typed(type, pattern) => {
+                            bind_type(modules, scope.module, scope.owner, type, &catalog, 0)?;
+                            bind_pattern_uses(modules, scope, pattern, &catalog)?;
+                        },
+                    }
+                }
+                bind_optional_uses(modules, scope, arm.guard, &catalog)?;
+                bind_branch_uses(modules, scope, arm.body, false, &catalog)?;
+            }
+        },
+    }
+}
+
+const fn bind_statement_uses(
+    modules: [ParsedModule],
+    scope: UseScope,
+    statements: [Statement],
+    conditional: bool,
+    &catalog: Catalog
+) -> void throw CompileError {
+    for statement in statements {
+        if statement.span.start as usize > scope.end => break;
+        let first = use_start(catalog);
+        match statement.kind {
+            .Bind(_, _, annotation, value) => {
+                bind_annotation_uses(modules, scope, annotation, &catalog)?;
+                bind_expression_uses(modules, scope, value, &catalog)?;
+            },
+            .Assign(target, _, value) => {
+                bind_expression_uses(modules, scope, target, &catalog)?;
+                bind_expression_uses(modules, scope, value, &catalog)?;
+            },
+            .Update(value, _)
+                | .Return(value)
+                | .Throw(value)
+                | .Expression(value)
+                | .ConstBlock(_, value)
+                | .Control(value) => {
+                bind_expression_uses(modules, scope, value, &catalog)?;
+            },
+            .CFor(form) => {
+                bind_statement_uses(modules, scope, form.initializer, false, &catalog)?;
+                bind_expression_uses(modules, scope, form.condition, &catalog)?;
+                bind_statement_uses(modules, scope, form.steps, false, &catalog)?;
+                bind_statement_uses(modules, scope, form.body, false, &catalog)?;
+            },
+            .While(condition, body) => {
+                bind_optional_uses(modules, scope, condition, &catalog)?;
+                bind_statement_uses(modules, scope, body, false, &catalog)?;
+            },
+            .For(form) => {
+                bind_annotation_uses(modules, scope, form.value_type, &catalog)?;
+                bind_expression_uses(modules, scope, form.iterable, &catalog)?;
+                bind_statement_uses(modules, scope, form.body, form.stage == .Static, &catalog)?;
+            },
+            .ReturnVoid | .Rethrow | .Break | .Continue => {},
+        }
+        if conditional => condition_uses(&catalog, first, statement.span);
+    }
+}
+
+const fn bind_function_uses(
+    modules: [ParsedModule],
+    module: usize,
+    declaration: DeclID,
+    function: Function,
+    end: usize,
+    &catalog: Catalog
+) -> void throw CompileError {
+    let scope = UseScope {
+        module: module,
+        owner: .Definition(declaration),
+        end: end
+    };
+    for parameter in function.parameters {
+        bind_annotation_uses(modules, scope, parameter.value_type, &catalog)?;
+    }
+    bind_annotation_uses(modules, scope, function.result, &catalog)?;
+    match function.failures {
+        .Inferred => {},
+        .Explicit(_) => {
+            bind_failures(
+                modules,
+                scope.module,
+                scope.owner,
+                function.failures,
+                function.span,
+                &catalog,
+                0
+            )?;
+        },
+    }
+    match function.body {
+        .Source(statements) => bind_statement_uses(modules, scope, statements, false, &catalog)?,
+        .Native(native) => {
+            if scope.end > function.signature_span.end as usize {
+                bind_path_uses(modules, scope, native.target, function.span, &catalog)?;
+            }
+        },
+    }
+}

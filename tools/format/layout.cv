@@ -1,0 +1,657 @@
+import .document using { Document, NodeID }
+import .structure using { Continuation, ContinuationKind, Gap, Structure, form_within }
+import .syntax using { List, Lists, ListView, pairs }
+import frontend.lexing.concrete using { TriviaKind, absent, ending, gap, starting }
+import frontend.lexing.token using TokenKind;
+import frontend.parsing.concrete using ConcreteSyntax;
+import frontend.parsing.tree using Function;
+import source.text using { Span, span_text }
+
+private const fn same_owner(left: Function, right: Function) -> bool =>
+    match (left.owner, right.owner) {
+        (.Module, .Module) => true,
+        (.Associated(a), .Associated(b))
+            | (.Associated(a), .Receiver(b))
+            | (.Receiver(a), .Associated(b))
+            | (.Receiver(a), .Receiver(b)) => a.index == b.index,
+        _ => false,
+    };
+
+private struct DeclarationBoundary {
+    token: usize,
+    previous_start: usize,
+    previous_end: usize,
+    next_start: usize,
+    next_end: usize,
+    gap_marker: usize,
+}
+
+private struct TokenAnchor {
+    token: usize,
+    marker: usize,
+}
+
+private const fn authored_blank(source: ConcreteSyntax, index: usize) -> bool {
+    var breaks = 0usize;
+    for trivia in gap(source.concrete, index) {
+        match trivia.kind {
+            .Break => {
+                breaks += 1;
+                if breaks == 2 => return true;
+            },
+            .Comment => { breaks = 0; },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+private const fn adjacent_functions(source: ConcreteSyntax, index: usize) -> bool {
+    if index == 0 || index >= source.functions.length() => return false;
+    let previous = source.functions[index - 1];
+    let next = source.functions[index];
+    if previous.role != .Named || next.role != .Named || !same_owner(previous, next) =>
+        return false;
+    let previous_end = ending(source.concrete.tokens, previous.span.end as usize);
+    let next_start = starting(source.concrete.tokens, next.span.start as usize);
+    return previous_end != absent
+        && next_start == previous_end + 1
+        && !authored_blank(source, next_start);
+}
+
+// One builder emits both AST-owned list and block boundaries and source-preserving gaps.
+// The renderer sees only selected document nodes, never tokens or source roles.
+private class Builder {
+    source: ConcreteSyntax,
+    lists: [List],
+    openings: [usize],
+    minimum: [usize],
+    import_gaps: [bool],
+    start_anchors: Vector<TokenAnchor>,
+    end_anchors: Vector<TokenAnchor>,
+    declaration_boundaries: Vector<DeclarationBoundary>,
+    start_anchor_cursor: usize,
+    end_anchor_cursor: usize,
+    boundary_cursor: usize,
+    gaps: [Gap],
+    continuations: [usize],
+    forms: [Continuation],
+    starts: [usize],
+    document: Document,
+    depth: usize,
+    branch_indent: usize,
+    groups: Vector<usize>,
+    written: bool,
+    line_start: bool,
+    pending_space: bool,
+    breaks: usize,
+
+    const fn new(
+        source: ConcreteSyntax,
+        lists: [List],
+        openings: [usize],
+        structure: Structure
+    ) -> Builder {
+        let tokens = source.concrete.tokens;
+        var start_anchors: Vector<TokenAnchor> = [];
+        var end_anchors: Vector<TokenAnchor> = [];
+        var boundaries: Vector<DeclarationBoundary> = [];
+        if source.functions.length() > 1 {
+            var next_marker = 0usize;
+            for index in 1..source.functions.length() {
+                if !adjacent_functions(source, index) => continue;
+                let previous = source.functions[index - 1];
+                let next = source.functions[index];
+                let previous_start = starting(tokens, previous.span.start as usize);
+                let previous_end = ending(tokens, previous.span.end as usize);
+                let next_start = starting(tokens, next.span.start as usize);
+                let next_end = ending(tokens, next.span.end as usize);
+                if previous_start == absent
+                    || previous_end == absent
+                    || next_start == absent
+                    || next_end == absent =>
+                    continue;
+                let previous_start_marker = next_marker;
+                let previous_end_marker = next_marker + 1;
+                let next_start_marker = next_marker + 2;
+                let next_end_marker = next_marker + 3;
+                let gap_marker = next_marker + 4;
+                next_marker += 5;
+                start_anchors.push({
+                    token: previous_start,
+                    marker: previous_start_marker
+                });
+                end_anchors.push({
+                    token: previous_end,
+                    marker: previous_end_marker
+                });
+                start_anchors.push({
+                    token: next_start,
+                    marker: next_start_marker
+                });
+                end_anchors.push({
+                    token: next_end,
+                    marker: next_end_marker
+                });
+                boundaries.push({
+                    token: next_start,
+                    previous_start: previous_start_marker,
+                    previous_end: previous_end_marker,
+                    next_start: next_start_marker,
+                    next_end: next_end_marker,
+                    gap_marker: gap_marker,
+                });
+            }
+        }
+        return Builder {
+            source: source,
+            lists: lists,
+            openings: openings,
+            minimum: structure.breaks(),
+            import_gaps: structure.imports(),
+            start_anchors: &&start_anchors,
+            end_anchors: &&end_anchors,
+            declaration_boundaries: &&boundaries,
+            start_anchor_cursor: 0,
+            end_anchor_cursor: 0,
+            boundary_cursor: 0,
+            gaps: structure.spacing(),
+            continuations: structure.indentation(),
+            forms: structure.entries(),
+            starts: structure.positions(),
+            document: Document::new(),
+            line_start: true,
+            ...
+        };
+    }
+
+    private const fn indentation(self, kind: TokenKind, index: usize) -> usize {
+        var result = self.depth + self.branch_indent + self.continuations[index];
+        if kind != .RightBrace && !self.groups.is_empty() && self.groups.last() >= self.depth {
+            result += 1;
+        }
+        return result;
+    }
+
+    private const fn nested(&self, child: NodeID, levels: usize) -> NodeID {
+        var result = child;
+        for _ in 0..levels {
+            result = self.document.indent(result);
+        }
+        return result;
+    }
+
+    private const fn text(
+        &self,
+        &parts: Vector<NodeID>,
+        text: str,
+        level: usize,
+        indentation: usize
+    ) {
+        if text.is_empty() => return;
+        if self.pending_space {
+            parts.push(self.document.text(" "));
+        }
+        let value = self.document.verbatim(text);
+        let extra = if indentation > level { indentation - level } else { 0usize };
+        parts.push(self.nested(value, extra));
+        self.written = true;
+        self.pending_space = false;
+        self.line_start = false;
+        self.breaks = 0;
+    }
+
+    private const fn gap(&self, &parts: Vector<NodeID>, index: usize, level: usize) {
+        let maximum = if self.import_gaps[index] { 1usize } else { 2usize };
+        let policy = self.gaps[index];
+        let joined = policy != .Preserve && !self.trivia(index, .Comment);
+        let boundary = self.boundary_cursor < self.declaration_boundaries.length()
+            && self.declaration_boundaries[self.boundary_cursor].token == index;
+        let boundary_marker = if boundary {
+            self.declaration_boundaries[self.boundary_cursor].gap_marker
+        } else { absent };
+        var boundary_marked = false;
+        var has_break = false;
+        if boundary {
+            for trivia in gap(self.source.concrete, index) {
+                if trivia.kind == .Break => has_break = true;
+            }
+        }
+        if joined && policy == .Space && !self.line_start => self.pending_space = true;
+        var commented = false;
+        for trivia in gap(self.source.concrete, index) {
+            match trivia.kind {
+                .Horizontal => {
+                    if !self.line_start => self.pending_space = true;
+                },
+                .Break => {
+                    if joined {
+                        self.pending_space = !self.line_start;
+                        continue;
+                    }
+                    self.pending_space = false;
+                    if self.written && self.breaks < maximum {
+                        parts.push(self.document.hardline());
+                        self.line_start = true;
+                        self.breaks += 1;
+                    }
+                    if boundary && !boundary_marked {
+                        parts.push(self.document.marker(boundary_marker));
+                        boundary_marked = true;
+                    }
+                },
+                .Comment => {
+                    commented = true;
+                    let indentation = self.indentation(.Identifier, index);
+                    self.text(
+                        &parts,
+                        span_text(self.source.concrete.bytes, trivia.span),
+                        level,
+                        indentation
+                    );
+                },
+            }
+        }
+        if boundary && !has_break {
+            self.pending_space = false;
+            if self.written {
+                parts.push(self.document.hardline());
+                self.line_start = true;
+                self.breaks += 1;
+            }
+            parts.push(self.document.marker(boundary_marker));
+            boundary_marked = true;
+        }
+        // Preserve attachment of authored comments. A leading comment must not
+        // acquire an empty line between itself and the declaration it describes.
+        let minimum = if commented && self.minimum[index] > 1 {
+            1usize
+        } else { self.minimum[index] };
+        while self.written && self.breaks < minimum {
+            self.pending_space = false;
+            parts.push(self.document.hardline());
+            self.line_start = true;
+            self.breaks += 1;
+        }
+        if boundary {
+            if !boundary_marked => parts.push(self.document.marker(boundary_marker));
+            self.boundary_cursor += 1;
+        }
+    }
+
+    private const fn token(&self, &parts: Vector<NodeID>, index: usize, level: usize) {
+        let token = self.source.concrete.tokens[index];
+        match token.kind {
+            .RightBrace => {
+                if self.depth != 0 => self.depth -= 1;
+            },
+            .RightParen | .RightBracket => {
+                if !self.groups.is_empty() {
+                    self.groups.pop();
+                }
+            },
+            _ => {},
+        }
+        let indentation = self.indentation(token.kind, index);
+        while self.start_anchor_cursor < self.start_anchors.length()
+            && self.start_anchors[self.start_anchor_cursor].token == index
+        {
+            parts.push(self.document.marker(self.start_anchors[self.start_anchor_cursor].marker));
+            self.start_anchor_cursor += 1;
+        }
+        self.text(&parts, span_text(self.source.concrete.bytes, token.span), level, indentation);
+        while self.end_anchor_cursor < self.end_anchors.length()
+            && self.end_anchors[self.end_anchor_cursor].token == index
+        {
+            parts.push(self.document.marker(self.end_anchors[self.end_anchor_cursor].marker));
+            self.end_anchor_cursor += 1;
+        }
+        match token.kind {
+            .LeftBrace => { self.depth += 1; },
+            .LeftParen | .LeftBracket => self.groups.push(self.depth),
+            _ => {},
+        }
+    }
+
+    private const fn trivia(self, index: usize, kind: TriviaKind) -> bool {
+        for item in gap(self.source.concrete, index) {
+            if item.kind == kind => return true;
+        }
+        return false;
+    }
+
+    private const fn chain(
+        &self,
+        first: usize,
+        end: usize,
+        separators: [usize],
+        level: usize,
+        kind: ContinuationKind
+    ) -> NodeID {
+        if separators.is_empty() => return self.range(first, end, level, true, true);
+        let head = self.range(first, separators[0], level, true, true);
+        let branch = match kind {
+            .IfBranch(_) => true,
+            _ => false,
+        };
+        let condition = branch || kind == .Condition || kind == .ArrowCondition;
+        let indented = condition || kind == .Alternatives || kind == .Pipeline;
+        let continuation = if indented { level + 1 } else { level };
+        let operands_end = if condition { end - 1 } else { end };
+        var wrapped = false;
+        if kind == .Alternatives || kind == .Pipeline {
+            for separator in separators {
+                if self.trivia(separator, .Break) || self.trivia(separator + 1, .Break) {
+                    wrapped = true;
+                }
+            }
+        }
+
+        var tail: Vector<NodeID> = [];
+        if branch => self.branch_indent += 1;
+        for index in 0..separators.length() {
+            let separator = separators[index];
+            if self.trivia(separator, .Comment) {
+                self.gap(&tail, separator, continuation);
+            } else {
+                self.pending_space = false;
+                tail.push(
+                    if wrapped { self.document.hardline() } else { self.document.line(true) }
+                );
+            }
+            self.token(&tail, separator, continuation);
+            if self.trivia(separator + 1, .Comment) {
+                self.gap(&tail, separator + 1, continuation);
+            } else {
+                self.pending_space = true;
+            }
+            let limit = if index + 1 < separators.length() {
+                separators[index + 1]
+            } else { operands_end };
+            tail.push(self.range(separator + 1, limit, continuation, true, false));
+        }
+        if branch => self.branch_indent -= 1;
+
+        let rest = self.document.concat(&&tail);
+        let aligned = if indented { self.document.indent(rest) } else { rest };
+        var parts: Vector<NodeID> = [head, aligned];
+        if condition {
+            if self.trivia(operands_end, .Comment) {
+                self.gap(&parts, operands_end, level);
+            } else if branch || kind == .ArrowCondition {
+                self.pending_space = true;
+            } else {
+                self.pending_space = false;
+                parts.push(self.document.line(true));
+            }
+            self.token(&parts, operands_end, level);
+        }
+        return self.document.concat(&&parts);
+    }
+
+    private const fn body(
+        &self,
+        selected: Continuation,
+        first: usize,
+        level: usize
+    ) -> (NodeID, NodeID) {
+        var parts: Vector<NodeID> = [];
+        let authored = self.trivia(first, .Comment) || self.trivia(first, .Break);
+        if authored {
+            self.gap(&parts, first, level + 1);
+        } else {
+            self.pending_space = false;
+            parts.push(self.document.line(true));
+        }
+        let content = self.range(first, selected.end, level + 1, true, true);
+        parts.push(content);
+        let hanging = self.document.indent(self.document.concat(&&parts));
+        let attached = if selected.kind == .AttachedBody && !authored {
+            self.document.concat([self.document.text(" "), content])
+        } else {
+            self.document.group(hanging)
+        };
+        return (attached, hanging);
+    }
+
+    private const fn if_branch(
+        &self,
+        branch: Continuation,
+        first: usize,
+        arrow: usize,
+        base: usize
+    ) -> NodeID {
+        let head = self.chain(first, arrow + 1, branch.separators, base, branch.kind);
+        let statement = arrow + 1;
+        let commented = self.trivia(statement, .Comment);
+        var parts: Vector<NodeID> = [];
+        self.branch_indent += 1;
+        if commented {
+            self.gap(&parts, statement, base + 1);
+        } else {
+            self.pending_space = false;
+        }
+        let body = self.range(statement, branch.end, base + 1, true, false);
+        self.branch_indent -= 1;
+        if commented {
+            parts.push(body);
+            return self.document.concat(
+                [self.document.group(head), self.document.indent(self.document.concat(&&parts))]
+            );
+        }
+        return self.document.follow_body(head, body);
+    }
+
+    private const fn continuation(
+        &self,
+        selected: Continuation,
+        first: usize,
+        level: usize,
+        limit: usize
+    ) -> (NodeID, usize) {
+        let initial = self.indentation(self.source.concrete.tokens[first].kind, first);
+        match selected.kind {
+            .IfBranch(arrow) => {
+                let base = initial.max(level);
+                let node = self.if_branch(selected, first, arrow, base);
+                return (self.nested(node, base - level), selected.end);
+            },
+            _ => {},
+        }
+        if selected.kind == .Body || selected.kind == .AttachedBody {
+            let base = if initial > level { initial - 1 } else { level };
+            let (attached, hanging) = self.body(selected, first, base);
+            let body = if selected.kind == .AttachedBody {
+                self.document.follow(self.document.text(""), attached, hanging)
+            } else { attached };
+            return (self.nested(body, base - level), selected.end);
+        }
+        let base = initial.max(level);
+        let chain = self.chain(first, selected.end, selected.separators, base, selected.kind);
+        if selected.kind == .ArrowCondition && selected.end < limit {
+            let next = self.starts[selected.end];
+            if next != absent && self.forms[next].end <= limit {
+                let following = self.forms[next];
+                if following.kind == .Body || following.kind == .AttachedBody {
+                    let (attached, hanging) = self.body(following, selected.end, base);
+                    return (
+                        self.nested(self.document.follow(chain, attached, hanging), base - level),
+                        following.end
+                    );
+                }
+            }
+        }
+        let group = self.document.group(chain);
+        let aligned = if selected.kind == .Logical { self.document.hang(group) } else { group };
+        return (self.nested(aligned, base - level), selected.end);
+    }
+
+    private const fn list(&self, selected: ListView, level: usize) -> NodeID {
+        let initial = self.indentation(
+            self.source.concrete.tokens[selected.open].kind,
+            selected.open
+        );
+        let base = initial.max(level);
+        var parts: Vector<NodeID> = [];
+        self.token(&parts, selected.open, base);
+        if selected.attached {
+            // A sole expanded construction owns its body indentation. The call
+            // contributes delimiters, not a second continuation around it.
+            self.groups.pop();
+            let item = selected.items[0];
+            parts.push(self.range(item.first, item.last + 1, base, true, false));
+            if item.comma != absent {
+                self.token(&parts, item.comma, base);
+            }
+            self.groups.push(self.depth);
+            self.token(&parts, selected.close, base);
+            let attached_body = self.document.concat(&&parts);
+            return self.nested(attached_body, base - level);
+        }
+
+        var items: Vector<NodeID> = [
+            if selected.expanded { self.document.hardline() } else { self.document.line(
+                    selected.spaced
+                ) }
+        ];
+        // Item blocks inherit the indentation of their containing list.
+        let enclosing = self.depth;
+        if self.source.concrete.tokens[selected.open].kind != .LeftBrace => self.depth += 1;
+        for index in 0..selected.items.length() {
+            let item = selected.items[index];
+            items.push(self.range(item.first, item.last + 1, base + 1, true, false));
+            if item.comma != absent {
+                self.token(&items, item.comma, base + 1);
+            }
+            if index + 1 < selected.items.length() {
+                items.push(
+                    if selected.expanded { self.document.hardline() } else { self.document.line(
+                            true
+                        ) }
+                );
+            }
+        }
+        self.depth = enclosing;
+        let body = self.document.concat(&&items);
+        parts.push(self.document.indent(body));
+        parts.push(
+            if selected.expanded { self.document.hardline() } else { self.document.line(
+                    selected.spaced
+                ) }
+        );
+        self.token(&parts, selected.close, base);
+        let complete = self.document.concat(&&parts);
+        let grouped = if selected.expanded { complete } else { self.document.group(complete) };
+        return self.nested(grouped, base - level);
+    }
+
+    // A completed declaration can be multiline only after Doc has chosen its
+    // groups at the real owner indentation. The gap marker then adds one LF.
+    private const fn separated(&self, rendered: String, rendered_markers: [usize]) -> String {
+        var insertions: Vector<usize> = [];
+        let bytes = rendered.bytes;
+        for boundary in self.declaration_boundaries {
+            let previous_start = rendered_markers[boundary.previous_start];
+            let previous_end = rendered_markers[boundary.previous_end];
+            let next_start = rendered_markers[boundary.next_start];
+            let next_end = rendered_markers[boundary.next_end];
+            var multiline = false;
+            for index in previous_start..previous_end {
+                if bytes[index] == 0x0a || bytes[index] == 0x0d => multiline = true;
+            }
+            if !multiline {
+                for index in next_start..next_end {
+                    if bytes[index] == 0x0a || bytes[index] == 0x0d => multiline = true;
+                }
+            }
+            if !multiline => continue;
+            let offset = rendered_markers[boundary.gap_marker];
+            if offset < bytes.length() && bytes[offset] == 0x0a => continue;
+            insertions.push(offset);
+        }
+        if insertions.is_empty() => return rendered;
+        var output = String {};
+        var copied = 0usize;
+        for offset in insertions {
+            output.append(str::from_utf8_unchecked(bytes.slice(copied, offset)));
+            output.push('\n');
+            copied = offset;
+        }
+        output.append(str::from_utf8_unchecked(bytes.slice(copied, bytes.length())));
+        return output;
+    }
+
+    private const fn range(
+        &self,
+        first: usize,
+        end: usize,
+        level: usize,
+        omit_first_gap: bool,
+        logical_only_at_start: bool
+    ) -> NodeID {
+        var parts: Vector<NodeID> = [];
+        var index = first;
+        while index < end {
+            let form = form_within(
+                self.forms,
+                self.starts[index],
+                end,
+                index == first && logical_only_at_start
+            );
+            let has_form = form != absent;
+            let body = if has_form {
+                match self.forms[form].kind {
+                    .Body | .AttachedBody => true,
+                    _ => false,
+                }
+            } else { false };
+            if !body && (index != first || !omit_first_gap) {
+                self.gap(&parts, index, level);
+            }
+            if has_form {
+                let (child, following) = self.continuation(self.forms[form], index, level, end);
+                parts.push(child);
+                index = following;
+                continue;
+            }
+            let selected = self.openings[index];
+            if selected != absent && self.lists[selected].close < end {
+                let form = ListView {
+                    open: self.lists[selected].open,
+                    close: self.lists[selected].close,
+                    items: self.lists[selected].items,
+                    spaced: self.lists[selected].spaced,
+                    expanded: self.lists[selected].expanded,
+                    attached: self.lists[selected].attached,
+                };
+                parts.push(self.list(form, level));
+                index = form.close + 1;
+            } else {
+                self.token(&parts, index, level);
+                index += 1;
+            }
+        }
+        return self.document.concat(&&parts);
+    }
+
+    const fn render(&self) -> String {
+        let end = self.source.concrete.tokens.length() - 1;
+        var parts: Vector<NodeID> = [self.range(0, end, 0, false, false)];
+        self.gap(&parts, end, 0);
+        if self.written && !self.line_start {
+            parts.push(self.document.hardline());
+        }
+        let root = self.document.concat(&&parts);
+        if self.declaration_boundaries.is_empty() => return self.document.render(root, 100, 4);
+        let rendered = self.document.render_with_markers(root, 100, 4);
+        return self.separated(rendered.text, rendered.markers);
+    }
+}
+
+const fn layout(source: ConcreteSyntax) -> String {
+    let matching = pairs(source.concrete.tokens);
+    let lists = Lists::scan(source, matching);
+    let structure = Structure::scan(source, matching);
+    var builder = Builder::new(source, lists.entries(), lists.positions(), structure);
+    return builder.render();
+}

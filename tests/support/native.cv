@@ -1,0 +1,134 @@
+import std::compiler.installation using { ToolchainLayoutError, layout_message, bundled_cxx }
+import std::fs using { FileError, canonical }
+import std::process using { ProcessError, RunOptions, environment, executable, run_with }
+
+struct ProcessCommand {
+    program: String,
+    arguments: Vector<String>,
+    directory: String,
+    stdout: String,
+    stderr: String,
+}
+
+enum ProcessCause {
+    Launch(ProcessCommand, ProcessError),
+    Exit(ProcessCommand, i32),
+    Environment(String, ProcessError),
+    Executable(ProcessError),
+    Bundle(ToolchainLayoutError),
+}
+
+struct ProcessFailure {
+    message: String,
+    cause: ProcessCause,
+}
+
+const fn executable_failure(error: ProcessError) -> ProcessFailure =>
+    process_failure(.Executable(error));
+
+struct Run {
+    program: str,
+    arguments: [String],
+    directory: str,
+    output: str,
+}
+
+private const fn describe(
+    program: str,
+    arguments: [String],
+    options: RunOptions
+) -> ProcessCommand => {
+    program: program,
+    arguments: Vector<String>::from_slice(arguments),
+    directory: options.directory,
+    stdout: options.stdout,
+    stderr: options.stderr,
+};
+
+private const fn command_text(command: ProcessCommand) -> String {
+    var text = f"'{command.program}'";
+    for argument in command.arguments {
+        text.append_format(f" '{argument}'");
+    }
+    if !command.directory.is_empty() => text.append_format(f" in '{command.directory}'");
+    return text;
+}
+
+private const fn process_failure(cause: ProcessCause) -> ProcessFailure {
+    let message = match cause {
+        .Launch(command, .System(code)) =>
+            f"could not launch {command_text(command)} (system error {code})",
+        .Exit(command, code) => {
+            var message = f"{command_text(command)} exited with {code}";
+            let log = if command.stderr.is_empty() { command.stdout } else { command.stderr };
+            if !log.is_empty() => message.append_format(f". See '{log}'");
+            message
+        },
+        .Environment(name, .System(code)) =>
+            f"could not read environment variable '{name}' (system error {code})",
+        .Bundle(error) => layout_message(error),
+        .Executable(.System(code)) =>
+            f"could not locate the running compiler (system error {code})",
+    };
+    return {
+        message: &&message,
+        cause: cause
+    };
+}
+
+// A launched process always yields its exit status, including expected failures.
+fn process_status(
+    program: str,
+    arguments: [String],
+    options: RunOptions
+) -> i32 throw ProcessFailure =>
+    try {
+        run_with(program, arguments, options)?
+    } catch {
+        ProcessError(error) => throw process_failure(
+            .Launch(describe(program, arguments, options), error)
+        ),
+    };
+
+fn invoke(command: Run) throw ProcessFailure {
+    let options = RunOptions {
+        directory: command.directory,
+        stdout: command.output,
+        ...
+    };
+    invoke_with(command.program, command.arguments, options)?;
+}
+
+fn invoke_with(program: str, arguments: [String], options: RunOptions) throw ProcessFailure {
+    let status = process_status(program, arguments, options)?;
+    if status != 0 => throw process_failure(.Exit(describe(program, arguments, options), status));
+}
+
+fn selected_compiler(args: [String]) -> String throw FileError + ProcessFailure {
+    if !args.is_empty() => return canonical(args[0])?;
+    let program = try {
+        executable()?
+    } catch {
+        ProcessError(error) => throw executable_failure(error),
+    };
+    return canonical(program)?;
+}
+
+fn native_compiler(program: str) -> String throw FileError + ProcessFailure =>
+    try {
+        bundled_cxx(program)?
+    } catch {
+        ToolchainLayoutError(error) => throw process_failure(.Bundle(error)),
+    };
+
+fn process_environment(name: str) -> String throw ProcessFailure =>
+    try {
+        environment(name)?
+    } catch {
+        ProcessError(error) => throw process_failure(.Environment(name, error)),
+    };
+
+fn test_workspace(fallback: str) -> String throw ProcessFailure {
+    let scratch = process_environment("CARVEN_TEST_TMPDIR")?;
+    return if scratch.is_empty() { fallback } else { scratch };
+}

@@ -1,0 +1,165 @@
+import .address using { AddressError, equal_pointers, pointer }
+import .storage using {
+    ObjectID,
+    bits,
+    element,
+    length,
+    value_real,
+    value_real32,
+    value_text_equal,
+    truth,
+    value_view,
+    object_row,
+    object_type,
+}
+import evaluation.execution.model using {
+    ProgramView,
+    State,
+    Transfer,
+    transfer_error,
+    step_at,
+    unavailable_error
+}
+import evaluation.operation.integer using compare;
+import semantic.type.canonical using integer_info;
+import source.text using Span;
+
+const fn equal_values(
+    program: ProgramView,
+    source: usize,
+    left: ObjectID,
+    right: ObjectID,
+    span: Span,
+    &state: State
+) -> bool throw Transfer {
+    var pending: Vector<(ObjectID, ObjectID)> = {};
+    var compare_root = true;
+    while compare_root || !pending.is_empty() {
+        step_at(source, span, &state)?;
+        let (first, second) = if compare_root {
+            compare_root = false;
+            (left, right)
+        } else {
+            pending.pop()
+        };
+        match (
+            object_row(state.result.memory, first.index)[0].kind,
+            object_row(state.result.memory, second.index)[0].kind
+        ) {
+            (.Native(_), _) | (_, .Native(_)) => throw unavailable_error(
+                source,
+                span,
+                "native equality needs a registered operation"
+            ),
+            _ => {},
+        }
+        match program.types[object_type(state.result.memory, first.index).index].kind {
+            .Builtin(kind) => {
+                let info = integer_info(kind);
+                if info.width != 0 {
+                    if !compare(
+                        .Equal,
+                        info,
+                        bits(state.result.memory, first),
+                        bits(state.result.memory, second)
+                    ) =>
+                        return false;
+                    continue;
+                }
+                match kind {
+                    .F32 => {
+                        if value_real32(value_view(state.result.memory.values), first)
+                        != value_real32(value_view(state.result.memory.values), second) =>
+                            return false;
+                    },
+                    .F64 => {
+                        if value_real(value_view(state.result.memory.values), first)
+                        != value_real(value_view(state.result.memory.values), second) =>
+                            return false;
+                    },
+                    .Void => {},
+                    .Bool => {
+                        if truth(state.result.memory, first)
+                        != truth(state.result.memory, second) =>
+                            return false;
+                    },
+                    .Char => {
+                        match (
+                            object_row(state.result.memory, first.index)[0].kind,
+                            object_row(state.result.memory, second.index)[0].kind
+                        ) {
+                            (.Character(a), .Character(b)) => {
+                                if a != b => return false;
+                            },
+                            _ => throw transfer_error(
+                                source,
+                                span,
+                                "character equality requires character values"
+                            ),
+                        }
+                    },
+                    .Str | .String => {
+                        if !value_text_equal(
+                            value_view(state.result.memory.values),
+                            first,
+                            value_view(state.result.memory.values),
+                            second
+                        ) =>
+                            return false;
+                    },
+                    _ => throw transfer_error(source, span, "this equality is not executable yet"),
+                }
+            },
+            .Pointer(_, _) => {
+                try {
+                    if !equal_pointers(
+                        program.types,
+                        program.records,
+                        state.result.memory,
+                        pointer(state.result.memory, first),
+                        pointer(state.result.memory, second)
+                    )? =>
+                        return false;
+                } catch {
+                    AddressError(error) => throw transfer_error(source, span, error.message),
+                }
+            },
+            .Array(_, _) | .Tuple(_) | .Enum(_) => {
+                match program.types[
+                    object_type(state.result.memory, first.index).index
+                ].kind {
+                    .Enum(_) => {
+                        match (
+                            object_row(state.result.memory, first.index)[0].kind,
+                            object_row(state.result.memory, second.index)[0].kind
+                        ) {
+                            (.Enum(a, _), .Enum(b, _)) => {
+                                if a != b => return false;
+                            },
+                            _ => throw transfer_error(
+                                source,
+                                span,
+                                "enum equality requires enum values"
+                            ),
+                        }
+                    },
+                    _ => {},
+                }
+                let count = length(state.result.memory, first);
+                if count != length(state.result.memory, second) => return false;
+                var index = count;
+                while index != 0 {
+                    index -= 1;
+                    pending.push(
+                        (
+                            element(state.result.memory, first, index),
+                            element(state.result.memory, second, index)
+                        )
+                    );
+                }
+            },
+            _ => throw transfer_error(source, span, "this equality is not executable yet"),
+        }
+    }
+    return true;
+}

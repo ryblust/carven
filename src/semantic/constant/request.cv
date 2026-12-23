@@ -1,0 +1,434 @@
+import .initialization using check_initializer;
+import .integer using extent_integer;
+import .roots using RootLookup;
+import evaluation.value.storage using ObjectID;
+import frontend.parsing.tree using ExprID;
+import semantic.body.context using { BodyInput, BodyState, SuspendedRegion }
+import semantic.body.draft using { checkpoint, rollback }
+import semantic.body.expr using { check_expression, construct_static_expression }
+import semantic.body.scope using { EnclosingScope, OwnedScope, PendingLocal, combined_scope }
+import semantic.callable.instances using require_instance;
+import semantic.program.catalog using tracked_catalog;
+import semantic.program.inputs using { Inputs, ReadPort, read_root, read_value, tracked_values }
+import semantic.program.model using {
+    CallableID,
+    FunctionID,
+    ConstructionRequest,
+    StaticEnvironment,
+    StaticRootID,
+    SourceOccurrence,
+    StaticRootRequest,
+    StaticPurpose,
+    ExpansionStep,
+}
+import semantic.type.canonical using integer_info;
+import semantic.type.extent using { integer_extent, bound_extent, extent_owner, read_extent }
+import semantic.type.forms using { ExtentBinding }
+import semantic.type.query using { ExpectedType, body_type_model, shape, integer }
+import source.text using { CompileError, compile_error }
+import std::collections using Lookup;
+
+struct StaticRootInput {
+    expression: ExprID,
+    expected: ExpectedType,
+}
+
+private const fn define_root(
+    input: BodyInput,
+    request: StaticRootInput,
+    purpose: StaticPurpose,
+    &&key: SourceOccurrence,
+    pending: [PendingLocal],
+    &&enclosing: OwnedScope
+) -> StaticRootRequest throw CompileError + ConstructionRequest {
+    var inputs = Inputs::new();
+    let catalog_snapshot = tracked_catalog(input.catalog, ReadPort::none());
+    let values_snapshot = tracked_values(input.values, ReadPort::none());
+    let port = if input.catalog.inputs.active() {
+        inputs.port(
+            input.catalog.inputs.source_modules(),
+            addressof(catalog_snapshot),
+            addressof(values_snapshot)
+        )
+    } else { ReadPort::none() };
+    var suspended: Vector<SuspendedRegion> = [];
+    let root = check_initializer(
+        {
+            syntax: input.syntax,
+            catalog: tracked_catalog(input.catalog, port),
+            module: input.module,
+            lexical: input.lexical,
+            environment: input.environment,
+            values: tracked_values(input.values, port),
+            purpose: purpose,
+            expansion: input.expansion,
+            enclosing: {
+                bindings: enclosing.bindings,
+                locals: enclosing.locals,
+                pending: pending
+            },
+        },
+        request.expression,
+        request.expected,
+        &suspended
+    )?;
+    inputs.finish_observed(catalog_snapshot, values_snapshot);
+    return {
+        suspended: &&suspended,
+        inputs: &&inputs,
+        key: &&key,
+        root: &&root,
+        context: {
+            lexical: input.lexical,
+            enclosing: &&enclosing,
+        },
+    };
+}
+
+private const fn occurrence(
+    input: BodyInput,
+    request: StaticRootInput,
+    purpose: StaticPurpose
+) -> SourceOccurrence {
+    let environment = match input.environment {
+        .Instance(id) => StaticEnvironment::Instance(id),
+        .Test(id) => StaticEnvironment::Test(id),
+        .Callable(id) => StaticEnvironment::Callable(id),
+        .Module => {
+            assert(
+                purpose == .TypeDependency,
+                "unbound construction requests only type dependencies"
+            );
+            StaticEnvironment::Module
+        },
+    };
+    return {
+        environment: environment,
+        site: .Expression({
+            source: input.module,
+            initializer: request.expression,
+            annotation: .Inferred
+        }),
+        expansion: Vector<ExpansionStep>::from_slice(input.expansion),
+    };
+}
+
+private const fn completed_root(
+    input: BodyInput,
+    key: SourceOccurrence,
+    purpose: StaticPurpose
+) -> RootLookup {
+    match read_root(input.catalog.roots, input.values, key, purpose, .Require) {
+        .Found(id) => { match read_value(input.values, id, purpose, .Require) {
+                .Found(_) => return .Found(id),
+                .Missing => {},
+            } },
+        .Missing => {},
+    }
+    return .Missing;
+}
+
+const fn require_dependency_root(
+    input: BodyInput,
+    request: StaticRootInput,
+    enclosing: EnclosingScope
+) -> StaticRootID throw CompileError + ConstructionRequest {
+    let key = occurrence(input, request, .TypeDependency);
+    match completed_root(input, key, .TypeDependency) {
+        .Found(id) => return id,
+        .Missing => {},
+    }
+    let scope = combined_scope(
+        {
+            bindings: [],
+            pending: [],
+            locals: []
+        },
+        enclosing
+    );
+    let definition = define_root(
+        input,
+        request,
+        .TypeDependency,
+        &&key,
+        enclosing.pending,
+        &&scope
+    )?;
+    throw ConstructionRequest::Value({
+        source: .Defined(&&definition),
+        purpose: .TypeDependency,
+    });
+}
+
+const fn request_root(
+    input: BodyInput,
+    request: StaticRootInput,
+    purpose: StaticPurpose,
+    &state: BodyState
+) -> StaticRootID throw CompileError + ConstructionRequest =>
+    demand_root(input, request, purpose, false, &state)?;
+
+private const fn demand_root(
+    input: BodyInput,
+    request: StaticRootInput,
+    purpose: StaticPurpose,
+    ordered: bool,
+    &state: BodyState
+) -> StaticRootID throw CompileError + ConstructionRequest {
+    let key = occurrence(input, request, purpose);
+    match completed_root(input, key, purpose) {
+        .Found(id) => return id,
+        .Missing => {},
+    }
+    let scope = combined_scope(
+        input.enclosing,
+        {
+            bindings: state.output.bindings,
+            pending: state.unresolved,
+            locals: state.locals
+        }
+    );
+    // Pending names exist only during checking. Never archive them in a root.
+    var pending = Vector<PendingLocal>::from_slice(input.enclosing.pending);
+    for item in state.unresolved {
+        pending.push({
+            name: item.name,
+            before: input.enclosing.locals.length() + item.before,
+            depth: item.depth
+        });
+    }
+    let definition = define_root(input, request, purpose, &&key, pending, &&scope)?;
+    if ordered {
+        // A wrong result type is independent of the effects of its initializer.
+        let type = definition.root.value_type;
+        let span = input.syntax.expressions[request.expression.index].span;
+        match type {
+            .Concrete(_) if !integer(body_type_model(input), type) => throw compile_error(
+                span,
+                "array extent must complete with an integer"
+            ),
+            _ => {},
+        }
+    }
+    throw ConstructionRequest::Value({
+        source: if ordered { .Ordered(&&definition) } else { .Defined(&&definition) },
+        purpose: purpose,
+    });
+}
+
+const fn require_root(
+    input: BodyInput,
+    request: StaticRootInput,
+    &state: BodyState
+) -> StaticRootID throw CompileError + ConstructionRequest =>
+    demand_root(input, request, input.purpose, false, &state)?;
+
+enum ExtentDemand {
+    Preserve,
+    Require
+}
+
+const fn observed_extent(
+    input: BodyInput,
+    expression: ExprID,
+    demand: ExtentDemand
+) -> Lookup<usize> {
+    if input.catalog.queries == nullptr => return .Missing;
+    let reader = input.catalog.queries->extent_reader;
+    if reader == nullptr || !reader->observes(input.module) => return .Missing;
+    let environment: StaticEnvironment = match input.environment {
+        .Module => .Module,
+        .Callable(id) => .Callable(id),
+        .Instance(id) => .Instance(id),
+        .Test(id) => .Test(id),
+    };
+    let site: Lookup<ExtentBinding> = if input.expansion.is_empty() {
+        match extent_owner(input.catalog, input.module, environment) {
+            .Found(owner) => .Found({
+                environment: owner.0,
+                owner: owner.1,
+                span: input.syntax.expressions[expression.index].span,
+            }),
+            .Missing => .Missing,
+        }
+    } else { .Missing };
+    if demand == .Preserve {
+        reader->bind(expression.index, site);
+        return .Missing;
+    }
+    return match site {
+        .Found(binding) => reader->value(binding),
+        .Missing => .Missing,
+    };
+}
+
+// A conditional use may read checked arithmetic but cannot run an initializer.
+// Leave dependent lengths for the normal preparation cursor.
+private const fn inspect_extent(
+    input: BodyInput,
+    expression: ExprID,
+    &state: BodyState
+) -> usize throw CompileError + ConstructionRequest {
+    let mark = checkpoint(state);
+    let id = construct_static_expression(input, expression, &state, .Infer)?;
+    let type = state.output.expressions[id.index].value_type;
+    let span = input.syntax.expressions[expression.index].span;
+    let model = body_type_model(input);
+    match shape(model, type) {
+        .Builtin(kind) if integer_info(kind).width != 0 => {
+            let fact = extent_integer({ model, state.output.expressions }, id)?;
+            match fact {
+                .Value(bits) => { match integer_extent(integer_info(kind), bits) {
+                        .Value(count) => {
+                            rollback(&state, mark);
+                            return count;
+                        },
+                        .Negative => throw compile_error(span, "array extent cannot be negative"),
+                        _ => throw compile_error(
+                            span,
+                            "array extent exceeds the target size range"
+                        ),
+                    } },
+                _ => {},
+            }
+        },
+        _ => match type {
+            .Concrete(_) => throw compile_error(span, "array extent must complete with an integer"),
+            _ => {},
+        },
+    }
+    rollback(&state, mark);
+    throw ConstructionRequest::StaticBinding(input.module, span, [(expression, type)]);
+}
+
+const fn check_extent(
+    input: BodyInput,
+    expression: ExprID,
+    &state: BodyState
+) -> usize throw CompileError + ConstructionRequest {
+    return match observed_extent(input, expression, .Require) {
+        .Found(count) => count,
+        .Missing if state.depth > 0
+            && (state.demand == .Checking || state.demand == .Incomplete || state.waiting_local) =>
+            inspect_extent(input, expression, &state)?,
+        .Missing => index_value(input, expression, "array extent", state.depth > 0, &state)?,
+    };
+}
+
+const fn check_static_index(
+    input: BodyInput,
+    expression: ExprID,
+    label: str,
+    &state: BodyState
+) -> usize throw CompileError + ConstructionRequest =>
+    index_value(input, expression, label, false, &state)?;
+
+private const fn index_value(
+    input: BodyInput,
+    expression: ExprID,
+    label: str,
+    ordered: bool,
+    &state: BodyState
+) -> usize throw CompileError + ConstructionRequest {
+    match bound_extent(input.syntax.expressions, input.module, expression) {
+        .Known(count) => return count,
+        _ => {},
+    }
+    let object = try {
+        operand(input, expression, ordered, &state)?
+    } catch {
+        ConstructionRequest(request) => {
+            match request {
+                .StaticBinding(module, _, facts) if module == input.module => {
+                    for (site, type) in facts {
+                        if site.index == expression.index {
+                            match type {
+                                .Concrete(_) if !integer(body_type_model(input), type) =>
+                                    throw compile_error(
+                                        input.syntax.expressions[expression.index].span,
+                                        f"{label} must complete with an integer"
+                                    ),
+                                _ => {},
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+            rethrow;
+        },
+    };
+    return integer_index(input, expression, object, label)?;
+}
+
+const fn static_operand(
+    input: BodyInput,
+    expression: ExprID,
+    &state: BodyState
+) -> ObjectID throw CompileError + ConstructionRequest =>
+    operand(input, expression, false, &state)?;
+
+private const fn operand(
+    input: BodyInput,
+    expression: ExprID,
+    ordered: bool,
+    &state: BodyState
+) -> ObjectID throw CompileError + ConstructionRequest {
+    // Detaching the operand as a static root drops the caller's cursor and
+    // lexical bindings. Observe the receiver before requesting a value.
+    match state.query {
+        .Requested(.Completion(site, _), _) | .Recording(.Completion(site, _), _, _) => {
+            let span = input.syntax.expressions[expression.index].span;
+            if span.start <= site.start && site.end <= span.end {
+                check_expression(input, expression, &state, .Infer)?;
+            }
+        },
+        _ => {},
+    }
+    let root = demand_root(
+        input,
+        {
+            expression: expression,
+            expected: .Infer
+        },
+        .TypeDependency,
+        ordered,
+        &state
+    )?;
+    match read_value(input.values, root, .TypeDependency, .Require) {
+        .Found(object) => return object,
+        .Missing => {},
+    }
+
+    assert(false, "a completed static index has a loaded value");
+}
+
+const fn integer_index(
+    input: BodyInput,
+    expression: ExprID,
+    object: ObjectID,
+    label: str
+) -> usize throw CompileError {
+    let span = input.syntax.expressions[expression.index].span;
+    return match read_extent(input.catalog.types, input.values.objects, object) {
+        .Value(count) => count,
+        .Noninteger => throw compile_error(span, f"{label} must complete with an integer"),
+        .Negative => throw compile_error(span, f"{label} cannot be negative"),
+        .Overflow => throw compile_error(span, f"{label} exceeds the target size range"),
+    };
+}
+
+const fn call_instance(
+    input: BodyInput,
+    callable: CallableID,
+    arguments: [StaticRootID]
+) -> FunctionID throw ConstructionRequest =>
+    require_instance(
+        input.catalog.instances,
+        {
+            types: input.catalog.types,
+            values: input.values
+        },
+        callable,
+        arguments
+    )?;

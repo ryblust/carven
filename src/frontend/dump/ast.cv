@@ -1,0 +1,161 @@
+import .control using pattern_node;
+import .declaration using { constant, enumeration, function, record, test_declaration }
+import .expression using expression_node;
+import .imports using imports;
+import .statement using { binding_target, statement_node }
+import .type using type_node;
+import .writer using { Job, Writer, append_line }
+import frontend.lexing.scan using lex;
+import frontend.parsing.parse using parse;
+import frontend.parsing.declarations using declarations;
+import frontend.parsing.tree using SyntaxFile;
+import source.text using { CompileError, byte_span }
+import std::utf using { EmptySeparator, contains, split_once }
+
+private const fn write_declarations(&out: Writer, bytes: [u8], syntax: SyntaxFile) {
+    let ordered = declarations(syntax);
+    out.list("items", ordered.items.length());
+    for item in ordered.items {
+        let index = item.index;
+        match item.kind {
+            .Function => function(&out, syntax.functions[index], bytes),
+            .Constant => constant(&out, syntax.constants[index]),
+            .ConstBlock => out.expression("", syntax.const_blocks[index]),
+            .Test => test_declaration(&out, syntax.tests[index]),
+            .Record => record(
+                &out,
+                syntax.records[index],
+                ordered.members[index],
+                syntax.functions,
+                bytes
+            ),
+            .Enum => enumeration(&out, syntax.enums[index]),
+        }
+    }
+    out.close();
+}
+
+const fn render_ast(path: str, bytes: [u8], syntax: SyntaxFile) -> String {
+    var out = Writer::new();
+    out.spanned_value("SourceModule", path, byte_span(0, bytes.length()));
+    out.open();
+    imports(&out, syntax.imports, syntax.headers);
+    out.list("cpp_source_fragments", syntax.cpp_source_fragments.length());
+    for fragment in syntax.cpp_source_fragments {
+        out.node("", "CppSourceFragment", fragment.form_span);
+        out.source("payload", bytes, fragment.payload_span);
+        out.close();
+    }
+    out.close();
+    write_declarations(&out, bytes, syntax);
+    out.close();
+
+    var result = String {};
+    var continuations: Vector<bool> = [];
+    var pending: Vector<Job> = [];
+    out.transfer(&pending, true);
+    while !pending.is_empty() {
+        let job = pending.pop();
+        out.at(job.depth);
+        match job.content {
+            .Text(text) => {
+                append_line(&result, &continuations, job.depth, job.is_last, text);
+                continue;
+            },
+            .Type(label, id) => type_node(&out, label, syntax.types[id.index]),
+            .Expression(label, id) => expression_node(
+                &out,
+                label,
+                syntax.expressions[id.index],
+                bytes
+            ),
+            .Statement(value) => statement_node(&out, value),
+            .Pattern(label, id) => pattern_node(&out, label, syntax.patterns[id.index], bytes),
+            .BindingTarget(label, id) => binding_target(
+                &out,
+                label,
+                syntax.binding_targets[id.index]
+            ),
+        }
+        out.transfer(&pending, job.is_last);
+    }
+    return result;
+}
+
+const test "Dump: AST connects siblings through deferred children" {
+    let source = "const answer = 1 + 2;";
+    let expected = r"""
+        SourceModule [0, 21) "tree.cv"
+        ├─ imports (0)
+        ├─ cpp_source_fragments (0)
+        └─ items (1)
+           └─ ConstantDeclaration [0, 21)
+              ├─ name [6, 12) "answer"
+              ├─ signature [0, 13)
+              ├─ visibility Craft
+              ├─ type <inferred>
+              └─ initializer BinaryExpression [15, 20)
+                 ├─ operator Plus
+                 ├─ left IntegerExpression [15, 16)
+                 │  └─ value "1"
+                 └─ right IntegerExpression [19, 20)
+                    └─ value "2"
+        """;
+    try {
+        let syntax = parse(source.bytes, lex(source.bytes)?)?;
+        check(render_ast("tree.cv", source.bytes, syntax) == f"{expected}\n");
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+const test "Dump: enum case initializers appear below their owning case" {
+    let source = "enum Code: i16 { Zero, Negative = -(2 + 3), Later }";
+    try {
+        let syntax = parse(source.bytes, lex(source.bytes)?)?;
+        let output = render_ast("enum.cv", source.bytes, syntax);
+        let initializer = split_once(output, "initializer UnaryExpression")?;
+        require(initializer.found);
+        check(contains(initializer.before, "\"Negative\""));
+        check(contains(initializer.after, "BinaryExpression"));
+        check(contains(initializer.after, "\"Later\""));
+    } catch {
+        CompileError(error) => fail(error.message),
+        EmptySeparator(_) => fail("dump test labels must be nonempty"),
+    }
+}
+
+const test "Dump: declarations and class members keep source order" {
+    let source = r"""
+        import <native/first.hpp>;
+        import .relative using Value as Alias;
+        import "native/last.hpp";
+        fn top() {}
+        class Example<T> {
+            fn first() {}
+            stored: T,
+            fn last(self) -> T => self.stored;
+        }
+        const answer = 42;
+        """;
+    try {
+        let syntax = parse(source.bytes, lex(source.bytes)?)?;
+        let output = render_ast("sample.cv", source.bytes, syntax);
+        let relative = split_once(output, "module_reference ParentRelative")?;
+        require(relative.found);
+        check(contains(relative.before, "cpp_header Angle"));
+        check(contains(relative.after, "cpp_header Quote"));
+        let record = split_once(output, "ClassDeclaration")?;
+        require(record.found);
+        check(contains(record.before, "FunctionDeclaration"));
+        check(contains(record.after, "ConstantDeclaration"));
+        let field = split_once(record.after, "FieldDeclaration")?;
+        require(field.found);
+        check(contains(field.before, "\"first\""));
+        check(contains(field.after, "\"last\""));
+        check(contains(field.after, "owner Receiver"));
+    } catch {
+        CompileError(error) => fail(error.message),
+        EmptySeparator(_) => fail("dump test labels must be nonempty"),
+    }
+}

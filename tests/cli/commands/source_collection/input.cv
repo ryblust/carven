@@ -1,6 +1,0 @@
-import std::time using nanoseconds;
-import demo::value using answer;
-
-fn main() {
-    println(nanoseconds(65).nanoseconds, answer());
-}

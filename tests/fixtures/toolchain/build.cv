@@ -1,0 +1,31 @@
+import std::compiler.installation using compiler;
+import std::fs using { copy_file_if_different, create_directories, join, write_text }
+import std::process using arguments;
+
+// Each stage publishes a runnable compiler so the real bootstrap can drive the next stage.
+let args = arguments()?;
+let products: Vector<String> = if args.length() == 3
+    && args[0] == "build"
+    && args[1] == "--release"
+    && args[2] == "carven"
+{
+    ["carven"]
+} else {
+    assert(
+        args.length() == 4
+        && args[0] == "build"
+        && args[1] == "--release"
+        && args[2] == "-g"
+        && args[3] == "distribution",
+        "expected the Release distribution group"
+    );
+    create_directories("build/release/lib")?;
+    write_text("build/release/lib/libcarven-hosting.a", "fixture archive")?;
+    ["carven", "carven-format", "carven-analyzer", "carven-lsp"]
+};
+create_directories("build/release/bin")?;
+let producer = compiler()?;
+write_text("build/release/producer", producer)?;
+for name in products {
+    copy_file_if_different(producer, join("build/release/bin", name))?;
+}

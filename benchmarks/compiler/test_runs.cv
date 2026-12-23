@@ -1,0 +1,224 @@
+import runner.samples using fields;
+import runner.support using { BenchmarkError, launch_logged }
+import std::collections using { HashSet, Lookup }
+import std::core using NumberParseError;
+import std::fs using { FileError, entries, filename, join, link_status, read_text, write_text }
+import std::json using { JSONValue, JSONValueError }
+import std::utf using { LineCursor, split_char }
+
+private const case_report_file = "cases";
+private const case_report_version = "carven-test-cases-v1";
+
+private struct Run {
+    target: String,
+    path: String,
+    ordinal: usize,
+    case_name: String,
+    discovery: bool,
+}
+
+private fn directories(root: str) -> Vector<String> throw FileError =>
+    if link_status(root)? == .Directory { entries(root)? } else { [] };
+
+private fn number(path: str) -> Lookup<usize> =>
+    try {
+        .Found(usize::parse(filename(path))?)
+    } catch {
+        NumberParseError(_) => .Missing,
+    };
+
+private fn suite_runs(
+    work: str,
+    previous: HashSet<String>,
+    read_cases: bool
+) -> Vector<Run> throw FileError {
+    var result: Vector<Run> = [];
+    for profile in ["debug", "release"] {
+        for state in directories(join(work, f"build/{profile}/state"))? {
+            if link_status(state)? != .Directory => continue;
+            var suite: Vector<Run> = [];
+            var first = ~0usize;
+            var roster = String {};
+            for path in directories(join(state, "test-runs"))? {
+                if previous.contains(path)
+                    || link_status(path)? != .Directory
+                    || link_status(join(path, ".carven-test-run"))? != .File =>
+                    continue;
+                match number(path) {
+                    .Found(ordinal) => {
+                        let discovery = read_cases
+                            && link_status(join(path, case_report_file))? == .File;
+                        if ordinal < first {
+                            first = ordinal;
+                            roster = if discovery {
+                                join(path, case_report_file)
+                            } else {
+                                String {}
+                            };
+                        }
+                        suite.push({
+                            target: f"{profile}/{filename(state)}",
+                            path: path,
+                            ordinal: ordinal,
+                            discovery: discovery,
+                            ...
+                        });
+                    },
+                    .Missing => {},
+                }
+            }
+            if read_cases && !roster.is_empty() {
+                let names = split_char(read_text(roster)?, '\0');
+                var exact = names.length() == suite.length()
+                    && !names.is_empty()
+                    && names[0] == case_report_version;
+                for run in suite {
+                    if run.ordinal - first >= suite.length()
+                        || run.discovery != (run.ordinal == first) =>
+                        exact = false;
+                }
+                if exact {
+                    for slot in 0..suite.length() {
+                        let index = suite[slot].ordinal - first;
+                        if index > 0 && !names[index].is_empty() =>
+                            suite[slot].case_name = names[index];
+                    }
+                }
+            }
+            result.append(suite);
+        }
+    }
+    return result;
+}
+
+fn existing_test_runs(work: str) -> Lookup<HashSet<String>> {
+    try {
+        var result = HashSet<String>::new();
+        for run in suite_runs(work, HashSet<String>::new(), false)? {
+            let path = run.path;
+            result.insert(&&path);
+        }
+        return .Found(&&result);
+    } catch {
+        FileError(_) => return .Missing,
+    }
+}
+
+private struct Stamp {
+    birth: f64,
+    write: f64,
+}
+
+private fn stat_files(
+    paths: [String],
+    work: str,
+    temporary: str
+) -> Vector<Stamp> throw FileError + BenchmarkError {
+    var stamps: Vector<Stamp> = [];
+    var begin = 0usize;
+    while begin < paths.length() {
+        let remaining = paths.length() - begin;
+        let end = begin + remaining.min(48);
+        var command: Vector<String> = ["-f", "%.9FB %.9Fm"];
+        command.append(paths.slice(begin, end));
+        if launch_logged("/usr/bin/stat", command, work, temporary)? != 0 => return [];
+        let stamps_text = read_text(temporary)?;
+        var cursor = LineCursor::new(stamps_text);
+        while {
+            match cursor.next() {
+                .Missing => break,
+                .Found(line) => {
+                    let words = fields(line);
+                    if words.length() != 2 => return [];
+                    try {
+                        stamps.push({
+                            birth: f64::parse(words[0])?,
+                            write: f64::parse(words[1])?
+                        });
+                    } catch {
+                        NumberParseError(_) => return [],
+                    }
+                },
+            }
+        }
+        begin = end;
+    }
+    return stamps;
+}
+
+private fn test_runs_json(
+    work: str,
+    log: str,
+    previous: HashSet<String>,
+    temporary: str
+) -> JSONValue throw FileError + JSONValueError + BenchmarkError {
+    let runs = suite_runs(work, previous, true)?;
+    var paths: Vector<String> = [log];
+    for run in runs {
+        paths.append(
+            [
+                join(run.path, "stdout.log"),
+                join(run.path, "stderr.log"),
+                join(run.path, if run.discovery { case_report_file } else { ".carven-test-run" })
+            ]
+        );
+    }
+    let stamps = stat_files(paths, work, temporary)?;
+    if stamps.length() != paths.length() => return JSONValue::null();
+
+    var rows = JSONValue::array();
+    let origin = stamps[0].birth;
+    for index in 0..runs.length() {
+        let run = runs[index];
+        let out = stamps[index * 3 + 1];
+        let error = stamps[index * 3 + 2];
+        let marker = stamps[index * 3 + 3];
+        var last = out.write;
+        if error.write > last => last = error.write;
+        if marker.write > last => last = marker.write;
+        if out.birth < origin || last < out.birth => return JSONValue::null();
+        var row = JSONValue::object();
+        row.set("target", JSONValue::string(run.target))?;
+        row.set("directory", JSONValue::string(run.path))?;
+        row.set(
+            "case",
+            if run.case_name.is_empty() {
+                JSONValue::null()
+            } else {
+                JSONValue::string(run.case_name)
+            }
+        )?;
+        row.set("discovery", JSONValue::boolean(run.discovery))?;
+        row.set("log_open_ms", JSONValue::real((out.birth - origin) * 1000)?)?;
+        row.set("last_output_ms", JSONValue::real((last - origin) * 1000)?)?;
+        row.set("observed_span_ms", JSONValue::real((last - out.birth) * 1000)?)?;
+        rows.push(&&row)?;
+    }
+    var result = JSONValue::object();
+    result.set("source", JSONValue::string(log))?;
+    result.set(
+        "basis",
+        JSONValue::string(
+            "macOS log creation and last output relative to the benchmark log; readiness, queue and process exit are unobserved"
+        )
+    )?;
+    result.set("runs", &&rows)?;
+    return result;
+}
+
+fn record_test_runs(work: str, log: str, previous: Lookup<HashSet<String>>, report: str) -> bool {
+    try {
+        match previous {
+            .Found(paths) => {
+                let evidence = test_runs_json(work, log, paths, f"{report}.stat")?;
+                if evidence.kind() == .Null => return false;
+                write_text(report, evidence.to_json()?)?;
+                return true;
+            },
+            .Missing => return false,
+        }
+    } catch {
+        FileError(_) | JSONValueError(_) | BenchmarkError(_) =>
+            return false,
+    }
+}

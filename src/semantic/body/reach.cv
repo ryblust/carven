@@ -1,0 +1,469 @@
+import semantic.program.model using {
+    CatchID,
+    CheckedBinding,
+    CheckedBody,
+    CheckedControlKind,
+    CheckedExpressionKind,
+    CheckedOptionalValue,
+    CheckedPatternID,
+    CheckedPatternKind,
+    CheckedRegion,
+    CheckedStatementKind,
+    ControlID,
+    CoverageRequirement,
+    ExpansionStep,
+    RegionID,
+    ValueID,
+}
+import semantic.type.forms using { FailureRef, TypeRef }
+
+enum Node {
+    Value(ValueID),
+    Binding(usize),
+    Pattern(CheckedPatternID),
+    Control(ControlID),
+    Region(RegionID),
+}
+
+struct CatchReplacement {
+    source: CatchID,
+    target: CatchID,
+}
+
+enum ProjectionPurpose {
+    Body,
+    Iteration,
+    Select(ControlID),
+}
+
+struct Projection {
+    values: Vector<usize>,
+    bindings: Vector<usize>,
+    patterns: Vector<usize>,
+    controls: Vector<usize>,
+    regions: Vector<usize>,
+    emitted_bindings: Vector<bool>,
+    catches: Vector<CatchReplacement>,
+    expansion: Vector<ExpansionStep>,
+    purpose: ProjectionPurpose,
+    stub_regions: Vector<bool>,
+    runtime_identity: bool,
+}
+
+struct RegionPrefix {
+    statements: usize,
+    result: CheckedOptionalValue,
+}
+
+const fn region_prefix(region: CheckedRegion, const runtime: bool) -> RegionPrefix {
+    if !runtime => return {
+        statements: region.statements.length(),
+        result: region.result,
+    };
+    var count = 0usize;
+    for statement in region.statements {
+        count += 1;
+        if !statement.exits.normal => return {
+            statements: count,
+            result: .Absent,
+        };
+    }
+    return {
+        statements: count,
+        result: region.result,
+    };
+}
+
+// The worklist is private to discovery. Only the selected slots and region
+// policy travel to the remapping pass.
+private struct Traversal {
+    projection: Projection,
+    pending: Vector<Node>,
+}
+
+private const fn slots(count: usize) -> Vector<usize> {
+    var result = Vector<usize>::with_capacity(count);
+    for _ in 0..count {
+        result.push(0);
+    }
+    return result;
+}
+
+private const fn claim(&mapping: Vector<usize>, index: usize) -> bool {
+    assert(index < mapping.length(), "a typed reference is in its source table");
+    if mapping[index] != 0 => return false;
+    mapping[index] = 1;
+    return true;
+}
+
+const fn stub_region(&projection: Projection, id: RegionID) {
+    claim(&projection.regions, id.index);
+    projection.stub_regions[id.index] = true;
+}
+
+private const fn enqueue(&walk: Traversal, node: Node) {
+    let fresh = match node {
+        .Value(id) => claim(&walk.projection.values, id.index),
+        .Binding(id) => claim(&walk.projection.bindings, id),
+        .Pattern(id) => claim(&walk.projection.patterns, id.index),
+        .Control(id) => claim(&walk.projection.controls, id.index),
+        .Region(id) => claim(&walk.projection.regions, id.index),
+    };
+    if fresh {
+        match node {
+            .Binding(id) => { walk.projection.emitted_bindings[id] = true; },
+            _ => {},
+        }
+        walk.pending.push(node);
+    }
+}
+
+private const fn optional(&walk: Traversal, value: CheckedOptionalValue) {
+    match value {
+        .Absent => {},
+        .Present(id) => enqueue(&walk, .Value(id)),
+    }
+}
+
+private const fn values(&walk: Traversal, source: [ValueID]) {
+    for value in source {
+        enqueue(&walk, .Value(value));
+    }
+}
+
+// An iteration is spliced back into its parent. Keep the parameter's
+// identity until the parent resolves its static argument to an instance.
+const fn retain_parameter(projection: Projection, binding: CheckedBinding<TypeRef>) -> bool =>
+    match (projection.purpose, binding.origin) {
+        (.Iteration, .Parameter(_)) => true,
+        _ => false,
+    };
+
+private const fn collect_expression(
+    &walk: Traversal,
+    bindings: [CheckedBinding<TypeRef>],
+    kind: CheckedExpressionKind,
+    const runtime: bool
+) {
+    match kind {
+        .Default
+            | .Null
+            | .Integer(_)
+            | .Floating(_)
+            | .Text(_)
+            | .Character(_)
+            | .Boolean(_)
+            | .FunctionValue(_)
+            | .Constant(_)
+            | .Metadata(.Type(_)) => {},
+        .Metadata(.Value(value)) => enqueue(&walk, .Value(value)),
+        .Local(local) => match bindings[local].storage {
+            .Constant(_) if !retain_parameter(walk.projection, bindings[local]) => {},
+            _ => enqueue(&walk, .Binding(local)),
+        },
+        .Child(operation) => match operation {
+            .Await(local) | .Close(local) | .Cancel(local) => enqueue(&walk, .Binding(local)),
+            .Wait(children) => {
+                for local in children {
+                    enqueue(&walk, .Binding(local));
+                }
+            },
+        },
+        .Freeze(frozen) => {
+            if !runtime => enqueue(&walk, .Value(frozen.value));
+        },
+        .Format(form) => {
+            optional(&walk, form.receiver);
+            values(&walk, form.arguments);
+        },
+        .Invoke(target, arguments) => {
+            enqueue(&walk, .Value(target));
+            for argument in arguments {
+                enqueue(&walk, .Value(argument.value));
+            }
+        },
+        .ClosureView(_, value, _) | .CallableWiden(value) => enqueue(&walk, .Value(value)),
+        .Call(_, arguments)
+            | .Compose(_, arguments)
+            | .Print(arguments, _)
+            | .Cpp(arguments)
+            | .EnumCase(_, arguments)
+            | .Tuple(arguments)
+            | .VectorLiteral(arguments)
+            | .Array(arguments)
+            | .Intrinsic(_, arguments) => {
+            values(&walk, arguments);
+        },
+        .Await(value)
+            | .Take(value)
+            | .AddressOf(value)
+            | .Dereference(value)
+            | .Unary(_, value)
+            | .Field(value, _)
+            | .Index(value, .First)
+            | .Index(value, .Last)
+            | .Cast(value, _)
+            | .Propagate(value) => {
+            enqueue(&walk, .Value(value));
+        },
+        .Binary(_, first, second) | .Range(first, second, _) | .Index(first, .At(second)) => {
+            enqueue(&walk, .Value(first));
+            enqueue(&walk, .Value(second));
+        },
+        .Timeout(timeout) => {
+            enqueue(&walk, .Value(timeout.operation));
+            enqueue(&walk, .Value(timeout.duration));
+        },
+        .Report(report) => {
+            optional(&walk, report.condition);
+            optional(&walk, report.message);
+        },
+        .Construct(fields) => {
+            for field in fields {
+                enqueue(&walk, .Value(field.value));
+            }
+        },
+        .Control(id) => enqueue(&walk, .Control(id)),
+    }
+}
+
+private const fn collect_pattern(&walk: Traversal, kind: CheckedPatternKind) {
+    match kind {
+        .Wildcard | .Integer(_) | .Floating(_) | .Boolean(_) | .Text(_) | .Character(_) => {},
+        .Binding(id) => enqueue(&walk, .Binding(id)),
+        .Product(fields) => {
+            for field in fields {
+                enqueue(&walk, .Pattern(field.pattern));
+            }
+        },
+        .EnumCase(_, children) | .Or(children) => {
+            for child in children {
+                enqueue(&walk, .Pattern(child));
+            }
+        },
+        .Range(lower, upper, _) => {
+            optional(&walk, lower);
+            optional(&walk, upper);
+        },
+    }
+}
+
+private const fn collect_region(&walk: Traversal, id: RegionID, stub: bool) {
+    if stub => stub_region(&walk.projection, id);
+    else => enqueue(&walk, .Region(id));
+}
+
+private const fn collect_control(
+    &walk: Traversal,
+    kind: CheckedControlKind<TypeRef, Vector<FailureRef>>,
+    header: bool
+) {
+    match kind {
+        .Region(region) => enqueue(&walk, .Region(region)),
+        .If(branches, otherwise) => {
+            for branch in branches {
+                enqueue(&walk, .Value(branch.condition));
+                collect_region(&walk, branch.body, header);
+            }
+            match otherwise {
+                .Absent => {},
+                .Present(id) => collect_region(&walk, id, header),
+            }
+        },
+        .Match(subject, arms) => {
+            enqueue(&walk, .Value(subject));
+            for arm in arms {
+                enqueue(&walk, .Pattern(arm.pattern));
+                optional(&walk, arm.guard);
+                collect_region(&walk, arm.body, header);
+            }
+        },
+        .Try(form) => {
+            enqueue(&walk, .Region(form.body));
+            for arm in form.arms {
+                for alternative in arm.alternatives {
+                    match alternative.kind {
+                        .Wildcard => {},
+                        .Typed(_, id) => enqueue(&walk, .Pattern(id)),
+                    }
+                }
+                optional(&walk, arm.guard);
+                enqueue(&walk, .Region(arm.body));
+            }
+        },
+    }
+}
+
+private const fn collect_statement(&walk: Traversal, kind: CheckedStatementKind) {
+    match kind {
+        .Bind(target, value) => {
+            enqueue(&walk, .Binding(target.holder));
+            enqueue(&walk, .Pattern(target.pattern));
+            enqueue(&walk, .Value(value));
+        },
+        .Assign(target, _, value) => {
+            enqueue(&walk, .Value(target));
+            enqueue(&walk, .Value(value));
+        },
+        .RestoreOwner(local, value) => {
+            enqueue(&walk, .Binding(local));
+            enqueue(&walk, .Value(value));
+        },
+        .Return(value) | .Expression(value) | .Throw(value) => enqueue(&walk, .Value(value)),
+        .While(condition, body, steps) => {
+            optional(&walk, condition);
+            enqueue(&walk, .Region(body));
+            match steps {
+                .Present(id) => enqueue(&walk, .Region(id)),
+                .Absent => {},
+            }
+        },
+        .StartChild(local, value) => {
+            enqueue(&walk, .Binding(local));
+            enqueue(&walk, .Value(value));
+        },
+        .For(form) => {
+            enqueue(&walk, .Binding(form.target.holder));
+            enqueue(&walk, .Pattern(form.target.pattern));
+            enqueue(&walk, .Value(form.iterable));
+            enqueue(&walk, .Region(form.body));
+        },
+        .ExpandedLoop(regions) => {
+            for region in regions {
+                enqueue(&walk, .Region(region));
+            }
+        },
+        .Control(id) => enqueue(&walk, .Control(id)),
+        .ReturnVoid | .Break | .Continue | .Rethrow(_) => {},
+    }
+}
+
+private const fn any_pattern(projection: Projection, patterns: [CheckedPatternID]) -> bool {
+    for id in patterns {
+        if projection.patterns[id.index] != 0 => return true;
+    }
+    return false;
+}
+
+const fn coverage_selected(projection: Projection, source: CoverageRequirement) -> bool =>
+    match source {
+        .Useful(previous, id) =>
+            projection.patterns[id.index] != 0 || any_pattern(projection, previous),
+        .Exhaustive(patterns) | .Alternatives(patterns) =>
+            patterns.is_empty() || any_pattern(projection, patterns),
+    };
+
+private const fn collect_coverage(&walk: Traversal, source: CoverageRequirement) {
+    match source {
+        .Useful(previous, id) => {
+            enqueue(&walk, .Pattern(id));
+            for pattern in previous {
+                enqueue(&walk, .Pattern(pattern));
+            }
+        },
+        .Exhaustive(patterns) | .Alternatives(patterns) => {
+            for pattern in patterns {
+                enqueue(&walk, .Pattern(pattern));
+            }
+        },
+    }
+}
+
+const fn discover(
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    bindings: [CheckedBinding<TypeRef>],
+    entries: [Node],
+    const runtime: bool,
+    purpose: ProjectionPurpose
+) -> Projection {
+    var walk = Traversal {
+        projection: {
+            values: slots(body.expressions.length()),
+            bindings: slots(body.bindings.length()),
+            patterns: slots(body.patterns.length()),
+            controls: slots(body.controls.length()),
+            regions: slots(body.regions.length()),
+            purpose: purpose,
+            ...
+        },
+        ...
+    };
+    for _ in bindings {
+        walk.projection.emitted_bindings.push(false);
+    }
+    for _ in body.regions {
+        walk.projection.stub_regions.push(false);
+    }
+    for entry in entries {
+        enqueue(&walk, entry);
+    }
+    var unchanged = body.return_identity == 0 && body.unreachable_catch_alternatives.is_empty();
+    var selected = 0usize;
+    if runtime {
+        // Function parameter slots are owned outside the operation tables.
+        for binding in 0..body.bindings.length() {
+            match bindings[binding].storage {
+                .Constant(_) => { unchanged = false; },
+                .Runtime => {},
+            }
+            match bindings[binding].origin {
+                .Parameter(_) => enqueue(&walk, .Binding(binding)),
+                _ => {},
+            }
+        }
+    }
+    while true {
+        while !walk.pending.is_empty() {
+            const if runtime => selected += 1;
+            match walk.pending.pop() {
+                .Value(id) => {
+                    collect_expression(&walk, bindings, body.expressions[id.index].kind, runtime);
+                    const if runtime {
+                        if !body.expressions[id.index].temporary_backings.is_empty() =>
+                            unchanged = false;
+                    } else {
+                        values(&walk, body.expressions[id.index].temporary_backings);
+                    }
+                },
+                .Binding(_) => {},
+                .Pattern(id) => collect_pattern(&walk, body.patterns[id.index].kind),
+                .Control(id) => collect_control(
+                    &walk,
+                    body.controls[id.index].kind,
+                    match purpose {
+                        .Body | .Iteration => false,
+                        .Select(target) => target.index == id.index,
+                    }
+                ),
+                .Region(id) => {
+                    let source = body.regions[id.index];
+                    let prefix = region_prefix(source, runtime);
+                    const if runtime {
+                        if prefix.statements != source.statements.length() => unchanged = false;
+                        match (source.result, prefix.result) {
+                            (.Present(_), .Absent) => { unchanged = false; },
+                            _ => {},
+                        }
+                    }
+                    for index in 0..prefix.statements {
+                        collect_statement(&walk, source.statements[index].kind);
+                    }
+                    optional(&walk, prefix.result);
+                },
+            }
+        }
+        for query in body.coverage {
+            if coverage_selected(walk.projection, query.requirement) =>
+                collect_coverage(&walk, query.requirement);
+        }
+        if walk.pending.is_empty() => break;
+    }
+    // Each claimed row enters the worklist once. A full selection preserves
+    // every ID, but even an unreferenced trailing statement can be removed.
+    const if runtime {
+        let total = body.bindings.length() + body.expressions.length() + body.patterns.length()
+        + body.controls.length() + body.regions.length();
+        walk.projection.runtime_identity = unchanged && selected == total;
+    }
+    return (&&walk).projection;
+}

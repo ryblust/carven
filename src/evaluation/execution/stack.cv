@@ -1,0 +1,703 @@
+import .body using BodyOwner;
+import .memo using ScalarCalls;
+import .model using {
+    require_effect,
+    ConstantRequest,
+    Input,
+    ProgramView,
+    copy_operand,
+    snapshot_element,
+    selected,
+    ExecutionStage,
+    Binding,
+    Caught,
+    SourceFailure,
+    State,
+    Transfer,
+    construction_allowance,
+    execution_state,
+    unavailable_error
+}
+import evaluation.native.model using { ExecutionInput, ExecutionLimit, ExecutionLimits }
+import evaluation.native.pending using { AwaitNative, permits_environment }
+import evaluation.value.access using unit;
+import evaluation.value.storage using {
+    detach_storage,
+    Address,
+    Memory,
+    ObjectID,
+    TemporaryRoots,
+    collect_temporaries,
+    own_storage,
+    release_storage,
+    storage_address,
+    object_parent,
+}
+import semantic.body.operand using delivery;
+import semantic.program.model using {
+    CallTarget,
+    CheckedBindingTarget,
+    CheckedOptionalRegion,
+    ControlRole,
+    CheckedOptionalValue,
+    CheckedPatternID,
+    ControlID,
+    FunctionID,
+    OperandUse,
+    PreparationID,
+    PreparationTarget,
+    RegionID,
+    ReportContext,
+    ReportIssue,
+    StaticPurpose,
+    StaticRootID,
+    ValueID,
+}
+import semantic.type.canonical using { AssignmentOperation, AsyncCompositionPolicy, TypeID }
+import source.text using Span;
+import std::collections using Lookup;
+
+enum PreparationMode {
+    Execute,
+    Select(PreparationTarget),
+}
+
+struct Activation {
+    owner: BodyOwner,
+    binding_start: usize,
+    caught: Vector<Caught>,
+    mode: PreparationMode,
+}
+
+struct WhileLoop {
+    condition: CheckedOptionalValue,
+    body: RegionID,
+    steps: CheckedOptionalRegion,
+    span: Span,
+    direct: bool,
+}
+
+struct Iteration {
+    region_id: RegionID,
+    statement: usize,
+    value: Address,
+    count: usize,
+    index: usize,
+    byte_offset: usize,
+    next: u64,
+    end: u64,
+    prefix_end: usize,
+    prefix_ready: bool,
+    range: bool,
+    inclusive: bool,
+    element_type: TypeID,
+}
+
+struct Invocation {
+    target: FunctionID,
+    base: usize,
+    source: usize,
+    span: Span,
+    mode: InvocationMode,
+}
+
+enum InvocationMode {
+    Execute,
+    Construct(TypeID),
+}
+
+struct AwaitingInstance {
+    dispatch: bool,
+    target: CallTarget,
+    base: usize,
+    source: usize,
+    span: Span,
+    mode: InvocationMode,
+}
+
+struct PatternBinding {
+    pattern: CheckedPatternID,
+    value: Address,
+}
+
+struct RootState {
+    remaining: ExecutionLimit,
+    construction: ExecutionLimit,
+    context: ExecutionContext,
+}
+
+struct ExecutionContext {
+    stage: ExecutionStage,
+    purpose: StaticPurpose,
+    ordered_output: bool,
+    report_context: ReportContext,
+}
+
+enum GroupPolicy {
+    Compose(AsyncCompositionPolicy),
+    Deadline(TypeID),
+}
+
+struct ChildGroup {
+    policy: GroupPolicy,
+    result: TypeID,
+    source: usize,
+    span: Span,
+    first: usize,
+    next: usize,
+    fallback: Lookup<usize>,
+}
+
+enum PreparationDecision {
+    Selected(CheckedOptionalRegion, usize),
+    Item(Iteration),
+}
+
+enum OperandPhase {
+    Next,
+    Acquire,
+}
+
+enum RegionUse {
+    Value,
+    Discard(usize),
+}
+
+enum WorkKind {
+    Expression(ValueID, OperandUse),
+    Operands(ValueID, usize, usize, OperandUse, OperandPhase),
+    Acquired(ValueID, OperandUse),
+    Propagate,
+    Freeze(ExecutionContext, String),
+    StaticHeader(PreparationTarget, ExecutionContext),
+    ReportCondition(ValueID, String),
+    ReportLogicalRight(ValueID, ValueID, bool),
+    ReportMessage(ValueID, String),
+    Discard,
+    Control(ControlID),
+    If(ControlID, usize),
+    IfSelected(ControlID, usize),
+    MatchSubject(ControlID),
+    Match(ControlID, usize, Address, usize),
+    MatchPattern(ControlID, usize, Address, usize, usize),
+    MatchGuard(ControlID, usize, Address, usize),
+    Pattern(CheckedPatternID, Address),
+    PatternDone(bool),
+    PatternProduct(CheckedPatternID, usize, usize),
+    PatternOr(CheckedPatternID, Address, usize, usize),
+    PatternLower(CheckedPatternID, Address),
+    PatternUpper(CheckedPatternID, Address, u64),
+    PatternScope(usize, usize),
+    Scope(usize, usize),
+    TemporaryScope(usize),
+    Retained(Address),
+    Try(ControlID, usize),
+    Catch(ControlID, usize, SourceFailure),
+    CatchAlternative(ControlID, usize, usize, SourceFailure, usize),
+    CatchPattern(ControlID, usize, usize, SourceFailure, usize, usize),
+    CatchGuard(ControlID, usize, SourceFailure, usize),
+    CatchScope(usize, usize),
+    Region(RegionID, ControlRole),
+    Statements(RegionID, usize, RegionUse),
+    RegionResult(ValueID),
+    Bind(CheckedBindingTarget, ValueID),
+    ChildStart(usize, ValueID),
+    ActivateChild(AwaitNative),
+    SelectGroup(ChildGroup),
+    ObserveChild(ValueID),
+    ResumeYield(usize, Span, bool),
+    ChildScope(usize, usize, usize),
+    DrainChildren(usize),
+    ResumeTransfer,
+    BindPattern(usize, Span),
+    RestoreOwner(usize, ValueID),
+    AssignmentPlace(ValueID, AssignmentOperation, ValueID),
+    AssignmentValue(Address, ObjectID, AssignmentOperation, ValueID, Span),
+    Return(ValueID),
+    Throw(ValueID, Span),
+    While(WhileLoop),
+    WhileCondition(WhileLoop),
+    WhileBody(WhileLoop),
+    ForBegin(RegionID, usize),
+    For(Iteration),
+    ForBound(Iteration),
+    ForBody(Iteration),
+    Expanded(RegionID, usize, usize),
+    ExpandedBody(RegionID, usize, usize),
+    AwaitPreparationDecision(PreparationID, PreparationDecision),
+    PreparationExit(PreparationID, usize),
+    Invoke(Invocation),
+    Cold(Invocation, TypeID),
+    AwaitInstance(AwaitingInstance),
+    AwaitNative(AwaitNative),
+    CompleteNative(AwaitNative),
+    FunctionExit(Invocation),
+    TestExit(usize, RootState),
+    Ensure(BodyOwner, usize),
+    Constant(ConstantRequest),
+    ProjectedConstant(ValueID),
+    AwaitConstant(ConstantRequest),
+    BeginConstant(ConstantRequest),
+    RootExit(ConstantRequest, usize, ValueID, ExecutionContext),
+    RootCheckpoint(RootState),
+}
+
+struct Work {
+    activation: usize,
+    kind: WorkKind,
+}
+
+struct FailedRoot {
+    id: StaticRootID,
+    purpose: StaticPurpose,
+    exit: Transfer,
+    reports: Vector<ReportIssue>,
+}
+
+enum Completion {
+    Completed,
+    Queued,
+}
+
+enum Scheduling {
+    Blocking,
+    Hosted(bool),
+}
+
+enum TaskStatus {
+    Running,
+    Ready,
+    Children(Vector<usize>),
+    Selecting,
+    Native,
+    Returned(Address),
+    Escaped(Transfer),
+    Consumed,
+}
+
+enum ChildBinding {
+    Lexical(usize, usize),
+    GroupInput(usize),
+}
+
+struct Task {
+    parent: usize,
+    binding: ChildBinding,
+    observed: bool,
+    context: ExecutionContext,
+    status: TaskStatus,
+    cancelled: bool,
+    children: Vector<usize>,
+    transfers: Vector<Transfer>,
+    parent_depth: usize,
+    winner: usize,
+    activations: Vector<Activation>,
+    bindings: Vector<Binding>,
+    pending: Vector<Work>,
+    values: Vector<Address>,
+    pattern_bindings: Vector<PatternBinding>,
+    pattern_values: Vector<Address>,
+}
+
+// All tasks share the value graph, effects and execution limits. A stack switch
+// changes only the stable task index and the current source execution context.
+enum TaskStop {
+    None,
+    Stop(Transfer)
+}
+
+struct Machine {
+    state: State,
+    shared_budget: bool,
+    scheduling: Scheduling,
+    tasks: Vector<Task>,
+    current: usize,
+    ready: Vector<usize>,
+    ready_head: usize,
+    free_tasks: Vector<usize>,
+    native_waits: Vector<usize>,
+    stopping: TaskStop,
+    draining: bool,
+    native_drains: Vector<usize>,
+    drain_cursor: usize,
+    failed_roots: Vector<FailedRoot>,
+    cleanup_candidates: Vector<ObjectID>,
+    scalar_calls: ScalarCalls,
+}
+
+const fn machine(input: ExecutionInput, const stage: ExecutionStage) -> Machine => {
+    state: execution_state(input, stage),
+    scalar_calls: ScalarCalls::disabled(),
+    scheduling: .Blocking,
+    tasks: [{ ... }],
+    ...
+};
+
+const fn idle(machine: Machine) -> bool =>
+    machine.current == 0
+    && machine.tasks.length() == 1
+    && machine.tasks[0].pending.is_empty()
+    && machine.tasks[0].activations.is_empty()
+    && machine.tasks[0].values.is_empty()
+    && machine.tasks[0].pattern_bindings.is_empty()
+    && machine.tasks[0].pattern_values.is_empty();
+
+const fn execution_depth(machine: Machine) -> usize {
+    var depth = machine.tasks[machine.current].parent_depth + machine.tasks[machine.current].activations.length();
+    // Only the semantic coordinator can suspend a source call while it
+    // resolves an instance. Published execution already has concrete frames.
+    if machine.state.stage == .Interpreted => return depth;
+    for work in machine.tasks[machine.current].pending {
+        match work.kind {
+            .AwaitInstance(_) => { depth += 1; },
+            _ => {},
+        }
+    }
+    return depth;
+}
+
+const fn require_environment(&machine: Machine, source: usize, span: Span) throw Transfer {
+    let allowed = match machine.scheduling {
+        .Hosted(effects) => effects,
+        .Blocking => permits_environment(machine.state),
+    };
+    require_effect(&machine.state, .Environment, source, span)?;
+    if !allowed || machine.state.purpose == .TypeDependency => throw unavailable_error(
+        source,
+        span,
+        "native environment effects are not permitted by this host"
+    );
+    machine.state.ran_native = true;
+}
+
+const fn push(&machine: Machine, activation: usize, kind: WorkKind) {
+    machine.tasks[machine.current].pending.push({
+        activation: activation,
+        kind: kind
+    });
+}
+
+const fn region_use(role: ControlRole, base: usize) -> RegionUse =>
+    if role == .Statement { .Discard(base) } else { .Value };
+
+const fn selected_region(
+    program: ProgramView,
+    &machine: Machine,
+    activation: usize,
+    role: ControlRole,
+    selected: CheckedOptionalRegion
+) {
+    match selected {
+        .Present(body) => push(&machine, activation, .Region(body, role)),
+        .Absent if role == .Value => push_unit(program, &machine),
+        .Absent => {},
+    }
+}
+
+// A completed statement region has no result slot. Tail expressions
+// still run and deliver an ordinary value to the discard continuation.
+const fn region_tail(
+    &machine: Machine,
+    activation: usize,
+    result: RegionUse,
+    tail: CheckedOptionalValue
+) -> bool {
+    match result {
+        .Value => return true,
+        .Discard(base) => {
+            assert(
+                machine.tasks[machine.current].values.length() == base,
+                "statement region balances its value stack"
+            );
+            let present = match tail {
+                .Present(_) => true,
+                .Absent => false
+            };
+            if present => push(&machine, activation, .Discard);
+            return present;
+        },
+    }
+}
+
+const fn pop_value(&machine: Machine) -> Address =>
+    machine.tasks[machine.current].values.pop();
+
+const fn push_value(&machine: Machine, value: ObjectID) {
+    machine.tasks[machine.current].values.push(storage_address(machine.state.result.memory, value));
+}
+
+const fn truncate_values(&machine: Machine, count: usize) =>
+    machine.tasks[machine.current].values.truncate(count);
+
+const fn transfer_address(memory: Memory, exit: Transfer) -> Lookup<Address> =>
+    match exit {
+        .Return(value) => .Found(storage_address(memory, value)),
+        .Failure(failure) => .Found(storage_address(memory, failure.value)),
+        _ => .Missing,
+    };
+
+const fn clean_temporary_scope(&machine: Machine, mark: usize, pending_exit: Lookup<Address>) {
+    collect_temporaries(machine.state.result.memory, mark, &machine.cleanup_candidates);
+    let candidates: [ObjectID] = machine.cleanup_candidates;
+    if candidates.is_empty() => return;
+    var roots = TemporaryRoots::new(&machine.state.result.memory, mark);
+    while true {
+        let needs_bindings = roots.needs_bindings(machine.state.result.memory);
+        for task in machine.tasks {
+            retain_task_roots(&machine.state.result.memory, task, roots, needs_bindings);
+        }
+        match pending_exit {
+            .Found(address) => roots.retain(&machine.state.result.memory, address),
+            .Missing => {},
+        }
+        if !roots.expand_if_needed(&machine.state.result.memory, candidates) => break;
+    }
+    roots.release(&machine.state.result.memory, candidates);
+}
+
+private const fn retain_task_roots(
+    &memory: Memory,
+    task: Task,
+    roots: TemporaryRoots,
+    needs_bindings: bool
+) {
+    for address in task.values {
+        roots.retain(&memory, address);
+    }
+    if needs_bindings {
+        for binding in task.bindings {
+            match binding.storage {
+                .Owned(address) | .Borrowed(address) => roots.retain(&memory, address),
+                .Integer(_) => {},
+            }
+        }
+    }
+    for activation in task.activations {
+        for caught in activation.caught {
+            match caught.ownership {
+                .Owned(address) => roots.retain(&memory, address),
+                .Borrowed => {},
+            }
+        }
+    }
+    for binding in task.pattern_bindings {
+        roots.retain(&memory, binding.value);
+    }
+    for address in task.pattern_values {
+        roots.retain(&memory, address);
+    }
+    for work in task.pending {
+        match work.kind {
+            .ActivateChild(wait) => roots.retain(&memory, wait.held),
+            .Retained(address) => roots.retain(&memory, address),
+            _ => {},
+        }
+    }
+    for exit in task.transfers {
+        match transfer_address(memory, exit) {
+            .Found(address) => roots.retain(&memory, address),
+            .Missing => {},
+        }
+    }
+    match task.status {
+        .Returned(address) => roots.retain(&memory, address),
+        .Escaped(.Failure(failure)) => roots.retain(
+            &memory,
+            storage_address(memory, failure.value)
+        ),
+        _ => {},
+    }
+}
+
+// Editor requests own one allowance. Nested roots still change the execution
+// context, but neither a checkpoint nor its unwind can refund their work.
+const fn enter_root(&machine: Machine, limits: ExecutionLimits) -> RootState {
+    let previous = RootState {
+        remaining: machine.state.remaining,
+        construction: construction_allowance(machine.state),
+        context: execution_context(machine),
+    };
+    if !machine.shared_budget {
+        machine.state.remaining = limits.steps;
+        set_construction_limit(&machine, limits.construction);
+    }
+    return previous;
+}
+
+private const fn set_construction_limit(&machine: Machine, allowance: ExecutionLimit) {
+    let used = machine.state.result.memory.construction;
+    machine.state.construction_limit = match allowance {
+        .Unlimited => .Unlimited,
+        .Limited(amount) => .Limited(if amount > ~0usize - used { ~0usize } else { used + amount }),
+    };
+}
+
+const fn execution_context(machine: Machine) -> ExecutionContext => {
+    stage: machine.state.stage,
+    purpose: machine.state.purpose,
+    ordered_output: machine.state.ordered_output,
+    report_context: machine.state.report_context,
+};
+
+const fn restore_context(&machine: Machine, context: ExecutionContext) {
+    machine.state.stage = context.stage;
+    machine.state.purpose = context.purpose;
+    machine.state.ordered_output = context.ordered_output;
+    machine.state.report_context = context.report_context;
+}
+
+const fn restore_root(&machine: Machine, state: RootState) {
+    if !machine.shared_budget {
+        machine.state.remaining = state.remaining;
+        set_construction_limit(&machine, state.construction);
+    }
+    restore_context(&machine, state.context);
+}
+
+const fn enter_activation(&task: Task, owner: BodyOwner, mode: PreparationMode) -> usize {
+    let index = task.activations.length();
+    task.activations.push({
+        owner: owner,
+        binding_start: task.bindings.length(),
+        mode: mode,
+        ...
+    });
+    return index;
+}
+
+// A child starts at the previous frame's end. Only the innermost frame grows.
+const fn frame_bindings(task: Task, activation: usize) -> [Binding] {
+    let end = if activation + 1 < task.activations.length() {
+        task.activations[activation + 1].binding_start
+    } else { task.bindings.length() };
+    return task.bindings.slice(task.activations[activation].binding_start, end);
+}
+
+const fn local_slot(task: Task, activation: usize, id: usize) -> usize {
+    let bindings = frame_bindings(task, activation);
+    var index = bindings.length();
+    while index != 0 {
+        index -= 1;
+        if bindings[index].local == id => return task.activations[activation].binding_start + index;
+    }
+    assert(false, "checked local must have execution storage");
+}
+
+const fn close_activation(&machine: Machine, activation: usize, base: usize) {
+    assert(
+        activation + 1 == machine.tasks[machine.current].activations.length(),
+        "activations close in stack order"
+    );
+    if machine.scalar_calls.active() => machine.scalar_calls.leave(activation);
+    trim_frame(&machine, activation, 0);
+    while !machine.tasks[machine.current].activations[activation].caught.is_empty() {
+        close_catch(&machine, activation);
+    }
+    machine.tasks[machine.current].activations.pop();
+    truncate_values(&machine, base);
+}
+
+const fn trim_frame(&machine: Machine, activation: usize, count: usize) {
+    let end = machine.tasks[machine.current].activations[activation].binding_start + count;
+    while machine.tasks[machine.current].bindings.length() > end {
+        let binding = machine.tasks[machine.current].bindings.pop();
+        release_binding(&machine.state.result.memory, binding);
+    }
+}
+
+const fn release_binding(&memory: Memory, binding: Binding) {
+    match binding.storage {
+        .Owned(address) => release_storage(&memory, address),
+        _ => {},
+    }
+}
+
+const fn bind_integer(&machine: Machine, local: usize, value: u64) {
+    machine.tasks[machine.current].bindings.push({ local, .Integer(value) });
+}
+
+const fn bind_local(&machine: Machine, local: usize, value: Address, owned: bool) {
+    if owned {
+        own_storage(&machine.state.result.memory, value.object);
+    }
+    machine.state.result.memory.binding_frontier = machine.state.result.memory.temporary_clock;
+    machine.tasks[machine.current].bindings.push({
+        local: local,
+        storage: if owned { .Owned(value) } else { .Borrowed(value) },
+    });
+}
+
+const fn close_catch(&machine: Machine, activation: usize) {
+    let caught = machine.tasks[machine.current].activations[activation].caught.pop();
+    match caught.ownership {
+        .Borrowed => {},
+        .Owned(address) => release_storage(&machine.state.result.memory, address),
+    }
+}
+
+const fn finish_activation(&machine: Machine, activation: usize, base: usize, value: ObjectID) {
+    if machine.scalar_calls.active() =>
+        machine.scalar_calls.returned(activation, value, machine.state);
+    close_activation(&machine, activation, base);
+    push_value(&machine, value);
+}
+
+const fn push_unit(program: ProgramView, &machine: Machine) {
+    let value = unit(program, &machine.state);
+    push_value(&machine, value);
+}
+
+const fn acquire_result(
+    source: Input,
+    &machine: Machine,
+    id: ValueID,
+    use: OperandUse
+) -> void throw Transfer {
+    let held = pop_value(&machine);
+    acquire_address(source, &machine, id, use, held)?;
+}
+
+const fn acquire_address(
+    source: Input,
+    &machine: Machine,
+    id: ValueID,
+    use: OperandUse,
+    held: Address
+) -> void throw Transfer {
+    let value = selected(
+        source.source,
+        source.expressions[id.index].span,
+        machine.state.result.memory,
+        held
+    )?;
+    let delivered = match delivery(
+        source.program.type_contents,
+        source.expressions[id.index],
+        use
+    ) {
+        .Copy => {
+            let span = source.expressions[id.index].span;
+            let copied = match source.expressions[id.index].kind {
+                .Index(_, _) => snapshot_element(source.source, span, value, &machine.state)?,
+                _ => copy_operand(source.source, span, value, &machine.state)?,
+            };
+            storage_address(machine.state.result.memory, copied)
+        },
+        .Owned => {
+            // A projected rvalue becomes a separate owner without copying its
+            // backing. The old parent no longer owns this storage edge.
+            if use == .Value || use == .Observe {
+                match object_parent(machine.state.result.memory, value.index) {
+                    .Child(_, _) | .Bytes(_) => {
+                        detach_storage(&machine.state.result.memory, value)
+                    },
+                    .Root => held,
+                }
+            } else {
+                held
+            }
+        },
+        .Read | .Write | .Move => held,
+    };
+    machine.tasks[machine.current].values.push(delivered);
+}

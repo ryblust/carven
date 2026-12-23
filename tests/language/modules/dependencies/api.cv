@@ -1,5 +1,0 @@
-import .implementation using normalize;
-import .model using { Model, make_model }
-
-fn identity(model: Model) -> Model => model;
-fn build(value: i32) -> Model => make_model(normalize(value));

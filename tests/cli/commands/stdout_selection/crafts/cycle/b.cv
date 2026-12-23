@@ -1,7 +1,0 @@
-import cycle::a using ATag;
-
-struct BTag {}
-
-struct B {
-    value: ATag
-}

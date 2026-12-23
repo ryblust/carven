@@ -1,17 +1,9 @@
-module;
+#include "context.hpp"
 
-#include <carven/hosting/api.hpp>
 #include <carven/hosting/request.hpp>
 #include <carven/hosting/value.hpp>
 
-module carven:hosting.context.impl;
-
-import :hosting.environment;
-import :hosting.value;
-import :semantic.evaluation.limits;
-import std;
-
-extern "C++" {
+#include <exception>
 
 struct HostCallContextState final {
     const HostEnvironment& environment;
@@ -56,7 +48,11 @@ auto HostContextAccess::attach(
     if (state->cancelled) {
         return std::unexpected(hosting_error(HostErrorKind::Execution, "hosted call is cancelled"));
     }
-    const auto& provider = state->environment.providers[index];
+    const auto providers = state->environment.providers;
+    if (index >= providers.size()) {
+        return std::unexpected(hosting_error(HostErrorKind::Execution, "unknown host provider"));
+    }
+    const auto& provider = HostServiceAccess::registration(providers[index]);
     if (provider.contract.execution != HostCallExecution::Async) {
         return std::unexpected(hosting_error(
             HostErrorKind::Signature,
@@ -98,7 +94,11 @@ auto HostContextAccess::cancel(HostCallContext& context) noexcept -> void {
 
 auto HostContextAccess::native_driver(HostCallContext& context) noexcept
     -> carven::runtime::execution::Driver& {
-    return *context.state->environment.native_driver;
+    const auto driver = context.state->environment.native_driver;
+    if (driver == nullptr) {
+        std::terminate();
+    }
+    return *driver;
 }
 
 auto HostContextAccess::native_scope(HostCallContext& context) noexcept
@@ -118,9 +118,10 @@ auto HostContextAccess::native_scope(HostCallContext& context) noexcept
             );
         },
         context.limits().byte_work,
-        maximum_constant_bytes,
-        std::min(context.limits().aggregate_work, maximum_constant_aggregate_elements),
-        maximum_constant_aggregate_depth,
+        context.limits().value_bytes,
+        context.limits().aggregate_work,
+        context.limits().value_elements,
+        context.limits().value_depth,
         hosting_valid_text
     );
 }
@@ -136,5 +137,3 @@ auto HostContextAccess::stop(HostCallContext& context, HostError error) noexcept
         state->stopped_error.emplace(std::move(error));
     }
 }
-
-} // extern "C++"

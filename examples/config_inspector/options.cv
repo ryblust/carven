@@ -1,0 +1,90 @@
+import std::core using NumberParseError;
+import std::meta using { field, meta }
+import std::utf using split_once_char;
+
+enum OptionError {
+    ExpectedAssignment,
+    UnknownField,
+    InvalidValue,
+}
+
+const fn usage<T>(config: T) -> String {
+    var text: String = "Set options with name=value\n";
+    const for member in meta<T>().fields {
+        let value = field(config, member);
+        text.append_format(f"  {member.name} ({member.type_name}) = {value}\n");
+    }
+    return text;
+}
+
+private const fn assign<T>(&value: T, text: str) throw OptionError {
+    const if value is bool {
+        value = match text {
+            "true" => true,
+            "false" => false,
+            _ => throw .InvalidValue,
+        };
+    } else if value is u32 {
+        try {
+            value = u32::parse(text)?;
+        } catch {
+            NumberParseError(_) => throw .InvalidValue,
+        }
+    } else if value is String {
+        value = text;
+    } else {
+        const {
+            assert(false, f"unsupported option type {meta<T>().name}");
+        }
+    }
+}
+
+const fn apply<T>(&config: T, argument: str) throw OptionError {
+    let pair = split_once_char(argument, '=');
+    if !pair.found || pair.before.is_empty() => throw .ExpectedAssignment;
+
+    // Each iteration knows the field's type. The name comes from the command line.
+    const for member in meta<T>().fields {
+        if pair.before == member.name {
+            assign(&field(config, member), pair.after)?;
+            return;
+        }
+    }
+
+    throw .UnknownField;
+}
+
+private struct Audio {
+    muted: bool,
+}
+
+const test "Config inspector: a new schema supplies its own help and parser" {
+    var audio = Audio { muted: false };
+    check(usage(audio) == "Set options with name=value\n  muted (bool) = false\n");
+    try {
+        apply(&audio, "muted=true")?;
+        check(audio.muted);
+    } catch {
+        _ => fail("expected a Boolean setting"),
+    }
+}
+
+test "Config inspector: invalid settings leave the field unchanged" {
+    var audio = Audio { muted: true };
+    for arg in ["muted", "missing=false", "muted=maybe"] {
+        try {
+            apply(&audio, arg)?;
+            fail("expected an option error");
+        } catch {
+            OptionError(error) => {
+                let expected: OptionError = match arg {
+                    "muted" => .ExpectedAssignment,
+                    "missing=false" => .UnknownField,
+                    _ => .InvalidValue,
+                };
+                check(error == expected && audio.muted);
+            },
+            _ => fail("expected a typed option error"),
+        }
+    }
+}

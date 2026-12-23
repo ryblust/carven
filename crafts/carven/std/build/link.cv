@@ -1,0 +1,292 @@
+import .artifacts using { claim_closed_storage, lld_cache_directory, record_output }
+import .fingerprint using { fingerprint, signature_key }
+import .native using stock_apple;
+import .plan using ResolvedTarget;
+import .platform using { cached_text, canonical, directory, file_error, resolve, run_timed }
+import .progress using Progress;
+import .receipt using link_record;
+import .settings using link_flags;
+import std::build using { BuildError, BuildProfile }
+import std::collections using Lookup;
+import std::fs using {
+    FileError,
+    create_directory_new,
+    filename,
+    join,
+    parent,
+    remove,
+    rename_replace,
+    status,
+    write_text_atomic
+}
+import std::process using { available_parallelism, environment_set, process_id }
+import std::utf using { contains, ends_with, starts_with }
+
+private const fn apple_thin_cache(cxx: str, state: str) -> String {
+    if !stock_apple(cxx)
+        || !starts_with(cached_text(join(state, "native/cxx-version")), "Apple clang version ")
+    {
+        return "";
+    }
+    try {
+        let cache = join(canonical(state)?, "native/thinlto");
+        if resolve(cache)? != cache => return "";
+        match status(cache)? {
+            .Missing => directory(cache)?,
+            .Directory => {},
+            _ => return "",
+        }
+        if canonical(cache)? == cache => return cache;
+    } catch {
+        BuildError(_) | FileError(_) => {},
+    }
+    return "";
+}
+
+const fn default_link_environment() -> bool {
+    for name in [
+        "CCC_OVERRIDE_OPTIONS",
+        "COMPILER_PATH",
+        "GCC_EXEC_PREFIX",
+        "LIBRARY_PATH",
+        "SDKROOT",
+        "DEVELOPER_DIR",
+        "TOOLCHAINS",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "DYLD_FALLBACK_FRAMEWORK_PATH"
+    ] {
+        if environment_set(name) => return false;
+    }
+    return true;
+}
+
+private const fn bundled_linker(cxx: str, name: str) -> String {
+    try {
+        let suffix = if ends_with(cxx, ".exe") { ".exe" } else { "" };
+        let linker = join(parent(cxx), f"{name}{suffix}");
+        // Both entry points in the packaged toolchain select the same LLVM image.
+        if canonical(linker)? == canonical(cxx)? => return linker;
+    } catch {
+        BuildError(_) => {},
+    }
+    return "";
+}
+
+private const fn literal_link_files(paths: [String]) -> bool {
+    for path in paths {
+        if starts_with(path, "-") || starts_with(path, "@") => return false;
+    }
+    return true;
+}
+
+enum LinkerBudget {
+    Unmanaged,
+    Gnu,
+    Coff,
+}
+
+struct LinkCommand {
+    arguments: Vector<String>,
+    budget: LinkerBudget,
+}
+
+private const fn linker_for(platform: str, triple: str) -> (str, LinkerBudget) {
+    if platform == "macos" => return ("ld64.lld", .Gnu);
+    if platform == "linux" => return ("ld.lld", .Gnu);
+    if platform == "windows" {
+        if contains(triple, "windows-msvc") => return ("lld-link", .Coff);
+        if contains(triple, "windows-gnu") || contains(triple, "mingw") => return ("ld.lld", .Gnu);
+    }
+    return ("", .Unmanaged);
+}
+
+// Receipt replay uses the same stable command, including the linker choice.
+const fn executable_command(
+    arguments: [String],
+    target: ResolvedTarget,
+    profile: BuildProfile,
+    platform: str,
+    triple: str,
+    bundled_identity: str,
+    default_driver: bool,
+    apple_cache: bool,
+    bundled_files: Lookup<[String]>
+) -> LinkCommand {
+    let (name, budget) = if target.link_lto == .Thin
+        && default_driver
+        && !bundled_identity.is_empty()
+        && !environment_set("CCC_OVERRIDE_OPTIONS")
+        && !environment_set("COMPILER_PATH")
+        && !environment_set("GCC_EXEC_PREFIX")
+    { linker_for(platform, triple) } else { ("", LinkerBudget::Unmanaged) };
+    let linker = if name.is_empty() { String {} } else { bundled_linker(arguments[0], name) };
+    var command: Vector<String> = [arguments[0]];
+    command.append(link_flags(target.settings, profile, target.link_lto, platform));
+    if !linker.is_empty() => command.push(f"--ld-path={linker}");
+    if platform == "macos" && target.link_lto == .Thin && default_link_environment() {
+        let bundled_cache = match bundled_files {
+            .Found(files) =>
+                literal_link_files(files)
+                && literal_link_files([target.layout.state, target.output]),
+            .Missing => false,
+        };
+        if bundled_identity.is_empty() && apple_cache {
+            let cache = apple_thin_cache(arguments[0], target.layout.state);
+            if !cache.is_empty() => command.append(
+                [
+                    "-Xlinker",
+                    "-cache_path_lto",
+                    "-Xlinker",
+                    cache,
+                    "-Xlinker",
+                    "-prune_interval_lto",
+                    "-Xlinker",
+                    "3600",
+                    "-Xlinker",
+                    "-max_relative_cache_size_lto",
+                    "-Xlinker",
+                    "5",
+                ]
+            );
+        } else if bundled_cache && !linker.is_empty() {
+            let root = join(target.layout.state, lld_cache_directory);
+            let slot = join(root, fingerprint([], [bundled_identity]));
+            if claim_closed_storage(root) && claim_closed_storage(slot) {
+                command.append(
+                    [
+                        "-Xlinker",
+                        "-cache_path_lto",
+                        "-Xlinker",
+                        slot,
+                        "-Xlinker",
+                        "--thinlto-cache-policy=cache_size=5%:prune_interval=3600s",
+                    ]
+                );
+            }
+        }
+    }
+    command.append(arguments.slice(1, arguments.length()));
+    command.append(["-o", target.output]);
+    return {
+        arguments: &&command,
+        budget: if linker.is_empty() { .Unmanaged } else { budget },
+    };
+}
+
+const fn product_record(
+    command: [String],
+    dependencies: [String],
+    output: str,
+    identity: str
+) -> String {
+    var paths = Vector<String>::from_slice(dependencies);
+    paths.append([command[0], output]);
+    var values = Vector<String>::from_slice(command);
+    values.push(identity);
+    return signature_key(paths, values);
+}
+
+private const fn run_product(
+    command: LinkCommand,
+    slots: usize,
+    archive: bool,
+    pending: str,
+    output: str
+) throw BuildError {
+    var arguments = command.arguments;
+    let index = if archive { 2usize } else { arguments.length() - 1 };
+    arguments[index] = pending;
+    match command.budget {
+        .Unmanaged => {},
+        .Gnu | .Coff => {
+            let (threads, thin_jobs) = if command.budget == .Coff {
+                ("/threads:", "/opt:lldltojobs=")
+            } else { ("--threads=", "--thinlto-jobs=") };
+            // Bound both pools even when -j exceeds the host CPU count.
+            let cpu = available_parallelism();
+            let jobs = slots.min(cpu);
+            arguments.append(["-Xlinker", f"{threads}{jobs}", "-Xlinker", f"{thin_jobs}{jobs}"]);
+        },
+    }
+    let stage = if archive { "Create native archive" } else { "Link executable" };
+    run_timed(stage, arguments)?;
+    try {
+        rename_replace(pending, output)?;
+    } catch {
+        FileError(error) => throw file_error(error),
+    }
+}
+
+// Keep the basename (including the platform suffix) and reserve a fresh
+// directory beside the output. An archiver must never see the previous members.
+private const fn link_directory(output: str) -> String throw FileError + BuildError {
+    for i in 0..8 {
+        let path = join(parent(output), f".carven-link-{process_id()}-{i}");
+        if create_directory_new(path)? => return path;
+    }
+    throw BuildError {
+        message: f"cannot stage '{output}'",
+        ...
+    };
+}
+
+private const fn discard(path: str) {
+    try {
+        remove(path)?;
+    } catch {
+        FileError(_) => {},
+    }
+}
+
+// Link state is owned by this resolved product, independent of generated source.
+const fn build_product(
+    command: LinkCommand,
+    dependencies: [String],
+    target: ResolvedTarget,
+    state: str,
+    identity: str,
+    reusable: bool,
+    slots: usize,
+    &progress: Progress
+) -> String throw BuildError {
+    let output = target.output;
+    let archive = target.kind == .StaticLibrary;
+    let current = if reusable { product_record(
+            command.arguments,
+            dependencies,
+            output,
+            identity
+        ) } else { "" };
+    if !current.is_empty() && current == link_record(cached_text(state)) {
+        record_output(target.layout, output)?;
+        return current;
+    }
+    progress.link(archive);
+    try {
+        let scratch = link_directory(output)?;
+        let pending = join(scratch, filename(output));
+        try {
+            run_product(command, slots, archive, pending, output)?;
+        } catch {
+            BuildError(_) => {
+                discard(pending);
+                discard(scratch);
+                rethrow;
+            },
+        }
+        discard(scratch);
+        record_output(target.layout, output)?;
+        // The old receipt includes the output signature, so replacement
+        // invalidates it even if publishing the new receipt is interrupted.
+        let record = if reusable {
+            product_record(command.arguments, dependencies, output, identity)
+        } else { "" };
+        write_text_atomic(state, record)?;
+        return record;
+    } catch {
+        FileError(error) => throw file_error(error),
+    }
+}

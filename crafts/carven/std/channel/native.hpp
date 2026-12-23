@@ -1,7 +1,8 @@
 #pragma once
 
 #include <carven/runtime/collection/vector.hpp>
-#include <carven/runtime/execution/execution.hpp>
+#include <carven/runtime/execution/operation.hpp>
+#include <carven/runtime/value/tuple.hpp>
 
 #include <cstdint>
 #include <memory>
@@ -18,17 +19,19 @@ struct Result final {
     runtime::Vector<std::uint8_t> bytes;
     bool available;
     bool end;
-    auto take_bytes() noexcept -> runtime::Vector<std::uint8_t>;
 };
 
+auto take_bytes(Result result) noexcept -> runtime::Vector<std::uint8_t>;
 auto create(std::size_t capacity) noexcept -> Handle;
 auto close(const Handle& channel) noexcept -> void;
 auto try_send(const Handle& channel, runtime::Vector<std::uint8_t> bytes) noexcept -> bool;
 auto try_receive(const Handle& channel) noexcept -> Result;
 
 auto send(Handle channel, runtime::Vector<std::uint8_t> bytes) noexcept
-    -> runtime::execution::AsyncOperation<Result>;
+    -> runtime::execution::AsyncOperation<bool>;
 
-auto receive(Handle channel) noexcept -> runtime::execution::AsyncOperation<Result>;
+using Message = runtime::Tuple<bool, runtime::Vector<std::uint8_t>>;
+
+auto receive(Handle channel) noexcept -> runtime::execution::AsyncOperation<Message>;
 
 } // namespace carven::standard::channel

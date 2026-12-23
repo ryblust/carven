@@ -1,0 +1,32 @@
+import std::build using project;
+import std::fs using { join, resolve }
+import std::process using environment;
+
+let workspace = environment("CARVEN_TEST_TMPDIR")?;
+let root = if workspace.is_empty() { resolve("../../../../build/tests")? } else { workspace };
+
+project({
+    build_directory: "../../../../build/tests/discovery-project",
+    tests: [
+        {
+            name: "named",
+            sources: ["runner.cv"],
+            arguments: [.Text("named"), .Text(join(root, "discovery-mode"))],
+            ...
+        },
+        {
+            name: "ordinary",
+            sources: ["ordinary.cv"],
+            arguments: [.Text("a space")],
+            ...
+        },
+        {
+            name: "legacy",
+            sources: ["fixed.cv"],
+            arguments: [.Text("legacy")],
+            cases: ["z", "a"],
+            ...
+        },
+    ],
+    ...
+})?;

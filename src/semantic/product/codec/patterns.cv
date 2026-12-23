@@ -1,0 +1,415 @@
+import .atoms using {
+    read_bool,
+    read_char,
+    read_failures,
+    read_string,
+    read_type_ref,
+    read_u64,
+    read_usize,
+    write_bool,
+    write_char,
+    write_failures,
+    write_string,
+    write_type_ref,
+    write_u64,
+    write_usize
+}
+import .binary using { ProductError }
+import .body using { read_optional_value, read_value_id, write_optional_value, write_value_id }
+import .enumeration using { read_enum_case, write_enum_case }
+import semantic.product.reference.context using { Decoder, Encoder, read_span, write_span }
+import semantic.program.model using {
+    CheckedPattern,
+    CheckedPatternField,
+    CheckedPatternID,
+    CheckedPatternKind,
+    CoverageQuery,
+    CoverageRequirement,
+    FailureConstraint,
+    FailureRequirement,
+    TypeConstraint,
+    TypeConstraintSite
+}
+import semantic.type.forms using { FailureRef, TypeRef }
+import semantic.type.query using TypeModel;
+
+const fn write_patterns(
+    &encoder: Encoder,
+    model: TypeModel,
+    value: Vector<CheckedPattern<TypeRef>>
+) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_pattern(&encoder, model, item);
+    }
+}
+
+const fn read_patterns(
+    &decoder: Decoder,
+    model: TypeModel
+) -> Vector<CheckedPattern<TypeRef>> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<CheckedPattern<TypeRef>> = [];
+    for _ in 0..count {
+        values.push(read_pattern(&decoder, model)?);
+    }
+    return values;
+}
+
+private const fn write_pattern(
+    &encoder: Encoder,
+    model: TypeModel,
+    value: CheckedPattern<TypeRef>
+) {
+    write_type_ref(&encoder, value.value_type);
+    write_pattern_kind(&encoder, model, value.value_type, value.kind);
+}
+
+private const fn read_pattern(
+    &decoder: Decoder,
+    model: TypeModel
+) -> CheckedPattern<TypeRef> throw ProductError {
+    let owner = read_type_ref(&decoder)?;
+    return {
+        kind: read_pattern_kind(&decoder, model, owner)?,
+        value_type: owner,
+    };
+}
+
+private const fn write_pattern_kind(
+    &encoder: Encoder,
+    model: TypeModel,
+    owner: TypeRef,
+    value: CheckedPatternKind
+) {
+    match value {
+        .Wildcard => {
+            encoder.output.byte(0);
+        },
+        .Binding(item0) => {
+            encoder.output.byte(1);
+            write_usize(&encoder, item0);
+        },
+        .Integer(item0) => {
+            encoder.output.byte(2);
+            write_u64(&encoder, item0);
+        },
+        .Boolean(item0) => {
+            encoder.output.byte(3);
+            write_bool(&encoder, item0);
+        },
+        .Text(item0) => {
+            encoder.output.byte(4);
+            write_string(&encoder, item0);
+        },
+        .Character(item0) => {
+            encoder.output.byte(5);
+            write_char(&encoder, item0);
+        },
+        .Product(item0) => {
+            encoder.output.byte(6);
+            write_pattern_fields(&encoder, item0);
+        },
+        .EnumCase(item0, item1) => {
+            encoder.output.byte(7);
+            write_enum_case(&encoder.output, model, owner, item0);
+            write_pattern_ids(&encoder, item1);
+        },
+        .Or(item0) => {
+            encoder.output.byte(8);
+            write_pattern_ids(&encoder, item0);
+        },
+        .Floating(bits) => {
+            encoder.output.byte(10);
+            write_u64(&encoder, bits);
+        },
+        .Range(item0, item1, item2) => {
+            encoder.output.byte(9);
+            write_optional_value(&encoder, item0);
+            write_optional_value(&encoder, item1);
+            write_bool(&encoder, item2);
+        },
+    }
+}
+
+private const fn read_pattern_kind(
+    &decoder: Decoder,
+    model: TypeModel,
+    owner: TypeRef
+) -> CheckedPatternKind throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Wildcard,
+        1 => .Binding(read_usize(&decoder)?),
+        2 => .Integer(read_u64(&decoder)?),
+        3 => .Boolean(read_bool(&decoder)?),
+        4 => .Text(read_string(&decoder)?),
+        5 => .Character(read_char(&decoder)?),
+        6 => .Product(read_pattern_fields(&decoder)?),
+        7 => .EnumCase(read_enum_case(&decoder.input, model, owner)?, read_pattern_ids(&decoder)?),
+        8 => .Or(read_pattern_ids(&decoder)?),
+        9 => .Range(
+            read_optional_value(&decoder)?,
+            read_optional_value(&decoder)?,
+            read_bool(&decoder)?
+        ),
+        10 => .Floating(read_u64(&decoder)?),
+        _ => { throw ProductError { message: "invalid CheckedPatternKind product tag" }; },
+    };
+}
+
+private const fn write_pattern_fields(&encoder: Encoder, value: Vector<CheckedPatternField>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_pattern_field(&encoder, item);
+    }
+}
+
+private const fn read_pattern_fields(
+    &decoder: Decoder
+) -> Vector<CheckedPatternField> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<CheckedPatternField> = [];
+    for _ in 0..count {
+        values.push(read_pattern_field(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_pattern_field(&encoder: Encoder, value: CheckedPatternField) {
+    write_usize(&encoder, value.index);
+    write_pattern_id(&encoder, value.pattern);
+}
+
+private const fn read_pattern_field(
+    &decoder: Decoder
+) -> CheckedPatternField throw ProductError => {
+    index: read_usize(&decoder)?,
+    pattern: read_pattern_id(&decoder)?,
+};
+
+const fn write_pattern_id(&encoder: Encoder, value: CheckedPatternID) =>
+    write_usize(&encoder, value.index);
+
+const fn read_pattern_id(&decoder: Decoder) -> CheckedPatternID throw ProductError => {
+    index: read_usize(&decoder)?,
+};
+
+private const fn write_pattern_ids(&encoder: Encoder, value: Vector<CheckedPatternID>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_pattern_id(&encoder, item);
+    }
+}
+
+private const fn read_pattern_ids(
+    &decoder: Decoder
+) -> Vector<CheckedPatternID> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<CheckedPatternID> = [];
+    for _ in 0..count {
+        values.push(read_pattern_id(&decoder)?);
+    }
+    return values;
+}
+
+const fn write_coverage_query_type_refs(&encoder: Encoder, value: Vector<CoverageQuery<TypeRef>>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_coverage_query_type_ref(&encoder, item);
+    }
+}
+
+const fn read_coverage_query_type_refs(
+    &decoder: Decoder
+) -> Vector<CoverageQuery<TypeRef>> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<CoverageQuery<TypeRef>> = [];
+    for _ in 0..count {
+        values.push(read_coverage_query_type_ref(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_coverage_query_type_ref(&encoder: Encoder, value: CoverageQuery<TypeRef>) {
+    write_type_ref(&encoder, value.value_type);
+    write_coverage_requirement(&encoder, value.requirement);
+    write_span(&encoder, value.span);
+    write_bool(&encoder, value.inherited);
+}
+
+private const fn read_coverage_query_type_ref(
+    &decoder: Decoder
+) -> CoverageQuery<TypeRef> throw ProductError => {
+    value_type: read_type_ref(&decoder)?,
+    requirement: read_coverage_requirement(&decoder)?,
+    span: read_span(&decoder)?,
+    inherited: read_bool(&decoder)?,
+};
+
+private const fn write_coverage_requirement(&encoder: Encoder, value: CoverageRequirement) {
+    match value {
+        .Useful(item0, item1) => {
+            encoder.output.byte(0);
+            write_pattern_ids(&encoder, item0);
+            write_pattern_id(&encoder, item1);
+        },
+        .Exhaustive(item0) => {
+            encoder.output.byte(1);
+            write_pattern_ids(&encoder, item0);
+        },
+        .Alternatives(item0) => {
+            encoder.output.byte(2);
+            write_pattern_ids(&encoder, item0);
+        },
+    }
+}
+
+private const fn read_coverage_requirement(
+    &decoder: Decoder
+) -> CoverageRequirement throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Useful(read_pattern_ids(&decoder)?, read_pattern_id(&decoder)?),
+        1 => .Exhaustive(read_pattern_ids(&decoder)?),
+        2 => .Alternatives(read_pattern_ids(&decoder)?),
+        _ => { throw ProductError { message: "invalid CoverageRequirement product tag" }; },
+    };
+}
+
+const fn write_type_constraint_type_refs(
+    &encoder: Encoder,
+    value: Vector<TypeConstraint<TypeRef>>
+) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_type_constraint_type_ref(&encoder, item);
+    }
+}
+
+const fn read_type_constraint_type_refs(
+    &decoder: Decoder
+) -> Vector<TypeConstraint<TypeRef>> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<TypeConstraint<TypeRef>> = [];
+    for _ in 0..count {
+        values.push(read_type_constraint_type_ref(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_type_constraint_type_ref(&encoder: Encoder, value: TypeConstraint<TypeRef>) {
+    write_type_constraint_site(&encoder, value.site);
+    write_type_ref(&encoder, value.expected);
+    write_span(&encoder, value.span);
+    write_bool(&encoder, value.inherited);
+}
+
+private const fn read_type_constraint_type_ref(
+    &decoder: Decoder
+) -> TypeConstraint<TypeRef> throw ProductError => {
+    site: read_type_constraint_site(&decoder)?,
+    expected: read_type_ref(&decoder)?,
+    span: read_span(&decoder)?,
+    inherited: read_bool(&decoder)?,
+};
+
+private const fn write_type_constraint_site(&encoder: Encoder, value: TypeConstraintSite) {
+    match value {
+        .Expression(item0) => {
+            encoder.output.byte(0);
+            write_value_id(&encoder, item0);
+        },
+        .Pattern(item0) => {
+            encoder.output.byte(1);
+            write_pattern_id(&encoder, item0);
+        },
+        .OperationSuccess(value) => {
+            encoder.output.byte(2);
+            write_value_id(&encoder, value);
+        },
+    }
+}
+
+private const fn read_type_constraint_site(
+    &decoder: Decoder
+) -> TypeConstraintSite throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Expression(read_value_id(&decoder)?),
+        1 => .Pattern(read_pattern_id(&decoder)?),
+        2 => .OperationSuccess(read_value_id(&decoder)?),
+        _ => { throw ProductError { message: "invalid TypeConstraintSite product tag" }; },
+    };
+}
+
+const fn write_failure_constraints(
+    &encoder: Encoder,
+    value: Vector<FailureConstraint<Vector<FailureRef>>>
+) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_failure_constraint_failures(&encoder, item);
+    }
+}
+
+const fn read_failure_constraints(
+    &decoder: Decoder
+) -> Vector<FailureConstraint<Vector<FailureRef>>> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<FailureConstraint<Vector<FailureRef>>> = [];
+    for _ in 0..count {
+        values.push(read_failure_constraint_failures(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_failure_constraint_failures(
+    &encoder: Encoder,
+    value: FailureConstraint<Vector<FailureRef>>
+) {
+    write_value_id(&encoder, value.value);
+    write_failure_requirement_failures(&encoder, value.requirement);
+    write_span(&encoder, value.span);
+    write_bool(&encoder, value.inherited);
+}
+
+private const fn read_failure_constraint_failures(
+    &decoder: Decoder
+) -> FailureConstraint<Vector<FailureRef>> throw ProductError => {
+    value: read_value_id(&decoder)?,
+    requirement: read_failure_requirement_failures(&decoder)?,
+    span: read_span(&decoder)?,
+    inherited: read_bool(&decoder)?,
+};
+
+private const fn write_failure_requirement_failures(
+    &encoder: Encoder,
+    value: FailureRequirement<Vector<FailureRef>>
+) {
+    match value {
+        .Empty => {
+            encoder.output.byte(0);
+        },
+        .Nonempty => {
+            encoder.output.byte(1);
+        },
+        .Subset(item0) => {
+            encoder.output.byte(2);
+            write_failures(&encoder, item0);
+        },
+    }
+}
+
+private const fn read_failure_requirement_failures(
+    &decoder: Decoder
+) -> FailureRequirement<Vector<FailureRef>> throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Empty,
+        1 => .Nonempty,
+        2 => .Subset(read_failures(&decoder)?),
+        _ => { throw ProductError { message: "invalid FailureRequirement product tag" }; },
+    };
+}
+

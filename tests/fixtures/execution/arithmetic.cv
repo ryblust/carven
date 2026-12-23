@@ -1,0 +1,95 @@
+fn noisy() -> bool {
+    println(99);
+
+    return true;
+}
+
+fn contextual_sum() -> i64 => 1 + 2;
+
+fn classify_small(value: i8) -> i32 =>
+    match value {
+        -128 => 1,
+        127i8 => 2,
+        _ => 3,
+    };
+
+fn classify_wide(value: u64) -> i32 =>
+    match value {
+        18446744073709551615u64 => 4,
+        -0 => 5,
+        _ => 6,
+    };
+
+fn named_bindings(template: i32) -> i32 {
+    var value_ = template;
+    if true {
+        let value_ = 100;
+        println(value_);
+    }
+    for t0 in [3] {
+        let a0 = t0;
+        value_ += a0;
+    }
+
+    let _Upper = 4;
+    let with__gap = 5;
+    let rt = 6;
+    let cv_f0 = 7;
+    let v0 = match value_ {
+        selected => selected
+    };
+    return v0 + _Upper + with__gap + rt + cv_f0;
+}
+
+private fn main() {
+    println(2147483647 + 1);
+
+    println(false && noisy());
+    println(true || noisy());
+
+    let maximum = 255u8;
+    println(maximum + 1u8);
+    println(16u8 * 16u8);
+    println(0u8 - 1u8);
+    println(-2147483648 / -1);
+    var divisor = 10u8;
+    divisor /= 3u8;
+    println(divisor);
+    let one = 1u8;
+    println(~0u8, -one);
+
+    println(-128i8, -32768i16, -2147483648i32, -9223372036854775808i64);
+    println(255u8, 65535u16, 4294967295u32, 18446744073709551615u64);
+    let small: i8 = 127;
+    println(small + 1i8);
+    let word: u16 = 0xffff;
+    println(word + 1u16, word * word);
+    let wide: u32 = 0xffffffffu32;
+    println(wide + 1u32, wide * 3u32 + 1u32);
+    let maximum_wide = 18446744073709551615u64;
+    println(maximum_wide + 1u64, -maximum_wide, ~maximum_wide);
+    println((-1i8) as u64, 0xffu64 as i8, 0x100u16 as u8);
+
+    let native: usize = 0xff;
+    let contextual: i16 = 1 + 2;
+    println(native + 1usize, contextual, contextual_sum(), 1 + 7u64);
+    println(-9223372036854775808i64 / -1i64, -9223372036854775808i64 % -1i64);
+    println(-7i8 >> 2i8, 1u64 << (40u8 as u64), 128u8 << 1u8);
+    var bits = 0b1010u16;
+    bits |= 0o3u16;
+    bits ^= 1u16;
+    bits &= 14u16;
+    bits <<= 2u16;
+    bits >>= 1usize as u16;
+    bits %= 6u16;
+    println(bits);
+    println(
+        classify_small(-128),
+        classify_small(127),
+        classify_wide(maximum_wide),
+        classify_wide(0)
+    );
+    println(~0u8 as u16, -128i8 as u16, '我' as u32 as u64);
+    println((1 < 2) == true, 1 < (2));
+    println(named_bindings(1));
+}

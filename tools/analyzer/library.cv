@@ -1,0 +1,170 @@
+import .index using { Catalog, refresh_catalog }
+import .inspect using { PublicDeclaration, provided, source_contract }
+import .search using module_label;
+import .symbols using category;
+import output.diagnostic using { WarningCode, warning_rule }
+import source.rule using Rule;
+import source.text using { SourceErrorCode, error_rule }
+import std::meta using { active_case, construct, meta }
+import semantic.observation.description using documentation;
+import semantic.program.standard using standard_exports;
+import std::collections using HashSet;
+import std::compiler.installation using installation_identity;
+import std::fs using FileError;
+import std::json using { JSONValue, JSONValueError, encode }
+
+// Inventory only the companion's SDK. Do not load a project plan or attribute
+// the compiler's own declarations to a source file with the same module name.
+struct Inventory {
+    entries: Vector<PublicDeclaration>,
+    issues: Vector<String>,
+    limited: bool,
+}
+
+const fn inventory(sdk: str, limit: usize, work: usize) -> Inventory throw JSONValueError {
+    var entries: Vector<PublicDeclaration> = [];
+    provided(
+        &entries,
+        {
+            standard:true,
+            visibility:"export",
+            ...
+        }
+    );
+    if work < entries.length() {
+        return {
+            limited: true,
+            ...
+        };
+    }
+    var remaining = work - entries.length();
+    var catalog = Catalog {};
+    refresh_catalog(
+        &catalog,
+        {
+            standard:sdk,
+            ...
+        },
+        JSONValue::array(),
+        limit,
+        false
+    )?;
+    var issues = catalog.incomplete;
+    var modules = HashSet<String>::new();
+    for file in catalog.files {
+        let units = 1 + file.items.length() + file.imports.length();
+        if units > remaining {
+            return {
+                limited: true,
+                ...
+            };
+        }
+        remaining -= units;
+        let name = file.info.module;
+        if name.is_empty() || !modules.insert(&&name) =>
+            issues.push(f"invalid or ambiguous module: {file.info.path}");
+        if file.issues != 0 => issues.push(f"recovered declarations from {file.info.path}");
+    }
+    for entry in standard_exports() {
+        if !entry.module.complete && !modules.contains(entry.module.name) {
+            let issue = f"missing standard module: {entry.module.name}";
+            if !issues.contains(issue) => issues.push(&&issue);
+        }
+    }
+    for file in catalog.files {
+        for site in file.imports {
+            if !modules.contains(site.module) =>
+                issues.push(f"{file.info.path}: missing source for {site.module}");
+        }
+        let label = module_label(file.info.module);
+        var ordinal = 0;
+        for i in 0..file.items.length() {
+            let item = addressof(file.items[i]);
+            if item->container.is_empty() => ordinal = 0;
+            if item->visibility != .Export => continue;
+            let ordered = item->kind == .Case || item->kind == .Field;
+            let (signature, failures) = source_contract(file, i);
+            entries.push({
+                documentation: documentation(file.bytes, item->signature.start as usize),
+                module: label,
+                container: item->container,
+                name: item->name,
+                kind: if item->flags.associated { "associated" } else { category(item->kind) },
+                signature: &&signature,
+                declared_failures: failures,
+                ordinal: if ordered { ordinal } else { -1 },
+                path: file.info.path,
+                selection: item->selection,
+                ...
+            });
+            if ordered => ordinal += 1;
+        }
+    }
+    var seen = HashSet<(String,String,String,String)>::new();
+    for item in entries {
+        let key = (item.module, item.container, item.kind, item.name);
+        if !seen.insert(&&key) => issues.push(
+            f"ambiguous public declaration: {item.module} {item.container} {item.name}"
+        );
+    }
+    return {
+        entries: &&entries,
+        issues: &&issues,
+        ...
+    };
+}
+
+// Offline documentation and the SDK catalog enumerate the same compiler rules.
+const fn diagnostic_rules() -> Vector<DiagnosticRule> {
+    const errors: [Rule; meta<SourceErrorCode>().cases.length()] =
+    const for c in meta<SourceErrorCode>().cases => error_rule(
+        construct<SourceErrorCode>(c.index, ())
+    );
+    const warnings: [Rule; meta<WarningCode>().cases.length()] =
+    const for c in meta<WarningCode>().cases => warning_rule(construct<WarningCode>(c.index, ()));
+    var rules = Vector<DiagnosticRule>::with_capacity(errors.length() + warnings.length());
+    for rule in errors {
+        rules.push(describe_rule(rule));
+    }
+    for rule in warnings {
+        rules.push(describe_rule(rule));
+    }
+    return rules;
+}
+
+private const fn describe_rule(rule: Rule) -> DiagnosticRule => {
+    rule.id,
+    rule.title,
+    active_case(rule.category).name
+};
+
+struct DiagnosticRule {
+    code: String,
+    title: String,
+    category: String,
+}
+
+const fn standard_library(sdk: str, limit: usize, work: usize) -> JSONValue throw JSONValueError {
+    var result = JSONValue::object();
+    var data = inventory(sdk, limit, work)?;
+    if data.limited {
+        result.set("state", JSONValue::string("limited"))?;
+        return result;
+    }
+    let identity = try {
+        installation_identity(sdk)?
+    } catch {
+        FileError(error) => {
+            data.issues.push(error.message); String {}
+        },
+    };
+    result.set(
+        "state",
+        JSONValue::string(if data.issues.is_empty() { "complete" } else { "partial" })
+    )?;
+    result.set("identity", JSONValue::string(identity))?;
+    result.set("issues", encode(data.issues)?)?;
+    result.set("declarations", encode(data.entries)?)?;
+    result.set("diagnostics", encode(diagnostic_rules())?)?;
+    return result;
+}

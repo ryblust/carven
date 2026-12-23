@@ -1,0 +1,3 @@
+INFO 12 worker ready
+WARN 30 retry token=app-demo route=/jobs
+INFO nope malformed record

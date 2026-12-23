@@ -1,0 +1,128 @@
+import .admit using SourceBodyView;
+import semantic.body.operand using OperandView;
+import semantic.program.model using { CheckedOptionalValue, CheckedProgramView, ValueID }
+import semantic.type.canonical using TypeID;
+
+// Multiple incoming edges, a conditional use or an opaque use prevent selection.
+enum UseSite {
+    Unused,
+    Operand(ValueID),
+    Statement(usize, usize),
+    Other,
+}
+
+private const fn mark(&sites: Vector<UseSite>, index: usize, use: UseSite) {
+    sites[index] = match sites[index] {
+        .Unused => use,
+        _ => .Other,
+    };
+}
+
+private const fn conditional(&sites: Vector<UseSite>, value: CheckedOptionalValue) {
+    match value {
+        .Present(id) => { sites[id.index] = .Other; },
+        .Absent => {},
+    }
+}
+
+// Index actual operand edges, including shared ValueIDs. Only a unique chain
+// ending at a later ordinary statement in the binding's region may consume it.
+const fn value_consumers(
+    program: CheckedProgramView,
+    body: SourceBodyView,
+    &locals: Vector<UseSite>
+) -> Vector<UseSite> {
+    var sites = Vector<UseSite>::with_capacity(body.expressions.length());
+    for _ in body.expressions {
+        sites.push(.Unused);
+    }
+    for index in 0..body.expressions.length() {
+        let expression = addressof(body.expressions[index]);
+        let id = ValueID { index: index };
+        match expression->kind {
+            .Local(local) => mark(&locals, local, .Operand(id)),
+            .Binary(.And | .Or, _, right) => { sites[right.index] = .Other; },
+            .Report(report) => conditional(&sites, report.message),
+            _ => {},
+        }
+        for backing in expression->temporary_backings {
+            sites[backing.index] = .Other;
+        }
+        let operands = OperandView<TypeID>::of(
+            expression->kind,
+            .Absent,
+            program.callables,
+            program.functions,
+            .Value
+        );
+        for operand in 0..operands.length() {
+            mark(&sites, operands.at(operand).value.index, .Operand(id));
+        }
+    }
+    for pattern in body.patterns {
+        match pattern.kind {
+            .Range(lower, upper, _) => {
+                conditional(&sites, lower);
+                conditional(&sites, upper);
+            },
+            _ => {},
+        }
+    }
+    for control in body.controls {
+        match control.kind {
+            .If(branches, _) => {
+                for branch in branches {
+                    sites[branch.condition.index] = .Other;
+                }
+            },
+            .Match(subject, arms) => {
+                sites[subject.index] = .Other;
+                for arm in arms {
+                    conditional(&sites, arm.guard);
+                }
+            },
+            .Try(form) => {
+                for arm in form.arms {
+                    conditional(&sites, arm.guard);
+                }
+            },
+            .Region(_) => {},
+        }
+    }
+    for region in 0..body.regions.length() {
+        let block = addressof(body.regions[region]);
+        for index in 0..block->statements.length() {
+            let use = UseSite::Statement(region, index);
+            match block->statements[index].kind {
+                .Bind(_, value) | .Expression(value) | .Return(value) | .Throw(value) =>
+                    mark(&sites, value.index, use),
+                .Assign(place, _, value) => {
+                    mark(&sites, place.index, use);
+                    mark(&sites, value.index, use);
+                },
+                .RestoreOwner(local, value) => {
+                    locals[local] = .Other;
+                    mark(&sites, value.index, use);
+                },
+                .StartChild(_, value) => { sites[value.index] = .Other; },
+                .While(condition, _, _) => conditional(&sites, condition),
+                .For(form) => { sites[form.iterable.index] = .Other; },
+                .Control(_)
+                    | .ExpandedLoop(_)
+                    | .ReturnVoid
+                    | .Break
+                    | .Continue
+                    | .Rethrow(_) => {},
+            }
+        }
+        match block->result {
+            .Present(value) => mark(
+                &sites,
+                value.index,
+                .Statement(region, block->statements.length())
+            ),
+            .Absent => {},
+        }
+    }
+    return sites;
+}

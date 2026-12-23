@@ -1,0 +1,98 @@
+import std::core using NumberParseError;
+import std::fs using { FileError, read_bytes }
+import std::json using { JSONParseError, JSONValue, probe_decode }
+import std::time using { TimePoint, TimeRangeError }
+import std::utf using UTF8Error;
+import "memory.hpp" using json_probe;
+
+private import(cpp) fn begin() = ::json_probe::begin;
+private import(cpp) fn end() = ::json_probe::end;
+private import(cpp) fn show() = ::json_probe::show;
+
+private const fn elapsed(start: TimePoint) -> i64 throw TimeRangeError =>
+    TimePoint::now().duration_since(start)?.nanoseconds;
+
+private fn fresh(
+    bytes: [u8],
+    count: u64,
+    const mode: str
+) throw JSONParseError + UTF8Error + TimeRangeError {
+    var checksum = 0u64;
+    begin();
+    let started = TimePoint::now();
+    for _ in 0..count {
+        const if mode == "scan" {
+            JSONValue::validate_bytes(bytes)?;
+            checksum += 1;
+        } else if mode == "decode" {
+            checksum += probe_decode(bytes)? as u64;
+        } else if mode == "reject" {
+            try {
+                JSONValue::parse_bytes(bytes)?;
+                assert(false);
+            } catch {
+                JSONParseError(error) => {
+                    assert(error.kind == .UnexpectedEnd && error.offset == bytes.length());
+                    checksum += 1;
+                },
+                UTF8Error(_) => assert(false),
+            }
+        } else {
+            let value = JSONValue::parse_bytes(bytes)?;
+            if value.kind() == .Object => checksum += 1;
+        }
+    }
+    let time = elapsed(started)?;
+    end();
+    show();
+    println(count, time, checksum);
+}
+
+private fn retained(
+    bytes: [u8],
+    count: u64,
+    batch: u64,
+    const mode: str
+) throw JSONParseError + UTF8Error + TimeRangeError {
+    assert(count % batch == 0);
+    var documents = Vector<JSONValue>::with_capacity(batch as usize);
+    var checksum = 0u64;
+    var time = 0i64;
+    for _ in 0..(count / batch) {
+        const if mode == "build" => begin();
+        let start = TimePoint::now();
+        for _ in 0..batch {
+            let document = JSONValue::parse_bytes(bytes)?;
+            if document.kind() == .Object => checksum += 1;
+            documents.push(&&document);
+        }
+        const if mode == "build" {
+            time += elapsed(start)?;
+            end();
+        } else {
+            begin();
+        }
+        let start_release = TimePoint::now();
+        documents.clear();
+        const if mode == "drop" {
+            time += elapsed(start_release)?;
+            end();
+        }
+    }
+    show();
+    println(count, time, checksum);
+}
+
+private fn main(args) throw FileError + NumberParseError + JSONParseError + TimeRangeError + UTF8Error {
+    let bytes = read_bytes(args[2])?;
+    let count = u64::parse(args[1].as_str())?;
+    match args[0].as_str() {
+        "scan" => fresh(bytes, count, "scan")?,
+        "decode" => fresh(bytes, count, "decode")?,
+        "parse" => fresh(bytes, count, "parse")?,
+        "reject" => fresh(bytes, count, "reject")?,
+        "build" => retained(bytes, count, u64::parse(args[3].as_str())?, "build")?,
+        "drop" => retained(bytes, count, u64::parse(args[3].as_str())?, "drop")?,
+        _ => assert(false),
+    }
+}

@@ -10,187 +10,194 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: ${{ matrix.platform }} / ${{ matrix.mode == 'release' && 'Release' || 'ASan + UBSan' }}
+  releases:
+    runs-on: ubuntu-24.04
+    outputs:
+      xclang: ${{ steps.latest.outputs.xclang }}
+      carven: ${{ steps.latest.outputs.carven }}
+    steps:
+      - id: latest
+        name: Resolve the stage 0 compiler and xclang once for all hosts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEED: ${{ vars.CARVEN_SEED_URL }}
+        run: |
+          metadata='{tag_name,assets:[.assets[] | select(.name | endswith(".tar.gz") or endswith(".tar.xz")) | {name,digest,browser_download_url}]}'
+          xclang=$(gh api repos/clice-io/xclang/releases/latest --jq "$metadata")
+          echo "xclang=$xclang" >> "$GITHUB_OUTPUT"
+          if [[ -z "$SEED" ]]; then
+            carven=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq "$metadata")
+            echo "carven=$carven" >> "$GITHUB_OUTPUT"
+          fi
+
+  native:
+    needs: releases
+    name: Bootstrap / ${{ matrix.target }}
     strategy:
       fail-fast: false
       matrix:
-        platform: [macOS, Linux, Windows]
-        mode: [release, debug]
         include:
-          - platform: macOS
-            os: macos-latest
-            shell: bash
-            xmake: ./xmakew
-          - platform: Linux
-            os: ubuntu-26.04
-            shell: bash
-            xmake: ./xmakew
-          - platform: Windows
-            os: windows-latest
-            shell: pwsh
-            xmake: .\xmakew.ps1
+          - os: macos-latest
+            target: macos-arm64
+            host: aarch64-apple-darwin
+          - os: ubuntu-24.04
+            target: linux-x86_64-gnu
+            host: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: windows-x86_64
+            host: x86_64-w64-mingw32
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 240
     defaults:
       run:
-        shell: ${{ matrix.shell }}
-    env:
-      # LeakSanitizer is unsupported on Windows.
-      ASAN_OPTIONS: ${{ matrix.mode == 'debug' && format('detect_leaks={0}:detect_stack_use_after_return=1:strict_string_checks=1', matrix.platform == 'Windows' && '0' || '1') || '' }}
-      UBSAN_OPTIONS: ${{ matrix.mode == 'debug' && 'print_stacktrace=1' || '' }}
-
+        shell: bash
     steps:
-      - name: Check out Carven
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-
-      - name: Install patch-compatible Xmake
-        uses: xmake-io/github-action-setup-xmake@v1
+      - uses: actions/setup-python@v6
         with:
-          xmake-version: '3.1.1'
-
-      - name: Install LLVM on macOS
+          python-version: '3.13'
+      - name: Prepare the released compiler or the initial C++ seed
+        env:
+          XCLANG_RELEASE: ${{ needs.releases.outputs.xclang }}
+          CARVEN_RELEASE: ${{ needs.releases.outputs.carven }}
+          CARVEN_SEED_URL: ${{ vars.CARVEN_SEED_URL }}
+          CARVEN_SEED_SHA256: ${{ vars.CARVEN_SEED_SHA256 }}
+        run: python .github/stage0.py "${{ matrix.host }}" "${{ matrix.target }}"
+      - name: Bootstrap the checkout
+        run: '"$RUNNER_TEMP/stage0/bin/carven" interpret bootstrap.cv -- --xclang-archive "$RUNNER_TEMP/xclang.tar.xz"'
+      - name: Check the generated reference
+        run: build/release/bin/carven interpret reference.cv -- --check
+      - name: Run the complete POSIX driver, including archive and relocation
+        if: runner.os != 'Windows'
+        run: build/release/bin/carven interpret tests/run.cv
+      - name: Verify Windows compiler, installation and package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $dir = 'build/tests/toolchain'
+          $archive = "$dir/carven-toolchain.tar.gz"
+          build/release/bin/carven.exe interpret tests/toolchain/installation.cv
+          build/release/bin/carven.exe test --release compiler-checks
+          New-Item -ItemType Directory -Force "$dir/relocated toolchain"
+          build/release/bin/carven.exe interpret install.cv -- "$dir/installed toolchain"
+          build/release/bin/carven.exe interpret install.cv -- "$dir/installed toolchain"
+          build/release/bin/carven.exe interpret install.cv -- --archive $archive
+          tar -xzf $archive -C "$dir/relocated toolchain"
+      - name: Check the archive and external clients
+        run: |
+          dir=build/tests/toolchain
+          sdk="$PWD/$dir/relocated toolchain"
+          python tests/integration/archive.py "$dir/carven-toolchain.tar.gz" "$dir/installed toolchain"
+          "$sdk/bin/carven" interpret reference.cv -- --check
+          python tests/integration/manifest.py "$sdk"
+          python tests/integration/hosting/verify.py "$sdk"
+      - name: Bootstrap a clean checkout using only the relocated SDK
+        run: |
+          sdk="$PWD/build/tests/toolchain/relocated toolchain"
+          mkdir "$RUNNER_TEMP/rebuild"
+          git archive HEAD | tar -xf - -C "$RUNNER_TEMP/rebuild"
+          cd "$RUNNER_TEMP/rebuild"
+          "$sdk/bin/carven" interpret bootstrap.cv
+      - uses: xmake-io/github-action-setup-xmake@v1
+        if: runner.os == 'macOS'
+      - name: Check CMake and Xmake consumers
         if: runner.os == 'macOS'
         run: |
-          brew install llvm
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-
-      - name: Install LLVM on Linux
-        if: runner.os == 'Linux'
+          sdk="$PWD/build/tests/toolchain/relocated toolchain"
+          python tests/integration/cmake/verify.py "$sdk"
+          python tests/integration/xmake/verify.py "$sdk"
+      - name: Export the next source seed
+        if: runner.os == 'macOS'
         run: |
-          curl -fsSL https://apt.llvm.org/llvm.sh -o "$RUNNER_TEMP/llvm.sh"
-          sudo bash "$RUNNER_TEMP/llvm.sh" 23 all
-          sudo apt-get install -y patchelf
-          echo /usr/lib/llvm-23/bin >> "$GITHUB_PATH"
-
-      - name: Install LLVM-MinGW on Windows
-        if: runner.os == 'Windows'
-        env:
-          LLVM_MINGW_RELEASE: '20261020'
-          LLVM_MINGW_SHA256: fd5462b7f5d93b2ff981fcd3f9c7e427e47f3203c64ea91c27bcc444eebd74cd
-        run: |
-          $archiveName = "llvm-mingw-$env:LLVM_MINGW_RELEASE-ucrt-x86_64.zip"
-          $archive = Join-Path $env:RUNNER_TEMP $archiveName
-          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW_RELEASE/$archiveName"
-          Invoke-WebRequest -Uri $url -OutFile $archive
-          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $env:LLVM_MINGW_SHA256) {
-            throw "LLVM-MinGW archive checksum mismatch"
-          }
-          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
-          $llvmRoot = Join-Path $env:RUNNER_TEMP "llvm-mingw-$env:LLVM_MINGW_RELEASE-ucrt-x86_64"
-          "$llvmRoot/bin" >> $env:GITHUB_PATH
-          "$llvmRoot/x86_64-w64-mingw32/bin" >> $env:GITHUB_PATH
-          "LLVM_MINGW_ROOT=$llvmRoot" >> $env:GITHUB_ENV
-          "AR=llvm-ar" >> $env:GITHUB_ENV
-
-      - name: Show toolchain versions
-        if: runner.os != 'Windows'
-        run: |
-          ./xmakew --version
-          clang --version
-          llvm-symbolizer --version
-          clang-format --version
-
-      - name: Show toolchain versions on Windows
-        if: runner.os == 'Windows'
-        run: |
-          .\xmakew.ps1 --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          clang++ --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          clang-scan-deps --version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Configure build
-        run: ${{ matrix.xmake }} f -y -m ${{ matrix.mode }} --sanitizers=${{ matrix.mode == 'debug' && 'y' || 'n' }}
-
-      - name: Show detected toolchain
-        run: ${{ matrix.xmake }} show -t carven
-
-      - name: Build compiler
-        run: ${{ matrix.xmake }} build -y
-
-      - name: Test all groups
-        run: ${{ matrix.xmake }} test
-
-      - name: Build toolchain
-        if: matrix.mode == 'release'
-        run: ${{ matrix.xmake }} build -g toolchain
-
-      - name: Install toolchain
-        if: matrix.mode == 'release'
-        run: ${{ matrix.xmake }} install -o "${{ github.workspace }}/build/toolchain" -g toolchain
-
-      - name: Check formatting
-        if: matrix.mode == 'release' && runner.os == 'macOS'
-        run: ./xmakew format-check
-
-      - name: Set up Node
-        if: matrix.mode == 'release'
-        uses: actions/setup-node@v7
+          build/release/bin/carven test seed.cv
+          build/release/bin/carven interpret seed.cv
+          COPYFILE_DISABLE=1 tar -czf build/carven-seed.tar.gz -C build/seed .
+          (cd build && shasum -a 256 carven-seed.tar.gz > carven-seed.tar.gz.sha256)
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'macOS'
         with:
-          node-version: '24'
-
-      - name: Set up pnpm
-        if: matrix.mode == 'release'
-        uses: pnpm/action-setup@v6
+          name: carven-seed
+          path: build/carven-seed.tar.gz*
+          if-no-files-found: error
+      - uses: actions/setup-node@v7
+        if: runner.os == 'macOS'
         with:
-          version: 11.25.0
+          node-version: '26.15.1'
+      - uses: pnpm/action-setup@v6
+        if: runner.os == 'macOS'
+        with:
+          package_json_file: website/package.json
+      - uses: bytecodealliance/setup-wasi-sdk-action@v1
+        if: runner.os == 'macOS'
+        with:
+          version: '34'
+      - name: Build and test the browser compiler
+        if: runner.os == 'macOS'
+        run: |
+          pnpm --dir website install --frozen-lockfile
+          build/release/bin/carven interpret website.cv
+          pnpm --dir website build
+          pnpm --dir website check:links
+          pnpm --dir website test
+      - name: Name the verified distribution for its host
+        run: |
+          cd build/tests/toolchain
+          name="carven-${{ matrix.target }}.tar.gz"
+          mv carven-toolchain.tar.gz "$name"
+          sed "s/carven-toolchain.tar.gz/$name/" carven-toolchain.tar.gz.sha256 > "$name.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: carven-${{ matrix.target }}
+          path: build/tests/toolchain/carven-${{ matrix.target }}.tar.gz*
+          if-no-files-found: error
+          compression-level: 0
+
+  editor:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+      - uses: pnpm/action-setup@v6
+        with:
           package_json_file: editors/vscode/package.json
-
-      - name: Install editor test dependencies
-        if: matrix.mode == 'release'
-        run: pnpm --dir editors/vscode install --frozen-lockfile
-
-      - name: Check editor sources
-        if: matrix.mode == 'release' && runner.os == 'macOS'
-        run: |
-          pnpm --dir editors/vscode run format-check
-          pnpm --dir editors/vscode run check:tests
-
-      - name: Package toolchain
-        if: matrix.mode == 'release'
-        run: node tools/release/package.mjs "${{ github.workspace }}/build/toolchain"
-
-      - name: Check installed package
-        if: matrix.mode == 'release'
-        run: node tools/release/check.mjs
-
-      - name: Test editor contracts
-        if: matrix.mode == 'release'
-        env:
-          CARVEN_LSP: ${{ github.workspace }}/build/installed/bin/carven-lsp${{ runner.os == 'Windows' && '.exe' || '' }}
-          CARVEN_TEST_COMPILER: ${{ github.workspace }}/build/installed/bin/carven${{ runner.os == 'Windows' && '.exe' || '' }}
-          CARVEN_TEST_CRAFTS: ${{ github.workspace }}/build/installed/crafts
-        run: pnpm --dir editors/vscode test
-
-      - name: Upload toolchain
-        if: matrix.mode == 'release'
-        uses: actions/upload-artifact@v7
+      - run: pnpm --dir editors/vscode install --frozen-lockfile
+      - run: pnpm --dir editors/vscode run package
+      - uses: actions/upload-artifact@v7
         with:
-          name: carven-${{ runner.os }}-${{ runner.arch }}
+          name: carven-vscode
+          path: build/editor-extension/packages/*.vsix
           if-no-files-found: error
-          path: |
-            build/packages/*.tar.gz
-            build/packages/*.sha256
 
-      - name: Package VS Code extension
-        if: matrix.mode == 'release' && runner.os == 'macOS'
-        run: pnpm --dir editors/vscode run package
-
-      - name: Upload editor and installers
-        if: matrix.mode == 'release' && runner.os == 'macOS'
-        uses: actions/upload-artifact@v7
+  website:
+    name: Bilingual documentation
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@v7
         with:
-          name: carven-editor-and-installers
-          if-no-files-found: error
-          path: |
-            build/packages/*.vsix
-            install.sh
-            install.ps1
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26.15.1'
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: website/package.json
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm format:check
+      - run: pnpm build:reader
+      - run: pnpm check:links
+      - run: pnpm test:reader

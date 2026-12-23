@@ -1,0 +1,627 @@
+import compilation.analysis using { analyze_project, source_project }
+import compilation.report using CompilationFailure;
+import evaluation.execution.entry using { FunctionRequest, execute, execute_function }
+import evaluation.execution.model using ExecutionStage;
+import evaluation.native.model using limited_input;
+import evaluation.value.freeze using { FreezeError, Frozen, FrozenView }
+import evaluation.value.storage using { Memory, store }
+import project.model using ModuleError;
+import project.prepare using prepare_sources;
+import semantic.callable.contracts using call_parameter;
+import semantic.program.model using { AnalysisError, AnalysisFailure }
+import semantic.program.product using CheckedProgram;
+import source.text using SourceSnapshot;
+import tests.support.analysis using { expect_program_rejection, source_diagnostic }
+import tests.support.execution using { execute_test, interpret, named_test_function }
+import std::utf using contains;
+
+test "Calls: identify an unused capture and preserve nested capture uses" {
+    let source = r"""
+        fn main() {
+            let offset = 2;
+            let extra = 9;
+            let twice = [offset, extra](value: i32) {
+                let add = [offset](v: i32) => v + offset;
+                return add(add(value));
+            };
+            println(twice(3));
+        }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(10000, .Empty))?;
+        let warnings = output.text(.Error);
+        check(output.text(.Standard) == "7\n");
+        check(contains(warnings, "CV-LAMBDA-CAPTURE-UNUSED"));
+        check(contains(warnings, "capture 'extra' is unused"));
+        check(!contains(warnings, "capture 'offset' is unused"));
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+private const fn check_execution_sample() -> CheckedProgram {
+    try {
+        let checked = analyze_project(
+            source_project(
+                r"""
+            struct Pair { first: i32, second: i32 }
+            enum Choice { Empty, Value(i32) }
+            const fn twice(value: i32) -> i32 => value * 2;
+            const fn main() {
+                var value = 3;
+                let pair = Pair { first: value, second: if true { value = 7; 2 } else { 0 } };
+                var total = pair.first + pair.second;
+                for number in [1, 2, 3].slice(1, 3) { total += number; }
+                let choice = Choice::Value(twice(total));
+                println(match choice { .Empty => 0, .Value(value) => value, });
+            }
+            """.bytes
+            )?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        return (&&checked).program;
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+private const fn execute_sample(program: CheckedProgram, const stage: ExecutionStage) -> String {
+    try {
+        let result = execute_test(program, stage, 10000)?;
+        return result.output.text(.Standard);
+    } catch {
+        AnalysisError(error) => { fail(error.error.message); },
+    }
+}
+
+test "Execution: typed execution shares values across control and function boundaries" {
+    let program = check_execution_sample();
+    const expected = "20\n";
+    check(execute_sample(program, .Static) == expected);
+    check(execute_sample(program, .Interpreted) == expected);
+}
+
+test "Execution: explicit function requests load typed runtime arguments after static slots" {
+    try {
+        let checked = analyze_project(
+            source_project(
+                r"""
+            const fn sample(const offset: i32, initial: i32) {
+                println(offset + initial);
+            }
+            fn main() { sample(2, 3); }
+            """.bytes
+            )?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let function = named_test_function(program, "sample");
+        let view = program.view();
+        let parameter = call_parameter(view.callables, view.functions, .Instance(function), 0);
+        var memory = Memory {};
+        let initial = store(
+            &memory,
+            {
+                value_type: parameter.value_type,
+                kind: .Integer(4)
+            }
+        );
+        let arguments = Frozen::freeze(memory, [initial])?;
+
+        let request = FunctionRequest {
+            function: function,
+            arguments: FrozenView::of(arguments)
+        };
+        check(
+            execute_function(program, request, .Static, limited_input(10000, .Empty))?.output.text(
+                .Standard
+            ) == "6\n"
+        );
+        check(
+            execute_function(
+                program,
+                request,
+                .Interpreted,
+                limited_input(10000, .Empty)
+            )?.output.text(.Standard) == "6\n"
+        );
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisFailure(_) => fail("an explicit function request must complete"),
+        FreezeError(error) => fail(error.message),
+    }
+}
+
+test "Execution: interpreted entries receive the same String arguments for ordinary and const main" {
+    const sources: [str; 2] = [
+        "fn main(args) { println(args.length()); for value in args { println(f\"[{value}]\"); } }",
+        "const fn main(input) { println(input.length()); for value in input { println(f\"[{value}]\"); } }",
+    ];
+    try {
+        for source in sources {
+            let arguments: Vector<String> = ["-O", "--help", "", "我😀", "--"];
+            let output = interpret(source.bytes, arguments, limited_input(10000, .Empty))?;
+            check(output.text(.Standard) == "5\n[-O]\n[--help]\n[]\n[我😀]\n[--]\n");
+        }
+    } catch {
+        CompilationFailure(_) => fail(
+            "entry arguments must retain their values during interpretation"
+        ),
+    }
+}
+
+test "Execution: read-only cursors feed predicates without losing short circuit or handoff" {
+    let source = r"""
+        fn has_quotient(b: u8) -> bool => b > 0 && 48 / b > 0;
+        fn digit(b: u8) -> bool => b >= 48 && b <= 57;
+        fn add(n: i32, value: i32) -> i32 => n + value;
+        fn main() {
+            var count = 0;
+            for b in "A09a5".bytes {
+                if digit(b) => count += 1;
+            }
+            for b in [0u8, 1, 49] {
+                if has_quotient(b) => println(b);
+            }
+            let values: Vector<i32> = [2; 32];
+            for value in values { count = add(count, value); }
+            println(count);
+        }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(10000, .Empty))?;
+        check(output.text(.Standard) == "1\n67\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Execution: scalar calls retain argument snapshots, local returns and failure order" {
+    let nested = r"""
+        fn twice(a: i32) -> i32 => a + a;
+        fn add(a: i32, b: i32) -> i32 {
+            let sum = a + b;
+            return sum;
+        }
+        fn main() {
+            var x = 0;
+            for i in 0..20 {
+                let old = x;
+                x = add(x, i);
+                x += twice(add(i, 1));
+                x -= old;
+            }
+            println(x);
+        }
+        """;
+    try {
+        let output = interpret(nested.bytes, [], limited_input(10000, .Empty))?;
+        check(output.text(.Standard) == "59\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+
+    // Even a parameter ignored by the callee must be evaluated before entry.
+    let unused = r"""
+        fn first(a: i32, b: i32) -> i32 => a;
+        fn main() {
+            var x = 0;
+            for i in 0..20 {
+                x += first(i, 3 / (17 - i));
+            }
+            println(x);
+        }
+        """;
+    try {
+        interpret(unused.bytes, [], limited_input(10000, .Empty))?;
+        fail("the unused argument must still fail");
+    } catch {
+        CompilationFailure(failure) => {
+            let error = source_diagnostic(failure);
+            check(error.message == "division by zero");
+            match error.location {
+                .Source(span, _) => check(
+                    str::from_utf8_unchecked(
+                        unused.bytes.slice(span.start as usize, span.end as usize)
+                    ) == "3 / (17 - i)"
+                ),
+                .Path => fail("the error belongs to the caller's argument"),
+            }
+        },
+    }
+}
+
+test "Execution: execution budgets bound loops and constructed storage" {
+    let interrupted = try {
+        interpret("fn main() { while {} }".bytes, [], limited_input(40, .Empty))?;
+        false
+    } catch {
+        CompilationFailure(failure) =>
+            failure.output.is_empty()
+            && failure.issues.length() == 1
+            && match failure.issues[0] {
+                .Interrupted(_, limit) => limit == .Steps,
+                .Source(_) | .Unavailable(_, _) | .Report(_) | .Diagnostic(_) => false,
+            },
+    };
+    check(interrupted);
+
+    for source in [
+        "fn main() { let items = Vector<i32>::with_capacity(~0usize >> 1); }",
+        "fn main() { var items: Vector<i32> = []; items.reserve(1000000); }",
+        "fn main() { let items: [i32; 4096] = {}; }",
+        "fn main() { let items: [i32; 1200] = {}; let copied = items; }",
+        "const items = Vector<i32>::with_capacity(4096); fn main() { println(items.capacity()); }",
+        r"""
+            fn main() {
+                let text = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-" as String;
+                var count = 0;
+                while count < 100 {
+                    print(text);
+                    count += 1;
+                }
+            }
+            """,
+    ] {
+        let bounded = try {
+            interpret(source.bytes, [], limited_input(2000, .Empty))?;
+            false
+        } catch {
+            CompilationFailure(failure) =>
+                failure.issues.length() == 1
+                && match failure.issues[0] {
+                    .Interrupted(_, limit) => limit == .Construction,
+                    .Source(_) | .Unavailable(_, _) | .Report(_) | .Diagnostic(_) => false,
+                },
+        };
+        check(bounded);
+    }
+
+    let transfer = r"""
+        const fn main() {
+            var inner = Vector<i32>::with_capacity(10000);
+            inner.push(7);
+            var outer = Vector<Vector<i32>>::with_capacity(1);
+            outer.push(&&inner);
+            outer.reserve(4);
+            let removed = outer.remove(0i16);
+            println(removed[0], removed.capacity() >= 10000, outer.is_empty());
+        }
+        """;
+    try {
+        check(
+            interpret(transfer.bytes, [], limited_input(12000, .Empty))?.text(
+                .Standard
+            ) == "7 true true\n"
+        );
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Execution: latent delegated calls retain recursive inferred async failures" {
+    let source = r"""
+        struct Trouble {}
+        private async fn recur(fail: bool) -> i32 {
+            if fail { throw Trouble {}; }
+            ::probe::discard(recur(true));
+            return 7;
+        }
+        fn main() {
+            let pending = recur(false);
+            println("ok");
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        check(execute_test(program, .Interpreted, 10000)?.output.text(.Standard) == "ok\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Execution: inferred and explicit failure arguments select one static instance" {
+    let source = r"""
+        import std::async using Operation;
+        struct Fault {}
+        private const fn stamp() -> i32 { println("instance"); return 0; }
+        private const async fn produce(fail: bool) -> i32 {
+            if fail { throw Fault {}; }
+            return 7;
+        }
+        private const async fn relay<throw E>(
+            &&op: Operation<i32, throw E>
+        ) -> i32 throw E {
+            const marker = stamp();
+            return (await op)? + marker;
+        }
+        const async fn main() -> void throw Fault {
+            println((await relay(produce(false)))?);
+            println((await relay<throw Fault>(produce(false)))?);
+        }
+        """;
+    try {
+        let analysis = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        check(analysis.output.text(.Standard) == "instance\n");
+        let program = (&&analysis).program;
+        check(execute_test(program, .Static, 20000)?.output.text(.Standard) == "7\n7\n");
+        check(execute_test(program, .Interpreted, 20000)?.output.text(.Standard) == "7\n7\n");
+        let empty_source = r"""
+            import std::async using Operation;
+            private const fn stamp() -> i32 { print("instance"); return 0; }
+            private const async fn ready() -> i32 throw () => 9;
+            private const async fn relay<throw E>(
+                &&op: Operation<i32, throw E>
+            ) -> i32 throw E {
+                const marker = stamp();
+                return (await op)? + marker;
+            }
+            const saved = await relay<throw ()>(ready());
+            const async fn main() -> void {
+                println(saved, await relay<throw ()>(ready()));
+            }
+            """;
+        let empty_analysis = analyze_project(
+            source_project(empty_source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        check(empty_analysis.output.text(.Standard) == "instance");
+        let empty = (&&empty_analysis).program;
+        check(execute_test(empty, .Static, 10000)?.output.text(.Standard) == "9 9\n");
+        check(execute_test(empty, .Interpreted, 10000)?.output.text(.Standard) == "9 9\n");
+    } catch {
+        CompilationFailure(failure) => {
+            for issue in failure.issues {
+                match issue {
+                    .Source(error) => fail(error.message),
+                    .Interrupted(_, _) | .Unavailable(_, _) | .Diagnostic(_) | .Report(_) => fail(
+                        "generic failure instances must complete"
+                    ),
+                }
+            }
+        },
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Execution: cold source calls capture once and stored owners await through ordinary execution" {
+    let source = r"""
+        import std::async using Operation;
+        struct Pair { left: i32, right: bool }
+        struct Slot { pending: Operation<i32> }
+        const async fn work(value: Pair, &calls: i32) -> i32 {
+            calls += 1;
+            return if value.right { value.left } else { 0 };
+        }
+        const fn relay(&&pending: Operation<i32>) -> Operation<i32> => pending;
+        const async fn finish_text(&&value: String) -> String => value;
+        const fn argument(&calls: i32) -> Pair {
+            calls += 1;
+            return { left: calls, right: true };
+        }
+        const async fn main() {
+            var calls = 0;
+            let pending = work(argument(&calls), &calls);
+            println(calls);
+            let stored = relay(&&pending);
+            println(await stored, calls);
+            if true { let unused = work(Pair { left: 99, right: true }, &calls); }
+            println(calls);
+            var slot = Slot { pending: work(Pair { left: 3, right: true }, &calls) };
+            let replacement = Slot { pending: work(Pair { left: 5, right: true }, &calls) };
+            slot = &&replacement;
+            println(await (&&slot).pending, calls);
+            let owned = "owned" as String;
+            println(await finish_text(&&owned));
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let expected = "1\n1 2\n2\n5 3\nowned\n";
+        check(execute_test(program, .Static, 20000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 20000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Execution: await delivers completion failures and static instances without starting at construction" {
+    let source = r"""
+        enum Problem { Failed(i32) }
+        const async fn offset(value: i32, const amount: i32) -> i32 => value + amount;
+        const answer = await offset(2, 5);
+        private const async fn problem(&calls: i32) -> i32 {
+            calls += 1;
+            throw Problem::Failed(calls);
+        }
+        const async fn main() {
+            var calls = 0;
+            let pending = problem(&calls);
+            println(answer, calls);
+            let result = try { await pending? } catch { Problem(.Failed(value)) => value, };
+            println(result, calls);
+            println(await offset(3, 5));
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let expected = "7 0\n1 1\n8\n";
+        check(execute_test(program, .Static, 20000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 20000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+    for invalid in [
+        "async fn value() -> i32 => 1; fn main() { let result = await value(); }",
+        "async fn read(value: str) {} fn main() {}",
+        "async fn start(args: Vector<String>) {} fn main() {}",
+        "async fn write(&value: (i32, bool)) {} fn main() {}",
+        "async fn read(value: [i32; 2]) {} fn main() {}",
+        "async fn view() -> str => \"text\"; fn main() {}",
+        "struct Problem { view: str } async fn work() throw Problem {} fn main() {}",
+        "async fn work() {} async fn main() { let pending = work(); await pending; await pending; }",
+        "import std::async using Operation; fn main() { let pending: Operation<i32> = ::native::read(\"text\"); }",
+        "import std::async using Operation; fn main() { let values: [i32; 2] = [1, 2]; let pending: Operation<i32> = ::native::read(values.slice(0, 2)); }",
+    ] {
+        expect_program_rejection(invalid);
+    }
+}
+
+test "Execution: async module entries retain argument owners independently of the selected entry" {
+    try {
+        let project = prepare_sources(
+            [
+                SourceSnapshot {
+                    path: "src/main.cv",
+                    bytes: Vector<u8>::from_slice(
+                        ("import .worker using ready; const async fn main(args) { println(args.length(), ready()); }").bytes
+                    )
+                },
+                SourceSnapshot {
+                    path: "src/worker.cv",
+                    bytes: Vector<u8>::from_slice(
+                        ("const async fn main(args) {} const fn ready() -> i32 => 7;").bytes
+                    )
+                },
+            ],
+            "src/main.cv"
+        )?;
+        let analysis = analyze_project(project, limited_input(1000000, .Empty), .Tests)?;
+        check(analysis.output.is_empty());
+        check(
+            execute(analysis.program, [], limited_input(10000, .Empty))?.output.text(
+                .Standard
+            ) == "0 7\n"
+        );
+    } catch {
+        ModuleError(error) => fail(error.message),
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisFailure(_) => fail("the selected async entry must complete"),
+    }
+}
+
+test "Execution: lexical startup evaluates captures before running children in FIFO order" {
+    let source = r"""
+        import std::async using { close, wait_ready }
+        const fn mark(value: i32) -> i32 { print(value); return value; }
+        const async fn leaf(first: i32, second: i32) -> i32 {
+            print("body", first);
+            return first + second;
+        }
+        const async fn main() {
+            async let first = leaf(mark(1), mark(2));
+            async let second = leaf(mark(3), mark(4));
+            print("parent");
+            let (first_ready, stopped) = await wait_ready(second, first);
+            let (already_ready, _) = await wait_ready(second, first);
+            println(first_ready, already_ready, stopped, await first, await second);
+            await close(first);
+            await close(second);
+        }
+        """;
+    try {
+        let analysis = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        let program = (&&analysis).program;
+        let expected = "1234parentbody 1body 31 0 false 3 7\n";
+        check(execute_test(program, .Static, 20000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 20000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisFailure(_) => fail("the lexical child source must analyze"),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Execution: cancellation reaches descendants at checkpoints and scope retains borrowed storage" {
+    let source = r"""
+        import std::async using { cancel, cancel_point, close, wait_ready }
+        enum Problem { Bad }
+        async fn checked(&value: i32) {
+            print("before");
+            let point = cancel_point();
+            print("cold");
+            await point;
+            value += 10;
+        }
+        async fn nested(&value: i32) { async let child = checked(&value); await child; }
+        async fn failed() throw Problem { throw .Bad; }
+        async fn update(&value: i32) { value += 1; }
+        async fn exit(&value: i32) -> i32 {
+            async let child = update(&value);
+            cancel(child);
+            return value + 0;
+        }
+        async fn main() {
+            var value = 0;
+            async let parent = nested(&value);
+            cancel(parent);
+            let (index, stopped) = await wait_ready(parent);
+            await close(parent);
+            await close(parent);
+            println(index, stopped);
+            async let error = failed();
+            try { await error?; } catch { Problem(.Bad) => print("caught"), }
+            println(await exit(&value), value);
+        }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(20000, .Empty))?;
+        check(output.text(.Standard) == "beforecold0 true\ncaught0 1\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Execution: a runaway child consumes the session step budget" {
+    let source = r"""
+        async fn spin() { print("child"); while {} }
+        async fn main() { async let child = spin(); await child; }
+        """;
+    try {
+        interpret(source.bytes, [], limited_input(300, .Empty))?;
+        fail("the child must use the parent's finite step budget");
+    } catch {
+        CompilationFailure(failure) => {
+            check(failure.output.text(.Standard) == "child");
+            require(failure.issues.length() == 1);
+            match failure.issues[0] {
+                .Interrupted(_, .Steps) => {},
+                _ => fail("the child must report a step interruption"),
+            }
+        },
+    }
+}

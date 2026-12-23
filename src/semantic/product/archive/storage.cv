@@ -1,0 +1,66 @@
+import .model using DefinitionArchive;
+import source.file using { SourceLimit, read_source_bytes }
+import std::ascii using is_digit;
+import std::collections using { ByteDigest, Lookup }
+import std::fs using { FileError, canonical, join, read_bytes, status }
+
+const fn content_name(value: str) -> bool {
+    if value.byte_length() != 32 => return false;
+    for byte in value.bytes {
+        if !is_digit(byte) && !(byte >= 0x61 && byte <= 0x66) => return false;
+    }
+    return true;
+}
+
+private const fn read_pack(
+    directory: str,
+    identity: str,
+    limit: usize
+) -> Lookup<Vector<u8>> throw FileError + SourceLimit {
+    if !content_name(identity) => return .Missing;
+    let path = join(directory, f"products/{identity}.bin");
+    if status(path)? != .File || canonical(path)? != path => return .Missing;
+    let bytes = if limit == ~0usize { read_bytes(path)? } else { read_source_bytes(path, limit)? };
+    var digest = ByteDigest::new();
+    digest.update(bytes);
+    let (first, second) = digest.value();
+    if f"{first:016x}{second:016x}" != identity => return .Missing;
+    return .Found(&&bytes);
+}
+
+// A publication selects owners across complete immutable packs. Admit all
+// selected packs under one byte budget or leave the reader on fresh analysis.
+struct ArchiveSource {
+    directory: String,
+    definitions: DefinitionArchive,
+}
+
+const fn read_archive(&&publication: ArchiveSource, limit: usize) -> DefinitionArchive {
+    var definitions = publication.definitions;
+    try {
+        match read_pack(publication.directory, definitions.identity, limit)? {
+            .Found(bytes) => { definitions.bytes = bytes; },
+            .Missing => return {},
+        }
+        var remaining = limit - definitions.bytes.length();
+        for index in 0..definitions.retained.length() {
+            let identity = definitions.retained[index].identity;
+            match read_pack(publication.directory, identity, remaining)? {
+                .Found(bytes) => {
+                    remaining -= bytes.length();
+                    definitions.retained[index].bytes = bytes;
+                },
+                .Missing => return {},
+            }
+        }
+        return definitions;
+    } catch {
+        FileError(_) | SourceLimit(_) => return {},
+    }
+}
+
+const test "Products: archive names remain content identities inside their store" {
+    check(content_name("0123456789abcdef0123456789abcdef"));
+    check(!content_name("../products/0123456789abcdef.bin"));
+    check(!content_name("0123456789abcdef0123456789abcdeg"));
+}

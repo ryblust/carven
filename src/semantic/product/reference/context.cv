@@ -1,0 +1,300 @@
+import .identity using { Identities, SyntaxSiteKind, definition_key }
+import frontend.parsing.tree using { ExprID, Expression, SyntaxTypeID, TypeSyntax }
+import project.model using { ParsedModule }
+import semantic.product.codec.binary using { ProductError, Reader, Writer }
+import semantic.product.codec.frames using ReferenceReader;
+import semantic.program.model using { Declaration }
+import source.text using { Span, byte_span, source_byte_limit }
+import std::collections using { ByteDigest, HashMap, Lookup }
+
+// Structural slots belong to a shared archive graph. Static roots and execution
+// recipes use each consumer's local domain; no slot is a current program ID.
+enum ReferenceDomain {
+    Declaration,
+    Callable,
+    Type,
+    Bound,
+    Failure,
+    Root,
+    Function,
+}
+
+const fn domain_index(domain: ReferenceDomain) -> usize =>
+    match domain {
+        .Declaration => 0,
+        .Callable => 1,
+        .Type => 2,
+        .Bound => 3,
+        .Failure => 4,
+        .Root => 5,
+        .Function => 6,
+    };
+
+class ReferenceTable {
+    slots: [Vector<usize>; 7],
+    indices: [HashMap<usize, usize>; 7],
+
+    const fn new() -> ReferenceTable => {
+        slots: [[], [], [], [], [], [], []],
+        indices: [
+            HashMap<usize, usize>::new(),
+            HashMap<usize, usize>::new(),
+            HashMap<usize, usize>::new(),
+            HashMap<usize, usize>::new(),
+            HashMap<usize, usize>::new(),
+            HashMap<usize, usize>::new(),
+            HashMap<usize, usize>::new(),
+        ],
+    };
+
+    const fn slot(&self, domain: ReferenceDomain, value: usize) -> usize {
+        let group = domain_index(domain);
+        let found = self.indices[group].find(value);
+        if found != nullptr => return *found;
+        let slot = self.slots[group].length();
+        self.slots[group].push(value);
+        let key = value;
+        let stored = slot;
+        self.indices[group].insert(&&key, &&stored);
+        return slot;
+    }
+
+    const fn length(self, group: usize) -> usize => self.slots[group].length();
+    const fn value(self, group: usize, slot: usize) -> usize => self.slots[group][slot];
+    const fn values(self, group: usize) -> [usize] => self.slots[group];
+
+    const fn truncate(&self, group: usize, count: usize) {
+        assert(count <= self.slots[group].length(), "reference rollback retains a prefix");
+        if count == self.slots[group].length() => return;
+        self.slots[group].truncate(count);
+        self.indices[group] = HashMap<usize, usize>::with_capacity(count);
+        for index in 0..count {
+            let value = self.slots[group][index];
+            let slot = index;
+            self.indices[group].insert(&&value, &&slot);
+        }
+    }
+}
+
+struct ReferenceView {
+    slots: [[usize]; 7],
+}
+
+const fn bound_reference(
+    table: ReferenceView,
+    domain: ReferenceDomain,
+    slot: usize
+) -> usize throw ProductError {
+    let group = domain_index(domain);
+    if slot >= table.slots[group].length() || table.slots[group][slot] == ~0usize =>
+        throw ProductError { message: "checked definition reference is outside its domain", };
+    return table.slots[group][slot];
+}
+
+struct ReferenceUse {
+    domain: ReferenceDomain,
+    slot: usize,
+}
+
+struct Encoder {
+    output: Writer,
+    uses: Vector<ReferenceUse>,
+    references: ReferenceTable,
+    modules: [ParsedModule],
+    declarations: [Declaration],
+    source: usize,
+    origin: Span,
+    omit_spans: bool,
+}
+
+struct Decoder {
+    input: Reader,
+    uses: ReferenceReader,
+    references: ReferenceView,
+    modules: [ParsedModule],
+    module_indices: ptr<HashMap<String, usize>>,
+    identities: ptr<&Identities>,
+    declarations: [Declaration],
+    source: usize,
+    previous_origin: Span,
+    origin: Span,
+}
+
+const fn resolve_module(decoder: Decoder, name: String) -> usize throw ProductError {
+    let indices = decoder.module_indices;
+    if indices != nullptr {
+        let index = indices->find(name);
+        if index != nullptr => return *index;
+    }
+    throw ProductError { message: "checked definition refers to an unavailable module" };
+}
+
+const fn write_reference(&encoder: Encoder, domain: ReferenceDomain, value: usize) {
+    let slot = encoder.references.slot(domain, value);
+    encoder.uses.push({
+        domain: domain,
+        slot: slot
+    });
+    encoder.output.byte(0);
+}
+
+// Reference occurrences are in operand order. The payload itself can be
+// compared across packs without interpreting it or relocating arena IDs.
+const fn read_reference(&decoder: Decoder, domain: ReferenceDomain) -> usize throw ProductError {
+    if decoder.input.byte()? != 0 => throw ProductError { message: "invalid reference operand" };
+    let use = decoder.uses.read()?;
+    if use.domain != domain => throw ProductError { message: "invalid checked reference domain" };
+    return bound_reference(decoder.references, domain, use.slot)?;
+}
+
+const fn finish_decoding(decoder: Decoder) throw ProductError {
+    decoder.input.finish()?;
+    if decoder.uses.has_next() =>
+        throw ProductError { message: "trailing checked reference operands" };
+}
+
+const fn write_span(&encoder: Encoder, span: Span) {
+    if encoder.omit_spans => return;
+    encoder.output.count(span.start as usize);
+    encoder.output.count(span.end as usize);
+}
+
+const fn read_span(&decoder: Decoder) -> Span throw ProductError {
+    let start = decoder.input.count()?;
+    let end = decoder.input.count()?;
+    if start == 0 && end == 0 => return {};
+    if start > end
+        || start < decoder.previous_origin.start as usize
+        || end > decoder.previous_origin.end as usize =>
+        throw ProductError { message: "checked definition origin is outside its owner", };
+    let relative_start = start - decoder.previous_origin.start as usize;
+    let relative_end = end - decoder.previous_origin.start as usize;
+    let origin = decoder.origin.start as usize;
+    if relative_end > source_byte_limit - origin =>
+        throw ProductError { message: "relocated source span is outside its byte range", };
+    return byte_span(origin + relative_start, origin + relative_end);
+}
+
+private const fn write_source_site(&encoder: Encoder, span: Span, ordinal: usize) {
+    var owner = encoder.declarations.length();
+    var width = ~0usize;
+    var base = 0usize;
+    for index in 0..encoder.declarations.length() {
+        match encoder.declarations[index].origin {
+            .Source(origin) if origin.source == encoder.source
+                && origin.span.start <= span.start
+                && origin.span.end >= span.end => {
+                if origin.span.end as usize - (origin.span.start as usize) <= width {
+                    owner = index;
+                    base = origin.span.start as usize;
+                    width = origin.span.end as usize - origin.span.start as usize;
+                }
+            },
+            _ => {},
+        }
+    }
+    // A module-owned site carries the entire source digest as its qualification.
+    // Ordinary function, constant and nominal sites use their smaller owner.
+    encoder.output.boolean(owner != encoder.declarations.length());
+    if owner != encoder.declarations.length() {
+        encoder.output.text(definition_key(encoder.declarations, { index: owner }));
+    } else {
+        encoder.output.text(encoder.modules[encoder.source].name);
+        var digest = ByteDigest::new();
+        digest.update(encoder.modules[encoder.source].source.bytes);
+        let hash = digest.value();
+        encoder.output.integer(hash.0);
+        encoder.output.integer(hash.1);
+    }
+    encoder.output.count(span.start as usize - base);
+    encoder.output.count(span.end as usize - base);
+    encoder.output.count(ordinal);
+}
+
+private const fn read_source_site(&decoder: Decoder) -> (usize, Span, usize) throw ProductError {
+    let declared = decoder.input.boolean()?;
+    let key = decoder.input.text()?;
+    var source = decoder.modules.length();
+    var base = 0usize;
+    var limit = 0usize;
+    if declared {
+        let identities = decoder.identities;
+        if identities == nullptr =>
+            throw ProductError { message: "missing product identity domain" };
+        match identities->declaration(key) {
+            .Found(id) => match decoder.declarations[id.index].origin {
+                .Source(origin) => {
+                    source = origin.source;
+                    base = origin.span.start as usize;
+                    limit = origin.span.end as usize - origin.span.start as usize;
+                },
+                _ => {},
+            },
+            .Missing => {},
+        }
+    } else {
+        let first = decoder.input.integer()?;
+        let second = decoder.input.integer()?;
+        source = resolve_module(decoder, key)?;
+        let bytes: [u8] = decoder.modules[source].source.bytes;
+        var digest = ByteDigest::new();
+        digest.update(bytes);
+        if digest.value() != (first, second) =>
+            throw ProductError { message: "a module-owned product syntax input changed", };
+        limit = bytes.length();
+    }
+    let start = decoder.input.count()?;
+    let end = decoder.input.count()?;
+    let ordinal = decoder.input.count()?;
+    if source == decoder.modules.length() || start > end || end > limit {
+        throw ProductError { message: "checked definition source owner is unavailable" };
+    }
+    return (source, byte_span(base + start, base + end), ordinal);
+}
+
+const fn write_expression_origin(&encoder: Encoder, value: ExprID) {
+    let expressions: [Expression] = encoder.modules[encoder.source].syntax.expressions;
+    let span = expressions[value.index].span;
+    var ordinal = 0usize;
+    for index in 0..value.index {
+        if expressions[index].span.start == span.start && expressions[index].span.end == span.end =>
+            ordinal += 1;
+    }
+    write_source_site(&encoder, span, ordinal);
+}
+
+const fn read_expression_origin(&decoder: Decoder) -> ExprID throw ProductError => {
+    index: read_syntax_site(&decoder, .Expression)?
+};
+
+const fn write_type_origin(&encoder: Encoder, value: SyntaxTypeID) {
+    let types: [TypeSyntax] = encoder.modules[encoder.source].syntax.types;
+    let span = types[value.index].span;
+    var ordinal = 0usize;
+    for index in 0..value.index {
+        if types[index].span.start == span.start && types[index].span.end == span.end =>
+            ordinal += 1;
+    }
+    write_source_site(&encoder, span, ordinal);
+}
+
+const fn read_type_origin(&decoder: Decoder) -> SyntaxTypeID throw ProductError => {
+    index: read_syntax_site(&decoder, .Type)?
+};
+
+private const fn read_syntax_site(
+    &decoder: Decoder,
+    kind: SyntaxSiteKind
+) -> usize throw ProductError {
+    let (source, origin, ordinal) = read_source_site(&decoder)?;
+    if source != decoder.source =>
+        throw ProductError { message: "checked definition syntax changed its source module", };
+    let identities = decoder.identities;
+    if identities == nullptr => throw ProductError { message: "missing product identity domain" };
+    return match identities->syntax_site(decoder.modules, source, kind, origin, ordinal) {
+        .Found(index) => index,
+        .Missing => { throw ProductError {
+                message: "checked definition syntax has no current source origin",
+            }; },
+    };
+}

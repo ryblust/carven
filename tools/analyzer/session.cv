@@ -1,0 +1,410 @@
+import .command using load_plan;
+import .contracts using workspace_contracts;
+import .index using { Binding, Catalog, Coverage, coverage, refresh_catalog }
+import .inspect using { Result, bind_position, prepare_positions }
+import .library using standard_library;
+import .observation using { Analyzer, ReviewScope }
+import compilation.reuse using digest;
+import source.file using { SourceLimit, read_source_bytes }
+import source.text using SourceSnapshot;
+import tools.workspace.files using { SourceScope, include_plan }
+import tools.workspace.project using { document_sdk, project_root }
+import std::build.command using ProfileSelection;
+import std::collections using { HashMap, HashSet }
+import std::compiler.installation using { ToolchainLayoutError, root }
+import std::fs using { FileError, canonical, join }
+import std::json using { JSONValue, JSONValueError, encode }
+import std::process using { ProcessError, executable }
+import std::simd.bytes using equal_bytes;
+
+const session_version = 15u64;
+private const byte_limit = 64usize * 1024 * 1024;
+
+private const fn status(state: str) -> JSONValue throw JSONValueError {
+    var response = JSONValue::object();
+    response.set("state", JSONValue::string(state))?;
+    return response;
+}
+
+// The session owns a directory snapshot. Position queries share the CLI's
+// binding path, including its check against the bytes actually analyzed.
+class ProjectSession {
+    directory: String,
+    sdk: String,
+    catalog: Catalog,
+    owners: Coverage,
+    revision: String,
+    partial: bool,
+    captured: usize,
+    overlays: Vector<SourceSnapshot>,
+
+    const fn new() -> ProjectSession => {
+        owners: {
+            paths: HashMap<String, usize>::new(),
+            ...
+        },
+        ...
+    };
+
+    const fn capture(
+        &self,
+        directory: String,
+        sdk: String,
+        plan: JSONValue,
+        request: JSONValue
+    ) -> JSONValue throw JSONValueError {
+        let script = join(directory, "build.cv");
+        var scope = SourceScope {
+            roots: [directory],
+            excluded: [script],
+            ...
+        };
+        if plan.has("project")? => include_plan(&scope, directory, plan.get("project")?)?;
+        self.revision.clear();
+        self.overlays.clear();
+        let edits = if request.has("overlays")? { request.get(
+                "overlays"
+            )? } else { JSONValue::array() };
+        let work = request.get_u64("work")? as usize;
+        let documents = edits.elements()?;
+        if documents.length() > work => return status("limited")?;
+        refresh_catalog(&self.catalog, scope, edits, byte_limit, false)?;
+        var binding = Binding::new("", "", false, sdk);
+        self.owners = coverage(&self.catalog, directory, plan, &binding)?;
+        self.captured = self.catalog.files.length();
+        // Resolve only paths that belong to the scan. Store the exact bytes
+        // used to build its summaries, including for later position queries.
+        var seen = HashSet<usize>::new();
+        for document in documents {
+            let path = document.get_string("path")?;
+            // Explicit target sources can include the project script itself.
+            // A source overlay must not replace the input that selected this plan.
+            if path == script => return status("stale")?;
+            let found = self.project_file(path);
+            if found == nullptr => return status("stale")?;
+            let index = *found;
+            if !seen.insert(&&index) => return status("duplicate")?;
+            self.overlays.push({ path, self.catalog.files[*found].bytes });
+        }
+        if !plan.has("project")? => self.catalog.incomplete.push("project plan unavailable");
+        self.catalog.incomplete.append(self.owners.missing);
+        var result = JSONValue::object();
+        workspace_contracts(
+            &result,
+            self.catalog,
+            self.owners.membership,
+            sdk,
+            work - documents.length()
+        )?;
+        self.directory = directory;
+        self.sdk = sdk;
+        self.partial = result.get_str("state")? != "complete";
+        if result.has("modules")? {
+            let sequence = request.get_u64("id")?;
+            var identity = f"{sequence}\n{sdk}\n";
+            identity.append(plan.to_json()?);
+            for row in result.elements_at("modules")? {
+                let path = row.get_str("path")?;
+                identity.append_format(f"{path.byte_length()}:{path}");
+                identity.append(row.get_str("digest")?);
+            }
+            self.revision = digest(identity.bytes);
+        }
+        if plan.has("project")? {
+            let project = plan.get("project")?;
+            if project.has("profile")? {
+                let release = match project.get_str("profile")? {
+                    "Debug" => false,
+                    "Release" => true,
+                    _ => throw .MissingKey,
+                };
+                result.set("release", JSONValue::boolean(release))?;
+            }
+        }
+        result.set("root", JSONValue::string(directory))?;
+        return result;
+    }
+
+    // A position lookup can append SDK sources to deliver the definition.
+    // Those rows are never inputs of this revision, even later in the same batch.
+    private const fn project_file(self, path: String) -> ptr<usize> {
+        let id = self.owners.paths.find(path);
+        return if id != nullptr && *id < self.captured { id } else { nullptr };
+    }
+
+    private const fn current_document(self, path: str, index: usize) -> bool {
+        for input in self.overlays {
+            if input.path == path => return true;
+        }
+        return try {
+            equal_bytes(read_source_bytes(path, byte_limit)?, self.catalog.files[index].bytes)
+        } catch {
+            FileError(_) | SourceLimit(_) => false,
+        };
+    }
+
+    private const fn query(
+        &self,
+        &analyzer: Analyzer,
+        request: JSONValue,
+        work: usize
+    ) -> JSONValue throw JSONValueError {
+        if self.revision.is_empty() || request.get_str("revision")? != self.revision {
+            return status("stale")?;
+        }
+        if request.has("documents")? {
+            let documents = request.elements_at("documents")?;
+            if documents.length() > work {
+                return status("limited")?;
+            }
+            let entries = request.elements_at("entries")?;
+            if entries.is_empty() {
+                return status("invalid")?;
+            }
+            if entries.length() > work - documents.length() {
+                return status("limited")?;
+            }
+            var roots = HashSet<usize>::new();
+            for item in entries {
+                let entry = self.project_file(item.as_string()?);
+                if entry == nullptr => return status("stale")?;
+                let index = *entry;
+                if !roots.insert(&&index) {
+                    return status("duplicate")?;
+                }
+            }
+            var scope = ReviewScope {
+                self.directory,
+                self.captured,
+                HashMap<usize, bool>::new(),
+                [],
+                request.has("trace")? && request.get_bool("trace")?,
+                [],
+                {}
+            };
+            if request.has("field")? {
+                let field = request.get("field")?;
+                scope.field.path = field.get_string("path")?;
+                scope.field.offset = field.get_u64("offset")? as usize;
+                let file = self.project_file(scope.field.path);
+                if file == nullptr => return status("stale")?;
+            }
+            var overlays: Vector<SourceSnapshot> = [];
+            for document in documents {
+                let name = document.get_string("path")?;
+                let index = self.project_file(name);
+                if index == nullptr
+                    || name == join(self.directory, "build.cv")
+                    || !self.current_document(name, *index) =>
+                    return status("stale")?;
+                let file = *index;
+                if !scope.edits.insert(&&file, false) {
+                    return status("duplicate")?;
+                }
+                let text = document.get_str("text")?;
+                overlays.push({ name, Vector<u8>::from_slice(text.bytes) });
+            }
+            // Request-local replacements shadow the scan without modifying it.
+            if !documents.is_empty() {
+                for input in self.overlays {
+                    let prior = self.project_file(input.path);
+                    if prior == nullptr => return status("stale")?;
+                    if !scope.edits.contains(*prior) => overlays.push(input);
+                }
+            }
+            let sources: [SourceSnapshot] = if documents.is_empty() { self.overlays } else { overlays };
+            var issues = JSONValue::array();
+            var unavailable = JSONValue::array();
+            var reached = JSONValue::array();
+            var complete = true;
+            let share = (work - documents.length()) / entries.length();
+            for item in entries {
+                let path = item.as_string()?;
+                let outcome = analyzer.review(
+                    {
+                        files: {
+                            root: self.directory,
+                            sdk: document_sdk(self.directory, self.sdk, path),
+                            overlays: sources,
+                        },
+                        path: path,
+                        limit: byte_limit,
+                        work: share,
+                        ...
+                    },
+                    self.catalog,
+                    self.owners,
+                    &scope,
+                    &issues,
+                    &unavailable
+                )?;
+                match outcome {
+                    .Complete => {},
+                    .Partial => { complete = false; },
+                    .Stale | .Limited => {
+                        let reason: str = if outcome == .Stale { "stale" } else { "limited" };
+                        return status(reason)?;
+                    },
+                }
+                let row = encode(scope.reached)?;
+                reached.push(&&row)?;
+                scope.reached.clear();
+            }
+            for edit in scope.edits.entries() {
+                if !edit.value => complete = false;
+            }
+            var response = status(if complete { "complete" } else { "partial" })?;
+            if scope.trace => response.set("functions", encode(scope.functions)?)?;
+            if !scope.field.path.is_empty() {
+                response.set("field_native", JSONValue::boolean(scope.field.native))?;
+                response.set("field_reads", encode(scope.field.reads)?)?;
+                response.set(
+                    "field_complete",
+                    JSONValue::boolean(complete && scope.field.found && !scope.field.uncertain)
+                )?;
+            }
+            response.set("reached", &&reached)?;
+            response.set("issues", &&issues)?;
+            response.set("unavailable", &&unavailable)?;
+            return response;
+        }
+        let queries = request.elements_at("positions")?;
+        if queries.length() > work {
+            return status("limited")?;
+        }
+        var items = JSONValue::array();
+        var first = 0usize;
+        while first < queries.length() {
+            let path = queries[first].get_string("path")?;
+            let index = self.project_file(path);
+            if index == nullptr => return status("stale")?;
+            let file = *index;
+            let refs = queries[first].get_bool("references")?;
+            let share = work / queries.length();
+            var base = Result {
+                root: self.directory,
+                sdk: self.sdk,
+                state: "complete",
+                ...
+            };
+            var binding = Binding::new(path, "", refs, self.sdk);
+            var prepared = prepare_positions(
+                &binding,
+                &base,
+                self.catalog,
+                self.owners,
+                file,
+                refs,
+                share,
+                self.overlays
+            )?;
+            if base.error == "stale_source" => return status("stale")?;
+            // Consume a contiguous group, releasing it before the next entry.
+            while first < queries.length()
+                && queries[first].get_str("path")? == path
+                && queries[first].get_bool("references")? == refs
+            {
+                let at = queries[first].get_u64("offset")? as usize;
+                var result = base;
+                if at >= self.catalog.files[file].bytes.length() {
+                    result.error = "invalid_position";
+                    result.state = "partial";
+                } else if result.error.is_empty() {
+                    bind_position(
+                        &result,
+                        &self.catalog,
+                        &self.owners,
+                        &prepared,
+                        file,
+                        at,
+                        refs,
+                        share,
+                        nullptr
+                    );
+                }
+                if self.partial => result.source_complete = false;
+                if result.state == "complete"
+                    && (!result.error.is_empty() || !result.issues.is_empty() || self.partial) =>
+                    result.state = "partial";
+                items.push(encode(result)?)?;
+                first += 1;
+            }
+        }
+        var response = status("complete")?;
+        response.set("items", &&items)?;
+        return response;
+    }
+
+    private const fn envelope(self, &result: JSONValue, request: JSONValue) throw JSONValueError {
+        result.set("version", JSONValue::unsigned_integer(session_version))?;
+        result.set("id", request.get("id")?)?;
+        result.set("revision", JSONValue::string(self.revision))?;
+    }
+
+    private const fn error(self, state: str, request: JSONValue) -> String throw JSONValueError {
+        var result = status(state)?;
+        self.envelope(&result, request)?;
+        return result.to_json()?;
+    }
+
+    private const fn reply(
+        self,
+        &&value: JSONValue,
+        request: JSONValue
+    ) -> String throw JSONValueError {
+        var result = &&value;
+        self.envelope(&result, request)?;
+        let body = result.to_json()?;
+        if body.byte_length() > byte_limit => return self.error("limited", request)?;
+        return body;
+    }
+
+    const fn answer(
+        &self,
+        &analyzer: Analyzer,
+        request: JSONValue,
+        opening: Opening
+    ) -> String throw JSONValueError {
+        if request.get_u64("version")? != session_version => return self.error("version", request)?;
+        let result = match opening {
+            .Ready(directory, sdk, plan) => self.capture(directory, sdk, plan, request)?,
+            .Standard(sdk) => standard_library(sdk, byte_limit, request.get_u64("work")? as usize)?,
+            .Existing => self.query(&analyzer, request, request.get_u64("work")? as usize)?,
+            .Unavailable => {
+                self.revision.clear();
+                var issue = JSONValue::object();
+                issue.set("state", JSONValue::string("unavailable"))?;
+                issue
+            },
+        };
+        return self.reply(&&result, request)?;
+    }
+}
+
+enum Opening {
+    Ready(String, String, JSONValue),
+    Standard(String),
+    Existing,
+    Unavailable,
+}
+
+const fn profile_selection(request: JSONValue) -> ProfileSelection throw JSONValueError {
+    if !request.has("release")? => return .Project;
+    if request.get_bool("release")? => return .Override(.Release);
+    return .Override(.Debug);
+}
+
+async fn open_project(standard: bool, selection: ProfileSelection) -> Opening {
+    try {
+        let program = canonical(executable()?)?;
+        let sdk = root(program)?;
+        if standard => return .Standard(&&sdk);
+        let directory = project_root(canonical(".")?)?;
+        let input = directory;
+        let plan = await load_plan(&&input, &&program, selection)?;
+        return .Ready(directory, sdk, &&plan);
+    } catch {
+        FileError(_) | ProcessError(_) | ToolchainLayoutError(_) | JSONValueError(_) =>
+            return .Unavailable,
+    }
+}

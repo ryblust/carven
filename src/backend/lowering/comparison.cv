@@ -1,0 +1,83 @@
+import semantic.program.model using { CheckedExpression, CheckedProgramView, ValueID }
+import semantic.type.canonical using TypeID;
+import std::collections using Lookup;
+
+enum Equality {
+    Values,
+    Tag(ValueID, usize),
+}
+
+// Read comparison of pure source data has no observable native copy or cleanup.
+// The language's full equality capability was proved before target construction.
+private const fn tag_comparable(
+    program: CheckedProgramView,
+    native_values: [bool],
+    type: TypeID
+) -> bool {
+    if native_values[type.index] => return false;
+    return match program.types[type.index].kind {
+        .Enum(index) => match program.enums[index].profile {
+            .Payload => true,
+            .Numeric(_) => false,
+        },
+        _ => false,
+    };
+}
+
+private const fn empty_case(
+    program: CheckedProgramView,
+    native_values: [bool],
+    expression: CheckedExpression<TypeID, Vector<TypeID>>
+) -> Lookup<usize> {
+    if !tag_comparable(program, native_values, expression.value_type) => return .Missing;
+    return match expression.kind {
+        .EnumCase(index, arguments) if arguments.is_empty() => {
+            let enumeration = match program.types[expression.value_type.index].kind {
+                .Enum(index) => index,
+                _ => {
+                    assert(false, "tag comparison has a payload enum type");
+                },
+            };
+            if program.enums[enumeration].cases[index].payload.is_empty() {
+                .Found(index)
+            } else { .Missing }
+        },
+        _ => .Missing,
+    };
+}
+
+const fn equality(
+    program: CheckedProgramView,
+    native_values: [bool],
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    left: ValueID,
+    right: ValueID
+) -> Equality {
+    if expressions[left.index].value_type.index != expressions[right.index].value_type.index {
+        return .Values;
+    }
+    match empty_case(program, native_values, expressions[right.index]) {
+        .Found(index) => return .Tag(left, index),
+        .Missing => {},
+    }
+    return match empty_case(program, native_values, expressions[left.index]) {
+        .Found(index) => .Tag(right, index),
+        .Missing => .Values,
+    };
+}
+
+const fn tag_comparison_enums(program: CheckedProgramView, native_values: [bool]) -> Vector<bool> {
+    var selected: Vector<bool> = [];
+    for _ in program.enums {
+        selected.push(false);
+    }
+    for index in 0..program.types.length() {
+        match program.types[index].kind {
+            .Enum(enumeration) => {
+                selected[enumeration] = tag_comparable(program, native_values, { index: index });
+            },
+            _ => {},
+        }
+    }
+    return selected;
+}

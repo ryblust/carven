@@ -1,0 +1,182 @@
+import .plan using { TargetDeferredType, TargetNameRef, TargetTypeRef }
+import source.text using { SourceInfo, Span }
+
+struct TargetExprID {
+    index: usize,
+}
+
+struct TargetStmtID {
+    index: usize,
+}
+
+struct TargetSequenceID {
+    index: usize,
+}
+
+struct TargetLocalID {
+    index: usize,
+}
+
+struct TargetLabelID {
+    index: usize,
+}
+
+struct TargetScopeID {
+    index: usize,
+}
+
+enum TargetOptionalExpr {
+    Absent,
+    Present(TargetExprID),
+}
+
+enum TargetOptionalStmt {
+    Absent,
+    Present(TargetStmtID),
+}
+
+enum FactoryUse {
+    Success,
+    Capture,
+    Empty,
+}
+
+struct TargetFactory {
+    use: FactoryUse,
+    result: TargetTypeRef,
+    value: TargetExprID,
+}
+
+enum TargetBinaryOperator {
+    And,
+    Or,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    BitAnd,
+    BitOr,
+    BitXor,
+}
+
+// These are selected C++ storage forms, not source delivery categories.
+enum TargetLocalType {
+    Auto,
+    ConstAuto,
+    Reference,
+    ConstReference,
+    Pointer,
+    ConstPointer,
+    Planned(TargetTypeRef),
+    Deferred(TargetDeferredType),
+    Receiver(TargetTypeRef),
+}
+
+struct TargetScope {
+    parent: TargetScopeID,
+}
+
+struct TargetLocal {
+    name: String,
+    scope: TargetScopeID,
+    storage: TargetLocalType,
+    maybe_unused: bool,
+}
+
+struct TargetLabel {
+    name: String,
+    scope: TargetScopeID,
+}
+
+enum TargetExprKind {
+    Boolean(bool),
+    Integer(u64),
+    Floating(bool, u64),
+    TextView(String),
+    SourceSite(Span),
+    Null,
+    Local(TargetLocalID),
+    Name(TargetNameRef),
+    Construct(TargetTypeRef, Vector<TargetExprID>),
+    Cast(TargetTypeRef, TargetExprID),
+    FloatToInteger(TargetTypeRef, TargetExprID, Span),
+    Call(TargetExprID, Vector<TargetExprID>),
+    StaticCall(TargetTypeRef, String, Vector<TargetExprID>),
+    Factory(TargetFactory),
+    Method(TargetExprID, String, Vector<TargetExprID>),
+    Field(TargetExprID, TargetTypeRef, usize),
+    Move(TargetExprID),
+    Copy(TargetTypeRef, TargetExprID),
+    Dereference(TargetExprID),
+    AddressOf(TargetExprID),
+    Not(TargetExprID),
+    BitNot(TargetExprID),
+    Equal(TargetExprID, TargetExprID),
+    Binary(TargetBinaryOperator, TargetExprID, TargetExprID),
+    FailureIf(TargetExprID, TargetTypeRef, bool),
+    SuccessValue(TargetExprID),
+    OutcomeFailure(TargetTypeRef, TargetExprID),
+}
+
+struct TargetExpr {
+    kind: TargetExprKind,
+    scope: TargetScopeID,
+}
+
+enum TargetTrap {
+    MissingFailure,
+    Catch,
+    Match,
+}
+
+enum TargetStmtKind {
+    Sequence(TargetSequenceID),
+    Block(TargetSequenceID),
+    Declare(TargetLocalID, TargetOptionalExpr),
+    Initialize(TargetLocalID, TargetExprID),
+    DiscardResult(TargetExprID),
+    Assign(TargetExprID, TargetExprID),
+    Emplace(TargetLocalID, TargetExprID),
+    If(TargetExprID, TargetStmtID, TargetOptionalStmt),
+    IfPointer(TargetLocalID, TargetExprID, TargetSequenceID),
+    Loop(TargetSequenceID),
+    For(TargetLocalID, TargetExprID, TargetSequenceID, bool),
+    Break,
+    Continue,
+    Trap(TargetTrap, Span),
+    Return(TargetOptionalExpr),
+    ReturnLocal(TargetLocalID),
+    Goto(TargetLabelID),
+    Label(TargetLabelID),
+}
+
+struct TargetStmt {
+    kind: TargetStmtKind,
+    scope: TargetScopeID,
+}
+
+struct TargetSequence {
+    statements: Vector<TargetStmtID>,
+    scope: TargetScopeID,
+}
+
+struct TargetParameter {
+    local: TargetLocalID,
+    unnamed: bool,
+}
+
+// Only the completed owner's view exposes these tables to serialization.
+struct TargetFunctionView {
+    source: [SourceInfo],
+    namespace: TargetNameRef,
+    name: TargetNameRef,
+    result: TargetTypeRef,
+    parameters: [TargetParameter],
+    expressions: [TargetExpr],
+    statements: [TargetStmt],
+    sequences: [TargetSequence],
+    locals: [TargetLocal],
+    labels: [TargetLabel],
+    scopes: [TargetScope],
+    entry: TargetSequenceID,
+}

@@ -1,0 +1,538 @@
+import compilation.analysis using { analyze_project, source_project }
+import compilation.report using CompilationFailure;
+import evaluation.native.model using limited_input;
+import semantic.program.model using AnalysisError;
+import tests.support.analysis using {
+    expect_program_rejection,
+    expect_rejection_on,
+    source_diagnostic
+}
+import tests.support.execution using { execute_test, interpret }
+
+test "Collections: inferred tuples and nested arrays preserve element types" {
+    let source = r"""
+        const fn selected(values: [[(i32, bool); 1]; 2]) -> (i32, bool) => (values[1][0].0, values[0][0].1);
+        const fn main() {
+            let values = [[(1, true)], [(2, false)]];
+            let pair = selected(values);
+            var words = String {};
+            for word in ["a", "bc"] { words.append(word); }
+            println(pair.0, pair.1, words);
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        check(execute_test(program, .Static, 10000)?.output.text(.Standard) == "2 true abc\n");
+        check(execute_test(program, .Interpreted, 10000)?.output.text(.Standard) == "2 true abc\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Collections: fixed arrays check shape, coverage and backing through ordinary semantic facts" {
+    let slices = r"""
+        struct Keyword { text: str, code: i32 }
+        const keywords: [Keyword] = [{ text: "let", code: 1 }, { text: "fn", code: 2 }];
+        const nested: [[str]] = [["left"], ["right", "last"]];
+        const repeated: [str] = ["again"; 2];
+        const fn mark(&calls: i32, text: str) -> str { calls += 1; return text; }
+        const fn observe(values: [str]) -> usize {
+            var size = 0usize;
+            for text in values { size += text.byte_length(); }
+            return size;
+        }
+        const fn empty_values() -> [str] => [];
+        const fn empty_array(&calls: i32) -> [str; 0] { calls += 1; return []; }
+        const fn main() {
+            let empty: [str] = [];
+            println(keywords[0].text, keywords[1].code, nested[1][1], repeated[1],
+                empty.is_empty(), empty_values().length());
+            var calls = 0;
+            println(observe([mark(&calls, "a"), mark(&calls, "bc")]), calls);
+            println(observe([mark(&calls, "x"); 2]), calls);
+            println(observe([mark(&calls, "unused"); 0]), calls);
+            let observed: [str] = empty_array(&calls);
+            println(observed.length(), calls);
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(slices.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let expected = "let 2 last again true 0\n3 2\n2 4\n0 4\n0 5\n";
+        check(execute_test(program, .Static, 10000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 10000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+    for source in [
+        "fn main() { let values: [i32; 2] = [1]; }",
+        "fn main() { let values: [i32; 2] = [1, true]; }",
+        "fn main() { let values: [i32; -1] = []; }",
+        "fn extent() -> usize => 2; fn main() { let values: [i32; extent()] = [1, 2]; }",
+        "fn main() { let values: [i32; 2] = [1, 2]; match values { [one] => {}, } }",
+        "fn main() { let values: [bool; 2] = [true, false]; match values { [true, _] => {}, } }",
+        "fn main() { let values: Vector<i32> = [1, 2]; match values { [_, _] => {}, } }",
+        "fn main() { let values: [i32; 2] = [1, 2]; values[0] = 3; }",
+        "fn escaped() -> [i32] { let values: [i32; 2] = [1, 2]; return values; } fn main() {}",
+        "fn values() -> [i32; 2] => [1, 2]; fn escaped() -> [i32] => values(); fn main() {}",
+        "fn main() { let local: [str] = [\"local\", \"slice\"]; println(local[0]); }",
+        "fn escaped() -> [i32] { let values: [i32; 1] = [1]; return values.slice(0, 0); } fn main() {}",
+        "struct Keyword { text: str } fn main() { let values: Vector<Keyword> = [{ text: \"let\" }]; }",
+        "fn main() { var values: [String; 1] = [\"before\"]; match values { [text] => { values[0] = \"after\"; println(text); }, } }",
+        "struct Loop { items: [Loop; 1] } fn main() {}",
+        "private struct Hidden { value: i32 } struct Public { items: [Hidden; 2] } fn main() {}",
+    ] {
+        expect_program_rejection(source);
+    }
+}
+
+test "Collections: array type dependencies preserve module and local constant execution" {
+    let source = r"""
+        struct SizeProblem {}
+        private const fn module_size(fail: bool) -> usize {
+            print("module");
+            if fail { throw SizeProblem {}; }
+            return 3;
+        }
+        const count = try { module_size(false)? } catch { SizeProblem(_) => 0usize, };
+        const fn total(values: [i32; count]) -> i32 => values[0] + values[1] + values[2];
+        const fn local_size() -> usize { print("local"); return 2; }
+        const fn local_total() -> i32 {
+            const size = local_size();
+            let values: [i32; size] = [4; size];
+            return values[0] + values[1];
+        }
+        class Dimensions {
+            private const fn width() -> usize => 2;
+            const fn total(values: [i32; Dimensions::width()]) -> i32 => values[0] + values[1];
+        }
+        const same_frame_size = if true {
+            var value = 2;
+            let saved = value;
+            saved + 1
+        } else { 0 };
+        const fn frame_length(values: [u8; same_frame_size]) -> usize => values.length();
+        const fn main() {
+            println(total([1, 2, 3]), local_total(), count, Dimensions::total([5, 6]),
+                frame_length([0, 0, 0]));
+        }
+        """;
+    try {
+        let analysis = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        check(analysis.output.text(.Standard) == "modulelocal");
+        let program = (&&analysis).program;
+        check(execute_test(program, .Static, 10000)?.output.text(.Standard) == "6 8 3 11 3\n");
+        check(execute_test(program, .Interpreted, 10000)?.output.text(.Standard) == "6 8 3 11 3\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Collections: array repetition evaluates each occurrence and zero retains only type checking" {
+    let source = r"""
+        enum Problem { Failed }
+        const fn failed() -> i32 throw Problem { throw .Failed; }
+        const fn next(&calls: i32) -> i32 { calls += 1; return calls; }
+        const fn staged() -> i32 { print("slot"); return 9; }
+        const fn main() {
+            var calls = 0;
+            let repeated = [next(&calls); 3];
+            let nested = [[next(&calls); 2]; 2];
+            let skipped = [next(&calls); 0];
+            let retained = "kept" as String;
+            let not_taken = [&&retained; 0];
+            let not_failed = [failed()?; 0];
+            let constants = [if true { const value = staged(); value } else { 0 }; 2];
+            println(repeated[0], repeated[1], repeated[2], calls);
+            println(nested[0][0], nested[0][1], nested[1][0], nested[1][1],
+                skipped.length(), not_taken.length(), not_failed.length(), retained);
+            println(constants[0], constants[1]);
+        }
+        """;
+    try {
+        let analysis = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        check(analysis.output.text(.Standard) == "slotslot");
+        let program = (&&analysis).program;
+        let expected = "1 2 3 7\n4 5 6 7 0 0 0 kept\n9 9\n";
+        check(execute_test(program, .Static, 10000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 10000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Collections: tuple declarations deliver independent owners from one completed initializer" {
+    let source = r"""
+        import std::async using Operation;
+        struct Operations { pair: (Operation<i32>, Operation<i32>) }
+        const async fn product(&calls: i32) -> (Vector<i32>, void, (i32,)) {
+            calls += 1;
+            return ([calls, 20], (), (3,));
+        }
+        const fn consume(&&values: Vector<i32>) -> usize => values.length();
+        const fn consume_view(&&value: str) { println(value); }
+        const fn store_first(&values: (str, str), value: str) { values.0 = value; }
+        const fn close(&&pending: Operation<i32>) {}
+        const async fn increment(&value: i32) -> i32 { value += 1; return value; }
+        const fn unit(&calls: i32) { calls += 1; }
+        const async fn main() {
+            var calls = 0;
+            let (data, empty, (last,)) = await product(&calls);
+            var owned = &&data;
+            owned.push(last);
+            println(calls, empty, consume(&&owned));
+
+            var original: (Vector<i32>, bool) = ([4], true);
+            var (copied, flag) = original;
+            copied.push(5);
+            flag = false;
+            println(original.0.length(), copied.length(), flag);
+
+            var (text, count): (String, i32) = ("hello", 3);
+            let transferred = &&text;
+            text = "again";
+            println(transferred, text, count);
+            let () = unit(&calls);
+            let (only,) = (7,);
+            println(calls, only);
+
+            let previous = 10;
+            if true {
+                let (previous, copy) = (1, previous);
+                println(previous, copy);
+            }
+            var owner = "borrowed" as String;
+            let (view, _) = (owner.as_str(), ());
+            if true { let held = &&view; println(held); }
+            owner.append("!");
+            println(owner);
+
+            var first_backing = "a" as String;
+            let second_backing = "b" as String;
+            let (first_view, second_view) = (first_backing.as_str(), second_backing.as_str());
+            consume_view(&&first_view);
+            first_backing.append("!");
+            println(second_view, first_backing);
+            var written = ("", second_backing.as_str());
+            store_first(&written, first_backing.as_str());
+            let (moved_view, kept_view) = &&written;
+            consume_view(&&moved_view);
+            first_backing.append("?");
+            println(kept_view, first_backing);
+
+            var first = 3;
+            var second = 4;
+            let bundle = Operations { pair: (increment(&first), increment(&second)) };
+            let (left, right) = (&&bundle).pair;
+            close(&&left);
+            let moved = &&first;
+            println(moved, await right, second);
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let expected = "1 () 3\n1 2 false\nhello again 3\n2 7\n1 10\nborrowed\nborrowed!\na\nb a!\na!\nb a!?\n3 5 5\n";
+        check(execute_test(program, .Static, 20000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 20000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Collections: iteration tuple targets share Read delivery and static specialization" {
+    let source = r"""
+        const fn main() {
+            let value = 8;
+            for (value, (label,)) in [(1, ("a",)), (2, ("b",))] {
+                println(value, label);
+            }
+            println(value);
+
+            var items: Vector<(String, Vector<i32>)> = [("x", [3]), ("y", [4])];
+            for (key, values) in items { println(key, values.length()); }
+            items.push(("z", [5]));
+            println(items.length());
+
+            const for (width, fill) in [(2usize, 7), (1usize, 9)] {
+                const if width == 2 { println(width, fill); }
+                else { println(fill, width); }
+            }
+            for (_, (value,)) in [(true, (3,)), (false, (4,))] {
+                if value == 3 => continue;
+                println(value);
+                break;
+            }
+            for () in [(), ()] { print("u"); }
+            println("end");
+        }
+        """;
+    try {
+        let analysis = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        check(analysis.output.is_empty());
+        let program = (&&analysis).program;
+        let expected = "1 a\n2 b\n8\nx 1\ny 1\n3\n2 7\n9 1\n4\nuuend\n";
+        check(execute_test(program, .Static, 20000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 20000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => {
+            for issue in failure.issues {
+                match issue {
+                    .Source(error) | .Interrupted(error, _) | .Unavailable(error, _) => fail(
+                        error.message
+                    ),
+                    .Report(_) | .Diagnostic(_) => fail("iteration source reported a failed check"),
+                }
+            }
+            fail("iteration source failed without a diagnostic");
+        },
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Collections: constant tuple targets freeze once and retain projected definition-time values" {
+    let source = r"""
+        const computed = if true {
+            var initial = 2;
+            let (first, second) = (initial, initial + 1);
+            first + second
+        } else { 0 };
+        const fn prepared() -> (i32, (usize,)) {
+            print("prepared");
+            return (2, (3usize,));
+        }
+        const fn main() {
+            const (first, (extent,)) = prepared();
+            let values: [i32; extent] = [first; extent];
+            println(computed, extent, values[2]);
+            const (width, element) = (2usize, 3);
+            let repeated = [[element; width]; 2];
+            println(repeated[0][0], repeated[1].length());
+            const previous = 9;
+            if true {
+                const (previous, copied) = (1, previous);
+                println(previous, copied);
+            }
+        }
+        """;
+    try {
+        let analysis = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        check(analysis.output.text(.Standard) == "prepared");
+        let program = (&&analysis).program;
+        check(execute_test(program, .Static, 20000)?.output.text(.Standard) == "5 3 2\n3 2\n1 9\n");
+        check(
+            execute_test(program, .Interpreted, 20000)?.output.text(.Standard)
+            == "5 3 2\n3 2\n1 9\n"
+        );
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Collections: Vector copying extraction and clearing preserve owners and logical capacity" {
+    let source = r"""
+        enum Entry { Item(String) }
+        const fn retained() -> Vector<i32> {
+            var values = Vector<i32>::with_capacity(9);
+            values.push(7);
+            return values;
+        }
+        const stored = retained();
+        const fn next_index(&calls: i32) -> i16 {
+            calls += 1;
+            return 1;
+        }
+        const fn target_index(&trace: i32) -> usize {
+            trace = trace * 10 + 1;
+            return 0;
+        }
+        const fn supplied(values: [i32], &trace: i32) -> [i32] {
+            trace = trace * 10 + 2;
+            return values;
+        }
+        const fn copy_values<T>(values: [T]) -> Vector<T> => Vector<T>::from_slice(values);
+        const fn append_values<T>(&values: Vector<T>, source: [T]) { values.append(source); }
+        struct Labels { parts: Vector<String> }
+        const fn main() {
+            let zeroes: [i32; 2] = {};
+            let empty: [Entry; 0] = {};
+            println(zeroes[1], empty.length());
+            var entries = Vector<Entry>::with_capacity(4);
+            entries.push(.Item("first"));
+            entries.push(.Item("second"));
+            entries.push(.Item("third"));
+            var calls = 0;
+            let removed = entries.remove(next_index(&calls));
+            match removed { .Item(text) => println(text, calls), }
+            match entries[1] { .Item(text) => println(text), }
+            let capacity = entries.capacity();
+            entries.reserve(capacity + 3);
+            let reserved = entries.capacity();
+            entries.reserve(0);
+            println(entries.length(), capacity >= 4, reserved >= capacity + 3,
+                entries.capacity() == reserved);
+            entries.clear();
+            println(entries.is_empty(), entries.capacity() == reserved);
+            entries.push(.Item("again"));
+            match entries[0] { .Item(text) => println(text), }
+            entries.append([.Item("extra")]);
+            match entries[1] { .Item(text) => println(text, entries.length()), }
+
+            var original: Vector<i32> = [3, 4, 5];
+            var copied = copy_values<i32>(original.slice());
+            original[0] = 8;
+            copied[1] = 9;
+            println(original[0], original[1], copied[0], copied[1]);
+            println(stored[0], stored.capacity() >= 9);
+
+            let source = [2, 3, 4];
+            var batches: Vector<Vector<i32>> = [[1]];
+            var trace = 0;
+            batches[target_index(&trace)].append(supplied(source.slice(1, 3), &trace));
+            batches[0].append(supplied([], &trace));
+            println(trace, batches[0].length(), batches[0][1], batches[0][2], source[1]);
+
+            var labels: Vector<Labels> = [{ parts: ["before"] }];
+            var independent: Vector<Labels> = [];
+            append_values<Labels>(&independent, labels);
+            labels[0].parts[0].append(" changed");
+            println(independent[0].parts[0], labels[0].parts[0]);
+
+            var stable = Vector<i32>::with_capacity(8);
+            stable.push(1);
+            let address = addressof(stable[0]);
+            let reserved_capacity = stable.capacity();
+            stable.append([2, 3]);
+            stable.append([]);
+            println(address == addressof(stable[0]),
+                stable.capacity() == reserved_capacity, stable[2]);
+
+            var bytes: Vector<u8> = [1];
+            bytes.append("Az".bytes);
+            bytes.append([255u8]);
+            println(bytes[1], bytes[2], bytes[3]);
+
+            var slots = Vector<i32>::with_capacity(4);
+            slots.push(1);
+            slots.push(2);
+            let first = addressof(slots[0]);
+            slots.push(3);
+            let extracted = slots.remove(0i16);
+            if first != nullptr { println(extracted, *first, slots[1]); }
+        }
+        """;
+    try {
+        let checked = analyze_project(
+            source_project(source.bytes)?,
+            limited_input(1000000, .Empty),
+            .Tests
+        )?;
+        assert(checked.output.is_empty(), "this test helper expects no static output");
+        let program = (&&checked).program;
+        let expected = "0 0\nsecond 1\nthird\n2 true true true\ntrue true\nagain\nextra 2\n8 4 3 9\n7 true\n122 3 3 4 3\nbefore before changed\ntrue true 3\n65 122 255\n1 2 3\n";
+        check(execute_test(program, .Static, 20000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 20000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+    for invalid in [
+        "fn main() { let values: Vector<i32> = [1]; values.clear(); }",
+        "fn main() { var values: Vector<i32> = [1]; let view = values.slice(); values.reserve(values.capacity()); println(view); }",
+        "fn main() { var values: Vector<i32> = [1]; values.remove(true); }",
+        "fn main() { let values: Vector<i32> = [1]; values.append([2]); }",
+        "fn main() { var values: Vector<i32> = [1]; values.append(values); }",
+    ] {
+        expect_program_rejection(invalid);
+    }
+    let bounded = try {
+        interpret(
+            r"""
+            struct Nested { groups: Vector<Vector<String>> }
+            fn main() {
+                let source: [Nested; 1] = [{
+                    groups: [["abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-"; 4]]
+                }];
+                var values: Vector<Nested> = [];
+                for _ in 0..100 { values.append(source); }
+            }
+            """.bytes,
+            [],
+            limited_input(2000, .Empty)
+        )?;
+        false
+    } catch {
+        CompilationFailure(failure) =>
+            failure.issues.length() == 1
+            && match failure.issues[0] {
+                .Interrupted(_, _) => true,
+                .Source(_) | .Unavailable(_, _) | .Report(_) | .Diagnostic(_) => false,
+            },
+    };
+    check(bounded);
+}
+
+private const fn select_destination(&source: Vector<usize>) -> usize {
+    source.push(99);
+    return 0;
+}
+
+test "Collections: push reads the source length after selecting the destination" {
+    var destinations: [Vector<usize>; 1] = [[]];
+    var source: Vector<usize> = [77];
+    destinations[select_destination(&source)].push(source.length());
+    source.push(source.length());
+    check(destinations[0][0] == 2);
+    check(source[2] == 2 && source.length() == 3);
+}
+
+test "Collections: endpoints preserve access to the element but never transfer its owner" {
+    expect_rejection_on(
+        "fn set(&x: i32) {} fn f(xs: [i32]) { set(&xs.last()); }",
+        .WriteRequired,
+        "xs.last()"
+    );
+    expect_rejection_on(
+        "fn take(&&x: i32) {} fn f() { var xs = [1]; take(&&xs.first()); }",
+        .OwnerRequired,
+        "xs.first()"
+    );
+}

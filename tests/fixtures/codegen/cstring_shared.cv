@@ -1,0 +1,5 @@
+const shared_text = c"你好\n";
+
+const fn shared_literal() => shared_text;
+
+const fn shared_address() -> ptr<void> => shared_text as ptr<void>;

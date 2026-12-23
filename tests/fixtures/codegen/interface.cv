@@ -1,0 +1,24 @@
+import "lifetime.hpp" using codegen_fixture as probe;
+import .message using { Message, Reply }
+
+struct ReplyFailure {
+    code: i32,
+}
+
+struct NativeView {
+    values: [probe::Tracked],
+}
+
+fn reply(success: bool) -> Reply throw ReplyFailure {
+    if !success => throw ReplyFailure { code: 7 };
+    return .Text({ text: "ready" });
+}
+
+fn text(reply: Reply) -> String =>
+    match reply {
+        .Text(message) => message.text,
+        .Empty => "",
+    };
+
+fn first(view: NativeView) -> (i32, bool) =>
+    (view.values[0].value as i32, probe::same(view.values[0]) as bool);

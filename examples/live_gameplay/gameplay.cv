@@ -1,0 +1,5 @@
+private export(cpp) fn score(points: i32) -> i32 => points + 10;
+
+private export(cpp) fn move_player(x: i32, input: i32) -> i32 => x + input;
+
+private export(cpp) fn collide(x: i32, wall: i32) -> i32 => x.min(wall);

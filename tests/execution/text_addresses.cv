@@ -1,0 +1,219 @@
+import compilation.analysis using { analyze_project, source_project }
+import compilation.report using CompilationFailure;
+import evaluation.execution.model using ExecutionStage;
+import evaluation.native.model using limited_input;
+import semantic.program.model using AnalysisError;
+import tests.support.analysis using source_diagnostic;
+import tests.support.execution using { execute_test, interpret }
+
+test "Text: byte addresses follow backing identity through views and subslices" {
+    let source = r"""
+        const fn literal_pointer() -> ptr<u8> => addressof("abc".bytes[1]);
+        const fn nonnull() -> String {
+            let text: String = "abc";
+            let selected = addressof(text.bytes[1]);
+            return f"{selected as ptr<void>:p}";
+        }
+        const label = nonnull();
+        const fn main() {
+            let text: String = "aé猫";
+            let view = text.as_str();
+            let bytes = text.bytes;
+            let copied = bytes;
+            let suffix = view.bytes.slice(1, view.byte_length());
+            let independent = text;
+            let selected = addressof(bytes[2]);
+            let erased = selected as ptr<void>;
+            let restored = erased as ptr<u8>;
+            if restored == nullptr { return; }
+            println(label, *restored, selected == addressof(copied[2]),
+                selected == addressof(suffix[1]), selected != addressof(bytes[3]),
+                selected != addressof(independent.bytes[2]));
+            let retained = literal_pointer();
+            if retained == nullptr { return; }
+            println(*retained, retained == addressof("abc".bytes[1]));
+
+            var raw = [97u8, 98u8, 99u8];
+            let write = addressof(&raw[1]);
+            let decoded = str::from_utf8_unchecked(raw.slice());
+            let alias = addressof(decoded.bytes.slice(1, 2)[0]);
+            *write = 100u8;
+            println(*alias, alias == write);
+        }
+        """;
+    let input = limited_input(1000000, .Empty);
+    try {
+        let checked = analyze_project(source_project(source.bytes)?, input, .Tests)?;
+        let program = (&&checked).program;
+        let expected = "const@nonnull 169 true true true true\n98 true\n100 true\n";
+        check(execute_test(program, .Static, 10000)?.output.text(.Standard) == expected);
+        check(execute_test(program, .Interpreted, 10000)?.output.text(.Standard) == expected);
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}
+
+test "Text: byte pointer liveness follows the buffer generation" {
+    let sources = [
+        "var text: String = \"abc\"; let p = addressof(text.bytes[1]); text = \"def\";",
+        "var text: String = \"abc\"; let p = addressof(text.bytes[1]); text.append(\"!\");",
+        "var text: String = \"abc\"; let p = addressof(text.bytes[1]); text.append_format(f\"!\");",
+        "var text: String = \"abc\"; let p = addressof(text.bytes[1]); text.push('!');",
+        "var text: String = \"abc\"; let p = addressof(text.bytes[1]); text.clear();",
+        "let text: String = \"abc\"; let p = addressof(text.bytes[1]); let moved = &&text;",
+        "let p = addressof(String::from_str(\"abc\").bytes[1]);",
+    ];
+    let input = limited_input(1000000, .Empty);
+    for body in sources {
+        let source = f"const fn main() {{ {body} println(*p); }}";
+        try {
+            let checked = analyze_project(source_project(source.bytes)?, input, .Tests)?;
+            let program = (&&checked).program;
+            const for stage in [ExecutionStage::Static, .Interpreted] {
+                try {
+                    execute_test(program, stage, 10000)?;
+                    fail("dereference must reject expired text byte storage");
+                } catch {
+                    AnalysisError(error) => check(
+                        error.error.message == "pointer target storage is no longer alive"
+                    ),
+                }
+            }
+        } catch {
+            CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        }
+    }
+}
+
+test "Text: formatting and comparison require established layout" {
+    let input = limited_input(1000000, .Empty);
+    let display = r"""
+        fn main() {
+            let text: String = "abc";
+            let byte = addressof(text.bytes[1]);
+            assert(*byte == 98);
+            println(f"{byte as ptr<void>:p}");
+        }
+        """;
+    try {
+        interpret(display.bytes, [], input)?;
+        fail("byte pointers require a known native address key for display");
+    } catch {
+        CompilationFailure(failure) => check(
+            source_diagnostic(
+                failure
+            ).message == "pointer address representation is not known during execution"
+        ),
+    }
+    for expression in [
+        "(addressof(text.bytes[0]) as ptr<void>) == (addressof(text) as ptr<void>)",
+        "addressof(\"abc\".bytes[1]) == addressof(\"bc\".bytes[0])",
+    ] {
+        let source = f"fn main() {{ let text: String = \"abc\"; println({expression}); }}";
+        try {
+            interpret(source.bytes, [], input)?;
+            fail("comparing text byte pointers requires a known address relation");
+        } catch {
+            CompilationFailure(failure) => check(
+                source_diagnostic(
+                    failure
+                ).message == "pointer address relation depends on unestablished layout"
+            ),
+        }
+    }
+}
+
+test "Text: subslices reject expired backing selected through an opaque writer" {
+    let source = r"""
+        fn main() {
+            var bytes: Vector<u8> = [97u8, 98u8, 99u8];
+            let owner = addressof(&bytes);
+            let view = str::from_utf8_unchecked(bytes.slice(1, 3));
+            let selected = view.bytes.slice(1, 2);
+            owner->clear();
+            println(selected[0]);
+        }
+        """;
+    try {
+        interpret(source.bytes, [], limited_input(1000000, .Empty))?;
+        fail("a subslice cannot read bytes beyond the current backing");
+    } catch {
+        CompilationFailure(failure) => check(
+            source_diagnostic(failure).message == "sequence backing is no longer alive"
+        ),
+    }
+}
+
+test "Text: byte selection consumes no owning construction budget" {
+    let source = r"""
+        fn main() {
+            var text = String {};
+            text.push('a');
+            let first = addressof(text.bytes[0]);
+            let second = addressof(text.as_str().bytes[0]);
+            assert(first == second && *first == 97);
+        }
+        """;
+    var input = limited_input(1000000, .Empty);
+    input.runtime_limits.construction = .Limited(1);
+    try {
+        let output = interpret(source.bytes, [], input)?;
+        check(output.is_empty());
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Text: byte copies reclaim private projections without expiring pointers" {
+    let source = r"""
+        struct Fault {}
+        const fn reject_byte(value: u8) -> u8 throw Fault {
+            assert(value == 97);
+            throw Fault {};
+        }
+        const async fn later(value: u8) -> u8 => value;
+
+        const async fn main() {
+            let text: String = "abc";
+            let bytes = text.bytes;
+            let first = addressof(bytes[1]);
+            let alias = addressof(bytes.slice(1, 3)[0]);
+            let kept = *first;
+            var total = 0usize;
+            for index in 0usize..64usize {
+                total += bytes[index % 3usize] as usize;
+            }
+            for byte in bytes {
+                total += byte as usize;
+            }
+            let copied = Vector<u8>::from_slice(bytes);
+            try {
+                reject_byte(bytes[0])?;
+            } catch {
+                Fault(_) => assert(first == alias && *first == kept),
+            }
+            let received = await later(bytes[2]);
+            println(total, copied[0], kept, received, first == alias, *first, *alias);
+        }
+        """;
+    try {
+        let input = limited_input(1000000, .Empty);
+        let checked = analyze_project(source_project(source.bytes)?, input, .Tests)?;
+        let result = execute_test((&&checked).program, .Interpreted, 10000)?;
+        check(result.output.text(.Standard) == "6565 97 98 99 true 98 98\n");
+        var projections = 0usize;
+        for storage in result.memory.storages {
+            if storage.alive {
+                match storage.parent {
+                    .Bytes(_) => { projections += 1; },
+                    _ => {},
+                }
+            }
+        }
+        if projections != 2 => fail(f"expected two address projections, found {projections}");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+        AnalysisError(error) => fail(error.error.message),
+    }
+}

@@ -1,0 +1,177 @@
+import compilation.analysis using { analyze_project, check_project, check_source, source_project }
+import compilation.report using CompilationFailure;
+import evaluation.native.model using { ExecutionInput, limited_input }
+import output.capture using CapturedOutput;
+import project.load using toolchain;
+import project.model using { Compilation, LoadError, ModuleError }
+import project.prepare using prepare_sources;
+import source.text using { CompileError, SourceErrorCode, SourceSnapshot, Span, error_rule }
+import std::fs using { FileError, join, read_bytes }
+import std::utf using { EmptySeparator, contains, split_once }
+
+const fn check_test_source(
+    bytes: [u8],
+    input: ExecutionInput
+) -> CapturedOutput throw CompilationFailure {
+    let result = analyze_project(source_project(bytes)?, input, .Tests)?;
+    return (&&result).output;
+}
+
+const fn source_diagnostic(failure: CompilationFailure) -> ModuleError {
+    for issue in failure.issues {
+        match issue {
+            .Source(error) => return error,
+            _ => {},
+        }
+    }
+    fail("expected a source diagnostic");
+}
+
+private const fn source_issue(issue: ModuleError) -> CompileError => {
+    code: issue.code,
+    span: match issue.location {
+        .Source(span, _) => span,
+        .Path => Span {}
+    },
+    message: issue.message,
+    help: issue.help,
+    ...
+};
+
+const fn check_tests(bytes: [u8]) -> void throw CompileError {
+    try {
+        check_test_source(bytes, limited_input(1000000, .Empty))?;
+    } catch {
+        CompilationFailure(failure) => throw source_issue(source_diagnostic(failure)),
+    }
+}
+
+const fn check_modules(project: Compilation) -> void throw ModuleError {
+    try {
+        check_project(project, limited_input(1000000, .Empty))?;
+    } catch {
+        CompilationFailure(failure) => throw source_diagnostic(failure),
+    }
+}
+
+// Never let an execution limit, a report or a later recovery diagnostic
+// satisfy an expectation about the first source error.
+private const fn first_source_error(source: str, failure: CompilationFailure) -> CompileError {
+    require(!failure.issues.is_empty());
+    match failure.issues[0] {
+        .Source(error) => {
+            require(
+                error.path == "main.cv",
+                f"unexpected diagnostic path {error.path} in {source}"
+            );
+            match error.location {
+                .Source(span, _) => {
+                    require(span.start <= span.end && span.end as usize <= source.byte_length());
+                    return source_issue(error);
+                },
+                .Path => fail(f"expected a source location in {source}"),
+            }
+        },
+        _ => fail(f"expected source rejection for {source}"),
+    }
+}
+
+const fn rejection(source: str) -> CompileError {
+    try {
+        check_test_source(source.bytes, limited_input(1000000, .Empty))?;
+        fail(f"invalid source was accepted: {source}");
+    } catch {
+        CompilationFailure(failure) => return first_source_error(source, failure),
+    }
+}
+
+private const fn check_rejection(
+    source: str,
+    error: CompileError,
+    expected: SourceErrorCode,
+    start: usize,
+    end: usize
+) {
+    let span = error.span;
+    if error.code != expected || span.start as usize != start || span.end as usize != end => fail(
+        f"expected {error_rule(expected).id} [{start},{end}), got {error_rule(error.code).id} [{span.start},{span.end}) in {source}"
+    );
+}
+
+const fn expect_rejection_at(source: str, expected: SourceErrorCode, start: usize, end: usize) =>
+    check_rejection(source, rejection(source), expected, start, end);
+
+// When the spelling occurs more than once, specify the exact span instead.
+const fn expect_rejection_on(source: str, expected: SourceErrorCode, site: str) {
+    try {
+        let parts = split_once(source, site)?;
+        require(
+            parts.found && !contains(parts.after, site),
+            f"expected a unique '{site}' in {source}"
+        );
+        let start = parts.before.byte_length();
+        expect_rejection_at(source, expected, start, start + site.byte_length());
+    } catch {
+        EmptySeparator(_) => fail("a zero-width diagnostic requires an explicit span"),
+    }
+}
+
+const fn expect_type_mismatch(before: str, site: str, after: str) {
+    let start = before.byte_length();
+    expect_rejection_at(f"{before}{site}{after}", .TypeMismatch, start, start + site.byte_length());
+}
+
+private const fn program_rejection(source: str) -> CompileError {
+    try {
+        check_source(source.bytes, limited_input(1000000, .Empty))?;
+        fail(f"invalid source was accepted: {source}");
+    } catch {
+        CompilationFailure(failure) => return first_source_error(source, failure),
+    }
+}
+
+const fn expect_program_rejection(source: str) {
+    program_rejection(source);
+}
+
+const fn expect_program_issue(expected: SourceErrorCode, before: str, site: str, after: str) {
+    let source = f"{before}{site}{after}";
+    let start = before.byte_length();
+    check_rejection(source, program_rejection(source), expected, start, start + site.byte_length());
+}
+
+const fn expect_rejection(source: str) {
+    rejection(source);
+}
+
+const fn expect_source_error(source: str, reason: str) {
+    let error = program_rejection(source);
+    if !contains(error.message, reason) =>
+        fail(f"expected '{reason}', got '{error.message}' in {source}");
+    check(error.span.start < error.span.end);
+}
+
+// Use the selected SDK for cases that exercise the collection algorithms.
+// A missing input must fail the test rather than satisfy a negative check.
+fn collection_project(source: str) -> Compilation {
+    try {
+        let sdk = toolchain()?;
+        var files: Vector<SourceSnapshot> = [
+            {
+                path: "main.cv",
+                bytes: Vector<u8>::from_slice(source.bytes)
+            }
+        ];
+        for path in ["crafts/carven/std/collections.cv", "crafts/carven/std/meta.cv"] {
+            files.push({
+                path: path,
+                bytes: read_bytes(join(sdk, path))?
+            });
+        }
+        return prepare_sources(files, "main.cv")?;
+    } catch {
+        LoadError(_) => fail("cannot locate the test SDK"),
+        FileError(error) => fail(error.path),
+        ModuleError(error) => fail(error.message),
+    }
+}

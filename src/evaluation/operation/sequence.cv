@@ -1,0 +1,98 @@
+import evaluation.execution.model using {
+    Input,
+    State,
+    Transfer,
+    admit_construction,
+    step,
+    unavailable_error
+}
+import evaluation.value.equal using equal_values;
+import evaluation.value.storage using {
+    Arguments,
+    ChildIDs,
+    ObjectID,
+    byte_at,
+    byte_backing,
+    element,
+    length,
+    object_row,
+    store,
+}
+import semantic.program.lookup using lookup_cases;
+import semantic.type.canonical using { Intrinsic, TypeID }
+import source.text using Span;
+
+// Text-backed byte views have no element objects. Other comparisons already
+// charge a step per visited value, including every nested payload.
+private const fn find(
+    input: Input,
+    items: ObjectID,
+    value: ObjectID,
+    span: Span,
+    &state: State
+) -> usize throw Transfer {
+    let count = length(state.result.memory, items);
+    if count == 0 => return count;
+    if byte_backing(state.result.memory, items) {
+        let needle = match object_row(state.result.memory, value.index)[0].kind {
+            .Integer(bits) => bits as u8,
+            _ => throw unavailable_error(
+                input.source,
+                span,
+                "native equality needs a registered operation"
+            ),
+        };
+        for index in 0..count {
+            step(input, span, &state)?;
+            if byte_at(state.result.memory, items, index) == needle => return index;
+        }
+    } else {
+        for index in 0..count {
+            let item = element(state.result.memory, items, index);
+            if equal_values(input.program, input.source, item, value, span, &state)? =>
+                return index;
+        }
+    }
+    return count;
+}
+
+const fn search_sequence(
+    input: Input,
+    operation: Intrinsic,
+    result_type: TypeID,
+    args: Arguments,
+    span: Span,
+    &state: State
+) -> ObjectID throw Transfer {
+    let index = find(input, args.at(0), args.at(1), span, &state)?;
+    let found = index != length(state.result.memory, args.at(0));
+    if operation == .SequenceContains => return store(
+        &state.result.memory,
+        {
+            value_type: result_type,
+            kind: .Boolean(found)
+        }
+    );
+    let cases = lookup_cases(input.program.types, input.program.enums, result_type);
+    var payload = ChildIDs::new();
+    if found {
+        admit_construction(input.source, span, 1, state)?;
+        let position = input.program.enums[cases.enumeration].cases[cases.found].payload[0];
+        payload.push(
+            store(
+                &state.result.memory,
+                {
+                    value_type: position,
+                    kind: .Integer(index as u64)
+                }
+            )
+        );
+    }
+    return store(
+        &state.result.memory,
+        {
+            value_type: result_type,
+            kind: .Enum(if found { cases.found } else { cases.missing }, &&payload)
+        }
+    );
+}

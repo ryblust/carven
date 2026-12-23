@@ -1,0 +1,614 @@
+import .delivery using {
+    BindingUses,
+    aggregate_transfer,
+    scalar_data,
+    snapshot_data,
+    source_producer
+}
+import .record using { RecordForm, RecordConstruction }
+import .tree using FunctionTree;
+import backend.target.plan using type_ref;
+import backend.target.tree using { TargetExprID, TargetLocalID, TargetScopeID }
+import semantic.body.operand using delivery;
+import semantic.program.model using {
+    CheckedBinding,
+    CheckedExpression,
+    CheckedOperand,
+    CheckedProgramView,
+    ValueID,
+    CheckedField,
+    CheckedInitializer
+}
+import semantic.type.canonical using { BinaryOperation, Type, TypeID, is_comparison }
+import semantic.type.contents using has;
+import std::collections using Lookup;
+
+private const absent = ~0usize;
+
+// These literals construct a value without a source read, cleanup, or conversion.
+const fn immediate_literal(
+    types: [Type],
+    expression: CheckedExpression<TypeID, Vector<TypeID>>
+) -> bool =>
+    match expression.kind {
+        .Integer(_) | .Floating(_) | .Boolean(_) | .Character(_) | .Null => true,
+        .Text(_) => match types[expression.value_type.index].kind {
+            .Builtin(.Str) => true,
+            _ => false,
+        },
+        _ => false,
+    };
+
+// A condition consumes a place immediately. A deferred argument may only
+// select a direct projection: later operands could rebind a pointer.
+const fn readable_place(
+    types: [Type],
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    id: ValueID,
+    follow_pointer: bool
+) -> bool {
+    let value = addressof(expressions[id.index]);
+    if !value->has_place || !value->pending.is_empty() || !value->temporary_backings.is_empty() =>
+        return false;
+    return match value->kind {
+        .Local(_) => true,
+        .Field(base, _) => match types[expressions[base.index].value_type.index].kind {
+            .Record(_) | .Tuple(_) => readable_place(types, expressions, base, follow_pointer),
+            _ => false,
+        },
+        .Dereference(pointer) if follow_pointer =>
+            match types[expressions[pointer.index].value_type.index].kind {
+                .Pointer(_, _) => readable_place(types, expressions, pointer, true),
+                _ => false,
+            },
+        _ => false,
+    };
+}
+
+const fn simple_place(
+    types: [Type],
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    id: ValueID
+) -> bool => readable_place(types, expressions, id, false);
+
+// These observations of an existing place read only its address or extent.
+const fn whole_place_observation(
+    types: [Type],
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    id: ValueID
+) -> bool =>
+    match expressions[id.index].kind {
+        .Intrinsic(
+            .StringAsStr | .StringBytes | .SequenceSlice | .SequenceLength
+            | .StringByteLength | .SequenceIsEmpty | .VectorCapacity,
+            inputs
+        ) if inputs.length() == 1 => simple_place(types, expressions, inputs[0]),
+        _ => false,
+    };
+
+const fn source_position(plan: RecordConstruction, field: usize) -> usize =>
+    if plan.order.is_empty() { field } else { plan.order[field] };
+
+// A tuple already has the same evaluation and field order. All operands must
+// take independent local storage with no observable intermediate lifetime.
+const fn tuple_transfers(
+    program: CheckedProgramView,
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    elements: [ValueID],
+    fields: [TypeID],
+    foreign: bool
+) -> Vector<CheckedOperand> {
+    if foreign || elements.length() < 2 => return [];
+    var transfers: Vector<CheckedOperand> = [];
+    for index in 0..elements.length() {
+        let value = elements[index];
+        let local = match expressions[value.index].kind {
+            .Take(source) => match expressions[source.index].kind {
+                .Local(_) => true,
+                _ => false,
+            },
+            _ => false,
+        };
+        if !local => return [];
+        let transfer = aggregate_transfer(program, expressions, value, fields[index]);
+        if transfer.use == .Value => return [];
+        if index == 0 => transfers.reserve(elements.length());
+        transfers.push(transfer);
+    }
+    return transfers;
+}
+
+// Preparation acquires one source owner at a time. A nonlocal exit destroys
+// the completed prefix without starting the remaining inputs or the record.
+const fn record_evaluation(
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    inputs: [CheckedInitializer],
+    completes: bool
+) -> [CheckedInitializer] {
+    if !completes {
+        for index in 0..inputs.length() {
+            if !expressions[inputs[index].value.index].exits.normal =>
+                return inputs.slice(0, index + 1);
+        }
+    }
+    return inputs;
+}
+
+// Only source calls may cross this boundary. Take and propagation keep their
+// own transfer even when their inner value is a literal or a local.
+private const fn record_input(
+    program: CheckedProgramView,
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    id: ValueID,
+    direct: bool
+) -> RecordForm {
+    let value = addressof(expressions[id.index]);
+    if !value->temporary_backings.is_empty() => return .Backend;
+    return match value->kind {
+        .Default | .Local(_) | .Integer(_) | .Floating(_) | .Character(_) | .Boolean(_) =>
+            if direct
+                && value->exits.normal
+                && value->pending.is_empty()
+            { .Braced } else { .Prepared },
+        .Text(_) => .Prepared,
+        .Take(source) | .Propagate(source) => record_input(program, expressions, source, false),
+        .Call(.Instance(function), _) =>
+            if source_producer(program, function) { .Prepared } else { .Backend },
+        _ => .Backend,
+    };
+}
+
+// The checked input list already provides evaluation order, including appended
+// defaults. Declaration-order input needs no index. Build the inverse only
+// for a permutation and release it when this construction has been emitted.
+const fn plan_record(
+    program: CheckedProgramView,
+    hosted: [bool],
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    record: usize,
+    inputs: [CheckedInitializer],
+    foreign: bool
+) -> RecordConstruction {
+    let layout = addressof(program.records[record]);
+    let count = inputs.length();
+    assert(count == layout->fields.length(), "checked construction covers the record");
+    var form: RecordForm = if count >= 2
+        && !foreign
+        && layout->kind == .Struct
+        && layout->origin == .Declared
+        && (record >= hosted.length() || !hosted[record])
+    { .Braced } else { .Backend };
+    var transfers = form == .Braced;
+    var order: Vector<usize> = [];
+    for source in 0..count {
+        let input = inputs[source];
+        if transfers {
+            transfers = input.field == source
+                && aggregate_transfer(
+                    program,
+                    expressions,
+                    input.value,
+                    layout->fields[source].value_type
+                ).use != .Value;
+        }
+        if input.field != source && order.is_empty() {
+            order.reserve(count);
+            for index in 0..count {
+                order.push(if index < source { index } else { ~0usize });
+            }
+        }
+        if !order.is_empty() {
+            assert(order[input.field] == ~0usize, "checked field is placed once");
+            order[input.field] = source;
+        }
+        if form == .Backend => continue;
+        let field = layout->fields[input.field].value_type;
+        if field.index != expressions[input.value.index].value_type.index
+            || has(program.type_contents, field, .NativeRead)
+        {
+            form = .Backend;
+            continue;
+        }
+        match program.types[field.index].kind {
+            .Builtin(.String) => { form = .Prepared; },
+            .Builtin(_) if scalar_data(program, field) => {},
+            _ => {
+                form = .Backend;
+                continue;
+            },
+        }
+        form = record_input(program, expressions, input.value, form == .Braced && order.is_empty());
+    }
+    return {
+        form: if transfers { .Braced } else { form },
+        inputs: inputs,
+        fields: layout->fields.slice(),
+        order: &&order
+    };
+}
+
+private enum TextOperand {
+    Other,
+    Snapshot,
+    StableString,
+    ReadOnly,
+    View,
+}
+
+private const fn text_operand(
+    types: [Type],
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    id: ValueID
+) -> TextOperand {
+    let value = addressof(expressions[id.index]);
+    let stable: TextOperand = match types[value->value_type.index].kind {
+        .Builtin(.String) => .StableString,
+        .Builtin(.Str) => .View,
+        _ => .Other,
+    };
+    if stable == .Other => return .Other;
+    if !value->exits.normal
+        || !value->pending.is_empty()
+        || !value->temporary_backings.is_empty() =>
+        return .Snapshot;
+    match value->kind {
+        .Text(_) => return if stable == .View { .View } else { .ReadOnly },
+        .Format(form) => {
+            for argument in form.arguments {
+                match text_operand(types, expressions, argument) {
+                    .StableString | .ReadOnly | .View => {},
+                    _ => return .Snapshot,
+                }
+            }
+            // Formatting builtin text reads its arguments into a fresh String.
+            return .ReadOnly;
+        },
+        _ => {},
+    }
+    return if simple_place(types, expressions, id) { stable } else { .Snapshot };
+}
+
+// Equality only observes these values. Reading two stable places cannot
+// change either operand, so C++ does not need ordered snapshots.
+const fn direct_equality_operand(
+    types: [Type],
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    id: ValueID
+) -> bool {
+    let value = addressof(expressions[id.index]);
+    return match types[value->value_type.index].kind {
+        .Tuple(_) => value->exits.normal && simple_place(types, expressions, id),
+        _ => match text_operand(types, expressions, id) {
+            .StableString | .View => true,
+            _ => false,
+        },
+    };
+}
+
+// Operands are staged left to right. The left storage must survive evaluation
+// of the right operand unchanged. After staging the right, only the read-only
+// builtin comparison and its optional operand display can inspect the values.
+const fn comparison_borrows(
+    program: CheckedProgramView,
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    bindings: [CheckedBinding<TypeID>],
+    uses: BindingUses,
+    operation: BinaryOperation,
+    left: ValueID,
+    right: ValueID
+) -> (bool, bool) {
+    if operation != .Equal && operation != .NotEqual => return (false, false);
+    let leading = text_operand(program.types, expressions, left);
+    if leading == .Other => return (false, false);
+    let trailing = text_operand(program.types, expressions, right);
+    let borrow_right = trailing == .StableString;
+    // A fixed local String owns its bytes through the entire comparison.
+    // Borrowed parameters and projections can still alias a write on the right.
+    let borrow_left = leading == .StableString
+        && (borrow_right
+            || trailing == .ReadOnly
+            || trailing == .View
+            || (trailing != .Other
+                && uses.known()
+                && match expressions[left.index].kind {
+                .Local(local) => match bindings[local].origin {
+                    .Local(false) => uses.immutable(local, bindings[local].origin),
+                    _ => false,
+                },
+                _ => false,
+                }));
+    return (borrow_left, borrow_right);
+}
+
+// Independent operands can share one C++ expression. A checked read may
+// stop, so two such reads must still be sequenced in source order.
+enum ScalarRead {
+    Plain,
+    Checked,
+    Ordered,
+}
+
+private const fn scalar_operands(
+    program: CheckedProgramView,
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    left: ValueID,
+    right: ValueID,
+    depth: usize
+) -> ScalarRead {
+    let first = scalar_read(program, expressions, left, depth);
+    if first == .Ordered => return .Ordered;
+    let second = scalar_read(program, expressions, right, depth);
+    if first == .Plain => return second;
+    return if second == .Plain { first } else { .Ordered };
+}
+
+const fn direct_binary(
+    program: CheckedProgramView,
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    left: ValueID,
+    right: ValueID
+) -> bool =>
+    scalar_operands(program, expressions, left, right, 4) != .Ordered;
+
+const fn scalar_read(
+    program: CheckedProgramView,
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    id: ValueID,
+    depth: usize
+) -> ScalarRead {
+    let value = addressof(expressions[id.index]);
+    if !value->exits.normal
+        || !value->pending.is_empty()
+        || !value->temporary_backings.is_empty() =>
+        return .Ordered;
+    match program.types[value->value_type.index].kind {
+        .Builtin(_) | .Enum(_) if scalar_data(program, value->value_type) => {},
+        _ => return .Ordered,
+    }
+    // Depth zero only inspects leaves. A deeper expression keeps its scope.
+    match value->kind {
+        .Unary(_, input) if depth != 0 => return scalar_read(
+            program,
+            expressions,
+            input,
+            depth - 1
+        ),
+        .Binary(operation, left, right) if depth != 0 => {
+            let parts = scalar_operands(program, expressions, left, right, depth - 1);
+            if parts != .Plain => return parts;
+            return match operation {
+                .Divide | .Remainder | .ShiftLeft | .ShiftRight => .Checked,
+                _ => .Plain,
+            };
+        },
+        .Index(base, position) if depth != 0
+            && value->has_place
+            && simple_place(program.types, expressions, base) => {
+            match program.types[expressions[base.index].value_type.index].kind {
+                .Slice(_) | .Vector(_) | .Array(_, _) => {
+                    if match position {
+                        .At(at) => scalar_read(program, expressions, at, depth - 1) != .Ordered,
+                        _ => true,
+                    } =>
+                        return .Checked;
+                },
+                _ => {},
+            }
+            return .Ordered;
+        },
+        .Integer(_) | .Floating(_) | .Boolean(_) | .Character(_) => return .Plain,
+        .EnumCase(_, arguments) if arguments.is_empty() => return .Plain,
+        .Intrinsic(_, _) if whole_place_observation(program.types, expressions, id) =>
+            return .Plain,
+        _ => return if simple_place(program.types, expressions, id) { .Plain } else { .Ordered },
+    }
+}
+
+enum PredicateRead {
+    Local(usize),
+    Literal,
+    Compare(BinaryOperation, ValueID, ValueID),
+    Negate(ValueID),
+    Field(ValueID, usize),
+    Statements,
+}
+
+// The caller checks for an earlier materialization at every node. This proof
+// describes only the checked source read and is shared by both emitters.
+const fn predicate_read(
+    program: CheckedProgramView,
+    expressions: [CheckedExpression<TypeID, Vector<TypeID>>],
+    id: ValueID
+) -> PredicateRead {
+    let expression = addressof(expressions[id.index]);
+    if !expression->exits.normal
+        || !expression->pending.is_empty()
+        || !expression->temporary_backings.is_empty() =>
+        return .Statements;
+    match expression->kind {
+        .Local(binding) => return .Local(binding),
+        .Boolean(_) | .Integer(_) | .Floating(_) | .Character(_) => return .Literal,
+        .Binary(operation, left, right) if is_comparison(operation)
+            && scalar_read(program, expressions, left, 0) == .Plain
+            && scalar_read(program, expressions, right, 0) == .Plain =>
+            return .Compare(operation, left, right),
+        .Unary(.Not, operand) => return .Negate(operand),
+        .Field(base, field) if expression->has_place => {
+            let source = addressof(expressions[base.index]);
+            if !source->has_place => return .Statements;
+            match program.types[source->value_type.index].kind {
+                .Tuple(_) | .Record(_) => {},
+                _ => return .Statements,
+            }
+            // An enclosing read may borrow in place or copy a plain snapshot.
+            // In either case projecting the field needs no intermediate owner.
+            if delivery(program.type_contents, *source, .Read) != .Read
+                && !snapshot_data(program, source->value_type) =>
+                return .Statements;
+            return .Field(base, field);
+        },
+        _ => return .Statements,
+    }
+}
+
+enum MaterializedValue {
+    Direct(TargetExprID),
+    Owned(TargetLocalID),
+    Borrowed(TargetLocalID),
+    Success(TargetLocalID),
+    Unit,
+}
+
+private struct Materialization {
+    value: ValueID,
+    storage: MaterializedValue,
+}
+
+class OperandStorage {
+    unit: TypeID,
+    bindings: Vector<usize>,
+    materializations: Vector<Materialization>,
+
+    const fn new(unit: TypeID, binding_count: usize) -> OperandStorage {
+        var slots = Vector<usize>::with_capacity(binding_count);
+        for _ in 0..binding_count {
+            slots.push(absent);
+        }
+        return {
+            unit: unit,
+            bindings: &&slots,
+            ...
+        };
+    }
+
+    const fn binding_index(self, binding: usize) -> Lookup<TargetLocalID> {
+        let index = self.bindings[binding];
+        if index == absent => return .Missing;
+        return .Found({ index: index });
+    }
+
+    const fn has_value(self, value: ValueID) -> bool =>
+        self.materialized(value) < self.materializations.length();
+
+    const fn store(&self, id: ValueID, storage: MaterializedValue) {
+        self.materializations.push({
+            value: id,
+            storage: storage
+        });
+    }
+
+    const fn storage(self, id: ValueID) -> MaterializedValue {
+        let index = self.materialized(id);
+        assert(index < self.materializations.length(), "an operand is prepared before target use");
+        return self.materializations[index].storage;
+    }
+
+    const fn checkpoint(self) -> usize => self.materializations.length();
+
+    const fn activate_binding(&self, binding: usize, local: TargetLocalID) {
+        self.bindings[binding] = local.index;
+    }
+
+    const fn restore_binding(&self, binding: usize, slot: Lookup<TargetLocalID>) {
+        self.bindings[binding] = match slot {
+            .Found(local) => local.index,
+            .Missing => absent,
+        };
+    }
+
+    const fn new_owner(self, value: ValueID, first_local: usize) -> Lookup<TargetLocalID> =>
+        match self.storage(value) {
+            .Owned(local) if local.index >= first_local => .Found(local),
+            _ => .Missing,
+        };
+
+    private const fn materialized(self, value: ValueID) -> usize {
+        for index in 0..self.materializations.length() {
+            if self.materializations[index].value.index == value.index => return index;
+        }
+        return self.materializations.length();
+    }
+
+    const fn restore(&self, length: usize) => self.materializations.truncate(length);
+
+    // Built-in operators read a prepared slot. A consumer that takes its value
+    // can additionally transfer the owner or the successful payload.
+    const fn read(self, &tree: FunctionTree, scope: TargetScopeID, id: ValueID) -> TargetExprID =>
+        self.project(&tree, scope, self.storage(id), false);
+
+    const fn copy(self, &tree: FunctionTree, scope: TargetScopeID, id: ValueID) -> TargetExprID =>
+        match self.storage(id) {
+            .Owned(local) => tree.local_value(scope, local),
+            _ => self.read(&tree, scope, id),
+        };
+
+    const fn value(self, &tree: FunctionTree, scope: TargetScopeID, id: ValueID) -> TargetExprID =>
+        self.project(&tree, scope, self.storage(id), true);
+
+    private const fn project(
+        self,
+        &tree: FunctionTree,
+        scope: TargetScopeID,
+        storage: MaterializedValue,
+        transfer: bool
+    ) -> TargetExprID {
+        var value = TargetExprID {};
+        match storage {
+            .Direct(value) => return value,
+            .Borrowed(local) => return tree.local_value(scope, local),
+            .Unit => return tree.expression(scope, .Construct(type_ref(self.unit), [])),
+            .Owned(local) => {
+                tree.expose_owner(local);
+                value = tree.local_value(scope, local);
+            },
+            .Success(local) => {
+                let result = tree.local_value(scope, local);
+                value = tree.expression(scope, .SuccessValue(result));
+            },
+        }
+        return if transfer { tree.expression(scope, .Move(value)) } else { value };
+    }
+
+    const fn binding_value(
+        self,
+        &tree: FunctionTree,
+        scope: TargetScopeID,
+        binding: usize
+    ) -> TargetExprID {
+        let local = self.bindings[binding];
+        assert(local != absent, "source local activation precedes its target reference");
+        let value = tree.local_value(scope, { index: local });
+        return match tree.local_kind({ index: local }) {
+            .Deferred(_) => tree.expression(scope, .Dereference(value)),
+            _ => value,
+        };
+    }
+
+    const fn initializer_needs_scope(
+        self,
+        first: usize,
+        local: Lookup<TargetLocalID>,
+        program: CheckedProgramView,
+        expressions: [CheckedExpression<TypeID, Vector<TypeID>>]
+    ) -> bool {
+        for index in first..self.materializations.length() {
+            let materialized = self.materializations[index];
+            let owned = match materialized.storage {
+                .Owned(storage) => match local {
+                    .Found(previous) => storage.index != previous.index,
+                    .Missing => true,
+                },
+                .Success(_) => true,
+                .Direct(_) | .Borrowed(_) | .Unit => false,
+            };
+            if owned
+                && has(
+                    program.type_contents,
+                    expressions[materialized.value.index].value_type,
+                    .Storage
+                ) =>
+                return true;
+        }
+        return false;
+    }
+}

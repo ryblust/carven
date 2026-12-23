@@ -1,0 +1,190 @@
+import .contracts using { callable_state, source_effects, EffectsView }
+import semantic.program.access using {
+    ConflictView,
+    MutationEffect,
+    WriteBorrowEffect,
+    ReturnedBorrow
+}
+import semantic.program.model using {
+    CallableContract,
+    CallableHead,
+    CallableID,
+    CallTarget,
+    CheckedFunction,
+    ConstructionRequest,
+    ParameterContract
+}
+import semantic.type.canonical using TypeID;
+import semantic.type.forms using { FailureRef, TypeRef }
+
+struct EquationView<T, F> {
+    parameters: [ParameterContract<T>],
+    result: T,
+    failures: [F],
+    failure_explicit: bool,
+    mutations: [MutationEffect],
+    writes: [WriteBorrowEffect],
+    returned_borrows: [ReturnedBorrow],
+    precise_returned_storage: bool,
+    conflicts: ConflictView,
+    stable_reads: [bool],
+    constant: bool,
+    asynchronous: bool,
+    stops_test: bool,
+}
+
+private const fn equation_view<T, F>(
+    value: CallableContract<T, F>,
+    &&result: T
+) -> EquationView<T, F> {
+    assert(
+        value.state == .HeadReady
+        || value.state == .Prepared
+        || value.state == .FailuresOnly
+        || value.state == .FailureSolved
+        || value.state == .Closed,
+        "equations require completed signatures"
+    );
+    return {
+        parameters: value.parameters,
+        result: &&result,
+        failures: value.failures,
+        failure_explicit: value.failure_explicit,
+        mutations: value.mutations,
+        writes: value.writes,
+        returned_borrows: value.returned_borrows,
+        precise_returned_storage: value.precise_returned_storage,
+        conflicts: value.conflicts.view(),
+        stable_reads: value.stable_reads,
+        constant: value.constant,
+        asynchronous: value.asynchronous,
+        stops_test: value.stops_test,
+    };
+}
+
+// Only the solver and explicit pre-admission execution consume these facts.
+// They are equations under construction, never a completed callable interface.
+const fn equation(
+    callables: [CallableHead<TypeRef, FailureRef>],
+    callable: CallableID
+) -> EquationView<TypeRef, FailureRef> =>
+    match callables[callable.index].product {
+        .Ready(value) => {
+            let result = value.result;
+            equation_view(value, &&result)
+        },
+        .Unavailable | .Resolving => {
+            assert(false, "equation readers require completed signatures");
+        },
+    };
+
+const fn canonical_equation(
+    callables: [CallableHead<TypeID, TypeID>],
+    callable: CallableID
+) -> EquationView<TypeID, TypeID> =>
+    match callables[callable.index].product {
+        .Ready(value) => {
+            assert(
+                value.state == .Prepared || value.state == .FailureSolved || value.state == .Closed,
+                "execution equations require a prepared callable"
+            );
+            let result = value.result;
+            equation_view(value, &&result)
+        },
+        .Unavailable | .Resolving => {
+            assert(false, "equation readers require completed signatures");
+        },
+    };
+
+const fn require_preparation(
+    callables: [CallableHead<TypeRef, FailureRef>],
+    callable: CallableID
+) -> EquationView<TypeRef, FailureRef> throw ConstructionRequest {
+    match callable_state(callables, callable) {
+        .Prepared | .FailureSolved | .Closed => {},
+        .Pending | .Resolving | .HeadReady | .FailuresOnly => throw .Contract(callable, .Summary),
+    }
+    return equation(callables, callable);
+}
+
+const fn discovery_slot(indices: [usize], first: usize, index: usize) -> usize {
+    if index < first || index - first >= indices.length() => return ~0usize;
+    return indices[index - first];
+}
+
+// Empty/default scope admits only completed interfaces. The solver supplies
+// its actual closure membership; pre-admission execution uses Prepared facts.
+enum EquationScope {
+    Complete,
+    Solving([usize], usize),
+    Preparation,
+}
+
+const fn equation_allowed(
+    scope: EquationScope,
+    callables: [CallableHead<TypeRef, FailureRef>],
+    callable: CallableID
+) -> bool {
+    if callable_state(callables, callable) == .Closed => return true;
+    return match scope {
+        .Complete => false,
+        .Solving(indices, first) => discovery_slot(indices, first, callable.index) != ~0usize,
+        .Preparation => match callable_state(callables, callable) {
+            .Prepared | .FailureSolved => true,
+            _ => false,
+        },
+    };
+}
+
+const fn selected_equation(
+    scope: EquationScope,
+    callables: [CallableHead<TypeRef, FailureRef>],
+    callable: CallableID
+) -> EquationView<TypeRef, FailureRef> {
+    assert(
+        equation_allowed(scope, callables, callable),
+        "an unfinished callee belongs to the explicit solving or preparation scope"
+    );
+    return equation(callables, callable);
+}
+
+const fn selected_effects(
+    scope: EquationScope,
+    callables: [CallableHead<TypeRef, FailureRef>],
+    callable: CallableID
+) -> EffectsView<FailureRef> {
+    match scope {
+        .Complete => return source_effects(callables, callable),
+        .Solving(_, _) | .Preparation => {},
+    }
+    let current = selected_equation(scope, callables, callable);
+    return {
+        failures: current.failures,
+        mutations: current.mutations,
+        writes: current.writes,
+        returned_borrows: current.returned_borrows,
+        precise_returned_storage: current.precise_returned_storage,
+        conflicts: current.conflicts,
+        stable_reads: current.stable_reads,
+        stops_test: current.stops_test,
+    };
+}
+
+const fn equation_stable_read(
+    scope: EquationScope,
+    callables: [CallableHead<TypeRef, FailureRef>],
+    functions: [CheckedFunction],
+    target: CallTarget,
+    index: usize
+) -> bool {
+    let callable = match target {
+        .Source(callable) => callable,
+        .Instance(function) => functions[function.index].callable,
+    };
+    let source = match target {
+        .Source(_) => index,
+        .Instance(function) => functions[function.index].parameters[index].source_index,
+    };
+    let reads = selected_effects(scope, callables, callable).stable_reads;
+    return source < reads.length() && reads[source];
+}

@@ -1,0 +1,914 @@
+import .application using { application_substitution, application_substitution_view }
+import .check using { FunctionSummary, inspect_function }
+import .contracts using { callable_state, definition_source, lexical_owner, require_signature }
+import .equations using equation;
+import .substitution using {
+    append_callables,
+    body_callables,
+    substitute_body,
+    substitute_callable,
+    substitute_failure_refs,
+}
+import project.model using ParsedModule;
+import semantic.body.closure using inspect_closure;
+import semantic.body.context using {
+    BodyInput,
+    CoveredFailure,
+    SuspendedRegion,
+    body_state,
+    register_binding,
+    syntax_view
+}
+import semantic.body.preparation using { BodyDemands, body_demands }
+import semantic.body.realization using { discharge_inherited, inherit_constraints }
+import semantic.constant.capability using validate_source;
+import semantic.constant.initialization using module_type_input;
+import semantic.failure.graph using callable_failures;
+import semantic.flow.access.state using AccessProof;
+import semantic.product.proof.binding using {
+    BoundObservations,
+    InterfaceProof,
+    covers_bound_reads
+}
+import semantic.product.proof.evidence using { ConstructionWitness, EvidenceSnapshot }
+import semantic.program.catalog using {
+    Catalog,
+    CatalogView,
+    FunctionSource,
+    catalog_view,
+    declared_callable,
+    function_source_index,
+    source_slot,
+    publish_callable,
+    set_callable_state,
+    tracked_catalog,
+}
+import semantic.program.closures using { closure_input, closure_source }
+import semantic.program.inputs using { ExpectedInput, Inputs, ReadPort, tracked_values }
+import semantic.program.model using {
+    AnalysisError,
+    CallableContract,
+    CallableID,
+    CheckedFunctionBody,
+    ConstructionRequest,
+    NativeLink,
+    StaticRootID,
+    StaticValues,
+    has_loaded,
+}
+import semantic.program.resolution using native_target;
+import semantic.program.test using { inspect_test, validate_test_names }
+import semantic.program.work using consume_observation;
+import semantic.type.binding using bind_callable_uses;
+import semantic.type.canonical using CppName;
+import semantic.type.forms using { FailureRef, TypeRef }
+import semantic.type.graph using {
+    RecipeDependencies,
+    failure_callables,
+    prepare_applications,
+    substitute,
+    substitute_cpp_name,
+    type_callables,
+}
+import semantic.type.validation using validate_growth;
+import source.text using CompileError;
+import std::collections using { HashSet, Lookup }
+
+// A static observation can become available later. A root lookup can
+// also resolve differently in the instance even with identical arguments.
+const fn stable_flow(inputs: Inputs) -> bool {
+    for input in inputs.view() {
+        match input.read.subject {
+            .Static(_, _) | .RootLookup(_, _) | .RootType(_) => return false,
+            _ => {},
+        }
+    }
+    return true;
+}
+
+struct SourceContracts {
+    native_workers: bool,
+    products: Vector<SourceProduct>,
+    // Only product publication measures distinct source attempts across suspensions.
+    constructed: Lookup<HashSet<usize>>,
+    observations: BoundObservations,
+    expanded_proofs: usize,
+    selection_revision: usize,
+}
+
+const fn change_selection(&contracts: SourceContracts) {
+    contracts.selection_revision += 1;
+}
+
+enum SourceProductState {
+    Unprepared,
+    Constructed,
+    // The definition proof is complete, but its closure has not committed yet.
+    Validated,
+    // This callable has a completed interface; declarations also passed forall.
+    Complete,
+}
+
+// One owner keeps the typed implementation throughout construction and proof.
+// Advancing its state neither copies the body nor publishes an executable contract.
+struct SourceProduct {
+    state: SourceProductState,
+    implementation: CheckedFunctionBody<TypeRef, Vector<FailureRef>>,
+    summary: FunctionSummary,
+    // Reflow and admission invalidate the derived source dependency order.
+    dependencies: Lookup<RecipeDependencies>,
+    inputs: Inputs,
+    interface_proof: InterfaceProof,
+    stable_access: bool,
+    // Local to this admitted source. Never serialized or inherited by a specialization.
+    delivery: Lookup<AccessProof>,
+    demands: BodyDemands,
+    deferred_type_branch: bool,
+    suspended: Vector<SuspendedRegion>,
+    covered: Vector<CoveredFailure>,
+}
+
+const fn ensure_product_slots(&contracts: SourceContracts, count: usize) {
+    while contracts.products.length() < count {
+        contracts.products.push({
+            state: .Unprepared,
+            implementation: .Reserved,
+            dependencies: .Missing,
+            inputs: Inputs::new(),
+            interface_proof: .Source,
+            stable_access: false,
+            delivery: .Missing,
+            ...
+        });
+    }
+}
+
+const fn declaration_product(catalog: CatalogView, callable: CallableID) -> bool =>
+    declared_callable(catalog, catalog.callables[callable.index].definition).index
+    == callable.index;
+
+const fn source_flow_input(
+    modules: [ParsedModule],
+    catalog: CatalogView,
+    callable: CallableID,
+    values: StaticValues,
+    reads: ReadPort
+) -> BodyInput {
+    let definition = catalog.callables[callable.index].definition;
+    let location = definition_source(catalog.declarations, definition);
+    var input = module_type_input(
+        modules,
+        tracked_catalog(catalog, reads),
+        location.source,
+        tracked_values(values, reads)
+    );
+    input.lexical = lexical_owner(catalog.declarations, definition);
+    input.return_target = .Function(equation(catalog.callables, callable).result);
+    input.environment = .Callable(callable);
+    input.await_allowed = equation(catalog.callables, callable).asynchronous;
+    input.purpose = .Value;
+    return match closure_source(catalog, definition) {
+        .Found(source) => closure_input(input, source),
+        .Missing => input,
+    };
+}
+
+private const fn source_input(catalog: Catalog, callable: CallableID) -> FunctionSource {
+    let source = catalog.function_sources[function_source_index(catalog_view(catalog), callable)];
+    return {
+        callable: callable,
+        forwards:source.forwards,
+        result_binding: source.result_binding,
+        declaration: source.declaration,
+    };
+}
+
+// Construction checks one source contract without creating executable instances
+// or running effects. Only the coordinator supplies completed module values.
+private const fn source_product(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    callable: CallableID,
+    values: StaticValues
+) -> SourceProduct throw AnalysisError + ConstructionRequest {
+    let definition = catalog.callables[callable.index].definition;
+    let location = definition_source(catalog.output.declarations, definition);
+    if !consume_observation(
+        &catalog.observation_budget,
+        location.span.end as usize - location.span.start as usize
+    ) =>
+        throw ConstructionRequest::ObservationLimited;
+    bind_callable_uses(modules, &catalog, callable, ~0usize)?;
+    let signature = require_signature(catalog.callables, callable)?;
+    var state = body_state(false);
+    var inputs = Inputs::new();
+    let snapshot = catalog_view(catalog);
+    let port = inputs.port(modules, addressof(snapshot), addressof(values));
+    port.read(.Callable(callable, .Signature), .Require);
+    try {
+        let checked = match closure_source(snapshot, definition) {
+            .Found(source) => {
+                let failures = [callable_failures(callable)];
+                var input = source_flow_input(modules, snapshot, callable, values, port);
+                input.failures = failures;
+                inspect_closure(input, source, signature, &state)?
+            },
+            .Missing => inspect_function(
+                tracked_catalog(snapshot, port),
+                {
+                    syntax: syntax_view(
+                        modules[location.source].syntax,
+                        modules[location.source].source.bytes
+                    ),
+                    functions: modules[location.source].syntax.functions,
+                    source: source_input(catalog, callable),
+                    environment: .Callable(callable),
+                    values: tracked_values(values, port),
+                },
+                &state
+            )?,
+        };
+        inputs.finish_observed(snapshot, values);
+
+        let deferred_type_branch = state.deferred_type_branch;
+        let suspended = state.suspended;
+        let covered = state.covered;
+        var product = (&&state).output;
+        if declaration_product(snapshot, callable) => inherit_constraints(&product);
+        let implementation = match checked.implementation {
+            .Source => {
+                if signature.constant => validate_source(
+                    catalog.callables,
+                    catalog.output.functions,
+                    location.source,
+                    product,
+                    signature.parameters
+                )?;
+                CheckedFunctionBody<TypeRef, Vector<FailureRef>>::Source(&&product)
+            },
+            .Native(target, link) => CheckedFunctionBody<TypeRef, Vector<FailureRef>>::Native({
+                target: target,
+                link: link,
+                bindings: (&&product).bindings,
+            }),
+        };
+        validate_growth(&catalog)?;
+        var demands = match implementation {
+            .Source(body) => body_demands(body),
+            .Native(_) | .Provided(_) | .Reserved => BodyDemands {
+                failure_flow: true,
+                ...
+            },
+        };
+        if !suspended.is_empty() => demands.preparation = true;
+        return {
+            state: .Constructed,
+            implementation: &&implementation,
+            summary: (&&checked).summary,
+            dependencies: .Missing,
+            inputs: &&inputs,
+            interface_proof: .Source,
+            stable_access: false,
+            delivery: .Missing,
+            demands: demands,
+            deferred_type_branch: deferred_type_branch,
+            suspended: &&suspended,
+            covered: &&covered,
+        };
+    } catch {
+        CompileError(error) => throw AnalysisError {
+            module: location.source,
+            error: error,
+        },
+    }
+}
+
+const fn product_callables(catalog: CatalogView, &product: SourceProduct) -> Vector<CallableID> {
+    match product.dependencies {
+        .Found(value) => return Vector<CallableID>::from_slice(value.callables),
+        .Missing => {},
+    }
+    let result = derive_product_callables(catalog, product);
+    let callees = Vector<CallableID>::from_slice(result.callables);
+    product.dependencies = .Found(&&result);
+    return callees;
+}
+
+const fn derive_product_callables(
+    catalog: CatalogView,
+    product: SourceProduct
+) -> RecipeDependencies {
+    var dependencies = RecipeDependencies {};
+    var result = product.summary.callees;
+    for check in product.covered {
+        for reference in check.references {
+            append_callables(&result, failure_callables(catalog.type_forms, reference));
+        }
+    }
+    for reference in product.summary.actual {
+        append_callables(&result, failure_callables(catalog.type_forms, reference));
+    }
+    match product.implementation {
+        .Source(body) => {
+            dependencies = body_callables(catalog.type_forms, body);
+            append_callables(&result, dependencies.callables);
+        },
+        .Native(native) => {
+            for binding in native.bindings {
+                append_callables(&result, type_callables(catalog.type_forms, binding.value_type));
+            }
+            for part in native.target.parts {
+                for argument in part.arguments {
+                    append_callables(&result, type_callables(catalog.type_forms, argument));
+                }
+            }
+        },
+        .Provided(_) | .Reserved => assert(false, "a source product has completed construction"),
+    }
+    dependencies.callables = &&result;
+    return dependencies;
+}
+
+private const fn applied_product(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    source: CallableID,
+    target: CallableID,
+    &product: SourceProduct,
+    values: StaticValues
+) -> SourceProduct throw AnalysisError + ConstructionRequest {
+    if product.deferred_type_branch => return source_product(modules, &catalog, target, values)?;
+    let dependencies = product_callables(catalog_view(catalog), &product);
+    match product.dependencies {
+        .Found(facts) if facts.source_extent => return source_product(
+            modules,
+            &catalog,
+            target,
+            values
+        )?,
+        _ => {},
+    }
+    let environment = application_substitution(&catalog, source, target, dependencies)?;
+    let substitution = application_substitution_view(environment);
+    let implementation: CheckedFunctionBody<TypeRef, Vector<FailureRef>> = match product.implementation {
+        .Source(body) => .Source(substitute_body(&catalog.output.type_forms, body, substitution)),
+        .Native(native) => {
+            var bindings = native.bindings;
+            for index in 0..bindings.length() {
+                bindings[index].value_type = substitute(
+                    &catalog.output.type_forms,
+                    bindings[index].value_type,
+                    substitution
+                );
+            }
+            CheckedFunctionBody<TypeRef, Vector<FailureRef>>::Native({
+                target: substitute_cpp_name(
+                    &catalog.output.type_forms,
+                    native.target,
+                    substitution
+                ),
+                link: native.link,
+                bindings: &&bindings,
+            })
+        },
+        .Provided(_) | .Reserved => {
+            assert(false, "an applied product follows source construction");
+        },
+    };
+    var callees: Vector<CallableID> = [];
+    for callee in product.summary.callees {
+        append_callables(&callees, [substitute_callable(substitution, callee)]);
+    }
+    let actual = substitute_failure_refs(
+        &catalog.output.type_forms,
+        product.summary.actual,
+        substitution
+    );
+    prepare_applications(&catalog.output.type_forms);
+    return {
+        state: .Constructed,
+        implementation: &&implementation,
+        summary: {
+            callees: &&callees,
+            actual: &&actual,
+            direct_stop: product.summary.direct_stop,
+        },
+        dependencies: .Missing,
+        // The source product owns construction/forall evidence. Substitution
+        // only projects its recipes; this application records its own proof.
+        inputs: Inputs::from_reads([]),
+        interface_proof: .Source,
+        stable_access: false,
+        delivery: .Missing,
+        demands: product.demands,
+        deferred_type_branch: false,
+        suspended: [],
+        covered: [],
+    };
+}
+
+private const fn invalidate_applications(
+    &catalog: Catalog,
+    &contracts: SourceContracts,
+    original: CallableID
+) {
+    let definition = catalog.callables[original.index].definition;
+    for application in catalog.callables_by_definition[definition.index] {
+        if application.index == original.index => continue;
+        match contracts.products[application.index].state {
+            .Unprepared => continue,
+            .Complete => assert(false, "a completed application inherits a completed source proof"),
+            .Constructed | .Validated => {},
+        }
+        assert(
+            callable_state(catalog.callables, application) != .Closed,
+            "source reconstruction cannot invalidate an admitted application"
+        );
+        change_selection(&contracts);
+        contracts.products[application.index] = {
+            state: .Unprepared,
+            implementation: .Reserved,
+            dependencies: .Missing,
+            inputs: Inputs::new(),
+            interface_proof: .Source,
+            stable_access: false,
+            delivery: .Missing,
+            ...
+        };
+        set_callable_state(&catalog, application, .HeadReady);
+    }
+}
+
+// A selection can retain an unfinished product only if preparation would
+// reuse it without constructing it or invalidating another application.
+const fn prepared_product_current(
+    contracts: SourceContracts,
+    callable: CallableID,
+    original: CallableID,
+    evidence: EvidenceSnapshot,
+    witness: ptr<&ConstructionWitness>
+) -> bool {
+    match contracts.products[callable.index].state {
+        .Unprepared => return false,
+        .Validated | .Complete => return true,
+        .Constructed => {},
+    }
+    if original.index != callable.index {
+        match contracts.products[original.index].state {
+            .Unprepared => return false,
+            .Validated | .Complete => {},
+            .Constructed => {
+                let inputs = addressof(contracts.products[original.index].inputs);
+                if !inputs->valid_construction_in(evidence) => return false;
+                if witness != nullptr => inputs->retain_construction(&*witness);
+            },
+        }
+    }
+    let inputs = addressof(contracts.products[callable.index].inputs);
+    if !inputs->valid_construction_in(evidence) => return false;
+    if witness != nullptr => inputs->retain_construction(&*witness);
+    return true;
+}
+
+const fn prepare_product(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    &contracts: SourceContracts,
+    callable: CallableID,
+    values: StaticValues
+) -> void throw AnalysisError + ConstructionRequest {
+    ensure_product_slots(&contracts, catalog.callables.length());
+    // A completed forall proof owns its construction across suspension. Its
+    // inputs were completed before validation; later requests only add products.
+    match contracts.products[callable.index].state {
+        .Validated | .Complete => return,
+        .Unprepared | .Constructed => {},
+    }
+
+    let definition = catalog.callables[callable.index].definition;
+    let original = declared_callable(catalog_view(catalog), definition);
+    // Revalidate the one source construction owner before accepting a derived
+    // working body. A replaced source synchronously invalidates its projections.
+    if original.index != callable.index =>
+        prepare_product(modules, &catalog, &contracts, original, values)?;
+    match contracts.products[callable.index].state {
+        .Validated | .Complete => return,
+        .Constructed => {
+            if contracts.products[callable.index].inputs.valid_construction(
+                modules,
+                catalog_view(catalog),
+                values
+            ) =>
+                return;
+            // A construction choice cannot be repaired by overwriting its read
+            // evidence. Rebuild it against the completed input instead.
+            change_selection(&contracts);
+            set_callable_state(&catalog, callable, .HeadReady);
+        },
+        .Unprepared => {},
+    }
+    require_signature(catalog.callables, callable)?;
+    if original.index == callable.index {
+        match &contracts.constructed {
+            .Found(&checked) => {
+                let index = callable.index;
+                checked.insert(&&index);
+            },
+            .Missing => {},
+        }
+    }
+    let product = if original.index == callable.index {
+        source_product(modules, &catalog, callable, values)?
+    } else {
+        match contracts.products[original.index].implementation {
+            .Reserved => prepare_implementation(modules, &catalog, &contracts, original, values)?,
+            _ => {},
+        }
+        applied_product(
+            modules,
+            &catalog,
+            original,
+            callable,
+            &contracts.products[original.index],
+            values
+        )?
+    };
+    ensure_product_slots(&contracts, catalog.callables.length());
+    if original.index == callable.index => invalidate_applications(&catalog, &contracts, original);
+
+    if callable.index == original.index {
+        let slot = source_slot(catalog_view(catalog), callable);
+        if slot < catalog.function_sources.length() {
+            catalog.function_sources[slot].forwards = match product.implementation {
+                .Source(body) if product.suspended.is_empty()
+                    && body.bindings.length() == 1
+                    && body.expressions.length() == 1 => {
+                    let region = body.regions[body.region.index];
+                    let returns = match region.result {
+                        .Present(_) => region.statements.is_empty(),
+                        .Absent if region.statements.length() == 1 =>
+                            match region.statements[0].kind {
+                                .Return(_) => true,
+                                _ => false,
+                            },
+                        _ => false,
+                    };
+                    returns
+                    && match body.expressions[0].kind {
+                        .Local(slot) => slot == 0,
+                        _ => false,
+                    }
+                },
+                _ => false,
+            };
+        }
+    }
+    contracts.products[callable.index] = &&product;
+}
+
+private const fn preflight_test(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    source: usize,
+    declaration: usize,
+    values: StaticValues
+) -> void throw AnalysisError + ConstructionRequest {
+    try {
+        var state = body_state(false);
+        inspect_test(
+            catalog_view(catalog),
+            {
+                syntax: syntax_view(modules[source].syntax, modules[source].source.bytes),
+                tests: modules[source].syntax.tests,
+                source: source,
+                declaration: declaration,
+                environment: .Module,
+                values: values,
+            },
+            &state
+        )?;
+    } catch {
+        CompileError(error) => throw AnalysisError {
+            module: source,
+            error: error
+        },
+    }
+}
+
+const fn preflight_tests(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    values: StaticValues,
+    sources: [usize]
+) -> void throw AnalysisError + ConstructionRequest {
+    for source in sources {
+        try {
+            validate_test_names(modules[source].syntax.tests)?;
+        } catch {
+            CompileError(error) => throw AnalysisError {
+                module: source,
+                error: error
+            },
+        }
+        for declaration in 0..modules[source].syntax.tests.length() {
+            preflight_test(modules, &catalog, source, declaration, values)?;
+        }
+    }
+}
+
+// Products acquire their one checked call graph when their source is requested.
+const fn prepare_sources(catalog: CatalogView) -> SourceContracts {
+    var result = SourceContracts {
+        constructed: .Missing,
+        observations: BoundObservations::new(),
+        ...
+    };
+    ensure_product_slots(&result, catalog.callables.length());
+    return result;
+}
+
+// The caller validates a whole dependency component before this atomic handoff.
+// A completed interface owns no implementation; execution or generation asks for
+// that implementation explicitly through prepare_implementation.
+const fn publish_interface(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    &contracts: SourceContracts,
+    callable: CallableID,
+    &&interface: CallableContract<TypeRef, FailureRef>,
+    &&proof: InterfaceProof,
+    requires_preparation: bool,
+    &&constant_reads: Vector<StaticRootID>,
+    &&implementation_callees: Vector<CallableID>
+) {
+    assert(interface.state == .Closed);
+    change_selection(&contracts);
+    ensure_product_slots(&contracts, catalog.callables.length());
+    contracts.products[callable.index] = {
+        state: .Complete,
+        implementation: .Reserved,
+        summary: {
+            callees: &&implementation_callees,
+            actual: [],
+            direct_stop: false,
+        },
+        dependencies: .Missing,
+        inputs: Inputs::new(),
+        interface_proof: &&proof,
+        stable_access: false,
+        delivery: .Missing,
+        demands: {
+            preparation: requires_preparation,
+            constant_reads: &&constant_reads,
+            failure_flow: true,
+            ...
+        },
+        deferred_type_branch: false,
+        suspended: [],
+        covered: [],
+    };
+    publish_callable(modules, &catalog, callable, &&interface);
+}
+
+// An admitted native declaration with no target type arguments needs only
+// its current ABI. Its closed proof already covers parameter names, the
+// result's provenance and async constraints. Target arguments may have their
+// own type recipes and go through ordinary reconstruction.
+private const fn prepare_proven_native(
+    modules: [ParsedModule],
+    catalog: Catalog,
+    &product: SourceProduct,
+    callable: CallableID,
+    values: StaticValues
+) -> bool throw AnalysisError + ConstructionRequest {
+    match product.interface_proof {
+        .Imported(_) => {},
+        .Source | .Deferred(_) => return false,
+    }
+    if !declaration_product(catalog_view(catalog), callable) => return false;
+    match closure_source(catalog_view(catalog), catalog.callables[callable.index].definition) {
+        .Found(_) => return false,
+        .Missing => {},
+    }
+    let definition = catalog.callables[callable.index].definition;
+    let location = definition_source(catalog.output.declarations, definition);
+    let source = source_input(catalog, callable);
+    let syntax = addressof(modules[location.source].syntax.functions[source.declaration]);
+    match syntax->body {
+        .Source(_) => return false,
+        .Native(native) => {
+            for part in native.target.parts {
+                if !part.arguments.is_empty() => return false;
+            }
+            let signature = equation(catalog.callables, callable);
+            var state = body_state(false);
+            for index in 0..syntax->parameters.length() {
+                let parameter = syntax->parameters[index];
+                let name: str = match modules[location.source].syntax.binding_targets[
+                    parameter.target.index
+                ].kind {
+                    .Name(name) => name,
+                    .Tuple(_) => "_",
+                };
+                register_binding(
+                    &state,
+                    name,
+                    parameter.span,
+                    signature.parameters[index].value_type,
+                    .Parameter(index)
+                );
+            }
+
+            let target = if native.implicit {
+                CppName<TypeRef> {
+                    scope: .Global,
+                    ...
+                }
+            } else {
+                try {
+                    native_target(
+                        source_flow_input(
+                            modules,
+                            catalog_view(catalog),
+                            callable,
+                            values,
+                            ReadPort::none()
+                        ),
+                        native.target,
+                        location.span,
+                        &state
+                    )?
+                } catch {
+                    CompileError(error) => throw AnalysisError {
+                        module: location.source,
+                        error: error,
+                    },
+                }
+            };
+
+            product.summary.actual = [callable_failures(callable)];
+            product.summary.direct_stop = !signature.asynchronous;
+            product.implementation = .Native({
+                target: &&target,
+                link: if native.implicit { NativeLink::Provider(definition) } else { .Symbol },
+                bindings: (&&state).output.bindings,
+            });
+            return true;
+        },
+    }
+}
+
+// A prepared job retains its own construction evidence, independent of any
+// tentative source product that was later replaced by archive publication.
+const fn admitted_preparation(
+    &contracts: SourceContracts,
+    callable: CallableID,
+    observed: [ExpectedInput]
+) -> bool {
+    if contracts.products[callable.index].state != .Complete => return false;
+    return match contracts.products[callable.index].interface_proof {
+        .Imported(proof) => {
+            contracts.expanded_proofs += 1;
+            covers_bound_reads(proof.inputs, contracts.observations, callable, observed)
+        },
+        .Source | .Deferred(_) => false,
+    };
+}
+
+// Reconstruct the implementation from the current source under its already
+// validated interface. This never lowers the interface's completion state or
+// repeats its source proof/SCC admission. Construction requests remain ordinary
+// coordinator obligations and cannot publish a partial implementation.
+const fn prepare_implementation(
+    modules: [ParsedModule],
+    &catalog: Catalog,
+    &contracts: SourceContracts,
+    callable: CallableID,
+    values: StaticValues
+) -> void throw AnalysisError + ConstructionRequest {
+    match contracts.products[callable.index].implementation {
+        .Reserved => {},
+        _ => return,
+    }
+    assert(callable_state(catalog.callables, callable) == .Closed);
+    assert(contracts.products[callable.index].state == .Complete);
+    match contracts.products[callable.index].interface_proof {
+        .Deferred(_) => throw ConstructionRequest::InterfaceInputs(callable),
+        _ => {},
+    }
+
+    change_selection(&contracts);
+    if prepare_proven_native(
+        modules,
+        catalog,
+        &contracts.products[callable.index],
+        callable,
+        values
+    )? {
+        return;
+    }
+
+    let definition = catalog.callables[callable.index].definition;
+    let original = declared_callable(catalog_view(catalog), definition);
+    var product = if original.index == callable.index {
+        source_product(modules, &catalog, callable, values)?
+    } else {
+        prepare_implementation(modules, &catalog, &contracts, original, values)?;
+        applied_product(
+            modules,
+            &catalog,
+            original,
+            callable,
+            &contracts.products[original.index],
+            values
+        )?
+    };
+
+    let covered = match contracts.products[callable.index].interface_proof {
+        .Imported(proof) => {
+            contracts.expanded_proofs += 1;
+            covers_bound_reads(
+                proof.inputs,
+                contracts.observations,
+                callable,
+                product.inputs.view()
+            )
+        },
+        .Source => contracts.products[callable.index].inputs.covers(product.inputs),
+        .Deferred(_) => false,
+    };
+    assert(
+        product.inputs.complete()
+        && product.inputs.valid_construction(modules, catalog_view(catalog), values)
+        && covered,
+        "a reconstructed implementation requires the same facts as its completed proof"
+    );
+
+    discharge_product(&product);
+    // Preserve the completed interface's evidence; materialization owns only
+    // implementation facts. The source and its consumed products were validated
+    // before publish_interface, including source-wide forall obligations.
+    // The temporary construction's Inputs are not a second proof owner.
+    // Move its whole owner after retaining the validated evidence in place.
+    product.inputs = contracts.products[callable.index].inputs.copy();
+    product.interface_proof = contracts.products[callable.index].interface_proof;
+    product.state = .Complete;
+    contracts.products[callable.index] = &&product;
+}
+
+private const fn independent_failure_product(
+    catalog: CatalogView,
+    &contracts: SourceContracts,
+    callable: CallableID,
+    values: StaticValues
+) -> bool {
+    match missing_static_value(contracts.products[callable.index], values) {
+        .Found(_) => return false,
+        .Missing => {},
+    }
+    let inputs = product_callables(catalog, &contracts.products[callable.index]);
+    for input in inputs {
+        match callable_state(catalog.callables, input) {
+            .FailuresOnly | .FailureSolved | .Closed => {},
+            _ => return false,
+        }
+    }
+    return true;
+}
+
+const fn independent_failure_argument(
+    catalog: CatalogView,
+    &contracts: SourceContracts,
+    callable: CallableID,
+    values: StaticValues
+) -> bool {
+    let original = declared_callable(catalog, catalog.callables[callable.index].definition);
+    return independent_failure_product(catalog, &contracts, callable, values)
+        && (original.index == callable.index
+            || independent_failure_product(catalog, &contracts, original, values));
+}
+
+const fn missing_static_value(
+    product: SourceProduct,
+    values: StaticValues
+) -> Lookup<StaticRootID> {
+    for input in product.inputs.view() {
+        if input.read.demand != .Require => continue;
+        match input.read.subject {
+            .Static(root, purpose) if !has_loaded(values.loaded, root, purpose) =>
+                return .Found(root),
+            _ => {},
+        }
+    }
+    return .Missing;
+}
+
+const fn discharge_product(&product: SourceProduct) {
+    product.covered = [];
+    product.dependencies = .Missing;
+    match product.implementation {
+        .Source(&body) => discharge_inherited(&body),
+        .Native(_) => {},
+        .Provided(_) | .Reserved => assert(false, "source proof follows construction"),
+    }
+}

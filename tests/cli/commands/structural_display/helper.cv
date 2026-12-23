@@ -1,7 +1,0 @@
-struct DisplayCell {
-    value: i32
-}
-
-const fn show_cells(values: [[DisplayCell; 1]]) {
-    println(values);
-}

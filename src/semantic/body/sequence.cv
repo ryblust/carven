@@ -1,0 +1,597 @@
+import .binding using { check_iteration_binding, pending_target, local_value, selected_initializer }
+import .branches using check_inactive;
+import .context using {
+    SequenceFrame,
+    BodyInput,
+    BodyState,
+    local_id_index,
+    ValueFact,
+    append_value,
+    expanded_input
+}
+import .conversion using explicit_type;
+import .draft using { Scope, checkpoint, rollback, scope, restore }
+import .expr using {
+    check_expression,
+    component,
+    independent,
+    ungrouped,
+    needs_destination,
+    source_builtin
+}
+import .iteration using { check_iterable, enter_step, expansion, iteration_cursor }
+import .preparation using iteration_path;
+import .scope using Local;
+import frontend.parsing.tree using { ForForm, ExprID }
+import semantic.constant.request using check_extent;
+import semantic.program.catalog using require_type;
+import semantic.program.model using { CheckedOptionalValue, ConstructionRequest, ValueID }
+import semantic.program.work using require_construction;
+import semantic.type.canonical using TypeID;
+import semantic.type.forms using TypeRef;
+import semantic.type.identity using { require_bound }
+import semantic.type.proof using prove;
+import semantic.type.query using {
+    ExpectedType,
+    ExtentKnowledge,
+    TypeModel,
+    body_type_model,
+    extent_value,
+    field_type,
+    prove_same_type,
+    provided_type,
+    shape
+}
+import source.text using { CompileError, Span, compile_error }
+
+private const fn check_unused_element(
+    input: BodyInput,
+    source: ExprID,
+    &state: BodyState,
+    expected: ExpectedType
+) -> TypeRef throw CompileError + ConstructionRequest {
+    let draft = checkpoint(state);
+    state.construction = .CheckOnly;
+    try {
+        let value = check_expression(input, source, &state, expected)?;
+        let result = state.output.expressions[value.index].value_type;
+        rollback(&state, draft);
+        return result;
+    } catch {
+        CompileError(_) | ConstructionRequest(_) => {
+            rollback(&state, draft);
+            rethrow;
+        },
+    }
+}
+
+private struct SequenceContext {
+    element: ExpectedType,
+    array: bool
+}
+
+private const fn sequence_context(
+    model: TypeModel,
+    expected: ExpectedType,
+    count: ExtentKnowledge,
+    span: Span
+) -> SequenceContext throw CompileError =>
+    match expected {
+        .Infer => {
+            element: .Infer,
+            array: true
+        },
+        .Type(type) => match shape(model, type) {
+            .Array(element, extent) => {
+                match (extent_value(model, extent), count) {
+                    (.Known(value), .Known(actual)) if value != actual => throw compile_error(
+                        span,
+                        "array literal length differs from its expected extent"
+                    ),
+                    _ => {},
+                }
+                SequenceContext {
+                    element: .Type(element),
+                    array: true
+                }
+            },
+            .Slice(element) => {
+                element: .Type(element),
+                array: true
+            },
+            .Vector(element) => {
+                element: .Type(element),
+                array: false
+            },
+            _ => throw compile_error(
+                span,
+                "a sequence literal requires array, Vector, or slice context"
+            ),
+        },
+    };
+
+private const fn finish(
+    input: BodyInput,
+    span: Span,
+    &state: BodyState,
+    element_context: ExpectedType,
+    array: bool,
+    count: usize,
+    &&values: Vector<ValueID>
+) -> ValueID throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    let element_type = explicit_type(element_context, span)?;
+    if !array && prove(model, element_type, .VectorElement) == .No =>
+        throw compile_error(span, "Vector elements cannot contain borrowed storage or operations");
+    let value_type = if array {
+        match element_type {
+            .Concrete(id) => TypeRef::Concrete(require_type(input.catalog, .Array(id, count))?),
+            .Bound(_) => require_bound(
+                input.catalog.type_forms,
+                .Array(element_type, .Known(count))
+            )?,
+        }
+    } else {
+        provided_type(model, .Vector, [.Type(element_type)])?
+    };
+    return append_value(
+        &state,
+        if array { .Array(&&values) } else { .VectorLiteral(&&values) },
+        value_type,
+        span,
+        ValueFact {}
+    );
+}
+
+const fn repeat_value(
+    input: BodyInput,
+    id: ExprID,
+    element: ExprID,
+    count_source: ExprID,
+    &state: BodyState,
+    expected: ExpectedType
+) -> ValueID throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    let count = try {
+        check_extent(input, count_source, &state)?
+    } catch {
+        ConstructionRequest(request) => match request {
+            .StaticBinding(_, _, _) if state.demand != .None => {
+                state.construction = .CheckOnly;
+                let context = sequence_context(
+                    model,
+                    expected,
+                    .Pending,
+                    input.syntax.expressions[id.index].span
+                )?;
+                match context.element {
+                    .Type(_) => { component(input, element, &state, context.element)?; },
+                    .Infer => independent(input, element, &state)?,
+                }
+                rethrow;
+            },
+            _ => rethrow,
+        },
+    };
+    let checking = state.construction == .CheckOnly;
+    require_construction(input, id, if checking { 1 } else { count })?;
+    let span = input.syntax.expressions[id.index].span;
+    let context = sequence_context(model, expected, .Known(count), span)?;
+    var element_context = context.element;
+    var expansion = iteration_path(
+        input.expansion,
+        {
+            site: id,
+            ordinal: 0
+        }
+    );
+    var values: Vector<ValueID> = [];
+    if checking || count == 0 {
+        element_context = .Type(
+            check_unused_element(
+                expanded_input(input, expansion),
+                element,
+                &state,
+                element_context
+            )?
+        );
+    } else {
+        for ordinal in 0..count {
+            expansion.last().ordinal = ordinal;
+            let value = check_expression(
+                expanded_input(input, expansion),
+                element,
+                &state,
+                element_context
+            )?;
+            element_context = .Type(state.output.expressions[value.index].value_type);
+            values.push(value);
+        }
+    }
+    return finish(input, span, &state, element_context, context.array, count, &&values)?;
+}
+
+private const fn tuple_type(
+    input: BodyInput,
+    &&types: Vector<TypeRef>
+) -> TypeRef throw ConstructionRequest {
+    if types.is_empty() => return source_builtin(input.catalog, .Void);
+    var elements: Vector<TypeID> = [];
+    for i in 0..types.length() {
+        match types[i] {
+            .Concrete(id) => elements.push(id),
+            .Bound(_) => return require_bound(input.catalog.type_forms, .Tuple(&&types))?,
+        }
+    }
+    return .Concrete(require_type(input.catalog, .Tuple(&&elements))?);
+}
+
+const fn tuple_value(
+    input: BodyInput,
+    elements: [ExprID],
+    span: Span,
+    &state: BodyState,
+    expected: ExpectedType
+) -> ValueID throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    let context = match expected {
+        .Type(type) => match shape(model, type) {
+            .Tuple(count) if count == elements.length() => expected,
+            _ => ExpectedType::Infer,
+        },
+        .Infer => expected,
+    };
+    var values: Vector<ValueID> = [];
+    var solved: Vector<(ExprID, TypeRef)> = [];
+    for index in 0..elements.length() {
+        let target = match context {
+            .Infer => ExpectedType::Infer,
+            .Type(type) => .Type(field_type(model, type, index)),
+        };
+        match component(input, elements[index], &state, target)? {
+            .Found(value) => {
+                let type = state.output.expressions[value.index].value_type;
+                if values.length() == index {
+                    values.push(value);
+                } else {
+                    solved.push((elements[index], type));
+                }
+            },
+            .Missing(facts) => solved.append(facts),
+        }
+    }
+    // Only an incomplete tuple needs a sparse result. Keep the normal path dense.
+    if values.length() != elements.length() {
+        for i in 0..values.length() {
+            solved.push((elements[i], state.output.expressions[values[i].index].value_type));
+        }
+        throw ConstructionRequest::StaticBinding(input.module, span, &&solved);
+    }
+    return finish_tuple(input, span, &state, &&values)?;
+}
+
+private const fn finish_tuple(
+    input: BodyInput,
+    span: Span,
+    &state: BodyState,
+    &&values: Vector<ValueID>
+) -> ValueID throw ConstructionRequest {
+    var types: Vector<TypeRef> = [];
+    for value in values {
+        types.push(state.output.expressions[value.index].value_type);
+    }
+    let type = tuple_type(input, &&types)?;
+    return append_value(&state, .Tuple(&&values), type, span, ValueFact {});
+}
+
+const fn sequence_value(
+    input: BodyInput,
+    elements: [ExprID],
+    span: Span,
+    &state: BodyState,
+    expected: ExpectedType
+) -> ValueID throw CompileError + ConstructionRequest {
+    let context = sequence_context(
+        body_type_model(input),
+        expected,
+        .Known(elements.length()),
+        span
+    )?;
+    var element_context = context.element;
+    if elements.is_empty() {
+        match element_context {
+            .Infer => throw compile_error(
+                span,
+                "an empty sequence literal requires an explicit array or Vector type"
+            ),
+            .Type(_) => {}
+        }
+    }
+    var values: Vector<ValueID> = [];
+    var missing = false;
+    for element in elements {
+        if missing
+            && match element_context {
+                .Infer => needs_destination(input, element),
+                _ => false,
+            }
+        {
+            independent(input, element, &state)?;
+            continue;
+        }
+        match component(input, element, &state, element_context)? {
+            .Found(value) => {
+                if !missing =>
+                    element_context = .Type(state.output.expressions[value.index].value_type);
+                values.push(value);
+            },
+            .Missing(_) => { missing = true; },
+        }
+    }
+    if missing => throw ConstructionRequest::StaticBinding(input.module, span, []);
+    return finish(
+        input,
+        span,
+        &state,
+        element_context,
+        context.array,
+        elements.length(),
+        &&values
+    )?;
+}
+
+const fn local_sequence(
+    input: BodyInput,
+    form: ForForm,
+    item: ExprID,
+    span: Span,
+    &state: BodyState
+) -> CheckedOptionalValue throw CompileError + ConstructionRequest {
+    var current = SequenceFrame {};
+    match &state.initializer {
+        .Selected(_, &frames) => { current = frames.pop(); },
+        _ => return start_sequence(input, form, item, span, &state, .Infer, true)?,
+    }
+    let before = scope(state);
+    state.locals.append(current.bindings);
+    return finish_sequence(input, item, span, &state, .Infer, true, before, &&current)?;
+}
+
+const fn expand_sequence(
+    input: BodyInput,
+    form: ForForm,
+    item: ExprID,
+    span: Span,
+    &state: BodyState,
+    expected: ExpectedType
+) -> ValueID throw CompileError + ConstructionRequest {
+    return match start_sequence(input, form, item, span, &state, expected, false)? {
+        .Present(id) => id,
+        .Absent => assert(false, "only an inferred local can suspend"),
+    };
+}
+
+// Check the same initializer as a real iteration, without requesting an
+// element or forcing different static arms to produce one common type.
+private const fn check_pending_item(
+    input: BodyInput,
+    item: ExprID,
+    &state: BodyState,
+    infer_local: bool,
+    empty: bool
+) throw CompileError + ConstructionRequest {
+    let source = ungrouped(input, item);
+    if infer_local && selected_initializer(input, source) {
+        let mark = checkpoint(state);
+        state.demand = .Checking;
+        state.construction = .CheckOnly;
+        try {
+            local_value(input, item, .Infer, &state)?;
+        } catch {
+            ConstructionRequest(request) => match request {
+                .StaticBinding(_, _, _) => {},
+                _ => rethrow,
+            },
+        }
+        rollback(&state, mark);
+    } else if empty {
+        check_inactive(
+            input,
+            {
+                statements: [],
+                tail: .Value(item),
+                span: input.syntax.expressions[item.index].span,
+                braced: false
+            },
+            &state,
+            .Infer,
+            .Value,
+            false
+        )?;
+    } else {
+        independent(input, item, &state)?;
+    }
+}
+
+private const fn start_sequence(
+    input: BodyInput,
+    form: ForForm,
+    item: ExprID,
+    span: Span,
+    &state: BodyState,
+    expected: ExpectedType,
+    infer_local: bool
+) -> CheckedOptionalValue throw CompileError + ConstructionRequest {
+    let header = match check_iterable(input, form, span, &state)? {
+        .Found(result) => result,
+        .Missing => {
+            pending_target(input, form.target, &state);
+            check_pending_item(input, item, &state, infer_local, false)?;
+            throw ConstructionRequest::StaticBinding(input.module, span, []);
+        },
+    };
+    let items = match expansion(input, header, form.iterable, span, &state)? {
+        .Found(value) => value,
+        .Missing => {
+            check_iteration_binding(
+                input,
+                form.target,
+                header.element,
+                .Static,
+                .Read,
+                .Runtime,
+                &state
+            )?;
+            check_pending_item(input, item, &state, infer_local, false)?;
+            throw ConstructionRequest::StaticBinding(input.module, span, []);
+        },
+    };
+    let before = scope(state);
+    let target = check_iteration_binding(
+        input,
+        form.target,
+        header.element,
+        .Static,
+        .Read,
+        if items.limit == 0 { .Runtime } else { items.storage },
+        &state
+    )?;
+    let local = local_id_index(state, target.holder);
+    if local >= state.locals.length() =>
+        throw compile_error(span, "static iteration needs a named binding");
+    if items.limit == 0 => check_pending_item(input, item, &state, infer_local, true)?;
+    return finish_sequence(
+        input,
+        item,
+        span,
+        &state,
+        expected,
+        infer_local,
+        before,
+        {
+            source: items.source,
+            limit: items.limit,
+            cursor: iteration_cursor(input, form.iterable),
+            ...
+        }
+    )?;
+}
+
+private enum ExpansionTarget {
+    Infer,
+    Pending,
+    Tuple(TypeRef, usize),
+    Sequence(SequenceContext),
+}
+
+// Only a suspended element owns a snapshot of its lexical bindings. Carry the
+// checked prefix through retries without copying the values or selecting again.
+private const fn finish_sequence(
+    input: BodyInput,
+    item: ExprID,
+    span: Span,
+    &state: BodyState,
+    expected: ExpectedType,
+    infer_local: bool,
+    before: Scope,
+    &&saved:SequenceFrame
+) -> CheckedOptionalValue throw CompileError + ConstructionRequest {
+    var frame = &&saved;
+    let local = before.locals;
+    let model = body_type_model(input);
+    let extent: ExtentKnowledge = match frame.source {
+        .Text(_) => .Pending,
+        _ => .Known(frame.limit),
+    };
+    let target = match expected {
+        .Type(t) => match shape(model, t) {
+            .Tuple(n) => ExpansionTarget::Tuple(t, n),
+            .Array(_, _) | .Vector(_) | .Slice(_) =>
+                .Sequence(sequence_context(model, expected, extent, span)?),
+            .Parameter(_) => .Pending,
+            _ => .Infer,
+        },
+        .Infer => .Infer,
+    };
+    var pending = match target {
+        .Pending => true,
+        _ => false,
+    };
+    var resume = !frame.bindings.is_empty();
+    var count = frame.values.length();
+    while resume || frame.cursor.offset < frame.limit {
+        let i = count;
+        count += 1;
+        let goal = match target {
+            .Tuple(type, n) if i < n => ExpectedType::Type(field_type(model, type, i)),
+            .Tuple(_, _) => throw compile_error(
+                span,
+                "tuple length differs from its expected arity"
+            ),
+            .Sequence(sequence) => sequence.element,
+            .Infer | .Pending => .Infer,
+        };
+        if !resume => enter_step(input, &state, local, frame.source, &frame.cursor, i, 2, span)?;
+        resume = false;
+        if match (target, goal) {
+            (.Pending, _) => true,
+            (_, .Type(t)) => match shape(model, t) {
+                .Parameter(_) => true,
+                _ => false,
+            },
+            _ => false,
+        } {
+            independent(expanded_input(input, frame.cursor.path), item, &state)?;
+            pending = true;
+            continue;
+        }
+        if infer_local {
+            match local_value(expanded_input(input, frame.cursor.path), item, goal, &state)? {
+                .Present(value) => frame.values.push(value),
+                .Absent => {
+                    frame.bindings = Vector<Local>::from_slice(
+                        state.locals.slice(local, state.locals.length())
+                    );
+                    match &state.initializer {
+                        .Waiting(_, _, &frames) => frames.push(&&frame),
+                        _ => assert(false, "an incomplete element waits for a selector"),
+                    }
+                    restore(&state, before);
+                    return .Absent;
+                },
+            }
+        } else {
+            let value = check_expression(
+                expanded_input(input, frame.cursor.path),
+                item,
+                &state,
+                goal
+            )?;
+            frame.values.push(value);
+        }
+    }
+    restore(&state, before);
+    match target {
+        .Tuple(_, n) if n != count => throw compile_error(
+            span,
+            "tuple length differs from its expected arity"
+        ),
+        .Sequence(sequence) => {
+            if extent == .Pending => sequence_context(model, expected, .Known(count), span)?;
+            if !pending => return .Present(
+                finish(
+                    input,
+                    span,
+                    &state,
+                    sequence.element,
+                    sequence.array,
+                    count,
+                    (&&frame).values
+                )?
+            );
+        },
+        _ => {},
+    }
+    if pending => throw ConstructionRequest::StaticBinding(input.module, span, []);
+    return .Present(finish_tuple(input, span, &state, (&&frame).values)?);
+}

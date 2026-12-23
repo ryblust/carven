@@ -1,6 +1,0 @@
-private import(cpp) async fn query(&&text: String) -> String;
-
-async fn preview(&&text: String) -> String {
-    let response = await query(&&text);
-    return f"updated: {response}";
-}

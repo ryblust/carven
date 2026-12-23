@@ -1,0 +1,282 @@
+import .display using { display_dependencies, display_prelude }
+import .header using render_signature;
+import .literal using { quote_text, source_site, text_view }
+import .native using native_owner;
+import .output using { BodyOutput, ModuleDependencies }
+import .spelling using carrier_type;
+import backend.product.artifact using ModuleBody;
+import backend.target.name using { display_name, encode }
+import backend.target.plan using {
+    TargetPlanView,
+    function_name,
+    function_namespace,
+    name_spelling,
+    type_ref,
+    type_spelling
+}
+import semantic.callable.contracts using { function_contract, function_source }
+import semantic.program.model using { CheckedProgramView, failure_name }
+import semantic.type.canonical using TypeID;
+import source.text using position_in;
+
+// Authored fragments can depend on their translation unit. A header imported
+// by the user function alone is not a dependency of the process adapter.
+const fn separable_program_entry(program: CheckedProgramView) -> bool {
+    match program.entry {
+        .Absent => return false,
+        .Present(entry) => {
+            let function = program.functions[entry.index];
+            match function.body {
+                .Source(_) | .Reserved => {},
+                _ => return false,
+            }
+            let signature = function_contract(program.callables, function);
+            match program.types[signature.result.index].kind {
+                .Builtin(.Void) => {},
+                _ => return false,
+            }
+            let owner = native_owner(program, entry);
+            for fragment in program.cpp_source_fragments {
+                if fragment.source == owner => return false;
+            }
+            if signature.parameters.is_empty() => return true;
+            if signature.parameters.length() != 1 || signature.parameters[0].access != .Read =>
+                return false;
+            return match program.types[signature.parameters[0].value_type.index].kind {
+                .Vector(element) => match program.types[element.index].kind {
+                    .Builtin(.String) => true,
+                    _ => false,
+                },
+                _ => false,
+            };
+        },
+    }
+}
+
+const fn entry_displays(program: CheckedProgramView, &types: Vector<TypeID>) {
+    match program.entry {
+        .Present(entry) => {
+            let signature = function_contract(program.callables, program.functions[entry.index]);
+            for failure in signature.failures {
+                display_dependencies(program, failure, &types);
+            }
+        },
+        .Absent => {},
+    }
+}
+
+const fn append_program_entry(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    &body: BodyOutput
+) {
+    match program.entry {
+        .Present(entry) => body.dependencies.function(program, entry),
+        .Absent => {},
+    }
+    entry_displays(program, &body.displays);
+    write_program_entry(program, plan, &body.text);
+}
+
+private const fn write_program_entry(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    &output: String
+) {
+    let arguments = match program.entry {
+        .Present(entry) => !program.functions[entry.index].parameters.is_empty(),
+        .Absent => false,
+    };
+    output.append(
+        if arguments {
+            "static int entry(int argc, char** argv) {\n"
+        } else {
+            "static int entry(int, char**) {\n"
+        }
+    );
+    match program.entry {
+        .Absent => {},
+        .Present(entry) => {
+            let signature = function_contract(program.callables, program.functions[entry.index]);
+            if !program.functions[entry.index].parameters.is_empty() => output.append(
+                "    const auto cv_args = ::carven::runtime::entry_args(argc, argv);\n"
+            );
+            output.append(
+                if !signature.asynchronous
+                    && signature.failures.is_empty()
+                    && !signature.stops_test
+                {
+                    "    (void)"
+                } else {
+                    "    const auto cv_entry = "
+                }
+            );
+            if signature.asynchronous => output.append("::carven::runtime::execution::drive_root(");
+            output.append("(");
+            output.append(name_spelling(plan, function_name(plan, entry)));
+            output.append(")(");
+            if !program.functions[entry.index].parameters.is_empty() => output.append("cv_args");
+            output.append(")");
+            let location = function_source(
+                program.declarations,
+                program.callables,
+                program.functions[entry.index]
+            );
+            if signature.asynchronous {
+                output.append(", nullptr, ");
+                source_site(&output, program.sources[location.source], location.span);
+                output.append(")");
+            }
+            output.append(";\n");
+            if signature.asynchronous {
+                output.append(
+                    "    if (cv_entry.is_cancelled()) {\n        ::carven::runtime::execution::report_entry_cancelled("
+                );
+                source_site(&output, program.sources[location.source], location.span);
+                output.append(");\n        return 1;\n    }\n");
+            }
+            if signature.asynchronous || signature.stops_test =>
+                output.append("    if (cv_entry.is_stopped()) return 1;\n");
+            for failure in signature.failures {
+                output.append("    if (const auto* cv_failure = cv_entry.failure_if<");
+                output.append(type_spelling(plan, type_ref(failure)));
+                output.append(
+                    ">()) {\n        ::carven::runtime::report_entry_failure(cv_failure, "
+                );
+                quote_text(
+                    &output,
+                    failure_name(
+                        program.declarations,
+                        program.records,
+                        program.enums,
+                        program.types[failure.index]
+                    )
+                );
+                output.append_format(f", {display_name(program, failure)}, ");
+                source_site(&output, program.sources[location.source], location.span);
+                output.append(");\n        return 1;\n    }\n");
+            }
+        },
+    }
+    output.append("    return 0;\n}\n");
+}
+
+const fn test_names(program: CheckedProgramView) -> Vector<String> {
+    var next = Vector<usize>::with_capacity(program.sources.length());
+    for _ in program.sources {
+        next.push(0);
+    }
+    var names = Vector<String>::with_capacity(program.tests.length());
+    for scenario in program.tests {
+        if scenario.stage != .Runtime {
+            names.push("");
+            continue;
+        }
+        let source = scenario.origin.source;
+        let index = next[source];
+        next[source] += 1;
+        // encode never emits the framing suffix _p. Distinct source modules
+        // and runtime ordinals therefore always have distinct C++ names.
+        names.push(f"cv_test_p{encode(program.sources[source].module)}_p{index}");
+    }
+    return names;
+}
+
+private const fn tests_entry(
+    program: CheckedProgramView,
+    names: [String],
+    &output: String
+) -> void {
+    output.append(
+        "static int entry(int, char**) {\n    ::carven::runtime::TestContext cv_context;\n"
+    );
+    for index in 0..program.tests.length() {
+        if program.tests[index].stage != .Runtime => continue;
+        let source = program.tests[index].origin.source;
+        output.append("    cv_context.begin_case(");
+        text_view(&output, program.sources[source].module);
+        output.append(", ");
+        match program.tests[index].origin.name {
+            .Named(name) => text_view(&output, name),
+            .Anonymous => {
+                let position = position_in(
+                    program.sources[source],
+                    program.tests[index].origin.span.start as usize
+                );
+                text_view(
+                    &output,
+                    f"{program.sources[source].path}:{position.line}:{position.column}"
+                );
+            },
+        }
+        output.append(");\n    ");
+        if program.tests[index].asynchronous => output.append("::carven::runtime::run_async_test(");
+        output.append_format(f"({names[index]})()");
+        if program.tests[index].asynchronous {
+            output.append(", ");
+            source_site(&output, program.sources[source], program.tests[index].origin.span);
+            output.append(")");
+        }
+        output.append(";\n    cv_context.end_case();\n");
+    }
+    output.append("    return cv_context.finish();\n}\n");
+}
+
+const fn process_entry(&output: String) {
+    output.append("int main(int argc, char** argv) {\n");
+    output.append("    return ::carven::generated::entry(argc, argv);\n}\n");
+}
+
+const fn emit_program_entry(
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    displays: [TypeID]
+) -> ModuleBody {
+    var output = String {};
+    var dependencies = ModuleDependencies::for_source(
+        program.sources.length(),
+        plan.units,
+        plan.names.function_rank,
+        false
+    );
+    display_prelude(program, plan, displays, &dependencies, &output);
+    match program.entry {
+        .Absent => assert(false, "a separate program adapter requires a checked entry"),
+        .Present(entry) => {
+            output.append("namespace ");
+            output.append(name_spelling(plan, function_namespace(plan, entry)));
+            output.append(" {\n\n");
+            output.append(render_signature(program, plan, [], entry.index, []));
+            output.append(";\n\n}\n\nnamespace carven::generated {\n\n");
+            write_program_entry(program, plan, &output);
+            output.append("\n}\n");
+            process_entry(&output);
+        },
+    }
+    var body = dependencies.artifact("carven/program-entry.cpp");
+    body.text = &&output;
+    return body;
+}
+
+const fn test_signature(plan: TargetPlanView, name: str, asynchronous: bool, &output: String) {
+    if asynchronous {
+        carrier_type(plan, &output, .AsyncOperation, plan.unit, []);
+    } else {
+        output.append("void");
+    }
+    output.append_format(f" {name}()");
+}
+
+const fn emit_test_entry(program: CheckedProgramView, plan: TargetPlanView, &output: String) {
+    let names = test_names(program);
+    output.append("namespace carven::generated {\n\n");
+    for index in 0..program.tests.length() {
+        let scenario = program.tests[index];
+        if scenario.stage != .Runtime => continue;
+        test_signature(plan, names[index], scenario.asynchronous, &output);
+        output.append(";\n");
+    }
+    tests_entry(program, names, &output);
+    output.append("\n}\n");
+    process_entry(&output);
+}

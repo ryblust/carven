@@ -1,0 +1,41 @@
+import .link using SystemLibraries;
+
+export struct Provider {
+    source: String,
+    header: String,
+    system_libraries: Vector<SystemLibraries>,
+}
+
+private const fn implementation(stem: str, links: [SystemLibraries]) -> Provider => {
+    source: f"{stem}.cpp",
+    header: f"{stem}.hpp",
+    system_libraries: Vector<SystemLibraries>::from_slice(links),
+};
+
+// Paths are relative to the Standard Craft. The consumer supplies its SDK root.
+export const standard_providers: [Provider] = [
+    implementation("runtime/text/utf8_native", []),
+    implementation("std/channel/native", []),
+    implementation("std/fs/native", []),
+    {
+        source: "std/fs/native.cpp",
+        header: "std/fs/path.hpp",
+        ...
+    },
+    implementation("std/io/native", []),
+    implementation(
+        "std/net/native",
+        [
+            {
+                platform: "windows",
+                libraries: ["ws2_32"]
+            }
+        ]
+    ),
+    implementation("std/process/current", []),
+    {
+        source: "std/process/child.cpp",
+        header: "std/process/native.hpp",
+        ...
+    },
+];

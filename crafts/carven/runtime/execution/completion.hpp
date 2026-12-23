@@ -32,10 +32,7 @@ class Completion final {
 
     struct Empty final {};
 
-    static constexpr auto inline_success = carven::runtime::detail::InlineValue<Result>::value;
-
-    using SuccessPayload = carven::runtime::detail::
-        Payload<carven::runtime::detail::SuccessState<Result>, inline_success>;
+    using SuccessPayload = carven::runtime::detail::SuccessPayload<Result>;
 
     template<typename Failure>
     using FailurePayload = carven::runtime::detail::

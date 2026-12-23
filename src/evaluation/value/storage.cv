@@ -1,0 +1,1342 @@
+import semantic.program.model using CallTarget;
+import semantic.type.canonical using { AsyncCompositionPolicy, ProvidedFunction, TypeID }
+import std::collections using Lookup;
+import "../native/value.hpp" using carven::evaluation::native;
+import std::simd using { f32x8, mask32, u8x32 }
+
+struct ObjectID {
+    index: usize,
+}
+
+struct Address {
+    object: ObjectID,
+    generation: usize,
+}
+
+// A borrowed projection keeps the selection made before later operands run.
+class Arguments {
+    values: [Address],
+
+    const fn of(values: [Address]) -> Arguments => { values: values };
+    const fn held(self) -> [Address] => self.values;
+    const fn length(self) -> usize => self.values.length();
+    const fn at(self, index: usize) -> ObjectID => self.values[index].object;
+
+    const fn objects(self) -> Vector<ObjectID> {
+        var result = Vector<ObjectID>::with_capacity(self.values.length());
+        for value in self.values {
+            result.push(value.object);
+        }
+        return result;
+    }
+}
+
+enum PointerValue {
+    Null,
+    Address(Address, Lookup<BytePlace>),
+}
+
+enum CallableEnvironment {
+    Borrowed(Address),
+    Stateless(TypeID),
+}
+
+enum CallableTarget {
+    Function(CallTarget),
+    Borrowed(Address),
+    Closure(CallTarget, CallableEnvironment),
+}
+
+enum StorageParent {
+    Root,
+    Child(ObjectID, usize),
+    Bytes(BytePlace),
+}
+
+struct Storage {
+    generation: usize,
+    text_generation: usize,
+    parent: StorageParent,
+    // Zero denotes owned storage. Each temporary lifetime starts at a fresh positive birth.
+    temporary_since: usize,
+    root_position: usize,
+    alive: bool,
+    may_retain: bool,
+    may_be_borrowed: bool,
+    visited_sweep: u32,
+}
+
+struct BytePlace {
+    source: ObjectID,
+    generation: usize,
+    offset: usize,
+}
+
+struct SequenceView {
+    source: ObjectID,
+    start: usize,
+    length: usize,
+    text_generation: usize,
+}
+
+struct ColdCapture {
+    value: Address,
+    owned: bool,
+}
+
+enum ColdTarget {
+    // The function index belongs to this execution root's ProgramView.
+    Source(usize),
+    Provided(ProvidedFunction),
+    Compose(AsyncCompositionPolicy),
+    Timeout(i64, TypeID, TypeID),
+}
+
+struct ColdOperation {
+    target: ColdTarget,
+    captures: Vector<ColdCapture>,
+}
+
+// A fixed product owns its children individually. Consecutive logical IDs need
+// only a first ID and a count. Physical storage slots can still move independently.
+class ChildView {
+    first: usize,
+    count: usize,
+    indices: [ObjectID],
+
+    const fn of(first: usize, count: usize, indices: [ObjectID]) -> ChildView => {
+        first:first,
+        count:count,
+        indices:indices
+    };
+
+    const fn length(self) -> usize =>
+        if self.indices.is_empty() { self.count } else { self.indices.length() };
+
+    const fn at(self, index: usize) -> ObjectID {
+        if !self.indices.is_empty() => return self.indices[index];
+        assert(index < self.count, "child index must be in bounds");
+        return { index: self.first + index };
+    }
+
+    const fn append_to(self, &target: Vector<ObjectID>) {
+        if !self.indices.is_empty() => target.append(self.indices);
+        else {
+            for index in 0..self.count {
+                target.push({ index: self.first + index });
+            }
+        }
+    }
+}
+
+class ChildIDs {
+    first: usize,
+    count: usize,
+    indices: Vector<ObjectID>,
+
+    const fn new() -> ChildIDs => {...};
+
+    const fn listed(&&indices: Vector<ObjectID>) -> ChildIDs => {
+        indices: &&indices,
+        ...
+    };
+
+    const fn view(self) -> ChildView => ChildView::of(self.first, self.count, self.indices);
+    const fn length(self) -> usize => self.view().length();
+    const fn at(self, index: usize) -> ObjectID => self.view().at(index);
+
+    const fn push(&self, id: ObjectID) {
+        if !self.indices.is_empty() {
+            self.indices.push(id);
+        } else if self.count == 0 {
+            self.first = id.index;
+            self.count = 1;
+        } else if id.index == self.first + self.count {
+            self.count += 1;
+        } else {
+            self.indices.reserve(self.count + 1);
+            for index in 0..self.count {
+                self.indices.push({ index: self.first + index });
+            }
+            self.indices.push(id);
+        }
+    }
+}
+
+struct VectorValue {
+    elements: Vector<ObjectID>,
+    capacity: usize,
+}
+
+// Visible str values use TextView over text or byte elements. Text stores an
+// owned String or literal backing.
+enum ValueKind {
+    Unit,
+    Integer(u64),
+    Real(f64),
+    Real32(f32),
+    Boolean(bool),
+    Character(char),
+    Text(String),
+    Elements(ChildIDs),
+    Vector(VectorValue),
+    Enum(usize, ChildIDs),
+    EmptySlice,
+    Slice(SequenceView),
+    TextView(SequenceView),
+    Range(ObjectID, ObjectID, bool),
+    Bytes(u8x32),
+    Floats(f32x8),
+    Mask(mask32),
+    Pointer(PointerValue),
+    Callable(CallableTarget),
+    Operation(ColdOperation),
+    Pending(native::Pending),
+    Native(native::Object),
+}
+
+struct Value {
+    value_type: TypeID,
+    kind: ValueKind,
+}
+
+struct CStringBacking {
+    bytes: String,
+    address: Address,
+}
+
+// Object IDs are never reused. Both physical columns share a recyclable slot.
+// A dead ID retains only its tombstone, never the payload of a subsequent object.
+const vacant_slot = ~0usize;
+
+struct ValueRows {
+    indices: Vector<usize>,
+    payloads: Vector<Value>,
+    vacant: Vector<usize>,
+}
+
+struct ValueView {
+    payloads: [Value],
+    indices: [usize],
+}
+
+const fn value_view(rows: ValueRows) -> ValueView => {
+    payloads: rows.payloads,
+    indices: rows.indices,
+};
+
+// Published graphs use dense IDs and do not need an index column.
+const fn dense_values(payloads: [Value]) -> ValueView => {
+    payloads: payloads,
+    ...
+};
+
+const fn value_slot(values: ValueView, object: usize) -> usize =>
+    if values.indices.is_empty() { object } else { values.indices[object] };
+
+const fn value_row(values: ValueView, object: usize) -> [Value] {
+    let slot = value_slot(values, object);
+    return values.payloads.slice(slot, slot + 1);
+}
+
+const fn value_count(values: ValueView) -> usize =>
+    if values.indices.is_empty() { values.payloads.length() } else { values.indices.length() };
+
+const fn has_value(values: ValueView, object: ObjectID) -> bool =>
+    object.index < value_count(values) && value_slot(values, object.index) != vacant_slot;
+
+const fn has_object(values: ValueRows, object: ObjectID) -> bool =>
+    object.index < values.indices.length() && values.indices[object.index] != vacant_slot;
+
+const fn insert_value(&rows: ValueRows, &&value: Value) -> ObjectID {
+    let object = ObjectID { index: rows.indices.length() };
+    if rows.vacant.is_empty() {
+        rows.indices.push(rows.payloads.length());
+        rows.payloads.push(&&value);
+    } else {
+        let slot = rows.vacant.pop();
+        rows.indices.push(slot);
+        rows.payloads[slot] = &&value;
+    }
+    return object;
+}
+
+struct TemporaryEvent {
+    object: ObjectID,
+    birth: usize,
+}
+
+// Views retain IDs, never host addresses into the physical rows.
+struct Memory {
+    values: ValueRows,
+    storages: Vector<Storage>,
+    c_string_backings: Vector<CStringBacking>,
+    construction: usize,
+    temporary_clock: usize,
+    sweep: u32,
+    temporary_events: Vector<TemporaryEvent>,
+    owned_roots: Vector<ObjectID>,
+    binding_frontier: usize,
+}
+
+const fn object_slot(memory: Memory, object: usize) -> usize => memory.values.indices[object];
+
+const fn object_row(memory: Memory, object: usize) -> [Value] {
+    let slot = object_slot(memory, object);
+    return memory.values.payloads.slice(slot, slot + 1);
+}
+
+const fn object_type(memory: Memory, object: usize) -> TypeID =>
+    memory.values.payloads[object_slot(memory, object)].value_type;
+
+const fn object_parent(memory: Memory, object: usize) -> StorageParent =>
+    memory.storages[object_slot(memory, object)].parent;
+
+const fn install_storage(&memory: Memory, object: ObjectID, storage: Storage) {
+    let slot = memory.values.indices[object.index];
+    if slot == memory.storages.length() {
+        memory.storages.push(storage);
+    } else {
+        memory.storages[slot] = storage;
+    }
+}
+
+enum Shape {
+    Leaf,
+    Text,
+    Elements(usize),
+    Vector(usize, usize),
+    Enum(usize, usize),
+    Range(ObjectID, ObjectID, bool),
+    Operation(usize),
+    Native,
+}
+
+// Snapshot the shape before recursion can grow or release storage.
+const fn shape(memory: Memory, source: ObjectID) -> Shape =>
+    match memory.values.payloads[memory.values.indices[source.index]].kind {
+        .Text(_) => .Text,
+        .Elements(elements) => .Elements(elements.length()),
+        .Vector(vector) => .Vector(vector.elements.length(), vector.capacity),
+        .Enum(selected, payload) => .Enum(selected, payload.length()),
+        .Range(first, last, inclusive) => .Range(first, last, inclusive),
+        .Operation(operation) => .Operation(operation.captures.length()),
+        .Pending(_) => .Operation(0),
+        .Native(_) => .Native,
+        _ => .Leaf,
+    };
+
+// Exact live, non-temporary Root rows. The back-link makes removal constant time;
+// retention still follows every owned descendant and cross-owner backing edge.
+private const unindexed_root = ~0usize;
+
+private const fn remove_owned_root(&memory: Memory, object: ObjectID) {
+    let position = memory.storages[memory.values.indices[object.index]].root_position;
+    if position == unindexed_root => return;
+    let last = memory.owned_roots.length() - 1;
+    let moved = memory.owned_roots.pop();
+    if position != last {
+        memory.owned_roots[position] = moved;
+        memory.storages[memory.values.indices[moved.index]].root_position = position;
+    }
+    memory.storages[memory.values.indices[object.index]].root_position = unindexed_root;
+}
+
+private const fn register_owned_root(&memory: Memory, object: ObjectID) {
+    let slot = memory.values.indices[object.index];
+    if !memory.storages[slot].alive || memory.storages[slot].temporary_since != 0 => return;
+    match memory.storages[slot].parent {
+        .Root => {},
+        _ => return,
+    }
+    if memory.storages[slot].root_position != unindexed_root => return;
+    memory.storages[slot].root_position = memory.owned_roots.length();
+    memory.owned_roots.push(object);
+}
+
+// A false row proves that its owned subtree has no backing/capture edges.
+// True is sticky: overwrites, moves and removal may leave harmless positives.
+private const fn mark_retention(&memory: Memory, object: ObjectID) {
+    var current = object;
+    while !memory.storages[memory.values.indices[current.index]].may_retain {
+        memory.storages[memory.values.indices[current.index]].may_retain = true;
+        match memory.storages[memory.values.indices[current.index]].parent {
+            .Root => return,
+            .Child(owner, _) => { current = owner; },
+            .Bytes(place) => { current = place.source; },
+        }
+    }
+}
+
+// A false row proves there is no view/capture edge into this owned subtree.
+// Like outgoing retention, this is sticky across move, overwrite and lifetime changes.
+private const fn mark_borrowed(&memory: Memory, object: ObjectID) {
+    var current = object;
+    while has_object(memory.values, current) {
+        let slot = memory.values.indices[current.index];
+        if memory.storages[slot].may_be_borrowed => return;
+        memory.storages[slot].may_be_borrowed = true;
+        match memory.storages[slot].parent {
+            .Root => return,
+            .Child(owner, _) => { current = owner; },
+            .Bytes(place) => { current = place.source; },
+        }
+    }
+}
+
+// Construction and replacement register direct edges. Owned child attachment
+// propagates the same fact to the new parent, including nested views.
+private const fn register_retention(&memory: Memory, object: ObjectID) {
+    let retaining = match memory.values.payloads[memory.values.indices[object.index]].kind {
+        .Callable(.Borrowed(backing)) | .Callable(.Closure(_, .Borrowed(backing))) => {
+            mark_borrowed(&memory, backing.object);
+            true
+        },
+        .Slice(view) => {
+            mark_borrowed(&memory, view.source);
+            true
+        },
+        .TextView(view) => {
+            mark_borrowed(&memory, view.source);
+            true
+        },
+        .Operation(operation) => {
+            var borrowed = false;
+            for capture in operation.captures {
+                if !capture.owned {
+                    mark_borrowed(&memory, capture.value.object);
+                    borrowed = true;
+                }
+            }
+            borrowed
+        },
+        _ => false,
+    };
+    if retaining => mark_retention(&memory, object);
+}
+
+const fn construction_sum(first: usize, second: usize) -> usize =>
+    if second > ~0usize - first { ~0usize } else { first + second };
+
+const fn account_construction(&memory: Memory, amount: usize) {
+    memory.construction = construction_sum(memory.construction, amount);
+}
+
+// Count owned payload slots, capacity and text bytes, not execution rows.
+const fn value_work(value: Value) -> usize {
+    let payload = match value.kind {
+        .Elements(children) | .Enum(_, children) => children.length(),
+        .Vector(vector) => vector.capacity,
+        .Text(contents) => contents.byte_length(),
+        .Range(_, _, _) => 2usize,
+        .Operation(operation) => operation.captures.length(),
+        .Native(object) => object.payload_work() as usize,
+        _ => 0usize,
+    };
+    return payload;
+}
+
+const fn store(&memory: Memory, &&value: Value) -> ObjectID {
+    let work = value_work(value);
+    return store_row(&memory, &&value, work);
+}
+
+// A native completion already accounted for the backing it constructed.
+const fn store_transferred(&memory: Memory, &&value: Value) -> ObjectID =>
+    store_row(&memory, &&value, 0);
+
+const fn temporary_mark(memory: Memory) -> usize => memory.temporary_clock;
+
+private const fn temporary_slot(memory: Memory, event: TemporaryEvent) -> usize {
+    // Every recorded ID already has an index entry, including after release.
+    let slot = object_slot(memory, event.object.index);
+    if slot == vacant_slot => return vacant_slot;
+    let storage = addressof(memory.storages[slot]);
+    return if storage->alive && storage->temporary_since == event.birth {
+        slot
+    } else { vacant_slot };
+}
+
+private const fn compact_temporary_events(&memory: Memory, capacity: usize) {
+    var kept = 0usize;
+    for index in 0..capacity {
+        let event = memory.temporary_events[index];
+        if temporary_slot(memory, event) == vacant_slot => continue;
+        if kept != index {
+            let object = event.object;
+            let birth = event.birth;
+            memory.temporary_events[kept] = {
+                object: object,
+                birth: birth
+            };
+        }
+        kept += 1;
+    }
+    memory.temporary_events.truncate(kept);
+    // Leave at least half the next capacity available after each full scan.
+    if kept > capacity / 2 => memory.temporary_events.reserve(capacity * 2);
+}
+
+private const fn begin_temporary(&memory: Memory, object: ObjectID) -> usize {
+    let capacity = memory.temporary_events.capacity();
+    if capacity != 0 && memory.temporary_events.length() == capacity =>
+        compact_temporary_events(&memory, capacity);
+    assert(memory.temporary_clock != ~0usize, "temporary event clock exhausted");
+    memory.temporary_clock += 1;
+    let birth = memory.temporary_clock;
+    memory.temporary_events.push({
+        object: object,
+        birth: birth
+    });
+    return birth;
+}
+
+const fn store_row(&memory: Memory, &&value: Value, work: usize) -> ObjectID {
+    account_construction(&memory, work);
+    let id = insert_value(&memory.values, &&value);
+    let lifetime = begin_temporary(&memory, id);
+    install_storage(
+        &memory,
+        id,
+        {
+            parent: .Root,
+            temporary_since: lifetime,
+            root_position: unindexed_root,
+            alive: true,
+            ...
+        }
+    );
+    publish_value_edges(&memory, id);
+    return id;
+}
+
+const fn storage_address(memory: Memory, object: ObjectID) -> Address => {
+    object: object,
+    generation: if has_object(memory.values, object) {
+        memory.storages[memory.values.indices[object.index]].generation
+    } else { 0 },
+};
+
+const fn own_storage(&memory: Memory, object: ObjectID) -> Address {
+    memory.storages[memory.values.indices[object.index]].temporary_since = 0;
+    register_owned_root(&memory, object);
+    return storage_address(memory, object);
+}
+
+private const fn reparent(&memory: Memory, object: ObjectID, parent: StorageParent) {
+    memory.binding_frontier = memory.temporary_clock;
+    memory.storages[object_slot(memory, object.index)].parent = parent;
+}
+
+const fn own_root(&memory: Memory, object: ObjectID) -> Address {
+    reparent(&memory, object, .Root);
+    return own_storage(&memory, object);
+}
+
+const fn address_alive(memory: Memory, address: Address) -> bool {
+    if !has_object(memory.values, address.object) => return false;
+    let slot = memory.values.indices[address.object.index];
+    return memory.storages[slot].alive
+        && memory.storages[slot].generation == address.generation
+        && match memory.storages[slot].parent {
+            .Bytes(place) => backing_alive(
+                value_view(memory.values),
+                memory.storages,
+                place.source,
+                place.generation
+            ),
+            _ => true,
+        };
+}
+
+private const fn backing_alive(
+    values: ValueView,
+    rows: [Storage],
+    source: ObjectID,
+    generation: usize
+) -> bool {
+    if !has_value(values, source) => return false;
+    let slot = value_slot(values, source.index);
+    return rows[slot].alive && rows[slot].text_generation == generation;
+}
+
+const fn value_sequence_alive(values: ValueView, rows: [Storage], object: ObjectID) -> bool {
+    var selected = object;
+    while true {
+        if !has_value(values, selected) => return false;
+        match values.payloads[value_slot(values, selected.index)].kind {
+            .Slice(view) | .TextView(view) => {
+                if !backing_alive(values, rows, view.source, view.text_generation) => return false;
+                let available = value_length(values, view.source);
+                if view.start > available || view.length > available - view.start => return false;
+                selected = view.source;
+            },
+            _ => return true,
+        }
+    }
+    return false;
+}
+
+const fn sequence_alive(memory: Memory, object: ObjectID) -> bool =>
+    value_sequence_alive(value_view(memory.values), memory.storages, object);
+
+// Replacing the buffer leaves addresses to the String slot itself intact.
+const fn invalidate_text(&memory: Memory, object: ObjectID) {
+    match memory.values.payloads[memory.values.indices[object.index]].kind {
+        .Text(_) => { memory.storages[memory.values.indices[object.index]].text_generation += 1; },
+        _ => {},
+    }
+}
+
+const fn attach_child(&memory: Memory, owner: ObjectID, index: usize, child: ObjectID) {
+    remove_owned_root(&memory, child);
+    reparent(&memory, child, .Child(owner, index));
+    if memory.storages[memory.values.indices[child.index]].may_retain =>
+        mark_retention(&memory, owner);
+    if memory.storages[memory.values.indices[child.index]].may_be_borrowed =>
+        mark_borrowed(&memory, owner);
+}
+
+const fn attach_byte(&memory: Memory, owner: ObjectID, index: usize, child: ObjectID) {
+    var view = sequence_view(memory, owner);
+    var offset = view.start + index;
+    while true {
+        match memory.values.payloads[memory.values.indices[view.source.index]].kind {
+            .Slice(nested) | .TextView(nested) => {
+                view = nested;
+                offset += nested.start;
+            },
+            _ => break,
+        }
+    }
+    // The projected scalar stays valid while this exact backing is alive.
+    reparent(
+        &memory,
+        child,
+        .Bytes({
+            source: view.source,
+            generation: view.text_generation,
+            offset: offset,
+        })
+    );
+}
+
+private const fn owns_child(memory: Memory, owner: ObjectID, child: ObjectID) -> bool =>
+    has_object(memory.values, child)
+    && match memory.storages[memory.values.indices[child.index]].parent {
+        .Child(parent, _) => parent.index == owner.index,
+        _ => false,
+    };
+
+const fn attach_children(&memory: Memory, owner: ObjectID) {
+    match shape(memory, owner) {
+        .Elements(count) | .Vector(count, _) | .Enum(_, count) => {
+            for index in 0..count {
+                let child = element(memory, owner, index);
+                attach_child(&memory, owner, index, child);
+            }
+        },
+        .Range(first, last, _) => {
+            attach_child(&memory, owner, 0, first);
+            attach_child(&memory, owner, 1, last);
+        },
+        .Operation(count) => {
+            for index in 0..count {
+                let capture = operation_capture(memory, owner, index);
+                if capture.owned => attach_child(&memory, owner, index, capture.value.object);
+            }
+        },
+        _ => {},
+    }
+}
+
+// The value and storage columns are already installed. Only owning edges
+// need attachment, and only views and borrowed captures need registration.
+const fn publish_value_edges(&memory: Memory, owner: ObjectID) {
+    let slot = object_slot(memory, owner.index);
+    match memory.values.payloads[slot].kind {
+        .Elements(_) | .Vector(_) | .Enum(_, _) | .Range(_, _, _) =>
+            attach_children(&memory, owner),
+        .Slice(_)
+            | .TextView(_)
+            | .Callable(.Borrowed(_))
+            | .Callable(.Closure(_, .Borrowed(_))) => register_retention(&memory, owner),
+        .Operation(_) => {
+            attach_children(&memory, owner);
+            register_retention(&memory, owner);
+        },
+        _ => {},
+    }
+}
+
+private const fn release_value(&memory: Memory, object: ObjectID) -> void {
+    if !has_object(memory.values, object) => return;
+    let slot = memory.values.indices[object.index];
+    if !memory.storages[slot].alive => return;
+    remove_owned_root(&memory, object);
+    memory.storages[slot].alive = false;
+    match shape(memory, object) {
+        .Elements(count) | .Vector(count, _) | .Enum(_, count) => {
+            for index in 0..count {
+                let child = element(memory, object, index);
+                if owns_child(memory, object, child) => release_value(&memory, child);
+            }
+        },
+        .Range(first, last, _) => {
+            if owns_child(memory, object, first) => release_value(&memory, first);
+            if owns_child(memory, object, last) => release_value(&memory, last);
+        },
+        .Operation(count) => {
+            for index in 0..count {
+                let capture = operation_capture(memory, object, index);
+                if capture.owned && owns_child(memory, object, capture.value.object) =>
+                    release_value(&memory, capture.value.object);
+            }
+        },
+        _ => {},
+    }
+    memory.values.payloads[slot].kind = .Unit;
+    memory.values.indices[object.index] = vacant_slot;
+    memory.values.vacant.push(slot);
+}
+
+const fn release_storage(&memory: Memory, address: Address) {
+    if address_alive(memory, address) => release_value(&memory, address.object);
+}
+
+// Only a fresh element selection can own this projection privately.
+// A pointer dereference may instead select an existing borrowed byte.
+const fn take_byte_projection(&memory: Memory, object: ObjectID) -> bool {
+    match object_parent(memory, object.index) {
+        .Bytes(_) => {
+            reparent(&memory, object, .Root);
+            return true;
+        },
+        _ => return false,
+    }
+}
+
+const fn transfer_storage(&memory: Memory, object: ObjectID) -> void {
+    remove_owned_root(&memory, object);
+    invalidate_text(&memory, object);
+    let lifetime = begin_temporary(&memory, object);
+    memory.storages[memory.values.indices[object.index]].generation += 1;
+    memory.binding_frontier = lifetime;
+    memory.storages[memory.values.indices[object.index]].temporary_since = lifetime;
+    match shape(memory, object) {
+        .Elements(count) | .Vector(count, _) | .Enum(_, count) => {
+            for index in 0..count {
+                let child = element(memory, object, index);
+                if owns_child(memory, object, child) => transfer_storage(&memory, child);
+            }
+        },
+        .Range(first, last, _) => {
+            if owns_child(memory, object, first) => transfer_storage(&memory, first);
+            if owns_child(memory, object, last) => transfer_storage(&memory, last);
+        },
+        .Operation(count) => {
+            for index in 0..count {
+                let capture = operation_capture(memory, object, index);
+                if capture.owned && owns_child(memory, object, capture.value.object) {
+                    transfer_storage(&memory, capture.value.object);
+                    let address = storage_address(memory, capture.value.object);
+                    match memory.values.payloads[memory.values.indices[object.index]].kind {
+                        .Operation(&operation) => { operation.captures[index].value = address; },
+                        _ => assert(false, "a cold owner retains its capture shape"),
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+const fn detach_storage(&memory: Memory, object: ObjectID) -> Address {
+    transfer_storage(&memory, object);
+    reparent(&memory, object, .Root);
+    return storage_address(memory, object);
+}
+
+private const fn storage_root(memory: Memory, object: ObjectID) -> ObjectID {
+    var root = object;
+    while true {
+        match memory.storages[memory.values.indices[root.index]].parent {
+            .Child(owner, _) => { root = owner; },
+            .Bytes(place) => { root = place.source; },
+            .Root => break,
+        }
+    }
+    return root;
+}
+
+private const fn retain_root(&memory: Memory, object: ObjectID) -> void {
+    visit_root(&memory, storage_root(memory, object));
+}
+
+private const fn visit_root(&memory: Memory, root: ObjectID) -> void {
+    let slot = object_slot(memory, root.index);
+    if memory.storages[slot].visited_sweep == memory.sweep => return;
+    memory.storages[slot].visited_sweep = memory.sweep;
+    retain_edges(&memory, root);
+}
+
+private const fn retain_edges(&memory: Memory, object: ObjectID) -> void {
+    if !memory.storages[memory.values.indices[object.index]].may_retain => return;
+    match memory.values.payloads[memory.values.indices[object.index]].kind {
+        .Elements(_) | .Vector(_) | .Enum(_, _) => {
+            let children = value_children(value_view(memory.values), object);
+            for index in 0..children.length() {
+                let child = children.at(index);
+                if owns_child(memory, object, child) => retain_edges(&memory, child);
+            }
+        },
+        .Range(first, last, _) => {
+            if owns_child(memory, object, first) => retain_edges(&memory, first);
+            if owns_child(memory, object, last) => retain_edges(&memory, last);
+        },
+        .Callable(.Borrowed(backing))
+            | .Callable(.Closure(_, .Borrowed(backing))) if address_alive(memory, backing) =>
+            retain_root(&memory, backing.object),
+        .Slice(view) | .TextView(view) if sequence_alive(memory, object) =>
+            retain_root(&memory, view.source),
+        .Operation(operation) => {
+            for capture in operation.captures {
+                if !address_alive(memory, capture.value) => continue;
+                if capture.owned {
+                    if owns_child(memory, object, capture.value.object) =>
+                        retain_edges(&memory, capture.value.object);
+                } else {
+                    retain_root(&memory, capture.value.object);
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+private const fn temporary_start(memory: Memory, mark: usize) -> usize {
+    let count = memory.temporary_events.length();
+    if mark >= memory.temporary_clock => return count;
+    let age = memory.temporary_clock - mark;
+    // Unique birthdays put at most `age` events after the mark. A dense tail
+    // reaches the answer directly; a compacted tail may need a lower bound.
+    var first = if age < count { count - age } else { 0usize };
+    if first == count || memory.temporary_events[first].birth > mark => return first;
+    var last = count;
+    while first < last {
+        let middle = first + (last - first) / 2;
+        if memory.temporary_events[middle].birth <= mark {
+            first = middle + 1;
+        } else {
+            last = middle;
+        }
+    }
+    return first;
+}
+
+const fn collect_temporaries(memory: Memory, mark: usize, &candidates: Vector<ObjectID>) {
+    candidates.clear();
+    for index in temporary_start(memory, mark)..memory.temporary_events.length() {
+        let event = memory.temporary_events[index];
+        let slot = temporary_slot(memory, event);
+        if slot == vacant_slot => continue;
+        match memory.storages[slot].parent {
+            .Root => candidates.push(event.object),
+            _ => {},
+        }
+    }
+}
+
+const fn temporary_candidates(memory: Memory, mark: usize) -> Vector<ObjectID> {
+    var candidates: Vector<ObjectID> = [];
+    collect_temporaries(memory, mark, &candidates);
+    return candidates;
+}
+
+// A synchronous root traversal completes before any value slot can be reused.
+private const fn next_sweep(&memory: Memory) {
+    if memory.sweep == ~0u32 {
+        for index in 0..memory.storages.length() {
+            memory.storages[index].visited_sweep = 0;
+        }
+        memory.sweep = 0;
+    }
+    memory.sweep += 1;
+}
+
+class TemporaryRoots {
+    mark: usize,
+    follow_edges: bool,
+
+    const fn new(&memory: Memory, mark: usize) -> TemporaryRoots {
+        next_sweep(&memory);
+        return {
+            mark: mark,
+            ...
+        };
+    }
+
+    // A bound address cannot reach a younger root until a bind, reparent or
+    // transfer observes that root's birth. Expansion also follows older roots.
+    const fn needs_bindings(self, memory: Memory) -> bool =>
+        self.follow_edges || memory.binding_frontier > self.mark;
+
+    const fn expand_if_needed(&self, &memory: Memory, candidates: [ObjectID]) -> bool {
+        if self.follow_edges => return false;
+        for candidate in candidates {
+            if !memory.storages[object_slot(memory, candidate.index)].may_be_borrowed
+                || memory.storages[object_slot(
+                        memory,
+                        candidate.index
+                    )].visited_sweep == memory.sweep =>
+                continue;
+            self.follow_edges = true;
+            // The directly retained set has not visited any outgoing edges.
+            next_sweep(&memory);
+            for owner in memory.owned_roots {
+                if memory.storages[object_slot(memory, owner.index)].may_retain =>
+                    visit_root(&memory, owner);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    const fn retain(self, &memory: Memory, address: Address) {
+        if !address_alive(memory, address) => return;
+        let root = storage_root(memory, address.object);
+        let storage = memory.storages[object_slot(memory, root.index)];
+        if self.follow_edges && storage.may_retain {
+            visit_root(&memory, root);
+        } else if storage.temporary_since > self.mark {
+            memory.storages[object_slot(memory, root.index)].visited_sweep = memory.sweep;
+        }
+    }
+
+    const fn release(self, &memory: Memory, candidates: [ObjectID]) {
+        for candidate in candidates {
+            if has_object(memory.values, candidate)
+                && memory.storages[object_slot(
+                        memory,
+                        candidate.index
+                    )].visited_sweep != memory.sweep =>
+                release_value(&memory, candidate);
+        }
+    }
+}
+
+// Supply explicit roots when no execution stack exists.
+const fn clean_temporaries(&memory: Memory, candidates: [ObjectID], retained: [Address]) {
+    if candidates.is_empty() => return;
+    var roots = TemporaryRoots::new(&memory, 0);
+    while true {
+        for address in retained {
+            roots.retain(&memory, address);
+        }
+        if !roots.expand_if_needed(&memory, candidates) => break;
+    }
+    roots.release(&memory, candidates);
+}
+
+const fn release_children(&memory: Memory, object: ObjectID) {
+    match shape(memory, object) {
+        .Elements(count) | .Vector(count, _) | .Enum(_, count) => {
+            for index in 0..count {
+                let child = element(memory, object, index);
+                if owns_child(memory, object, child) => release_value(&memory, child);
+            }
+        },
+        .Range(first, last, _) => {
+            if owns_child(memory, object, first) => release_value(&memory, first);
+            if owns_child(memory, object, last) => release_value(&memory, last);
+        },
+        .Operation(count) => {
+            for index in 0..count {
+                let capture = operation_capture(memory, object, index);
+                if capture.owned && owns_child(memory, object, capture.value.object) =>
+                    release_value(&memory, capture.value.object);
+            }
+        },
+        _ => {},
+    }
+}
+
+const fn value_bits(values: ValueView, value: ObjectID) -> u64 =>
+    match values.payloads[value_slot(values, value.index)].kind {
+        .Integer(value) => value,
+        _ => {
+            assert(false, "checked operand must be an integer");
+        },
+    };
+
+const fn value_real(values: ValueView, value: ObjectID) -> f64 =>
+    match values.payloads[value_slot(values, value.index)].kind {
+        .Real(number) => number,
+        _ => {
+            assert(false, "floating operations consume a checked floating value");
+        },
+    };
+
+const fn value_real32(values: ValueView, value: ObjectID) -> f32 =>
+    match values.payloads[value_slot(values, value.index)].kind {
+        .Real32(number) => number,
+        _ => {
+            assert(false, "floating operations consume a checked f32 value");
+        },
+    };
+
+const fn value_truth(values: ValueView, value: ObjectID) -> bool =>
+    match values.payloads[value_slot(values, value.index)].kind {
+        .Boolean(value) => value,
+        _ => {
+            assert(false, "checked operand must be a bool");
+        },
+    };
+
+// Host text is an observation, not the backing owned by the execution value.
+// Graph byte elements are gathered only when a host text consumer needs them.
+const fn value_text(values: ValueView, value: ObjectID) -> String {
+    match values.payloads[value_slot(values, value.index)].kind {
+        .Text(contents) => return contents,
+        .TextView(_) => {},
+        _ => assert(false, "checked operand must be text"),
+    }
+    if value_byte_backing(values, value) {
+        return String::from_utf8_unchecked(value_byte_range(values, value));
+    }
+    let count = value_length(values, value);
+    var bytes = Vector<u8>::with_capacity(count);
+    for index in 0..count {
+        bytes.push(value_byte_at(values, value, index));
+    }
+    return String::from_utf8_unchecked(bytes);
+}
+
+const fn value_text_equal(
+    first: ValueView,
+    left: ObjectID,
+    second: ValueView,
+    right: ObjectID
+) -> bool {
+    let count = value_length(first, left);
+    if count != value_length(second, right) => return false;
+    if value_byte_backing(first, left) && value_byte_backing(second, right) {
+        return str::from_utf8_unchecked(value_byte_range(first, left))
+        == str::from_utf8_unchecked(value_byte_range(second, right));
+    }
+    for index in 0..count {
+        if value_byte_at(first, left, index) != value_byte_at(second, right, index) => return false;
+    }
+    return true;
+}
+
+const fn text_matches(memory: Memory, value: ObjectID, expected: str) -> bool {
+    let count = length(memory, value);
+    if count != expected.byte_length() => return false;
+    if byte_backing(memory, value) {
+        return str::from_utf8_unchecked(byte_range(memory, value)) == expected;
+    }
+    for index in 0..count {
+        if byte_at(memory, value, index) != expected.bytes[index] => return false;
+    }
+    return true;
+}
+
+const fn value_length(values: ValueView, value: ObjectID) -> usize =>
+    match values.payloads[value_slot(values, value.index)].kind {
+        .Elements(elements) | .Enum(_, elements) => elements.length(),
+        .Vector(vector) => vector.elements.length(),
+        .EmptySlice => 0,
+        .Slice(view) => view.length,
+        .Text(value) => value.byte_length(),
+        .TextView(view) => view.length,
+        _ => {
+            assert(false, "checked operand must be a sequence");
+        },
+    };
+
+const fn value_element(values: ValueView, value: ObjectID, index: usize) -> ObjectID =>
+    match values.payloads[value_slot(values, value.index)].kind {
+        .Elements(elements) | .Enum(_, elements) => elements.at(index),
+        .Vector(vector) => vector.elements[index],
+        .Slice(view) => value_element(values, view.source, view.start + index),
+        .TextView(view) => value_element(values, view.source, view.start + index),
+        _ => {
+            assert(false, "checked operand must have elements");
+        },
+    };
+
+const fn sequence_view(memory: Memory, value: ObjectID) -> SequenceView =>
+    match memory.values.payloads[memory.values.indices[value.index]].kind {
+        // An empty selector names the actual value, without a backing graph edge.
+        .EmptySlice => {
+            source: value,
+            start: 0,
+            length: 0,
+            ...
+        },
+        .Slice(view) | .TextView(view) => view,
+        .Text(contents) => {
+            source: value,
+            start: 0,
+            length: contents.byte_length(),
+            text_generation: memory.storages[memory.values.indices[value.index]].text_generation,
+        },
+        .Elements(elements) => {
+            source: value,
+            start: 0,
+            length: elements.length(),
+            ...
+        },
+        .Vector(vector) => {
+            source: value,
+            start: 0,
+            length: vector.elements.length(),
+            ...
+        },
+        _ => {
+            assert(false, "checked slice requires sequence backing");
+        },
+    };
+
+const fn value_byte_backing(values: ValueView, value: ObjectID) -> bool =>
+    match values.payloads[value_slot(values, value.index)].kind {
+        .Text(_) => true,
+        .TextView(view) => value_byte_backing(values, view.source),
+        .Slice(view) => value_byte_backing(values, view.source),
+        _ => false,
+    };
+
+// Callers select this fast path only for contiguous text-backed byte storage.
+const fn value_byte_range(values: ValueView, value: ObjectID) -> [u8] =>
+    match values.payloads[value_slot(values, value.index)].kind {
+        .Text(contents) => contents.bytes,
+        .TextView(view) => value_byte_range(values, view.source).slice(
+            view.start,
+            view.start + view.length
+        ),
+        .Slice(view) => value_byte_range(values, view.source).slice(
+            view.start,
+            view.start + view.length
+        ),
+        _ => {
+            assert(false, "contiguous bytes require text backing");
+        },
+    };
+
+const fn value_byte_at(values: ValueView, value: ObjectID, index: usize) -> u8 =>
+    match values.payloads[value_slot(values, value.index)].kind {
+        .Text(contents) => contents.bytes[index],
+        .TextView(view) => value_byte_at(values, view.source, view.start + index),
+        .Slice(view) => value_byte_at(values, view.source, view.start + index),
+        .Elements(elements) => value_bits(values, elements.at(index)) as u8,
+        .Vector(vector) => value_bits(values, vector.elements[index]) as u8,
+        _ => {
+            assert(false, "checked byte sequence requires byte storage");
+        },
+    };
+
+const fn bits(memory: Memory, value: ObjectID) -> u64 =>
+    value_bits(value_view(memory.values), value);
+
+const fn truth(memory: Memory, value: ObjectID) -> bool =>
+    value_truth(value_view(memory.values), value);
+
+const fn text(memory: Memory, value: ObjectID) -> String =>
+    value_text(value_view(memory.values), value);
+
+const fn length(memory: Memory, value: ObjectID) -> usize =>
+    value_length(value_view(memory.values), value);
+
+const fn element(memory: Memory, value: ObjectID, index: usize) -> ObjectID =>
+    value_element(value_view(memory.values), value, index);
+
+const fn value_children(values: ValueView, value: ObjectID) -> ChildView =>
+    match values.payloads[value_slot(values, value.index)].kind {
+        .Elements(children) | .Enum(_, children) => children.view(),
+        .Vector(vector) => ChildView::of(0, 0, vector.elements),
+        _ => ChildView::of(0, 0, []),
+    };
+
+const fn value_capacity(values: ValueView, value: ObjectID) -> usize =>
+    match values.payloads[value_slot(values, value.index)].kind {
+        .Vector(vector) => vector.capacity,
+        _ => {
+            assert(false, "a capacity query requires an owning Vector");
+        },
+    };
+
+const fn capacity(memory: Memory, value: ObjectID) -> usize =>
+    value_capacity(value_view(memory.values), value);
+
+const fn byte_backing(memory: Memory, value: ObjectID) -> bool =>
+    value_byte_backing(value_view(memory.values), value);
+
+const fn byte_range(memory: Memory, value: ObjectID) -> [u8] =>
+    value_byte_range(value_view(memory.values), value);
+
+const fn byte_at(memory: Memory, value: ObjectID, index: usize) -> u8 =>
+    value_byte_at(value_view(memory.values), value, index);
+
+const fn bytes(memory: Memory, value: ObjectID) -> u8x32 =>
+    match memory.values.payloads[memory.values.indices[value.index]].kind {
+        .Bytes(value) => value,
+        _ => {
+            assert(false, "checked SIMD operand requires byte lanes");
+        },
+    };
+
+// Frozen and live floating lanes share their IEEE binary32 bit patterns.
+const fn floats(memory: Memory, value: ObjectID) -> f32x8 =>
+    match memory.values.payloads[memory.values.indices[value.index]].kind {
+        .Floats(lanes) => lanes,
+        _ => {
+            assert(false, "checked SIMD operand requires floating lanes");
+        },
+    };
+
+const fn mask(memory: Memory, value: ObjectID) -> mask32 =>
+    match memory.values.payloads[memory.values.indices[value.index]].kind {
+        .Mask(value) => value,
+        _ => {
+            assert(false, "checked SIMD operand requires a mask");
+        },
+    };
+
+const fn operation_capture(memory: Memory, source: ObjectID, index: usize) -> ColdCapture =>
+    match memory.values.payloads[memory.values.indices[source.index]].kind {
+        .Operation(operation) => operation.captures[index],
+        _ => {
+            assert(false, "cold captures belong to an operation value");
+        },
+    };
+
+const test "Storage: a new traversal ignores a mark from before the sweep clock wrapped" {
+    var memory = Memory {};
+    let object = store(
+        &memory,
+        {
+            kind: .Integer(7),
+            ...
+        }
+    );
+    let address = storage_address(memory, object);
+    let candidates = temporary_candidates(memory, 0);
+    clean_temporaries(&memory, candidates, [address]);
+    check(address_alive(memory, address));
+    memory.sweep = ~0u32;
+    clean_temporaries(&memory, candidates, []);
+    check(!address_alive(memory, address));
+}
+
+const test "Storage: releasing an old address preserves later objects" {
+    var memory = Memory {};
+    let first = store(
+        &memory,
+        {
+            kind: .Integer(17),
+            ...
+        }
+    );
+    let old = storage_address(memory, first);
+    release_storage(&memory, old);
+    for index in 0usize..128 {
+        let object = store(
+            &memory,
+            {
+                kind: .Integer(index as u64),
+                ...
+            }
+        );
+        let address = storage_address(memory, object);
+        check(address_alive(memory, address));
+        release_storage(&memory, old);
+        check(bits(memory, object) == index as u64 && !address_alive(memory, old));
+        let candidates = temporary_candidates(memory, 0);
+        check(candidates.length() == 1 && candidates[0].index == object.index);
+        clean_temporaries(&memory, candidates, []);
+    }
+    check(temporary_candidates(memory, 0).is_empty());
+}
+
+test "Execution: compacted temporary events preserve old marks and replacement lifetimes" {
+    var memory: Memory = { ... };
+    let first = store(
+        &memory,
+        {
+            value_type: { index: 0 },
+            kind: .Unit
+        }
+    );
+    let moving = store(
+        &memory,
+        {
+            value_type: { index: 0 },
+            kind: .Unit
+        }
+    );
+    let old = storage_address(memory, moving);
+    let start = temporary_mark(memory);
+    for _ in 0..128 {
+        let discarded = store(
+            &memory,
+            {
+                value_type: { index: 0 },
+                kind: .Unit
+            }
+        );
+        release_storage(&memory, storage_address(memory, discarded));
+    }
+    check(temporary_candidates(memory, start).is_empty());
+    let replacement = detach_storage(&memory, moving);
+    let middle = temporary_mark(memory);
+    for _ in 0..128 {
+        let discarded = store(
+            &memory,
+            {
+                value_type: { index: 0 },
+                kind: .Unit
+            }
+        );
+        release_storage(&memory, storage_address(memory, discarded));
+    }
+    let last = store(
+        &memory,
+        {
+            value_type: { index: 0 },
+            kind: .Unit
+        }
+    );
+    check(!address_alive(memory, old) && address_alive(memory, replacement));
+    let after_start = temporary_candidates(memory, start);
+    require(after_start.length() == 2);
+    check(after_start[0].index == moving.index && after_start[1].index == last.index);
+    let after_middle = temporary_candidates(memory, middle);
+    require(after_middle.length() == 1);
+    check(after_middle[0].index == last.index);
+    let all = temporary_candidates(memory, 0);
+    require(all.length() == 3);
+    check(
+        all[0].index == first.index && all[1].index == moving.index && all[2].index == last.index
+    );
+    check(temporary_candidates(memory, temporary_mark(memory)).is_empty());
+
+    let live_mark = temporary_mark(memory);
+    var stored: Vector<ObjectID> = [];
+    for _ in 0..128 {
+        stored.push(
+            store(
+                &memory,
+                {
+                    kind: .Unit,
+                    ...
+                }
+            )
+        );
+    }
+    let live = temporary_candidates(memory, live_mark);
+    require(live.length() == stored.length());
+    for index in 0..live.length() {
+        check(live[index].index == stored[index].index);
+    }
+}

@@ -1,0 +1,1135 @@
+import .client using {
+    ProbeFailure,
+    ProbeResult,
+    at,
+    cancel_request,
+    edit,
+    document,
+    expect,
+    locate,
+    message,
+    open_document,
+    send_messages,
+    symbol_range,
+}
+import tools.lsp.protocol using ProtocolError;
+import tools.workspace.frame using { FrameDecoder, FrameError }
+import tools.workspace.uri using uri_from_path;
+import std::fs using { FileError, canonical, join, parent, read_text, resolve, status }
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::process using { Process, ProcessError }
+import std::utf using { UTF8Error, contains }
+
+struct Fixture {
+    uri: String,
+    source: String,
+    transient: String,
+    changed: String,
+    use: JSONValue,
+    use_range: JSONValue,
+    transient_use: JSONValue,
+    changed_use: JSONValue,
+    changed_use_range: JSONValue,
+    import_use: JSONValue,
+    parameter_use: JSONValue,
+    parameter_range: JSONValue,
+    explicit_use: JSONValue,
+    explicit_range: JSONValue,
+    local_target: JSONValue,
+    standard_uri: String,
+    standard_target: JSONValue,
+    completion_point: JSONValue,
+    completion_range: JSONValue,
+}
+
+private const member_uses = [
+    ("Vector<usize>::from_slice", "from_slice"),
+    ("names.push", "push"),
+    ("UserVector::from_slice", "from_slice"),
+    ("item.identity", "identity"),
+];
+
+private const enum_uses = [
+    (".Open(payload)", 1usize, "Open", "Inbox { Open", 8usize, "Open(i32)"),
+    (".Unopened | .Drained => 0", 1usize, "Unopened", "Open(i32), Unopened", 11usize, "Unopened"),
+    ("value == .Open(true)", 10usize, "Open", "Rival { Open", 8usize, "Open(bool)"),
+];
+
+private const missing_native_header = "required-by-cxx-but-absent-editor-test.hpp";
+private const external_uses = [
+    ("external_side::Payload", 15usize, "Payload", "::evidence::cpp::Payload"),
+    ("external_side::make_payload", 15usize, "make_payload", "::evidence::cpp::make_payload"),
+    ("value.read()", 6usize, "read", "Receiver type: ::evidence::cpp::Payload"),
+    ("chosen.read()", 7usize, "read", "read"),
+    ("ordinary.read()", 9usize, "read", ""),
+    ("external_side::Buffer<i32>", 15usize, "Buffer", "external_side::Buffer<i32>"),
+];
+
+private struct ExpectedToken {
+    range: JSONValue,
+    kind: str,
+    modifiers: [str],
+}
+
+private const fn accept_response(
+    value: JSONValue,
+    &answered: Vector<i64>
+) -> i64 throw JSONValueError + ProbeFailure {
+    let id = value.get_i64("id")?;
+    for previous in answered {
+        expect(previous != id, "each request must receive exactly one response")?;
+    }
+    answered.push(id);
+    return id;
+}
+
+fn fixture(path: str, sdk: str) -> Fixture throw ProbeFailure {
+    try {
+        let source: String = r"""
+            import std::async using { when_all as gather, cancel_requested as pending }
+            import std::fs using read_bytes as load;
+            import <carven/runtime/format/writer.hpp> using carven::runtime as native_side;
+            import "required-by-cxx-but-absent-editor-test.hpp" using evidence::cpp as external_side;
+            fn main() {
+                let alias = load;
+                let _ = pending();
+            }
+            fn native_document(&writer: native_side::FormatWriter) {}
+            fn foreign_document(value: external_side::Payload) {
+                let chosen = external_side::make_payload();
+                let _ = value.read();
+                let _ = chosen.read();
+            }
+            fn foreign_template(value: external_side::Buffer<i32>) {}
+            struct OrdinaryReader { marker: i32, }
+            fn missing_member(ordinary: OrdinaryReader) { ordinary.read(); }
+            async fn inspect_async() { await gather(); }
+            fn inspect(value: i32) {
+                let local: bool = true;
+                let copied = value;
+                let same = local;
+                const flags = [true];
+                for flag in flags { let _ = flag; }
+            }
+            class UserVector {
+                fn from_slice(values: [usize]) -> usize => values.length();
+            }
+            struct Entry { identity: String, }
+            fn replace(&item: Entry, name: String) { item.identity = name; }
+            fn containers(values: [usize], name: String) {
+                let copy = Vector<usize>::from_slice(values);
+                var names: Vector<String> = [];
+                names.push(name);
+                let count = UserVector::from_slice(values);
+                var item = Entry { identity: name };
+                replace(&item, name);
+            }
+            enum Inbox { Open(i32), Unopened, Drained }
+            enum Rival { Open(bool), Unopened }
+            const fn read_inbox<T>(selected: T, value: Inbox) -> i32 {
+                const if selected is bool {
+                    return 0;
+                } else {
+                    let _ = "😀"; return match value { .Open(payload) => payload,
+                        .Unopened | .Drained => 0,
+                    };
+                }
+            }
+            fn read_rival(value: Rival) -> bool => value == .Open(true);
+            const fn key_type<T>() -> bool => true;
+            const fn payload<T>() -> bool => true;
+            class Ledger<K: key_type> {
+                // Keep the method note.
+                fn put<V: payload>(self, value: V) {}
+                fn lookup(key: K) {}
+            }
+            class OpenLedger<K> {
+                fn visit(self, key: K) { Ledger<K>::lookup(key); }
+            }
+            fn write(book: Ledger<i32>) { book.put(3); }
+            fn lookup_key() { Ledger<i32>::lookup(4); }
+            fn visit_open(book: OpenLedger<i32>) { book.visit(5); }
+            """;
+        let transient = f"\n{source}";
+        let changed: String = "import std::fs using read_bytes as load;\nfn main() {\n    let load = 7;\n    let unrelated = missing();\n    let alias = load;\n}\nfn broken() { let value = ; }\n";
+        let standard = canonical(join(sdk, "crafts/carven/std/fs.cv"))?;
+        let standard_source = read_text(standard)?;
+        let document = resolve(path)?;
+        expect(
+            status(join(parent(document), missing_native_header))? == .Missing,
+            "the external reference fixture requires an absent C++ header"
+        )?;
+        return {
+            uri: uri_from_path(document),
+            use: locate(source, "let alias = load", 12)?,
+            use_range: symbol_range(source, "let alias = load", 12, 4)?,
+            transient_use: locate(transient, "let alias = load", 12)?,
+            changed_use: locate(changed, "let alias = load", 12)?,
+            changed_use_range: symbol_range(changed, "let alias = load", 12, 4)?,
+            import_use: locate(changed, "read_bytes", 0)?,
+            parameter_use: locate(source, "let copied = value", 13)?,
+            parameter_range: symbol_range(source, "let copied = value", 13, 5)?,
+            explicit_use: locate(source, "let same = local", 11)?,
+            explicit_range: symbol_range(source, "let same = local", 11, 5)?,
+            local_target: symbol_range(changed, "let load", 4, 4)?,
+            completion_point: locate(source, "using read_bytes", 11)?,
+            completion_range: symbol_range(source, "using read_bytes", 6, 10)?,
+            standard_uri: uri_from_path(standard),
+            standard_target: symbol_range(standard_source, "const fn read_bytes(", 9, 10)?,
+            source: &&source,
+            transient: &&transient,
+            changed: &&changed,
+        };
+    } catch {
+        FileError(error) => throw .File(error),
+        ProtocolError(error) => throw .Protocol(error),
+        JSONValueError(error) => throw .Value(error),
+    }
+}
+
+private fn messages(
+    round: usize,
+    input: Fixture
+) -> Vector<JSONValue> throw JSONValueError + ProtocolError + ProbeFailure {
+    match round {
+        0 => {
+            var params = JSONValue::object();
+            params.set(
+                "capabilities",
+                try {
+                    JSONValue::parse(
+                        r#"{"textDocument":{"publishDiagnostics":{"versionSupport":true},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true}}}"#
+                    )?
+                } catch {
+                    JSONParseError(error) => throw ProbeFailure::JSON(error),
+                }
+            )?;
+            params.set("rootUri", JSONValue::null())?;
+            return [message("initialize", &&params, 1)?];
+        },
+        1 => {
+            var params = JSONValue::object();
+            params.set("textDocument", document(input.uri, 1)?)?;
+            params.set(
+                "range",
+                symbol_range(
+                    input.source,
+                    ".Open(payload)",
+                    1,
+                    "Open(payload) => payload,\n            .Unopened".byte_length()
+                )?
+            )?;
+            return [
+                message("initialized", JSONValue::object(), 0)?,
+                open_document(input.uri, input.source, 1)?,
+                message("textDocument/semanticTokens/full", at(input.uri, input.use)?, 2)?,
+                message("textDocument/semanticTokens/range", &&params, 43)?,
+                message("textDocument/documentSymbol", at(input.uri, input.use)?, 70)?,
+                message("textDocument/documentSymbol", at(input.uri, input.use)?, 71)?,
+                cancel_request(70)?,
+                message("textDocument/documentSymbol", at(input.uri, input.use)?, 72)?,
+            ];
+        },
+        2 => {
+            var requests: Vector<JSONValue> = [
+                message("textDocument/hover", at(input.uri, input.use)?, 3)?,
+                message("textDocument/definition", at(input.uri, input.use)?, 4)?,
+                message("textDocument/hover", at(input.uri, input.parameter_use)?, 20)?,
+                message("textDocument/hover", at(input.uri, input.explicit_use)?, 21)?,
+                message("textDocument/completion", at(input.uri, input.completion_point)?, 22)?,
+                message(
+                    "textDocument/signatureHelp",
+                    at(input.uri, locate(input.source, "names.push(", 11)?)?,
+                    23
+                )?,
+                message(
+                    "textDocument/signatureHelp",
+                    at(input.uri, locate(input.source, "replace(&item, name)", 15)?)?,
+                    24
+                )?,
+                message(
+                    "textDocument/signatureHelp",
+                    at(input.uri, locate(input.source, "UserVector::from_slice(", 23)?)?,
+                    25
+                )?,
+                message(
+                    "textDocument/signatureHelp",
+                    at(input.uri, locate(input.source, "pending()", 8)?)?,
+                    26
+                )?,
+            ];
+            for (call, id) in [("put(3)", 80i64), ("lookup(4)", 82), ("visit(5)", 84)] {
+                let name = locate(input.source, call, 1)?;
+                let argument = locate(input.source, call, call.byte_length() - 2)?;
+                requests.push(message("textDocument/hover", at(input.uri, name)?, id)?);
+                requests.push(
+                    message("textDocument/signatureHelp", at(input.uri, argument)?, id + 1)?
+                );
+            }
+            let predicate = locate(input.source, "K: key_type", 3)?;
+            requests.push(message("textDocument/definition", at(input.uri, predicate)?, 86)?);
+            for index in 0..member_uses.length() {
+                let (call, name) = member_uses[index];
+                let point = locate(
+                    input.source,
+                    call,
+                    call.byte_length() - name.byte_length() + 1
+                )?;
+                let id = 30 + 2 * (index as i64);
+                requests.push(message("textDocument/hover", at(input.uri, point)?, id)?);
+                requests.push(message("textDocument/definition", at(input.uri, point)?, id + 1)?);
+            }
+            let alias = locate(input.source, "native_side::FormatWriter", 1)?;
+            let native_type = locate(input.source, "native_side::FormatWriter", 14)?;
+            let async_call = locate(input.source, "await gather", 7)?;
+            requests.push(message("textDocument/definition", at(input.uri, alias)?, 38)?);
+            requests.push(message("textDocument/hover", at(input.uri, alias)?, 39)?);
+            requests.push(message("textDocument/definition", at(input.uri, native_type)?, 40)?);
+            requests.push(message("textDocument/hover", at(input.uri, async_call)?, 41)?);
+            requests.push(message("textDocument/definition", at(input.uri, async_call)?, 42)?);
+            for index in 0..enum_uses.length() {
+                let (use, prefix, _, _, _, _) = enum_uses[index];
+                let point = locate(input.source, use, prefix)?;
+                let id = 44 + 2 * (index as i64);
+                requests.push(message("textDocument/hover", at(input.uri, point)?, id)?);
+                requests.push(message("textDocument/definition", at(input.uri, point)?, id + 1)?);
+            }
+            for index in 0..external_uses.length() {
+                let (use, prefix, _, _) = external_uses[index];
+                let point = locate(input.source, use, prefix)?;
+                let id = 50 + 2 * (index as i64);
+                requests.push(message("textDocument/hover", at(input.uri, point)?, id)?);
+                requests.push(message("textDocument/definition", at(input.uri, point)?, id + 1)?);
+            }
+            return requests;
+        },
+        3 => {
+            return [
+                edit(input.uri, input.transient, 2)?,
+                message("textDocument/hover", at(input.uri, input.transient_use)?, 5)?,
+                cancel_request(5)?,
+                message("textDocument/definition", at(input.uri, input.transient_use)?, 6)?,
+                edit(input.uri, input.changed, 3)?,
+                message("textDocument/definition", at(input.uri, input.changed_use)?, 7)?,
+                message("textDocument/definition", at(input.uri, input.import_use)?, 8)?,
+                message("textDocument/hover", at(input.uri, input.changed_use)?, 9)?,
+                message("textDocument/semanticTokens/full", at(input.uri, input.changed_use)?, 10)?,
+            ];
+        },
+        _ => return [message("shutdown", JSONValue::null(), 11)?],
+    }
+}
+
+private const fn same_position(
+    actual: JSONValue,
+    expected: JSONValue
+) -> bool throw JSONValueError =>
+    actual.get_u64("line")? == expected.get_u64("line")?
+    && actual.get_u64("character")? == expected.get_u64("character")?;
+
+private const fn same_range(actual: JSONValue, expected: JSONValue) -> bool throw JSONValueError =>
+    same_position(actual.get("start")?, expected.get("start")?)?
+    && same_position(actual.get("end")?, expected.get("end")?)?;
+
+private const fn legend_index(
+    names: [JSONValue],
+    name: str
+) -> u64 throw JSONValueError + ProbeFailure {
+    for index in 0..names.length() {
+        if names[index].as_str()? == name => return index as u64;
+    }
+    throw ProbeFailure::Mismatch(f"the semantic token legend must include {name}");
+}
+
+private const fn token_role(
+    result: JSONValue,
+    legend: JSONValue,
+    expected: ExpectedToken
+) throw JSONValueError + ProbeFailure {
+    let kind = legend_index(legend.elements_at("tokenTypes")?, expected.kind)?;
+    var modifiers = 0u64;
+    for name in expected.modifiers {
+        modifiers |= 1u64 << legend_index(legend.elements_at("tokenModifiers")?, name)?;
+    }
+    let start = expected.range.get("start")?;
+    let end = expected.range.get("end")?;
+    let expected_line = start.get_u64("line")?;
+    let expected_column = start.get_u64("character")?;
+    let expected_length = end.get_u64("character")? - expected_column;
+    let data = result.elements_at("data")?;
+    expect(data.length() % 5 == 0, "semantic tokens must contain complete protocol records")?;
+    var line = 0u64;
+    var column = 0u64;
+    for index in 0..data.length() / 5 {
+        let offset = index * 5;
+        let delta_line = data[offset].as_u64()?;
+        line += delta_line;
+        column = if delta_line == 0 {
+            column + data[offset + 1].as_u64()?
+        } else {
+            data[offset + 1].as_u64()?
+        };
+        if line != expected_line || column != expected_column => continue;
+        expect(
+            data[offset + 2].as_u64()? == expected_length,
+            "the semantic token must cover the complete queried identifier"
+        )?;
+        expect(
+            data[offset + 3].as_u64()? == kind,
+            "the queried identifier must have its bound semantic role"
+        )?;
+        expect(
+            data[offset + 4].as_u64()? == modifiers,
+            "the queried identifier must have the selected declaration's modifiers"
+        )?;
+        return;
+    }
+    throw ProbeFailure::Mismatch("the queried identifier must have a semantic token");
+}
+
+private const fn definition(
+    result: JSONValue,
+    uri: str,
+    bounds: JSONValue
+) throw JSONValueError + ProbeFailure {
+    expect(result.length()? == 1, "definition must select the actual declaration")?;
+    let target = result.at(0)?;
+    expect(target.get_str("uri")? == uri, "definition must point to the selected source file")?;
+    expect(
+        same_range(target.get("range")?, bounds)?,
+        "definition must select the complete declaration name in that file"
+    )?;
+}
+
+private fn variable_token(
+    result: JSONValue,
+    legend: JSONValue,
+    input: Fixture,
+    use: str,
+    prefix: usize,
+    name: str,
+    modifiers: [str]
+) throw JSONValueError + ProtocolError + ProbeFailure =>
+    token_role(
+        result,
+        legend,
+        {
+            range: symbol_range(input.source, use, prefix, name.byte_length())?,
+            kind: "variable",
+            modifiers: modifiers,
+        }
+    )?;
+
+private fn pattern_tokens(
+    result: JSONValue,
+    legend: JSONValue,
+    input: Fixture
+) throw JSONValueError + ProtocolError + ProbeFailure {
+    for index in 0..2 {
+        let (use, prefix, name, _, _, _) = enum_uses[index];
+        let range = symbol_range(input.source, use, prefix, name.byte_length())?;
+        if index == 0 => expect(
+            range.get("start")?.get_u64("character")? == 44,
+            "the emoji before the pattern requires a UTF-16 token column"
+        )?;
+        token_role(
+            result,
+            legend,
+            {
+                range: range,
+                kind: "enumMember",
+                modifiers: ["readonly"]
+            }
+        )?;
+    }
+    token_role(
+        result,
+        legend,
+        {
+            range: symbol_range(input.source, "Open(payload)", 5, 7)?,
+            kind: "variable",
+            modifiers: ["declaration", "readonly", "runtimeReadonly"],
+        }
+    )?;
+}
+
+private fn verify(
+    id: i64,
+    result: JSONValue,
+    input: Fixture,
+    legend: JSONValue
+) throw JSONValueError + ProtocolError + ProbeFailure {
+    match id {
+        1 => {
+            expect(
+                result.get("serverInfo")?.get_str("name")? == "Carven",
+                "initialize must identify the Carven language server"
+            )?;
+            let capabilities = result.get("capabilities")?;
+            expect(
+                !capabilities.has("renameProvider")?,
+                "rename requires versioned document edits"
+            )?;
+            expect(capabilities.get_bool("documentSymbolProvider")?, "outline must be available")?;
+            expect(capabilities.get_bool("hoverProvider")?, "hover must be available")?;
+            expect(capabilities.get_bool("definitionProvider")?, "definition must be available")?;
+        },
+        2 => {
+            pattern_tokens(result, legend, input)?;
+            variable_token(
+                result,
+                legend,
+                input,
+                "const flags",
+                6,
+                "flags",
+                ["declaration", "readonly"]
+            )?;
+            variable_token(result, legend, input, "in flags", 3, "flags", ["readonly"])?;
+            variable_token(
+                result,
+                legend,
+                input,
+                "for flag",
+                4,
+                "flag",
+                ["declaration", "readonly", "runtimeReadonly"]
+            )?;
+            variable_token(
+                result,
+                legend,
+                input,
+                "_ = flag;",
+                4,
+                "flag",
+                ["readonly", "runtimeReadonly"]
+            )?;
+            token_role(
+                result,
+                legend,
+                {
+                    range: input.use_range,
+                    kind: "function",
+                    modifiers: ["readonly", "defaultLibrary"],
+                }
+            )?;
+            token_role(
+                result,
+                legend,
+                {
+                    range: symbol_range(input.source, "as native_side", 3, 11)?,
+                    kind: "namespace",
+                    modifiers: ["declaration", "readonly"],
+                }
+            )?;
+            token_role(
+                result,
+                legend,
+                {
+                    range: symbol_range(input.source, "native_side::FormatWriter", 0, 11)?,
+                    kind: "namespace",
+                    modifiers: ["readonly"],
+                }
+            )?;
+            token_role(
+                result,
+                legend,
+                {
+                    range: symbol_range(input.source, "names.push", 6, 4)?,
+                    kind: "method",
+                    modifiers: ["readonly", "defaultLibrary"],
+                }
+            )?;
+        },
+        3 => {
+            let content = result.get("contents")?.get_string("value")?;
+            expect(
+                same_range(result.get("range")?, input.use_range)?,
+                "hover must cover the queried alias identifier"
+            )?;
+            expect(
+                contains(content, "Declaration signature") && contains(content, "std::fs"),
+                "hover must identify a source declaration and its public module"
+            )?;
+            expect(
+                !contains(content, "crafts.carven.std.fs"),
+                "hover must display the public module spelling"
+            )?;
+            expect(
+                contains(content, "const fn read_bytes(path: str) -> Vector<u8> throw FileError"),
+                "hover must contain the selected source declaration header"
+            )?;
+        },
+        4 | 8 => definition(result, input.standard_uri, input.standard_target)?,
+        7 => definition(result, input.uri, input.local_target)?,
+        9 => {
+            expect(
+                same_range(result.get("range")?, input.changed_use_range)?,
+                "updated hover must cover the current identifier"
+            )?;
+            let content = result.get("contents")?.get_string("value")?;
+            expect(
+                contains(content, "Type: i32"),
+                "the inferred local binding must have its ordinary checked type"
+            )?;
+            expect(
+                !contains(content, "read_bytes"),
+                "a local shadow must not retain the imported function's hover"
+            )?;
+        },
+        10 => token_role(
+            result,
+            legend,
+            {
+                range: input.changed_use_range,
+                kind: "variable",
+                modifiers: ["readonly", "runtimeReadonly"],
+            }
+        )?,
+        20 | 21 => {
+            let bounds = if id == 20 { input.parameter_range } else { input.explicit_range };
+            expect(
+                same_range(result.get("range")?, bounds)?,
+                "binding hover must cover the current use"
+            )?;
+            let content = result.get("contents")?.get_string("value")?;
+            let expected = if id == 20 { "Type: i32" } else { "Type: bool" };
+            expect(
+                contains(content, expected),
+                "parameters and annotated locals must expose their semantic type"
+            )?;
+        },
+        71 | 72 => {
+            var matches = 0usize;
+            for entry in result.elements()? {
+                let name = entry.get_str("name")?;
+                if name != "UserVector" && name != "Entry" && name != "Inbox" => continue;
+                let child = entry.get("children")?.at(0)?;
+                let (kind, member, member_kind, needle, advance) = match name {
+                    "UserVector" => (5i64, "from_slice", 6i64, "fn from_slice", 3usize),
+                    "Entry" => (23i64, "identity", 8i64, "struct Entry { identity", 15usize),
+                    _ => (10i64, "Open", 22i64, "enum Inbox { Open", 13usize),
+                };
+                let expected = symbol_range(input.source, needle, advance, member.byte_length())?;
+                expect(
+                    entry.get_i64("kind")? == kind
+                    && child.get_i64("kind")? == member_kind
+                    && child.get_str("name")? == member
+                    && child.get("selectionRange")?.to_json()? == expected.to_json()?,
+                    "the outline must preserve declaration ownership and name ranges"
+                )?;
+                matches += 1;
+            }
+            expect(matches == 3, "expected record, class and enum outline entries")?;
+        },
+        22 => {
+            var matched = false;
+            for item in result.elements_at("items")? {
+                if item.get_str("label")? != "read_text" => continue;
+                let edit = item.get("textEdit")?;
+                expect(!matched && item.get_i64("kind")? == 3, "offer the SDK function once")?;
+                expect(edit.get_str("newText")? == "read_text", "insert the selected SDK name")?;
+                expect(
+                    same_range(edit.get("range")?, input.completion_range)?,
+                    "replace the whole import name around the cursor"
+                )?;
+                matched = true;
+            }
+            expect(matched, "using completion must discover an unmentioned SDK declaration")?;
+        },
+        23 => {
+            let signature = result.get("signatures")?.at(0)?;
+            expect(
+                signature.get_str("documentation")? == "value: Read or Take"
+                && signature.get("parameters")?.at(0)?.get_str("label")? == "value: String"
+                && result.get_i64("activeParameter")? == 0,
+                "signature help must count explicit arguments and preserve the specialized element"
+            )?;
+        },
+        26 => {
+            let signature = result.get("signatures")?.at(0)?;
+            expect(
+                signature.get_str("label")? == "const fn pending() -> bool"
+                && signature.get("parameters")?.length()? == 0,
+                "a provided function must use the local name and the bound result type"
+            )?;
+        },
+        24 | 25 => {
+            let signature = result.get("signatures")?.at(0)?;
+            let index = if id == 24 { 1usize } else { 0usize };
+            let label = if id == 24 { "name: String" } else { "values: [usize]" };
+            expect(
+                result.get_u64("activeParameter")? == index as u64
+                && signature.get("parameters")?.at(index)?.get_str("label")? == label,
+                "source signatures must retain the declared parameter at the call site"
+            )?;
+        },
+        80 | 82 | 84 => {
+            let text = result.get("contents")?.get_string("value")?;
+            expect(
+                contains(text, "Declared constraints on Ledger: K: key_type") == (id != 84),
+                "hover must only report the declared owner conditions"
+            )?;
+            if id == 80 => expect(
+                contains(text, "fn put<V: payload>(self, value: V)")
+                && contains(text, "Keep the method note."),
+                "the method keeps its own bounds and comment"
+            )?;
+            if id == 84 => expect(!contains(text, "key_type"), text)?;
+        },
+        81 | 83 | 85 => {
+            let signature = result.get("signatures")?.at(0)?;
+            let note = if signature.has("documentation")? {
+                signature.get_str("documentation")?
+            } else { "" };
+            expect(
+                contains(note, "Declared constraints on Ledger: K: key_type") == (id != 85)
+                && signature.get("parameters")?.length()? == 1
+                && result.get_i64("activeParameter")? == 0,
+                "signature help must separate class constraints from explicit arguments"
+            )?;
+            if id == 81 => expect(
+                signature.get_str("label")? == "fn put<V: payload>(self, value: V)"
+                && contains(note, "Keep the method note."),
+                "the owner must not replace the method signature or comment"
+            )?;
+            if id == 85 => expect(!contains(note, "key_type"), note)?;
+        },
+        86 => definition(result, input.uri, symbol_range(input.source, "fn key_type", 3, 8)?)?,
+        30 | 32 | 34 | 36 => {
+            let (call, name) = member_uses[((id - 30) / 2) as usize];
+            let range = symbol_range(
+                input.source,
+                call,
+                call.byte_length() - name.byte_length(),
+                name.byte_length()
+            )?;
+            expect(
+                same_range(result.get("range")?, range)?,
+                "hover must cover only the operation name"
+            )?;
+            let value = result.get("contents")?.get_string("value")?;
+            let signature = match id {
+                30 => "Vector<usize>::from_slice",
+                32 => "Vector<String>::push(&self, value: String)",
+                34 => "fn from_slice(values: [usize]) -> usize",
+                _ => "identity: String",
+            };
+            expect(contains(value, signature) && contains(value, name), value)?;
+            if id == 30 =>
+                expect(contains(value, "[usize]") && contains(value, "-> Vector<usize>"), value)?;
+            if id == 32 => expect(contains(value, "&self"), value)?;
+        },
+        31 | 33 => expect(
+            result.elements()?.is_empty(),
+            "builtin calls have no source definition"
+        )?,
+        35 => definition(result, input.uri, symbol_range(input.source, "fn from_slice", 3, 10)?)?,
+        37 => definition(result, input.uri, symbol_range(input.source, "identity: String", 0, 8)?)?,
+        38 => definition(result, input.uri, symbol_range(input.source, "as native_side", 3, 11)?)?,
+        39 => {
+            expect(
+                same_range(
+                    result.get("range")?,
+                    symbol_range(input.source, "native_side::FormatWriter", 0, 11)?
+                )?,
+                "native alias hover must cover the alias alone"
+            )?;
+            expect(
+                contains(
+                    result.get("contents")?.get_str("value")?,
+                    "carven::runtime as native_side"
+                ),
+                "native alias hover must identify the selected import declaration"
+            )?;
+        },
+        42 => definition(result, input.uri, symbol_range(input.source, "as gather", 3, 6)?)?,
+        40 => expect(result.elements()?.is_empty(), "only verified source locations can link")?,
+        41 => {
+            let content = result.get("contents")?.get_string("value")?;
+            expect(
+                same_range(
+                    result.get("range")?,
+                    symbol_range(input.source, "await gather", 6, 6)?
+                )?,
+                "async builtin hover must cover the local name"
+            )?;
+            expect(
+                contains(content, "intrinsic callable: when_all")
+                && contains(content, "argument-ordered tuple")
+                && contains(content, "`void`"),
+                "renamed async builtins must retain the standard operation contract"
+            )?;
+        },
+        11 => expect(result.kind() == .Null, "shutdown must complete successfully")?,
+        43 => pattern_tokens(result, legend, input)?,
+        44 | 45 | 46 | 47 | 48 | 49 => {
+            let (use, prefix, name, owner, declaration, signature) = enum_uses[((id - 44) / 2) as usize];
+            if id % 2 == 0 {
+                expect(
+                    same_range(
+                        result.get("range")?,
+                        symbol_range(input.source, use, prefix, name.byte_length())?
+                    )?
+                    && contains(result.get("contents")?.get_str("value")?, signature),
+                    "hover must use the checked enum's actual case and cover only its name"
+                )?;
+            } else {
+                definition(
+                    result,
+                    input.uri,
+                    symbol_range(input.source, owner, declaration, name.byte_length())?
+                )?;
+            }
+        },
+        50 | 52 | 54 | 56 | 60 => {
+            let (use, prefix, name, expected) = external_uses[((id - 50) / 2) as usize];
+            let content = result.get("contents")?.get_string("value")?;
+            expect(
+                same_range(
+                    result.get("range")?,
+                    symbol_range(input.source, use, prefix, name.byte_length())?
+                )?
+                && contains(content, "External C++ reference")
+                && contains(content, expected),
+                f"external hover must describe only {use}\n{content}"
+            )?;
+            if id == 56 => expect(
+                !contains(content, "Receiver type:"),
+                "a C++ dependent receiver does not have a Carven type spelling"
+            )?;
+        },
+        58 => expect(
+            result.kind() == .Null,
+            "an unresolved ordinary member has no native reference"
+        )?,
+        51 | 53 | 55 | 57 | 59 | 61 => expect(
+            result.elements()?.is_empty(),
+            "an external reference has no source location"
+        )?,
+        _ => {},
+    }
+}
+
+// No navigation request follows these edits. An editor must receive the
+// current diagnostics even when it only opens and changes a document.
+private async fn diagnostic_edits(
+    process: Process,
+    &&framing: FrameDecoder,
+    &&uri: String
+) -> FrameDecoder throw ProbeFailure {
+    var decoder = &&framing;
+    try {
+        var closing = JSONValue::object();
+        closing.set("textDocument", document(uri, 3)?)?;
+        await send_messages(process, [message("textDocument/didClose", &&closing, 0)?])?;
+        let duplicate = "const mark = \"😀\"; fn Item() {}\r\nstruct Item {}\r\n";
+        let examples = [
+            (
+                "fn main() {\r\n    let marker = \"😀\"; let value = missing_name;\r\n}\r\n",
+                "unknown value name",
+                35u64,
+                47u64
+            ),
+            (
+                "fn main() {\r\n    let value: MissingType = 1;\r\n}\r\n",
+                "unknown type name",
+                15u64,
+                26u64
+            ),
+            (
+                "fn main() {\r\n    let value: i32 = \"wrong\";\r\n}\r\n",
+                "expected 'i32', found 'str'",
+                21u64,
+                28u64
+            ),
+            (
+                "import std::parallel using map;\r\nfn run(f: fn(i32) -> i32) { let values = [1] |> map(f, 1); }\r\n",
+                "a static function argument requires a bound source function known before runtime",
+                52u64,
+                53u64
+            ),
+            (
+                "import std::parallel using map; fn noisy(n: i32) -> i32 { println(n); return n; }\r\nfn main() { let result = map([1], noisy, 2); }\r\n",
+                "parallel handoff",
+                34u64,
+                39u64
+            ),
+            (
+                "import std::parallel using map; const fn noisy(n: i32) -> i32 { println(n); return n; } const fn relay(const op: fn(i32) -> i32) -> Vector<i32> { let f = op; return map([1], f, 2); }\r\nfn main() { let result = relay(noisy); }\r\n",
+                "parallel handoff",
+                31u64,
+                36u64
+            ),
+            (
+                "import std::parallel using map; const fn noisy(n: i32) -> i32 { println(n); return n; } const fn relay(const op: fn(i32) -> i32) -> Vector<i32> { let f = op; return map([1], f, 2); }\r\nconst result = relay(noisy); fn main() { println(result[0]); }\r\n",
+                "parallel handoff",
+                21u64,
+                26u64
+            ),
+            (duplicate, "duplicate declaration", 7u64, 11u64),
+            (
+                "const frozen: i32 = 40 + 2;\r\nconst totals: [i32; 2] = [frozen, frozen + 1];\r\nfn main() { let value: i32 = frozen; println(totals); }\r\n",
+                "",
+                0u64,
+                0u64
+            ),
+            (
+                "import std::fs using read_text;\nprivate const count: i32 = 40 + 2;\nprivate const input = read_text(\"data\")?;\nprintln(count);",
+                "",
+                0u64,
+                0u64
+            ),
+            (
+                "import std::fs using read_text;\nprivate const input = read_text(\"data\")?;\nprivate const count: i32 = 97 + 2;\nprintln(count);",
+                "",
+                0u64,
+                0u64
+            ),
+            (
+                "import std::fs using read_text;\nprivate const input = read_text(\"data\")?;\nprivate const count: i32 = input.byte_length() as i32;\nprintln(count);",
+                "",
+                0u64,
+                0u64
+            ),
+            (
+                "import std::fs using read_text; private const input = read_text(\"data\")?;\nprivate const bad = 1 / 0;\nprivate const count: i32 = 40 + 2;\nprintln(count);",
+                "division by zero",
+                20u64,
+                25u64
+            ),
+            (
+                "import std::fs using read_text; private const input = read_text(\"data\")?;\nfn broken() -> i32 => unknown();\nprivate const count: i32 = 40 + 2;\nprintln(count);",
+                "unknown function name",
+                22u64,
+                29u64
+            ),
+            (
+                "import std::fs using read_text; private const input = read_text(\"data\")?;\nprivate const self_ref: i32 = self_ref;\nprivate const count: i32 = 40 + 2;\nprintln(count);",
+                "cycle",
+                30u64,
+                38u64
+            ),
+            ("private const count: i32 = 40 + 2;\nprintln(count);", "", 0u64, 0u64),
+        ];
+        for index in 0..examples.length() {
+            let (source, expected, start, end) = examples[index];
+            let version = (index as i64) + 4;
+            if index == 0 => await send_messages(process, [open_document(uri, source, version)?])?;
+            else => await send_messages(process, [edit(uri, source, version)?])?;
+            var received = false;
+            while !received {
+                match await process.read(65536)? {
+                    .End => throw .Mismatch("LSP ended before publishing diagnostics"),
+                    .Data(bytes) => {
+                        for frame in decoder.feed(bytes)? {
+                            let value = JSONValue::parse(frame)?;
+                            if !value.has("method")?
+                                || value.get_str("method")? != "textDocument/publishDiagnostics" =>
+                                continue;
+                            let params = value.get("params")?;
+                            if params.get_str("uri")? != uri => continue;
+                            // Closing the preceding document may clear its diagnostics without a version.
+                            if index == 0 && !params.has("version")? {
+                                expect(params.elements_at("diagnostics")?.is_empty(), frame)?;
+                                continue;
+                            }
+                            let observed = params.get_i64("version")?;
+                            if index == 0 && observed < version => continue;
+                            expect(observed == version, "diagnostics must match the current edit")?;
+                            let issues = params.elements_at("diagnostics")?;
+                            if expected.is_empty() {
+                                expect(
+                                    issues.is_empty(),
+                                    "fixing an error must clear its diagnostic"
+                                )?;
+                            } else {
+                                expect(issues.length() == 1, frame)?;
+                                let issue = issues[0];
+                                expect(
+                                    issue.get_i64("severity")? == 1
+                                    && contains(issue.get_str("message")?, expected),
+                                    frame
+                                )?;
+                                if source == duplicate {
+                                    expect(
+                                        issue.get_str("code")? == "CV-DUPLICATE-DECLARATION",
+                                        frame
+                                    )?;
+                                    let related = issue.elements_at("relatedInformation")?;
+                                    expect(related.length() == 1, frame)?;
+                                    let location = related[0].get("location")?;
+                                    expect(
+                                        location.get_str("uri")? == uri
+                                        && same_range(
+                                            location.get("range")?,
+                                            symbol_range(source, "fn Item", 3, 4)?
+                                        )?,
+                                        frame
+                                    )?;
+                                }
+                                let range = issue.get("range")?;
+                                let first = range.get("start")?;
+                                let last = range.get("end")?;
+                                expect(
+                                    first.get_u64("line")? == 1
+                                    && last.get_u64("line")? == 1
+                                    && first.get_u64("character")? == start
+                                    && last.get_u64("character")? == end,
+                                    frame
+                                )?;
+                            }
+                            received = true;
+                        }
+                    },
+                }
+            }
+            let queries = [
+                (8usize, "frozen", "const frozen: i32", "42"),
+                (8, "totals:", "const totals", "[42, 43]"),
+                (8, "totals);", "const totals", "[42, 43]"),
+                (7, "count);", "const count", "42"),
+                (6, "count:", "const count", "99"),
+                (6, "count);", "const count", "99"),
+                (5, "count);", "const count", ""),
+                (4, "count);", "const count", "42"),
+                (3, "count);", "const count", "42"),
+                (2, "count);", "const count", "42"),
+                (1, "count);", "const count", "42"),
+            ];
+            for query in 0..queries.length() {
+                let (from_end, needle, declaration, expected) = queries[query];
+                if index + from_end != examples.length() => continue;
+                let point = locate(source, needle, 1)?;
+                let id = 1050i64 + (query as i64);
+                await send_messages(
+                    process,
+                    [message("textDocument/hover", at(uri, point)?, id)?]
+                )?;
+                var received = false;
+                while !received {
+                    match await process.read(65536)? {
+                        .End => throw .Mismatch("LSP ended before returning the frozen value"),
+                        .Data(bytes) => {
+                            for frame in decoder.feed(bytes)? {
+                                let response = JSONValue::parse(frame)?;
+                                if !response.has("id")? || response.get_i64("id")? != id =>
+                                    continue;
+                                let content = response.get("result")?.get("contents")?.get_string(
+                                    "value"
+                                )?;
+                                expect(
+                                    contains(content, declaration)
+                                    && (if expected.is_empty() { !contains(
+                                            content,
+                                            "Value:"
+                                        ) } else {
+                                        contains(content, f"Value: {expected}")
+                                        || contains(content, f"Value: `{expected}`")
+                                    }),
+                                    frame
+                                )?;
+                                received = true;
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        return decoder;
+    } catch {
+        ProtocolError(error) => throw .Protocol(error),
+        ProcessError(error) => throw .Process(error),
+        FrameError(error) => throw .Frame(error),
+        JSONParseError(error) => throw .JSON(error),
+        JSONValueError(error) => throw .Value(error),
+        UTF8Error(error) => throw .UTF8(error),
+    }
+}
+
+async fn conversation(process: Process, &&input: Fixture) -> ProbeResult {
+    try {
+        var decoder = FrameDecoder::new(1024 * 1024);
+        var legend = JSONValue::null();
+        var answered: Vector<i64> = [];
+        for round in 0usize..5 {
+            if round == 4 {
+                let uri = input.uri;
+                decoder = await diagnostic_edits(process, &&decoder, &&uri)?;
+            }
+            let outgoing = messages(round, input)?;
+            var pending: Vector<i64> = [];
+            for request in outgoing {
+                if request.has("id")? => pending.push(request.get_i64("id")?);
+            }
+            await send_messages(process, &&outgoing)?;
+            while !pending.is_empty() {
+                match await process.read(65536)? {
+                    .End => throw ProbeFailure::Mismatch("LSP ended before answering the request"),
+                    .Data(bytes) => {
+                        for text in decoder.feed(bytes)? {
+                            let response = JSONValue::parse(text)?;
+                            if !response.has("id")? => continue;
+                            let id = accept_response(response, &answered)?;
+                            var matched = false;
+                            for index in 0..pending.length() {
+                                if pending[index] != id => continue;
+                                if id == 5 || id == 6 || id == 70 {
+                                    expect(
+                                        response.has("error")?,
+                                        "cancelled or superseded requests must not publish old facts"
+                                    )?;
+                                    let expected = if id == 6 { -32801i64 } else { -32800i64 };
+                                    expect(
+                                        response.get("error")?.get_i64("code")? == expected,
+                                        "pending requests must distinguish cancellation from a changed document"
+                                    )?;
+                                } else {
+                                    expect(!response.has("error")?, text)?;
+                                    let result = response.get("result")?;
+                                    if id == 1 => legend = result.get("capabilities")?.get(
+                                        "semanticTokensProvider"
+                                    )?.get("legend")?;
+                                    verify(id, result, input, legend)?;
+                                }
+                                pending.remove(index);
+                                matched = true;
+                                break;
+                            }
+                            expect(matched, "a response must match an outstanding request")?;
+                        }
+                    },
+                }
+            }
+        }
+        let exiting: Vector<JSONValue> = [message("exit", JSONValue::null(), 0)?];
+        await send_messages(process, &&exiting)?;
+        process.close_input()?;
+        while {
+            match await process.read(65536)? {
+                .End => break,
+                .Data(bytes) => {
+                    for text in decoder.feed(bytes)? {
+                        let response = JSONValue::parse(text)?;
+                        if !response.has("id")? => continue;
+                        accept_response(response, &answered)?;
+                        throw ProbeFailure::Mismatch(
+                            "no request remains outstanding after shutdown"
+                        );
+                    }
+                },
+            }
+        }
+        decoder.finish()?;
+        expect(await process.wait()? == 0, "LSP must exit successfully after shutdown")?;
+        return .Complete;
+    } catch {
+        ProbeFailure(error) => return .Failed(error),
+        ProcessError(error) => return .Failed(.Process(error)),
+        ProtocolError(error) => return .Failed(.Protocol(error)),
+        FrameError(error) => return .Failed(.Frame(error)),
+        JSONParseError(error) => return .Failed(.JSON(error)),
+        JSONValueError(error) => return .Failed(.Value(error)),
+        UTF8Error(error) => return .Failed(.UTF8(error)),
+    }
+}

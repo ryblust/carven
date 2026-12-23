@@ -1,0 +1,502 @@
+import .daily using { DailyEdit, DailyState, body_edits, body_probe, syntax_edits, syntax_probe }
+import .workspace using { clear_files, copy_tree, prepare_workspace }
+import runner.support using {
+    BenchmarkError,
+    digest,
+    identify,
+    launch,
+    launch_logged,
+    native_driver
+}
+import std::collections using HashMap;
+import std::fs using {
+    FileError,
+    create_directories,
+    files,
+    join,
+    parent,
+    read_bytes,
+    read_text,
+    signature,
+    status,
+    symlink_new,
+    write_bytes,
+    write_text,
+}
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+import std::order using sort;
+import std::process using operating_system;
+import std::time using { TimePoint, TimeRangeError }
+import std::utf using { EmptySeparator, contains, ends_with, split_once, starts_with }
+
+// This is also the edit anchor in the compiler self-build benchmark.
+private const version_banner = "carven 0.2.0";
+private const version_output = f"{version_banner}\n";
+
+struct Benchmark {
+    suite: str,
+    compiler: str,
+    workspace: String,
+    output: String,
+    report: JSONValue,
+    timings: bool,
+}
+
+private struct ArtifactChanges {
+    files: usize,
+    objects: Vector<String>,
+    cpp: usize,
+    headers: usize,
+    cached_headers: usize,
+    pch: usize,
+}
+
+private struct OriginalSource {
+    path: String,
+    text: String,
+}
+
+private const fn self_compiler(suite: str) -> bool => suite == "self" || suite == "daily";
+
+private fn observe(directory: str) -> HashMap<String, String> throw FileError {
+    var result = HashMap<String, String>::new();
+    if status(directory)? != .Directory => return result;
+    for path in files({
+        root: directory,
+        recursive: true,
+        ...
+    })? {
+        let key = path;
+        result.insert(&&key, signature(path)?);
+    }
+    return result;
+}
+
+// Only the product tree is delivered to consumers. Account for copies and
+// support headers elsewhere in the profile separately.
+private fn changed(
+    before: HashMap<String, String>,
+    after: HashMap<String, String>,
+    generated: str
+) -> ArtifactChanges {
+    var result = ArtifactChanges {};
+    for current in after.entries() {
+        let path = current.key;
+        let previous = before.find(path);
+        if previous != nullptr && *previous == current.value => continue;
+        result.files += 1;
+        if ends_with(path, ".o") => result.objects.push(path);
+        if ends_with(path, ".pch") => result.pch += 1;
+        if starts_with(path, generated) {
+            if ends_with(path, ".cpp") => result.cpp += 1;
+            if ends_with(path, ".hpp") => result.headers += 1;
+        } else if ends_with(path, ".hpp") => result.cached_headers += 1;
+    }
+    return result;
+}
+
+private fn replace(path: str, before: str, after: str) throw FileError + BenchmarkError {
+    let original = read_text(path)?;
+    let parts = try {
+        let parts = split_once(original, before)?;
+        if !parts.found || contains(parts.after, before) =>
+            throw BenchmarkError::Failed(f"edit must have exactly one source anchor in {path}");
+        parts
+    } catch {
+        EmptySeparator(error) => throw BenchmarkError::Edit(path, error),
+    };
+    write_text(path, f"{parts.before}{after}{parts.after}")?;
+}
+
+fn summarize(benchmark: Benchmark, phases: [String]) throw FileError + BenchmarkError {
+    let path = join(benchmark.output, "summary.json");
+    try {
+        var summary = JSONValue::object();
+        for phase in phases {
+            var times: Vector<i64> = [];
+            for row in benchmark.report.elements()? {
+                if row.get_str("phase")? == phase {
+                    times.push(row.get_i64("nanoseconds")?);
+                }
+            }
+            sort(&times);
+            var result = JSONValue::object();
+            result.set("samples", JSONValue::unsigned_integer(times.length() as u64))?;
+            result.set("median_nanoseconds", JSONValue::integer(times[times.length() / 2]))?;
+            summary.set(phase, &&result)?;
+        }
+        write_text(path, summary.to_json()?)?;
+    } catch {
+        JSONValueError(error) => throw BenchmarkError::Evidence(path, error),
+    }
+}
+
+// Older toolchains wrote the complete lists into this private diagnostic field.
+private const fn work_count(work: JSONValue, key: str) -> u64 throw JSONValueError {
+    let value = work.get(key)?;
+    return match value.kind() {
+        .Array => value.elements()?.length() as u64,
+        _ => value.as_u64()?,
+    };
+}
+
+private fn record_semantics(
+    &row: JSONValue,
+    semantic_index: str,
+    evidence: str
+) throw FileError + BenchmarkError {
+    try {
+        let text = read_text(semantic_index)?;
+        let index = JSONValue::parse(text)?;
+        row.set("semantic_archive_available", index.get("archive_available")?)?;
+        write_text(evidence, text)?;
+        let work = index.get("work")?;
+        for (key, metric) in [
+            ("checked", "definitions_checked"),
+            ("reused", "definitions_reused"),
+            ("rejected", "definitions_rejected"),
+            ("implementations", "definitions_materialized"),
+            ("generated", "modules_generated"),
+        ] {
+            if (key == "implementations" || key == "generated") && !work.has(key)? => continue;
+            row.set(metric, JSONValue::unsigned_integer(work_count(work, key)?))?;
+        }
+        row.set("semantic_evidence", JSONValue::string(evidence))?;
+    } catch {
+        JSONParseError(error) => throw BenchmarkError::ParseEvidence(semantic_index, error),
+        JSONValueError(error) => throw BenchmarkError::Evidence(semantic_index, error),
+    }
+}
+
+fn measure(
+    &benchmark: Benchmark,
+    sample: usize,
+    phase: str,
+    expected: str
+) throw FileError + BenchmarkError {
+    let suite = benchmark.suite;
+    let workspace = benchmark.workspace.as_str();
+    let output = benchmark.output.as_str();
+    let own = self_compiler(suite);
+    let profile = if own { "release" } else { "debug" };
+    let target = if own { "carven" } else { "hello" };
+    let build = join(workspace, f"build/{profile}");
+    let suffix = if operating_system() == .Windows { ".exe" } else { "" };
+    let binary = join(build, f"bin/{target}{suffix}");
+    let before = observe(build)?;
+    let old_binary = signature(binary)?;
+    let semantic_index = join(build, f"state/{target}/semantic/index.json");
+    let old_semantic = signature(semantic_index)?;
+    let log = join(output, f"{sample}-{phase}.log");
+    var command: Vector<String> = if own {
+        ["build", "--release", "carven"]
+    } else { ["build", "hello"] };
+    if benchmark.timings => command.push("--timings");
+    let started = TimePoint::now();
+    let code = launch_logged(benchmark.compiler, command, workspace, log)?;
+    let elapsed = try {
+        started.elapsed()?.nanoseconds
+    } catch {
+        TimeRangeError(error) => throw BenchmarkError::Time(log, error),
+    };
+
+    let after = observe(build)?;
+    let changes = changed(before, after, join(build, "generated/"));
+    let relinked = old_binary != signature(binary)?;
+    let runs = join(output, "runs.json");
+    var correct = false;
+    try {
+        var row = JSONValue::object();
+        row.set("sample", JSONValue::unsigned_integer(sample as u64))?;
+        row.set("phase", JSONValue::string(phase))?;
+        row.set("nanoseconds", JSONValue::integer(elapsed))?;
+        row.set("exit_status", JSONValue::integer(code as i64))?;
+        row.set("objects_written", JSONValue::unsigned_integer(changes.objects.length() as u64))?;
+        var objects = JSONValue::array();
+        for object in changes.objects {
+            objects.push(JSONValue::string(object))?;
+        }
+        row.set("changed_objects", &&objects)?;
+        row.set("files_written", JSONValue::unsigned_integer(changes.files as u64))?;
+        row.set("generated_cpp_written", JSONValue::unsigned_integer(changes.cpp as u64))?;
+        row.set("generated_headers_written", JSONValue::unsigned_integer(changes.headers as u64))?;
+        row.set(
+            "cached_headers_written",
+            JSONValue::unsigned_integer(changes.cached_headers as u64)
+        )?;
+        row.set("pch_written", JSONValue::unsigned_integer(changes.pch as u64))?;
+        row.set("relinked", JSONValue::boolean(relinked))?;
+        row.set("log", JSONValue::string(log))?;
+        if benchmark.timings => row.set("timings", JSONValue::string(f"{log}.stderr"))?;
+        let has_semantics = status(semantic_index)? == .File;
+        let published = has_semantics && old_semantic != signature(semantic_index)?;
+        row.set("semantic_products_available", JSONValue::boolean(has_semantics))?;
+        row.set("semantic_products_published", JSONValue::boolean(published))?;
+        // A no-op retains the previous work report. Only a newly published index
+        // describes this invocation's analysis, and reading it stays outside timing.
+        if code == 0 && published {
+            let evidence = join(output, f"{sample}-{phase}-semantics.json");
+            record_semantics(&row, semantic_index, evidence)?;
+        }
+        var actual = String {};
+        var binary_digest = String {};
+        if code == 0 {
+            let result = join(output, f"{sample}-{phase}-output.txt");
+            let arguments: Vector<String> = if own { ["--version"] } else { [] };
+            let execution = launch(
+                binary,
+                arguments,
+                {
+                    directory: workspace,
+                    stdout: result,
+                    ...
+                }
+            )?;
+            actual = read_text(result)?;
+            correct = execution == 0 && actual == expected;
+            binary_digest = digest(binary)?;
+        }
+        row.set("output", JSONValue::string(actual))?;
+        row.set("output_correct", JSONValue::boolean(correct))?;
+        row.set("binary_digest", JSONValue::string(binary_digest))?;
+        benchmark.report.push(&&row)?;
+        write_text(runs, benchmark.report.to_json()?)?;
+    } catch {
+        JSONValueError(error) => throw BenchmarkError::Evidence(runs, error),
+    }
+    println(
+        f"{suite} {sample} {phase}: {elapsed / 1000000} ms, {changes.objects.length()} objects"
+    );
+    if code != 0 || !correct =>
+        throw BenchmarkError::Failed(f"{phase}: see {log} and {log}.stderr");
+    if phase == "unchanged" || phase == "restored-unchanged" {
+        if !changes.objects.is_empty() || relinked =>
+            throw BenchmarkError::Failed(f"{phase}: unchanged input rebuilt objects or relinked");
+    }
+}
+
+fn probe_result(
+    compiler: str,
+    probes: str,
+    args: [String],
+    log: str,
+    expected: str
+) throw FileError + BenchmarkError {
+    if launch_logged(compiler, args, probes, log)? != 0 =>
+        throw BenchmarkError::Failed(f"probe failed: see {log}.stderr");
+    if read_text(log)? != expected =>
+        throw BenchmarkError::Failed(f"probe output differs from the expected result in {log}");
+}
+
+private fn verify_daily(
+    benchmark: Benchmark,
+    sample: usize,
+    phase: str,
+    state: DailyState
+) throw FileError + BenchmarkError {
+    let output = benchmark.output.as_str();
+    let probes = join(output, "probes");
+    let suffix = if operating_system() == .Windows { ".exe" } else { "" };
+    let compiler = join(benchmark.workspace, f"build/release/bin/carven{suffix}");
+    let prefix = join(output, f"{sample}-{phase}");
+    probe_result(
+        compiler,
+        probes,
+        ["interpret", "arithmetic.cv"],
+        f"{prefix}-arithmetic.log",
+        if state == .Body { "20\n" } else { "14\n" }
+    )?;
+
+    let check_log = f"{prefix}-syntax-check.log";
+    let checked = launch_logged(compiler, ["check", "syntax.cv"], probes, check_log)?;
+    if state == .Syntax {
+        if checked != 0 => throw BenchmarkError::Failed(f"syntax probe failed: {check_log}.stderr");
+        let expected = "unless ran\n2 7 9\n";
+        probe_result(
+            compiler,
+            probes,
+            ["interpret", "syntax.cv"],
+            f"{prefix}-syntax-interpreted.log",
+            expected
+        )?;
+        if sample == 0 => probe_result(
+            compiler,
+            probes,
+            ["run", "syntax.cv"],
+            f"{prefix}-syntax-native.log",
+            expected
+        )?;
+    } else {
+        let diagnostic = read_text(f"{check_log}.stderr")?;
+        if checked == 0 || !contains(diagnostic, "const unless") => throw BenchmarkError::Failed(
+            f"original parser did not diagnose the new construct in {check_log}.stderr"
+        );
+    }
+}
+
+private fn daily_edit(
+    &benchmark: Benchmark,
+    sample: usize,
+    label: str,
+    state: DailyState,
+    edits: [DailyEdit]
+) throw FileError + BenchmarkError {
+    var originals: Vector<OriginalSource> = [];
+    for edit in edits {
+        let path = join(benchmark.workspace, edit.path);
+        var recorded = false;
+        for original in originals {
+            if original.path == path => recorded = true;
+        }
+        if !recorded => originals.push({
+            path: path,
+            text: read_text(path)?
+        });
+        replace(path, edit.before, edit.after)?;
+    }
+
+    let edited = f"{label}-edited";
+    let restored = f"{label}-restored";
+    measure(&benchmark, sample, edited, version_output)?;
+    verify_daily(benchmark, sample, edited, state)?;
+    for original in originals {
+        write_text(original.path, original.text)?;
+    }
+    measure(&benchmark, sample, restored, version_output)?;
+    verify_daily(benchmark, sample, restored, .Original)?;
+}
+
+private fn run_daily(&benchmark: Benchmark) throw FileError + BenchmarkError {
+    // The native probe runs the compiler built inside this development checkout.
+    let kit = parent(parent(parent(native_driver(benchmark.compiler)?)));
+    let native = join(benchmark.workspace, "build/native-toolchain");
+    create_directories(native)?;
+    for name in [".carven-xclang", "xclang"] {
+        if !symlink_new(join(kit, name), join(native, name))? =>
+            throw BenchmarkError::Failed(f"cannot stage {name} in {native}");
+    }
+    let probes = join(benchmark.output, "probes");
+    create_directories(probes)?;
+    write_text(join(probes, "arithmetic.cv"), body_probe)?;
+    write_text(join(probes, "syntax.cv"), syntax_probe)?;
+    measure(&benchmark, 0, "cold", version_output)?;
+    verify_daily(benchmark, 0, "cold", .Original)?;
+    for sample in 0usize..3 {
+        measure(&benchmark, sample, "unchanged", version_output)?;
+        if sample == 1 {
+            daily_edit(&benchmark, sample, "syntax", .Syntax, syntax_edits)?;
+            daily_edit(&benchmark, sample, "body", .Body, body_edits)?;
+        } else {
+            daily_edit(&benchmark, sample, "body", .Body, body_edits)?;
+            daily_edit(&benchmark, sample, "syntax", .Syntax, syntax_edits)?;
+        }
+        measure(&benchmark, sample, "restored-unchanged", version_output)?;
+    }
+}
+
+fn start(
+    suite: str,
+    compiler: str,
+    output: str,
+    replay: str,
+    timings: bool
+) -> Benchmark throw FileError + BenchmarkError {
+    let workspace = join(if replay.is_empty() { output } else { replay }, "workspace");
+    if starts_with(compiler, f"{workspace}/") =>
+        throw BenchmarkError::Failed("producer must be outside the measured workspace");
+    prepare_workspace(workspace, replay)?;
+    create_directories(output)?;
+    write_text(join(output, "runs.json"), "[]\n")?;
+    return {
+        suite: suite,
+        compiler: compiler,
+        workspace: &&workspace,
+        output: output,
+        report: JSONValue::array(),
+        timings: timings,
+    };
+}
+
+fn run_build(
+    project: str,
+    suite: str,
+    compiler: str,
+    output: str,
+    replay: str
+) throw FileError + BenchmarkError {
+    let root = parent(project);
+    var benchmark = start(suite, compiler, output, replay, suite == "daily")?;
+    let workspace = benchmark.workspace.as_str();
+    let own = self_compiler(suite);
+    if own {
+        copy_tree(join(root, "src"), join(workspace, "src"))?;
+        copy_tree(join(root, "crafts"), join(workspace, "crafts"))?;
+        copy_tree(join(root, "tools"), join(workspace, "tools"))?;
+        copy_tree(join(root, "tests"), join(workspace, "tests"))?;
+        write_bytes(join(workspace, "build.cv"), read_bytes(join(root, "build.cv"))?)?;
+    } else {
+        let fixture = join(project, f"compiler/fixtures/{suite}");
+        let sources: Vector<String> = if suite == "small" {
+            ["build.cv", "main.cv", "math.cv", "message.cv"]
+        } else { ["build.cv", "main.cv"] };
+        for file in sources {
+            write_bytes(join(workspace, file), read_bytes(join(fixture, file))?)?;
+        }
+    }
+    let command = match suite {
+        "daily" => "build --release carven --timings",
+        "self" => "build --release carven",
+        _ => "build hello",
+    };
+    identify(
+        suite,
+        compiler,
+        benchmark.workspace,
+        benchmark.workspace,
+        benchmark.output,
+        command,
+        if own { "Release O3 ThinLTO PCH" } else { "Debug O0 LTO off PCH off" }
+    )?;
+    if suite == "daily" {
+        run_daily(&benchmark)?;
+        summarize(
+            benchmark,
+            [
+                "cold",
+                "unchanged",
+                "body-edited",
+                "body-restored",
+                "syntax-edited",
+                "syntax-restored",
+                "restored-unchanged"
+            ]
+        )?;
+        println(f"Results: {benchmark.output}/summary.json");
+        return;
+    }
+
+    let (source_name, before, after) = match suite {
+        "self" => ("src/carven.cv", version_banner, "carven benchmark edit"),
+        "small" => ("math.cv", "value * 2", "value * 3"),
+        _ => ("main.cv", "hello 42", "hello 63"),
+    };
+    let source = join(benchmark.workspace, source_name);
+    let original = read_text(source)?;
+    let expected = if own { version_output } else { "hello 42\n" };
+    let edited = if own { "carven benchmark edit\n" } else { "hello 63\n" };
+    let count = if own { 1usize } else { 3usize };
+    for sample in 0..count {
+        // This clears private and shared PCH, objects and link caches together.
+        clear_files(join(benchmark.workspace, "build"))?;
+        measure(&benchmark, sample, "cold", expected)?;
+        measure(&benchmark, sample, "unchanged", expected)?;
+        replace(source, before, after)?;
+        measure(&benchmark, sample, "edited", edited)?;
+        write_text(source, original)?;
+        measure(&benchmark, sample, "restored", expected)?;
+        measure(&benchmark, sample, "restored-unchanged", expected)?;
+    }
+    summarize(benchmark, ["cold", "unchanged", "edited", "restored", "restored-unchanged"])?;
+    println(f"Results: {benchmark.output}/summary.json");
+}
+

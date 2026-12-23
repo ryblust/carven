@@ -1,0 +1,594 @@
+import .enumeration using {
+    construction,
+    finish_construction,
+    finish_projection,
+    payload_projection
+}
+import .literal using { c_string_literal, floating_literal }
+import .render using { cpp_text_view, quote_cpp_literal }
+import .spelling using {
+    end_list,
+    list_depth,
+    list_element,
+    begin_fields,
+    end_fields,
+    integer_literal,
+    next_field,
+    numeric_case,
+    product_field
+}
+import backend.product.artifact using angle_includes;
+import backend.target.constant using { TargetConstantPlanView, constant_label, }
+import backend.target.plan using { TargetPlanView, name_spelling, type_ref, type_spelling }
+import backend.target.type using { ProductLayout, builtin_spelling }
+import evaluation.value.freeze using FrozenView;
+import evaluation.value.real using { real_bits, real32_bits }
+import evaluation.value.storage using {
+    ChildView,
+    ObjectID,
+    dense_values,
+    value_capacity,
+    value_children,
+    value_element,
+    value_length
+}
+import semantic.program.model using { CheckedProgramView, StaticReference }
+import semantic.type.canonical using { SimdLayout, TypeID, c_string_type, simd_layout }
+
+private enum Publication {
+    Declaration,
+    Stored,
+    Literal,
+}
+
+private const fn scalar_literal(frozen: FrozenView, id: ObjectID) -> bool =>
+    match frozen.values()[id.index].kind {
+        .Integer(_) | .Real(_) | .Real32(_) | .Boolean(_) | .Character(_) => true,
+        _ => false,
+    };
+
+// Serializes completed frozen data; no body preparation or execution state is borrowed.
+class PoolWriter {
+    program: CheckedProgramView,
+    plan: TargetPlanView,
+    source: usize,
+    text: String,
+    dynamic: bool,
+
+    private const fn new(
+        program: CheckedProgramView,
+        plan: TargetPlanView,
+        source: usize
+    ) -> PoolWriter => {
+        program: program,
+        plan: plan,
+        source: source,
+        ...
+    };
+
+    private const fn finish(&&self) -> String => (&&self).text;
+
+    private const fn emit(&self, text: str) {
+        self.text.append(text);
+    }
+
+    private const fn quoted(&self, text: str) {
+        quote_cpp_literal(&self.text, text);
+    }
+
+    private const fn owner_label(self) -> String =>
+        constant_label(
+            if self.source < self.program.sources.length() {
+                self.program.sources[self.source].module.as_str()
+            } else { "@constants" }
+        );
+
+    private const fn type_name(&self, id: TypeID) {
+        self.emit(type_spelling(self.plan, type_ref(id)));
+    }
+
+    private const fn selected(self, value: ObjectID) -> bool =>
+        self.plan.constants.owners[value.index] == self.source
+        && self.plan.constants.dynamic[value.index] == self.dynamic;
+
+    private const fn group(self, dynamic: bool) -> String =>
+        if dynamic { f"{self.owner_label()}_runtime" } else { self.owner_label() };
+
+    private const fn publication(&self, value: ObjectID) {
+        self.emit(f"k{self.group(self.plan.constants.dynamic[value.index])}.");
+    }
+
+    private const fn enum_name(self, index: usize) -> str =>
+        name_spelling(self.plan, self.plan.names.enums[index]);
+
+    private const fn simd_type(self, id: TypeID) -> SimdLayout {
+        match self.program.types[id.index].kind {
+            .Builtin(kind) => {
+                match simd_layout(kind) {
+                    .Present(layout) => return layout,
+                    .Absent => assert(false, "a frozen SIMD value has its checked layout"),
+                }
+            },
+            _ => assert(false, "a frozen SIMD value has a builtin type"),
+        }
+    }
+
+    private const fn constant_location(
+        &self,
+        plan: TargetConstantPlanView,
+        object: usize,
+        published: bool
+    ) -> void {
+        match plan.objects[object].location {
+            .Root(_) => {
+                if published => self.publication(plan.objects[object].value);
+                self.emit(f"v{plan.names[plan.objects[object].value.index]}");
+            },
+            .VectorElement(vector, index) => {
+                if published => self.publication(vector);
+                self.emit(f"b{plan.names[vector.index]}[{index}]");
+            },
+            .Child(parent, projection) => match projection {
+                .Field(index) | .Tuple(index) => {
+                    self.constant_location(plan, parent, published);
+                    let value = self.program.constants.values()[plan.objects[parent].value.index];
+                    product_field(&self.text, self.plan, type_ref(value.value_type), index);
+                },
+                .Element(index) => {
+                    self.constant_location(plan, parent, published);
+                    self.emit(f"[{index}]");
+                },
+                .Payload(selected, index) => {
+                    let value = self.program.constants.values()[plan.objects[parent].value.index];
+                    let enumeration = match self.program.types[value.value_type.index].kind {
+                        .Enum(enumeration) => enumeration,
+                        _ => {
+                            assert(false, "a constant payload projection has an enum parent");
+                        },
+                    };
+                    payload_projection(self.plan, enumeration, selected, &self.text);
+                    self.constant_location(plan, parent, published);
+                    finish_projection(self.plan, enumeration, selected, index, &self.text);
+                },
+                .Range(last) => {
+                    self.constant_location(plan, parent, published);
+                    self.emit(if last { ".last" } else { ".first" });
+                },
+            },
+        }
+    }
+
+    private const fn frozen_fields(
+        &self,
+        frozen: FrozenView,
+        elements: ChildView,
+        layout: ProductLayout
+    ) {
+        if layout == .Flat {
+            self.emit("{");
+            let depth = list_depth(self.text, elements.length());
+            for index in 0..elements.length() {
+                list_element(&self.text, depth, index);
+                self.frozen_value(frozen, elements.at(index));
+            }
+            end_list(&self.text, depth);
+            return;
+        }
+        begin_fields(&self.text, layout);
+        for index in 0..elements.length() {
+            next_field(&self.text, layout, index);
+            self.frozen_value(frozen, elements.at(index));
+        }
+        end_fields(&self.text, layout, elements.length());
+    }
+
+    // Only completed data is rendered here. Borrowing fields are connected after
+    // every owning shape reaches its permanent address in the generated holder.
+    private const fn frozen_value(&self, frozen: FrozenView, id: ObjectID) -> void {
+        let value_type = frozen.values()[id.index].value_type;
+        match frozen.values()[id.index].kind {
+            .Unit => self.emit("::carven::runtime::Void{}"),
+            .Pointer(.Null) => {
+                self.emit("static_cast<");
+                self.type_name(value_type);
+                self.emit(">(nullptr)");
+            },
+            .Pointer(.Address(_, _)) => assert(false, "frozen values contain no native addresses"),
+            .Callable(_) => assert(false, "callable views cannot be frozen"),
+            .Operation(_) | .Pending(_) => assert(false, "cold operations cannot be frozen"),
+            .Native(_) => assert(false, "native owners cannot be frozen"),
+            .Integer(number) => integer_literal(self.plan, &self.text, value_type, number),
+            .Real(number) => floating_literal(&self.text, false, real_bits(number)),
+            .Real32(number) => floating_literal(&self.text, true, real32_bits(number) as u64),
+            .Boolean(enabled) => self.emit(if enabled { "true" } else { "false" }),
+            .Character(character) => self.emit(f"char32_t({character as u32}U)"),
+            .Text(text) => {
+                if c_string_type(self.program.types[value_type.index].kind) {
+                    c_string_literal(&self.text, text);
+                    return;
+                }
+                let owning = match self.program.types[value_type.index].kind {
+                    .Builtin(.String) => true,
+                    _ => false,
+                };
+                if owning => self.emit("::carven::runtime::String::from_static(");
+                cpp_text_view(&self.text, text);
+                if owning => self.emit(")");
+            },
+            .Vector(_) => {
+                self.type_name(value_type);
+                self.emit(
+                    f"::from_static(::carven::runtime::slice(b{self.plan.constants.names[id.index]}), {value_capacity(
+                            dense_values(frozen.values()),
+                            id
+                        )})"
+                );
+            },
+            .Elements(elements) => {
+                self.type_name(value_type);
+                self.frozen_fields(
+                    frozen,
+                    elements.view(),
+                    self.plan.types.layouts[value_type.index]
+                );
+            },
+            .Enum(selected, payload) => match self.program.types[value_type.index].kind {
+                .Enum(enumeration) => match self.program.enums[enumeration].profile {
+                    .Numeric(profile) => numeric_case(
+                        &self.text,
+                        self.enum_name(enumeration),
+                        profile.values[selected]
+                    ),
+                    .Payload => {
+                        construction(
+                            self.plan,
+                            self.enum_name(enumeration),
+                            enumeration,
+                            selected,
+                            self.program.enums[enumeration].cases[selected].payload,
+                            &self.text
+                        );
+                        self.frozen_fields(frozen, payload.view(), .Nested);
+                        finish_construction(self.plan, enumeration, selected, &self.text);
+                    },
+                },
+                _ => assert(false, "a frozen enum retains its checked nominal identity"),
+            },
+            .Range(first, last, inclusive) => {
+                self.type_name(value_type);
+                self.emit("{");
+                self.frozen_value(frozen, first);
+                self.emit(", ");
+                self.frozen_value(frozen, last);
+                self.emit(if inclusive { ", true}" } else { ", false}" });
+            },
+            .Bytes(bytes) => {
+                let layout = self.simd_type(value_type);
+                self.type_name(value_type);
+                self.emit("::from_array(::std::array<");
+                self.emit(builtin_spelling(layout.element));
+                self.emit(f", {layout.lanes}>{{");
+                let lanes = bytes.to_array();
+                for index in 0..layout.lanes {
+                    if index != 0 => self.emit(", ");
+                    self.emit(f"{lanes[index]}");
+                }
+                self.emit("})");
+            },
+            .Floats(lanes) => {
+                let layout = self.simd_type(value_type);
+                self.type_name(value_type);
+                self.emit("::from_lanes(");
+                for index in 0..layout.lanes {
+                    if index != 0 => self.emit(", ");
+                    floating_literal(&self.text, true, real32_bits(lanes.lane(index)) as u64);
+                }
+                self.emit(")");
+            },
+            .Mask(mask) => {
+                let layout = self.simd_type(value_type);
+                self.type_name(value_type);
+                self.emit("::from_bits(static_cast<");
+                self.emit(builtin_spelling(layout.bits));
+                self.emit(f">({mask.bits()}U))");
+            },
+            .TextView(_) => match self.program.types[value_type.index].kind {
+                .Builtin(.StrCharsView) => self.emit(
+                    "(::carven::runtime::text_chars)(::std::string_view{})"
+                ),
+                _ => {
+                    self.type_name(value_type);
+                    self.emit("{}");
+                },
+            },
+            .EmptySlice | .Slice(_) => {
+                self.type_name(value_type);
+                self.emit("{}");
+            },
+        }
+    }
+
+    private const fn constant_backing(
+        &self,
+        frozen: FrozenView,
+        plan: TargetConstantPlanView,
+        id: ObjectID,
+        start: usize,
+        length: usize,
+        bytes: bool
+    ) -> void {
+        // The frozen backing already has its final extent. A full view
+        // needs neither a second bounds check nor a native source location.
+        let whole = start == 0 && length == value_length(dense_values(frozen.values()), id);
+        match frozen.values()[id.index].kind {
+            .EmptySlice => {
+                if bytes => self.type_name(frozen.values()[id.index].value_type);
+                else => self.emit("::std::string_view");
+                self.emit("{}");
+            },
+            .Slice(view) => self.constant_backing(
+                frozen,
+                plan,
+                view.source,
+                start + view.start,
+                length,
+                bytes
+            ),
+            .TextView(view) => self.constant_backing(
+                frozen,
+                plan,
+                view.source,
+                start + view.start,
+                length,
+                bytes
+            ),
+            .Text(_) => {
+                self.emit(
+                    if bytes {
+                        "(::carven::runtime::text_bytes)("
+                    } else {
+                        "(::carven::generated::cv_text)("
+                    }
+                );
+                self.constant_location(plan, plan.canonical[id.index], false);
+                self.emit(")");
+                if whole => return;
+                if bytes => self.emit(
+                    f".slice({start}, {start + length}, ::carven::runtime::SourceSite{{}})"
+                );
+                else => self.emit(f".substr({start}, {length})");
+            },
+            .Elements(_) | .Vector(_) => {
+                if !bytes => self.emit("::carven::runtime::utf8_text(");
+                self.emit("::carven::runtime::slice(");
+                match self.program.types[frozen.values()[id.index].value_type.index].kind {
+                    .Vector(_) => self.emit(f"b{plan.names[id.index]}"),
+                    _ => self.constant_location(plan, plan.canonical[id.index], false),
+                }
+                self.emit(")");
+                if !whole => self.emit(
+                    f".slice({start}, {start + length}, ::carven::runtime::SourceSite{{}})"
+                );
+                if !bytes => self.emit(")");
+            },
+            _ => assert(false, "a frozen view retains a sequence or text backing"),
+        }
+    }
+
+    private const fn constructor(&self, owner: str) {
+        self.emit(if self.dynamic { "    " } else { "    constexpr " });
+        self.emit(f"Constants{owner}() noexcept {{\n");
+    }
+
+    private const fn constant_definition(&self, frozen: FrozenView, plan: TargetConstantPlanView) {
+        let owner = self.group(self.dynamic);
+        self.emit(f"\nstruct Constants{owner} {{\n");
+        // Roots use member initializers. Only vector backing and borrowed views
+        // require assignments once the entire pool exists.
+        var initializing = false;
+        var literals = true;
+        var members = 0usize;
+        for vector in plan.vectors {
+            if !self.selected(vector) => continue;
+            initializing = true;
+            let value_type = frozen.values()[vector.index].value_type;
+            let elements = value_children(dense_values(frozen.values()), vector);
+            match self.program.types[value_type.index].kind {
+                .Vector(element) => {
+                    self.emit("    ::std::array<");
+                    self.type_name(element);
+                    self.emit(f", {elements.length()}> b{plan.names[vector.index]}{{}};\n");
+                },
+                _ => assert(false, "vector backing uses its checked element type"),
+            }
+        }
+        for root in plan.roots {
+            let value = plan.objects[root].value;
+            if !self.selected(value) => continue;
+            members += 1;
+            let value_type = frozen.values()[value.index].value_type;
+            literals = literals && scalar_literal(frozen, value);
+            self.emit("    ");
+            self.type_name(value_type);
+            self.emit(f" v{plan.names[value.index]} = ");
+            self.frozen_value(frozen, value);
+            self.emit(";\n");
+        }
+        if initializing => self.constructor(owner);
+        for vector in plan.vectors {
+            if !self.selected(vector) => continue;
+            let elements = value_children(dense_values(frozen.values()), vector);
+            self.emit(f"        b{plan.names[vector.index]} = ");
+            self.frozen_fields(frozen, elements, .Flat);
+            self.emit(";\n");
+        }
+        for object in 0..plan.objects.length() {
+            let value = plan.objects[object].value;
+            if !self.selected(value) => continue;
+            match frozen.values()[value.index].kind {
+                .Slice(view) | .TextView(view) => {
+                    if !initializing {
+                        self.constructor(owner);
+                        initializing = true;
+                    }
+                    let bytes = match frozen.values()[value.index].kind {
+                        .Slice(_) => true,
+                        _ => false,
+                    };
+                    let characters = !bytes
+                        && match self.program.types[
+                            frozen.values()[value.index].value_type.index
+                        ].kind {
+                            .Builtin(.StrCharsView) => true,
+                            _ => false,
+                        };
+                    self.emit("        ");
+                    self.constant_location(plan, object, false);
+                    self.emit(" = ");
+                    if characters => self.emit("(::carven::runtime::text_chars)(");
+                    self.constant_backing(
+                        frozen,
+                        plan,
+                        view.source,
+                        view.start,
+                        view.length,
+                        bytes
+                    );
+                    if characters => self.emit(")");
+                    self.emit(";\n");
+                },
+                _ => {},
+            }
+        }
+        if initializing => self.emit("    }\n");
+        self.emit("};\n");
+        // Larger graphs may exceed the native evaluator's step limit.
+        self.emit(if literals && members <= 1024 { "static constexpr " } else { "static const " });
+        self.emit(f"Constants{owner} k{owner}{{}};\n");
+    }
+
+    private const fn accessors(&self, publication: Publication, external_roots: [bool]) {
+        for root in self.plan.constants.root_order {
+            if publication == .Declaration && !external_roots[root] => continue;
+            let value = self.program.constants.roots()[root];
+            if self.plan.constants.owners[value.index] != self.source => continue;
+            self.type_name(self.program.constants.values()[value.index].value_type);
+            self.emit(
+                f" const& cv_constant_root{constant_label(self.program.frozen_roots[root].key)}() noexcept"
+            );
+            if publication == .Literal {
+                self.emit(" {\n    static constexpr ");
+                self.type_name(self.program.constants.values()[value.index].value_type);
+                self.emit(" value = ");
+                self.frozen_value(self.program.constants, value);
+                self.emit(";\n    return value;\n}\n");
+            } else if publication == .Stored {
+                self.emit(" { return ");
+                self.constant_location(
+                    self.plan.constants,
+                    self.plan.constants.canonical[value.index],
+                    true
+                );
+                self.emit("; }\n");
+            } else {
+                self.emit(";\n");
+            }
+        }
+    }
+
+    private const fn root_reference(
+        program: CheckedProgramView,
+        plan: TargetPlanView,
+        reference: StaticReference
+    ) -> String {
+        var text = f"(::carven::generated::cv_constant_root{constant_label(program.frozen_roots[reference.root.index].key)}())";
+        var value = program.constants.roots()[reference.root.index];
+        for index in reference.projection {
+            let current = program.constants.values()[value.index];
+            match program.types[current.value_type.index].kind {
+                .Record(_) | .Tuple(_) =>
+                    product_field(&text, plan, type_ref(current.value_type), index),
+                .Enum(enumeration) => match current.kind {
+                    .Enum(selected, _) => {
+                        var projection = String {};
+                        payload_projection(plan, enumeration, selected, &projection);
+                        projection.append(text);
+                        finish_projection(plan, enumeration, selected, index, &projection);
+                        text = &&projection;
+                    },
+                    _ => assert(false, "an enum projection retains its selected payload"),
+                },
+                .Array(_, _) | .Vector(_) | .Slice(_) => text.append_format(f"[{index}]"),
+                _ => assert(false, "frozen projections select checked product elements"),
+            }
+            value = value_element(dense_values(program.constants.values()), value, index);
+        }
+        return text;
+    }
+
+    const fn reference(
+        program: CheckedProgramView,
+        plan: TargetPlanView,
+        reference: StaticReference,
+        value: ObjectID
+    ) -> String =>
+        match program.constants.values()[value.index].kind {
+            .Unit => "::carven::runtime::Void{}",
+            _ => PoolWriter::root_reference(program, plan, reference),
+        };
+
+    const fn header(
+        program: CheckedProgramView,
+        plan: TargetPlanView,
+        external_roots: [bool],
+        source: usize,
+        names: str,
+        inputs: [String],
+        runtime_headers: [String]
+    ) -> String {
+        var writer = PoolWriter::new(program, plan, source);
+        writer.emit("#pragma once\n");
+        for input in inputs {
+            writer.emit("#include ");
+            writer.quoted(input);
+            writer.emit("\n");
+        }
+        angle_includes(&writer.text, runtime_headers);
+        writer.emit(names);
+        writer.emit("namespace carven::generated {\n\n");
+        writer.accessors(.Declaration, external_roots);
+        writer.emit("\n}\n");
+        return writer.finish();
+    }
+
+    const fn definitions(
+        program: CheckedProgramView,
+        plan: TargetPlanView,
+        source: usize
+    ) -> String {
+        var writer = PoolWriter::new(program, plan, source);
+        var fixed = false;
+        var dynamic = false;
+        // Count public identities, not physical slots. Aliases must still
+        // return the very same address even when the stored value is scalar.
+        var literal = false;
+        for root in plan.constants.root_order {
+            let value = program.constants.roots()[root];
+            if plan.constants.owners[value.index] != source => continue;
+            literal = !fixed && !dynamic && scalar_literal(program.constants, value);
+            if plan.constants.dynamic[value.index] => dynamic = true;
+            else => fixed = true;
+        }
+        if !fixed && !dynamic => return writer.finish();
+        writer.emit("\nnamespace carven::generated {\n");
+        if fixed && !literal => writer.constant_definition(program.constants, plan.constants);
+        if dynamic {
+            writer.dynamic = true;
+            writer.constant_definition(program.constants, plan.constants);
+        }
+        writer.emit("\n");
+        writer.accessors(if literal && fixed { .Literal } else { .Stored }, []);
+        writer.emit("\n}\n");
+        return writer.finish();
+    }
+}

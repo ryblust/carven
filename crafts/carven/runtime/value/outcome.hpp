@@ -4,6 +4,8 @@
 
 #include <concepts>
 #include <exception>
+#include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -36,6 +38,21 @@ struct OutcomeTraits<Outcome<Value, Failures...>> final {
 namespace detail {
 
 struct Stopped final {};
+
+// Only for emitted direct calls with snapshot arguments and an indirect
+// payload. Evaluate the source function before allocating the failure box.
+template<auto Function>
+struct FailureFactory;
+
+template<typename Failure, typename... Inputs, Failure (*Function)(Inputs...) noexcept>
+struct FailureFactory<Function> final {
+    static auto make(Inputs... inputs) noexcept -> Payload<Failure, false> {
+        return Payload<Failure, false>(std::in_place, Function(std::forward<Inputs>(inputs)...));
+    }
+};
+
+template<typename Carrier>
+class FailureReceiver;
 
 template<typename Needle, typename... Haystack>
 concept ContainsExact = (std::same_as<Needle, Haystack> || ...);
@@ -78,8 +95,7 @@ public:
     using Success = detail::SuccessState<Result>;
 
 private:
-    static constexpr auto inline_success = detail::InlineValue<Result>::value;
-    using SuccessPayload = detail::Payload<Success, inline_success>;
+    using SuccessPayload = detail::SuccessPayload<Result>;
 
     template<typename Failure>
     using FailurePayload = detail::Payload<Failure, detail::InlineValue<Failure>::value>;
@@ -93,6 +109,9 @@ private:
 
     template<typename, typename...>
     friend class execution::Completion;
+
+    template<typename>
+    friend class detail::FailureReceiver;
 
     template<typename>
     friend class SuccessBinding;
@@ -138,8 +157,9 @@ private:
         return result;
     }
 
-    constexpr explicit Outcome(SuccessPayload&& payload) noexcept
-        : state(std::in_place_type<SuccessPayload>, std::move(payload)) {}
+    template<typename Value, bool Inline>
+    constexpr explicit Outcome(detail::Payload<Value, Inline>&& payload) noexcept
+        : state(std::in_place_type<detail::Payload<Value, Inline>>, std::move(payload)) {}
 
 public:
     Outcome() = delete;
@@ -213,13 +233,20 @@ public:
         return Outcome(std::in_place_type<Failure>, std::forward<Value>(value));
     }
 
+    template<typename Failure>
+        requires detail::ContainsExact<Failure, Failures...>
+        && (!detail::InlineValue<Failure>::value)
+    static constexpr auto failure(detail::Payload<Failure, false>&& box) noexcept -> Outcome {
+        return Outcome(std::move(box));
+    }
+
     template<typename Source>
         requires std::same_as<typename std::remove_cvref_t<Source>::Success, Success>
         && (!std::is_lvalue_reference_v<Source>)
         && (!std::is_const_v<std::remove_reference_t<Source>>)
     // NOLINTNEXTLINE(cppcoreguidelines-missing-std-forward): Consume the payload, then clear the same source carrier.
     static constexpr auto adopt_success(Source&& source) noexcept -> Outcome {
-        auto* payload = std::get_if<SuccessPayload>(&source.state);
+        auto* payload = std::get_if<SuccessPayload>(std::addressof(source.state));
         if (payload == nullptr) {
             std::terminate();
         }
@@ -229,31 +256,134 @@ public:
     }
 
     constexpr auto success_if() & noexcept -> Success* {
-        auto* payload = std::get_if<SuccessPayload>(&state);
+        auto* payload = std::get_if<SuccessPayload>(std::addressof(state));
         return payload == nullptr ? nullptr : payload->get();
     }
 
     constexpr auto success_if() const& noexcept -> const Success* {
-        const auto* payload = std::get_if<SuccessPayload>(&state);
+        const auto* payload = std::get_if<SuccessPayload>(std::addressof(state));
         return payload == nullptr ? nullptr : payload->get();
+    }
+
+    // Used when the producer and the transfer of its fresh failure are source-owned.
+    template<typename Failure>
+        requires detail::ContainsExact<Failure, Failures...>
+        && (!detail::InlineValue<Failure>::value)
+    constexpr auto failure_box_if() & noexcept -> FailurePayload<Failure>* {
+        auto* box = std::get_if<FailurePayload<Failure>>(std::addressof(state));
+        return box != nullptr && box->get() != nullptr ? box : nullptr;
     }
 
     template<typename Failure>
         requires detail::ContainsExact<Failure, Failures...>
     constexpr auto failure_if() & noexcept -> Failure* {
-        auto* payload = std::get_if<FailurePayload<Failure>>(&state);
+        auto* payload = std::get_if<FailurePayload<Failure>>(std::addressof(state));
         return payload == nullptr ? nullptr : payload->get();
     }
 
     template<typename Failure>
         requires detail::ContainsExact<Failure, Failures...>
     constexpr auto failure_if() const& noexcept -> const Failure* {
-        const auto* payload = std::get_if<FailurePayload<Failure>>(&state);
+        const auto* payload = std::get_if<FailurePayload<Failure>>(std::addressof(state));
         return payload == nullptr ? nullptr : payload->get();
     }
 
 private:
     State state;
 };
+
+namespace detail {
+
+// Restricted to the failure and empty states of a protected scope.
+template<typename... Failures>
+class FailureReceiver<Outcome<void, Failures...>> final {
+    using Carrier = Outcome<void, Failures...>;
+    using Empty = typename Carrier::Empty;
+    template<typename Failure>
+    using Payload = typename Carrier::template FailurePayload<Failure>;
+
+    typename Carrier::State state {std::in_place_type<Empty>};
+
+public:
+    constexpr explicit operator bool() const noexcept {
+        return !std::holds_alternative<Empty>(state);
+    }
+
+    template<typename Value>
+        requires ContainsExact<std::remove_cvref_t<Value>, Failures...>
+        && std::is_constructible_v<std::remove_cvref_t<Value>, Value&&>
+    constexpr auto emplace(Value&& value) & noexcept -> void {
+        using Failure = std::remove_cvref_t<Value>;
+        if constexpr (InlineValue<Failure>::value && !trivially_copied_and_destroyed<Failure>) {
+            // Preserve the payload transfer for native ADL opt-ins with effects.
+            state.template emplace<Payload<Failure>>(
+                Payload<Failure>(std::in_place, std::forward<Value>(value))
+            );
+        } else {
+            state.template emplace<Payload<Failure>>(std::in_place, std::forward<Value>(value));
+        }
+    }
+
+    template<typename Failure>
+        requires ContainsExact<Failure, Failures...> && (!InlineValue<Failure>::value)
+    constexpr auto emplace(detail::Payload<Failure, false>&& box) & noexcept -> void {
+        state.template emplace<Payload<Failure>>(std::move(box));
+    }
+
+    template<typename Failure>
+        requires ContainsExact<Failure, Failures...> && (!InlineValue<Failure>::value)
+    constexpr auto failure_box_if() & noexcept -> Payload<Failure>* {
+        auto* box = std::get_if<Payload<Failure>>(std::addressof(state));
+        return box != nullptr && box->get() != nullptr ? box : nullptr;
+    }
+
+    template<typename Failure>
+        requires ContainsExact<Failure, Failures...>
+    constexpr auto failure_if() & noexcept -> Failure* {
+        auto* payload = std::get_if<Payload<Failure>>(std::addressof(state));
+        return payload == nullptr ? nullptr : payload->get();
+    }
+};
+
+// A protected scope with one possible failure only needs disengaged storage.
+template<typename Failure>
+class FailureReceiver<Outcome<void, Failure>> final {
+    using Payload = detail::Payload<Failure, InlineValue<Failure>::value>;
+    std::optional<Payload> state;
+
+public:
+    constexpr explicit operator bool() const noexcept { return state.has_value(); }
+
+    template<typename Value>
+        requires std::same_as<std::remove_cvref_t<Value>, Failure>
+        && std::is_constructible_v<Failure, Value&&>
+    constexpr auto emplace(Value&& value) & noexcept -> void {
+        if constexpr (InlineValue<Failure>::value && !trivially_copied_and_destroyed<Failure>) {
+            state.emplace(Payload(std::in_place, std::forward<Value>(value)));
+        } else {
+            state.emplace(std::in_place, std::forward<Value>(value));
+        }
+    }
+
+    constexpr auto emplace(Payload&& box) & noexcept -> void
+        requires (!InlineValue<Failure>::value)
+    {
+        state.emplace(std::move(box));
+    }
+
+    template<typename Value>
+        requires std::same_as<Value, Failure> && (!InlineValue<Failure>::value)
+    constexpr auto failure_box_if() & noexcept -> Payload* {
+        return state && state->get() != nullptr ? std::addressof(*state) : nullptr;
+    }
+
+    template<typename Value>
+        requires std::same_as<Value, Failure>
+    constexpr auto failure_if() & noexcept -> Failure* {
+        return state ? state->get() : nullptr;
+    }
+};
+
+} // namespace detail
 
 } // namespace carven::runtime

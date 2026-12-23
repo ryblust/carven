@@ -1,0 +1,307 @@
+import .canonical using { Type, TypeID, is_c_string_name }
+import semantic.program.model using { CheckedEnum, CheckedRecord }
+
+// The same edges propagate property values and the bits that can change with
+// a nominal layout. A bit outside that second mask follows from the recipe.
+struct TypeContents {
+    possible: u16,
+    layout: u16,
+}
+
+// Stable answers indexed by BoundTypeID during one serial analysis.
+struct BoundContents {
+    known: u16,
+    possible: u16,
+    structural: u16,
+}
+
+struct TypeGraphView {
+    types: [Type],
+    records: [CheckedRecord],
+    enums: [CheckedEnum],
+}
+
+enum ContentProperty {
+    View,
+    Storage,
+    Operation,
+    MoveOnly,
+    Pointer,
+    WritePointer,
+    NativeRead,
+    CallableView,
+}
+
+private const view = 1u16;
+private const storage = 2u16;
+private const operation = 4u16;
+private const move_only = 8u16;
+private const pointer = 16u16;
+private const write_pointer = 32u16;
+private const native_read = 64u16;
+private const indirect_payload = 128u16;
+private const callable_view = 256u16;
+private const closure_owner = 1024u16;
+// Unlike native_read, a destructor in a nested owner is observable even
+// when the outer handle itself has an ordinary Carven calling convention.
+private const native_owner = 2048u16;
+private const all = native_owner | view | storage | operation | move_only | pointer | write_pointer | native_read
+| indirect_payload | callable_view | closure_owner;
+
+const fn content_bit(property: ContentProperty) -> u16 =>
+    match property {
+        .View => view,
+        .Storage => storage,
+        .Operation => operation,
+        .MoveOnly => move_only,
+        .Pointer => pointer,
+        .WritePointer => write_pointer,
+        .NativeRead => native_read,
+        .CallableView => callable_view,
+    };
+
+struct ContentFact {
+    value: bool,
+    reads_layout: bool,
+}
+
+const fn content_fact(
+    facts: [TypeContents],
+    value: TypeID,
+    property: ContentProperty
+) -> ContentFact {
+    assert(value.index < facts.length(), "type contents follow completed layout construction");
+    let bit = content_bit(property);
+    return {
+        value: (facts[value.index].possible & bit) != 0,
+        reads_layout: (facts[value.index].layout & bit) != 0,
+    };
+}
+
+const fn has(facts: [TypeContents], value: TypeID, const property: ContentProperty) -> bool =>
+    content_fact(facts, value, property).value;
+
+// Fixed arrays own their elements but can travel inline when every element can.
+const fn can_store_inline(facts: [TypeContents], value: TypeID) -> bool =>
+    (facts[value.index].possible & indirect_payload) == 0;
+
+const fn owns_native(facts: [TypeContents], value: TypeID) -> bool =>
+    (facts[value.index].possible & native_owner) != 0;
+
+const fn may_retain_callable(facts: [TypeContents], value: TypeID) -> bool =>
+    (facts[value.index].possible & (callable_view | closure_owner)) != 0;
+
+private struct ContentEdge {
+    target: usize,
+    mask: u16,
+    write_from_pointer: bool,
+}
+
+private struct ContentWork {
+    first: usize,
+    dependents: Vector<Vector<ContentEdge>>,
+    pending: Vector<usize>,
+}
+
+private const fn project(bits: u16, edge: ContentEdge) -> u16 =>
+    (bits & edge.mask)
+    | (if edge.write_from_pointer && (bits & pointer) != 0 { write_pointer } else { 0u16 });
+
+private const fn projected(source: TypeContents, edge: ContentEdge) -> TypeContents => {
+    possible: project(source.possible, edge),
+    layout: project(source.layout, edge)
+};
+
+private const fn merge(&target: TypeContents, source: TypeContents) -> bool {
+    let previous = target;
+    target.possible = target.possible | source.possible;
+    target.layout = target.layout | source.layout;
+    return target.possible != previous.possible || target.layout != previous.layout;
+}
+
+private const fn connect(
+    &work: ContentWork,
+    &facts: Vector<TypeContents>,
+    source: TypeID,
+    edge: ContentEdge
+) {
+    if source.index < work.first {
+        let incoming = projected(facts[source.index], edge);
+        merge(&facts[edge.target], incoming);
+    } else {
+        work.dependents[source.index - work.first].push(edge);
+    }
+}
+
+// Ready layouts never change. Completing a reserved layout invalidates its
+// suffix, including types formed while that layout was still pending.
+const fn complete_contents(graph: TypeGraphView, &facts: Vector<TypeContents>, changed: [TypeID]) {
+    var first = facts.length();
+    assert(first <= graph.types.length(), "contents index the canonical type domain");
+    for value in changed {
+        assert(value.index < graph.types.length(), "a changed layout has a canonical identity");
+        if value.index < first => first = value.index;
+    }
+    facts.truncate(first);
+    if first == graph.types.length() => return;
+    var work = ContentWork {
+        first: first,
+        dependents: [],
+        pending: [],
+    };
+    for index in first..graph.types.length() {
+        facts.push(TypeContents {});
+        work.dependents.push([]);
+        work.pending.push(index);
+    }
+    for index in first..graph.types.length() {
+        match graph.types[index].kind {
+            .Builtin(kind) => {
+                facts[index].possible = match kind {
+                    .Str | .StrCharsView => view,
+                    .String => storage | indirect_payload,
+                    _ => 0u16,
+                };
+            },
+            .CppNamed(name) if is_c_string_name(name) => {},
+            .CppNamed(name) => {
+                facts[index].possible = storage | native_read | native_owner | indirect_payload;
+                for part in name.parts {
+                    for argument in part.arguments {
+                        connect(
+                            &work,
+                            &facts,
+                            argument,
+                            {
+                                target: index,
+                                mask: callable_view,
+                                write_from_pointer: false,
+                            }
+                        );
+                    }
+                }
+            },
+            .CppQuery(_) => {
+                facts[index].possible = storage | native_read | native_owner | indirect_payload;
+            },
+            .Callable(_) => {
+                facts[index].possible = view | callable_view | indirect_payload;
+            },
+            .Operation(_, _) => {
+                facts[index].possible = storage | operation | move_only | indirect_payload;
+            },
+            .Pointer(target, access) => {
+                facts[index].possible = pointer;
+                connect(
+                    &work,
+                    &facts,
+                    target,
+                    {
+                        target: index,
+                        mask: write_pointer,
+                        write_from_pointer: access == .Write,
+                    }
+                );
+            },
+            .Slice(element) => {
+                facts[index].possible = view;
+                connect(
+                    &work,
+                    &facts,
+                    element,
+                    {
+                        target: index,
+                        mask: pointer | write_pointer | callable_view | closure_owner,
+                        write_from_pointer: false,
+                    }
+                );
+            },
+            .Vector(element) => {
+                facts[index].possible = storage | indirect_payload;
+                connect(
+                    &work,
+                    &facts,
+                    element,
+                    {
+                        target: index,
+                        mask: view | operation | move_only | pointer | write_pointer
+                        | callable_view | closure_owner | native_owner,
+                        write_from_pointer: false,
+                    }
+                );
+            },
+            .Array(element, count) => {
+                facts[index].possible = storage;
+                connect(
+                    &work,
+                    &facts,
+                    element,
+                    {
+                        target: index,
+                        mask: operation | pointer | write_pointer | indirect_payload | callable_view
+                        | (if count != 0 { view | move_only | closure_owner | native_owner } else { 0u16 }),
+                        write_from_pointer: false,
+                    }
+                );
+            },
+            .Tuple(elements) => {
+                for element in elements {
+                    connect(
+                        &work,
+                        &facts,
+                        element,
+                        {
+                            target: index,
+                            mask: all,
+                            write_from_pointer: false,
+                        }
+                    );
+                }
+            },
+            .Record(record) => {
+                facts[index].layout = all;
+                if graph.records[record].origin != .Declared =>
+                    facts[index].possible = facts[index].possible | closure_owner;
+                if graph.records[record].origin == .ClosureWithWriteCapture =>
+                    facts[index].possible = facts[index].possible | view;
+                for field in graph.records[record].fields {
+                    connect(
+                        &work,
+                        &facts,
+                        field.value_type,
+                        {
+                            target: index,
+                            mask: all,
+                            write_from_pointer: false,
+                        }
+                    );
+                }
+            },
+            .Enum(enumeration) => {
+                facts[index].layout = all;
+                for item in graph.enums[enumeration].cases {
+                    for element in item.payload {
+                        connect(
+                            &work,
+                            &facts,
+                            element,
+                            {
+                                target: index,
+                                mask: all,
+                                write_from_pointer: false,
+                            }
+                        );
+                    }
+                }
+            },
+            .Range(_) => {},
+        }
+    }
+    while !work.pending.is_empty() {
+        let source = work.pending.pop();
+        for edge in work.dependents[source - first] {
+            let incoming = projected(facts[source], edge);
+            if merge(&facts[edge.target], incoming) => work.pending.push(edge.target);
+        }
+    }
+}

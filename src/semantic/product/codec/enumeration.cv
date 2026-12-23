@@ -1,0 +1,125 @@
+import .binary using { ProductError, Reader, Writer }
+import semantic.program.catalog using CatalogView;
+import semantic.program.inputs using ReadPort;
+import semantic.program.model using CheckedEnum;
+import semantic.type.canonical using Type;
+import semantic.type.enumeration using { case_count, case_name, find_case }
+import semantic.type.forms using { TypeRef, reserve_instance, type_form_view, type_forms }
+import semantic.type.query using { TypeModel, query_model, query_ready, shape, type_model }
+
+const fn enum_case_model(catalog: CatalogView) -> TypeModel =>
+    query_model(
+        type_model(
+            catalog,
+            {
+                inputs: ReadPort::none(),
+                ...
+            }
+        )
+    );
+
+private const fn enum_type(model: TypeModel, owner: TypeRef) -> bool {
+    if !query_ready(model, owner) => return false;
+    return match shape(model, owner) {
+        .Enum(_) => true,
+        _ => false,
+    };
+}
+
+const fn write_enum_case(&output: Writer, model: TypeModel, owner: TypeRef, item: usize) {
+    assert(enum_type(model, owner), "a checked case has a completed enum type");
+    assert(item < case_count(model, owner), "a checked case has a valid member");
+    output.text(case_name(model, owner, item));
+}
+
+const fn read_enum_case(
+    &input: Reader,
+    model: TypeModel,
+    owner: TypeRef
+) -> usize throw ProductError {
+    let name = input.text_view()?;
+    if query_ready(model, owner) {
+        match find_case(model, owner, name) {
+            .Found(item) => return item,
+            .Missing => {},
+        }
+    }
+    throw ProductError { message: "checked definition refers to an unavailable enum case" };
+}
+
+test "Products: checked enum cases rebind to the current member" {
+    var forms = type_forms();
+    reserve_instance(
+        &forms,
+        {
+            state: .Ready,
+            ...
+        }
+    );
+    let types: [Type; 1] = [
+        {
+            kind: .Enum(0),
+            ...
+        }
+    ];
+    let original: [CheckedEnum; 1] = [
+        {
+            profile: .Payload,
+            cases: [
+                {
+                    name: "Selected",
+                    ...
+                }
+            ],
+            ...
+        }
+    ];
+    let reordered: [CheckedEnum; 1] = [
+        {
+            profile: .Payload,
+            cases: [
+                {
+                    name: "Inserted",
+                    ...
+                },
+                {
+                    name: "Selected",
+                    ...
+                }
+            ],
+            ...
+        }
+    ];
+    var model = TypeModel {
+        types: types,
+        enums: original,
+        forms: type_form_view(forms),
+        inputs: ReadPort::none(),
+        values: {
+            inputs: ReadPort::none(),
+            ...
+        },
+        ...
+    };
+    let owner = TypeRef::Concrete({});
+    var encoded = Writer::archive();
+    write_enum_case(&encoded, model, owner, 0);
+    model.enums = reordered;
+    try {
+        var decoded = Reader::archive(encoded.view());
+        check(read_enum_case(&decoded, model, owner)? == 1);
+        decoded.finish()?;
+    } catch {
+        ProductError(_) => fail("checked enum case failed to rebind"),
+    }
+
+    encoded.clear();
+    encoded.text("Removed");
+    try {
+        var decoded = Reader::archive(encoded.view());
+        read_enum_case(&decoded, model, owner)?;
+        fail("checked enum case accepted a missing member");
+    } catch {
+        ProductError(_) => {},
+    }
+}

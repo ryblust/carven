@@ -1,0 +1,352 @@
+import .catalog using { Catalog, CatalogView, EntryDeclaration, declared_callable, function_target }
+import .model using { CheckedBody, CheckedEntry, CheckedProgramView, ClosureSource, ProgramStorage }
+import evaluation.execution.model using State;
+import evaluation.value.freeze using FrozenView;
+import output.capture using CapturedOutput;
+import output.diagnostic using { WarningCode, Site, SourceWarning, warning_text }
+import project.model using ParsedModule;
+import semantic.callable.check using body_realized;
+import semantic.callable.contracts using { callable_state, function_source }
+import semantic.product.archive.model using { DefinitionArchive, DefinitionWork }
+import semantic.type.canonical using TypeID;
+import semantic.type.forms using type_form_view;
+import source.excerpt using excerpt;
+import source.rewrite using SourceEdit;
+import source.text using { SourceSnapshot, Span, position, source_info, span_bytes }
+import std::collections using HashSet;
+
+struct AnalysisWarning {
+    source: usize,
+    warning: SourceWarning,
+    edits: Vector<SourceEdit>,
+    condition: Span,
+}
+
+struct Analysis {
+    program: CheckedProgram,
+    output: CapturedOutput,
+    cacheable: bool,
+    warnings: Vector<AnalysisWarning>,
+}
+
+struct ProductAnalysis {
+    analysis: Analysis,
+    definitions: DefinitionArchive,
+    work: DefinitionWork,
+}
+
+const fn program_view(storage: ProgramStorage) -> CheckedProgramView => {
+    callables: storage.callables,
+    callable_applications: storage.callable_applications,
+    instance_arguments: storage.instances.view(),
+    families: storage.instances.lookup().families,
+    imports: storage.imports,
+    type_forms: type_form_view(storage.type_forms),
+    type_contents: storage.type_contents,
+    declarations: storage.declarations,
+    sources: storage.sources,
+    types: storage.types,
+    records: storage.records,
+    enums: storage.enums,
+    native_headers: storage.native_headers,
+    cpp_namespaces: storage.cpp_namespaces,
+    cpp_source_fragments: storage.cpp_source_fragments,
+    functions: storage.functions,
+    cpp_exports: storage.cpp_exports,
+    cpp_providers: storage.cpp_providers,
+    tests: storage.tests,
+    constants: FrozenView::of(storage.constants),
+    frozen_roots: storage.frozen_roots,
+    entry: storage.entry,
+};
+
+private const fn seal_body(body: CheckedBody<TypeID, Vector<TypeID>>) {
+    assert(body_realized(body), "publication requires a fully realized body");
+}
+
+const fn require_realized(program: ProgramStorage) {
+    for function in program.functions {
+        assert(
+            callable_state(program.callables, function.callable) == .Closed,
+            "an executable instance has its final canonical contract"
+        );
+        match function.application {
+            .Unformed => assert(false, "publication requires a closed execution identity"),
+            .Module(_) | .Type(_, _) => {},
+        }
+        match function.body {
+            .Reserved | .Native(_) | .Provided(_) => {},
+            .Source(body) => seal_body(body),
+        }
+    }
+    for checked in program.tests {
+        assert(
+            checked.body.coverage.is_empty(),
+            "test publication requires completed coverage proofs"
+        );
+        if checked.stage == .Runtime => seal_body(checked.body);
+    }
+}
+
+class CheckedProgram {
+    storage: ProgramStorage,
+
+    const fn own(&&storage: ProgramStorage) -> CheckedProgram => { storage: &&storage };
+
+    const fn view(self) -> CheckedProgramView => program_view(self.storage);
+}
+
+const fn reusable_execution(state: State) -> bool =>
+    !state.ran_native && state.result.output.is_empty();
+
+private const fn body_warnings(
+    &warnings: Vector<AnalysisWarning>,
+    &seen: HashSet<(usize, u32, u32, usize)>,
+    source: usize,
+    body: CheckedBody<TypeID, Vector<TypeID>>
+) {
+    for control in body.controls {
+        for arm in control.covered_arms {
+            let (code, message) = match arm.kind {
+                .Match => (
+                    WarningCode::UnreachableMatchArm,
+                    "match arm is unreachable because an earlier arm covers it"
+                ),
+                .Catch => (
+                    WarningCode::UnreachableCatchArm,
+                    "catch arm cannot match any remaining protected failure"
+                ),
+            };
+            record_warning(
+                &warnings,
+                &seen,
+                source,
+                {
+                    code: code,
+                    span: arm.span,
+                    message: message
+                },
+                []
+            );
+        }
+    }
+    for span in body.unreachable_catch_alternatives {
+        record_warning(
+            &warnings,
+            &seen,
+            source,
+            {
+                code: .UnreachableCatchAlternative,
+                span: span,
+                message: "catch alternative cannot match a remaining protected failure",
+            },
+            []
+        );
+    }
+    for region in body.regions {
+        let span = region.unreachable;
+        if span.start == span.end => continue;
+        record_warning(
+            &warnings,
+            &seen,
+            source,
+            {
+                code: .UnreachableStatement,
+                span: span,
+                message: "statement is unreachable",
+            },
+            []
+        );
+    }
+}
+
+private const fn record_warning(
+    &warnings: Vector<AnalysisWarning>,
+    &seen: HashSet<(usize, u32, u32, usize)>,
+    source: usize,
+    warning: SourceWarning,
+    &&edits: Vector<SourceEdit>
+) {
+    if !seen.insert((source, warning.span.start, warning.span.end, warning.code as usize)) =>
+        return;
+    warnings.push({
+        source: source,
+        warning: warning,
+        edits: &&edits,
+        ...
+    });
+}
+
+const fn present_warnings(&analysis: Analysis, modules: [ParsedModule]) {
+    for finding in analysis.warnings {
+        let warning = finding.warning;
+        let snapshot = addressof(modules[finding.source].source);
+        let site = Site::Source(
+            snapshot->path,
+            position(snapshot->bytes, warning.span.start as usize),
+            excerpt(snapshot->bytes, warning.span)
+        );
+        analysis.output.write(.Error, warning_text(site, warning));
+        if finding.condition.start != finding.condition.end {
+            let start = position(snapshot->bytes, finding.condition.start as usize);
+            analysis.output.write(
+                .Error,
+                f"{snapshot->path}:{start.line}:{start.column}: note: static condition\n"
+            );
+        }
+    }
+    analysis.warnings.clear();
+}
+
+private const fn capture_warnings(
+    &warnings: Vector<AnalysisWarning>,
+    &seen: HashSet<(usize, u32, u32, usize)>,
+    modules: [ParsedModule],
+    closures: [ClosureSource]
+) {
+    for closure in closures {
+        if closure.unused_captures.is_empty() => continue;
+        let module = addressof(modules[closure.module]);
+        match module->syntax.expressions[closure.site.index].kind {
+            .Lambda(lambda) => {
+                for index in closure.unused_captures {
+                    let capture = lambda.captures[index];
+                    record_warning(
+                        &warnings,
+                        &seen,
+                        closure.module,
+                        {
+                            code: .UnusedLambdaCapture,
+                            span: capture.span,
+                            message: f"lambda capture '{capture.name}' is unused",
+                        },
+                        []
+                    );
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+const fn completed_analysis(
+    &&catalog: Catalog,
+    &&execution: State,
+    modules: [ParsedModule]
+) -> Analysis {
+    let cacheable = reusable_execution(execution);
+    var warnings: Vector<AnalysisWarning> = [];
+    var seen = HashSet<(usize, u32, u32, usize)>::new();
+    capture_warnings(&warnings, &seen, modules, catalog.closures);
+    let storage = (&&catalog).output;
+    for function in storage.functions {
+        match function.body {
+            .Source(body) => body_warnings(
+                &warnings,
+                &seen,
+                function_source(storage.declarations, storage.callables, function).source,
+                body
+            ),
+            _ => {},
+        }
+    }
+    for checked in storage.tests {
+        body_warnings(&warnings, &seen, checked.origin.source, checked.body);
+    }
+    return {
+        program: CheckedProgram::own(&&storage),
+        output: (&&execution).result.output,
+        warnings: &&warnings,
+        cacheable: cacheable,
+    };
+}
+
+// Lint runs on freshly checked source and does not need to persist edit sites.
+const fn lint_functions(&warnings: Vector<AnalysisWarning>, program: CheckedProgramView) {
+    var seen = HashSet<(usize, u32, u32, usize)>::new();
+    let entry = match program.entry {
+        .Present(id) => id.index,
+        .Absent => program.functions.length(),
+    };
+    for index in 0..program.functions.length() {
+        let function = program.functions[index];
+        match function.body {
+            .Source(body) => {
+                let source = function_source(
+                    program.declarations,
+                    program.callables,
+                    function
+                ).source;
+                // Helpers can run under an active test, including via an async call.
+                // Only the executable entry itself has an unambiguous production role.
+                if index == entry {
+                    for expression in body.expressions {
+                        match expression.kind {
+                            .Report(report) if report.kind != .Assert => record_warning(
+                                &warnings,
+                                &seen,
+                                source,
+                                {
+                                    code: .TestContext,
+                                    span: report.operation,
+                                    message: "this operation requires an active test. Move it to a test or use assert for a program invariant",
+                                },
+                                []
+                            ),
+                            _ => {},
+                        }
+                    }
+                }
+                for take in body.redundant_take {
+                    record_warning(
+                        &warnings,
+                        &seen,
+                        source,
+                        {
+                            code: .RedundantTake,
+                            span: take.marker,
+                            message: "this temporary is taken automatically. Remove '&&'",
+                        },
+                        [{ take.marker, "" }]
+                    );
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+const fn publish_sources(&output: ProgramStorage, modules: [ParsedModule]) {
+    for source in 0..modules.length() {
+        output.sources.push(
+            source_info(
+                modules[source].source.path,
+                modules[source].source.bytes,
+                modules[source].name
+            )
+        );
+        for fragment in modules[source].syntax.cpp_source_fragments {
+            let span = fragment.payload_span;
+            output.cpp_source_fragments.push({
+                source: source,
+                span: span,
+                bytes: String::from_utf8_unchecked(span_bytes(modules[source].source.bytes, span)),
+            });
+        }
+    }
+}
+
+const fn program_entry(catalog: CatalogView, entry: EntryDeclaration) -> CheckedEntry =>
+    match entry {
+        .Absent => .Absent,
+        .Present(definition) | .Implicit(definition) => {
+            let callable = declared_callable(catalog, definition);
+            match function_target(catalog, callable) {
+                .Instance(id) => .Present(id),
+                .Source(_) => {
+                    assert(false, "the checked main signature reserves its default instance");
+                },
+            }
+        },
+    };
+

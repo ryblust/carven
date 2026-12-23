@@ -1,0 +1,24 @@
+import .project using { VerificationError, fixture_project, build, execute }
+import std::fs using { FileError, join, write_text }
+import std::process using ProcessError;
+
+fn verify_function_results(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = fixture_project(directory, "function_results")?;
+    write_text(join(work, "leaf.cv"), "fn value() => 7;\n")?;
+    write_text(join(work, "relay.cv"), "import leaf using value;\nfn relay() => value();\n")?;
+    write_text(
+        join(work, "main.cv"),
+        "import relay using relay;\nfn main() { println(relay()); }\n"
+    )?;
+    build(compiler, work, "inferred-seed", true)?;
+    execute(work, "7\n")?;
+
+    // Only the innermost body changes. Both exported results and their
+    // native consumers need the new type.
+    write_text(join(work, "leaf.cv"), "fn value() => true;\n")?;
+    build(compiler, work, "inferred-warm", true)?;
+    execute(work, "true\n")?;
+}

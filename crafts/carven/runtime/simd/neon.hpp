@@ -6,6 +6,7 @@
 #endif
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 
@@ -282,11 +283,34 @@ CARVEN_SIMD_INLINE auto CARVEN_SIMD_CALL bits(Value<Bytes> a) noexcept -> std::u
     }
 }
 
+CARVEN_SIMD_INLINE auto CARVEN_SIMD_CALL sparse_byte_mask(uint8x16_t chunk) noexcept
+    -> std::uint64_t {
+    // On little-endian targets the first byte lane occupies the low nibble.
+    // The shift and narrow keep four bits from each zero or all-ones byte lane.
+    return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(chunk), 4)), 0);
+}
+
 template<std::size_t Bytes, bool Float>
 CARVEN_SIMD_INLINE auto CARVEN_SIMD_CALL first_or(Value<Bytes> a, std::size_t fallback) noexcept
     -> std::size_t {
-    const auto packed = bits<Bytes, Float>(a);
-    return packed == 0 ? fallback : static_cast<std::size_t>(std::countr_zero(packed));
+    if constexpr (!Float && std::endian::native == std::endian::little) {
+        std::uint64_t packed;
+        std::size_t base = 0;
+        if constexpr (Bytes == 16) {
+            packed = sparse_byte_mask(a);
+        } else {
+            packed = sparse_byte_mask(a.low);
+            if (packed == 0) {
+                packed = sparse_byte_mask(a.high);
+                base = 16;
+            }
+        }
+        return packed == 0 ? fallback
+                           : base + static_cast<std::size_t>(std::countr_zero(packed) / 4);
+    } else {
+        const auto packed = bits<Bytes, Float>(a);
+        return packed == 0 ? fallback : static_cast<std::size_t>(std::countr_zero(packed));
+    }
 }
 
 template<std::size_t Bytes>
@@ -309,24 +333,22 @@ CARVEN_SIMD_INLINE auto CARVEN_SIMD_CALL all(Value<Bytes> a) noexcept -> bool {
 
 template<std::size_t Bytes, bool Float>
 CARVEN_SIMD_INLINE auto CARVEN_SIMD_CALL count(Value<Bytes> a) noexcept -> std::size_t {
-    // Widen narrow sums and combine wide halves before reducing to avoid mask packing.
     if constexpr (Float) {
+        // Canonical floating mask lanes are 0 or -1 when read as signed integers.
         constexpr auto lanes = [](uint8x16_t chunk) noexcept {
-            return vshrq_n_u32(vreinterpretq_u32_u8(chunk), 31);
+            return vreinterpretq_s32_u8(chunk);
         };
         if constexpr (Bytes == 16) {
-            return vaddlvq_u32(lanes(a));
+            return -vaddlvq_s32(lanes(a));
         } else {
-            return vaddvq_u32(vaddq_u32(lanes(a.low), lanes(a.high)));
+            return -vaddlvq_s32(vaddq_s32(lanes(a.low), lanes(a.high)));
         }
     } else {
-        constexpr auto lanes = [](uint8x16_t chunk) noexcept {
-            return vshrq_n_u8(chunk, 7);
-        };
+        // Canonical byte lanes are 0 or -1, so even 32 lanes fit in a signed byte.
         if constexpr (Bytes == 16) {
-            return vaddlvq_u8(lanes(a));
+            return -vaddvq_s8(vreinterpretq_s8_u8(a));
         } else {
-            return vaddvq_u8(vaddq_u8(lanes(a.low), lanes(a.high)));
+            return -vaddvq_s8(vaddq_s8(vreinterpretq_s8_u8(a.low), vreinterpretq_s8_u8(a.high)));
         }
     }
 }

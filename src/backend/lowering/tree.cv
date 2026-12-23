@@ -1,0 +1,292 @@
+import backend.target.plan using { TargetNameRef, TargetTypeRef }
+import backend.target.tree using {
+    TargetExpr,
+    TargetExprID,
+    TargetExprKind,
+    TargetFunctionView,
+    TargetLabel,
+    TargetLabelID,
+    TargetLocal,
+    TargetLocalID,
+    TargetLocalType,
+    TargetParameter,
+    TargetScope,
+    TargetScopeID,
+    TargetSequence,
+    TargetSequenceID,
+    TargetStmt,
+    TargetStmtID,
+    TargetStmtKind,
+}
+import semantic.program.model using FunctionID;
+import source.text using SourceInfo;
+import std::collections using Lookup;
+
+// One uncommitted initializer sequence. Its temporary storage determines whether
+// it needs a cleanup block before the source binding is published.
+private struct InitializerSegment {
+    sequence: TargetSequenceID,
+    scope: TargetScopeID,
+    expressions: usize,
+    statements: usize,
+    locals: usize,
+    labels: usize,
+    scopes: usize,
+}
+
+class FunctionTree {
+    names: Vector<String>,
+    parameters: Vector<TargetParameter>,
+    called: Vector<FunctionID>,
+    expressions: Vector<TargetExpr>,
+    statements: Vector<TargetStmt>,
+    sequences: Vector<TargetSequence>,
+    locals: Vector<TargetLocal>,
+    labels: Vector<TargetLabel>,
+    scopes: Vector<TargetScope>,
+    initializer: Lookup<InitializerSegment>,
+
+    const fn binding_names(self) -> [String] => self.names;
+
+    const fn new(&&names: Vector<String>) -> FunctionTree => {
+        names: &&names,
+        scopes: [{ parent: {} }],
+        initializer: .Missing,
+        sequences: [
+            {
+                scope: {},
+                ...
+            }
+        ],
+        ...
+    };
+
+    const fn parameter(&self, parameter: TargetParameter) {
+        self.parameters.push(parameter);
+    }
+
+    const fn record_call(&self, function: FunctionID) {
+        self.called.push(function);
+    }
+
+    const fn local_value(&self, scope: TargetScopeID, local: TargetLocalID) -> TargetExprID =>
+        self.expression(scope, .Local(local));
+
+    // Only freshly prepared owners start read-only. A consumer that exposes
+    // their storage commits the declaration to mutable for all uses.
+    const fn expose_owner(&self, local: TargetLocalID) {
+        self.locals[local.index].storage = .Auto;
+    }
+
+    const fn release_names(&self) => self.names.clear();
+
+    const fn local_count(self) -> usize => self.locals.length();
+
+    const fn local_kind(self, local: TargetLocalID) -> TargetLocalType =>
+        self.locals[local.index].storage;
+
+    const fn is_automatic(
+        self,
+        local: TargetLocalID,
+        scope: TargetScopeID,
+        allow_const: bool
+    ) -> bool {
+        if self.locals[local.index].scope.index != scope.index => return false;
+        return match self.local_kind(local) {
+            .Auto => true,
+            .ConstAuto => allow_const,
+            _ => false,
+        };
+    }
+
+    const fn mark_maybe_unused(&self, local: TargetLocalID) {
+        self.locals[local.index].maybe_unused = true;
+    }
+
+    const fn adopt_local(&self, local: TargetLocalID, &&name: String, immutable: bool) {
+        self.locals[local.index].name = &&name;
+        self.locals[local.index].storage = if immutable { .ConstAuto } else { .Auto };
+    }
+
+    const fn scope(self, sequence: TargetSequenceID) -> TargetScopeID =>
+        self.sequences[sequence.index].scope;
+
+    const fn sequence(&self, parent: TargetScopeID, block: bool) -> TargetSequenceID {
+        var scope = parent;
+        if block {
+            scope = { index: self.scopes.length() };
+            self.scopes.push({ parent: parent });
+        }
+        let id = TargetSequenceID { index: self.sequences.length() };
+        self.sequences.push({
+            scope: scope,
+            ...
+        });
+        return id;
+    }
+
+    const fn expression(&self, scope: TargetScopeID, &&kind: TargetExprKind) -> TargetExprID {
+        let id = TargetExprID { index: self.expressions.length() };
+        self.expressions.push({
+            kind: &&kind,
+            scope: scope
+        });
+        return id;
+    }
+
+    const fn statement(&self, sequence: TargetSequenceID, kind: TargetStmtKind) -> TargetStmtID {
+        let id = self.detached_statement(self.scope(sequence), kind);
+        self.append_statement(sequence, id);
+        return id;
+    }
+
+    const fn append_statement(&self, sequence: TargetSequenceID, statement: TargetStmtID) {
+        self.sequences[sequence.index].statements.push(statement);
+    }
+
+    const fn local(
+        &self,
+        scope: TargetScopeID,
+        &&name: String,
+        storage: TargetLocalType
+    ) -> TargetLocalID {
+        let id = TargetLocalID { index: self.locals.length() };
+        self.locals.push({
+            name: &&name,
+            scope: scope,
+            storage: storage,
+            maybe_unused: false,
+        });
+        return id;
+    }
+
+    const fn named_temporary(
+        &self,
+        scope: TargetScopeID,
+        storage: TargetLocalType,
+        role: str
+    ) -> TargetLocalID {
+        let id = self.locals.length();
+        return self.local(scope, f"carven_{role}{id}", storage);
+    }
+
+    const fn temporary(&self, scope: TargetScopeID, storage: TargetLocalType) -> TargetLocalID =>
+        self.named_temporary(scope, storage, "temp");
+
+    const fn label(&self, scope: TargetScopeID) -> TargetLabelID {
+        let id = TargetLabelID { index: self.labels.length() };
+        self.labels.push({
+            name: f"carven_label{id.index}",
+            scope: scope
+        });
+        return id;
+    }
+
+    const fn detached_statement(&self, scope: TargetScopeID, kind: TargetStmtKind) -> TargetStmtID {
+        let id = TargetStmtID { index: self.statements.length() };
+        self.statements.push({
+            scope: scope,
+            kind: kind
+        });
+        return id;
+    }
+
+    const fn begin_initializer(
+        &self,
+        parent: TargetScopeID
+    ) -> (TargetSequenceID, TargetScopeID, usize) {
+        match self.initializer {
+            .Missing => {},
+            .Found(_) => assert(false, "initializer sequences do not overlap"),
+        }
+        let scope = TargetScopeID { index: self.scopes.length() };
+        self.scopes.push({ parent: parent });
+        let sequence = self.sequence(parent, false);
+        let first_local = self.locals.length();
+        self.initializer = .Found({
+            sequence: sequence,
+            scope: scope,
+            expressions: self.expressions.length(),
+            statements: self.statements.length(),
+            locals: first_local,
+            labels: self.labels.length(),
+            scopes: self.scopes.length(),
+        });
+        return (sequence, scope, first_local);
+    }
+
+    const fn end_initializer(&self, scoped: bool) {
+        let segment = match self.initializer {
+            .Found(mark) => mark,
+            .Missing => {
+                assert(false, "initializer scope follows its prepared sequence");
+            },
+        };
+        self.initializer = .Missing;
+        if !scoped {
+            if segment.scope.index + 1 == self.scopes.length() => self.scopes.pop();
+            return;
+        }
+        let parent = self.scopes[segment.scope.index].parent;
+        for index in segment.expressions..self.expressions.length() {
+            if self.expressions[index].scope.index
+            == parent.index =>
+                self.expressions[index].scope = segment.scope;
+        }
+        for index in segment.statements..self.statements.length() {
+            if self.statements[index].scope.index == parent.index => self.statements[
+                index
+            ].scope = segment.scope;
+        }
+        for index in segment.sequence.index..self.sequences.length() {
+            if self.sequences[index].scope.index == parent.index => self.sequences[
+                index
+            ].scope = segment.scope;
+        }
+        for index in segment.locals..self.locals.length() {
+            if self.locals[index].scope.index == parent.index => self.locals[
+                index
+            ].scope = segment.scope;
+        }
+        for index in segment.labels..self.labels.length() {
+            if self.labels[index].scope.index == parent.index => self.labels[
+                index
+            ].scope = segment.scope;
+        }
+        for index in segment.scopes..self.scopes.length() {
+            if self.scopes[index].parent.index == parent.index => self.scopes[
+                index
+            ].parent = segment.scope;
+        }
+    }
+
+    const fn require_closed(self) {
+        match self.initializer {
+            .Missing => {},
+            .Found(_) => assert(false, "body initializer construction scratch is closed"),
+        }
+    }
+
+    const fn calls(self) -> [FunctionID] => self.called;
+
+    const fn view(
+        self,
+        namespace: TargetNameRef,
+        name: TargetNameRef,
+        result: TargetTypeRef,
+        source: [SourceInfo]
+    ) -> TargetFunctionView => {
+        namespace: namespace,
+        name: name,
+        result: result,
+        source: source,
+        parameters: self.parameters,
+        expressions: self.expressions,
+        statements: self.statements,
+        sequences: self.sequences,
+        locals: self.locals,
+        labels: self.labels,
+        scopes: self.scopes,
+        entry: {},
+    };
+}

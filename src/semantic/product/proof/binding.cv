@@ -1,0 +1,178 @@
+import .observations using { ObservationEncoding, set_query_environment }
+import semantic.program.inputs using { ExpectedInput, Inputs, same_evidence, same_input }
+import semantic.program.model using CallableID;
+import std::collections using Lookup;
+
+enum ObservationStatus {
+    Pending,
+    Current,
+    Changed,
+}
+
+private struct ObservationState {
+    identity: usize,
+    encoding: ObservationEncoding,
+    status: ObservationStatus,
+}
+
+// Verification reads slot state. Publication borrows the immutable facts
+// indexed by those same slots, which are independent of any one disk pack.
+class BoundObservations {
+    facts: Vector<ExpectedInput>,
+    states: Vector<ObservationState>,
+    archive_slots: Vector<Lookup<usize>>,
+
+    const fn new() -> BoundObservations => {
+        facts: [],
+        states: [],
+        archive_slots: [],
+    };
+
+    const fn reserve_archive(&self, count: usize) {
+        assert(self.archive_slots.is_empty(), "one archive publication per session");
+        self.archive_slots = Vector<Lookup<usize>>::with_capacity(count);
+        for _ in 0..count {
+            self.archive_slots.push(.Missing);
+        }
+    }
+
+    const fn bound(self, identity: usize) -> Lookup<usize> => self.archive_slots[identity];
+
+    const fn bind(
+        &self,
+        identity: usize,
+        &&input: ExpectedInput,
+        encoding: ObservationEncoding,
+        status: ObservationStatus
+    ) -> usize {
+        let slot = self.facts.length();
+        self.facts.push(&&input);
+        self.states.push({
+            identity: identity,
+            encoding: encoding,
+            status: status
+        });
+        self.archive_slots[identity] = .Found(slot);
+        return slot;
+    }
+
+    const fn length(self) -> usize => self.facts.length();
+
+    const fn inputs(self) -> [ExpectedInput] => self.facts;
+
+    const fn identity(self, slot: usize) -> usize => self.states[slot].identity;
+
+    const fn encoding(self, slot: usize) -> ObservationEncoding => self.states[slot].encoding;
+
+    const fn status(self, slot: usize) -> ObservationStatus => self.states[slot].status;
+
+    const fn settle(&self, slot: usize, matches: bool) {
+        self.states[slot].status = if matches { .Current } else { .Changed };
+    }
+}
+
+enum InputUse {
+    Local(usize),
+    Shared(usize),
+    Owner(usize),
+}
+
+struct BoundInputs {
+    phases: [Vector<InputUse>; 2],
+    locals: Vector<ExpectedInput>,
+    changing: Vector<InputUse>,
+}
+
+const fn expected_input(
+    proof: BoundInputs,
+    observations: BoundObservations,
+    use: InputUse,
+    owner: Lookup<CallableID>
+) -> ExpectedInput =>
+    match use {
+        .Local(slot) => proof.locals[slot],
+        .Shared(slot) => observations.inputs()[slot],
+        .Owner(slot) => {
+            var input = observations.inputs()[slot];
+            match owner {
+                .Found(callable) => set_query_environment(&input, .Callable(callable)),
+                .Missing => assert(false, "an owner-relative observation has a callable"),
+            }
+            input
+        },
+    };
+
+const fn materialize_inputs(
+    proof: BoundInputs,
+    observations: BoundObservations,
+    owner: Lookup<CallableID>
+) -> Inputs {
+    var reads: Vector<ExpectedInput> = [];
+    for phase in proof.phases {
+        for use in phase {
+            let input = expected_input(proof, observations, use, owner);
+            reads.push(&&input);
+        }
+    }
+    return Inputs::from_reads(&&reads);
+}
+
+private const fn same_read(left: ExpectedInput, right: ExpectedInput) -> bool =>
+    same_input(left.read.subject, right.read.subject)
+    && same_evidence(left.expected, right.expected);
+
+private const fn covers_read(
+    proof: BoundInputs,
+    observations: BoundObservations,
+    callable: CallableID,
+    read: ExpectedInput
+) -> bool {
+    for phase in proof.phases {
+        for use in phase {
+            let matches = match use {
+                .Local(slot) => same_read(proof.locals[slot], read),
+                .Shared(slot) => same_read(observations.inputs()[slot], read),
+                .Owner(_) => same_read(
+                    expected_input(proof, observations, use, .Found(callable)),
+                    read
+                ),
+            };
+            if matches => return true;
+        }
+    }
+    return false;
+}
+
+const fn covers_bound_reads(
+    proof: BoundInputs,
+    observations: BoundObservations,
+    callable: CallableID,
+    observed: [ExpectedInput]
+) -> bool {
+    for read in observed {
+        if !covers_read(proof, observations, callable, read) => return false;
+    }
+    return true;
+}
+
+// The guard under which an admitted singleton may leave its observations on disk.
+enum ProofScope {
+    Observations,
+    DeclarationSurface,
+    SourceClosure,
+}
+
+struct ImportedProof {
+    inputs: BoundInputs,
+    scope: ProofScope,
+    candidate: usize,
+}
+
+// Source inputs remain with the authoring product. An imported proof retains
+// the already bound references; a qualified deferred interface retains its
+// prior candidate until its proof is needed.
+enum InterfaceProof {
+    Source,
+    Imported(ImportedProof),
+    Deferred(usize),
+}

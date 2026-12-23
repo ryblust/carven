@@ -1,0 +1,188 @@
+import frontend.parsing.tree using { ExprID, SyntaxFile }
+import project.model using ParsedModule;
+import semantic.callable.contracts using { call_parameter, function_source }
+import semantic.program.model using { CheckedBody, CheckedProgramView, FunctionID, ValueID }
+import semantic.type.canonical using TypeID;
+import semantic.type.contents using has;
+import source.rewrite using SourceRewrite;
+import source.text using Span;
+import std::collections using HashMap;
+import std::simd.scan using { one_of, prefix_end }
+
+private const horizontal = one_of(" \t".bytes);
+private const boundary = one_of(" \t\r\n([{,=".bytes);
+
+private struct Site {
+    group: Span,
+    marker: Span,
+    owner: Span,
+    declaration: usize,
+    conflict: bool,
+}
+
+// Only the receiver marker belongs to the method. Nested takes in arguments,
+// pipelines and field projections have their own access contract.
+private const fn candidates(syntax: SyntaxFile) -> HashMap<(u32, u32), Site> {
+    var sites = HashMap<(u32, u32), Site>::new();
+    for call in syntax.expressions {
+        var current = ExprID {};
+        match call.kind {
+            .Call(id, _) => { current = id; },
+            _ => continue,
+        }
+        match syntax.expressions[current.index].kind {
+            .Field(id, _) => { current = id; },
+            _ => continue,
+        }
+        let receiver = syntax.expressions[current.index];
+        match receiver.kind {
+            .Group(id) => { current = id; },
+            _ => continue,
+        }
+        let inner = syntax.expressions[current.index];
+        match inner.kind {
+            .Unary(.AndAnd, id) => { current = id; },
+            _ => continue,
+        }
+        match syntax.expressions[current.index].kind {
+            .Path(path) if !path.global && path.parts.length() == 1 => {},
+            _ => continue,
+        }
+        sites.insert(
+            (call.span.start, call.span.end),
+            {
+                group: receiver.span,
+                owner: syntax.expressions[current.index].span,
+                marker: {
+                    start: inner.span.start,
+                    end: inner.span.start + 2
+                },
+                ...
+            }
+        );
+    }
+    return sites;
+}
+
+private const fn takes_owner(
+    program: CheckedProgramView,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    target: FunctionID,
+    arguments: [ValueID]
+) -> bool {
+    let function = program.functions[target.index];
+    match function.body {
+        .Source(_) => {},
+        _ => return false,
+    }
+    let definition = program.callables[function.callable.index].definition;
+    match program.declarations[definition.index].scope {
+        .Receiver(_) => {},
+        _ => return false,
+    }
+    if arguments.is_empty()
+        || call_parameter(
+            program.callables,
+            program.functions,
+            .Instance(target),
+            0
+        ).access != .Take =>
+        return false;
+    var receiver = arguments[0];
+    if has(program.type_contents, body.expressions[receiver.index].value_type, .NativeRead) =>
+        return false;
+    for _ in 0..2 {
+        match body.expressions[receiver.index].kind {
+            .Take(id) => { receiver = id; },
+            _ => return false,
+        }
+    }
+    return match body.expressions[receiver.index].kind {
+        .Local(_) => true,
+        _ => false,
+    };
+}
+
+const fn receiver_edits(
+    module: ParsedModule,
+    source: usize,
+    program: CheckedProgramView
+) -> Vector<SourceRewrite> {
+    var sites = candidates(module.syntax);
+    if sites.is_empty() => return [];
+    for function in program.functions {
+        match function.body {
+            .Source(body) => {
+                if function_source(
+                    program.declarations,
+                    program.callables,
+                    function
+                ).source != source =>
+                    continue;
+                for expression in body.expressions {
+                    let site = sites.find_mut((expression.span.start, expression.span.end));
+                    if site == nullptr => continue;
+                    match expression.kind {
+                        .Call(.Instance(target), arguments) if takes_owner(
+                            program,
+                            body,
+                            target,
+                            arguments
+                        ) => {
+                            let method = program.functions[target.index].callable;
+                            let identity = program.callables[method.index].definition.index + 1;
+                            if site->declaration != 0 && site->declaration != identity =>
+                                site->conflict = true;
+                            site->declaration = identity;
+                        },
+                        .Call(_, _) => { site->conflict = true; },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    var result: Vector<SourceRewrite> = [];
+    for entry in sites.entries() {
+        let site = entry.value;
+        if site.conflict || site.declaration == 0 => continue;
+        let bytes = module.source.bytes;
+        let start = site.group.start;
+        let end = site.group.end;
+        // Strip grouping only when no comment, newline or token boundary is lost.
+        let compact = start != 0
+            && prefix_end(bytes, (start - 1) as usize, boundary) >= start as usize
+            && prefix_end(bytes, (start + 1) as usize, horizontal) == site.marker.start as usize
+            && prefix_end(bytes, site.marker.end as usize, horizontal) == site.owner.start as usize
+            && prefix_end(bytes, site.owner.end as usize, horizontal) == (end - 1) as usize;
+        result.push({
+            code: .RedundantTake,
+            span: site.marker,
+            edits: if compact {
+                [
+                    {
+                        span: {
+                            start: start,
+                            end: site.owner.start
+                        },
+                        replacement: ""
+                    },
+                    {
+                        span: {
+                            start: site.owner.end,
+                            end: end
+                        },
+                        replacement: ""
+                    },
+                ]
+            } else { [
+                    {
+                        span: site.marker,
+                        replacement: ""
+                    }
+                ] },
+        });
+    }
+    return result;
+}

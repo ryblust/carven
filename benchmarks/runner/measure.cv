@@ -1,0 +1,375 @@
+import .options using product_cases;
+import .order using CaseOrder;
+import .process using { Digests, capture }
+import .samples using { fields, median_and_mad, paired_ratio_range }
+import .support using BenchmarkError;
+import std::core using NumberParseError;
+import std::fs using { FileError, join, read_text, status, write_bytes }
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+
+private const period = 1048576u64;
+private const maximum_iterations = 1u64 << 30;
+
+private struct ProductProgram {
+    label: String,
+    argv: Vector<String>,
+}
+
+private struct Sample {
+    count: u64,
+    duration: u64,
+    checksum: u64,
+}
+
+private const fn async_case(name: str) -> bool {
+    for candidate in product_cases("async") {
+        if name == candidate => return true;
+    }
+    return false;
+}
+
+private const fn async_sum(count: u64) -> u64 {
+    let rest = count % period;
+    let head = if rest < period - 42 { rest } else { period - 42 };
+    let tail = rest - head;
+    return (count / period) * (period * (period + 1) / 2)
+    + head * (85 + head) / 2 + tail * (tail + 1) / 2;
+}
+
+private const fn text_result(name: str) -> str =>
+    match name {
+        "text_short" => "<x>",
+        "text_short_pair" => "<a:b>",
+        "text_qualified" =>
+            "::carven::modules::semantic_product_archive_preparation::IdentifierLongerThanSmallStringStorage",
+        "text_descriptor" =>
+            "::carven::runtime::hosting::ParameterAccess::Read), ::std::type_identity<::carven::modules::semantic_product_archive_preparation::SomeType>{}}",
+        "text_find_short" => "9",
+        "text_find_sparse" | "text_find_dense" => "65513",
+        "text_find_missing" => "0",
+        _ => "",
+    };
+
+private const fn expected(case_name: str, count: u64) -> u64 =>
+    match case_name {
+        "count_digits_33" | "events_32_valid" => count,
+        "count_digits_65536" => 2561 * count,
+        "count_floats_4099" => 2029 * count,
+        "match_bytes_1024" => 12317 * count,
+        "events_32_trailing" => 0,
+        "events_32_dom" => 192 * count,
+        "events_32_tree" => 6401 * count,
+        "text_short" | "text_short_pair" | "text_qualified" | "text_descriptor" =>
+            text_result(case_name).byte_length() as u64 * count,
+        "text_find_short" => 9 * count,
+        "text_find_sparse" | "text_find_dense" => 65513 * count,
+        "text_find_missing" => 0,
+        "stored" | "stored_yield" => 2 * async_sum(count),
+        "join2_ready" | "join2_yield" => 2 * async_sum(count) + count,
+        _ => async_sum(count),
+    };
+
+private fn providers(
+    value: JSONValue,
+    digests: Digests,
+    check: bool
+) -> Vector<ProductProgram> throw FileError + BenchmarkError + JSONValueError {
+    var result: Vector<ProductProgram> = [];
+    for (label, program) in value.members()? {
+        var argv: Vector<String> = [];
+        for argument in program.elements_at("argv")? {
+            argv.push(argument.as_str()?);
+        }
+        if argv.is_empty() => throw BenchmarkError::Failed("benchmark provider has no executable");
+        if check {
+            let inputs = program.get("inputs")?;
+            for path in argv {
+                if digests.sha(path)? != inputs.get_str(path)? => throw BenchmarkError::Failed(
+                    f"benchmark input changed since preparation: {path}"
+                );
+            }
+        }
+        result.push({
+            label: label,
+            argv: &&argv
+        });
+    }
+    return result;
+}
+
+private fn invoke(
+    program: ProductProgram,
+    args: [String],
+    root: str,
+    log: str
+) -> String throw FileError + BenchmarkError {
+    var invocation: Vector<String> = [];
+    invocation.append(program.argv.slice(1, program.argv.length()));
+    invocation.append(args);
+    return capture(program.argv[0], invocation, root, log)?;
+}
+
+private fn sample(
+    program: ProductProgram,
+    name: str,
+    count: u64,
+    root: str,
+    log: str,
+    timed: bool
+) -> Sample throw FileError + BenchmarkError {
+    let output = invoke(program, [name, f"{count}"], root, log)?;
+    let parts = fields(output);
+    if parts.length() != 3 =>
+        throw BenchmarkError::Failed(f"{program.label} {name}: expected three fields. See {log}");
+    try {
+        let observed = u64::parse(parts[0])?;
+        let duration = u64::parse(parts[1])?;
+        let checksum = u64::parse(parts[2])?;
+        if observed != count || (timed && duration == 0) || checksum != expected(name, count) =>
+            throw BenchmarkError::Failed(f"{program.label} {name}: incorrect sample '{output}'");
+        return {
+            count: count,
+            duration: duration,
+            checksum: checksum
+        };
+    } catch {
+        NumberParseError(_) => throw BenchmarkError::Failed(f"invalid sample number in {log}"),
+    }
+}
+
+private fn contract_input(index: usize) -> Vector<u8> {
+    var bytes: Vector<u8> = [];
+    match index {
+        0 => { bytes.append("{\"records\":[true,null,{\"key\":\"café\"}],\"key\":2}".bytes); },
+        1 => { bytes.append("[1e400,1e-400,123456789012345678901234567890]".bytes); },
+        2 => {
+            for _ in 0..64 {
+                bytes.push(0x5b);
+            }
+            bytes.push(0x30);
+            for _ in 0..64 {
+                bytes.push(0x5d);
+            }
+        },
+        3 => { bytes.append("{} []".bytes); },
+        4 => { bytes.append("{\"selected\":1,\"unused\":[true,]}".bytes); },
+        5 => {
+            bytes.append("{\"selected\":1,\"unused\":\"".bytes);
+            bytes.push(0xff);
+            bytes.append("\"}".bytes);
+        },
+        6 => { bytes.append("\"\\uD800\"".bytes); },
+        _ => { bytes.append([0x22u8, 0x61u8, 0u8, 0x62u8, 0x22u8]); },
+    }
+    return bytes;
+}
+
+private fn verify_events(path: str) throw FileError + BenchmarkError + JSONValueError {
+    let document = try {
+        JSONValue::parse(read_text(path)?)?
+    } catch {
+        JSONParseError(error) => throw BenchmarkError::ParseEvidence(path, error),
+    };
+    var members = 0usize;
+    var size = 0usize;
+    for record in document.elements_at("records")? {
+        for (key, value) in record.members()? {
+            members += 1;
+            size += key.byte_length();
+            size += if value.kind() == .String { value.as_str()?.byte_length() } else { 1 };
+        }
+    }
+    if members != 192 || size != 6401 =>
+        throw BenchmarkError::Failed(f"unexpected JSON workload shape in {path}");
+}
+
+fn verify_products(
+    work: str,
+    root: str,
+    programs: JSONValue,
+    digests: Digests
+) -> JSONValue throw FileError + BenchmarkError + JSONValueError {
+    let log = join(work, "logs/verify.log");
+    var admission = JSONValue::object();
+    var json_providers: Vector<ProductProgram> = [];
+    for name in product_cases("json") {
+        if !programs.has(name)? => continue;
+        json_providers = providers(programs.get(name)?, digests, false)?;
+        break;
+    }
+    if !json_providers.is_empty() {
+        verify_events(join(root, "json/events_32.json"))?;
+        for index in 0usize..8 {
+            let name = f"verify-{index}.json";
+            let path = join(work, name);
+            write_bytes(path, contract_input(index))?;
+            let accepted = if index < 3 { 1u64 } else { 0u64 };
+            var receipt = JSONValue::object();
+            receipt.set("sha256", JSONValue::string(digests.sha(path)?))?;
+            receipt.set("accepted", JSONValue::unsigned_integer(accepted))?;
+            admission.set(name, &&receipt)?;
+            for provider in json_providers {
+                if provider.label == "python-dom" => continue;
+                let actual = invoke(provider, ["verify", path], root, log)?;
+                if actual != f"{accepted}" => throw BenchmarkError::Failed(
+                    f"{provider.label}: {name} expected {accepted}, got {actual}"
+                );
+            }
+        }
+    }
+    for (name, value) in programs.members()? {
+        let wanted = text_result(name);
+        for provider in providers(value, digests, false)? {
+            if !wanted.is_empty() {
+                let witness = join(work, f"logs/{name}-{provider.label}.log");
+                invoke(provider, ["verify", name], root, witness)?;
+                if read_text(witness)? != f"{wanted}\n" => throw BenchmarkError::Failed(
+                    f"{provider.label} {name}: different result bytes. See {witness}"
+                );
+            }
+            sample(provider, name, 17, root, log, false)?;
+            if async_case(name) => sample(provider, name, period - 40, root, log, true)?;
+        }
+        if !wanted.is_empty() => admission.set(name, JSONValue::string(wanted))?;
+    }
+    return admission;
+}
+
+private const fn sample_json(row: Sample) -> JSONValue throw JSONValueError {
+    var value = JSONValue::object();
+    value.set("count", JSONValue::unsigned_integer(row.count))?;
+    value.set("duration_ns", JSONValue::unsigned_integer(row.duration))?;
+    value.set("checksum", JSONValue::unsigned_integer(row.checksum))?;
+    return value;
+}
+
+private fn summarize(rows: [JSONValue], names: [String]) -> JSONValue throw JSONValueError {
+    var result = JSONValue::object();
+    for name in names {
+        var samples: Vector<f64> = [];
+        var ratios: Vector<f64> = [];
+        for row in rows {
+            let current = row.get(name)?;
+            let reference = row.get("carven")?;
+            let duration = (current.get_u64("duration_ns")? as f64) / (current.get_u64(
+                    "count"
+                )? as f64);
+            let baseline = (reference.get_u64("duration_ns")? as f64) / (reference.get_u64(
+                    "count"
+                )? as f64);
+            samples.push(duration);
+            ratios.push(duration / baseline);
+        }
+        let (midpoint, deviation) = median_and_mad(samples);
+        let (pair, first, last) = paired_ratio_range(ratios);
+        var range = JSONValue::array();
+        range.push(JSONValue::real(first)?)?;
+        range.push(JSONValue::real(last)?)?;
+        var summary = JSONValue::object();
+        summary.set("median_ns", JSONValue::real(midpoint)?)?;
+        summary.set("mad_ns", JSONValue::real(deviation)?)?;
+        summary.set("ratio_to_carven", JSONValue::real(pair)?)?;
+        summary.set("inner_pair_ratio_range", &&range)?;
+        result.set(name, &&summary)?;
+    }
+    return result;
+}
+
+private fn measure_case(
+    work: str,
+    root: str,
+    name: str,
+    programs: [ProductProgram],
+    rounds: usize,
+    minimum: u64,
+    &order: CaseOrder
+) -> JSONValue throw FileError + BenchmarkError + JSONValueError {
+    var counts: Vector<u64> = [];
+    var names: Vector<String> = [];
+    var carven = programs.length();
+    let log = join(work, "logs/sample.log");
+    for index in 0..programs.length() {
+        let program = programs[index];
+        if program.label == "carven" => carven = index;
+        names.push(program.label);
+        var count = if async_case(name) { period } else { 128u64 };
+        while sample(program, name, count, root, log, true)?.duration < minimum {
+            if count >= maximum_iterations => throw BenchmarkError::Failed(
+                f"{program.label} {name}: calibration reached its iteration limit"
+            );
+            count *= 2;
+        }
+        counts.push(count);
+        sample(program, name, count, root, log, true)?;
+    }
+    if carven == programs.length() =>
+        throw BenchmarkError::Failed(f"{name}: missing Carven provider");
+    names.push("carven-repeat");
+    var rows = JSONValue::array();
+    for _ in 0..rounds {
+        var row = JSONValue::object();
+        for index in order.shuffled(names.length()) {
+            let provider = if index == programs.length() { carven } else { index };
+            let measured = sample(programs[provider], name, counts[provider], root, log, true)?;
+            row.set(names[index], sample_json(measured)?)?;
+        }
+        rows.push(&&row)?;
+    }
+    let summary = summarize(rows.elements()?, names)?;
+    var line: String = name;
+    for (label, stats) in summary.members()? {
+        let midpoint = stats.get("median_ns")?.as_f64()?;
+        line.append_format(f" {label}={midpoint:.3f} ns");
+    }
+    println(line);
+    var result = JSONValue::object();
+    result.set("samples", &&rows)?;
+    result.set("summary", &&summary)?;
+    return result;
+}
+
+fn measure_products(
+    work: str,
+    prepared: JSONValue,
+    cases: [String],
+    suite: str,
+    rounds: usize,
+    minimum_ms: u64,
+    digests: Digests
+) -> JSONValue throw FileError + BenchmarkError + JSONValueError {
+    let root = join(work, "project");
+    let current = join(root, "json/events_32.json");
+    let events = if status(current)? == .File { current }
+    else { join(root, "workloads/json/events_32.json") };
+    let identity = prepared.get("identity")?;
+    if digests.sha(events)? != identity.get_str("events_sha256")? =>
+        throw BenchmarkError::Failed("the events document changed since preparation");
+    let binaries = prepared.get("binaries")?;
+    var selected_cases = Vector<String>::from_slice(cases);
+    if selected_cases.is_empty() {
+        let available = product_cases(suite);
+        for (name, _) in binaries.members()? {
+            if available.contains(name) => selected_cases.push(name);
+        }
+        if selected_cases.is_empty() =>
+            throw BenchmarkError::Failed(f"no {suite} cases were included in preparation");
+    }
+    var order = CaseOrder::seeded(20261121);
+    var results = JSONValue::object();
+    for name in selected_cases {
+        if !binaries.has(name)? =>
+            throw BenchmarkError::Failed(f"{name} was not included in preparation");
+        let programs = providers(binaries.get(name)?, digests, true)?;
+        let measured = measure_case(
+            work,
+            root,
+            name,
+            programs,
+            rounds,
+            minimum_ms * 1000000,
+            &order
+        )?;
+        results.set(name, &&measured)?;
+    }
+    return results;
+}

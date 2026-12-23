@@ -1,0 +1,252 @@
+import .clang_trace using { process_action, process_usage }
+import .shared_receipts using { absolute, compiled_source, linked_objects, need }
+import runner.support using { BenchmarkError, digest, launch_logged }
+import runner.workspace using new_report;
+import std::fs using {
+    FileError,
+    canonical,
+    create_directories,
+    create_directory_new,
+    entries,
+    filename,
+    join,
+    link_status,
+    parent,
+    read_text,
+    remove,
+    status,
+    write_text,
+    write_text_new,
+}
+import std::json using { JSONValue, JSONValueError }
+import std::process using operating_system;
+import std::utf using { contains, ends_with, LineCursor, starts_with }
+
+private struct Run {
+    workspace: String,
+    compiler: String,
+    target: String,
+    report: String,
+}
+
+private fn snapshot(run: Run, phase: str) throw FileError + BenchmarkError + JSONValueError {
+    let scope = join(run.workspace, "build/release/state");
+    let target = join(scope, run.target);
+    let link = join(target, "link.state");
+    let linked = linked_objects(read_text(link)?, link, run.workspace)?;
+    var result = JSONValue::object();
+    for state in entries(join(target, "objects"))? {
+        if !ends_with(state, ".state") => continue;
+        let (source, output) = compiled_source(state)?;
+        let ordinary = absolute(run.workspace, output)?;
+        var path = ordinary;
+        if !linked.contains(path) {
+            let node = f"{state}.node";
+            if link_status(node)? != .File => continue;
+            let key = read_text(node)?;
+            path = join(scope, f".carven-closed-objects/{run.target}/objects/{key}.o");
+            if !linked.contains(path) => continue;
+        }
+        var row = JSONValue::object();
+        row.set("digest", JSONValue::string(digest(path)?))?;
+        row.set("shared", JSONValue::boolean(path != ordinary))?;
+        result.set(source, &&row)?;
+    }
+    write_text(join(run.report, f"{phase}-objects.json"), result.to_json()?)?;
+    let binary = join(run.workspace, f"build/release/bin/{run.target}");
+    if link_status(binary)? == .File {
+        write_text(join(run.report, f"{phase}-product.digest"), digest(binary)?)?;
+    }
+}
+
+private fn measure(run: Run, phase: str) throw FileError + BenchmarkError + JSONValueError {
+    let trace = join(run.report, f"{phase}-clang.csv");
+    let timing = join(run.report, f"{phase}.time");
+    write_text(trace, "")?;
+    let code = launch_logged(
+        "/usr/bin/time",
+        [
+            "-p",
+            "-o",
+            timing,
+            "/usr/bin/env",
+            "CC_PRINT_PROC_STAT=1",
+            f"CC_PRINT_PROC_STAT_FILE={trace}",
+            "CC_PRINT_OPTIONS=1",
+            f"CC_PRINT_OPTIONS_FILE={run.report}/{phase}-commands.log",
+            run.compiler,
+            "build",
+            "--release",
+            run.target,
+            "--timings"
+        ],
+        run.workspace,
+        join(run.report, phase)
+    )?;
+    need(code == 0, f"build failed during {phase}; see {run.report}")?;
+    var objects = 0u64;
+    var prefixes = 0u64;
+    var probes = 0u64;
+    var probe_user = 0u64;
+    var probe_total = 0u64;
+    let trace_text = read_text(trace)?;
+    var cursor = LineCursor::new(trace_text);
+    while {
+        match cursor.next() {
+            .Missing => break,
+            .Found(line) => {
+                let (action, path, offset) = process_action(line);
+                if action == .Object => objects += 1;
+                if action == .Prefix => prefixes += 1;
+                if ends_with(path, ".state.inputs") {
+                    probes += 1;
+                    let (total, user, _) = process_usage(line, offset, trace)?;
+                    probe_total += total;
+                    probe_user += user;
+                }
+            },
+        }
+    }
+    var result = JSONValue::object();
+    result.set("object_compiles", JSONValue::unsigned_integer(objects))?;
+    result.set("pch_compiles", JSONValue::unsigned_integer(prefixes))?;
+    result.set("native_probes", JSONValue::unsigned_integer(probes))?;
+    result.set("native_probe_cpu_us", JSONValue::unsigned_integer(probe_total))?;
+    result.set("native_probe_user_us", JSONValue::unsigned_integer(probe_user))?;
+    result.set("time_posix", JSONValue::string(read_text(timing)?))?;
+    write_text(join(run.report, f"{phase}.json"), result.to_json()?)?;
+    snapshot(run, phase)?;
+}
+
+// Each edit starts with the same parent absent. Remove just the entries this run created.
+private fn parent_edit(
+    run: Run,
+    phase: str,
+    dirs: [String],
+    file: str,
+    contents: str
+) throw FileError + BenchmarkError + JSONValueError {
+    var created = 0usize;
+    var wrote = false;
+    try {
+        while created < dirs.length() {
+            let dir = dirs[dirs.length() - created - 1];
+            need(create_directory_new(dir)?, f"directory already exists: {dir}")?;
+            created += 1;
+        }
+        if !file.is_empty() {
+            wrote = write_text_new(file, contents)?;
+            need(wrote, f"file already exists: {file}")?;
+        }
+        measure(run, phase)?;
+    } catch {
+        _ => {
+            if wrote => remove(file)?;
+            for index in dirs.length() - created..dirs.length() {
+                remove(dirs[index])?;
+            }
+            rethrow;
+        },
+    }
+    if wrote => remove(file)?;
+    for dir in dirs {
+        remove(dir)?;
+    }
+    measure(run, f"{phase}-removed")?;
+}
+
+private fn main(args) throw FileError + BenchmarkError + JSONValueError {
+    let parents = args.length() == 6 && args[5] == "--parent";
+    if (args.length() != 5 && !parents) || operating_system() != .MacOS {
+        println(
+            "header-shadow COMPILER PROJECT TARGET UNIT HEADER [--parent] (macOS, prepared Release project copy)"
+        );
+        if args.length() == 1 && args[0] == "--help" => return;
+        throw BenchmarkError::Usage;
+    }
+
+    let run = Run {
+        workspace: canonical(args[1])?,
+        compiler: canonical(args[0])?,
+        target: args[2],
+        report: new_report(canonical(".")?, "header-shadow")?,
+    };
+    need(
+        filename(run.target) == run.target
+        && !run.target.is_empty()
+        && run.target != "."
+        && run.target != "..",
+        "expected a target name"
+    )?;
+    let root = join(run.workspace, f"build/release/generated/{run.target}");
+    let unit = join(root, args[3]);
+    let header = join(root, args[4]);
+    need(
+        canonical(root)? == root
+        && link_status(join(root, "manifest.json"))? == .File
+        && starts_with(unit, f"{root}/")
+        && starts_with(header, f"{root}/")
+        && canonical(unit)? == unit
+        && canonical(header)? == header
+        && link_status(unit)? == .File
+        && link_status(header)? == .File,
+        "select a generated unit and a generated header relative to the target"
+    )?;
+    for byte in args[4].bytes {
+        need(
+            byte > 0x20 && byte != 0x3c && byte != 0x3e && byte != 0x5c,
+            "header name cannot be spelled in an angle include"
+        )?;
+    }
+    need(
+        !starts_with(args[4], "/")
+        && !contains(f"/{args[4]}/", "/../")
+        && !contains(f"/{args[4]}/", "/./"),
+        "expected a relative header"
+    )?;
+    let shadow = join(parent(unit), args[4]);
+    need(link_status(shadow)? == .Missing, "shadow destination already exists")?;
+
+    // Create only missing directories beneath the physical source directory.
+    var dirs: Vector<String> = [];
+    var at = parent(shadow);
+    while link_status(at)? == .Missing {
+        dirs.push(at);
+        at = parent(at);
+    }
+    need(canonical(at)? == at && status(at)? == .Directory, "shadow parent is redirected")?;
+    let contents = f"#pragma once\n#include <{args[4]}>\n[[gnu::used]] static const int carven_shadow_probe = 123;\n";
+    println(run.report);
+    if parents {
+        need(!dirs.is_empty(), "choose a header whose shadow parent is initially missing")?;
+        measure(run, "prime")?;
+        measure(run, "warm")?;
+        parent_edit(run, "empty", dirs, "", "")?;
+        parent_edit(run, "unrelated", dirs, join(parent(shadow), "carven-unrelated"), "")?;
+        parent_edit(run, "shadow", dirs, shadow, contents)?;
+        return;
+    }
+    create_directories(parent(shadow))?;
+    var created = false;
+    try {
+        measure(run, "prime")?;
+        measure(run, "warm")?;
+        created = write_text_new(shadow, contents)?;
+        need(created, "shadow destination was claimed during the benchmark")?;
+        measure(run, "added")?;
+        remove(shadow)?;
+        created = false;
+        measure(run, "removed")?;
+    } catch {
+        _ => {
+            if created => remove(shadow)?;
+            for dir in dirs {
+                remove(dir)?;
+            }
+            rethrow;
+        },
+    }
+    for dir in dirs {
+        remove(dir)?;
+    }
+}

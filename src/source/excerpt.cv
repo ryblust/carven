@@ -1,0 +1,206 @@
+import .display using display_line;
+import .text using { Span, position, byte_span }
+
+struct ExcerptLine {
+    number: usize,
+    bytes: Vector<u8>,
+    marker: Span,
+    before: bool,
+    after: bool,
+}
+
+struct Excerpt {
+    first: ExcerptLine,
+    last: ExcerptLine,
+}
+
+private const fn terminator(byte: u8) -> bool => byte == 0x0a || byte == 0x0d;
+
+private const fn continuation(byte: u8) -> bool => (byte & 0xc0) == 0x80;
+
+private const fn line(bytes: [u8], anchor: usize, mark: Span) -> ExcerptLine {
+    var first = anchor;
+    while first != 0 && !terminator(bytes[first - 1]) {
+        first -= 1;
+    }
+    var end = anchor;
+    while end < bytes.length() && !terminator(bytes[end]) {
+        end += 1;
+    }
+
+    // Keep a bounded window of the original snapshot while leaving screen
+    // width and escaping to the renderer.
+    let left = if anchor - first > 480 { anchor - 480 } else { first };
+    var start = left;
+    while start > first && left - start < 3 && continuation(bytes[start]) {
+        start -= 1;
+    }
+    let right = if end - anchor > 480 { anchor + 480 } else { end };
+    var stop = right;
+    while stop < end && stop - right < 3 && continuation(bytes[stop]) {
+        stop += 1;
+    }
+    let marked_start = if mark.start as usize > start { mark.start as usize - start } else { 0usize };
+    let marked_end = if (mark.end as usize) < stop { mark.end as usize - start } else { stop - start };
+    return {
+        number: position(bytes, anchor).line,
+        bytes: Vector<u8>::from_slice(bytes.slice(start, stop)),
+        marker: byte_span(marked_start, marked_end),
+        before: start != first,
+        after: stop != end,
+    };
+}
+
+const fn excerpt(bytes: [u8], span: Span) -> Excerpt {
+    let first_byte = span.start as usize;
+    let last_byte = span.end as usize;
+    let start = first_byte.min(bytes.length());
+    let end = last_byte.min(bytes.length());
+    let marker = byte_span(start, end.max(start));
+    let first = line(bytes, start, marker);
+    var last = ExcerptLine {};
+    if end > start {
+        var anchor = end - 1;
+        while anchor > start && terminator(bytes[anchor]) {
+            anchor -= 1;
+        }
+        if position(bytes, anchor).line > first.number => last = line(bytes, anchor, marker);
+    }
+    return {
+        first: first,
+        last: &&last
+    };
+}
+
+private const fn repeat(&text: String, character: char, count: usize) {
+    for _ in 0..count {
+        text.push(character);
+    }
+}
+
+private const fn gutter(&text: String, line: str, digits: usize) {
+    repeat(&text, ' ', digits - line.byte_length());
+    text.append(line);
+    text.append(" |");
+}
+
+private const fn render_line(&text: String, line: ExcerptLine, width: usize, digits: usize) {
+    let rendered = display_line(line.bytes);
+    let count = rendered.units.length();
+    var start = rendered.columns;
+    var stop = rendered.columns;
+    var focus_width = 1usize;
+    var found = false;
+    for unit in rendered.units {
+        if !found && unit.source.end > line.marker.start as usize {
+            start = unit.column;
+            stop = start;
+            if unit.width > 0 => focus_width = unit.width;
+            found = true;
+        }
+        if found && (unit.source.start) < line.marker.end as usize =>
+            stop = unit.column + unit.width;
+    }
+
+    let extent = if start == rendered.columns { start + 1 } else { rendered.columns };
+    let total = extent + (if line.before { 3usize } else { 0usize })
+    + (if line.after { 3usize } else { 0usize });
+    var left = 0usize;
+    var right = count;
+    var left_column = 0usize;
+    var right_column = rendered.columns;
+    if total > width {
+        let available = width - 6 - focus_width;
+        let context = if width / 3 < available { width / 3 } else { available };
+        let target = if start > context { start - context } else { 0usize };
+        while left < count && rendered.units[left].column < target {
+            left += 1;
+        }
+        left_column = if left < count { rendered.units[left].column } else { rendered.columns };
+        let room = width - (if line.before || left != 0 { 3usize } else { 0usize });
+        if extent - left_column + (if line.after { 3usize } else { 0usize }) > room {
+            right = left;
+            right_column = left_column;
+            while right < count {
+                let unit = rendered.units[right];
+                let next = unit.column + unit.width;
+                if next - left_column > room - 3 => break;
+                right_column = next;
+                right += 1;
+            }
+        }
+    }
+
+    let before = line.before || left != 0;
+    let after = line.after || right != count;
+    let contents = rendered.text.as_str();
+    let from = if left < count { rendered.units[left].text.start } else { contents.byte_length() };
+    let until = if right < count { rendered.units[right].text.start } else { contents.byte_length() };
+    let number = f"{line.number}";
+    gutter(&text, number, digits);
+    text.push(' ');
+    if before => text.append("...");
+    text.append(str::from_utf8_unchecked(contents.bytes.slice(from, until)));
+    if after => text.append("...");
+    text.push('\n');
+    gutter(&text, "", digits);
+    text.push(' ');
+    repeat(&text, ' ', start - left_column + if before { 3usize } else { 0usize });
+    let end = stop.min(right_column);
+    repeat(&text, '^', if end > start { end - start } else { 1usize });
+    text.push('\n');
+}
+
+const fn render_excerpt(excerpt: Excerpt, columns: usize) -> String {
+    let largest = if excerpt.last.number != 0 { excerpt.last.number } else { excerpt.first.number };
+    let digits = f"{largest}".byte_length();
+    let budget = if columns > digits + 19 { columns - digits - 3 } else { 16usize };
+    var text = String {};
+    gutter(&text, "", digits);
+    text.push('\n');
+    render_line(&text, excerpt.first, budget, digits);
+    if excerpt.last.number != 0 {
+        if excerpt.last.number - excerpt.first.number > 1 {
+            gutter(&text, "", digits);
+            text.append(" ...\n");
+        }
+        render_line(&text, excerpt.last, budget, digits);
+    }
+    return text;
+}
+
+const test "Source: diagnostic excerpts align at display columns" {
+    let bytes = "\tlet 中文 = true;\r\n".bytes;
+    let sample = excerpt(
+        bytes,
+        {
+            start: 14,
+            end: 18
+        }
+    );
+    check(render_excerpt(sample, 80) == "  |\n1 |     let 中文 = true;\n  |                ^^^^\n");
+
+    let emoji = "a👩‍💻éx";
+    let after = emoji.byte_length() - 1;
+    let marker = excerpt(emoji.bytes, byte_span(after, after + 1));
+    check(render_excerpt(marker, 80) == "  |\n1 | a👩‍💻éx\n  |     ^\n");
+
+    let eof = excerpt(
+        "abc".bytes,
+        {
+            start: 3,
+            end: 3
+        }
+    );
+    check(render_excerpt(eof, 80) == "  |\n1 | abc\n  |    ^\n");
+
+    let invalid: [u8; 5] = [0x2f, 0x2f, 0xc4, 0xe3, 0x1b];
+    let escaped = excerpt(
+        invalid,
+        {
+            start: 2,
+            end: 3
+        }
+    );
+    check(render_excerpt(escaped, 80) == "  |\n1 | //\\xc4\\xe3\\x1b\n  |   ^^^^\n");
+}

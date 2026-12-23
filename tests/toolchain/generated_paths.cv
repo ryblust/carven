@@ -1,0 +1,211 @@
+import tests.support.native using { ProcessFailure, invoke_with, process_status }
+import std::fs using {
+    FileError,
+    canonical,
+    copy_file_if_different,
+    create_directories,
+    filename,
+    files,
+    join,
+    read_text,
+    status,
+    write_text,
+}
+import std::utf using { contains, split_char, starts_with }
+
+struct GeneratedPathError {
+    message: String,
+}
+
+private const fn expect(condition: bool, message: str) throw GeneratedPathError {
+    if !condition => throw GeneratedPathError { message: message };
+}
+
+private fn copy_fixture(source: str, target: str) -> String throw FileError {
+    create_directories(target)?;
+    let destination = canonical(target)?;
+    for path in files({
+        root: source,
+        recursive: false,
+        ...
+    })? {
+        copy_file_if_different(path, join(destination, filename(path)))?;
+    }
+    return destination;
+}
+
+private fn command(
+    compiler: str,
+    arguments: [String],
+    project: str,
+    log: str
+) throw ProcessFailure {
+    invoke_with(
+        compiler,
+        arguments,
+        {
+            directory: project,
+            stdout: log,
+            stderr: f"{log}.error"
+        }
+    )?;
+}
+
+private fn observed_paths(
+    project: str,
+    log: str,
+    expected_count: usize
+) -> Vector<String> throw FileError + GeneratedPathError {
+    let output = read_text(log)?;
+    let lines = split_char(output, '\n');
+    let handwritten = f"handwritten={join(project, "handwritten.cpp")}";
+    var generated: Vector<String> = [];
+    var handwritten_count = 0usize;
+    for line in lines {
+        if starts_with(line, "generated=") {
+            generated.push(line);
+        } else if starts_with(line, "handwritten=") {
+            expect(line == handwritten, f"handwritten C++ lost its original file path in {log}")?;
+            ++handwritten_count;
+        }
+    }
+    expect(
+        generated.length() == expected_count && handwritten_count == expected_count,
+        f"expected {expected_count} generated and handwritten paths in {log}"
+    )?;
+    return generated;
+}
+
+private fn check_original_diagnostic(
+    project: str,
+    executable: str,
+    archive: str,
+    work: str
+) throw FileError + ProcessFailure + GeneratedPathError {
+    let log = join(work, "runtime-diagnostic.log");
+    let code = process_status(
+        executable,
+        [archive, "fail"],
+        {
+            directory: project,
+            stderr: log,
+            ...
+        }
+    )?;
+    let diagnostic = read_text(log)?;
+    let source = join(project, "main.cv");
+    expect(
+        code != 0
+        && contains(diagnostic, f"{source}:4:5: error:")
+        && contains(diagnostic, "assertion failed"),
+        f"original Carven assertion lost its physical source location in {log}"
+    )?;
+}
+
+private fn expect_physical(
+    observed: str,
+    project: str,
+    target: str,
+    label: str
+) throw FileError + GeneratedPathError {
+    expect(
+        contains(observed, f"/generated/{target}")
+        && contains(observed, "/modules/")
+        && !starts_with(observed, "generated=carven-generated/"),
+        f"{label} did not retain its physical generated-file path: {observed}"
+    )?;
+    let path = str::from_utf8_unchecked(
+        observed.bytes.slice("generated=".byte_length(), observed.byte_length())
+    );
+    let file_status = if starts_with(path, "/") {
+        status(path)?
+    } else {
+        status(join(project, path))?
+    };
+    expect(file_status == .File, f"{label} reported an unavailable generated file: {path}")?;
+}
+
+fn verify_generated_paths(
+    root: str,
+    compiler: str,
+    work: str
+) throw FileError + ProcessFailure + GeneratedPathError {
+    let fixture = join(root, "tests/fixtures/build/paths");
+    let ordinary = copy_fixture(fixture, join(work, "ordinary project"))?;
+    let standalone = copy_fixture(fixture, join(work, "standalone project"))?;
+    let mixed = copy_fixture(fixture, join(work, "mixed project"))?;
+
+    command(
+        compiler,
+        ["build", "--release", "ordinary-consumer", "-j", "1"],
+        ordinary,
+        join(work, "ordinary-build.log")
+    )?;
+    let executable = join(ordinary, "build/release/bin/ordinary-consumer");
+    let archive = join(ordinary, "build/release/lib/libpath-primary.a");
+    let ordinary_log = join(work, "ordinary-consumer.log");
+    command(executable, [archive], ordinary, ordinary_log)?;
+    let primary = observed_paths(ordinary, ordinary_log, 1)?;
+    check_original_diagnostic(ordinary, executable, archive, work)?;
+
+    let secondary_log = join(work, "other-consumer.log");
+    command(
+        compiler,
+        ["test", "--release", "secondary-consumer", "-j", "1"],
+        ordinary,
+        secondary_log
+    )?;
+    let secondary = observed_paths(ordinary, secondary_log, 1)?;
+    expect(primary[0] != secondary[0], "distinct targets reported the same generated path")?;
+
+    let standalone_log = join(work, "standalone-test.log");
+    command(
+        compiler,
+        ["test", "--release", "path-primary", "-j", "1"],
+        standalone,
+        standalone_log
+    )?;
+    let inline_only = observed_paths(standalone, standalone_log, 1)?;
+
+    let mixed_log = join(work, "mixed-test.log");
+    command(compiler, ["test", "--release", "-j", "1"], mixed, mixed_log)?;
+    let both = observed_paths(mixed, mixed_log, 2)?;
+
+    let fallback = copy_fixture(fixture, join(work, "custom flags project"))?;
+    write_text(join(fallback, "custom-flags"), "")?;
+    command(
+        compiler,
+        ["build", "--release", "ordinary-consumer", "-j", "1"],
+        fallback,
+        join(work, "custom-build.log")
+    )?;
+    let custom_log = join(work, "custom-consumer.log");
+    command(
+        join(fallback, "build/release/bin/ordinary-consumer"),
+        [join(fallback, "build/release/lib/libpath-primary.a")],
+        fallback,
+        custom_log
+    )?;
+    let custom = observed_paths(fallback, custom_log, 1)?;
+    expect_physical(custom[0], fallback, "path-primary", "custom compile flags")?;
+
+    let version = read_text(join(ordinary, "build/release/state/path-primary/native/cxx-version"))?;
+    if starts_with(version, "Apple clang version ") {
+        expect(
+            starts_with(primary[0], "generated=carven-generated/path-primary/")
+            && starts_with(secondary[0], "generated=carven-generated/path-secondary/"),
+            "generated code must report a logical path with Apple Clang"
+        )?;
+        expect(
+            primary[0] == inline_only[0] && primary[0] == both[0] && primary[0] == both[1],
+            f"ordinary, standalone inline and mixed outputs disagree; see {work}"
+        )?;
+    } else {
+        expect_physical(primary[0], ordinary, "path-primary", "ordinary")?;
+        expect_physical(secondary[0], ordinary, "path-secondary", "other target")?;
+        expect_physical(inline_only[0], standalone, "path-primary", "standalone inline")?;
+        for observed in both {
+            expect_physical(observed, mixed, "path-primary", "mixed")?;
+        }
+    }
+}

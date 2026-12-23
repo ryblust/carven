@@ -1,1 +1,0 @@
-fn identity(x:i32)=>x;

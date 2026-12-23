@@ -1,19 +1,27 @@
-import std::simd.scan using { one_of, byte_range, set_union, find_from, prefix_end }
-import std::toml using { TOMLError, TOMLErrorKind }
+import std::simd.scan using { byte_range, find_from, one_of, prefix_end, set_union }
+import std::toml using { TOMLParseError, TOMLParseErrorKind }
 
 const horizontal = one_of([0x20, 0x09]);
-private const comment_stops = set_union(byte_range(0, 0x1f), one_of([0x7f]));
+private const comment_stops = set_union(
+    set_union(byte_range(0, 0x08), byte_range(0x0a, 0x1f)),
+    one_of([0x7f])
+);
 
-const fn error(kind: TOMLErrorKind, offset: usize) -> TOMLError => {
+const fn error(kind: TOMLParseErrorKind, offset: usize) -> TOMLParseError => {
     kind: kind,
     offset: offset,
 };
 
+private const fn horizontal_space(byte: u8) -> bool => byte == 0x20 || byte == 0x09;
+
 const fn spaces(bytes: [u8], &offset: usize) {
-    offset = prefix_end(bytes, offset, horizontal);
+    if offset == bytes.length() || !horizontal_space(bytes[offset]) => return;
+    let next = offset + 1;
+    if next == bytes.length() || !horizontal_space(bytes[next]) => offset = next;
+    else => offset = prefix_end(bytes, offset, horizontal);
 }
 
-const fn newline(bytes: [u8], &offset: usize) throw TOMLError {
+const fn newline(bytes: [u8], &offset: usize) throw TOMLParseError {
     if bytes[offset] == 0x0d {
         offset += 1;
         if offset == bytes.length() => throw error(.UnexpectedEnd, offset);
@@ -22,17 +30,14 @@ const fn newline(bytes: [u8], &offset: usize) throw TOMLError {
     offset += 1;
 }
 
-const fn comment(bytes: [u8], &offset: usize) throw TOMLError {
-    offset += 1;
-    while {
-        offset = find_from(bytes, offset, comment_stops);
-        if offset == bytes.length() || bytes[offset] == 0x0a || bytes[offset] == 0x0d => return;
-        if bytes[offset] != 0x09 => throw error(.ControlCharacter, offset);
-        offset += 1;
-    }
+const fn comment(bytes: [u8], &offset: usize) throw TOMLParseError {
+    // Tabs are ordinary comment content. Newlines are consumed by trivia.
+    offset = find_from(bytes, offset + 1, comment_stops);
+    if offset != bytes.length() && bytes[offset] != 0x0a && bytes[offset] != 0x0d =>
+        throw error(.ControlCharacter, offset);
 }
 
-const fn trivia(bytes: [u8], &offset: usize) throw TOMLError {
+const fn trivia(bytes: [u8], &offset: usize) throw TOMLParseError {
     while offset < bytes.length() {
         spaces(bytes, &offset);
         if offset == bytes.length() => return;
@@ -44,7 +49,7 @@ const fn trivia(bytes: [u8], &offset: usize) throw TOMLError {
     }
 }
 
-const fn expect(bytes: [u8], &offset: usize, byte: u8) throw TOMLError {
+const fn expect(bytes: [u8], &offset: usize, byte: u8) throw TOMLParseError {
     if offset == bytes.length() => throw error(.UnexpectedEnd, offset);
     if bytes[offset] != byte => throw error(.UnexpectedByte, offset);
     offset += 1;

@@ -1,0 +1,175 @@
+import .call using source_argument;
+import .context using { BodyInput, BodyState, append_value, require_resolved, take_value }
+import .conversion using coerce;
+import .expr using { check_expression, duration_type, source_builtin }
+import .suspend using check_cancel;
+import frontend.parsing.tree using ExprID;
+import semantic.failure.graph using { type_failures, union_failures }
+import semantic.program.model using { ConstructionRequest, ValueID }
+import semantic.program.resolution using standard_nominal;
+import semantic.program.standard using time_module;
+import semantic.type.canonical using { AsyncBuiltin, AsyncCompositionPolicy }
+import semantic.type.formation using form_type;
+import semantic.type.forms using { FailureRef, TypeRef }
+import semantic.type.identity using require_bound;
+import semantic.type.query using {
+    body_type_model,
+    operation_failures,
+    provided_type,
+    prove_same_type,
+    shape,
+}
+import source.text using { CompileError, Span, compile_error }
+
+private struct ColdOperand {
+    value: ValueID,
+    success: TypeRef,
+    failures: FailureRef,
+}
+
+private const fn cold_operand(
+    input: BodyInput,
+    expression: ExprID,
+    &state: BodyState
+) -> ColdOperand throw CompileError + ConstructionRequest {
+    let argument = source_argument(input, expression)?;
+    let span = input.syntax.expressions[expression.index].span;
+    if argument.access == .Write =>
+        throw compile_error(span, "composition requires an owned operation");
+    let value = check_expression(input, argument.expression, &state, .Infer)?;
+    require_resolved(&state, value, span);
+    let operation = state.output.expressions[value.index].value_type;
+    let model = body_type_model(input);
+    var success = source_builtin(input.catalog, .Void);
+    match shape(model, operation) {
+        .Operation(result) => { success = result; },
+        _ => throw compile_error(span, "composition inputs must be cold operations"),
+    }
+    if state.facts[value.index].has_place && argument.access != .Take =>
+        throw compile_error(span, "a stored composition input requires explicit Take");
+    return {
+        value: take_value(&state, value, span)?,
+        success: success,
+        failures: operation_failures(model, operation)?,
+    };
+}
+
+private const fn compose(
+    input: BodyInput,
+    policy: AsyncCompositionPolicy,
+    arguments: [ExprID],
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    if policy != .WhenAll && arguments.is_empty() =>
+        throw compile_error(span, "selection requires at least one operation");
+    let model = body_type_model(input);
+    let forms = input.catalog.type_forms;
+    var values: Vector<ValueID> = [];
+    var successes: Vector<TypeRef> = [];
+    var failures: Vector<FailureRef> = [];
+    for argument in arguments {
+        let operand = cold_operand(input, argument, &state)?;
+        if policy != .WhenAll && !successes.is_empty() {
+            let site = input.syntax.expressions[argument.index].span;
+            match prove_same_type(model, operand.success, successes[0]) {
+                .No => throw compile_error(
+                    site,
+                    "selection operations require one common success type"
+                ),
+                .Pending => state.output.constraints.push({
+                    site: .OperationSuccess(operand.value),
+                    expected: successes[0],
+                    span: site,
+                    inherited: false,
+                }),
+                .Yes => {},
+            }
+        }
+        values.push(operand.value);
+        successes.push(operand.success);
+        failures.push(operand.failures);
+    }
+    let success = if successes.is_empty() {
+        source_builtin(input.catalog, .Void)
+    } else if policy == .WhenAll {
+        require_bound(forms, .Tuple(&&successes))?
+    } else {
+        require_bound(forms, .Tuple([source_builtin(input.catalog, .Usize), successes[0]]))?
+    };
+    let effects = union_failures(forms, failures)?;
+    let type = provided_type(model, .Operation, [.Type(success), .Failures(effects)])?;
+    return append_value(&state, .Compose(policy, &&values), type, span, {});
+}
+
+private const fn timeout(
+    input: BodyInput,
+    arguments: [ExprID],
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    if arguments.length() != 2 =>
+        throw compile_error(span, "timeout requires an operation and a Duration");
+    let operation = cold_operand(input, arguments[0], &state)?;
+    let argument = source_argument(input, arguments[1])?;
+    let duration_span = input.syntax.expressions[arguments[1].index].span;
+    if argument.access != .Read =>
+        throw compile_error(duration_span, "timeout reads its Duration argument");
+    let expected = duration_type(input, duration_span)?;
+    let checked = check_expression(input, argument.expression, &state, .Type(expected))?;
+    let value = coerce(input, &state, checked, .Type(expected), duration_span)?;
+    require_resolved(&state, value, duration_span);
+    let duration = append_value(
+        &state,
+        .Field(value, 0),
+        source_builtin(input.catalog, .I64),
+        duration_span,
+        {}
+    );
+    let failures = input.catalog.type_forms;
+    let expired = standard_nominal(input, [], time_module, "Timeout", span)?;
+    let range = standard_nominal(input, [], time_module, "TimeRangeError", span)?;
+    let effects = union_failures(
+        failures,
+        [operation.failures, type_failures(failures, expired)?, type_failures(failures, range)?]
+    )?;
+    let type = provided_type(
+        body_type_model(input),
+        .Operation,
+        [.Type(operation.success), .Failures(effects)]
+    )?;
+    return append_value(
+        &state,
+        .Timeout({
+            operation: operation.value,
+            duration: duration,
+            timeout_failure: form_type(input, expired, .Layout, .Closed, span, &state)?,
+            range_failure: form_type(input, range, .Layout, .Closed, span, &state)?,
+        }),
+        type,
+        span,
+        {}
+    );
+}
+
+const fn check_async_builtin(
+    input: BodyInput,
+    operation: AsyncBuiltin,
+    arguments: [ExprID],
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    match operation {
+        .WhenAll => return compose(input, .WhenAll, arguments, span, &state)?,
+        .WhenAny => return compose(input, .WhenAny, arguments, span, &state)?,
+        .FirstSuccessful => return compose(input, .FirstSuccessful, arguments, span, &state)?,
+        .Timeout => return timeout(input, arguments, span, &state)?,
+        .Cancel => return check_cancel(input, arguments, span, &state)?,
+        .WaitReady | .Close => throw CompileError {
+            code: .DirectAwaitRequired,
+            span: span,
+            message: "async controls require a direct await",
+            ...
+        },
+    }
+}

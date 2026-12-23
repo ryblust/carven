@@ -1,0 +1,622 @@
+import .plan using { TargetNameRef, TargetSymbol }
+import semantic.program.boundary using { generated_identifier, public_identifier, standard_macro }
+import semantic.program.identity using {
+    function_identity,
+    insert_unique_key,
+    static_payload,
+    type_identity
+}
+import semantic.program.model using { CheckedProgramView, DeclID }
+import semantic.type.canonical using { TypeArgument, TypeID }
+import semantic.type.forms using nominal_instance;
+import semantic.type.graph using { application_arguments, application_definition, closed_arguments }
+import source.order using later_first;
+import std::meta using active_case;
+import std::simd.scan using { byte_range, prefix_end, set_union }
+import std::utf using { contains, ends_with, starts_with }
+
+struct TargetNamePlanView {
+    spellings: [String],
+    record_order: [usize],
+    enum_order: [usize],
+    function_order: [usize],
+    function_rank: [usize],
+    functions: [TargetNameRef],
+    function_declarations: [TargetNameRef],
+    function_namespaces: [TargetNameRef],
+    specialized_records: [bool],
+    records: [TargetNameRef],
+    record_declarations: [TargetNameRef],
+    enums: [TargetNameRef],
+    enum_declarations: [TargetNameRef],
+    cases: [Vector<TargetNameRef>],
+    modules: [TargetNameRef],
+    declaration_namespaces: [TargetNameRef],
+    native_scopes: [TargetNameRef],
+    native_namespaces: [TargetNameRef],
+    symbols: [TargetNameRef],
+    archive_guard: str,
+}
+
+const fn stored_name_spelling(plan: TargetNamePlanView, name: TargetNameRef) -> str =>
+    plan.spellings[name.index].as_str();
+
+private const archive_function_prefix = "carven_detail_function_p";
+
+// Archive declarations and implementations already reject macros on this reserved spelling.
+const fn write_declarator(&text: String, name: str) {
+    let guarded = starts_with(name, archive_function_prefix);
+    if !guarded => text.push('(');
+    text.append(name);
+    if !guarded => text.push(')');
+}
+
+const fn archive_macro_guard(&text: String, name: str) {
+    text.append_format(
+        f"#if defined({name})\n#error macro conflicts with Carven static library ABI: {name}\n#endif\n"
+    );
+}
+
+const fn encode(value: str) -> String => identifier(value, false);
+
+// Internal instances can use the shorter alphabet. Each
+// escape starts with an underscore and consumes a distinct tag, never _p.
+private const fn identifier(value: str, const compact: bool) -> String {
+    const lower = set_union(byte_range(0x61, 0x7a), byte_range(0x30, 0x39));
+    const plain = if compact { set_union(lower, byte_range(0x41, 0x5a)) } else { lower };
+    const hex = "0123456789abcdef";
+    let bytes = value.bytes;
+    var result = String {};
+    var start = 0usize;
+    while start < bytes.length() {
+        let end = prefix_end(bytes, start, plain);
+        // Only ASCII bytes belong to an unchanged identifier run.
+        if end != start => result.append(str::from_utf8_unchecked(bytes.slice(start, end)));
+        if end == bytes.length() => break;
+        let byte = bytes[end];
+        if byte == 0x5f {
+            result.append("_u");
+        } else if compact && byte == 0x3a {
+            result.append("_c");
+        } else if compact && byte == 0x2e {
+            result.append("_d");
+        } else {
+            result.append("_x");
+            result.push(char::from_u32_unchecked(hex.bytes[(byte >> 4) as usize] as u32));
+            result.push(char::from_u32_unchecked(hex.bytes[(byte & 0xf) as usize] as u32));
+        }
+        start = end + 1;
+    }
+    return result;
+}
+
+test "target identifier encoding preserves the symbol spelling" {
+    check(encode("") == "");
+    check(identifier("2:ID.a_b", true) == "2_cID_da_ub");
+    check(identifier("_c_d_p_x41", true) == "_uc_ud_up_ux41");
+    check(
+        encode("0123456789abcdefghijklmnopqrstuvwxyz_Aé") ==
+        "0123456789abcdefghijklmnopqrstuvwxyz_u_x41_xc3_xa9"
+    );
+}
+
+// Display helpers have internal linkage in each translation unit.
+const fn display_name(program: CheckedProgramView, type: TypeID) -> String {
+    var name: String = "cv_display_";
+    if append_type(program, "", type, &name) => return name;
+    return f"cv_display_p{encode(type_identity(program, type))}";
+}
+
+private const fn module_label(module: str) -> String {
+    // The short path uses '_' only between components. Keep paths with
+    // literal underscores or other escapes in a disjoint family.
+    const path = set_union(
+        set_union(byte_range(0x61, 0x7a), byte_range(0x41, 0x5a)),
+        byte_range(0x30, 0x39)
+    );
+    var result = String {};
+    let bytes = module.bytes;
+    var begin = 0usize;
+    while begin < bytes.length() {
+        let end = prefix_end(bytes, begin, path);
+        if end == begin || (end < bytes.length() && bytes[end] != 0x2e) =>
+            return f"carven::modules::cv_path_p{identifier(module, true)}";
+        if begin != 0 => result.push('_');
+        result.append(str::from_utf8_unchecked(bytes.slice(begin, end)));
+        begin = end + 1;
+    }
+    if starts_with(result, "cv_path_") || standard_macro(result) || !generated_identifier(result) =>
+        return f"carven::modules::cv_path_p{identifier(module, true)}";
+    return f"carven::modules::{result}";
+}
+
+// Record layout members share a scope with generated metadata and the type name.
+const fn member_identifier(value: str, owner: str) -> String {
+    let spelling = public_identifier(value);
+    if spelling != owner && !starts_with(spelling, "carven_") => return spelling;
+    var escaped: String = "cv_escaped_member_";
+    for byte in value.bytes {
+        escaped.append_format(f"{byte:02x}");
+    }
+    if escaped == owner => escaped.push('_');
+    return escaped;
+}
+
+private const fn source_name(value: str) -> String {
+    // Class and function names inside generated namespaces can use contextual keywords.
+    if value == "import" || value == "module" => return value;
+    if !starts_with(value, "_")
+        && !starts_with(value, "carven_")
+        && !standard_macro(value)
+        && generated_identifier(value)
+    {
+        return value;
+    }
+    return f"carven_s_p{encode(value)}";
+}
+
+private const fn append_declaration(
+    program: CheckedProgramView,
+    module: str,
+    id: DeclID,
+    &text: String
+) -> bool {
+    let declaration = program.declarations[id.index];
+    match declaration.scope {
+        .Module => {},
+        _ => return false,
+    }
+    let name = identifier(declaration.name, true);
+    if starts_with(name, "_") => return false;
+    text.append(name);
+    if declaration.module == module {
+        text.append("_here");
+    } else {
+        let path = identifier(declaration.module, true);
+        if starts_with(path, "_") => return false;
+        text.append_format(f"_in_{path}");
+    }
+    return true;
+}
+
+// Components escape '_' as _u. Structural delimiters (_of, _and, _end,
+// _in, _here) cannot occur inside them. A constructor has one operand
+// unless explicitly terminated, so nested argument lists stay distinct.
+private const fn append_type(
+    program: CheckedProgramView,
+    module: str,
+    type: TypeID,
+    &text: String
+) -> bool {
+    match program.types[type.index].kind {
+        .Builtin(kind) => text.append(active_case(kind).name),
+        .Vector(element) | .Slice(element) | .Range(element) => {
+            text.append(active_case(program.types[type.index].kind).name);
+            text.append("_of_");
+            return append_type(program, module, element, &text);
+        },
+        .Pointer(element, access) => {
+            text.append_format(f"{active_case(access).name}Ptr_to_");
+            return append_type(program, module, element, &text);
+        },
+        .Array(element, count) => {
+            text.append_format(f"Array{count}_of_");
+            return append_type(program, module, element, &text);
+        },
+        .Tuple(elements) => {
+            text.append("Tuple");
+            for index in 0..elements.length() {
+                text.append(if index == 0 { "_of_" } else { "_and_" });
+                if !append_type(program, module, elements[index], &text) => return false;
+            }
+            text.append("_end");
+        },
+        .Record(_) | .Enum(_) => {
+            let instance = nominal_instance(program.type_forms, type);
+            if instance == nullptr => return false;
+            let id = application_definition(program.type_forms, instance->application);
+            if !append_declaration(program, module, id, &text) => return false;
+            if !application_arguments(program.type_forms, instance->application).is_empty() {
+                let arguments = closed_arguments(program.type_forms, instance->application);
+                if !append_arguments(program, module, arguments, "_of_", &text) => return false;
+                text.append("_end");
+            }
+        },
+        _ => return false,
+    }
+    return true;
+}
+
+private const fn append_arguments(
+    program: CheckedProgramView,
+    module: str,
+    arguments: [TypeArgument],
+    first: str,
+    &text: String
+) -> bool {
+    for index in 0..arguments.length() {
+        text.append(if index == 0 { first } else { "_and_" });
+        match arguments[index] {
+            .Type(type) => {
+                if !append_type(program, module, type, &text) => return false;
+            },
+            .Failures(failures) => {
+                var keys: Vector<String> = [];
+                for failure in failures {
+                    var key = String {};
+                    if !append_type(program, module, failure, &key) => return false;
+                    insert_unique_key(&keys, &&key);
+                }
+                text.append(if keys.is_empty() { "NoFailures" } else { "Failures" });
+                for key in keys {
+                    text.append_format(f"_of_{key}");
+                }
+                if !keys.is_empty() => text.append("_end");
+            },
+        }
+    }
+    return true;
+}
+
+// The closure record and its call operator share one synthetic site.
+// The surrounding C++ namespace already supplies the defining module.
+private const fn closure_site(program: CheckedProgramView, type: TypeID, name: str) -> str {
+    match program.types[type.index].kind {
+        .Record(index) if program.records[index].origin != .Declared => {
+            if starts_with(name, "$closure_") =>
+                return str::from_utf8_unchecked(name.bytes.slice(1, name.byte_length()));
+        },
+        _ => {},
+    }
+    return "";
+}
+
+private const fn instance_stem(name: str) -> bool =>
+    generated_identifier(f"carven_{name}")
+    && !ends_with(name, "_")
+    && !contains(name, "_of")
+    && !contains(name, "_with")
+    && !contains(name, "_value");
+
+private const fn ordinary_name(program: CheckedProgramView, index: usize) -> String {
+    let constants = program.instance_arguments[index];
+    let function = program.functions[index];
+    let definition = program.callables[function.callable.index].definition;
+    let declaration = program.declarations[definition.index];
+    match function.application {
+        .Module(arguments) => {
+            match declaration.scope {
+                .Module => {},
+                _ => return "",
+            }
+            if arguments.is_empty() && constants.is_empty() => return source_name(declaration.name);
+            if !instance_stem(declaration.name) => return "";
+            var name = f"carven_fn_{declaration.name}";
+            if !append_arguments(program, declaration.module, arguments, "_of_", &name) =>
+                return "";
+            for root in constants {
+                let id = program.constants.roots()[root.index];
+                let value = program.constants.values()[id.index];
+                name.append("_value_");
+                // A module function has one signature for this concrete application.
+                match value.kind {
+                    .Callable(.Function(.Source(target))) => {
+                        let id = program.callables[target.index].definition;
+                        if !append_declaration(program, declaration.module, id, &name) => return "";
+                        continue;
+                    },
+                    _ => {},
+                }
+                let type = value.value_type;
+                if !append_type(program, declaration.module, type, &name) => return "";
+                name.append_format(f"_p{identifier(static_payload(program, id), true)}");
+            }
+            return name;
+        },
+        .Type(type, arguments) if constants.is_empty() => {
+            let instance = nominal_instance(program.type_forms, type);
+            if instance == nullptr => return "";
+            let id = application_definition(program.type_forms, instance->application);
+            let owner = program.declarations[id.index];
+            if owner.module != declaration.module => return "";
+            var receiver = false;
+            match declaration.scope {
+                .Receiver(parent) if parent.index == id.index => { receiver = true; },
+                .Associated(parent) if parent.index == id.index => {},
+                _ => return "",
+            }
+            let site = closure_site(program, type, owner.name);
+            var name = String {};
+            if !site.is_empty() && receiver && owner.name == declaration.name {
+                name = f"carven_call_{site}";
+            } else {
+                if !generated_identifier(owner.name) || contains(owner.name, "_") => return "";
+                if arguments.is_empty()
+                    && application_arguments(program.type_forms, instance->application).is_empty()
+                {
+                    let member = source_name(declaration.name);
+                    let role = if receiver { "method" } else { "static" };
+                    return f"carven_{role}_{owner.name}_{member}";
+                }
+                if !instance_stem(declaration.name) => return "";
+                let role = if receiver { "member" } else { "associated" };
+                name = f"carven_{role}_{owner.name}_{declaration.name}";
+            }
+            let parameters = closed_arguments(program.type_forms, instance->application);
+            if !append_arguments(program, owner.module, parameters, "_of_", &name) => return "";
+            if append_arguments(program, owner.module, arguments, "_with_", &name) => return name;
+        },
+        _ => {},
+    }
+    return "";
+}
+
+private const fn nominal_type_index(program: CheckedProgramView) -> Vector<TypeID> {
+    let count = program.records.length() + program.enums.length();
+    let absent = program.types.length();
+    var nominal = Vector<TypeID>::with_capacity(count);
+    for _ in 0..count {
+        nominal.push({ index: absent });
+    }
+    for index in 0..program.types.length() {
+        let row = match program.types[index].kind {
+            .Record(record) => record,
+            .Enum(enumeration) => program.records.length() + enumeration,
+            _ => count,
+        };
+        if row != count && nominal[row].index == absent => nominal[row] = { index: index };
+    }
+    return nominal;
+}
+
+class TargetNamePlan {
+    spellings: Vector<String>,
+    record_order: Vector<usize>,
+    enum_order: Vector<usize>,
+    function_order: Vector<usize>,
+    function_rank: Vector<usize>,
+    functions: Vector<TargetNameRef>,
+    function_declarations: Vector<TargetNameRef>,
+    function_namespaces: Vector<TargetNameRef>,
+    specialized_records: Vector<bool>,
+    records: Vector<TargetNameRef>,
+    record_declarations: Vector<TargetNameRef>,
+    enums: Vector<TargetNameRef>,
+    enum_declarations: Vector<TargetNameRef>,
+    cases: Vector<Vector<TargetNameRef>>,
+    modules: Vector<TargetNameRef>,
+    declaration_namespaces: Vector<TargetNameRef>,
+    native_scopes: Vector<TargetNameRef>,
+    native_namespaces: Vector<TargetNameRef>,
+    symbols: Vector<TargetNameRef>,
+    archive_guard: String,
+
+    private const fn add(&self, name: str) -> TargetNameRef {
+        let id = TargetNameRef { index: self.spellings.length() };
+        self.spellings.push(name);
+        return id;
+    }
+
+    private const fn order(self, references: [TargetNameRef]) -> Vector<usize> {
+        var names: Vector<String> = [];
+        for reference in references {
+            names.push(self.spellings[reference.index]);
+        }
+        return later_first(names);
+    }
+
+    private const fn nominal_name(
+        program: CheckedProgramView,
+        id: TypeID,
+        declaration: DeclID
+    ) -> (String, bool) {
+        let owner = program.declarations[declaration.index];
+        let site = closure_site(program, id, owner.name);
+        let name = if site.is_empty() { source_name(owner.name) } else { f"carven_{site}" };
+        let instance = nominal_instance(program.type_forms, id);
+        if instance != nullptr
+            && !application_arguments(program.type_forms, instance->application).is_empty()
+        {
+            if !site.is_empty() || instance_stem(name) {
+                var local = if site.is_empty() { f"carven_type_{name}" } else { name };
+                let parameters = closed_arguments(program.type_forms, instance->application);
+                if append_arguments(program, owner.module, parameters, "_of_", &local) =>
+                    return (&&local, true);
+            }
+            return (
+                f"carven_a_p{identifier(name, true)}_p{identifier(type_identity(program, id), true)}",
+                true
+            );
+        }
+        return (&&name, false);
+    }
+
+    const fn select_function(&self, index: usize, name: str) -> void {
+        self.functions[index] = self.add(name);
+    }
+
+    const fn build(program: CheckedProgramView) -> TargetNamePlan =>
+        TargetNamePlan::build_native_owners(program, []);
+
+    const fn requirements() -> TargetNamePlan => { ... };
+
+    // The same assembly retains previously assigned symbol identities while
+    // new declarations, concrete nominals, and executable instances append.
+    const fn extend_requirements(&self, program: CheckedProgramView) {
+        self.extend_names(program, [], true);
+    }
+
+    const fn build_native_owners(
+        program: CheckedProgramView,
+        owned_scopes: [bool]
+    ) -> TargetNamePlan {
+        var plan = TargetNamePlan { ... };
+        plan.extend_names(program, owned_scopes, false);
+        plan.record_order = plan.order(plan.records);
+        plan.enum_order = plan.order(plan.enums);
+        plan.function_order = plan.order(plan.functions);
+        plan.function_rank = Vector<usize>::from_slice(plan.function_order);
+        for i in 0..plan.function_order.length() {
+            plan.function_rank[plan.function_order[i]] = i;
+        }
+        return plan;
+    }
+
+    private const fn extend_names(
+        &self,
+        program: CheckedProgramView,
+        owned_scopes: [bool],
+        requirements_only: bool
+    ) {
+        assert(
+            self.modules.length() <= program.sources.length()
+            && self.declaration_namespaces.length() <= program.declarations.length()
+            && self.records.length() <= program.records.length()
+            && self.enums.length() <= program.enums.length()
+            && self.functions.length() <= program.functions.length(),
+            "target identities retain their assembly prefix"
+        );
+        var guarded_scopes: Vector<bool> = [];
+        for index in self.modules.length()..program.sources.length() {
+            if !owned_scopes.is_empty() => guarded_scopes.push(false);
+            let scope = module_label(program.sources[index].module);
+            self.modules.push(self.add(scope));
+            self.native_scopes.push(self.add(f"::{scope}::carven_native_lookup"));
+            self.native_namespaces.push(self.add(f"{scope}::carven_native_lookup"));
+        }
+        for index in self.declaration_namespaces.length()..program.declarations.length() {
+            let declaration = program.declarations[index];
+            let scope = match declaration.origin {
+                .Source(origin) => self.modules[origin.source],
+                .Provided => self.add(module_label(declaration.module)),
+            };
+            self.declaration_namespaces.push(scope);
+        }
+        let nominal_types = if self.records.length() == program.records.length()
+            && self.enums.length() == program.enums.length()
+        {
+            Vector<TypeID> {}
+        } else { nominal_type_index(program) };
+        for index in self.records.length()..program.records.length() {
+            let declaration = program.records[index].declaration;
+            let selected = nominal_types[index];
+            assert(selected.index < program.types.length(), "a record has its canonical type");
+            let (local, specialized) = TargetNamePlan::nominal_name(program, selected, declaration);
+            self.specialized_records.push(specialized);
+            let scope = self.declaration_namespaces[declaration.index];
+            let qualified = f"::{stored_name_spelling(self.view(), scope)}::{local}";
+            self.record_declarations.push(self.add(local));
+            self.records.push(self.add(qualified));
+        }
+        for index in self.enums.length()..program.enums.length() {
+            let declaration = program.enums[index].declaration;
+            let selected = nominal_types[program.records.length() + index];
+            assert(selected.index < program.types.length(), "an enum has its canonical type");
+            let (local, _) = TargetNamePlan::nominal_name(program, selected, declaration);
+            let scope = self.declaration_namespaces[declaration.index];
+            let qualified = f"::{stored_name_spelling(self.view(), scope)}::{local}";
+            self.enum_declarations.push(self.add(local));
+            self.enums.push(self.add(qualified));
+            if !requirements_only {
+                var cases: Vector<TargetNameRef> = [];
+                for item in program.enums[index].cases {
+                    cases.push(self.add(source_name(item.name)));
+                }
+                self.cases.push(&&cases);
+            }
+        }
+        for index in self.functions.length()..program.functions.length() {
+            let function = program.functions[index];
+            let definition = program.callables[function.callable.index].definition;
+            let declaration = program.declarations[definition.index];
+            let (scope, local) = match declaration.origin {
+                .Source(origin) if !owned_scopes.is_empty() && owned_scopes[origin.source] => {
+                    let key = function_identity(program, { index });
+                    let local = f"{archive_function_prefix}{encode(key)}";
+                    archive_macro_guard(&self.archive_guard, local);
+                    let scope = f"carven_detail_implementation_p{encode(declaration.module)}";
+                    if !guarded_scopes[origin.source] {
+                        guarded_scopes[origin.source] = true;
+                        archive_macro_guard(&self.archive_guard, scope);
+                    }
+                    (self.add(scope), &&local)
+                },
+                _ => {
+                    var name = ordinary_name(program, index);
+                    if name.is_empty() {
+                        let key = function_identity(program, { index });
+                        let stem = identifier(declaration.name, true);
+                        name = f"carven_f_p{stem}_p{identifier(key, true)}";
+                    }
+                    (self.declaration_namespaces[definition.index], &&name)
+                },
+            };
+            self.function_declarations.push(self.add(local));
+            self.function_namespaces.push(scope);
+            let qualified = f"::{stored_name_spelling(self.view(), scope)}::{local}";
+            self.functions.push(self.add(qualified));
+        }
+
+        if requirements_only => return;
+        for name in [
+            "::carven::generated::cv_show",
+            "::carven::runtime::detail::print_character",
+            "::carven::runtime::trap",
+            "::carven::runtime::standard_output()",
+            "::carven::runtime::standard_error()",
+            "::carven::runtime::integer_negate",
+            "::carven::runtime::integer_add",
+            "::carven::runtime::integer_subtract",
+            "::carven::runtime::integer_multiply",
+            "::carven::runtime::integer_divide",
+            "::carven::runtime::integer_remainder",
+            "::carven::runtime::integer_left_shift",
+            "::carven::runtime::integer_right_shift",
+        ] {
+            self.symbols.push(self.add(name));
+        }
+    }
+
+    const fn view(self) -> TargetNamePlanView => {
+        spellings: self.spellings,
+        record_order: self.record_order,
+        enum_order: self.enum_order,
+        function_order: self.function_order,
+        function_rank: self.function_rank,
+        functions: self.functions,
+        function_declarations: self.function_declarations,
+        function_namespaces: self.function_namespaces,
+        specialized_records: self.specialized_records,
+        records: self.records,
+        record_declarations: self.record_declarations,
+        enums: self.enums,
+        enum_declarations: self.enum_declarations,
+        cases: self.cases,
+        modules: self.modules,
+        declaration_namespaces: self.declaration_namespaces,
+        native_scopes: self.native_scopes,
+        native_namespaces: self.native_namespaces,
+        symbols: self.symbols,
+        archive_guard: self.archive_guard,
+    };
+}
+
+const fn runtime_symbol_name(plan: TargetNamePlanView, name: TargetSymbol) -> TargetNameRef {
+    let index: usize = match name {
+        .Show => 0,
+        .PutCharacter => 1,
+        .Trap => 2,
+        .StandardOutput => 3,
+        .StandardError => 4,
+        .IntegerNegate => 5,
+        .IntegerAdd => 6,
+        .IntegerSubtract => 7,
+        .IntegerMultiply => 8,
+        .IntegerDivide => 9,
+        .IntegerRemainder => 10,
+        .IntegerLeftShift => 11,
+        .IntegerRightShift => 12,
+    };
+    return plan.symbols[index];
+}
+

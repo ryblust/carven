@@ -1,0 +1,259 @@
+import std::async using {
+    cancel,
+    cancel_point,
+    cancel_requested,
+    close,
+    first_successful,
+    wait_ready,
+    when_all as join,
+    when_any,
+    yield_once,
+}
+
+private struct Left {
+    code: i32
+}
+
+private struct Right {
+    code: i32
+}
+
+private const async fn number(value: i32, deferred: bool) -> i32 {
+    if deferred => await yield_once();
+    return value;
+}
+
+private const async fn idle() => await yield_once();
+
+private const async fn flag() -> bool => true;
+
+private const async fn number_record(value: i32) -> Left => { code: value };
+
+private struct Pair {
+    first: i32,
+    second: i32,
+}
+
+private const async fn ordered_leaf(first: i32, second: i32) -> Pair => {
+    first: first,
+    second: second
+};
+
+private const async fn reversed_leaf(first: i32, second: i32) -> Pair => {
+    second: second,
+    first: first
+};
+
+private const async fn saved_record(value: i32) -> Left {
+    await yield_once();
+    return { code: value };
+}
+
+private const async fn mark(&value: i32, digit: i32) {
+    value = value * 10 + digit;
+}
+
+private const async fn late_marker(&trace: i32) {
+    await yield_once();
+    await yield_once();
+    trace = 9;
+}
+
+private const async fn immediate_delivery() -> bool {
+    var trace = 0;
+    async let marker = late_marker(&trace);
+    let (value,) = await join(number(1, false));
+    let observed = trace;
+    await marker;
+    return value == 1 && observed == 0 && trace == 9;
+}
+
+private const fn argument(&order: i32, digit: i32) -> i32 {
+    order = order * 10 + digit;
+    return digit;
+}
+
+private const fn failed_argument() -> i32 throw Left {
+    throw Left { code: 17 };
+}
+
+private const async fn products() -> bool {
+    var input = 12;
+    let pending = saved_record(input);
+    input = 17;
+    await yield_once();
+    let saved = await pending;
+    if saved.code != 12 || input != 17 => return false;
+    let empty = await join();
+    let singleton = await join(number(7, false));
+    let nested = await join(join(number(9, true), number(10, false)), idle());
+    let triple = await join(number(11, true), idle(), flag());
+    let (record, following) = await join(number_record(13), number(14, true));
+    let direct_pair = await ordered_leaf(15, 16);
+    let direct_reverse = await reversed_leaf(17, 18);
+    let pending_pair = reversed_leaf(19, 20);
+    let held_pair = await pending_pair;
+    var order = 0;
+    let direct = await join(number(argument(&order, 1), true), number(argument(&order, 2), false));
+    if direct != (1, 2) || order != 12 => return false;
+    order = 0;
+    let first = number(argument(&order, 1), true);
+    let stored = join(&&first, number(argument(&order, 2), false));
+    let ordered = await stored;
+    var trace = 0;
+    await join(mark(&trace, 1), mark(&trace, 2), mark(&trace, 3));
+    return empty == ()
+        && singleton == (7,)
+        && nested == ((9, 10), ())
+        && triple == (11, (), true)
+        && direct_pair.first == 15
+        && direct_pair.second == 16
+        && direct_reverse.first == 17
+        && direct_reverse.second == 18
+        && held_pair.first == 19
+        && held_pair.second == 20
+        && record.code == 13
+        && following == 14
+        && ordered == (1, 2)
+        && order == 12
+        && trace == 123;
+}
+
+private const async fn cold_cleanup() -> bool {
+    var trace = 0;
+    if true {
+        let discarded = join(mark(&trace, 9));
+    }
+    let failed = try {
+        await join(mark(&trace, 8), number(failed_argument()?, true));
+        0
+    } catch {
+        Left(error) => error.code,
+    };
+    let moved = &&trace;
+    var order = 0;
+    let interrupted = try {
+        await join(
+            number(argument(&order, 1), true),
+            number(failed_argument()?, false),
+            number(argument(&order, 3), false)
+        );
+        0
+    } catch {
+        Left(error) => error.code,
+    };
+    return failed == 17 && moved == 0 && interrupted == 17 && order == 1;
+}
+
+private const async fn name(fail: bool) -> String throw Left {
+    await yield_once();
+    if fail => throw Left { code: 41 };
+    return String::from_str("owning result");
+}
+
+private const async fn names(fail: bool) -> bool {
+    try {
+        let (first, second) = await join(name(false), name(fail))?;
+        return !fail && first == "owning result" && second == first;
+    } catch {
+        Left(error) => { return fail && error.code == 41; },
+    }
+}
+
+private const async fn left() -> i32 throw Left {
+    throw Left { code: 19 };
+}
+
+private const async fn right() -> i32 throw Right {
+    await yield_once();
+    throw Right { code: 23 };
+}
+
+private const async fn accepting() -> i32 {
+    await cancel_point();
+    return 0;
+}
+
+private const async fn record_at_cancel_point() -> Left {
+    await cancel_point();
+    return { code: 5 };
+}
+
+private const async fn await_record() -> Left => await record_at_cancel_point();
+
+private const async fn cancelled() -> i32 {
+    async let child = accepting();
+    cancel(child);
+    return await child;
+}
+
+private const async fn draining(&trace: i32) -> i32 {
+    while !cancel_requested() {
+        await yield_once();
+    }
+    trace = 31;
+    await cancel_point();
+    return 0;
+}
+
+private const async fn cancellable_batch() -> i32 {
+    let (first, second) = await join(accepting(), number(2, true));
+    return first + second;
+}
+
+private const async fn races() -> bool {
+    let winner = await when_any(number(1, true), number(2, false));
+    let success = try {
+        await first_successful(left(), number(42, true), right())?
+    } catch {
+        Left(_) | Right(_) => (0usize, 0),
+    };
+    let failed = try {
+        await first_successful(left(), right(), cancelled())?;
+        0
+    } catch {
+        Left(error) => error.code,
+        Right(error) => error.code,
+    };
+    var trace = 0;
+    let drained = try {
+        await join(cancelled(), right(), draining(&trace))?;
+        0
+    } catch {
+        Right(error) => error.code,
+    };
+    async let record = await_record();
+    cancel(record);
+    let (_, record_cancelled) = await wait_ready(record);
+    await close(record);
+    async let batch = cancellable_batch();
+    cancel(batch);
+    let (_, batch_cancelled) = await wait_ready(batch);
+    await close(batch);
+    async let group = first_successful(cancelled(), cancelled());
+    let (_, was_cancelled) = await wait_ready(group);
+    await close(group);
+    return winner == (1usize, 2)
+        && success == (1usize, 42)
+        && failed == 19
+        && drained == 23
+        && trace == 31
+        && record_cancelled
+        && batch_cancelled
+        && was_cancelled;
+}
+
+private const async fn exercise() -> bool =>
+    await products()
+    && await names(false)
+    && await names(true)
+    && await immediate_delivery()
+    && await cold_cleanup()
+    && await races();
+
+private const observed = await exercise();
+
+private async fn main() {
+    assert(observed && await exercise());
+    println("async composition verified");
+}

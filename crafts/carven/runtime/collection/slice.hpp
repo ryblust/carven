@@ -5,6 +5,8 @@
 #include <array>
 #include <cstddef>
 #include <span>
+#include <type_traits>
+#include <utility>
 
 namespace carven::runtime {
 
@@ -14,18 +16,37 @@ class Slice final {
 public:
     constexpr Slice() noexcept = default;
 
-    constexpr explicit Slice(std::span<const Element> input) noexcept
-        : storage(input) {}
+    // Accept exact element pointers only. A derived array has a different stride.
+    template<typename Value>
+        requires std::is_same_v<const Value, const Element>
+    constexpr Slice(const Value* first, std::size_t size) noexcept
+        : storage(first),
+          length(size) {}
 
-    constexpr auto data() const noexcept -> const Element* { return storage.data(); }
+    // Exclude this view before testing a range conversion: copying a view does
+    // not iterate its elements and remains valid while Element is incomplete.
+    template<typename Range>
+        requires (
+            !std::is_same_v<std::remove_cvref_t<Range>, Slice>
+            && std::is_convertible_v<Range&&, std::span<const Element>>
+        )
+    constexpr explicit Slice(Range&& input) noexcept {
+        const std::span<const Element> view(std::forward<Range>(input));
+        storage = view.data();
+        length = view.size();
+    }
 
-    constexpr auto size() const noexcept -> std::size_t { return storage.size(); }
+    constexpr auto data() const noexcept -> const Element* { return storage; }
 
-    constexpr auto empty() const noexcept -> bool { return storage.empty(); }
+    constexpr auto size() const noexcept -> std::size_t { return length; }
 
-    constexpr auto begin() const noexcept { return storage.begin(); }
+    constexpr auto empty() const noexcept -> bool { return length == 0; }
 
-    constexpr auto end() const noexcept { return storage.end(); }
+    constexpr auto begin() const noexcept -> const Element* { return storage; }
+
+    constexpr auto end() const noexcept -> const Element* {
+        return empty() ? storage : storage + length;
+    }
 
     // A native subscript reports this position; generated code calls
     // checked_slice_index with the position of the Carven subscript.
@@ -39,14 +60,16 @@ public:
         if (start > end || end > size()) {
             trap("slice range is out of bounds", site);
         }
-        return Slice(storage.subspan(start, end - start));
+        return Slice(start == 0 ? storage : storage + start, end - start);
     }
 
 private:
-    std::span<const Element> storage;
+    // A view needs no element layout. Instantiate span only for native range conversion.
+    const Element* storage = nullptr;
+    std::size_t length = 0;
 };
 
-template<typename Element, Integer Index>
+template<typename Element, SequenceIndex Index>
 constexpr auto checked_slice_index(Slice<Element> slice, Index index, SourceSite site) noexcept
     -> const Element& {
     return slice.data()[checked_index_offset(index, slice.size(), site)];
@@ -62,7 +85,7 @@ constexpr auto slice(const std::array<Element, Size>& input) noexcept -> Slice<E
     if constexpr (Size == 0) {
         return {};
     } else {
-        return Slice<Element>(std::span<const Element>(input));
+        return Slice<Element>(input.data(), Size);
     }
 }
 

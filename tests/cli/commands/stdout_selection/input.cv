@@ -1,3 +1,0 @@
-import demo::helper using value;
-
-println(value());

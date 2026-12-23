@@ -1,0 +1,93 @@
+enum OutputStream {
+    Standard,
+    Error,
+}
+
+struct PrintMode {
+    stream: OutputStream,
+    newline: bool,
+}
+
+struct OutputChunk {
+    stream: OutputStream,
+    bytes: String,
+}
+
+// One ordered capture preserves writes when a driver redirects both streams.
+class CapturedOutput {
+    entries: Vector<OutputChunk>,
+    live: bool,
+
+    const fn new() -> CapturedOutput => { ... };
+
+    const fn terminal() -> CapturedOutput => {
+        live: true,
+        ...
+    };
+
+    const fn is_live(self) -> bool => self.live;
+
+    const fn publish(&self) {
+        var terminal = CapturedOutput::terminal();
+        terminal.append(self);
+        self.entries.clear();
+    }
+
+    const fn write(&self, stream: OutputStream, bytes: str) {
+        if bytes.is_empty() => return;
+        if self.live {
+            match stream {
+                .Standard => print(bytes),
+                .Error => eprint(bytes),
+            }
+            return;
+        }
+        if !self.entries.is_empty() {
+            if self.entries.last().stream == stream {
+                self.entries.last().bytes.append(bytes);
+                return;
+            }
+        }
+        self.entries.push({
+            stream: stream,
+            bytes: bytes
+        });
+    }
+
+    const fn append(&self, other: CapturedOutput) {
+        for chunk in other.entries {
+            self.write(chunk.stream, chunk.bytes);
+        }
+    }
+
+    const fn chunks(self) -> [OutputChunk] => self.entries;
+
+    const fn text(self, stream: OutputStream) -> String {
+        var result = String {};
+        for chunk in self.entries {
+            if chunk.stream == stream => result.append(chunk.bytes);
+        }
+        return result;
+    }
+
+    const fn is_empty(self) -> bool => self.entries.is_empty();
+}
+
+test "Output: captured output preserves stream order across concatenation" {
+    var first = CapturedOutput::new();
+    first.write(.Standard, "a\0");
+    first.write(.Error, "b");
+    first.write(.Error, "c");
+    var second = CapturedOutput::new();
+    second.write(.Standard, "d");
+    second.write(.Error, "");
+    first.append(second);
+    var replayed = String {};
+    for chunk in first.chunks() {
+        replayed.append(chunk.bytes);
+    }
+    check(replayed == "a\0bcd");
+    check(first.text(.Standard) == "a\0d");
+    check(first.text(.Error) == "bc");
+    check(CapturedOutput::new().is_empty());
+}

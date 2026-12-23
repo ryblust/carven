@@ -1,0 +1,3 @@
+fn move_player(x: i32, input: i32) -> i32 => x + 2 * input;
+
+fn collide(x: i32, wall: i32) -> i32 => if x >= wall { wall - 1 } else { x };

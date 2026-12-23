@@ -1,0 +1,534 @@
+import source.display using { source_column, tab_advance }
+
+// An owned document arena. IDs are local to this product; factories accept only
+// earlier nodes, so layout traversal has no source syntax or mutable owner work.
+struct NodeID {
+    index: usize
+}
+
+struct Rendered {
+    text: String,
+    markers: Vector<usize>,
+}
+
+private enum Width {
+    Broken,
+    Flat(usize),
+    Tabs(usize, usize),
+}
+
+private enum Attachment {
+    Prefix,
+    CompleteBody(NodeID),
+}
+
+private enum Kind {
+    Text(String),
+    Verbatim(String),
+    Concat(Vector<NodeID>),
+    Line(bool),
+    HardLine,
+    Indent(NodeID),
+    Hang(NodeID),
+    Group(NodeID),
+    Follow(NodeID, NodeID, NodeID, Attachment),
+    Marker(usize),
+}
+
+private struct Node {
+    kind: Kind,
+    width: Width
+}
+
+private struct Frame {
+    id: NodeID,
+    indentation: usize,
+    flat: bool
+}
+
+private const fn sum(left: usize, right: usize) -> usize =>
+    if right > ~0usize - left { ~0usize } else { left + right };
+
+// A tabbed line stores the width before its first tab and after that tab stop.
+// Every subsequent tab is then measured from a known column modulo four.
+private const broken = ~0usize;
+
+private const fn flat_size(width: Width, column: usize) -> usize =>
+    match width {
+        .Broken => broken,
+        .Flat(size) => size,
+        .Tabs(prefix, tail) => sum(sum(prefix, tab_advance(sum(column, prefix))), tail),
+    };
+
+private const fn combined(left: Width, right: Width) -> Width =>
+    match (left, right) {
+        (.Broken, _) | (_, .Broken) => .Broken,
+        (.Flat(a), .Flat(b)) => .Flat(sum(a, b)),
+        (.Flat(a), .Tabs(prefix, tail)) => .Tabs(sum(a, prefix), tail),
+        (.Tabs(prefix, tail), _) => .Tabs(prefix, sum(tail, flat_size(right, tail))),
+    };
+
+private const fn width(text: str) -> Width {
+    let bytes = text.bytes;
+    var first_tab = bytes.length();
+    var plain = true;
+    for i in 0..bytes.length() {
+        let byte = bytes[i];
+        if byte == 0x0a || byte == 0x0d => return .Broken;
+        if byte == 0x09 && first_tab == bytes.length() => first_tab = i;
+        if byte < 0x20 || byte >= 0x7f => plain = false;
+    }
+    if first_tab < bytes.length() => return .Tabs(
+        source_column(bytes.slice(0, first_tab), 0),
+        source_column(bytes.slice(first_tab + 1, bytes.length()), 0)
+    );
+    return .Flat(if plain { bytes.length() } else { source_column(bytes, 0) });
+}
+
+private const fn emit(
+    &output: String,
+    &column: usize,
+    &pending: bool,
+    indentation: usize,
+    text: str,
+    measured: Width
+) {
+    if text.is_empty() => return;
+    if pending && text.bytes[0] != 0x0a && text.bytes[0] != 0x0d {
+        for _ in 0..indentation {
+            output.push(' ');
+        }
+        column = indentation;
+    }
+    output.append(text);
+    let size = flat_size(measured, column);
+    if size != broken {
+        column = sum(column, size);
+        pending = false;
+        return;
+    }
+    var last = 0usize;
+    for index in 0..text.byte_length() {
+        if text.bytes[index] == 0x0a || text.bytes[index] == 0x0d {
+            last = index + 1;
+        }
+    }
+    column = source_column(
+        text.bytes.slice(last, text.byte_length()),
+        if last == 0 { column } else { 0usize }
+    );
+    pending = last != 0 && last == text.byte_length();
+}
+
+class Document {
+    nodes: Vector<Node>,
+    marker_count: usize,
+
+    const fn new() -> Document => { ... };
+
+    const fn marker(&self, index: usize) -> NodeID {
+        if self.marker_count <= index => self.marker_count = index + 1;
+        return self.append({
+            kind: .Marker(index),
+            width: .Flat(0),
+        });
+    }
+
+    private const fn append(&self, &&node: Node) -> NodeID {
+        let index = self.nodes.length();
+        self.nodes.push(&&node);
+        return NodeID { index };
+    }
+
+    private const fn measure(self, child: NodeID) -> Width {
+        assert(child.index < self.nodes.length(), "a document factory consumes an earlier node");
+        return self.nodes[child.index].width;
+    }
+
+    const fn text(&self, text: str) -> NodeID {
+        let measured = width(text);
+        match measured {
+            .Flat(_) | .Tabs(_, _) => {},
+            .Broken => assert(false, "document text has no line endings; use verbatim"),
+        }
+        return self.append({
+            kind: .Text(text),
+            width: measured
+        });
+    }
+
+    const fn verbatim(&self, text: str) -> NodeID =>
+        self.append({
+            kind: .Verbatim(text),
+            width: width(text)
+        });
+
+    const fn concat(&self, &&children: Vector<NodeID>) -> NodeID {
+        var measured = Width::Flat(0);
+        for child in children {
+            measured = combined(measured, self.measure(child));
+        }
+        return self.append({
+            kind: .Concat(&&children),
+            width: measured
+        });
+    }
+
+    const fn line(&self, space: bool) -> NodeID =>
+        self.append({
+            kind: .Line(space),
+            width: .Flat(if space { 1usize } else { 0usize })
+        });
+
+    const fn hardline(&self) -> NodeID =>
+        self.append({
+            kind: .HardLine,
+            width: .Broken
+        });
+
+    const fn indent(&self, child: NodeID) -> NodeID {
+        let measured = self.measure(child);
+        return self.append({
+            kind: .Indent(child),
+            width: measured
+        });
+    }
+
+    // A logical operand on its own line keeps its indentation. After an inline
+    // prefix such as return, only its continuation lines need an extra level.
+    const fn hang(&self, child: NodeID) -> NodeID =>
+        self.append({
+            kind: .Hang(child),
+            width: self.measure(child)
+        });
+
+    const fn group(&self, child: NodeID) -> NodeID {
+        let measured = self.measure(child);
+        return self.append({
+            kind: .Group(child),
+            width: measured
+        });
+    }
+
+    // A header can keep a continuation on its line when the first segment
+    // fits. A broken header or an overflowing segment uses the hanging form.
+    const fn follow(&self, head: NodeID, attached: NodeID, hanging: NodeID) -> NodeID =>
+        self.append({
+            kind: .Follow(head, attached, hanging, .Prefix),
+            width: combined(self.measure(head), self.measure(attached))
+        });
+
+    // An intact body on a fresh line takes precedence over splitting its
+    // contents. If it needs several lines anyway, its prefix may attach.
+    const fn follow_body(&self, head: NodeID, body: NodeID) -> NodeID {
+        let attached = self.concat([self.text(" "), body]);
+        let hanging = self.indent(self.concat([self.line(true), body]));
+        return self.append({
+            kind: .Follow(head, attached, hanging, .CompleteBody(body)),
+            width: combined(self.measure(head), self.measure(attached)),
+        });
+    }
+
+    private const fn fits_group(
+        self,
+        id: NodeID,
+        pending: [Frame],
+        column: usize,
+        limit: usize
+    ) -> bool {
+        let size = flat_size(self.measure(id), column);
+        if size == broken || sum(column, size) > limit => return false;
+        return self.fits(pending, column + size, limit, []);
+    }
+
+    private const fn fits(
+        self,
+        pending: [Frame],
+        start: usize,
+        limit: usize,
+        &&first: Vector<Frame>
+    ) -> bool {
+        var work = &&first;
+        var cursor = pending.length();
+        var column = start;
+        while !work.is_empty() || cursor != 0 {
+            let frame = if work.is_empty() {
+                cursor -= 1;
+                pending[cursor]
+            } else {
+                work.pop()
+            };
+            if frame.flat {
+                let size = flat_size(self.measure(frame.id), column);
+                if size != broken {
+                    column = sum(column, size);
+                    if column > limit => return false;
+                    continue;
+                }
+            }
+            match self.nodes[frame.id.index].kind {
+                .Text(text) | .Verbatim(text) => {
+                    let size = flat_size(self.measure(frame.id), column);
+                    if size != broken {
+                        column = sum(column, size);
+                        if column > limit => return false;
+                        continue;
+                    }
+                    var length = 0usize;
+                    while length < text.byte_length()
+                        && text.bytes[length] != 0x0a
+                        && text.bytes[length] != 0x0d
+                    {
+                        length += 1;
+                    }
+                    column = source_column(text.bytes.slice(0, length), column);
+                    if column > limit => return false;
+                    if length != text.byte_length() => return true;
+                },
+                .Line(space) => {
+                    if !frame.flat => return true;
+                    if space {
+                        if column >= limit => return false;
+                        column += 1;
+                    }
+                },
+                .HardLine => return true,
+                .Marker(_) => {},
+                .Indent(child) | .Hang(child) | .Group(child) => work.push({
+                    id: child,
+                    indentation: frame.indentation,
+                    flat: frame.flat
+                }),
+                .Follow(head, attached, hanging, _) => {
+                    work.push({
+                        id: if frame.flat { attached } else { hanging },
+                        indentation: frame.indentation,
+                        flat: frame.flat,
+                    });
+                    work.push({
+                        id: head,
+                        indentation: frame.indentation,
+                        flat: frame.flat
+                    });
+                },
+                .Concat(children) => {
+                    var index = children.length();
+                    while index != 0 {
+                        index -= 1;
+                        work.push({
+                            id: children[index],
+                            indentation: frame.indentation,
+                            flat: frame.flat
+                        });
+                    }
+                },
+            }
+        }
+        return true;
+    }
+
+    const fn render(self, root: NodeID, limit: usize, indentation: usize) -> String =>
+        self.render_with_markers(root, limit, indentation).text;
+
+    const fn render_with_markers(self, root: NodeID, limit: usize, indentation: usize) -> Rendered {
+        self.measure(root);
+        var markers: Vector<usize> = [];
+        for _ in 0..self.marker_count {
+            markers.push(~0usize);
+        }
+        var pending: Vector<Frame> = [
+            {
+                id: root,
+                indentation: 0,
+                flat: false
+            }
+        ];
+        var output = String {};
+        var column = 0usize;
+        var line_start = true;
+
+        while !pending.is_empty() {
+            let frame = pending.pop();
+            match self.nodes[frame.id.index].kind {
+                .Text(text) | .Verbatim(text) => emit(
+                    &output,
+                    &column,
+                    &line_start,
+                    frame.indentation,
+                    text,
+                    self.measure(frame.id)
+                ),
+                .Line(space) => {
+                    if frame.flat {
+                        if space =>
+                            emit(&output, &column, &line_start, frame.indentation, " ", .Flat(1));
+                    } else {
+                        output.push('\n');
+                        column = 0;
+                        line_start = true;
+                    }
+                },
+                .HardLine => {
+                    output.push('\n');
+                    column = 0;
+                    line_start = true;
+                },
+                .Marker(index) => { markers[index] = output.byte_length(); },
+                .Concat(children) => {
+                    var index = children.length();
+                    while index != 0 {
+                        index -= 1;
+                        pending.push({
+                            id: children[index],
+                            indentation: frame.indentation,
+                            flat: frame.flat
+                        });
+                    }
+                },
+                .Indent(child) => pending.push({
+                    id: child,
+                    indentation: sum(frame.indentation, indentation),
+                    flat: frame.flat
+                }),
+                .Hang(child) => pending.push({
+                    id: child,
+                    indentation: if !line_start && column > frame.indentation {
+                        sum(frame.indentation, indentation)
+                    } else { frame.indentation },
+                    flat: frame.flat
+                }),
+                .Follow(head, attached, hanging, preference) => {
+                    let current = if line_start { frame.indentation } else { column };
+                    var flat_head = frame.flat;
+                    var continuation = if frame.flat { attached } else { hanging };
+                    if !frame.flat {
+                        let size = flat_size(self.measure(head), current);
+                        let end = sum(current, size);
+                        if size != broken && end <= limit {
+                            flat_head = true;
+                            let better_hanging = match preference {
+                                .CompleteBody(body) =>
+                                    !self.fits_group(attached, pending, end, limit)
+                                    && self.fits_group(
+                                        body,
+                                        pending,
+                                        sum(frame.indentation, indentation),
+                                        limit
+                                    ),
+                                .Prefix => false,
+                            };
+                            if !better_hanging
+                                && self.fits(
+                                    pending,
+                                    end,
+                                    limit,
+                                    [
+                                        {
+                                            id: attached,
+                                            indentation: frame.indentation,
+                                            flat: false
+                                        }
+                                    ]
+                                ) =>
+                                continuation = attached;
+                        }
+                    }
+                    pending.push({
+                        id: continuation,
+                        indentation: frame.indentation,
+                        flat: frame.flat,
+                    });
+                    pending.push({
+                        id: head,
+                        indentation: frame.indentation,
+                        flat: flat_head
+                    });
+                },
+                .Group(child) => {
+                    let current = if line_start { frame.indentation } else { column };
+                    let flat = frame.flat || self.fits_group(child, pending, current, limit);
+                    pending.push({
+                        id: child,
+                        indentation: frame.indentation,
+                        flat: flat
+                    });
+                },
+            }
+        }
+        return Rendered {
+            text: output,
+            markers: &&markers,
+        };
+    }
+}
+
+private const fn call_document(&document: Document) -> NodeID {
+    let open = document.text("call(");
+    let first = document.text("first,");
+    let second = document.text("second");
+    let separator = document.line(true);
+    let boundary = document.line(false);
+    let items = document.concat([boundary, first, separator, second]);
+    let indented = document.indent(items);
+    let close = document.text(")");
+    let body = document.concat([open, indented, boundary, close]);
+    return document.group(body);
+}
+
+test "Formatter: document groups fit complete expressions or use four-space continuation" {
+    var document = Document::new();
+    let root = call_document(&document);
+    check(document.render(root, 100, 4) == "call(first, second)");
+    check(document.render(root, 12, 4) == "call(\n    first,\n    second\n)");
+}
+
+test "Formatter: document fit includes pending closing punctuation and verbatim stays opaque" {
+    var document = Document::new();
+    let call = call_document(&document);
+    let suffix = document.text(";");
+    let root = document.concat([call, suffix]);
+    check(document.render(root, 19, 4) == "call(\n    first,\n    second\n);");
+    let literal = document.verbatim("f\" literal  { 1 + 2 } \"");
+    check(document.render(literal, 4, 4) == "f\" literal  { 1 + 2 } \"");
+    let head = document.verbatim("head\n");
+    let tail = document.text("tail");
+    let indented_tail = document.indent(tail);
+    let lines = document.concat([head, indented_tail]);
+    check(document.render(lines, 100, 4) == "head\n    tail");
+}
+
+test "Formatter: header and continuation fit independently until the header breaks" {
+    var document = Document::new();
+    let header = document.text("header");
+    let line = document.line(true);
+    let predicate = document.text("predicate =>");
+    let body = document.text("value");
+    let condition = document.indent(document.concat([line, predicate]));
+    let head = document.concat([header, condition]);
+    let tail = document.indent(document.concat([line, body]));
+    let followed = document.follow(head, document.group(tail), tail);
+    check(document.render(followed, 25, 4) == "header predicate => value");
+    check(document.render(followed, 19, 4) == "header predicate =>\n    value");
+    check(document.render(followed, 18, 4) == "header\n    predicate =>\n    value");
+}
+
+test "Formatter: tab stops compose across Docs and account for pending punctuation" {
+    for (prefix, columns) in [("", 10usize), ("x", 14usize), ("xx", 14usize), ("xxx", 14usize)] {
+        var doc = Document::new();
+        let group = doc.group(
+            doc.concat([doc.text("a"), doc.line(true), doc.text("b\t中"), doc.text("\tZ"),])
+        );
+        let root = doc.concat([doc.text(prefix), group, doc.text("!")]);
+        let flat = f"{prefix}a b\t中\tZ!";
+        check(doc.render(root, columns, 4) == flat);
+        check(doc.render(root, columns - 1, 4) != flat);
+    }
+}
+
+test "Formatter: raw source uses display clusters and leaves its bytes intact" {
+    var doc = Document::new();
+    let cluster = doc.verbatim("é👩‍💻🇨🇳1️⃣");
+    let root = doc.group(doc.concat([doc.text("x"), doc.line(true), cluster]));
+    check(doc.render(root, 9, 4) == "x é👩‍💻🇨🇳1️⃣");
+    check(doc.render(root, 8, 4) == "x\né👩‍💻🇨🇳1️⃣");
+}

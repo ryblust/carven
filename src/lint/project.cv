@@ -1,0 +1,65 @@
+import .arrows using expression_body_edits;
+import .cases using contextual_case_edits;
+import .receivers using receiver_edits;
+import compilation.analysis using analyze_workspace_project;
+import compilation.report using CompilationFailure;
+import evaluation.native.model using ExecutionInput;
+import frontend.lexing.concrete using ConcreteTokens;
+import frontend.parsing.concrete using syntax_view;
+import output.capture using CapturedOutput;
+import project.model using Compilation;
+import semantic.program.product using { Analysis, lint_functions, present_warnings }
+
+const fn entry_source(project: Compilation) -> usize {
+    for index in 0..project.modules.length() {
+        if project.modules[index].name == project.entry => return index;
+    }
+    assert(false, "a checked project contains its entry module");
+}
+
+const fn inspect_lint(
+    project: Compilation,
+    input: ExecutionInput,
+    concrete: ConcreteTokens
+) -> Analysis throw CompilationFailure {
+    let source = entry_source(project);
+    var result = analyze_workspace_project(project, input, .Production, "", .Lint(source), {})?.0;
+    let module = addressof(project.modules[source]);
+    var rewrites = expression_body_edits(
+        syntax_view(module->source.bytes, concrete, module->syntax)
+    );
+    rewrites.append(contextual_case_edits(project, source, result.program.view()));
+    rewrites.append(receiver_edits(*module, source, result.program.view()));
+    lint_functions(&result.warnings, result.program.view());
+    for rewrite in rewrites {
+        result.warnings.push({
+            source: source,
+            warning: {
+                code: rewrite.code,
+                span: rewrite.span,
+                message: match rewrite.code {
+                    .ExpressionBody => "use an expression body for this function",
+                    .ContextualCase => "the expected enum type determines this case",
+                    .RedundantTake =>
+                        "the selected method already takes its receiver (&&self). Remove '&&'",
+                    _ => {
+                        assert(false, "unrecognized rewrite rule");
+                    },
+                },
+            },
+            edits: rewrite.edits,
+            ...
+        });
+    }
+    return result;
+}
+
+const fn lint_project(
+    project: Compilation,
+    input: ExecutionInput,
+    concrete: ConcreteTokens
+) -> CapturedOutput throw CompilationFailure {
+    var result = inspect_lint(project, input, concrete)?;
+    present_warnings(&result, project.modules);
+    return (&&result).output;
+}

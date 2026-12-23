@@ -1,0 +1,289 @@
+import .clang_trace using { pch_consumers, process_cost }
+import .workspace using { discard_output, relocate_kit, stage_kit }
+import runner.process using Digests;
+import runner.support using {
+    BenchmarkError,
+    elapsed_ns,
+    executable,
+    launch_logged,
+    native_driver,
+    read_evidence
+}
+import runner.workspace using new_report;
+import std::compiler.installation using compiler_environment;
+import std::fs using {
+    FileError,
+    canonical,
+    copy_file_if_different,
+    create_directories,
+    entries,
+    files,
+    join,
+    link_status,
+    parent,
+    read_text,
+    status,
+    write_text
+}
+import std::json using { encode, JSONValue, JSONValueError }
+import std::process using operating_system;
+import std::time using TimePoint;
+import std::utf using { ends_with, starts_with }
+
+private const forwarded: [String] = ["path with spaces", "", "--release", "--", "雪"];
+private const expected_stdout = "alternate app\n[path with spaces]\n[]\n[--release]\n[--]\n[雪]\n";
+private const check_plan = r"""
+    import std::build using project;
+    project({
+        profile: .Debug,
+        targets: [
+            { name: "default", sources: ["alternate_app.cv"], ... },
+            { name: "off", sources: ["alternate_app.cv"], options: { settings: [.PCH(false)], ... }, ... },
+            { name: "on", sources: ["alternate_app.cv"], options: { settings: [.PCH(true)], ... }, ... },
+        ],
+        ...
+    })?;
+    """;
+
+private fn check_defaults(
+    active: str,
+    compiler: str,
+    bank: str,
+    report: str,
+    fixture: str,
+    off_id: JSONValue,
+    on_id: JSONValue
+) throw FileError + BenchmarkError + JSONValueError {
+    let work = join(report, "check");
+    create_directories(work)?;
+    write_text(join(work, "build.cv"), check_plan)?;
+    copy_file_if_different(join(fixture, "alternate_app.cv"), join(work, "alternate_app.cv"))?;
+    let digests = Digests::new(work)?;
+    for desired in [false, true] {
+        let name = if desired { "on" } else { "off" };
+        let stored = join(bank, name);
+        relocate_kit(stored, active)?;
+        if digests.sha(compiler)? != (if desired { on_id } else { off_id }).get_str("sha256")? =>
+            throw BenchmarkError::Failed(f"incorrect active driver for {name}");
+        let log = join(work, f"{name}.json");
+        if launch_logged(compiler, ["query", "build.cv", "--debug"], work, log)? != 0 =>
+            throw BenchmarkError::Failed(f"cannot query installed PCH settings; see {log}.stderr");
+        let plan = read_evidence(log)?.get("project")?;
+        let targets = plan.elements_at("targets")?;
+        if plan.get_str("profile")? != "Debug" || targets.length() != 3 =>
+            throw BenchmarkError::Failed(f"incomplete PCH precedence probe; see {log}");
+        for index in 0..targets.length() {
+            let target = targets[index];
+            let expected = [desired, false, true][index];
+            if target.get("native_settings")?.get_bool("pch")? != expected =>
+                throw BenchmarkError::Failed(
+                    f"linked driver lost PCH override precedence; see {log}"
+                );
+        }
+        relocate_kit(active, stored)?;
+    }
+}
+
+private fn phase(
+    command: [String],
+    compiler: str,
+    work: str,
+    trial: str,
+    name: str
+) -> JSONValue throw FileError + BenchmarkError + JSONValueError {
+    let log = join(trial, f"{name}.log");
+    let stats = join(trial, f"{name}-clang.csv");
+    let options = join(trial, f"{name}-clang-options.log");
+    let cache = join(parent(work), "native-cache");
+    write_text(stats, "")?;
+    write_text(options, "")?;
+    var args: Vector<String> = [
+        "CARVEN_BUILD_JOBS=1",
+        compiler_environment(compiler),
+        f"XDG_CACHE_HOME={cache}",
+        "CC_PRINT_PROC_STAT=1",
+        f"CC_PRINT_PROC_STAT_FILE={stats}",
+        "CC_PRINT_OPTIONS=1",
+        f"CC_PRINT_OPTIONS_FILE={options}",
+        compiler,
+    ];
+    args.append(command);
+    let started = TimePoint::now();
+    let code = launch_logged("/usr/bin/env", args, work, log)?;
+    let elapsed = elapsed_ns(started, trial)?;
+    if code != 0 => throw BenchmarkError::Failed(f"standalone {name} failed; see {log}.stderr");
+    process_cost(trial, name)?;
+    let consumers = pch_consumers(read_text(options)?);
+    var data = JSONValue::object();
+    data.set("exit_status", JSONValue::integer(code as i64))?;
+    data.set("wall_ns", JSONValue::integer(elapsed))?;
+    data.set("command", encode(args)?)?;
+    data.set("pch_consumers", JSONValue::unsigned_integer(consumers))?;
+    data.set("cwd", JSONValue::string(work))?;
+    data.set("native", read_evidence(join(trial, f"{name}-cpu.json"))?)?;
+    return data;
+}
+
+private fn count_cost(row: JSONValue, group: str) -> u64 throw JSONValueError =>
+    row.get("native")?.get(group)?.get_u64("actions")?;
+
+private fn sample(
+    compiler: str,
+    work: str,
+    trial: str,
+    source: str,
+    enabled: bool
+) -> JSONValue throw FileError + BenchmarkError + JSONValueError {
+    let build = join(work, "build");
+    let cache = join(parent(work), "native-cache");
+    for output in [build, cache] {
+        if status(output)? != .Missing =>
+            throw BenchmarkError::Failed(f"expected fresh output: {output}");
+    }
+    create_directories(cache)?;
+    var argv: Vector<String> = ["run", "--debug", source, "--"];
+    argv.append(forwarded);
+    var receipt = JSONValue::object();
+    let cold = phase(argv, compiler, work, trial, "cold")?;
+    let warm = phase(argv, compiler, work, trial, "warm")?;
+
+    if count_cost(cold, "objects")? == 0
+        || count_cost(cold, "pch")? != (if enabled { 1u64 } else { 0u64 })
+        || (cold.get_u64("pch_consumers")? != 0) != enabled
+        || count_cost(warm, "objects")? != 0
+        || count_cost(warm, "pch")? != 0
+        || count_cost(warm, "linker")? != 0 =>
+        throw BenchmarkError::Failed(f"unexpected native run actions in {trial}");
+
+    for name in ["cold", "warm"] {
+        let output = read_text(join(trial, f"{name}.log"))?;
+        if output != expected_stdout =>
+            throw BenchmarkError::Failed(f"script arguments changed; see {trial}/{name}.log");
+    }
+
+    let digests = Digests::new(trial)?;
+    var program = String {};
+    for entry in entries(join(build, "run"))? {
+        if link_status(entry)? != .Directory => continue;
+        let manifest = join(entry, "debug/generated/program/manifest.json");
+        if status(manifest)? != .File => continue;
+        if !program.is_empty() =>
+            throw BenchmarkError::Failed(f"multiple standalone products in {build}");
+        program = join(entry, "debug/bin/program");
+        copy_file_if_different(manifest, join(trial, "native-manifest.json"))?;
+        let generated = parent(manifest);
+        var hashes: Vector<String> = ["-a", "256", "--"];
+        for path in files({
+            root: generated,
+            recursive: true,
+            ...
+        })? {
+            if ends_with(path, ".cpp") || ends_with(path, ".hpp") => hashes.push(path);
+        }
+        let inventory = join(trial, "generated.sha256");
+        if launch_logged("/usr/bin/shasum", hashes, work, inventory)? != 0 =>
+            throw BenchmarkError::Failed(f"cannot hash generated sources; see {inventory}.stderr");
+    }
+    if program.is_empty() =>
+        throw BenchmarkError::Failed(f"no native standalone product in {build}");
+    let binary = digests.sha(program)?;
+    receipt.set("binary_sha256", JSONValue::string(binary))?;
+    receipt.set("cold", &&cold)?;
+    receipt.set("warm", &&warm)?;
+    discard_output(build)?;
+    discard_output(cache)?;
+    return receipt;
+}
+
+fn run_standalone_pch(project: str, args: [String]) throw FileError + BenchmarkError {
+    if !args.is_empty() && (args[0] == "--help" || args[0] == "-h") {
+        println(
+            "carven interpret run.cv -- standalone-pch OFF_COMPILER ON_COMPILER [--reverse] [--check]"
+        );
+        println("Compare sealed private toolchains with opposite default PCH settings.");
+        return;
+    }
+    var tools: Vector<String> = [];
+    var reverse = false;
+    var check = false;
+    for arg in args {
+        if arg == "--reverse" => reverse = true;
+        else if arg == "--check" => check = true;
+        else if starts_with(arg, "-") => throw BenchmarkError::Usage;
+        else => tools.push(canonical(executable(arg)?)?);
+    }
+    if tools.length() != 2 || operating_system() != .MacOS => throw BenchmarkError::Usage;
+
+    let report = new_report(project, "standalone-pch")?;
+    let output = join(report, "comparison.json");
+    let fixture = join(parent(project), "tests/fixtures/build/arguments");
+    let bank = join(report, "toolchains");
+    create_directories(bank)?;
+    let active = join(report, "kit");
+    let compiler = join(active, "bin/carven");
+    try {
+        let off = stage_kit(tools[0], join(bank, "off"), join(report, "identity/off"))?;
+        let on = stage_kit(tools[1], join(bank, "on"), join(report, "identity/on"))?;
+        check_defaults(active, compiler, bank, report, fixture, off, on)?;
+
+        let digests = Digests::new(report)?;
+        let native = native_driver(tools[0])?;
+        if digests.sha(native)? != digests.sha(native_driver(tools[1])?)? =>
+            throw BenchmarkError::Failed("standalone-pch requires matching xclang drivers");
+        let clang = digests.identity(native, ["--version"], join(report, "cxx-version.txt"))?;
+
+        var samples = JSONValue::array();
+        if !check {
+            for size in ["document", "small"] {
+                let large = size == "document";
+                let filename = if large { "document.cv" } else { "alternate_app.cv" };
+                let scenario = join(report, size);
+                let work = join(scenario, "project");
+                create_directories(work)?;
+                let inputs: String = if large { join(
+                        project,
+                        "compiler/fixtures"
+                    ) } else { fixture };
+                copy_file_if_different(join(inputs, filename), join(work, filename))?;
+                let source_sha = digests.sha(join(work, filename))?;
+                let order: [bool; 4] = [reverse, !reverse, !reverse, reverse];
+                var disabled: Vector<String> = [];
+                var enabled: Vector<String> = [];
+                for index in 0..order.length() {
+                    let selected = order[index];
+                    let stored = join(bank, if selected { "on" } else { "off" });
+                    let trial = join(scenario, f"sample-{index + 1}");
+                    create_directories(trial)?;
+                    relocate_kit(stored, active)?;
+                    var row = sample(compiler, work, trial, filename, selected)?;
+                    row.set("size", JSONValue::string(size))?;
+                    row.set("pch_enabled", JSONValue::boolean(selected))?;
+                    row.set("source_sha256", JSONValue::string(source_sha))?;
+                    row.set("trial", JSONValue::string(trial))?;
+                    let cold = row.get("cold")?;
+                    let label = f"{cold.get_i64("wall_ns")? / 1000000} ms ({cold.get_u64("pch_consumers")?} PCH consumers)";
+                    if selected => enabled.push(label);
+                    else => disabled.push(label);
+                    samples.push(&&row)?;
+                    relocate_kit(active, stored)?;
+                }
+                println(
+                    f"{size}  cold PCH off {disabled[0]}, {disabled[1]} -> on {enabled[0]}, {enabled[1]}"
+                );
+            }
+        }
+
+        var result = JSONValue::object();
+        result.set("off_toolchain", &&off)?;
+        result.set("on_toolchain", &&on)?;
+        result.set("cxx", &&clang)?;
+        result.set("compiler_invocation_path", JSONValue::string(compiler))?;
+        result.set("jobs", JSONValue::unsigned_integer(1))?;
+        result.set("samples", &&samples)?;
+        write_text(output, result.to_json()?)?;
+        discard_output(bank)?;
+    } catch {
+        JSONValueError(error) => throw BenchmarkError::Evidence(output, error),
+    }
+    println(f"Results: {output}");
+}

@@ -1,0 +1,442 @@
+import .handoff using dispatch_worker;
+import .model using {
+    CallTarget,
+    CheckedBody,
+    CheckedExpression,
+    CheckedPatternID,
+    CheckedProgramView,
+    CheckedRegion,
+    FunctionID,
+    ValueID,
+    callable_source,
+    immutable_source
+}
+import evaluation.value.storage using { ObjectID, dense_values, value_element }
+import semantic.flow.control.condition using { Truth, truth }
+import semantic.type.canonical using TypeID;
+import source.text using Span;
+import std::collections using { HashSet, Lookup }
+
+enum EdgeKind {
+    Call,
+    Indirect,
+    FunctionValue,
+    Closure,
+}
+
+enum UnknownKind {
+    IndirectCall,
+    SourceTarget,
+    OpaqueExpression,
+    OpaqueFragment,
+    NativeSymbol,
+    NativeProvider,
+    ReservedBody,
+}
+
+struct RuntimeEdge {
+    kind: EdgeKind,
+    target: FunctionID,
+    span: Span,
+}
+
+struct UnknownEdge {
+    kind: UnknownKind,
+    span: Span,
+    detail: String,
+}
+
+struct BodyEdges {
+    targets: Vector<RuntimeEdge>,
+    unresolved: Vector<UnknownEdge>,
+}
+
+private const fn target_edge(&edges: BodyEdges, kind: EdgeKind, target: CallTarget, span: Span) {
+    match target {
+        .Instance(id) => edges.targets.push({
+            kind: kind,
+            target: id,
+            span: span
+        }),
+        .Source(_) => edges.unresolved.push({
+            kind: .SourceTarget,
+            span: span,
+            ...
+        }),
+    }
+}
+
+// Branches and table entries can share the same checked initializer.
+private struct Deliveries {
+    values: HashSet<usize>,
+    missing: bool,
+}
+
+private const fn enqueue(&pending: Deliveries, value: ValueID) {
+    let index = value.index;
+    pending.values.insert(&&index);
+}
+
+private const fn enqueue_result(&pending: Deliveries, region: CheckedRegion) {
+    if !region.exits.normal => return;
+    match region.result {
+        .Present(value) => enqueue(&pending, value),
+        .Absent => { pending.missing = true; },
+    }
+}
+
+// A Read pattern naming the entire subject preserves its identity. In
+// particular, a projection or an iteration binding does not name the subject.
+private const fn selected_subject(
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    binding: usize
+) -> Lookup<ValueID> {
+    match body.bindings[binding].origin {
+        .Selection(.Read) => {},
+        _ => return .Missing,
+    }
+    for control in body.controls {
+        match control.kind {
+            .Match(subject, arms) => {
+                for arm in arms {
+                    match body.patterns[arm.pattern.index].kind {
+                        .Binding(id) if id == binding => return .Found(subject),
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return .Missing;
+}
+
+// A projected constant can be expressed directly by its static reference or
+// by checked field accesses on immutable aliases of that reference.
+const fn frozen_object(
+    program: CheckedProgramView,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    source: ValueID
+) -> Lookup<ObjectID> {
+    let values = dense_values(program.constants.values());
+    match body.expressions[source.index].kind {
+        .Constant(ref) if program.frozen_roots[ref.root.index].materialized => {
+            var object = program.constants.roots()[ref.root.index];
+            for field in ref.projection {
+                object = value_element(values, object, field);
+            }
+            return .Found(object);
+        },
+        .Field(parent, field) => {
+            let base = immutable_source(
+                body.bindings,
+                body.patterns,
+                body.regions,
+                body.expressions,
+                parent
+            );
+            match frozen_object(program, body, base) {
+                .Found(object) => return .Found(value_element(values, object, field)),
+                .Missing => {},
+            }
+        },
+        _ => {},
+    }
+    return .Missing;
+}
+
+private enum Selector {
+    Unknown,
+    Boolean(bool),
+    Integer(u64),
+    Variant(usize),
+}
+
+// Bound work per selection, including cycles, without building a call graph.
+private const selector_call_limit = 16usize;
+
+private const fn returned_selector(
+    program: CheckedProgramView,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    remaining: usize
+) -> Selector {
+    // A straight-line prefix of bindings allows immutable aliases. Reject
+    // any earlier control flow that could return another result.
+    for statement in body.regions[body.region.index].statements {
+        match statement.kind {
+            .Bind(_, _) if statement.exits.normal => continue,
+            .Return(value) => return selector(program, body, value, remaining),
+            _ => return .Unknown,
+        }
+    }
+    return .Unknown;
+}
+
+// Only inspect checked constructors and published values. Never evaluate a
+// condition or narrow a shared body by the arguments of one caller.
+private const fn selector(
+    program: CheckedProgramView,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    value: ValueID,
+    remaining: usize
+) -> Selector {
+    let source = immutable_source(
+        body.bindings,
+        body.patterns,
+        body.regions,
+        body.expressions,
+        value
+    );
+    return match body.expressions[source.index].kind {
+        .Boolean(bit) => .Boolean(bit),
+        .Integer(bits) => .Integer(bits),
+        .Call(.Instance(id), _) if remaining != 0 && !body.expressions[source.index].dispatch =>
+            match program.functions[id.index].body {
+                .Source(callee) => returned_selector(program, callee, remaining - 1),
+                _ => .Unknown,
+            },
+        .EnumCase(index, _) => .Variant(index),
+        .Take(operand) => selector(program, body, operand, remaining),
+        .Unary(.Not, operand) => match selector(program, body, operand, remaining) {
+            .Boolean(bit) => .Boolean(!bit),
+            _ => .Unknown,
+        },
+        .Field(_, _) | .Constant(_) => match frozen_object(program, body, source) {
+            .Found(object) => match program.constants.values()[object.index].kind {
+                .Boolean(bit) => .Boolean(bit),
+                .Integer(bits) => .Integer(bits),
+                .Enum(index, _) => .Variant(index),
+                _ => .Unknown,
+            },
+            .Missing => .Unknown,
+        },
+        _ => .Unknown,
+    };
+}
+
+private const fn flag(
+    program: CheckedProgramView,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    value: ValueID
+) -> Truth =>
+    match selector(program, body, value, selector_call_limit) {
+        .Boolean(bit) => truth(bit),
+        _ => .Unknown,
+    };
+
+private const fn accepts_pattern(
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    id: CheckedPatternID,
+    selected: Selector
+) -> Truth {
+    match (body.patterns[id.index].kind, selected) {
+        (.Boolean(expected), .Boolean(bit)) => return truth(bit == expected),
+        (.Integer(expected), .Integer(bits)) => return truth(bits == expected),
+        (.EnumCase(expected, payload), .Variant(index)) => {
+            if index != expected => return .False;
+            // A matching tag alone does not prove a payload test.
+            for child in payload {
+                match body.patterns[child.index].kind {
+                    .Wildcard | .Binding(_) => {},
+                    _ => return .Unknown,
+                }
+            }
+            return .True;
+        },
+        (.Wildcard, _) | (.Binding(_), _) => return .True,
+        _ => return .Unknown,
+    }
+}
+
+// All paths that deliver a view must agree on one checked instance. The
+// ordered set also serves as the work list for unknown table indexes.
+private const fn invocation_target(
+    program: CheckedProgramView,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    callee: ValueID
+) -> Lookup<CallTarget> {
+    var pending = Deliveries {
+        values: HashSet<usize>::new(),
+        ...
+    };
+    var next = 0usize;
+    var value = callee;
+    var result = Lookup<CallTarget>::Missing;
+    while {
+        let source = callable_source(
+            body.bindings,
+            body.patterns,
+            body.regions,
+            body.expressions,
+            value
+        );
+        match body.expressions[source.index].kind {
+            .Local(binding) => {
+                match selected_subject(body, binding) {
+                    .Found(subject) => { value = subject; },
+                    .Missing => return .Missing,
+                }
+                continue;
+            },
+            .Take(operand) => {
+                value = operand;
+                continue;
+            },
+            .FunctionValue(target) | .ClosureView(target, _, _) => {
+                match (result, target) {
+                    (.Missing, _) => { result = .Found(target); },
+                    (.Found(.Instance(a)), .Instance(b)) if a.index == b.index => {},
+                    _ => return .Missing,
+                }
+            },
+            .Index(table, index) => {
+                let owner = callable_source(
+                    body.bindings,
+                    body.patterns,
+                    body.regions,
+                    body.expressions,
+                    table
+                );
+                match body.expressions[owner.index].kind {
+                    .Array(items) if !items.is_empty() => {
+                        let selected = match index {
+                            .At(id) => selector(program, body, id, selector_call_limit),
+                            .First => Selector::Integer(0),
+                            .Last => Selector::Integer((items.length() - 1) as u64),
+                        };
+                        match selected {
+                            .Integer(bits) => {
+                                if bits >= items.length() as u64 => return .Missing;
+                                value = items[bits as usize];
+                                continue;
+                            },
+                            _ => {
+                                for item in items {
+                                    enqueue(&pending, item);
+                                }
+                            },
+                        }
+                    },
+                    _ => return .Missing,
+                }
+            },
+            .Control(id) => {
+                match body.controls[id.index].kind {
+                    .Region(region) => enqueue_result(&pending, body.regions[region.index]),
+                    .If(branches, otherwise) => {
+                        var fallthrough = true;
+                        for branch in branches {
+                            let condition = flag(program, body, branch.condition);
+                            if condition == .False => continue;
+                            enqueue_result(&pending, body.regions[branch.body.index]);
+                            if condition == .True {
+                                fallthrough = false;
+                                break;
+                            }
+                        }
+                        match (fallthrough, otherwise) {
+                            (true, .Present(region)) => enqueue_result(
+                                &pending,
+                                body.regions[region.index]
+                            ),
+                            (true, .Absent) => return .Missing,
+                            (false, _) => {},
+                        }
+                    },
+                    .Match(subject, arms) => {
+                        let selected = selector(program, body, subject, selector_call_limit);
+                        for arm in arms {
+                            let accepts = accepts_pattern(body, arm.pattern, selected);
+                            if accepts == .False => continue;
+                            let guard = match arm.guard {
+                                .Present(predicate) => flag(program, body, predicate),
+                                .Absent => Truth::True,
+                            };
+                            if guard == .False => continue;
+                            enqueue_result(&pending, body.regions[arm.body.index]);
+                            if accepts == .True && guard == .True => break;
+                        }
+                    },
+                    .Try(attempt) => {
+                        enqueue_result(&pending, body.regions[attempt.body.index]);
+                        for arm in attempt.arms {
+                            enqueue_result(&pending, body.regions[arm.body.index]);
+                        }
+                    },
+                }
+            },
+            _ => return .Missing,
+        }
+        if pending.missing => return .Missing;
+        if next == pending.values.length() => return result;
+        value = ValueID { pending.values.values()[next] };
+        next += 1;
+    }
+}
+
+// The graph retains function values. A consumer following actual calls
+// can ignore those edges without implementing a different target resolver.
+enum ExpressionEdge {
+    Target(EdgeKind, CallTarget),
+    Unknown(UnknownKind),
+    None,
+}
+
+const fn expression_edge(
+    program: CheckedProgramView,
+    body: CheckedBody<TypeID, Vector<TypeID>>,
+    expression: CheckedExpression<TypeID, Vector<TypeID>>
+) -> ExpressionEdge =>
+    match expression.kind {
+        .Call(.Instance(id), _) if expression.dispatch =>
+            .Target(.Call, .Instance(dispatch_worker(program, id))),
+        .Call(target, _) => .Target(.Call, target),
+        .FunctionValue(target) => .Target(.FunctionValue, target),
+        .ClosureView(target, _, _) => .Target(.Closure, target),
+        .Invoke(callee, _) => match invocation_target(program, body, callee) {
+            .Found(target) => .Target(.Indirect, target),
+            .Missing => .Unknown(.IndirectCall),
+        },
+        .Cpp(_) => .Unknown(.OpaqueExpression),
+        _ => .None,
+    };
+
+// Completed source bodies carry the runtime projection of staged operations.
+// Creating a callable value retains its target even if its invocation is opaque.
+const fn body_edges(
+    program: CheckedProgramView,
+    body: CheckedBody<TypeID, Vector<TypeID>>
+) -> BodyEdges {
+    var edges = BodyEdges {};
+    for expression in body.expressions {
+        match expression_edge(program, body, expression) {
+            .Target(kind, target) => target_edge(&edges, kind, target, expression.span),
+            .Unknown(kind) => edges.unresolved.push({
+                kind: kind,
+                span: expression.span,
+                ...
+            }),
+            .None => {},
+        }
+    }
+    return edges;
+}
+
+const fn edge_name(kind: EdgeKind) -> str =>
+    match kind {
+        .Call => "call",
+        .Indirect => "indirect-call",
+        .FunctionValue => "function-value",
+        .Closure => "closure",
+    };
+
+const fn unknown_name(kind: UnknownKind) -> str =>
+    match kind {
+        .IndirectCall => "indirect-call",
+        .SourceTarget => "source-target",
+        .OpaqueExpression => "opaque-expression",
+        .OpaqueFragment => "opaque-fragment",
+        .NativeSymbol => "native-symbol",
+        .NativeProvider => "native-provider",
+        .ReservedBody => "reserved-body",
+    };

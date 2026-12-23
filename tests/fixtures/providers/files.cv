@@ -1,0 +1,184 @@
+import std::fs using {
+    FileError,
+    FileReader,
+    copy_file_if_different,
+    create_directories,
+    create_directory_new,
+    filename,
+    join,
+    read_text,
+    remove,
+    rename_new,
+    signature,
+    status,
+    write_bytes,
+    write_bytes_atomic,
+    write_text,
+    write_text_new,
+}
+import std::process using operating_system;
+
+private fn main(args) throw FileError {
+    assert(args.length() == 1);
+    let root = args[0];
+    create_directories(root)?;
+    let claimed = join(root, "claimed");
+    remove(claimed)?;
+    assert(create_directory_new(claimed)?);
+    assert(!create_directory_new(claimed)?);
+    remove(claimed)?;
+    write_text(claimed, "retained")?;
+    assert(!create_directory_new(claimed)? && read_text(claimed)? == "retained");
+    remove(claimed)?;
+    let missing_parent = try {
+        create_directory_new(join(claimed, "child"))?;
+        false
+    } catch {
+        FileError(_) => true,
+    };
+    assert(missing_parent);
+    let source = join(root, "source.txt");
+    let destination = join(root, "destination.txt");
+    remove(source)?;
+    assert(write_text_new(source, "first")?);
+    assert(!write_text_new(source, "changed")?);
+    assert(read_text(source)? == "first");
+    copy_file_if_different(source, destination)?;
+    let original = signature(destination)?;
+    assert(!copy_file_if_different(source, destination)?);
+    assert(signature(destination)? == original);
+    write_text(source, "second")?;
+    assert(copy_file_if_different(source, destination)?);
+    assert(read_text(destination)? == "second");
+    let failed = try {
+        copy_file_if_different(join(root, "absent/source.txt"), destination)?;
+        false
+    } catch {
+        FileError(error) => {
+            assert(error.path == join(root, "absent/source.txt"));
+            assert(
+                match error.operation {
+                    .Copy(to) => to == destination,
+                    _ => false
+                }
+            );
+            match error.cause {
+                .System(code) => code != 0,
+                .InvalidUTF8(_) => false,
+            }
+        },
+    };
+    assert(failed);
+    assert(read_text(destination)? == "second");
+
+    let moved = join(root, "moved 中文.txt");
+    assert(filename(moved) == "moved 中文.txt");
+    remove(moved)?;
+    let occupied = signature(destination)?;
+    assert(!rename_new(source, destination)?);
+    assert(read_text(source)? == "second" && signature(destination)? == occupied);
+    assert(rename_new(source, moved)?);
+    assert(status(source)? == .Missing && read_text(moved)? == "second");
+    let absent_move = join(root, "absent-move.txt");
+    remove(absent_move)?;
+    let missing = try {
+        rename_new(source, absent_move)?;
+        false
+    } catch {
+        FileError(error) => {
+            assert(error.path == source);
+            match error.operation {
+                .Rename(to) => to == absent_move,
+                _ => false,
+            }
+        },
+    };
+    assert(missing);
+    assert(read_text(moved)? == "second");
+
+    let invalid = join(root, "invalid.txt");
+    var waves: String = "🌊";
+    for _ in 0..14 {
+        waves = f"{waves}{waves}";
+    }
+    let spanning = f"a{waves}z";
+    write_text(invalid, spanning)?;
+    assert(read_text(invalid)? == spanning);
+    write_bytes(invalid, [0x61u8, 0xff])?;
+    let offset = try {
+        read_text(invalid)?;
+        0usize
+    } catch {
+        FileError(error) => {
+            assert(error.path == invalid);
+            assert(
+                match error.operation {
+                    .Read => true,
+                    _ => false
+                }
+            );
+            match error.cause {
+                .InvalidUTF8(problem) => problem.offset,
+                .System(_) => 0usize,
+            }
+        },
+    };
+    assert(offset == 1);
+
+    let input = join(root, "reader-中文.bin");
+    write_bytes(input, [])?;
+    let empty = FileReader::open(input)?;
+    assert(
+        match empty.size() {
+            .Found(size) => size == 0,
+            .Missing => false
+        }
+    );
+    assert(
+        match empty.read(1)? {
+            .End => true,
+            .Data(_) => false
+        }
+    );
+    empty.close()?;
+
+    write_bytes(input, [0xffu8, 0x00, 0x0d, 0x0a])?;
+    let reader = FileReader::open(input)?;
+    let alias = reader;
+    assert(
+        match reader.read(1)? {
+            .Data(bytes) => bytes[0] == 0xff,
+            .End => false
+        }
+    );
+    if operating_system() != .Windows => write_bytes_atomic(input, [0x61u8])?;
+    assert(
+        match alias.size() {
+            .Found(size) => size == 4,
+            .Missing => false
+        }
+    );
+    assert(
+        match alias.read(8)? {
+            .Data(bytes) =>
+                bytes.length() == 3 && bytes[0] == 0 && bytes[1] == 0x0d && bytes[2] == 0x0a,
+            .End => false,
+        }
+    );
+    assert(
+        match reader.read(1)? {
+            .End => true,
+            .Data(_) => false
+        }
+    );
+    alias.close()?;
+    assert(
+        match reader.size() {
+            .Missing => true,
+            .Found(_) => false
+        }
+    );
+    reader.close()?;
+
+    println("File copying preserves unchanged outputs and reports failures.");
+}

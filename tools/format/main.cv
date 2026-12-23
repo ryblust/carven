@@ -1,0 +1,254 @@
+import .command using { Command, FormatError, Mode, command_help, parse }
+import .files using select;
+import .format using format_text;
+import cli.diagnostic using { error, help, source_error }
+import cli.failure using { encoding, file, system }
+import cli.terminal using stdout_width;
+import output.diagnostic using Site;
+import project.model using { ModuleError, located_error }
+import source.file using { SourceLimit, read_source_bytes }
+import source.text using { CompileError, source_byte_limit }
+import std::fs using { FileError, canonical, resolve, status, write_text }
+import std::io using { InputTooLarge, StdinError, StdoutError, stdin, write_stdout }
+import std::parallel using { MapOptions, map_prepared }
+import std::process using ProcessError;
+import std::process.jobs using job_limit;
+import std::utf using { UTF8Error, starts_with }
+import <cstdlib>;
+
+// The process status is an ABI boundary. Formatting and command policy stay Carven.
+private import(cpp) fn finish(code: i32) -> void = ::std::exit;
+
+private const fn report(path: str) -> String throw FileError {
+    if path == "-" => return "stdin";
+    let absolute = resolve(path)?;
+    let root = resolve(".")?;
+    let prefix = f"{root}/";
+    if starts_with(absolute, prefix) {
+        let text = absolute.as_str();
+        return String::from_utf8_unchecked(
+            text.bytes.slice(prefix.byte_length(), text.byte_length())
+        );
+    }
+    return absolute;
+}
+
+private struct Input {
+    path: String,
+    original: String,
+}
+
+private struct Formatted {
+    input: Input,
+    output: String,
+}
+
+private const fn source(path: str, original: String) -> String throw ModuleError =>
+    try {
+        format_text(original)?
+    } catch {
+        CompileError(error) => throw located_error(path, original.bytes, error),
+    };
+
+private const fn read_source(path: str) -> String throw FileError + SourceLimit + UTF8Error {
+    let bytes = read_source_bytes(path, source_byte_limit)?;
+    return String::from_utf8(bytes)?;
+}
+
+private struct InvalidSource {
+    input: Input,
+    issue: CompileError,
+}
+
+private struct InvalidText {
+    path: String,
+    issue: UTF8Error,
+}
+
+private enum Change {
+    Same,
+    Changed(Formatted),
+}
+
+private const fn load(path: String) -> (Input, usize) throw FileError + SourceLimit + InvalidText {
+    let original = try {
+        read_source(path)?
+    } catch {
+        UTF8Error(issue) => throw InvalidText {
+            path: path,
+            issue: issue
+        },
+    };
+    let bytes = original.byte_length();
+    return (
+        Input {
+            path: path,
+            original: &&original
+        },
+        bytes
+    );
+}
+
+private const fn formatted(&&input: Input) -> Formatted throw InvalidSource {
+    let output = try {
+        format_text(input.original)?
+    } catch {
+        CompileError(issue) => throw InvalidSource {
+            input: &&input,
+            issue: issue
+        },
+    };
+    return {
+        input: &&input,
+        output: &&output
+    };
+}
+
+private const fn prepare_write(&&input: Input) -> Change throw InvalidSource {
+    let result = formatted(&&input)?;
+    return if result.output == result.input.original { .Same } else { .Changed(&&result) };
+}
+
+private const fn prepare_check(&&input: Input) -> bool throw InvalidSource {
+    let result = formatted(&&input)?;
+    return result.output != result.input.original;
+}
+
+private const fn publish(
+    changed: Formatted,
+    &path: String
+) throw FileError + SourceLimit + UTF8Error + FormatError {
+    path = report(changed.input.path)?;
+    if canonical(changed.input.path)? != changed.input.path
+        || read_source(changed.input.path)? != changed.input.original =>
+        throw FormatError {
+            message: "source changed during formatting",
+            ...
+        };
+    write_text(changed.input.path, changed.output)?;
+}
+
+private async fn run(&&command: Command) -> i32 {
+    var path: String = "stdin";
+
+    try {
+        match command.mode {
+            .Help(topic) => {
+                write_stdout(command_help(topic, stdout_width()))?;
+                return 0;
+            },
+            _ => {},
+        }
+        if !command.inputs.is_empty() && command.inputs[0] == "-" {
+            path = "stdin";
+            let original = await stdin().read_text(source_byte_limit)?;
+            let output = source(path, original)?;
+            if command.mode == .Check {
+                if output != original {
+                    write_stdout("stdin\n")?;
+                    return 1;
+                }
+            } else {
+                write_stdout(output)?;
+            }
+            return 0;
+        }
+        if command.mode == .Single {
+            path = command.inputs[0];
+            if status(path)? == .File {
+                write_stdout(source(path, read_source(path)?)?)?;
+                return 0;
+            }
+        }
+
+        // Complete syntax validation precedes publication of this batch.
+        let selected = if command.inputs.is_empty() {
+            path = ".";
+            select(["."])?
+        } else {
+            path = command.inputs[0];
+            select(command.inputs)?
+        };
+        let limit = try {
+            job_limit(0)?
+        } catch {
+            ProcessError(_) => 1usize
+        };
+        let options = MapOptions {
+            slots: if command.jobs == 1 || limit < 2 { 1usize } else { 2usize },
+            prefetch_bytes: 256 * 1024,
+        };
+        if command.mode == .Check {
+            let results = selected |> map_prepared(load, prepare_check, options)?;
+            var changed = false;
+            for index in 0..results.length() {
+                if results[index] {
+                    path = report(selected[index])?;
+                    write_stdout(f"{path}\n")?;
+                    changed = true;
+                }
+            }
+            return if changed { 1 } else { 0 };
+        }
+        let results = selected |> map_prepared(load, prepare_write, options)?;
+        for result in results {
+            match result {
+                .Changed(item) => publish(item, &path)?,
+                .Same => {},
+            }
+        }
+        return 0;
+    } catch {
+        InvalidSource(failure) => try {
+            eprint(
+                source_error(
+                    located_error(
+                        report(failure.input.path)?,
+                        failure.input.original.bytes,
+                        failure.issue
+                    )
+                )
+            )
+        } catch {
+            FileError(issue) => eprint(file(issue))
+        },
+        InvalidText(failure) => try {
+            eprint(encoding(.Path(report(failure.path)?), failure.issue.offset))
+        } catch {
+            FileError(issue) => eprint(file(issue))
+        },
+        ModuleError(issue) => eprint(source_error(issue)),
+        FormatError(issue) => eprint(
+            error(
+                .Path(if issue.path.is_empty() { path.as_str() } else { issue.path.as_str() }),
+                issue.message
+            )
+        ),
+        FileError(issue) => eprint(file(issue)),
+        SourceLimit(issue) => eprint(
+            error(.Path(issue.path), f"source exceeds the {issue.limit}-byte input limit")
+        ),
+        UTF8Error(issue) => eprint(encoding(.Path(path), issue.offset)),
+        StdinError(issue) => eprint(system(.Path("stdin"), "cannot read stdin", issue.code)),
+        StdoutError(issue) => eprint(system(.Path("stdout"), "cannot write stdout", issue.code)),
+        InputTooLarge(issue) => eprint(
+            error(.Path(path), f"input exceeds the {issue.limit}-byte limit")
+        ),
+    }
+    return 2;
+}
+
+private async fn main(args) {
+    var code = 2;
+    try {
+        let command = parse(args)?;
+        code = await run(&&command);
+    } catch {
+        FormatError(issue) => {
+            eprint(error(Site::Command, issue.message));
+            if issue.suggestion.is_empty() => eprint(help("run 'carven format --help' for usage"));
+            else => eprint(help(f"did you mean '{issue.suggestion}'?"));
+        },
+    }
+    finish(code);
+}

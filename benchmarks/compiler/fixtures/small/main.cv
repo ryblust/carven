@@ -1,0 +1,4 @@
+import math using doubled;
+import message using greeting;
+
+println(f"{greeting()} {doubled(21)}");

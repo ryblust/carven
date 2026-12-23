@@ -1,0 +1,84 @@
+import .helper using answer;
+import std::async using { Operation as Pending }
+import "provider.hpp" using carven::testing::fixtures::interop as api;
+import "provider.hpp" using carven::testing::fixtures::interop::{ Packet as ExternalPacket, make }
+import "provider.hpp" using { global_number }
+
+import(cpp) fn imported_number() -> i32 = ::carven::testing::fixtures::interop::number;
+import(cpp) fn declared_default() -> i32 = ::declared_default;
+
+import(cpp) async fn same_packet(
+    value: ExternalPacket,
+    original: u64
+) -> bool = ::carven::testing::fixtures::interop::same_packet;
+
+fn retained_packet(const tag: i32, value: ExternalPacket, original: u64) -> Pending<bool> =>
+    same_packet(value, original + (tag as u64));
+
+fn observed(&trace: i32, digit: i32) -> i32 {
+    trace = trace * 10 + digit;
+    return digit;
+}
+
+fn bump(&value: i32) {
+    value += 1;
+}
+
+fn read_packet(value: ExternalPacket, ignored: i32) -> i32 => value.value as i32;
+
+struct ColdFault {
+    code: i32
+}
+
+import(cpp) fn make_cold() -> Pending<i32> = ::carven::testing::fixtures::interop::make_cold;
+
+fn make_cold_failure() -> Pending<i32, throw ColdFault> =>
+    ::carven::testing::fixtures::interop::make_cold_failure<ColdFault>();
+
+import( cpp ) fn make_cold_void() -> Pending<void, throw ()> = ::carven::testing::fixtures::interop::make_cold_void;
+
+fn relay_cold(&&pending: Pending<i32>) -> Pending<i32> => pending;
+fn discard_cold(&&pending: Pending<i32>) {}
+fn discard_cold_failure(&&pending: Pending<i32, throw ColdFault>) {}
+fn discard_cold_void(&&pending: Pending<void>) {}
+fn observe_cold(pending: Pending<i32>) -> i32 => api::cold_status(pending) as i32;
+
+private async fn main() {
+    var trace = 0;
+    var object: ExternalPacket = api::make(observed(&trace, 1), observed(&trace, 2));
+    println(object.value as i32, trace);
+    let unit = (&object).add(observed(&trace, 3)) as void;
+    println(object.value as i32, trace, unit);
+    println(object.label() as String);
+    let selected = make(2, 3);
+    println(selected.value as i32);
+    println(
+        global_number() as i32,
+        ::carven::testing::fixtures::interop::number() as i32,
+        answer()
+    );
+    println(imported_number(), declared_default());
+    bump(&object.value);
+    api::touch(&object.value);
+    println(object.value as i32);
+    println(api::snapshot(object, api::reset(&object, 99) as i32) as i32, object.value as i32);
+    println(read_packet(object, api::reset(&object, 101) as i32), object.value as i32);
+
+    let pending = make_cold();
+    println(api::cold_created() as i32, api::cold_started() as i32, api::cold_destroyed() as i32);
+    let relayed = relay_cold(&&pending);
+    println(observe_cold(relayed));
+    discard_cold(&&relayed);
+    println(api::cold_created() as i32, api::cold_started() as i32, api::cold_destroyed() as i32);
+
+    let failure = make_cold_failure();
+    discard_cold_failure(&&failure);
+    println(api::cold_created() as i32, api::cold_started() as i32, api::cold_destroyed() as i32);
+
+    let empty = make_cold_void();
+    discard_cold_void(&&empty);
+    println(api::cold_created() as i32, api::cold_started() as i32, api::cold_destroyed() as i32);
+    let original = api::packet_address(&object) as u64;
+    let retained = retained_packet(0, object, original);
+    println(await retained);
+}

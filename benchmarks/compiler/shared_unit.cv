@@ -1,0 +1,220 @@
+import .shared_receipts using { ProductReceipt, absolute, need, product, snapshot }
+import .shared_replay using { Evidence, observe, replay_objects, save }
+import runner.process using capture;
+import runner.support using { BenchmarkError, digest, executable, native_driver }
+import runner.workspace using new_report;
+import std::collections using HashSet;
+import std::fs using {
+    FileError,
+    canonical,
+    create_directories,
+    join,
+    parent,
+    read_text,
+    status,
+    write_text
+}
+import std::json using { JSONValue, JSONValueError }
+import std::utf using { ends_with, LineCursor }
+
+private const unit = "modules/backend/cpp/body.cpp";
+private const tracked_header = "modules/backend/cpp/context.hpp";
+
+private fn usage() {
+    println("carven interpret run.cv -- shared-unit [--workspace DIR]");
+    println(
+        "Replay the paired Release carven and carven.test body.cpp receipts with the paired xclang."
+    );
+    println("Complete both products in the selected checkout before running this experiment.");
+}
+
+private fn symbols(text: str) -> HashSet<String> {
+    var set = HashSet<String>::new();
+    var cursor = LineCursor::new(text);
+    while {
+        match cursor.next() {
+            .Missing => break,
+            .Found(line) => {
+                if line.is_empty() => continue;
+                let owned: String = line;
+                set.insert(&&owned);
+            },
+        }
+    }
+    return set;
+}
+
+private fn link_one(
+    &evidence: Evidence,
+    root: str,
+    linked: str,
+    source: ProductReceipt,
+    object: str
+) -> String throw FileError + BenchmarkError + JSONValueError {
+    let nm = join(parent(source.object.argv[0]), "llvm-nm");
+    let name = source.name;
+    let prior = symbols(
+        capture(
+            nm,
+            ["-gUj", source.object.output],
+            root,
+            join(evidence.work, f"{name}-original-symbols.log")
+        )?
+    );
+    let shared = symbols(
+        capture(nm, ["-gUj", object], root, join(evidence.work, f"{name}-shared-symbols.log"))?
+    );
+    need(
+        !prior.is_empty() && prior.length() == shared.length(),
+        f"defined symbol counts differ for {name}"
+    )?;
+    for symbol in prior.values() {
+        need(shared.contains(symbol), f"replacement object for {name} is missing '{symbol}'")?;
+    }
+    let output = join(linked, f"bin/{name}");
+    var receipts: Vector<String> = [source.link_state];
+    var args = source.link;
+    var replaced = 0usize;
+    for index in 1..args.length() {
+        let argument = source.link[index].as_str();
+        if ends_with(argument, ".o") || ends_with(argument, ".a") {
+            let path = absolute(root, argument)?;
+            receipts.push(path);
+            if path == source.object.output {
+                args[index] = object;
+                replaced += 1;
+            }
+        }
+        if argument == "-cache_path_lto" {
+            need(
+                index + 2 < args.length() && args[index + 1] == "-Xlinker",
+                "unrecognized ThinLTO cache flag"
+            )?;
+            let cache = join(linked, f"{name}-private-thinlto");
+            create_directories(cache)?;
+            args[index + 2] = cache;
+        }
+    }
+    need(
+        replaced == 1,
+        f"link receipt for {name} does not consume the original object exactly once"
+    )?;
+    args.last() = output;
+    let before = snapshot(receipts)?;
+    let log = observe(&evidence, "link", f"link-{name}", root, args)?;
+    need(snapshot(receipts)? == before, f"original link inputs changed while replaying {name}")?;
+    need(status(output)? == .File, f"linker did not produce '{output}'")?;
+    var proof = JSONValue::object();
+    proof.set("link_receipt", JSONValue::string(source.link_state))?;
+    proof.set("accepted_inputs_digest", JSONValue::string(before))?;
+    proof.set("defined_symbols", JSONValue::unsigned_integer(shared.length() as u64))?;
+    proof.set("output", JSONValue::string(output))?;
+    proof.set("output_digest", JSONValue::string(digest(output)?))?;
+    proof.set("log", JSONValue::string(log))?;
+    evidence.phases.set(f"link-{name}", &&proof)?;
+    save(&evidence)?;
+    return output;
+}
+
+private fn replay(
+    &evidence: Evidence,
+    root: str
+) throw FileError + BenchmarkError + JSONValueError {
+    let products = [product(root, "carven", unit)?, product(root, "carven.test", unit)?];
+    var receipts = JSONValue::object();
+    let cxx = native_driver(join(root, "build/release/bin/carven"))?;
+    for input in products {
+        need(
+            input.object.argv[0] == cxx && input.prefix.argv[0] == cxx && input.link[0] == cxx,
+            "shared-unit needs object, PCH and link receipts from the checkout's xclang"
+        )?;
+        var verified = JSONValue::object();
+        verified.set("object", JSONValue::string(input.object.state))?;
+        verified.set("pch", JSONValue::string(input.prefix.state))?;
+        verified.set("link", JSONValue::string(input.link_state))?;
+        receipts.set(input.name, &&verified)?;
+    }
+    evidence.report.set("validated_producer_receipts", &&receipts)?;
+    save(&evidence)?;
+    let accepted = replay_objects(&evidence, root, products, unit, tracked_header)?;
+    // The report already owns Crafts. Tools in its bin/ find it directly.
+    let linked = evidence.work;
+    create_directories(join(linked, "bin"))?;
+    let compiler = link_one(&evidence, root, linked, products[0], accepted[0])?;
+    let tests = link_one(&evidence, root, linked, products[1], accepted[1])?;
+    let probe = join(linked, "probe.cv");
+    let generated = join(linked, "generated");
+    write_text(probe, "fn main() { println(6 * 7); }\n")?;
+    observe(&evidence, "smoke", "compiler-version", linked, [compiler, "--version"])?;
+    observe(
+        &evidence,
+        "smoke",
+        "compiler-codegen",
+        linked,
+        [compiler, "compile", probe, "-o", generated]
+    )?;
+    need(
+        status(join(generated, "modules/probe.cpp"))? == .File,
+        "the replayed compiler did not generate C++"
+    )?;
+    let interpreted = observe(
+        &evidence,
+        "smoke",
+        "compiler-interpret",
+        linked,
+        [compiler, "interpret", probe]
+    )?;
+    need(read_text(interpreted)? == "42\n", "the replayed compiler did not produce 42")?;
+    let scratch = join(linked, "test-scratch");
+    create_directories(scratch)?;
+    observe(
+        &evidence,
+        "smoke",
+        "inline-tests",
+        linked,
+        [executable("env")?, f"CARVEN_TEST_TMPDIR={scratch}", tests]
+    )?;
+}
+
+private fn main(args) throw FileError + BenchmarkError {
+    if args.length() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        usage();
+        return;
+    }
+    let project = canonical(".")?;
+    var requested = parent(project);
+    if !args.is_empty() {
+        if args.length() != 2 || args[0] != "--workspace" {
+            usage();
+            throw BenchmarkError::Usage;
+        }
+        requested = args[1];
+    }
+    let root = canonical(requested)?;
+    let work = new_report(project, "shared-unit")?;
+    let path = join(work, "receipt.json");
+    var evidence = Evidence {
+        work: work,
+        report: JSONValue::object(),
+        launches: JSONValue::array(),
+        phases: JSONValue::object(),
+    };
+    try {
+        evidence.report.set("status", JSONValue::string("incomplete"))?;
+        evidence.report.set("checkout", JSONValue::string(root))?;
+        evidence.report.set("unit", JSONValue::string(unit))?;
+        evidence.report.set("tracked_header", JSONValue::string(tracked_header))?;
+        evidence.report.set("digest_algorithm", JSONValue::string("Carven ByteDigest"))?;
+        save(&evidence)?;
+        replay(&evidence, root)?;
+        evidence.report.set("status", JSONValue::string("passed"))?;
+        save(&evidence)?;
+    } catch {
+        JSONValueError(error) => throw BenchmarkError::Evidence(path, error),
+        BenchmarkError(.Failed(message)) => {
+            eprintln(message);
+            throw BenchmarkError::Failed(message);
+        },
+    }
+    println(path);
+}

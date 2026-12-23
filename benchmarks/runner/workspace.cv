@@ -1,0 +1,31 @@
+import .support using BenchmarkError;
+import std::fs using {
+    FileError,
+    canonical,
+    create_directories,
+    create_directory_new,
+    join,
+    parent
+}
+
+fn new_workspace(root: str, prefix: str) -> String throw FileError {
+    create_directories(root)?;
+    var index = 1usize;
+    while {
+        let directory = join(root, f"{prefix}-{index}");
+        index += 1;
+        if create_directory_new(directory)? => return directory;
+    }
+}
+
+// The parent project's native header search excludes its own build tree.
+const fn reports_root(project: str) -> String => join(parent(project), "build/reports/benchmarks");
+
+fn new_report(project: str, suite: str) -> String throw FileError + BenchmarkError {
+    let reports = reports_root(project);
+    create_directories(reports)?;
+    if canonical(reports)? != reports => throw BenchmarkError::Failed(
+        f"report directory redirects outside its expected location: {reports}"
+    );
+    return new_workspace(reports, suite)?;
+}

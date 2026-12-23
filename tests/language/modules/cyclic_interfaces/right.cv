@@ -1,9 +1,0 @@
-import .left using LeftWrap;
-
-struct RightLeaf {
-    value: i32,
-}
-
-struct RightWrap {
-    left: LeftWrap,
-}

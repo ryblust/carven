@@ -1,0 +1,567 @@
+import .body using input;
+import .model using { Input, ProgramView, Transfer, copy_operand, selected, step }
+import .selection using enter_control_region;
+import .stack using { Machine, Work, acquire_result, bind_local, pop_value, push, trim_frame }
+import evaluation.operation.integer using compare;
+import evaluation.value.real using { real32_from_bits, real64_from_bits }
+import evaluation.value.access using integer_type;
+import evaluation.value.storage using {
+    temporary_mark,
+    Address,
+    bits,
+    detach_storage,
+    element,
+    own_storage,
+    storage_address,
+    text_matches,
+    truth,
+    value_real,
+    value_view,
+    object_row,
+}
+import semantic.body.operand using pattern_delivery;
+import semantic.program.model using { CheckedBindingTarget, CheckedPatternID }
+import source.text using Span;
+
+const fn trim_pattern_bindings(&machine: Machine, count: usize) =>
+    machine.tasks[machine.current].pattern_bindings.truncate(count);
+
+const fn trim_pattern_values(&machine: Machine, count: usize) =>
+    machine.tasks[machine.current].pattern_values.truncate(count);
+
+private const fn pattern_span(source: Input, machine: Machine, activation: usize) -> Span {
+    var index = machine.tasks[machine.current].pending.length();
+    while index != 0 {
+        index -= 1;
+        if machine.tasks[machine.current].pending[index].activation != activation => continue;
+        match machine.tasks[machine.current].pending[index].kind {
+            .BindPattern(_, span) => return span,
+            .MatchPattern(control, _, _, _, _)
+                | .CatchPattern(control, _, _, _, _, _) =>
+                return source.controls[
+                    control.index
+                ].span,
+            _ => {},
+        }
+    }
+    assert(false, "a pattern retains its source continuation");
+}
+
+const fn begin_binding_pattern(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    target: CheckedBindingTarget,
+    value: Address
+) {
+    match source.patterns[target.pattern.index].kind {
+        .Binding(local) => assert(
+            local == target.holder,
+            "a name target binds the whole value directly"
+        ),
+        .Product(_) => {
+            let base = machine.tasks[machine.current].pattern_bindings.length();
+            push(
+                &machine,
+                activation,
+                .PatternScope(base, machine.tasks[machine.current].pattern_values.length())
+            );
+            push(&machine, activation, .BindPattern(base, source.bindings[target.holder].span));
+            push(&machine, activation, .Pattern(target.pattern, value));
+        },
+        _ => assert(false, "binding targets contain names and tuple products"),
+    }
+}
+
+private const fn commit_pattern(
+    program: ProgramView,
+    &machine: Machine,
+    activation: usize,
+    count: usize
+) -> void throw Transfer {
+    let source = input(program, machine.tasks[machine.current].activations[activation].owner);
+    for index in count..machine.tasks[machine.current].pattern_bindings.length() {
+        let binding = machine.tasks[machine.current].pattern_bindings[index];
+        match source.patterns[binding.pattern.index].kind {
+            .Binding(local) => {
+                let delivered = pattern_delivery(program.type_contents, source.bindings[local]);
+                let value = match delivered {
+                    .Copy => {
+                        let object = selected(
+                            source.source,
+                            source.bindings[local].span,
+                            machine.state.result.memory,
+                            binding.value
+                        )?;
+                        let copied = copy_operand(
+                            source.source,
+                            source.bindings[local].span,
+                            object,
+                            &machine.state
+                        )?;
+                        storage_address(machine.state.result.memory, copied)
+                    },
+                    .Read | .Write => binding.value,
+                    .Move | .Owned => {
+                        let object = selected(
+                            source.source,
+                            source.bindings[local].span,
+                            machine.state.result.memory,
+                            binding.value
+                        )?;
+                        detach_storage(&machine.state.result.memory, object)
+                    },
+                };
+                bind_local(&machine, local, value, delivered != .Read && delivered != .Write);
+            },
+            _ => assert(false, "a candidate binding refers to a binding pattern"),
+        }
+    }
+    trim_pattern_bindings(&machine, count);
+}
+
+private const fn close_pattern(&machine: Machine, count: usize) {
+    let scope = machine.tasks[machine.current].pending.pop();
+    match scope.kind {
+        .PatternScope(base, projections) => {
+            assert(base == count, "a pattern closes its candidate scope");
+            trim_pattern_values(&machine, projections);
+        },
+        _ => assert(false, "pattern completion has its candidate scope"),
+    }
+}
+
+private const fn pattern_product(
+    program: ProgramView,
+    &machine: Machine,
+    activation: usize,
+    id: CheckedPatternID,
+    base: usize,
+    index: usize
+) {
+    let source = input(program, machine.tasks[machine.current].activations[activation].owner);
+    var child = CheckedPatternID {};
+    var available = false;
+    match source.patterns[id.index].kind {
+        .Product(fields) => {
+            if index < fields.length() {
+                child = fields[index].pattern;
+                available = true;
+            }
+        },
+        .EnumCase(_, fields) => {
+            if index < fields.length() {
+                child = fields[index];
+                available = true;
+            }
+        },
+        _ => assert(false, "a product cursor selects a product or enum payload"),
+    }
+    if available {
+        let selected = machine.tasks[machine.current].pattern_values[base + index];
+        push(&machine, activation, .PatternProduct(id, base, index + 1));
+        push(&machine, activation, .Pattern(child, selected));
+    } else {
+        trim_pattern_values(&machine, base);
+        push(&machine, activation, .PatternDone(true));
+    }
+}
+
+// Select the complete product before any child can execute endpoint effects.
+// Stable IDs retain the selected objects without copying their contents.
+private const fn begin_pattern_product(
+    program: ProgramView,
+    &machine: Machine,
+    activation: usize,
+    id: CheckedPatternID,
+    value: Address
+) -> void throw Transfer {
+    let source = input(program, machine.tasks[machine.current].activations[activation].owner);
+    let base = machine.tasks[machine.current].pattern_values.length();
+    let object = selected(
+        source.source,
+        pattern_span(source, machine, activation),
+        machine.state.result.memory,
+        value
+    )?;
+    match source.patterns[id.index].kind {
+        .Product(fields) => {
+            for field in fields {
+                let selected = element(machine.state.result.memory, object, field.index);
+                machine.tasks[machine.current].pattern_values.push(
+                    storage_address(machine.state.result.memory, selected)
+                );
+            }
+        },
+        .EnumCase(_, fields) => {
+            for index in 0..fields.length() {
+                let selected = element(machine.state.result.memory, object, index);
+                machine.tasks[machine.current].pattern_values.push(
+                    storage_address(machine.state.result.memory, selected)
+                );
+            }
+        },
+        _ => assert(false, "product projection selects a product or enum payload"),
+    }
+    pattern_product(program, &machine, activation, id, base, 0);
+}
+
+private const fn range_result(
+    source: Input,
+    machine: Machine,
+    activation: usize,
+    id: CheckedPatternID,
+    value: Address,
+    lower: u64,
+    upper: u64
+) -> bool throw Transfer {
+    let object = selected(
+        source.source,
+        pattern_span(source, machine, activation),
+        machine.state.result.memory,
+        value
+    )?;
+    let selected = bits(machine.state.result.memory, object);
+    let info = integer_type(source.program, source.patterns[id.index].value_type);
+    var accepted = true;
+    match source.patterns[id.index].kind {
+        .Range(first, last, inclusive) => {
+            match first {
+                .Present(_) => { accepted = compare(.GreaterEqual, info, selected, lower); },
+                .Absent => {},
+            }
+            match last {
+                .Present(_) => {
+                    accepted = accepted
+                        && compare(
+                            if inclusive { .LessEqual } else { .Less },
+                            info,
+                            selected,
+                            upper
+                        );
+                },
+                .Absent => {},
+            }
+        },
+        _ => assert(false, "range containment selects a range pattern"),
+    }
+    return accepted;
+}
+
+private const fn pattern_upper(
+    program: ProgramView,
+    &machine: Machine,
+    activation: usize,
+    id: CheckedPatternID,
+    value: Address,
+    lower: u64
+) -> void throw Transfer {
+    let source = input(program, machine.tasks[machine.current].activations[activation].owner);
+    match source.patterns[id.index].kind {
+        .Range(_, upper, _) => match upper {
+            .Present(bound) => {
+                push(&machine, activation, .PatternUpper(id, value, lower));
+                push(
+                    &machine,
+                    activation,
+                    .TemporaryScope(temporary_mark(machine.state.result.memory))
+                );
+                push(&machine, activation, .Expression(bound, .Value));
+            },
+            .Absent => {
+                let accepted = range_result(source, machine, activation, id, value, lower, 0)?;
+                push(&machine, activation, .PatternDone(accepted));
+            },
+        },
+        _ => assert(false, "an upper-bound cursor selects a range pattern"),
+    }
+}
+
+private const fn finish_pattern(
+    program: ProgramView,
+    &machine: Machine,
+    accepted: bool
+) -> void throw Transfer {
+    let continuation = machine.tasks[machine.current].pending.pop();
+    let activation = continuation.activation;
+    let source = input(program, machine.tasks[machine.current].activations[activation].owner);
+    match continuation.kind {
+        .BindPattern(base, _) => {
+            assert(accepted, "a binding target is nonfallible after type construction");
+            commit_pattern(program, &machine, activation, base)?;
+            close_pattern(&machine, base);
+        },
+        .PatternProduct(id, base, index) => {
+            if accepted {
+                pattern_product(program, &machine, activation, id, base, index);
+            } else {
+                trim_pattern_values(&machine, base);
+                push(&machine, activation, .PatternDone(false));
+            }
+        },
+        .PatternOr(id, value, index, base) => {
+            if accepted {
+                push(&machine, activation, .PatternDone(true));
+            } else {
+                trim_pattern_bindings(&machine, base);
+                match source.patterns[id.index].kind {
+                    .Or(alternatives) => {
+                        if index < alternatives.length() {
+                            push(&machine, activation, .PatternOr(id, value, index + 1, base));
+                            push(&machine, activation, .Pattern(alternatives[index], value));
+                        } else {
+                            push(&machine, activation, .PatternDone(false));
+                        }
+                    },
+                    _ => assert(false, "an alternative cursor selects an or-pattern"),
+                }
+            }
+        },
+        .MatchPattern(id, index, value, count, base) => {
+            if accepted {
+                commit_pattern(program, &machine, activation, base)?;
+                close_pattern(&machine, base);
+                match source.controls[id.index].kind {
+                    .Match(_, arms) => match arms[index].guard {
+                        .Absent => enter_control_region(
+                            source,
+                            &machine,
+                            activation,
+                            id,
+                            .Present(arms[index].body),
+                            count
+                        ),
+                        .Present(guard) => {
+                            push(&machine, activation, .MatchGuard(id, index, value, count));
+                            push(
+                                &machine,
+                                activation,
+                                .TemporaryScope(temporary_mark(machine.state.result.memory))
+                            );
+                            push(&machine, activation, .Expression(guard, .Value));
+                        },
+                    },
+                    _ => assert(false, "a match pattern selects a match arm"),
+                }
+            } else {
+                close_pattern(&machine, base);
+                trim_pattern_bindings(&machine, base);
+                machine.tasks[machine.current].pending.pop();
+                trim_frame(&machine, activation, count);
+                push(&machine, activation, .Match(id, index + 1, value, count));
+            }
+        },
+        .CatchPattern(id, index, alternative, failure, count, base) => {
+            if accepted {
+                commit_pattern(program, &machine, activation, base)?;
+                close_pattern(&machine, base);
+                machine.tasks[machine.current].pending.pop();
+                match source.controls[id.index].kind {
+                    .Try(attempt) => {
+                        machine.tasks[machine.current].activations[activation].caught.push({
+                            id: attempt.arms[index].id,
+                            failure: failure,
+                            ownership: .Owned(
+                                own_storage(&machine.state.result.memory, failure.value)
+                            )
+                        });
+                        push(
+                            &machine,
+                            activation,
+                            .CatchScope(count, machine.tasks[machine.current].values.length())
+                        );
+                        match attempt.arms[index].guard {
+                            .Absent => push(
+                                &machine,
+                                activation,
+                                .Region(attempt.arms[index].body, source.controls[id.index].role)
+                            ),
+                            .Present(guard) => {
+                                push(&machine, activation, .CatchGuard(id, index, failure, count));
+                                push(
+                                    &machine,
+                                    activation,
+                                    .TemporaryScope(temporary_mark(machine.state.result.memory))
+                                );
+                                push(&machine, activation, .Expression(guard, .Value));
+                            },
+                        }
+                    },
+                    _ => assert(false, "a catch pattern selects a catch arm"),
+                }
+            } else {
+                close_pattern(&machine, base);
+                trim_pattern_bindings(&machine, base);
+                push(
+                    &machine,
+                    activation,
+                    .CatchAlternative(id, index, alternative + 1, failure, count)
+                );
+            }
+        },
+        _ => assert(false, "a pattern resumes its innermost matching continuation"),
+    }
+}
+
+const fn advance_pattern(
+    program: ProgramView,
+    &machine: Machine,
+    work: Work
+) -> void throw Transfer {
+    let activation = work.activation;
+    let source = input(program, machine.tasks[machine.current].activations[activation].owner);
+    match work.kind {
+        .Pattern(id, value) => {
+            step(source, pattern_span(source, machine, activation), &machine.state)?;
+            match source.patterns[id.index].kind {
+                .Wildcard => push(&machine, activation, .PatternDone(true)),
+                .Binding(_) => {
+                    machine.tasks[machine.current].pattern_bindings.push({
+                        pattern: id,
+                        value: value
+                    });
+                    push(&machine, activation, .PatternDone(true));
+                },
+                .Integer(expected) => {
+                    let accepted = bits(
+                        machine.state.result.memory,
+                        selected(
+                            source.source,
+                            pattern_span(source, machine, activation),
+                            machine.state.result.memory,
+                            value
+                        )?
+                    ) == expected;
+                    push(&machine, activation, .PatternDone(accepted));
+                },
+                .Floating(expected) => {
+                    let memory = machine.state.result.memory;
+                    let object = selected(
+                        source.source,
+                        pattern_span(source, machine, activation),
+                        memory,
+                        value
+                    )?;
+                    let accepted = match object_row(memory, object.index)[0].kind {
+                        .Real32(number) => number == real32_from_bits(expected as u32),
+                        _ =>
+                            value_real(value_view(memory.values), object) == real64_from_bits(
+                                expected
+                            ),
+                    };
+                    push(&machine, activation, .PatternDone(accepted));
+                },
+                .Boolean(expected) => {
+                    let accepted = truth(
+                        machine.state.result.memory,
+                        selected(
+                            source.source,
+                            pattern_span(source, machine, activation),
+                            machine.state.result.memory,
+                            value
+                        )?
+                    ) == expected;
+                    push(&machine, activation, .PatternDone(accepted));
+                },
+                .Text(expected) => {
+                    let accepted = text_matches(
+                        machine.state.result.memory,
+                        selected(
+                            source.source,
+                            pattern_span(source, machine, activation),
+                            machine.state.result.memory,
+                            value
+                        )?,
+                        expected
+                    );
+                    push(&machine, activation, .PatternDone(accepted));
+                },
+                .Character(expected) => {
+                    let object = selected(
+                        source.source,
+                        pattern_span(source, machine, activation),
+                        machine.state.result.memory,
+                        value
+                    )?;
+                    let accepted = match object_row(
+                        machine.state.result.memory,
+                        object.index
+                    )[0].kind {
+                        .Character(actual) => actual == expected,
+                        _ => false,
+                    };
+                    push(&machine, activation, .PatternDone(accepted));
+                },
+                .Product(_) => begin_pattern_product(program, &machine, activation, id, value)?,
+                .EnumCase(item, _) => {
+                    let object = selected(
+                        source.source,
+                        pattern_span(source, machine, activation),
+                        machine.state.result.memory,
+                        value
+                    )?;
+                    let accepted = match object_row(
+                        machine.state.result.memory,
+                        object.index
+                    )[0].kind {
+                        .Enum(actual, _) => actual == item,
+                        _ => {
+                            assert(false, "an enum pattern selects an enum value");
+                        },
+                    };
+                    if accepted {
+                        begin_pattern_product(program, &machine, activation, id, value)?;
+                    } else {
+                        push(&machine, activation, .PatternDone(false));
+                    }
+                },
+                .Or(alternatives) => {
+                    push(
+                        &machine,
+                        activation,
+                        .PatternOr(
+                            id,
+                            value,
+                            1,
+                            machine.tasks[machine.current].pattern_bindings.length()
+                        )
+                    );
+                    push(&machine, activation, .Pattern(alternatives[0], value));
+                },
+                .Range(lower, _, _) => match lower {
+                    .Present(bound) => {
+                        push(&machine, activation, .PatternLower(id, value));
+                        push(
+                            &machine,
+                            activation,
+                            .TemporaryScope(temporary_mark(machine.state.result.memory))
+                        );
+                        push(&machine, activation, .Expression(bound, .Value));
+                    },
+                    .Absent => pattern_upper(program, &machine, activation, id, value, 0)?,
+                },
+            }
+        },
+        .PatternDone(accepted) => finish_pattern(program, &machine, accepted)?,
+        .PatternLower(id, value) => {
+            match source.patterns[id.index].kind {
+                .Range(.Present(bound), _, _) => acquire_result(source, &machine, bound, .Value)?,
+                _ => assert(false, "a lower-bound continuation has a lower expression"),
+            }
+            let selected = pop_value(&machine);
+            let lower = bits(machine.state.result.memory, selected.object);
+            pattern_upper(program, &machine, activation, id, value, lower)?;
+        },
+        .PatternUpper(id, value, lower) => {
+            match source.patterns[id.index].kind {
+                .Range(_, .Present(bound), _) => acquire_result(source, &machine, bound, .Value)?,
+                _ => assert(false, "an upper-bound continuation has an upper expression"),
+            }
+            let selected = pop_value(&machine);
+            let upper = bits(machine.state.result.memory, selected.object);
+            let accepted = range_result(source, machine, activation, id, value, lower, upper)?;
+            push(&machine, activation, .PatternDone(accepted));
+        },
+        _ => assert(false, "work belongs to a matching continuation"),
+    }
+}

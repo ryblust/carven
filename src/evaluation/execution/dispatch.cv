@@ -1,0 +1,901 @@
+import .body using { body_initializers, input, root_index }
+import .call using { call, construct_operation, return_from_call }
+import .constant using { begin_constant, finish_constant, project_constant, read_constant }
+import .diagnostic using trace_statement;
+import .expr using binary;
+import .group using select_group;
+import .loop using { advance_loop, begin_for, begin_while }
+import .model using {
+    ExecutionRequest,
+    Input,
+    observe_branch,
+    ProgramView,
+    Transfer,
+    copy_operand,
+    transfer_error,
+    selected,
+    step,
+    tracing
+}
+import .operands using {
+    resume_operands,
+    commit_integer,
+    immediate_assignment,
+    immediate_binding,
+    initialize_integer,
+    begin_expression,
+    compare_integers,
+    continuous,
+    immediate_condition,
+}
+import .pattern using { begin_binding_pattern, advance_pattern }
+import .report using { observe_report_logic, report_failure }
+import .selection using { advance_if, begin_static_header, enter_control_region }
+import .stack using {
+    frame_bindings,
+    RegionUse,
+    region_use,
+    region_tail,
+    local_slot,
+    push_unit,
+    acquire_result,
+    Work,
+    Machine,
+    push,
+    pop_value,
+    clean_temporary_scope,
+    restore_context,
+    restore_root,
+    close_activation,
+    trim_frame,
+    bind_local,
+    close_catch,
+}
+import .task using { begin_drain, drain_children, observe_child, start_child }
+import .unwind using unwind;
+import .wait using activate_operation;
+import evaluation.value.access using { atom_type, unit }
+import evaluation.value.storage using {
+    temporary_mark,
+    Address,
+    ObjectID,
+    own_storage,
+    release_storage,
+    storage_address,
+    text,
+    truth,
+    object_type,
+}
+import evaluation.value.transfer using assign_prepared;
+import semantic.body.operand using match_subject_use;
+import semantic.callable.contracts using function_source;
+import semantic.callable.equations using canonical_equation;
+import semantic.program.model using {
+    CheckedReport,
+    CheckedStatementKind,
+    ControlID,
+    RegionID,
+    ReportMessage,
+    ValueID
+}
+import semantic.type.canonical using { AssignmentOperation, assignment_binary, same_type }
+import source.text using Span;
+import std::collections using Lookup;
+
+// Both execution modes must decide whether a message is needed before
+// evaluating it. False means the caller must report the failure now.
+const fn continue_report(
+    program: ProgramView,
+    &machine: Machine,
+    activation: usize,
+    id: ValueID,
+    report: CheckedReport,
+    passed: bool,
+    explanation: String
+) -> bool {
+    if passed {
+        push_unit(program, &machine);
+        return true;
+    }
+    match report.message {
+        .Present(message) => {
+            push(&machine, activation, .ReportMessage(id, explanation));
+            push(&machine, activation, .Expression(message, .Read));
+            return true;
+        },
+        .Absent => return false,
+    }
+}
+
+private const fn activation_input(
+    program: ProgramView,
+    machine: Machine,
+    activation: usize
+) -> Input =>
+    input(program, machine.tasks[machine.current].activations[activation].owner);
+
+// A condition only needs a continuation when it has outstanding operands
+// or the driver can observe the handoff. Never revisit a resumed condition.
+private const fn choose_if(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    id: ControlID,
+    start: usize,
+    prior: Lookup<bool>,
+    direct: bool
+) -> void throw Transfer {
+    match source.controls[id.index].kind {
+        .If(arms, other) => {
+            var index = start;
+            var result = prior;
+            while direct && index < arms.length() {
+                match result {
+                    .Found(true) => break,
+                    .Found(false) => { result = .Missing; },
+                    .Missing => {
+                        let condition = arms[index].condition;
+                        if !immediate_condition(source, machine, condition) => break;
+                        if compare_integers(source, &machine, activation, condition, .Missing)? {
+                            result = .Found(true);
+                            break;
+                        }
+                    },
+                }
+                index += 1;
+            }
+            match advance_if(&machine, activation, id, index, arms, other, result, true) {
+                .Found(selected) => enter_control_region(
+                    source,
+                    &machine,
+                    activation,
+                    id,
+                    selected,
+                    frame_bindings(machine.tasks[machine.current], activation).length()
+                ),
+                .Missing => {},
+            }
+        },
+        _ => assert(false, "if continuation has an if operation"),
+    }
+}
+
+private const fn advance_control(
+    source: Input,
+    &machine: Machine,
+    activation: usize,
+    id: ControlID,
+    direct: bool
+) -> void throw Transfer {
+    let control = addressof(source.controls[id.index]);
+    match control->kind {
+        .If(_, _) => {
+            if control->needs_preparation =>
+                begin_static_header(&machine, activation, .Control(id));
+            if direct && !control->needs_preparation {
+                choose_if(source, &machine, activation, id, 0, .Missing, true)?;
+            } else {
+                push(&machine, activation, .If(id, 0));
+            }
+        },
+        .Match(subject, _) => {
+            if control->needs_preparation =>
+                begin_static_header(&machine, activation, .Control(id));
+            push(&machine, activation, .MatchSubject(id));
+            push(
+                &machine,
+                activation,
+                .Expression(subject, match_subject_use(source.expressions[subject.index]))
+            );
+        },
+        .Try(attempt) => {
+            push(&machine, activation, .Try(id, machine.tasks[machine.current].values.length()));
+            push(&machine, activation, .Region(attempt.body, control->role));
+        },
+        .Region(body) => push(&machine, activation, .Region(body, control->role)),
+    }
+}
+
+const fn assignment_place(
+    &machine: Machine,
+    activation: usize,
+    source: usize,
+    span: Span,
+    operation: AssignmentOperation,
+    value: ValueID
+) throw Transfer {
+    let place = pop_value(&machine);
+    let object = selected(source, span, machine.state.result.memory, place)?;
+    let previous = if operation == .Set {
+        object
+    } else {
+        copy_operand(source, span, object, &machine.state)?
+    };
+    push(&machine, activation, .AssignmentValue(place, previous, operation, value, span));
+    push(&machine, activation, .Expression(value, .Value));
+}
+
+const fn assignment_value(
+    program: ProgramView,
+    &machine: Machine,
+    source: usize,
+    span: Span,
+    place: Address,
+    previous: ObjectID,
+    operation: AssignmentOperation
+) throw Transfer {
+    let value = pop_value(&machine);
+    let target = selected(source, span, machine.state.result.memory, place)?;
+    let object = selected(source, span, machine.state.result.memory, value)?;
+    if operation == .Set {
+        assign_prepared(&machine.state.result.memory, target, object);
+    } else {
+        let result = binary(
+            program,
+            source,
+            assignment_binary(operation),
+            object_type(machine.state.result.memory, target.index),
+            previous,
+            object,
+            span,
+            &machine.state
+        )?;
+        assign_prepared(&machine.state.result.memory, target, result);
+    }
+}
+
+const fn schedule(&machine: Machine, activation: usize, kind: CheckedStatementKind) {
+    match kind {
+        .Assign(target, operation, value) => {
+            push(&machine, activation, .AssignmentPlace(target, operation, value));
+            push(&machine, activation, .Expression(target, .Place));
+        },
+        .Return(value) => {
+            push(&machine, activation, .Return(value));
+            push(&machine, activation, .Expression(value, .Value));
+        },
+        .Expression(value) => {
+            push(&machine, activation, .Discard);
+            push(&machine, activation, .Expression(value, .Value));
+        },
+        .Control(id) => push(&machine, activation, .Control(id)),
+        _ => assert(false, "expected a value statement"),
+    }
+}
+
+private const fn advance_statement(
+    program: ProgramView,
+    &machine: Machine,
+    activation: usize,
+    region_id: RegionID,
+    start: usize,
+    result: RegionUse,
+    bounded: bool
+) -> void throw Transfer {
+    let source = activation_input(program, machine, activation);
+    let body = addressof(source.regions[region_id.index]);
+    var index = start;
+    // A completed scalar statement has no outstanding work or cleanup.
+    // Keep its successor in the frame until something needs to resume.
+    let direct = continuous(machine, activation, bounded);
+    if index < body->statements.length() && direct {
+        while index < body->statements.length() {
+            let statement = addressof(body->statements[index]);
+            match statement->kind {
+                .Bind(target, value) if immediate_binding(source, target, value) => {
+                    step(source, statement->span, &machine.state)?;
+                    initialize_integer(source, &machine, activation, target, value, .Missing)?;
+                },
+                .Assign(target, operation, value) if immediate_assignment(
+                    source,
+                    target,
+                    value,
+                    true
+                ) => {
+                    step(source, statement->span, &machine.state)?;
+                    commit_integer(
+                        source,
+                        &machine,
+                        activation,
+                        target,
+                        operation,
+                        value,
+                        .Missing
+                    )?;
+                },
+                _ => break,
+            }
+            index += 1;
+        }
+    }
+    if index == body->statements.length() {
+        if !region_tail(&machine, activation, result, body->result) => return;
+        match body->result {
+            .Absent => push_unit(program, &machine),
+            .Present(value) => {
+                if !machine.state.branches.is_empty() => observe_branch(
+                    &machine.state.branches,
+                    source.source,
+                    source.expressions[value.index].span
+                );
+                push(&machine, activation, .RegionResult(value));
+                push(
+                    &machine,
+                    activation,
+                    .TemporaryScope(temporary_mark(machine.state.result.memory))
+                );
+                push(&machine, activation, .Expression(value, .Value));
+            },
+        }
+        return;
+    }
+    if !machine.state.branches.is_empty() =>
+        observe_branch(&machine.state.branches, source.source, body->statements[index].span);
+    if tracing(machine.state) =>
+        trace_statement(program, &machine, source.source, body->statements[index].span);
+    step(source, body->statements[index].span, &machine.state)?;
+    if body->statements[index].exits.normal =>
+        push(&machine, activation, .Statements(region_id, index + 1, result));
+    match body->statements[index].kind {
+        .Assign(target, operation, value) if immediate_assignment(source, target, value, false) =>
+            return commit_integer(
+                source,
+                &machine,
+                activation,
+                target,
+                operation,
+                value,
+                .Missing
+            )?,
+        _ => {},
+    }
+    push(&machine, activation, .TemporaryScope(temporary_mark(machine.state.result.memory)));
+    match body->statements[index].kind {
+        .StartChild(local, value) => {
+            push(&machine, activation, .ChildStart(local, value));
+            push(&machine, activation, .Expression(value, .Value));
+        },
+        .Bind(target, value) => {
+            push(&machine, activation, .Bind(target, value));
+            push(&machine, activation, .Expression(value, .Value));
+        },
+        .RestoreOwner(id, value) => {
+            push(&machine, activation, .RestoreOwner(id, value));
+            push(&machine, activation, .Expression(value, .Value));
+        },
+        .ReturnVoid => throw .Return(unit(program, &machine.state)),
+        .Control(id) if direct => advance_control(source, &machine, activation, id, true)?,
+        .Assign(_, _, _) | .Return(_) | .Expression(_) | .Control(_) =>
+            schedule(&machine, activation, body->statements[index].kind),
+        .Break => throw .Break,
+        .Continue => throw .Continue,
+        .Throw(value) => {
+            push(&machine, activation, .Throw(value, body->statements[index].span));
+            push(&machine, activation, .Expression(value, .Value));
+        },
+        .Rethrow(id) => {
+            for index in 0..machine.tasks[machine.current].activations[activation].caught.length() {
+                if machine.tasks[machine.current].activations[activation].caught[index].id.index == id.index {
+                    let failure = machine.tasks[machine.current].activations[activation].caught[index].failure;
+                    machine.tasks[machine.current].activations[activation].caught[index].ownership = .Borrowed;
+                    throw .Failure(failure);
+                }
+            }
+            assert(false, "checked rethrow has a caught failure");
+        },
+        .While(condition, child, steps) => begin_while(
+            source,
+            &machine,
+            activation,
+            {
+                condition: condition,
+                body: child,
+                steps: steps,
+                span: body->statements[index].span,
+                direct: false
+            },
+            bounded
+        )?,
+        .For(_) => begin_for(source, &machine, activation, region_id, index),
+        .ExpandedLoop(_) => push(&machine, activation, .Expanded(region_id, index, 0)),
+    }
+}
+
+// Bound native nesting independently of the language step budget.
+// An observed or sliced drive retains each original suspension point.
+private const fn expression_depth(machine: Machine, activation: usize, bounded: bool) -> usize =>
+    if continuous(machine, activation, bounded) { 4 } else { 0 };
+
+const fn advance_one(
+    program: ProgramView,
+    &machine: Machine,
+    work: Work,
+    bounded: bool
+) -> void throw Transfer + ExecutionRequest {
+    let activation = work.activation;
+    match work.kind {
+        .AwaitNative(_) | .CompleteNative(_) => assert(
+            false,
+            "native await work is advanced by the driver"
+        ),
+        .Expression(id, use) => {
+            let source = activation_input(program, machine, activation);
+            let depth = expression_depth(machine, activation, bounded);
+            begin_expression(source, &machine, activation, id, use, depth)?;
+        },
+        .Operands(id, index, base, use, phase) => {
+            let source = activation_input(program, machine, activation);
+            let depth = expression_depth(machine, activation, bounded);
+            resume_operands(source, &machine, activation, id, index, base, use, phase, depth)?;
+        },
+        .Acquired(id, use) => {
+            let source = activation_input(program, machine, activation);
+            acquire_result(source, &machine, id, use)?;
+        },
+        .Propagate | .Try(_, _) => {},
+        .Freeze(context, _) | .StaticHeader(_, context) => {
+            restore_context(&machine, context);
+        },
+        .ReportLogicalRight(condition, right, left) => {
+            let source = activation_input(program, machine, activation);
+            acquire_result(source, &machine, right, .Value)?;
+            let values: [Address] = machine.tasks[machine.current].values;
+            let value = values.last();
+            if !truth(machine.state.result.memory, value.object) =>
+                observe_report_logic(source, &machine, activation, condition, left, true);
+        },
+        .ReportCondition(id, explanation) => {
+            let source = activation_input(program, machine, activation);
+            match source.expressions[id.index].kind {
+                .Report(report) => {
+                    var passed = false;
+                    match report.condition {
+                        .Present(condition) => {
+                            acquire_result(source, &machine, condition, .Value)?;
+                            let value = pop_value(&machine);
+                            passed = truth(machine.state.result.memory, value.object);
+                        },
+                        .Absent => {},
+                    }
+                    if !continue_report(
+                        program,
+                        &machine,
+                        activation,
+                        id,
+                        report,
+                        passed,
+                        explanation
+                    ) {
+                        let message = ReportMessage::Absent;
+                        report_failure(source, id, &&message, explanation, &machine)?;
+                        push_unit(program, &machine);
+                    }
+                },
+                _ => assert(false, "report continuation has a checked report operation"),
+            }
+        },
+        .ReportMessage(id, explanation) => {
+            let source = activation_input(program, machine, activation);
+            match source.expressions[id.index].kind {
+                .Report(report) => match report.message {
+                    .Present(message) => {
+                        acquire_result(source, &machine, message, .Read)?;
+                        let value = pop_value(&machine);
+                        let content = text(machine.state.result.memory, value.object);
+                        let delivered = ReportMessage::Present(&&content);
+                        report_failure(source, id, &&delivered, explanation, &machine)?;
+                        push_unit(program, &machine);
+                    },
+                    .Absent => assert(false, "a message continuation has a message expression"),
+                },
+                _ => assert(false, "report continuation has a checked report operation"),
+            }
+        },
+        .Discard => {
+            pop_value(&machine);
+        },
+        .Control(id) => {
+            let source = activation_input(program, machine, activation);
+            advance_control(
+                source,
+                &machine,
+                activation,
+                id,
+                continuous(machine, activation, bounded)
+            )?;
+        },
+        .If(id, index) | .IfSelected(id, index) => {
+            let source = activation_input(program, machine, activation);
+            let prior: Lookup<bool> = match work.kind {
+                .IfSelected(_, _) => {
+                    let value = pop_value(&machine);
+                    .Found(truth(machine.state.result.memory, value.object))
+                },
+                _ => .Missing,
+            };
+            choose_if(
+                source,
+                &machine,
+                activation,
+                id,
+                index,
+                prior,
+                continuous(machine, activation, bounded)
+            )?;
+        },
+        .MatchSubject(id) => {
+            let source = activation_input(program, machine, activation);
+            match source.controls[id.index].kind {
+                .Match(subject, _) => acquire_result(
+                    source,
+                    &machine,
+                    subject,
+                    match_subject_use(source.expressions[subject.index])
+                )?,
+                _ => assert(false, "match preparation has a match operation"),
+            }
+            let value = pop_value(&machine);
+            match source.controls[id.index].kind {
+                .Match(subject, _) if !source.expressions[subject.index].has_place => push(
+                    &machine,
+                    activation,
+                    .Retained(value)
+                ),
+                _ => {},
+            }
+            push(
+                &machine,
+                activation,
+                .Match(
+                    id,
+                    0,
+                    value,
+                    frame_bindings(machine.tasks[machine.current], activation).length()
+                )
+            );
+        },
+        .Match(id, index, value, count) => {
+            let source = activation_input(program, machine, activation);
+            match source.controls[id.index].kind {
+                .Match(_, arms) => {
+                    if index >= arms.length() => throw transfer_error(
+                        source.source,
+                        source.controls[id.index].span,
+                        "match patterns are not exhaustive; no arm accepted the subject"
+                    );
+                    trim_frame(&machine, activation, count);
+                    push(
+                        &machine,
+                        activation,
+                        .Scope(count, machine.tasks[machine.current].values.length())
+                    );
+                    let base = machine.tasks[machine.current].pattern_bindings.length();
+                    push(
+                        &machine,
+                        activation,
+                        .PatternScope(base, machine.tasks[machine.current].pattern_values.length())
+                    );
+                    push(&machine, activation, .MatchPattern(id, index, value, count, base));
+                    push(&machine, activation, .Pattern(arms[index].pattern, value));
+                },
+                _ => assert(false, "match continuation has a match operation"),
+            }
+        },
+        .MatchGuard(id, index, subject, count) => {
+            let selected = pop_value(&machine);
+            if truth(machine.state.result.memory, selected.object) {
+                let source = activation_input(program, machine, activation);
+                match source.controls[id.index].kind {
+                    .Match(_, arms) => enter_control_region(
+                        source,
+                        &machine,
+                        activation,
+                        id,
+                        .Present(arms[index].body),
+                        count
+                    ),
+                    _ => assert(false, "match continuation has a match operation"),
+                }
+            } else {
+                machine.tasks[machine.current].pending.pop();
+                trim_frame(&machine, activation, count);
+                push(&machine, activation, .Match(id, index + 1, subject, count));
+            }
+        },
+        .Scope(count, _) => trim_frame(&machine, activation, count),
+        .TemporaryScope(mark) => clean_temporary_scope(&machine, mark, .Missing),
+        .Retained(address) => release_storage(&machine.state.result.memory, address),
+        .Pattern(_, _)
+            | .PatternDone(_)
+            | .PatternLower(_, _)
+            | .PatternUpper(_, _, _) => advance_pattern(program, &machine, work)?,
+        .Catch(id, index, failure) => {
+            let source = activation_input(program, machine, activation);
+            match source.controls[id.index].kind {
+                .Try(attempt) => {
+                    if index == attempt.arms.length() {
+                        throw Transfer::Failure(failure);
+                    }
+                    let count = frame_bindings(machine.tasks[machine.current], activation).length();
+                    push(
+                        &machine,
+                        activation,
+                        .Scope(count, machine.tasks[machine.current].values.length())
+                    );
+                    push(&machine, activation, .CatchAlternative(id, index, 0, failure, count));
+                },
+                _ => assert(false, "catch continuation has a try operation"),
+            }
+        },
+        .CatchAlternative(id, index, alternative, failure, count) => {
+            let source = activation_input(program, machine, activation);
+            match source.controls[id.index].kind {
+                .Try(attempt) => {
+                    if alternative == attempt.arms[index].alternatives.length() {
+                        machine.tasks[machine.current].pending.pop();
+                        trim_frame(&machine, activation, count);
+                        push(&machine, activation, .Catch(id, index + 1, failure));
+                    } else {
+                        let candidate = attempt.arms[index].alternatives[alternative];
+                        let matches = match candidate.kind {
+                            .Wildcard => true,
+                            .Typed(type, _) => same_type(
+                                object_type(machine.state.result.memory, failure.value.index),
+                                type
+                            ),
+                        };
+                        if matches {
+                            let base = machine.tasks[machine.current].pattern_bindings.length();
+                            push(
+                                &machine,
+                                activation,
+                                .PatternScope(
+                                    base,
+                                    machine.tasks[machine.current].pattern_values.length()
+                                )
+                            );
+                            push(
+                                &machine,
+                                activation,
+                                .CatchPattern(id, index, alternative, failure, count, base)
+                            );
+                            match candidate.kind {
+                                .Wildcard => push(&machine, activation, .PatternDone(true)),
+                                .Typed(_, pattern) => push(
+                                    &machine,
+                                    activation,
+                                    .Pattern(
+                                        pattern,
+                                        storage_address(machine.state.result.memory, failure.value)
+                                    )
+                                ),
+                            }
+                        } else {
+                            push(
+                                &machine,
+                                activation,
+                                .CatchAlternative(id, index, alternative + 1, failure, count)
+                            );
+                        }
+                    }
+                },
+                _ => assert(false, "a catch alternative selects a try operation"),
+            }
+        },
+        .CatchGuard(id, index, failure, count) => {
+            let selected = pop_value(&machine);
+            if truth(machine.state.result.memory, selected.object) {
+                let source = activation_input(program, machine, activation);
+                match source.controls[id.index].kind {
+                    .Try(attempt) => push(
+                        &machine,
+                        activation,
+                        .Region(attempt.arms[index].body, source.controls[id.index].role)
+                    ),
+                    _ => assert(false, "catch continuation has a try operation"),
+                }
+            } else {
+                machine.tasks[machine.current].pending.pop();
+                machine.tasks[machine.current].activations[activation].caught.pop();
+                trim_frame(&machine, activation, count);
+                push(&machine, activation, .Catch(id, index + 1, failure));
+            }
+        },
+        .CatchScope(count, _) => {
+            close_catch(&machine, activation);
+            trim_frame(&machine, activation, count);
+        },
+        .Region(region_id, role) => {
+            let base = machine.tasks[machine.current].values.length();
+            let result = region_use(role, base);
+            push(
+                &machine,
+                activation,
+                .Scope(frame_bindings(machine.tasks[machine.current], activation).length(), base)
+            );
+            advance_statement(program, &machine, activation, region_id, 0, result, bounded)?;
+        },
+        .Statements(region_id, index, result) => advance_statement(
+            program,
+            &machine,
+            activation,
+            region_id,
+            index,
+            result,
+            bounded
+        )?,
+        .RegionResult(id) => {
+            let source = activation_input(program, machine, activation);
+            acquire_result(source, &machine, id, .Value)?;
+        },
+        .ChildStart(local, expression) => {
+            let source = activation_input(program, machine, activation);
+            acquire_result(source, &machine, expression, .Value)?;
+            start_child(source, &machine, activation, local, expression);
+        },
+        .ActivateChild(waiting) => {
+            activate_operation(program, &machine, activation, waiting, 0)?;
+        },
+        .SelectGroup(group) => select_group(program, &machine, activation, group)?,
+        .ObserveChild(id) => {
+            let source = activation_input(program, machine, activation);
+            observe_child(source, &machine, activation, id, true)?;
+        },
+        .ResumeYield(source, span, checkpoint) => {
+            if checkpoint && machine.tasks[machine.current].cancelled =>
+                throw Transfer::Cancelled(source, span);
+            push_unit(program, &machine);
+        },
+        .ChildScope(count, base, first) => {
+            push(&machine, activation, .Scope(count, base));
+            begin_drain(&machine, activation, first, false);
+        },
+        .DrainChildren(first) => drain_children(&machine, activation, first),
+        .ResumeTransfer => {
+            throw machine.tasks[machine.current].transfers.pop();
+        },
+        .Bind(target, expression) => {
+            let source = activation_input(program, machine, activation);
+            acquire_result(source, &machine, expression, .Value)?;
+            let value = pop_value(&machine);
+            bind_local(&machine, target.holder, value, true);
+            begin_binding_pattern(source, &machine, activation, target, value);
+        },
+        .RestoreOwner(id, expression) => {
+            let source = activation_input(program, machine, activation);
+            acquire_result(source, &machine, expression, .Value)?;
+            let value = pop_value(&machine);
+            let slot = local_slot(machine.tasks[machine.current], activation, id);
+            let binding = addressof(&machine.tasks[machine.current].bindings[slot]);
+            match binding->storage {
+                .Owned(address) => release_storage(&machine.state.result.memory, address),
+                // A different path may have taken the owner before this join.
+                .Integer(_) => {},
+                .Borrowed(_) => assert(false, "restoration targets an owned local"),
+            }
+            binding->storage = .Owned(own_storage(&machine.state.result.memory, value.object));
+        },
+        .AssignmentPlace(target, operation, value) => {
+            let source = activation_input(program, machine, activation);
+            assignment_place(
+                &machine,
+                activation,
+                source.source,
+                source.expressions[target.index].span,
+                operation,
+                value
+            )?;
+        },
+        .AssignmentValue(place, previous, operation, expression, span) => {
+            let source = activation_input(program, machine, activation);
+            acquire_result(source, &machine, expression, .Value)?;
+            assignment_value(program, &machine, source.source, span, place, previous, operation)?;
+        },
+        .Return(id) => {
+            let source = activation_input(program, machine, activation);
+            acquire_result(source, &machine, id, .Value)?;
+            throw Transfer::Return(pop_value(&machine).object);
+        },
+        .Throw(id, span) => {
+            let source = activation_input(program, machine, activation);
+            acquire_result(source, &machine, id, .Value)?;
+            let value = pop_value(&machine);
+            throw Transfer::Failure({
+                source: source.source,
+                span: span,
+                value: value.object,
+                phase: .Propagated,
+                ...
+            });
+        },
+        .Invoke(invocation) => try {
+            call(program, &machine, activation, invocation, bounded)?;
+        } catch {
+            ExecutionRequest(.EnumCode(_)) => {
+                machine.tasks[machine.current].pending.push(work);
+                rethrow;
+            },
+        },
+        .Cold(invocation, value_type) => {
+            construct_operation(
+                program,
+                &machine,
+                invocation,
+                value_type,
+                .Source(invocation.target.index)
+            );
+        },
+        .AwaitInstance(waiting) => {
+            machine.tasks[machine.current].pending.push(work);
+            let callable = match waiting.target {
+                .Source(callable) => callable,
+                .Instance(id) => program.functions[id.index].callable,
+            };
+            throw ExecutionRequest::Instance(callable);
+        },
+        .FunctionExit(invocation) => {
+            let function = addressof(program.functions[invocation.target.index]);
+            let signature = canonical_equation(program.callables, function->callable);
+            if !same_type(signature.result, atom_type(program, .Void)) {
+                let location = function_source(program.declarations, program.callables, *function);
+                // Keep the exit marker so the ordinary error unwind closes this frame.
+                push(&machine, activation, .FunctionExit(invocation));
+                throw transfer_error(
+                    location.source,
+                    location.span,
+                    "function can complete without returning its declared value"
+                );
+            }
+            let value = pop_value(&machine);
+            return_from_call(program, &machine, activation, invocation, value.object);
+        },
+        .TestExit(base, previous) => {
+            close_activation(&machine, activation, base);
+            restore_root(&machine, previous);
+        },
+        .Constant(request) => read_constant(program, &machine, activation, request)?,
+        .ProjectedConstant(id) => {
+            let source = activation_input(program, machine, activation);
+            project_constant(source, &machine, id)?;
+        },
+        .AwaitConstant(request) => {
+            machine.tasks[machine.current].pending.push(work);
+            throw ExecutionRequest::Constant(request);
+        },
+        .BeginConstant(request) => begin_constant(program, &machine, request)?,
+        .RootExit(request, base, expression, context) => finish_constant(
+            program,
+            &machine,
+            activation,
+            request,
+            base,
+            expression,
+            context
+        )?,
+        .Ensure(owner, index) => {
+            match program.constants {
+                .Completed(_) => {},
+                .Initializers(roots) => {
+                    let initializers = body_initializers(program, owner);
+                    if index >= initializers.length() => return;
+                    let id = initializers[index];
+                    let selected = root_index(program, id);
+                    push(&machine, activation, .Ensure(owner, index + 1));
+                    push(&machine, activation, .Discard);
+                    push(
+                        &machine,
+                        activation,
+                        .Constant({
+                            id: id,
+                            source: roots[selected].root.source,
+                            span: roots[selected].root.span,
+                            purpose: machine.state.purpose,
+                            ...
+                        })
+                    );
+                },
+            }
+        },
+        _ => advance_loop(program, &machine, activation, work.kind, bounded)?,
+    }
+}

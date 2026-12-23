@@ -1,0 +1,181 @@
+import .canonical using { IntegerInfo, TypeID, integer_info }
+import .forms using { CaseForm, TypeRef, application_row }
+import semantic.callable.contracts using definition_source;
+import semantic.program.catalog using CatalogView;
+import semantic.program.model using { CheckedFunctionBody, ConstructionRequest }
+import source.text using { CompileError, Span, compile_error }
+import std::collections using HashSet;
+
+const fn numeric_case_maximum(info: IntegerInfo) -> u64 {
+    let magnitude_bits = info.width - (if info.signed { 1usize } else { 0usize });
+    return if magnitude_bits == 64 { ~0u64 } else { (1u64 << (magnitude_bits as u64)) - 1u64 };
+}
+
+// The underlying integer value is represented in its own bit width.
+private const fn increment_case(bits: u64, info: IntegerInfo) -> u64 {
+    let next = bits + 1u64;
+    return if info.width == 64 { next } else { next & ((1u64 << (info.width as u64)) - 1u64) };
+}
+
+struct EnumCodeForm {
+    source: usize,
+    underlying: TypeID,
+    info: IntegerInfo,
+    cases: Vector<CaseForm>,
+}
+
+const fn enum_code_form(catalog: CatalogView, index: usize) -> EnumCodeForm {
+    let declaration = catalog.enums[index].declaration;
+    let source = definition_source(catalog.declarations, declaration).source;
+    let definition = match catalog.declarations[declaration.index].kind {
+        .Nominal(value) => value,
+        _ => {
+            assert(false, "numeric enum codes belong to a nominal definition");
+        },
+    };
+    let cases = match catalog.type_forms.definitions[definition].body {
+        .Enum(form) => form.cases,
+        _ => {
+            assert(false, "numeric enum codes belong to an enum form");
+        },
+    };
+    let underlying = match catalog.enums[index].profile {
+        .Numeric(value) => value.underlying,
+        .Payload => {
+            assert(false, "a pending code table is numeric");
+        },
+    };
+    let info = match catalog.types[underlying.index].kind {
+        .Builtin(kind) => integer_info(kind),
+        _ => {
+            assert(false, "an enum's underlying type is integer");
+        },
+    };
+    return {
+        source: source,
+        underlying: underlying,
+        info: info,
+        cases: &&cases
+    };
+}
+
+class EnumCodeTable {
+    info: IntegerInfo,
+    values: Vector<u64>,
+    unique: HashSet<u64>,
+
+    const fn new(info: IntegerInfo, count: usize) -> EnumCodeTable => {
+        info: info,
+        values: Vector<u64>::with_capacity(count),
+        unique: HashSet<u64>::new(),
+    };
+
+    const fn append(&self, bits: u64, span: Span) throw CompileError {
+        let code = bits;
+        if !self.unique.insert(&&code) =>
+            throw compile_error(span, "enum numeric codes must be unique");
+        self.values.push(bits);
+    }
+
+    const fn append_implicit(&self, span: Span) throw CompileError {
+        if self.values.is_empty() => return self.append(0, span)?;
+        let previous = self.values.last();
+        let info = self.info;
+        if previous == numeric_case_maximum(info) => throw compile_error(
+            span,
+            if !info.signed && info.width == 64 {
+                "enum case value overflows"
+            } else { "enum case value is not representable by the underlying type" }
+        );
+        self.append(increment_case(previous, info), span)?;
+    }
+
+    const fn finish(&&self) -> Vector<u64> => (&&self).values;
+}
+
+const fn enum_codes_pending(pending: [bool], enumeration: usize) -> bool =>
+    enumeration < pending.length() && pending[enumeration];
+
+private const fn require_concrete_codes(
+    catalog: CatalogView,
+    type: TypeID,
+    module: usize,
+    span: Span
+) throw ConstructionRequest {
+    match catalog.types[type.index].kind {
+        .Enum(index) if enum_codes_pending(catalog.pending_enum_codes, index) =>
+            throw .EnumCodes({
+                enumeration: index,
+                module: module,
+                span: span
+            }),
+        _ => {},
+    }
+}
+
+// A static call may execute a function prepared before the enum initializer
+// was requested. Complete the declaration dependencies of its checked cases.
+const fn require_function_case_codes(
+    catalog: CatalogView,
+    body: CheckedFunctionBody<TypeID, Vector<TypeID>>,
+    module: usize
+) throw ConstructionRequest {
+    if catalog.pending_enum_codes.is_empty() => return;
+    match body {
+        .Source(source) => {
+            for expression in source.expressions {
+                match expression.kind {
+                    .EnumCase(_, _) => require_concrete_codes(
+                        catalog,
+                        expression.value_type,
+                        module,
+                        expression.span
+                    )?,
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+// While forming numeric declarations, even a type in an untaken branch needs
+// its owner's complete code table.
+const fn require_enum_codes(
+    catalog: CatalogView,
+    type: TypeRef,
+    module: usize,
+    span: Span
+) throw ConstructionRequest {
+    if !catalog.forming_enum_codes => return;
+    var concrete = TypeID {};
+    match type {
+        .Concrete(value) => { concrete = value; },
+        .Bound(id) => {
+            match catalog.type_forms.nodes[id.index].kind {
+                .Apply(application) => {
+                    let definition = match catalog.declarations[application.definition.index].kind {
+                        .Nominal(index) => index,
+                        _ => catalog.type_forms.definitions.length(),
+                    };
+                    if definition == catalog.type_forms.definitions.length() => return;
+                    match catalog.type_forms.definitions[definition].body {
+                        .Enum(form) if form.has_initializers => {},
+                        _ => return,
+                    }
+                    let row = application_row(catalog.type_forms, id);
+                    if row == catalog.type_forms.instances.length()
+                        || catalog.type_forms.instances[row].state != .Ready =>
+                        throw .Nominal({
+                            application: id,
+                            module: module,
+                            span: span
+                        });
+                    concrete = catalog.type_forms.instances[row].value_type;
+                },
+                _ => return,
+            }
+        },
+    }
+    require_concrete_codes(catalog, concrete, module, span)?;
+}

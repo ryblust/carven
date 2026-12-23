@@ -1,0 +1,128 @@
+import semantic.callable.product using SourceProduct;
+import semantic.program.catalog using CatalogView;
+import semantic.program.model using { CheckedBody, ControlID, RegionID, ValueID }
+import semantic.program.product using AnalysisWarning;
+import semantic.type.forms using { FailureRef, TypeRef, generic_parameters }
+
+private const fn inspect_selection(
+    catalog: CatalogView,
+    body: CheckedBody<TypeRef, Vector<FailureRef>>,
+    source: usize,
+    id: ControlID,
+    product: SourceProduct,
+    &warnings: Vector<AnalysisWarning>
+) {
+    let control = addressof(body.controls[id.index]);
+    if !control->needs_preparation => return;
+    var condition = ValueID {};
+    var query = ValueID {};
+    var excluded = RegionID {};
+    match control->kind {
+        .If(branches, otherwise) if branches.length() == 1 => {
+            condition = branches[0].condition;
+            match body.expressions[condition.index].kind {
+                .Unary(.Not, inner) => {
+                    query = inner;
+                    excluded = branches[0].body;
+                },
+                _ => {
+                    query = condition;
+                    match otherwise {
+                        .Absent => return,
+                        .Present(region) => { excluded = region; },
+                    }
+                },
+            }
+        },
+        _ => return,
+    }
+    // Only an actual metadata query can have produced saved copy sites.
+    for pending in product.suspended {
+        if pending.point != .Block || pending.site != excluded.index || pending.copies.is_empty() =>
+            continue;
+        var name: str = "";
+        match body.expressions[query.index].kind {
+            .Metadata(.Type(request)) => {
+                match request.subject {
+                    .Bound(key) => {
+                        match catalog.type_forms.nodes[key.index].kind {
+                            .Parameter(parameter) => {
+                                let names = generic_parameters(catalog.type_forms, parameter.owner);
+                                name = names[parameter.index].name;
+                            },
+                            _ => return,
+                        }
+                    },
+                    _ => return,
+                }
+            },
+            _ => return,
+        }
+        for span in pending.copies {
+            warnings.push({
+                source: source,
+                warning: {
+                    code: .ExcludedCopy,
+                    span: span,
+                    message: f"this branch excludes copying '{name}', but this use copies '{name}'",
+                },
+                condition: body.expressions[condition.index].span,
+                ...
+            });
+        }
+    }
+}
+
+const fn excluded_copies(
+    catalog: CatalogView,
+    products: [SourceProduct],
+    source: usize
+) -> Vector<AnalysisWarning> {
+    var warnings: Vector<AnalysisWarning> = [];
+    for function in catalog.function_sources {
+        let index = function.callable.index;
+        let definition = catalog.callables[index].definition;
+        let declaration = addressof(catalog.declarations[definition.index]);
+        match declaration->origin {
+            .Source(site) if site.source == source => {},
+            _ => continue,
+        }
+        match declaration->kind {
+            .Function(original) if original.index == index => {},
+            _ => continue,
+        }
+        if index >= products.length() || products[index].suspended.is_empty() => continue;
+        match products[index].implementation {
+            .Source(body) if !body.controls.is_empty() => {
+                for statement in body.regions[body.region.index].statements {
+                    match statement.kind {
+                        .Control(id) => inspect_selection(
+                            catalog,
+                            body,
+                            source,
+                            id,
+                            products[index],
+                            &warnings
+                        ),
+                        .Bind(_, value) | .Return(value) | .Expression(value) =>
+                            match body.expressions[value.index].kind {
+                                .Control(id) => inspect_selection(
+                                    catalog,
+                                    body,
+                                    source,
+                                    id,
+                                    products[index],
+                                    &warnings
+                                ),
+                                _ => {},
+                            },
+                        _ => {},
+                    }
+                    if !statement.exits.normal => break;
+                }
+            },
+            _ => {},
+        }
+    }
+    return warnings;
+}

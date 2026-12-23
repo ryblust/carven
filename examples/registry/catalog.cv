@@ -1,0 +1,29 @@
+import std::meta using { CaseInfo, meta, supports }
+
+struct UnknownKey {}
+
+struct Entry<K> {
+    key: K,
+    index: usize,
+    payload_count: usize,
+}
+
+// Only the protocol key travels over the wire. The index belongs to this build.
+const fn register<E, K>(const key_of: fn(CaseInfo) -> K) -> Vector<Entry<K>> {
+    assert(meta<E>().kind == .Enum, "a registry needs an enum");
+    var entries: Vector<Entry<K>> = [];
+    for c in meta<E>().cases {
+        let key = key_of(c);
+        const if supports<K>(.Equality) {
+            for entry in entries {
+                assert(entry.key != key, "duplicate protocol key");
+            }
+        } else {
+            const {
+                assert(false, "protocol keys must support equality");
+            }
+        }
+        entries.push({ &&key, c.index, c.payload_count });
+    }
+    return entries;
+}

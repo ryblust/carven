@@ -1,0 +1,93 @@
+import scanner::model using { Span, Token }
+import std::core using { String, Vector }
+import std::simd using { mask32, u8x32 }
+
+private enum Run {
+    Word,
+    Number,
+    Whitespace,
+    Comment,
+}
+
+private fn letters(block: u8x32) -> mask32 =>
+    ((block >= 65) & (block <= 90))
+    | ((block >= 97) & (block <= 122))
+    | (block == 95);
+
+private fn run_end(bytes: [u8], start: usize, mode: Run) -> usize {
+    var offset = start;
+    while offset < bytes.length() {
+        var remaining = bytes.length() - offset;
+        if remaining > 32 {
+            remaining = 32;
+        }
+        let active = mask32::prefix(remaining);
+        let block = u8x32::load_partial(bytes, offset, 0);
+        let digits = (block >= 48) & (block <= 57);
+        let accepted = match mode {
+            .Word => digits | letters(block),
+            .Number => digits,
+            .Whitespace => (block == 32) | (block == 9) | (block == 10) | (block == 13),
+            .Comment => (block != 10) & (block != 13),
+        };
+
+        let count = ((accepted ^ active) & active).first_or(remaining);
+        offset += count;
+        if count < remaining {
+            return offset;
+        }
+    }
+    return offset;
+}
+
+fn tokenize(text: String) -> Vector<Token> {
+    let bytes = text.bytes;
+    var tokens = Vector<Token>::new();
+    var offset = 0usize;
+
+    while offset < bytes.length() {
+        let byte = bytes[offset];
+        if byte == 32 || byte == 9 || byte == 10 || byte == 13 {
+            offset = run_end(bytes, offset, Run::Whitespace);
+            continue;
+        }
+        if byte == 47 && offset + 1 < bytes.length() {
+            if bytes[offset + 1] == 47 {
+                offset = run_end(bytes, offset + 2, Run::Comment);
+                continue;
+            }
+        }
+
+        var end = offset + 1;
+        if (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95 {
+            end = run_end(bytes, offset, Run::Word);
+            tokens.push(
+                Token::Word(Span {
+                    start: offset,
+                    end: end
+                })
+            );
+        } else if byte >= 48 && byte <= 57 {
+            end = run_end(bytes, offset, Run::Number);
+            tokens.push(
+                Token::Number(Span {
+                    start: offset,
+                    end: end
+                })
+            );
+        } else {
+            tokens.push(
+                Token::Symbol(
+                    byte,
+                    Span {
+                        start: offset,
+                        end: end
+                    }
+                )
+            );
+        }
+
+        offset = end;
+    }
+    return tokens;
+}

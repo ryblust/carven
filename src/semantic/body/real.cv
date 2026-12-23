@@ -1,0 +1,46 @@
+import evaluation.value.real using { real32_bits, real_bits }
+import semantic.type.canonical using BuiltinType;
+import source.text using { CompileError, Span, compile_error }
+import std::core using NumberParseError;
+import std::utf using ends_with;
+
+struct FloatingLiteral {
+    kind: BuiltinType,
+    bits: u64,
+}
+
+const fn floating_suffix(text: str) -> BuiltinType {
+    if ends_with(text, "f32") => return .F32;
+    if ends_with(text, "f64") => return .F64;
+    return .Void;
+}
+
+private const invalid_literal = "floating literal is invalid or outside its type's range";
+
+private const fn floating_bits(kind: BuiltinType, spelling: str) -> u64 throw NumberParseError {
+    if kind == .F32 => return real32_bits(f32::parse(spelling)?) as u64;
+    return real_bits(f64::parse(spelling)?);
+}
+
+const fn parse_floating(
+    text: str,
+    default_kind: BuiltinType,
+    span: Span
+) -> FloatingLiteral throw CompileError {
+    let suffix = floating_suffix(text);
+    let kind = if suffix == .Void { default_kind } else { suffix };
+    let spelling = if suffix == .Void {
+        text
+    } else {
+        str::from_utf8_unchecked(text.bytes.slice(0, text.byte_length() - 3))
+    };
+    let bits = try {
+        floating_bits(kind, spelling)?
+    } catch {
+        NumberParseError(_) => throw compile_error(span, invalid_literal),
+    };
+    return {
+        kind: kind,
+        bits: bits
+    };
+}

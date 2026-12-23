@@ -1,0 +1,701 @@
+import .canonical using { integer_info, RecordOrigin, TypeID }
+import .contents using { BoundContents, ContentProperty, content_bit, content_fact }
+import .enumeration using { case_count, payload_count, payload_type }
+import .forms using { Proof, TypeRef, proof_and }
+import .graph using parameter_dependent;
+import .identity using same_ref;
+import .query using {
+    TypeModel,
+    extent_value,
+    field_type,
+    proof_model,
+    query_context,
+    query_model,
+    query_ready,
+    shape,
+}
+import frontend.parsing.tree using RecordKind;
+import semantic.program.inputs using {
+    InputEvidence,
+    ReadPort,
+    property_evidence,
+    proof_evidence,
+    same_evidence
+}
+import semantic.program.model using DeclID;
+import source.text using { CompileError, Span, compile_error }
+import std::collections using HashSet;
+import std::meta using { ValueOperation, meta }
+
+enum TypeRequirement {
+    Copy,
+    Default,
+    Equality,
+    OperationSuccess,
+    VectorElement,
+    AsyncRead,
+    AsyncWrite,
+    AsyncTake,
+    AsyncCompletion,
+}
+
+const fn operation_requirement(operation: ValueOperation) -> TypeRequirement =>
+    match operation {
+        .Equality => .Equality,
+        .Copy => .Copy,
+        .Default => .Default,
+    };
+
+// A recipe answer follows from the supplied type. Other answers also read
+// formed members, advancing layouts, or an environment's static values.
+enum ContentScope {
+    Recipe,
+    Structure,
+    Snapshot,
+    Context,
+}
+
+const fn stable_content(scope: ContentScope) -> bool =>
+    scope == .Recipe || scope == .Structure;
+
+struct ContentResult {
+    value: bool,
+    scope: ContentScope,
+}
+
+private struct ContentWork {
+    type: TypeRef,
+    property: ContentProperty,
+}
+
+private const content_properties = meta<ContentProperty>().cases.length();
+
+// Each active property owns one bit per visited bound type.
+private const fn first_content(
+    &visited: [Vector<u64>; content_properties],
+    index: usize,
+    property: ContentProperty
+) -> bool {
+    let words = addressof(&visited[property as usize]);
+    let slot = index / 64;
+    if slot >= words->length() {
+        if words->is_empty() => words->reserve(slot + 1);
+        while words->length() <= slot {
+            words->push(0u64);
+        }
+    }
+    let mask = 1u64 << ((index % 64) as u64);
+    if ((*words)[slot] & mask) != 0 => return false;
+    (*words)[slot] = (*words)[slot] | mask;
+    return true;
+}
+
+// Unknown parameters contribute possibilities. They never establish a guarantee.
+const fn may(model: TypeModel, type: TypeRef, const property: ContentProperty) -> bool {
+    let result = content_result(model, type, property);
+    if result.scope != .Recipe =>
+        observe_property(model, type, property, result.value, result.scope);
+    return result.value;
+}
+
+const fn contains_callable_view(model: TypeModel, type: TypeRef) -> bool =>
+    may(model, type, .CallableView);
+
+private const fn observe_property(
+    model: TypeModel,
+    type: TypeRef,
+    property: ContentProperty,
+    value: bool,
+    scope: ContentScope
+) {
+    if !model.inputs.active() => return;
+    let ready = query_ready(model, type);
+    if ready && scope == .Structure && !model.inputs.records_structure() => return;
+    model.inputs.observe(
+        .Property(type, property, query_context(model)),
+        if ready { property_evidence(value) } else { .Missing }
+    );
+}
+
+struct PropertyAnswer {
+    value_type: TypeRef,
+    property: ContentProperty,
+    expected: InputEvidence,
+}
+
+// A property can depend on the current layout and static values. Re-evaluate
+// the question in the consumer's environment, without retaining its producer.
+const fn properties_match(model: TypeModel, answers: [PropertyAnswer]) -> bool {
+    for answer in answers {
+        if !query_ready(model, answer.value_type) => return false;
+        let actual = property_content(model, answer.value_type, answer.property);
+        if !same_evidence(answer.expected, property_evidence(actual.value)) => return false;
+    }
+    return true;
+}
+
+const fn property_content(
+    input: TypeModel,
+    type: TypeRef,
+    property: ContentProperty
+) -> ContentResult =>
+    match property {
+        .View => content_result(input, type, .View),
+        .Storage => content_result(input, type, .Storage),
+        .Operation => content_result(input, type, .Operation),
+        .MoveOnly => content_result(input, type, .MoveOnly),
+        .Pointer => content_result(input, type, .Pointer),
+        .WritePointer => content_result(input, type, .WritePointer),
+        .NativeRead => content_result(input, type, .NativeRead),
+        .CallableView => content_result(input, type, .CallableView),
+    };
+
+const fn content_result(
+    model: TypeModel,
+    type: TypeRef,
+    const property: ContentProperty
+) -> ContentResult {
+    var index = 0usize;
+    match type {
+        .Concrete(id) => {
+            let fact = content_fact(model.contents, id, property);
+            return {
+                value: fact.value,
+                scope: if fact.reads_layout { .Snapshot } else { .Recipe }
+            };
+        },
+        .Bound(id) => { index = id.index; },
+    }
+    let rows: ptr<&Vector<BoundContents>> = if model.queries == nullptr { nullptr } else { addressof(
+            &model.queries->properties
+        ) };
+    let bit = content_bit(property);
+    if rows != nullptr && index < rows->length() {
+        let row = (*rows)[index];
+        if (row.known & bit) != 0 => return {
+            value: (row.possible & bit) != 0,
+            scope: if (row.structural & bit) != 0 { .Structure } else { .Recipe },
+        };
+    }
+    let result = walk_content(model, type, property);
+    if rows != nullptr
+        && stable_content(result.scope)
+        && (result.scope == .Recipe || query_ready(model, type))
+    {
+        while rows->length() <= index {
+            rows->push({});
+        }
+        let row = addressof(&(*rows)[index]);
+        row->known |= bit;
+        if result.value => row->possible |= bit;
+        if result.scope == .Structure => row->structural |= bit;
+    }
+    return result;
+}
+
+private const fn walk_content(
+    model: TypeModel,
+    type: TypeRef,
+    const property: ContentProperty
+) -> ContentResult {
+    var scope = ContentScope::Recipe;
+    var pending: Vector<ContentWork> = [];
+    var bound: [Vector<u64>; content_properties] = {};
+    var first = true;
+    while first || !pending.is_empty() {
+        let work = if first {
+            first = false;
+            ContentWork {
+                type: type,
+                property: property
+            }
+        } else { pending.pop() };
+        var index = 0usize;
+        match work.type {
+            .Concrete(id) => {
+                let fact = content_fact(model.contents, id, work.property);
+                if fact.reads_layout && scope != .Context => scope = .Snapshot;
+                if fact.value => return {
+                    value: true,
+                    scope: scope
+                };
+                continue;
+            },
+            .Bound(id) => { index = id.index; },
+        }
+        // Content queries consume the type recipe itself. The general shape
+        // reader also supplies names, declaration kinds and member observations.
+        // Terminal recipes require neither a continuation nor a visited entry.
+        match model.forms.nodes[index].kind {
+            .Parameter(_) if work.property == .CallableView => continue,
+            .Parameter(_) => return {
+                value: true,
+                scope: scope
+            },
+            .Cpp(name) if work.property == .CallableView => {
+                if !first_content(&bound, index, work.property) => continue;
+                for part in name.parts {
+                    for argument in part.arguments {
+                        pending.push({
+                            type: argument,
+                            property: work.property
+                        });
+                    }
+                }
+            },
+            .Callable(_) => {
+                if work.property == .View || work.property == .CallableView => return {
+                    value: true,
+                    scope: scope
+                };
+            },
+            .Cpp(_) | .CppQuery(_) => {
+                if work.property == .Storage || work.property == .NativeRead => return {
+                    value: true,
+                    scope: scope
+                };
+            },
+            .Pointer(child, access) => {
+                if work.property == .Pointer => return {
+                    value: true,
+                    scope: scope
+                };
+                if work.property != .WritePointer || !first_content(&bound, index, work.property) =>
+                    continue;
+                pending.push({
+                    type: child,
+                    property: .WritePointer
+                });
+                if access == .Write => pending.push({
+                    type: child,
+                    property: .Pointer
+                });
+            },
+            .Slice(child) => {
+                if work.property == .View => return {
+                    value: true,
+                    scope: scope
+                };
+                if (work.property != .Pointer
+                    && work.property != .WritePointer
+                    && work.property != .CallableView)
+                    || !first_content(&bound, index, work.property) =>
+                    continue;
+                pending.push({
+                    type: child,
+                    property: work.property
+                });
+            },
+            .Array(child, extent) => {
+                if work.property == .Storage => return {
+                    value: true,
+                    scope: scope
+                };
+                if work.property == .NativeRead => continue;
+                if work.property == .View || work.property == .MoveOnly {
+                    match extent {
+                        .Source(_) => { scope = .Context; },
+                        .Known(_) => {},
+                    }
+                    // Only an extent lookup can perform nested reads during this walk.
+                    match extent_value(proof_model(model), extent) {
+                        .Known(0) => continue,
+                        _ => {},
+                    }
+                }
+                if !first_content(&bound, index, work.property) => continue;
+                pending.push({
+                    type: child,
+                    property: work.property
+                });
+            },
+            .Tuple(children) => {
+                if children.is_empty() || !first_content(&bound, index, work.property) => continue;
+                for child in children {
+                    pending.push({
+                        type: child,
+                        property: work.property
+                    });
+                }
+            },
+            .Apply(application) => {
+                match model.declarations[application.definition.index].kind {
+                    .Nominal(definition) => {
+                        if scope == .Recipe => scope = .Structure;
+                        if !first_content(&bound, index, work.property) => continue;
+                        if work.property == .View
+                            && model.forms.definitions[definition].origin == .ClosureWithWriteCapture =>
+                            return {
+                                value: true,
+                                scope: scope
+                            };
+                        match application.members {
+                            .Record(fields) => {
+                                for field in fields {
+                                    pending.push({
+                                        type: field,
+                                        property: work.property
+                                    });
+                                }
+                            },
+                            .Enum(enumeration) => {
+                                for item in enumeration.cases {
+                                    for child in item {
+                                        pending.push({
+                                            type: child,
+                                            property: work.property
+                                        });
+                                    }
+                                }
+                            },
+                            .Unprepared => assert(
+                                false,
+                                "content readers require formed application members"
+                            ),
+                        }
+                    },
+                    .Vector | .Range | .Operation => {
+                        let kind = model.declarations[application.definition.index].kind;
+                        match kind {
+                            .Range => continue,
+                            .Operation => {
+                                if work.property == .Storage
+                                    || work.property == .Operation
+                                    || work.property == .MoveOnly =>
+                                    return {
+                                        value: true,
+                                        scope: scope
+                                    };
+                                continue;
+                            },
+                            _ => {},
+                        }
+                        if work.property == .Storage => return {
+                            value: true,
+                            scope: scope
+                        };
+                        if work.property == .NativeRead
+                            || !first_content(&bound, index, work.property) =>
+                            continue;
+                        let child = match application.arguments[0] {
+                            .Type(value) => value,
+                            _ => {
+                                assert(false, "a provided constructor retains its type argument");
+                            },
+                        };
+                        pending.push({
+                            type: child,
+                            property: work.property
+                        });
+                    },
+                    _ => assert(false, "a bound application retains a type constructor"),
+                }
+            },
+        }
+    }
+    return {
+        value: false,
+        scope: scope
+    };
+}
+
+// Proofs establish the requested right. A possible contained property, or a
+// current empty callee solution, cannot establish that right for an unknown T.
+const fn prove(model: TypeModel, type: TypeRef, requirement: TypeRequirement) -> Proof {
+    if model.inputs.active() {
+        let result = requirement_result(model, type, requirement);
+        if result.scope != .Recipe =>
+            observe_proof(model, type, requirement, result.value, result.scope);
+        return result.value;
+    }
+    var scope = ContentScope::Recipe;
+    return proof(model, type, requirement, &scope, false, ReadPort::none());
+}
+
+// Constructing a default value uses the first enum member, even when the
+// defaultability proof would have the same answer after a member moves.
+const fn prove_default_value(model: TypeModel, type: TypeRef) -> Proof {
+    if !model.inputs.active() => return prove(model, type, .Default);
+    let result = requirement_with_defaults(query_model(model), type, .Default, model.inputs);
+    if result.scope != .Recipe => observe_proof(model, type, .Default, result.value, result.scope);
+    return result.value;
+}
+
+private const fn observe_proof(
+    model: TypeModel,
+    type: TypeRef,
+    requirement: TypeRequirement,
+    value: Proof,
+    scope: ContentScope
+) {
+    if !model.inputs.active() => return;
+    let ready = query_ready(model, type);
+    if ready && scope == .Structure && !model.inputs.records_structure() => return;
+    model.inputs.observe(
+        .Proof(type, requirement, query_context(model)),
+        if ready { proof_evidence(value) } else { .Missing }
+    );
+}
+
+struct RequirementResult {
+    value: Proof,
+    scope: ContentScope,
+}
+
+const fn requirement_result(
+    model: TypeModel,
+    type: TypeRef,
+    requirement: TypeRequirement
+) -> RequirementResult =>
+    requirement_with_defaults(proof_model(model), type, requirement, ReadPort::none());
+
+private const fn requirement_with_defaults(
+    model: TypeModel,
+    type: TypeRef,
+    requirement: TypeRequirement,
+    defaults: ReadPort
+) -> RequirementResult {
+    var scope = ContentScope::Recipe;
+    let value = proof(model, type, requirement, &scope, true, defaults);
+    if value == .Pending && stable_content(scope) => scope = .Snapshot;
+    return {
+        value: value,
+        scope: scope
+    };
+}
+
+private const fn contents_proof(
+    model: TypeModel,
+    type: TypeID,
+    requirement: TypeRequirement,
+    &scope: ContentScope,
+    const track_scope: bool
+) -> Proof {
+    let property = if requirement == .Copy { ContentProperty::MoveOnly }
+    else { ContentProperty::Operation };
+    let fact = content_fact(model.contents, type, property);
+    const if track_scope {
+        if fact.reads_layout && scope != .Context => scope = .Snapshot;
+    }
+    return if fact.value { .No } else { .Yes };
+}
+
+private const fn proof(
+    model: TypeModel,
+    type: TypeRef,
+    requirement: TypeRequirement,
+    &scope: ContentScope,
+    const track_scope: bool,
+    defaults: ReadPort
+) -> Proof {
+    let reads_contents = requirement == .Copy || requirement == .OperationSuccess;
+    match type {
+        .Concrete(id) if reads_contents =>
+            return contents_proof(model, id, requirement, &scope, track_scope),
+        _ => {},
+    }
+    var pending: Vector<TypeRef> = [];
+    var concrete = HashSet<usize>::new();
+    var bound = HashSet<usize>::new();
+    var root_seen = false;
+    var result = Proof::Yes;
+    while !root_seen || !pending.is_empty() {
+        let work = if root_seen { pending.pop() } else { type };
+        match work {
+            .Concrete(id) if reads_contents => {
+                if contents_proof(model, id, requirement, &scope, track_scope) == .No => return .No;
+                continue;
+            },
+            _ => {},
+        }
+        // Single-node proofs need no hash allocation; cycles through the root
+        // still see exactly the same completed visit identity.
+        if same_ref(work, type) {
+            if root_seen => continue;
+            root_seen = true;
+        } else {
+            let key = match work {
+                .Concrete(id) => id.index,
+                .Bound(id) => id.index,
+            };
+            let first = match work {
+                .Concrete(_) => concrete.insert(&&key),
+                .Bound(_) => bound.insert(&&key),
+            };
+            if !first => continue;
+        }
+        let form = shape(model, work);
+        const if track_scope {
+            match form {
+                .Record(_, _, _) | .Enum(_) if scope != .Context => match work {
+                    .Bound(_) if scope == .Recipe => { scope = .Structure; },
+                    .Concrete(_) if scope != .Snapshot => {
+                        // A ready nominal owns its final layout for this catalog.
+                        // An unfinished child keeps the whole proof snapshot-local.
+                        scope = if query_ready(model, work) { .Structure } else { .Snapshot };
+                    },
+                    _ => {},
+                },
+                _ => {},
+            }
+        }
+        match form {
+            .Parameter(_) => { result = .Pending; },
+            .Builtin(kind) => {
+                let accepted = match requirement {
+                    .Copy | .OperationSuccess => true,
+                    .Default => kind != .StrCharsView,
+                    .VectorElement => kind != .Str && kind != .StrCharsView,
+                    .Equality =>
+                        integer_info(kind).width != 0
+                        || match kind {
+                            .Bool | .Char | .Str | .String | .Void | .F32 | .F64 => true,
+                            _ => false,
+                        },
+                    .AsyncRead | .AsyncWrite =>
+                        kind != .String && kind != .Str && kind != .StrCharsView,
+                    .AsyncTake | .AsyncCompletion => kind != .Str && kind != .StrCharsView,
+                };
+                if !accepted => return .No;
+            },
+            .CppQuery if requirement == .VectorElement => return .No,
+            .CppNamed | .CppQuery => {
+                let denied = match requirement {
+                    .Equality | .AsyncWrite | .AsyncTake => true,
+                    _ => false,
+                };
+                if denied => return .No;
+            },
+            .Pointer(_, _) => {
+                let denied = match requirement {
+                    .AsyncRead | .AsyncWrite | .AsyncTake | .AsyncCompletion => true,
+                    _ => false,
+                };
+                if denied => return .No;
+            },
+            .Slice(_) if requirement == .VectorElement => return .No,
+            .Slice(_) | .Range(_) => {
+                let admitted = match requirement {
+                    .Copy | .Default | .OperationSuccess | .VectorElement => true,
+                    _ => false,
+                };
+                if !admitted => return .No;
+            },
+            .Operation(_) => {
+                if requirement != .AsyncTake => return .No;
+            },
+            .Callable => {
+                if requirement != .Copy => return .No;
+            },
+            .Vector(child) => {
+                let denied = match requirement {
+                    .Equality | .AsyncRead | .AsyncWrite => true,
+                    _ => false,
+                };
+                if denied => return .No;
+                if requirement != .Default => pending.push(child);
+            },
+            .Array(child, extent) => {
+                if requirement == .AsyncRead || requirement == .AsyncWrite => return .No;
+                if requirement == .Copy || requirement == .Default {
+                    const if track_scope {
+                        match extent {
+                            .Source(_) => { scope = .Context; },
+                            .Known(_) => {},
+                        }
+                    }
+                    match extent_value(model, extent) {
+                        .Known(0) => continue,
+                        .Pending => {
+                            let child_proof = proof(
+                                model,
+                                child,
+                                requirement,
+                                &scope,
+                                track_scope,
+                                defaults
+                            );
+                            if child_proof != .Yes => result = .Pending;
+                            continue;
+                        },
+                        _ => {},
+                    }
+                }
+                pending.push(child);
+            },
+            .Tuple(count) => {
+                if requirement == .AsyncWrite => return .No;
+                for index in 0..count {
+                    pending.push(field_type(model, work, index));
+                }
+            },
+            .Record(owner, kind, count) => {
+                match requirement {
+                    .Equality | .AsyncWrite => return .No,
+                    .Default if kind == .Class || record_origin(model, work, owner) != .Declared =>
+                        return .No,
+                    _ => {},
+                }
+                defaults.read(.Type(work, .Members), .Require);
+                for index in 0..count {
+                    pending.push(field_type(model, work, index));
+                }
+            },
+            .Enum(_) => {
+                let count = case_count(model, work);
+                match requirement {
+                    .Default if count == 0 => return .No,
+                    .AsyncWrite => return .No,
+                    _ => {},
+                }
+                defaults.read(.Type(work, .CaseAt(0)), .Require);
+                let cases = if requirement == .Default { 1usize } else { count };
+                for item in 0..cases {
+                    for index in 0..payload_count(model, work, item) {
+                        pending.push(payload_type(model, work, item, index));
+                    }
+                }
+            },
+        }
+    }
+    return result;
+}
+
+const fn require_proof(
+    model: TypeModel,
+    type: TypeRef,
+    requirement: TypeRequirement,
+    span: Span,
+    message: str
+) -> void throw CompileError {
+    if prove(model, type, requirement) != .Yes => throw compile_error(span, message);
+}
+
+const fn record_origin(model: TypeModel, type: TypeRef, owner: DeclID) -> RecordOrigin =>
+    match type {
+        .Concrete(id) => match model.types[id.index].kind {
+            .Record(record) => model.records[record].origin,
+            _ => .Declared,
+        },
+        .Bound(_) => match model.declarations[owner.index].kind {
+            .Nominal(definition) => model.forms.definitions[definition].origin,
+            _ => .Declared,
+        },
+    };
+
+const fn require_failure_payload(
+    model: TypeModel,
+    type: TypeRef,
+    span: Span
+) -> void throw CompileError {
+    match shape(model, type) {
+        .Record(owner, _, _) if record_origin(model, type, owner) == .Declared => {},
+        .Enum(_) => {},
+        _ => throw compile_error(span, "a failure payload must be a nominal struct or enum"),
+    }
+    if parameter_dependent(model.forms, type) => throw compile_error(
+        span,
+        "nominal failure payload types cannot depend on generic parameters"
+    );
+    require_proof(model, type, .Copy, span, "failure payloads must be copyable")?;
+}

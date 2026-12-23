@@ -1,0 +1,246 @@
+import compilation.analysis using source_project;
+import compilation.execution using test_project;
+import compilation.report using CompilationFailure;
+import evaluation.native.model using limited_input;
+import semantic.program.model using ReportKind;
+import tests.support.analysis using { expect_rejection, source_diagnostic }
+import tests.support.execution using interpret;
+
+test "Builtin values: printing uses the expected arity and preserves both streams" {
+    let source = r"""
+        fn emit(output: fn(i32) -> void) => output(9);
+
+        const fn prefix() {
+            let output: fn(str) -> void = print;
+            output("prefix:");
+        }
+
+        fn main() {
+            prefix();
+            let newline: fn() -> void = println;
+            let output: fn(str, i32) -> void = print;
+            let errors: fn(i32) -> void = eprintln;
+            output("done", 7);
+            newline();
+            emit(println);
+            errors(-3);
+        }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(1000000, .Empty))?;
+        check(output.text(.Standard) == "prefix:done 7\n9\n");
+        check(output.text(.Error) == "-3\n");
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}
+
+test "Builtin values: check continues and require and fail stop the active test" {
+    let source = r"""
+        fn message(&count: i32) -> String {
+            count += 1;
+            return "owned message";
+        }
+
+        test "checks and requires" {
+            let verify: fn(bool, String) -> void = check;
+            let ensure: fn(bool, str) -> void = require;
+            var count = 0;
+            verify(true, message(&count));
+            verify(false, message(&count));
+            println(count);
+            ensure(false, "stop");
+            println("unreachable");
+        }
+
+        test "failure stops its case" {
+            let stop: fn(str) -> void = fail;
+            stop("failed");
+            println("unreachable");
+        }
+        """;
+    try {
+        test_project(source_project(source.bytes)?, limited_input(1000000, .Empty))?;
+        fail("report adapters must report failures");
+    } catch {
+        CompilationFailure(failure) => {
+            check(failure.output.text(.Standard) == "2\n");
+            require(failure.issues.length() == 3);
+            let kinds = [ReportKind::Check, .Require, .Fail];
+            let messages = ["owned message", "stop", "failed"];
+            for index in 0..kinds.length() {
+                match failure.issues[index] {
+                    .Report(report) => {
+                        check(report.kind == kinds[index]);
+                        check(report.condition.is_empty());
+                        match report.message {
+                            .Present(message) => check(message == messages[index]),
+                            .Absent => fail("report message was lost"),
+                        }
+                    },
+                    _ => fail("expected a report from the invoked builtin"),
+                }
+            }
+        },
+    }
+}
+
+test "Builtin values: assert evaluates its condition and traps with its message" {
+    let source = r"""
+        fn main() {
+            let invariant: fn(bool, str) -> void = assert;
+            invariant(true, "unreported");
+            invariant(false, "invariant failed");
+            println("unreachable");
+        }
+        """;
+    try {
+        interpret(source.bytes, [], limited_input(1000000, .Empty))?;
+        fail("the assertion must stop execution");
+    } catch {
+        CompilationFailure(failure) => {
+            check(failure.output.is_empty());
+            require(failure.issues.length() == 1);
+            match failure.issues[0] {
+                .Report(report) => {
+                    check(report.kind == .Assert);
+                    match report.message {
+                        .Present(message) => check(message == "invariant failed"),
+                        .Absent => fail("assertion message was lost"),
+                    }
+                },
+                _ => fail("expected an assertion report"),
+            }
+        },
+    }
+}
+
+test "Builtin values: signatures are contextual and checked before invocation" {
+    for source in [
+        "fn main() { let output = print; }",
+        "fn main() { let output: fn() -> void = print; }",
+        "fn main() { let output: fn(&str) -> void = println; }",
+        "fn main() { let output: fn(str) -> bool = print; }",
+        "fn main() { let verify: fn(i32) -> void = check; }",
+        "fn main() { let verify: fn() -> void = assert; }",
+        "fn main() { let verify: fn(bool, i32) -> void = require; }",
+        "fn main() { let stop: fn(str, str) -> void = fail; }",
+    ] {
+        expect_rejection(source);
+    }
+    try {
+        interpret(
+            "fn main() { let verify: fn(bool) -> void = check; verify(true); }".bytes,
+            [],
+            limited_input(1000000, .Empty)
+        )?;
+        fail("a test report requires an active test");
+    } catch {
+        CompilationFailure(failure) =>
+            check(
+                source_diagnostic(
+                    failure
+                ).message == "test operation requires an active test. Run this code from a test or use assert for a program invariant"
+            ),
+    }
+}
+
+test "Reports: false conditions snapshot ordered operands before their messages" {
+    let source = r"""
+        fn item(&order: i32, digit: i32, value: [i32; 2]) -> [i32; 2] {
+            order = order * 10 + digit;
+            return value;
+        }
+
+        fn step(&order: i32, digit: i32, value: bool) -> bool {
+            order = order * 10 + digit;
+            return value;
+        }
+
+        fn message(&actual: [i32; 2]) -> str {
+            actual[0] = 99;
+            eprintln("message evaluated");
+            return "array mismatch";
+        }
+
+        test "reports" {
+            var order = 0;
+            var actual = [1, 11];
+            let expected = [2, 22];
+            check((item(&order, 1, actual) == item(&order, 2, expected)), message(&actual));
+            check(step(&order, 3, true) || step(&order, 9, false), message(&actual));
+            check(step(&order, 4, false) && step(&order, 9, true));
+            check(step(&order, 5, true) && step(&order, 6, false));
+            check(step(&order, 7, false) || step(&order, 8, false));
+            println(order);
+        }
+        """;
+    try {
+        test_project(source_project(source.bytes)?, limited_input(1000000, .Empty))?;
+        fail("the four false conditions must report failures");
+    } catch {
+        CompilationFailure(failure) => {
+            check(failure.output.text(.Standard) == "12345678\n");
+            check(failure.output.text(.Error) == "message evaluated\n");
+            require(failure.issues.length() == 4);
+            for index in 0..4 {
+                match failure.issues[index] {
+                    .Report(report) => {
+                        check(report.kind == .Check);
+                        check(
+                            report.explanation == match index {
+                                0 => {
+                                    let left = "item(&order, 1, actual): [\n    1,\n    11,\n]\n";
+                                    let right = "item(&order, 2, expected): [\n    2,\n    22,\n]\n";
+                                    f"{left}{right}"
+                                },
+                                1 => {
+                                    let left = "step(&order, 4, false): false\n";
+                                    let right = "step(&order, 9, true): <not evaluated>\n";
+                                    f"{left}{right}"
+                                },
+                                2 => "step(&order, 5, true): true\nstep(&order, 6, false): false\n",
+                                _ =>
+                                    "step(&order, 7, false): false\nstep(&order, 8, false): false\n",
+                            }
+                        );
+                    },
+                    _ => fail("expected a check report"),
+                }
+            }
+        },
+    }
+}
+
+test "Reports: a typed failure from the message keeps its original transfer" {
+    let source = r"""
+        struct Denied {}
+
+        fn message(&calls: i32) -> str throw Denied {
+            calls += 1;
+            throw Denied {};
+        }
+
+        fn verified(&calls: i32, actual: i32, expected: i32) throw Denied {
+            assert(actual == expected, message(&calls)?);
+        }
+
+        fn main() {
+            var calls = 0;
+            try {
+                verified(&calls, 1, 1)?;
+                verified(&calls, 1, 2)?;
+                assert(false, "message failure was lost");
+            } catch {
+                Denied(_) => println(calls),
+            }
+        }
+        """;
+    try {
+        let output = interpret(source.bytes, [], limited_input(1000000, .Empty))?;
+        check(output.text(.Standard) == "1\n");
+        check(output.text(.Error).is_empty());
+    } catch {
+        CompilationFailure(failure) => fail(source_diagnostic(failure).message),
+    }
+}

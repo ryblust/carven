@@ -1,0 +1,205 @@
+import semantic.program.access using PlaceProjection;
+import semantic.program.inputs using ReadPort;
+import semantic.program.model using CheckedEnum;
+import semantic.type.canonical using Type;
+import semantic.type.enumeration using { has_case, payload_count, payload_type }
+import semantic.type.forms using { TypeRef, reserve_instance, type_form_view, type_forms }
+import semantic.type.identity using { same_ref }
+import semantic.type.proof using may;
+import semantic.type.query using { TypeModel, builtin_type, field_type, query_ready, shape }
+
+enum ProjectionType {
+    Unknown,
+    Known(TypeRef),
+}
+
+const fn projected_type(
+    model: TypeModel,
+    type: TypeRef,
+    projection: PlaceProjection
+) -> ProjectionType =>
+    match projection {
+        .Field(index) => match shape(model, type) {
+            .Record(_, _, count) | .Tuple(count) if index < count => .Known(
+                field_type(model, type, index)
+            ),
+            _ => .Unknown,
+        },
+        .Element => match shape(model, type) {
+            .Pointer(child, _)
+                | .Slice(child)
+                | .Array(child, _)
+                | .Vector(child)
+                | .Range(child) => .Known(child),
+            .Builtin(.Str) | .Builtin(.String) => .Known(builtin_type(model, .U8)),
+            _ => .Unknown,
+        },
+        .Index(_) => match shape(model, type) {
+            .Array(child, _) => .Known(child),
+            _ => .Unknown,
+        },
+        .Payload(item, index) => match shape(model, type) {
+            .Enum(_) if has_case(model, type, item) && index < payload_count(model, type, item) =>
+                .Known(payload_type(model, type, item, index)),
+            _ => .Unknown,
+        },
+    };
+
+const fn pointer_boundary(model: TypeModel, root: TypeRef, path: [PlaceProjection]) -> usize {
+    var type = root;
+    var index = 0usize;
+    while {
+        match shape(model, type) {
+            .Pointer(_, _) => return index,
+            _ => {},
+        }
+        if index == path.length() => return ~0usize;
+        match projected_type(model, type, path[index]) {
+            .Known(next) => { type = next; },
+            .Unknown => return ~0usize,
+        }
+        index += 1;
+    }
+}
+
+// A call can select pointer-backed storage only at an Element. The
+// suffix after the last such step cannot affect this decision.
+const fn captured_element(model: TypeModel, root: TypeRef, path: [PlaceProjection]) -> usize {
+    var count = path.length();
+    while count > 0 && path[count - 1] != .Element {
+        count -= 1;
+    }
+    if count == 0 || !may(model, root, .Pointer) => return path.length();
+    let boundary = pointer_boundary(model, root, path.slice(0, count - 1));
+    if boundary < count && path[boundary] == .Element => return boundary;
+    return path.length();
+}
+
+private const fn known_prefix(
+    model: TypeModel,
+    first: TypeRef,
+    path: [PlaceProjection],
+    const require_ordinals: bool
+) -> usize {
+    var current = first;
+    var visited: Vector<TypeRef> = [];
+    var count = 0usize;
+    for projection in path {
+        const if require_ordinals {
+            if !query_ready(model, current) => break;
+            match projection {
+                .Payload(item, _) => model.inputs.read(.Type(current, .CaseAt(item)), .Require),
+                .Field(_) => match shape(model, current) {
+                    .Record(_, _, _) => model.inputs.read(.Type(current, .Members), .Require),
+                    _ => {},
+                },
+                _ => {},
+            }
+        }
+        match projected_type(model, current, projection) {
+            .Unknown => break,
+            .Known(next) => {
+                count += 1;
+                if count == path.length() || same_ref(first, next) => break;
+                var repeated = false;
+                for previous in visited {
+                    if same_ref(previous, next) {
+                        repeated = true;
+                        break;
+                    }
+                }
+                if repeated => break;
+                visited.push(next);
+                current = next;
+            },
+        }
+    }
+    return count;
+}
+
+// Keep the edge closing a recursive subtree, and stop before an unknown edge.
+// Return the selected prefix of the caller's path for lookup or publication.
+const fn prefix(
+    model: TypeModel,
+    root: ProjectionType,
+    path: [PlaceProjection]
+) -> [PlaceProjection] {
+    if path.is_empty() => return path;
+    return match root {
+        .Unknown => [],
+        .Known(first) => path.slice(0, known_prefix(model, first, path, false)),
+    };
+}
+
+const fn observe_payload_ordinals(
+    model: TypeModel,
+    root: ProjectionType,
+    path: [PlaceProjection]
+) -> bool {
+    var count = path.length();
+    while count > 0 {
+        match path[count - 1] {
+            .Field(_) | .Payload(_, _) => break,
+            _ => {
+                count -= 1;
+            },
+        }
+    }
+    if count == 0 => return true;
+    return match root {
+        .Unknown => false,
+        .Known(first) => known_prefix(model, first, path.slice(0, count), true) == count,
+    };
+}
+
+test "Access: published field and payload ordinals require resolved paths" {
+    let types: [Type; 2] = [
+        {
+            kind: .Builtin(.I32),
+            ...
+        },
+        {
+            kind: .Enum(0),
+            ...
+        }
+    ];
+    let enums: [CheckedEnum; 1] = [
+        {
+            profile: .Payload,
+            cases: [
+                {
+                    name: "Value",
+                    payload: [{ index: 0 }]
+                }
+            ],
+            ...
+        }
+    ];
+    var forms = type_forms();
+    let type = TypeRef::Concrete({ index: 1 });
+    reserve_instance(
+        &forms,
+        {
+            value_type: { index: 1 },
+            state: .Ready,
+            ...
+        }
+    );
+    let model = TypeModel {
+        types: types,
+        enums: enums,
+        forms: type_form_view(forms),
+        inputs: ReadPort::none(),
+        values: {
+            inputs: ReadPort::none(),
+            ...
+        },
+        ...
+    };
+    check(observe_payload_ordinals(model, .Unknown, [.Element]));
+    check(!observe_payload_ordinals(model, .Unknown, [.Field(3)]));
+    check(!observe_payload_ordinals(model, .Unknown, [.Payload(0, 0)]));
+    check(observe_payload_ordinals(model, .Known(type), [.Payload(0, 0)]));
+    check(!observe_payload_ordinals(model, .Known(type), [.Payload(1, 0)]));
+    check(!observe_payload_ordinals(model, .Known(type), [.Field(1), .Payload(0, 0)]));
+}

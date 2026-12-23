@@ -1,0 +1,281 @@
+import .rule using Rule;
+
+const source_byte_limit = 0xffffffffusize;
+
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+// Source offsets are checked at input boundaries. Use usize while computing them.
+const fn byte_span(start: usize, end: usize) -> Span => {
+    start: start as u32,
+    end: end as u32,
+};
+
+const fn empty_span(offset: usize) -> Span => byte_span(offset, offset);
+
+const fn trailing_name_span(span: Span, name: str) -> Span =>
+    byte_span(span.end as usize - name.byte_length(), span.end as usize);
+
+const fn span_bytes(bytes: [u8], span: Span) -> [u8] =>
+    bytes.slice(span.start as usize, span.end as usize);
+
+// Use only for spans whose endpoints are known UTF-8 boundaries.
+const fn span_text(bytes: [u8], span: Span) -> str =>
+    str::from_utf8_unchecked(span_bytes(bytes, span));
+
+const test "Source: the full byte range and its EOF are representable" {
+    let full = byte_span(0, source_byte_limit);
+    let eof = empty_span(source_byte_limit);
+    check(full.start == 0 && full.end as usize == source_byte_limit);
+    check(eof.start == eof.end && eof.end as usize == source_byte_limit);
+    try {
+        check_source_size(source_byte_limit)?;
+    } catch {
+        CompileError(_) => fail("the largest representable source must be accepted"),
+    }
+    const if (~0usize) > source_byte_limit {
+        let position = position_in(
+            {
+                line_starts: [0],
+                ...
+            },
+            eof.end as usize
+        );
+        check(position.line == 1 && position.column == source_byte_limit + 1);
+
+        let rejected = try {
+            check_source_size(source_byte_limit + 1)?;
+            false
+        } catch {
+            CompileError(issue) => issue.span.start == 0 && issue.span.end == 0,
+        };
+        check(rejected);
+    }
+}
+
+enum SourceErrorCode {
+    General,
+    TypeMismatch,
+    UseAfterTake,
+    BorrowConflict,
+    StorageInvalidation,
+    UnobservedChild,
+    InvalidChild,
+    ChildArity,
+    UnexpectedTypeArguments,
+    OperationRequired,
+    DirectCallRequired,
+    ConsumedChild,
+    ChildNameRequired,
+    InvalidChildUse,
+    DuplicateChild,
+    DirectAwaitRequired,
+    WriteRequired,
+    OwnerRequired,
+    EscapingView,
+    NonNullRequired,
+    AddressRequired,
+    MissingReturn,
+    UnresolvedImport,
+    ConstCallRequired,
+    UnprovenConstCall,
+    DuplicateDeclaration,
+    ArgumentCount,
+}
+
+const fn error_rule(code: SourceErrorCode) -> Rule =>
+    match code {
+        .General => Rule { "source-error", "Source error", .Error },
+        .TypeMismatch => Rule { "CV-TYPE-MISMATCH", "Type mismatch", .Error },
+        .UseAfterTake => Rule { "CV-USE-AFTER-TAKE", "Use after Take", .Error },
+        .BorrowConflict => Rule { "CV-BORROW-CONFLICT", "Conflicting borrow", .Error },
+        .StorageInvalidation => Rule { "CV-STORAGE-INVALIDATION", "Storage invalidation", .Error },
+        .UnobservedChild => Rule { "CV-UNOBSERVED-CHILD", "Unobserved child", .Error },
+        .InvalidChild => Rule { "CV-INVALID-CHILD", "Invalid child", .Error },
+        .ChildArity => Rule { "CV-CHILD-ARITY", "Wrong child count", .Error },
+        .UnexpectedTypeArguments => Rule {
+            "CV-UNEXPECTED-TYPE-ARGUMENTS",
+            "Unexpected type arguments",
+            .Error
+        },
+        .OperationRequired => Rule { "CV-OPERATION-REQUIRED", "Operation required", .Error },
+        .DirectCallRequired => Rule { "CV-DIRECT-CALL-REQUIRED", "Direct call required", .Error },
+        .ConstCallRequired => Rule {
+            "CV-CONST-CALL-REQUIRED",
+            "Static call requires a const function",
+            .Error
+        },
+        .UnprovenConstCall => Rule {
+            "CV-UNPROVEN-CONST-CALL",
+            "Unknown static call target",
+            .Error
+        },
+        .ConsumedChild => Rule { "CV-CONSUMED-CHILD", "Child already consumed", .Error },
+        .ChildNameRequired => Rule {
+            "CV-CHILD-NAME-REQUIRED",
+            "Child binding requires a name",
+            .Error
+        },
+        .InvalidChildUse => Rule { "CV-INVALID-CHILD-USE", "Invalid child use", .Error },
+        .DuplicateChild => Rule { "CV-DUPLICATE-CHILD", "Duplicate child selection", .Error },
+        .DirectAwaitRequired => Rule {
+            "CV-DIRECT-AWAIT-REQUIRED",
+            "Direct await required",
+            .Error
+        },
+        .UnresolvedImport => Rule { "CV-UNRESOLVED-IMPORT", "Imported module unavailable", .Error },
+        .WriteRequired => Rule { "CV-WRITE-REQUIRED", "Writable storage required", .Error },
+        .OwnerRequired => Rule { "CV-OWNER-REQUIRED", "Take requires a complete owner", .Error },
+        .EscapingView => Rule { "CV-ESCAPING-VIEW", "Returned view outlives its backing", .Error },
+        .NonNullRequired => Rule { "CV-NON-NULL-REQUIRED", "Pointer may be null", .Error },
+        .AddressRequired => Rule { "CV-ADDRESS-REQUIRED", "Addressable storage required", .Error },
+        .ArgumentCount => Rule { "CV-ARGUMENT-COUNT", "Wrong argument count", .Error },
+        .DuplicateDeclaration => Rule {
+            "CV-DUPLICATE-DECLARATION",
+            "Duplicate declaration",
+            .Error
+        },
+        .MissingReturn => Rule { "CV-MISSING-RETURN", "Missing return value", .Error },
+    };
+
+// A note uses the same source snapshot as its primary diagnostic.
+struct SourceNote {
+    role: String,
+    span: Span,
+    message: String,
+}
+
+struct CompileError {
+    code: SourceErrorCode,
+    span: Span,
+    message: String,
+    help: String,
+    related: Vector<SourceNote>,
+}
+
+const fn compile_error(span: Span, message: str) -> CompileError => {
+    span: span,
+    message: message,
+    ...
+};
+
+const fn check_source_size(length: usize) throw CompileError {
+    if length > source_byte_limit => throw CompileError {
+        message: f"source exceeds the {source_byte_limit}-byte input limit",
+        ...
+    };
+}
+
+const fn add_context(&error: CompileError, note: str) {
+    if note.is_empty() => return;
+    if !error.help.is_empty() => error.help.append("\n");
+    error.help.append(note);
+}
+
+struct SourceSnapshot {
+    path: String,
+    bytes: Vector<u8>,
+}
+
+struct SourcePosition {
+    line: usize,
+    column: usize,
+}
+
+struct SourceInfo {
+    path: String,
+    module: String,
+    line_starts: Vector<usize>,
+}
+
+private const fn ends_line(bytes: [u8], index: usize) -> bool =>
+    bytes[index] == 0x0a
+    || (bytes[index] == 0x0d && (index + 1 == bytes.length() || bytes[index + 1] != 0x0a));
+
+const fn source_info(path: String, bytes: [u8], module: String) -> SourceInfo {
+    var starts: Vector<usize> = [0];
+    for index in 0..bytes.length() {
+        if ends_line(bytes, index) => starts.push(index + 1);
+    }
+    return {
+        path: path,
+        module: module,
+        line_starts: &&starts
+    };
+}
+
+const fn position_in(info: SourceInfo, offset: usize) -> SourcePosition {
+    var first = 0usize;
+    var end = info.line_starts.length();
+    while first + 1 < end {
+        let middle = first + (end - first) / 2;
+        if info.line_starts[middle] <= offset => first = middle;
+        else => end = middle;
+    }
+    return {
+        line: first + 1,
+        column: offset - info.line_starts[first] + 1
+    };
+}
+
+const fn position(bytes: [u8], offset: usize) -> SourcePosition {
+    var line = 1usize;
+    var column = 1usize;
+    var index = 0usize;
+
+    while index < offset && index < bytes.length() {
+        if ends_line(bytes, index) {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+        index += 1;
+    }
+
+    return {
+        line: line,
+        column: column
+    };
+}
+
+const test "Source: source positions use one-based lines and byte columns" {
+    let bytes = "a\r\né我".bytes;
+    let first = position(bytes, 0);
+    let second = position(bytes, 3);
+    let end = position(bytes, bytes.length());
+
+    check(first.line == 1 && first.column == 1);
+    check(second.line == 2 && second.column == 1);
+    check(end.line == 2 && end.column == 6);
+    let info = source_info("example.cv", bytes, "example");
+    for offset in 0..=bytes.length() {
+        let scanned = position(bytes, offset);
+        let indexed = position_in(info, offset);
+        check(indexed.line == scanned.line && indexed.column == scanned.column);
+    }
+}
+
+const test "Source: source lines distinguish CR, LF and CRLF byte offsets" {
+    let bytes = "a\rb\r\nc\nd".bytes;
+    let info = source_info("lines.cv", bytes, "lines");
+    let expected: [(usize, usize); 9] = [
+        (1, 1),
+        (1, 2),
+        (2, 1),
+        (2, 2),
+        (2, 3),
+        (3, 1),
+        (3, 2),
+        (4, 1),
+        (4, 2),
+    ];
+    for offset in 0..expected.length() {
+        let scanned = position(bytes, offset);
+        let indexed = position_in(info, offset);
+        check(scanned.line == expected[offset].0 && scanned.column == expected[offset].1);
+        check(indexed.line == expected[offset].0 && indexed.column == expected[offset].1);
+    }
+}

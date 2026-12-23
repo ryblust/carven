@@ -1,0 +1,97 @@
+import semantic.program.boundary using standard_macro;
+import semantic.program.model using { CheckedBinding, CheckedProgramView }
+import semantic.type.canonical using { TypeID, valid_cpp_identifier }
+import std::ascii using is_digit;
+import std::collections using HashMap;
+import std::utf using { contains, ends_with, starts_with }
+
+// Both emitters allocate numbered slots. Their names must stay disjoint
+// from source bindings even when an initializer reads a shadowed binding.
+const fn reserved_local(name: str) -> bool {
+    if starts_with(name, "cv_") || starts_with(name, "carven_") => return true;
+    let bytes = name.bytes;
+    if bytes.length() < 2 || (bytes[0] != 0x61 && bytes[0] != 0x74 && bytes[0] != 0x76) =>
+        return false;
+    for index in 1..bytes.length() {
+        if !is_digit(bytes[index]) => return false;
+    }
+    return true;
+}
+
+const fn local_names(
+    program: CheckedProgramView,
+    source: usize,
+    fragments: bool,
+    bindings: [CheckedBinding<TypeID>]
+) -> Vector<String> {
+    let native = fragments || !program.native_headers[source].is_empty();
+    var names = Vector<String>::with_capacity(bindings.length());
+    var used = HashMap<String, usize>::with_capacity(bindings.length());
+    var pending: Vector<usize> = [];
+    // Give real names priority, including names such as value_2 that
+    // appear after a shadowing declaration in the same body.
+    for index in 0..bindings.length() {
+        let name = bindings[index].name;
+        if name.is_empty() || contains(name, "__") {
+            names.push(f"v{index}");
+            continue;
+        }
+        if native
+            || starts_with(name, "_")
+            || reserved_local(name)
+            || standard_macro(name)
+            || !valid_cpp_identifier(name)
+            || !used.insert(String::from_str(name), 1)
+        {
+            pending.push(index);
+        }
+        names.push(name);
+    }
+    for index in pending {
+        names[index] = available_name(&used, names[index], index, native);
+    }
+    return names;
+}
+
+private const fn available_name(
+    &used: HashMap<String, usize>,
+    name: str,
+    slot: usize,
+    native: bool
+) -> String {
+    let base = if starts_with(name, "_") { f"local{name}" }
+    else if reserved_local(name) { f"local_{name}" }
+    else { String::from_str(name) };
+    let separator = if ends_with(base, "_") { "" } else { "_" };
+    let escape = native || standard_macro(base) || !valid_cpp_identifier(base);
+    let first = if !escape { base } else if separator.is_empty() {
+        f"local_{base}"
+    } else { f"{base}_" };
+    if standard_macro(first) || !valid_cpp_identifier(first) => return f"v{slot}";
+    if used.insert(String::from_str(first), 1) => return first;
+
+    // Update the ordinal before insertion, which may move the map.
+    let tail = if native { "_" } else { "" };
+    while {
+        let last = used.find_mut(first);
+        assert(last != nullptr);
+        *last += 1;
+        let candidate = f"{base}{separator}{*last}{tail}";
+        if !standard_macro(candidate) && used.insert(String::from_str(candidate), 1) =>
+            return candidate;
+    }
+}
+
+test "escaped bindings and shadowed locals preserve distinct source names" {
+    var used = HashMap<String, usize>::new();
+    for name in ["value", "value_2", "namespace_"] {
+        used.insert(String::from_str(name), 1);
+    }
+    check(available_name(&used, "value", 14, false) == "value_3");
+    check(available_name(&used, "value", 21, false) == "value_4");
+    check(available_name(&used, "namespace", 7, false) == "namespace_2");
+    check(available_name(&used, "t0", 4, false) == "local_t0");
+    check(available_name(&used, "cv_dst", 5, false) == "local_cv_dst");
+    check(available_name(&used, "item", 12, true) == "item_");
+    check(available_name(&used, "item", 19, true) == "item_2_");
+}

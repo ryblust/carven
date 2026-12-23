@@ -1,0 +1,73 @@
+import .model using { ArchiveView, DefinitionArchive }
+import semantic.product.codec.binary using { ArchiveRange, ProductError, Reader, Writer }
+
+private const magic = "Carven completed products";
+private const schema = 29u64;
+
+struct ArchiveParts {
+    interfaces: ArchiveRange,
+    layouts: ArchiveRange,
+    calls: ArchiveRange,
+}
+
+private const fn part(&reader: Reader) -> ArchiveRange throw ProductError {
+    let length = reader.count()?;
+    let start = reader.position();
+    reader.take(length)?;
+    return {
+        start: start,
+        end: start + length
+    };
+}
+
+const fn archive_parts(archive: ArchiveView) -> ArchiveParts throw ProductError {
+    var reader = Reader::archive(archive.bytes);
+    if reader.text()? != magic =>
+        throw ProductError { message: "incompatible completed product archive", };
+    let version = reader.integer()?;
+    if version != schema =>
+        throw ProductError { message: "incompatible completed product archive", };
+    let interfaces = part(&reader)?;
+    let layouts = part(&reader)?;
+    let calls = if reader.position() < archive.bytes.length() {
+        part(&reader)?
+    } else { ArchiveRange {} };
+    reader.finish()?;
+    return {
+        interfaces: interfaces,
+        layouts: layouts,
+        calls: calls,
+    };
+}
+
+const fn archive_product(interfaces: [u8], layouts: [u8]) -> DefinitionArchive {
+    var output = Writer::archive();
+    output.text(magic);
+    output.integer(schema);
+    output.count(interfaces.length());
+    output.append(interfaces);
+    output.count(layouts.length());
+    output.append(layouts);
+    return {
+        bytes: output.finish(),
+        ...
+    };
+}
+
+const fn archived_calls(bytes: [u8]) -> [u8] {
+    if bytes.is_empty() => return [];
+    try {
+        let part = archive_parts({ bytes: bytes })?.calls;
+        return bytes.slice(part.start, part.end);
+    } catch {
+        ProductError(_) => return [],
+    }
+}
+
+const fn append_calls(&archive: DefinitionArchive, bytes: [u8]) {
+    if bytes.is_empty() || archive.bytes.is_empty() => return;
+    var header = Writer::archive();
+    header.count(bytes.length());
+    archive.bytes.append(header.view());
+    archive.bytes.append(bytes);
+}

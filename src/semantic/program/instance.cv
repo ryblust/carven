@@ -1,0 +1,328 @@
+import .catalog using Catalog;
+import .inputs using ReadPort;
+import .model using {
+    bound_instance,
+    AnalysisError,
+    CallableID,
+    CallTarget,
+    CheckedBody,
+    CheckedFunction,
+    ProgramStorage,
+    FunctionID,
+    SourceOccurrence,
+    StaticRootID,
+    StaticValues,
+}
+import .product using program_view;
+import evaluation.execution.model using {
+    Transfer,
+    admit_construction,
+    check_construction,
+    publish_constant
+}
+import evaluation.execution.stack using Machine;
+import evaluation.value.freeze using {
+    FreezeError,
+    Frozen,
+    FrozenView,
+    freeze_work,
+    frozen_work,
+    load
+}
+import evaluation.value.storage using { ObjectID, value_view }
+import project.model using ParsedModule;
+import semantic.callable.contracts using {
+    contract_parameters,
+    definition_source,
+    function_contract
+}
+import semantic.callable.instances using { find_instance, loaded_object }
+import semantic.callable.product using SourceProduct;
+import semantic.constant.roots using ArgumentOrigin;
+import source.text using Span;
+
+const fn static_values(execution: Machine) -> StaticValues => {
+    inputs: ReadPort::none(),
+    objects: value_view(execution.state.result.memory.values),
+    loaded: execution.state.loaded,
+};
+
+// Snapshot references before the caller can append functions or products.
+// Preparation can select different calls and constant reads for each instance.
+const fn selected_references(
+    function: CheckedFunction,
+    source: SourceProduct
+) -> (Vector<CallTarget>, Vector<StaticRootID>, Vector<FunctionID>) {
+    if !source.demands.preparation {
+        var selected = Vector<CallTarget>::with_capacity(source.summary.callees.length());
+        for callee in source.summary.callees {
+            selected.push(.Source(callee));
+        }
+        return (&&selected, source.demands.constant_reads, []);
+    }
+    return match function.body {
+        .Source(body) => references(body),
+        _ => ([], [], []),
+    };
+}
+
+// The prepared and executable forms share the selected operations.
+const fn references<T, F>(
+    body: CheckedBody<T, F>
+) -> (Vector<CallTarget>, Vector<StaticRootID>, Vector<FunctionID>) {
+    var roots: Vector<StaticRootID> = [];
+    var evaluated: Vector<FunctionID> = [];
+    var selected: Vector<CallTarget> = [];
+    for expression in body.expressions {
+        match expression.kind {
+            .Constant(reference) => roots.push(reference.root),
+            // Before runtime projection a selected static function parameter
+            // still appears as a local with a frozen backing.
+            .Local(id) => match body.bindings[id].storage {
+                .Constant(reference) => roots.push(reference.root),
+                .Runtime => {},
+            },
+            .Call(.Instance(id), _) if expression.dispatch => evaluated.push(id),
+            .ClosureView(target, _, _) | .FunctionValue(target) | .Call(target, _) =>
+                selected.push(target),
+            _ => {},
+        }
+    }
+    return (&&selected, &&roots, &&evaluated);
+}
+
+// Instance slots hold pure materialized arguments, never a caller expression's
+// effect obligation. Both evaluator and checker requests use this same path.
+const fn reserve_roots(
+    &products: (Catalog, Machine),
+    callable: CallableID,
+    arguments: [StaticRootID]
+) -> FunctionID throw AnalysisError + Transfer {
+    match find_instance(
+        products.0.output.instances.lookup(),
+        {
+            types: products.0.output.types,
+            values: static_values(products.1),
+        },
+        {
+            callable: callable,
+            arguments: .Roots(arguments)
+        }
+    ) {
+        .Found(id) => return id,
+        .Missing => {},
+    }
+    var roots: Vector<ObjectID> = [];
+    for root in arguments {
+        roots.push(loaded_object(static_values(products.1), root));
+    }
+    let location = definition_source(
+        products.0.output.declarations,
+        products.0.callables[callable.index].definition
+    );
+    admit_construction(
+        location.source,
+        location.span,
+        freeze_work(products.1.state.result.memory, roots),
+        products.1.state
+    )?;
+    let frozen = try {
+        Frozen::freeze(products.1.state.result.memory, roots)?
+    } catch {
+        FreezeError(error) => {
+            let location = definition_source(
+                products.0.output.declarations,
+                products.0.callables[callable.index].definition
+            );
+            throw AnalysisError {
+                module: location.source,
+                error: {
+                    span: location.span,
+                    message: error.message,
+                    ...
+                },
+            };
+        },
+    };
+    return reserve_arguments(&products, callable, FrozenView::of(frozen), .Bound(arguments))?;
+}
+
+const fn reserve_objects(
+    &products: (Catalog, Machine),
+    callable: CallableID,
+    arguments: FrozenView,
+    source: usize,
+    span: Span
+) -> FunctionID throw Transfer {
+    match find_instance(
+        products.0.output.instances.lookup(),
+        {
+            types: products.0.output.types,
+            values: static_values(products.1),
+        },
+        {
+            callable: callable,
+            arguments: .Frozen(arguments)
+        }
+    ) {
+        .Found(id) => return id,
+        .Missing => {},
+    }
+    return reserve_arguments(&products, callable, arguments, .Evaluated(source, span))?;
+}
+
+private const fn reserve_arguments(
+    &(catalog, machine): (Catalog, Machine),
+    callable: CallableID,
+    arguments: FrozenView,
+    origin: ArgumentOrigin<[StaticRootID]>
+) -> FunctionID throw Transfer {
+    let location = definition_source(
+        catalog.output.declarations,
+        catalog.callables[callable.index].definition
+    );
+    admit_construction(location.source, location.span, frozen_work(arguments), machine.state)?;
+    let objects = load(arguments, &machine.state.result.memory);
+    check_construction(location.source, location.span, machine.state)?;
+    let id = FunctionID { index: catalog.output.functions.length() };
+    var roots: Vector<StaticRootID> = [];
+    let parameters = contract_parameters(catalog.output.callables, callable);
+    var position = 0usize;
+    for index in 0..parameters.length() {
+        if parameters[index].stage != .Static {
+            continue;
+        }
+        let key = SourceOccurrence {
+            environment: .Instance(id),
+            site: .Parameter(catalog.callables[callable.index].definition, index),
+            expansion: [],
+        };
+        let root = catalog.roots.register_root(key);
+        assert(
+            root.index == catalog.root_types.length(),
+            "a new instance owns new parameter bindings"
+        );
+        catalog.root_types.push(.Resolved(parameters[index].value_type));
+        publish_constant(&machine.state, root, objects[position], .Value);
+        catalog.roots.admit_root(root);
+        match catalog.output.types[parameters[index].value_type.index].kind {
+            .Callable(_) => catalog.roots.bind_argument(root, origin, position),
+            _ => {},
+        }
+        roots.push(root);
+        position += 1;
+    }
+    return catalog.output.instances.reserve(&catalog.output.functions, callable, parameters, roots);
+}
+
+// Static selection can introduce synchronous calls after source admission.
+// Propagate the extra carrier only to instances that reference them. Earlier
+// batches are closed and cannot refer to any newly reserved instance.
+const fn close_instance_stops(&program: ProgramStorage, first: usize) {
+    let count = program.functions.length();
+    var pending: Vector<usize> = [];
+    for i in first..count {
+        let function = addressof(program.functions[i]);
+        if function->calls.is_empty()
+            || function_contract(program.callables, *function).stops_test =>
+            continue;
+        for target in function->calls {
+            let callee = function_contract(program.callables, program.functions[target.index]);
+            if callee.stops_test && !callee.asynchronous {
+                program.functions[i].instance_stop = true;
+                pending.push(i);
+                break;
+            }
+        }
+    }
+    if pending.is_empty() => return;
+    var callers: Vector<Vector<usize>> = [];
+    for _ in first..count {
+        callers.push([]);
+    }
+    for i in first..count {
+        if function_contract(program.callables, program.functions[i]).stops_test => continue;
+        for target in program.functions[i].calls {
+            if target.index >= first => callers[target.index - first].push(i);
+        }
+    }
+    while !pending.is_empty() {
+        let i = pending.pop();
+        if function_contract(program.callables, program.functions[i]).asynchronous => continue;
+        for caller in callers[i - first] {
+            if program.functions[caller].instance_stop => continue;
+            program.functions[caller].instance_stop = true;
+            pending.push(caller);
+        }
+    }
+}
+
+const fn classify(&program: ProgramStorage, modules: [ParsedModule], tests: bool) {
+    var work: Vector<FunctionID> = [];
+    let library = match program.entry {
+        .Absent => !tests,
+        .Present(entry) => {
+            work.push(entry);
+            false
+        },
+    };
+    work.append(program.cpp_exports);
+    var opaque: Vector<bool> = [];
+    for _ in program.sources {
+        opaque.push(false);
+    }
+    for fragment in program.cpp_source_fragments {
+        opaque[fragment.source] = true;
+    }
+    for i in 0..program.functions.length() {
+        program.functions[i].evaluation_only = true;
+        let callable = program.functions[i].callable.index;
+        let declaration = program.callables[callable].definition.index;
+        match program.declarations[declaration].origin {
+            .Source(source) => {
+                // Independently compiled declarations belong to the requested
+                // roots. An imported module cannot create library entry points.
+                if opaque[source.source]
+                    || (library
+                        && modules[source.source].explicit_root
+                        && program.declarations[declaration].visibility != .Private) =>
+                    work.push({ index:i });
+            },
+            _ => {},
+        }
+        match program.functions[i].body {
+            .Native(native) => match native.link {
+                .Provider(_) => work.push({ index:i }),
+                _ => {},
+            },
+            _ => {},
+        }
+    }
+    for scenario in program.tests {
+        if scenario.stage != .Runtime => continue;
+        for expression in scenario.body.expressions {
+            match expression.kind {
+                .Call(target, _) | .FunctionValue(target) | .ClosureView(target, _, _) =>
+                    work.push(bound_instance(program_view(program), target)),
+                .Constant(reference) => {
+                    let object = program.constants.roots()[reference.root.index];
+                    match program.constants.values()[object.index].kind {
+                        .Callable(.Function(target)) => work.push(
+                            bound_instance(program_view(program), target)
+                        ),
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    while !work.is_empty() {
+        let id = work.pop();
+        if !program.functions[id.index].evaluation_only => continue;
+        program.functions[id.index].evaluation_only = false;
+        for target in program.functions[id.index].calls {
+            work.push(target);
+        }
+    }
+}

@@ -1,0 +1,20 @@
+struct Envelope<T> {
+    code: T,
+    witness: [i32],
+}
+
+const shared_storage: Vector<i32> = [17, 23, 42];
+private const independent_storage: Vector<i32> = [17, 23, 42];
+
+const fn packet<T>(&&code: T, witness: [i32]) -> Envelope<T> => {
+    code: &&code,
+    witness: witness
+};
+
+const fn shared() -> [i32] => shared_storage.slice(0, 3);
+
+const fn independent() -> [i32] => independent_storage.slice(0, 3);
+
+const fn stored_integer() -> Envelope<i32> => packet(17, shared());
+
+const fn stored_flag() -> Envelope<bool> => packet(true, shared());

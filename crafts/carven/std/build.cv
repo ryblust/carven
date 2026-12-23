@@ -1,41 +1,173 @@
-import .build.cli using run_project;
-import .build.execute using execute_plan;
-import .build.plan using resolve_plan;
-import std::compiler using SystemLibraries;
+import .build.command using Command;
+import std::ascii using is_alphanumeric;
+import std::collections using { HashSet, Lookup }
+import std::compiler.link using SystemLibraries;
+import std::fs using { FileError, canonical, files }
+import std::utf using ends_with;
 
 export struct BuildError {
     message: String,
+    diagnostics: String,
+}
+
+// A name must contain one or more ASCII letters, digits, hyphens or underscores.
+export const fn valid_target_name(value: str) -> bool {
+    if value.is_empty() => return false;
+    for byte in value.bytes {
+        if !is_alphanumeric(byte) && byte != 0x2d && byte != 0x5f => return false;
+    }
+    return true;
 }
 
 export enum TargetKind {
     Executable,
     StaticLibrary,
+    // Consumers compile these sources with their own settings. No separate archive is produced.
     SourceLibrary,
 }
 
 export enum LinkLibrary {
     Name(String),
     File(String),
+    // Link the Hosting archive paired with the selected toolchain's Crafts.
+    Hosting,
 }
 
+// Debug defaults to `-O0` with debug information. Release defaults to `-O3` and defines `NDEBUG`.
+export enum BuildProfile {
+    Debug,
+    Release,
+}
+
+export enum Optimization {
+    None,
+    // Selects `-O2`, even for a Release build.
+    Speed,
+    Size,
+}
+
+// An executable and the static libraries it links cannot mix Thin and Full LTO.
+export enum LTO {
+    Off,
+    Thin,
+    Full,
+}
+
+export enum WarningLevel {
+    Default,
+    Extra,
+    Off,
+}
+
+export enum CppStandard {
+    Cpp20,
+    Cpp23,
+}
+
+// Each setting may appear only once per list, even if its value differs.
+export enum NativeSetting {
+    StripSymbols(bool),
+    Optimize(Optimization),
+    LTO(LTO),
+    RTTI(bool),
+    Exceptions(bool),
+    Warnings(WarningLevel),
+    WarningsAsErrors(bool),
+    PCH(bool),
+    CppStandard(CppStandard),
+}
+
+export struct BuildProfiles {
+    debug: Vector<NativeSetting>,
+    release: Vector<NativeSetting>,
+}
+
+// Lists combine in plan, target and request order. Duplicate flags and libraries are preserved.
 export struct NativeOptions {
     include_dirs: Vector<String>,
     defines: Vector<String>,
     compile_flags: Vector<String>,
+    // Extra files to track for recompilation, relative to the project root.
+    // Listing a file here leaves the compiler arguments unchanged.
+    compile_inputs: Vector<String>,
     library_dirs: Vector<String>,
     link_flags: Vector<String>,
     libraries: Vector<LinkLibrary>,
-    syslinks: Vector<SystemLibraries>,
+    system_libraries: Vector<SystemLibraries>,
 }
 
+// Settings apply in plan, target and request order. At each level,
+// `settings` overrides the selected profile’s settings.
+export struct BuildOptions {
+    settings: Vector<NativeSetting>,
+    native: NativeOptions,
+}
+
+// List Carven entry files and any independent sources. Imports bring in the other modules.
 export struct BuildTarget {
     name: String,
+    groups: Vector<String>,
     kind: TargetKind,
     sources: Vector<String>,
     headers: Vector<String>,
-    native: NativeOptions,
     dependencies: Vector<String>,
-    output: String,
+    profiles: BuildProfiles,
+    options: BuildOptions,
+    // Skip this target in a default build. Explicit requests and dependencies can still build it.
+    disabled: bool,
+    // Relative to the profile directory. Leave empty for the standard `bin` or `lib` path.
+    output_path: String,
+}
+
+// `ExecutablePath` and `ArtifactPath` take target names. The test receives the output paths.
+export enum TestArgument {
+    Text(String),
+    ExecutablePath(String),
+    ArtifactPath(String),
+}
+
+// Use for tests with their own driver or sources outside a product’s import graph.
+export struct TestTarget {
+    name: String,
+    groups: Vector<String>,
+    sources: Vector<String>,
+    dependencies: Vector<String>,
+    arguments: Vector<TestArgument>,
+    // Explicit cases override runner discovery through std::testing::run_cases.
+    // Each runs with its name as the final argument and its own workspace.
+    cases: Vector<String>,
+    profiles: BuildProfiles,
+    options: BuildOptions,
+    // Skip this target in `carven test`. You can still run it with `carven test <name>`.
+    disabled: bool,
+}
+
+export struct BuildPlan {
+    // These files are included in every product and independent test target.
+    shared_sources: Vector<String>,
+    targets: Vector<BuildTarget>,
+    tests: Vector<TestTarget>,
+    // Defaults to Debug. An explicit profile on the command line takes precedence.
+    profile: BuildProfile,
+    profiles: BuildProfiles,
+    options: BuildOptions,
+    // Defaults to `build`. Each profile has its own subdirectory.
+    build_directory: String,
+    // Leave empty for the bundled xclang, or supply a custom C++ driver path.
+    cxx: String,
+}
+
+export enum SourceKind {
+    All,
+    Carven,
+    Cpp
+}
+
+export struct SourceFiles {
+    // Files keep their order and language. Only paths discovered in trees are filtered by `kind`.
+    files: Vector<String>,
+    trees: Vector<String>,
+    kind: SourceKind,
 }
 
 export struct BuildOutput {
@@ -44,15 +176,90 @@ export struct BuildOutput {
     kind: TargetKind,
 }
 
-export struct BuildPlan {
-    shared_sources: Vector<String>,
-    targets: Vector<BuildTarget>,
-    output_directory: String,
+// Explicit names, groups and `All` can include disabled targets.
+export enum ActionSelection {
+    Automatic,
+    All,
+    // Names must be unique. The build follows dependency order regardless of the order here.
+    Only(Vector<String>),
+    Group(String),
 }
 
-// An explicit build action has no command-line run or query behavior.
-export const fn build(plan: BuildPlan) -> Vector<BuildOutput> throw BuildError =>
-    execute_plan(resolve_plan(plan)?, false)?;
+export struct ResolveOptions {
+    profile: Lookup<BuildProfile>,
+    profiles: BuildProfiles,
+    options: BuildOptions,
+}
 
-// One project entry dispatches the same declarations for query, build, run, or test.
-export const fn project(plan: BuildPlan) throw BuildError => run_project(plan)?;
+export struct RunRequest {
+    // Leave empty when exactly one enabled product is executable.
+    target: String,
+    arguments: Vector<String>,
+}
+
+private const fn append_source(
+    &result: Vector<String>,
+    &seen: HashSet<String>,
+    path: String
+) throw FileError {
+    let identity = canonical(path)?;
+    if seen.insert(&&identity) => result.push(path);
+}
+
+// Explicit files come first, then each tree in lexical order. If several paths resolve
+// to the same file, the first wins. Nested directory symlinks are skipped.
+export const fn source_files(request: SourceFiles) -> Vector<String> throw BuildError {
+    try {
+        var result: Vector<String> = [];
+        var seen = HashSet<String>::new();
+        for path in request.files {
+            append_source(&result, &seen, path)?;
+        }
+        for tree in request.trees {
+            for path in files({
+                root: tree,
+                recursive: true,
+                ...
+            })? {
+                let carven = ends_with(path, ".cv");
+                let cpp = ends_with(path, ".cpp")
+                    || ends_with(path, ".cc")
+                    || ends_with(path, ".cxx");
+                let selected = match request.kind {
+                    .All => carven || cpp,
+                    .Carven => carven,
+                    .Cpp => cpp,
+                };
+                if selected => append_source(&result, &seen, path)?;
+            }
+        }
+        return result;
+    } catch {
+        FileError(error) => throw BuildError {
+            message: error.message,
+            ...
+        },
+    }
+}
+
+private import(cpp) const fn current() -> Command = ::carven::evaluation::native::project_command;
+
+private import(cpp) const fn describe(
+    plan: BuildPlan,
+    command: Command
+) -> String throw BuildError = ::carven::api::crafts::carven::std::build::actions::describe_project;
+
+private import(cpp) const fn execute(
+    plan: BuildPlan,
+    command: Command
+) throw BuildError = ::carven::api::driver::project::project;
+
+// Submit a plan to the current build host. A direct script uses the plan profile.
+export const fn project(plan: BuildPlan) throw BuildError {
+    let command = current();
+    if command.mode == .Query {
+        println(describe(plan, command)?);
+    } else {
+        execute(plan, command)?;
+    }
+}

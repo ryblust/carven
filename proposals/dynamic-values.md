@@ -1,130 +1,80 @@
 # Dynamic values and contracts
 
-- **Status:** Exploration
-- **Scope:** Runtime values whose concrete type is hidden behind a checked contract
+**Status** · Exploration
 
 ## Summary
 
-A dynamic value needs a contract for available operations and a holding form for
-its concrete value. The holding form determines ownership, borrowing, allocation,
-nullability, and lifetime. Static generic evidence is selected during compilation.
-For the proposed dynamic value, define runtime dispatch information. Specify
-conversion costs and lifetimes when a selected API converts between the two.
-
-A callback, heterogeneous collection, or service API can establish the required
-operations and value lifetime. `class(form)` and `dyn Contract` are syntax
-candidates.
-
-## Context
-
-Ordinary classes encapsulate a known nominal value. Their operations are checked
-as ordinary calls with Read, Write, or Take receivers. Callable views
-provide borrowed indirect calls through a fixed checked signature. The language
-has no general nominal erased-value or dynamic-conformance facility.
-
-Owning closures and builtin `Operation<T, throw E>` have fixed call or completion
-contracts. General nominal conformance, existential packaging, and dynamic
-operation tables remain unimplemented.
-
-The hosting API's `HostValue` is an owning C++ data boundary for admitted
-source values. Typed service registrations and native object references supply
-fixed call contracts and object identity. They introduce no source-level erased
-type or nominal dynamic conformance.
+A service or collection may need to store values of different concrete types
+and invoke the same operations on each. Select a consumer that needs both a
+checked interface and a way to hold the hidden value. Decide how conformance,
+storage and lifetime should appear in source before choosing a dispatch table.
 
 ## Design
 
-### Ownership and first consumer
+Compare the consumer with existing alternatives. A callable view borrows a
+target with one signature. A registry can use static reflection to generate
+dispatch over a known enum. Hosting can bind typed C++ services and object
+references. Identify which required operation, extension or ownership rule
+these alternatives cannot express.
 
-Select a fixed-operation holding contract from a callback, heterogeneous
-collection, or service consumer. Compare existing callable/service boundaries
-with a nominal erased value using that consumer's required operations and
-extension model. User-defined implementation types and domain operations are
-an independent reason for a source interface; a fixed builtin boundary need not
-select general existential elimination.
+For example, a service that draws and closes a resource could borrow it for
+drawing and consume it on close. A caller retaining a drawing result might
+still need the resource. The interface must describe that dependency before
+erasing the implementation type.
 
-Compiler knowledge checks conformance, receiver access, hidden-value lifetime,
-failures, and conversions. A builtin holding type or operation may provide the
-bounded contract. Runtime Craft owns shared native storage, dispatch, and cleanup
-mechanisms; realization selects carriers and thunks from the published contract.
-Standard Craft and user modules own domain contracts, adapters, and algorithms.
-Select borrowed, owned, or shared holding from the
-consumer, with its representation and costs.
+### Start with a finite registry
 
-The first consumer selects its required holding and dispatch forms. Generic
-operations, polymorphic elimination, and open-plugin ABI require their own
-consumers and closure rules; none is a prerequisite for fixed-operation dispatch.
+Use the [scene loader](../examples/registry/scene.cv) and a decoder for
+versioned messages. Bind stable external names to permitted cases. Select
+each payload type statically and construct only the matched case. Compare
+unknown names, removed versions, invalid payloads and nested tuple arguments.
+An unrecognized tag must leave state unchanged. Measure compile time and
+code size as the registry grows. Consider an open interface only if an
+independently delivered implementation cannot join this finite set.
 
 ## Open decisions
 
-### Contract and conformance
-
-Define a contract's identity, operations, receiver access, result and failure
-types, and how a concrete type proves conformance. Specify which members remain
-accessible through a held value and how missing or mismatched operations are
-diagnosed.
-
-### Holding and type use
-
-Define how a value is constructed, stored, passed, returned, copied, and taken.
-Borrowed and owned forms require separate lifetime rules. Shared, nullable, and
-inline storage need a consumer that establishes their behavior and cost. Type-use
-syntax must make the selected holding form visible.
-
-### Calls and C++ boundaries
-
-Dynamic calls must evaluate each operand once and follow the declared access,
-failure, and cleanup rules. Lowering can then choose a representation. C++ imports
-and exports require explicit carrier, ownership, lifetime, and ABI contracts.
-
-Generic dynamic operations remain outside the initial design until an API needs
-them. That API must determine their finite call graph and C++ boundary before a
-dispatch representation is selected.
+1. **Conformance.** Compare explicit nominal conformance with checking
+   available members at conversion. Specify receiver access, parameter and
+   result types, retained backing and declared failures. Diagnose a missing
+   or incompatible member at the attempted conversion.
+2. **Holding form.** Choose a borrowed or owning form for the first consumer.
+   Specify construction, passing, returning, copying, Take and destruction.
+   Expose which party must keep the value alive. Evaluate shared, nullable
+   or inline storage only if the consumer needs it. `class(form)` and
+   `dyn Contract` remain possible spellings.
+3. **Dispatch.** Evaluate each operand once and preserve access and cleanup
+   through success and failure. Compare generated adapters with a table of
+   fixed signatures. Account for conversion, allocation and indirect calls.
+   A native interface needs an explicit carrier, lifetime and ABI. Generic
+   operations need a bounded set of concrete calls before code generation.
 
 ## Deferred work
 
 ### DEFER-01 — Existential containers and polymorphic elimination
 
-- **Reason deferred:** Polymorphic elimination adds hidden-type call and result
-  contracts beyond fixed-operation dispatch.
-- **Depends on:** The holding and lifetime contracts of the selected consumer;
-  checked polymorphic calls and finite formation of their concrete instances
-- **Reactivation condition:** A concrete API must apply external algorithms to a
-  container whose element type is hidden, and ordinary fixed-operation dispatch
-  cannot express the requirement.
+Reopen when a caller must supply an algorithm that operates on a container's
+hidden element type and fixed operations cannot express it. In a candidate
+package `exists T. (Evidence<T>, Payload<T>)`, elements can share one hidden
+type. Two independent packages can use the same dispatch machinery with
+different types. Comparing across packages needs explicit type equality,
+a common package or a heterogeneous comparison rule.
 
-A candidate package is `exists T. (Evidence<T>, Payload<T>)`. Elements within one
-package may share the same hidden `T`; two independent packages do not establish
-`T = U`. Cross-package comparison therefore needs a common package, explicit type
-equality evidence, or a defined heterogeneous policy. A shared operation table
-does not establish hidden-type equality. Each erased call must satisfy its
-checked signature.
-
-Elimination through a polymorphic callback requires the callback to work for
-every admitted hidden `T`. Its result cannot freely expose `T`; a result depending
-on it needs repackaging or an explicit type relation. Borrowed and owned holding,
-mutable access, callback lifetime, aliasing, and cleanup still need ordinary
-contracts. Runtime elimination also needs a checked polymorphic callable and
-value representation.
-
-A closed compilation could evaluate a finite matrix of known types and algorithms
-or type-correct thunks. Open plugins or externally introduced algorithms require
-their own ABI and distribution contract. Select a representation only after
-defining higher-order calls, result packaging, and the complete instance closure.
+A callback must work for every admitted hidden type. A result mentioning that
+type must be packaged again or tied to an explicit type relation. Specify
+aliasing, mutation and callback lifetime. A closed program could generate
+adapters for a finite set of type and algorithm pairs. Loading further pairs
+from plugins would require its own distribution and ABI agreement.
 
 ## Validation
 
-A selected slice needs accepted and rejected source programs for conformance,
-construction, access, borrowing, transfer, failures, and cleanup, plus compiled
-C++ execution for the chosen holding form. Validate observable conformance,
-ownership, lifetime, and completion behavior.
-
-The existential candidate additionally needs same-package and independent-package
-examples, accepted polymorphic elimination, rejected hidden-type escapes, explicit
-result repackaging, and cross-package comparison under the selected policy. Check
-borrowed and owned callback lifetimes and the finite closed dispatch graph before
-testing a C++ representation.
+Exercise two implementations through the same caller and reject a third with
+incorrect access or failures. Check borrowed results after owner movement,
+duplicate consumption, failure cleanup and destruction counts. Compare
+interpreted and generated C++ behavior where supported. For existential
+packages, add same-package and independent-package calls, rejected hidden
+type escapes, repackaged results and a complete list of reachable adapters.
 
 ## References
 
-- [Mitchell and Plotkin, Abstract Types Have Existential Type](https://www.cs.cmu.edu/~crary/819-f09/MitchellPlotkin88.pdf):
-  existential packaging, hidden type identity, and polymorphic elimination.
+- Mitchell and Plotkin, [Abstract Types Have Existential Type](https://www.cs.cmu.edu/~crary/819-f09/MitchellPlotkin88.pdf).

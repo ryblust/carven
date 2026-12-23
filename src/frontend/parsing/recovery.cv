@@ -1,0 +1,198 @@
+import .state using ParserState;
+import frontend.lexing.token using Token;
+import source.text using CompileError;
+
+struct ParseCheckpoint {
+    const_block_count: usize,
+    top_statements: usize,
+    position: usize,
+    depth: usize,
+    issues: usize,
+    missing: usize,
+    imports: usize,
+    headers: usize,
+    fragments: usize,
+    types: usize,
+    expressions: usize,
+    patterns: usize,
+    targets: usize,
+    functions: usize,
+    constants: usize,
+    const_blocks: usize,
+    tests: usize,
+    records: usize,
+    enums: usize,
+}
+
+const fn checkpoint(state: ParserState) -> ParseCheckpoint => {
+    const_block_count: state.const_block_count,
+    top_statements: state.top_statements.length(),
+    position: state.position,
+    depth: state.depth,
+    issues: state.issues.length(),
+    missing: state.missing.length(),
+    imports: state.output.imports.length(),
+    headers: state.output.headers.length(),
+    fragments: state.output.cpp_source_fragments.length(),
+    types: state.output.types.length(),
+    expressions: state.output.expressions.length(),
+    patterns: state.output.patterns.length(),
+    targets: state.output.binding_targets.length(),
+    functions: state.output.functions.length(),
+    constants: state.output.constants.length(),
+    const_blocks: state.output.const_blocks.length(),
+    tests: state.output.tests.length(),
+    records: state.output.records.length(),
+    enums: state.output.enums.length(),
+};
+
+const fn restore(&state: ParserState, saved: ParseCheckpoint) {
+    state.const_block_count = saved.const_block_count;
+    state.depth = saved.depth;
+    state.top_statements.truncate(saved.top_statements);
+    state.output.imports.truncate(saved.imports);
+    state.output.headers.truncate(saved.headers);
+    state.output.cpp_source_fragments.truncate(saved.fragments);
+    state.output.types.truncate(saved.types);
+    state.output.expressions.truncate(saved.expressions);
+    state.output.patterns.truncate(saved.patterns);
+    state.output.binding_targets.truncate(saved.targets);
+    state.output.functions.truncate(saved.functions);
+    state.output.constants.truncate(saved.constants);
+    state.output.const_blocks.truncate(saved.const_blocks);
+    state.output.tests.truncate(saved.tests);
+    state.output.records.truncate(saved.records);
+    state.output.enums.truncate(saved.enums);
+}
+
+// A discarded grammar alternative also discards any recovery evidence it produced.
+// Recovery of a diagnosed item uses restore and keeps the diagnostics and missing tokens.
+const fn rewind(&state: ParserState, saved: ParseCheckpoint) {
+    restore(&state, saved);
+    state.issues.truncate(saved.issues);
+    state.missing.truncate(saved.missing);
+    state.position = saved.position;
+}
+
+// Resume only at a balanced item boundary. An unfinished outer brace keeps the
+// rest unavailable rather than interpreting its contents as module declarations.
+const fn recover_item(tokens: [Token], saved: usize, failed: usize) -> usize {
+    var braces = 0usize;
+    var parens = 0usize;
+    var brackets = 0usize;
+    var had_body = false;
+    var index = saved;
+    while tokens[index].kind != .End {
+        let kind = tokens[index].kind;
+        if index > saved && index >= failed && braces == 0 && parens == 0 && brackets == 0 {
+            match kind {
+                .Fn
+                    | .Const
+                    | .Async
+                    | .Struct
+                    | .Class
+                    | .Enum
+                    | .Test
+                    | .Import
+                    | .Private
+                    | .Export
+                    | .CppSourceFragment => return index,
+                _ => {},
+            }
+        }
+        match kind {
+            .LeftBrace => {
+                braces += 1;
+                had_body = true;
+            },
+            .RightBrace => {
+                if braces == 0 => return index + 1;
+                braces -= 1;
+                if braces == 0 && had_body && parens == 0 && brackets == 0 => return index + 1;
+            },
+            .LeftParen => {
+                parens += 1;
+            },
+            .RightParen => {
+                if parens != 0 => parens -= 1;
+            },
+            .LeftBracket => {
+                brackets += 1;
+            },
+            .RightBracket => {
+                if brackets != 0 => brackets -= 1;
+            },
+            .Semicolon if braces == 0 && parens == 0 && brackets == 0 => return index + 1,
+            _ => {},
+        }
+        index += 1;
+    }
+    return index;
+}
+
+private const fn starts_for(tokens: [Token], start: usize) -> bool =>
+    tokens[start].kind == .For || (tokens[start].kind == .Const && tokens[start + 1].kind == .For);
+
+private const fn recover_statement(tokens: [Token], saved: usize) -> usize {
+    var for_header = starts_for(tokens, saved);
+    var separators = 0usize;
+    var braces = 0usize;
+    var parens = 0usize;
+    var brackets = 0usize;
+    var index = saved;
+    while tokens[index].kind != .End {
+        match tokens[index].kind {
+            .LeftBrace => {
+                braces += 1;
+            },
+            .RightBrace => {
+                if braces == 0 => return index;
+                braces -= 1;
+                if braces == 0 && parens == 0 && brackets == 0 && separators == 2 {
+                    match tokens[index + 1].kind {
+                        .Else | .LeftBrace | .Comma => {},
+                        _ => return index + 1,
+                    }
+                }
+            },
+            .LeftParen => {
+                parens += 1;
+            },
+            .RightParen => {
+                if parens != 0 => parens -= 1;
+            },
+            .LeftBracket => {
+                brackets += 1;
+            },
+            .RightBracket => {
+                if brackets != 0 => brackets -= 1;
+            },
+            .In if braces == 0 && parens == 0 && brackets == 0 && separators == 0 => {
+                for_header = false;
+            },
+            .Semicolon if braces == 0 && parens == 0 && brackets == 0 => {
+                if !for_header || separators == 2 => return index + 1;
+                separators += 1;
+            },
+            _ => {},
+        }
+        index += 1;
+    }
+    return index;
+}
+
+const fn recover_statement_error(
+    tokens: [Token],
+    &state: ParserState,
+    saved: ParseCheckpoint,
+    error: CompileError
+) throw CompileError {
+    if !state.recovering || state.recovery_remaining == 0 => throw error;
+    state.recovery_remaining -= 1;
+    state.issues.push(error);
+    // The diagnostic replay discards its syntax after the last admitted error.
+    if state.recovery_remaining == 0 => throw error;
+    let next = recover_statement(tokens, saved.position);
+    restore(&state, saved);
+    state.position = next;
+}

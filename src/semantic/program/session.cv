@@ -1,0 +1,4470 @@
+import .abi using { admit_cpp_export, cpp_direct_call, publish_cpp_interfaces }
+import .captures using CapturedBindings;
+import .catalog using {
+    declared_callable,
+    predicate_key,
+    Catalog,
+    CatalogView,
+    EntryDeclaration,
+    FunctionSource,
+    catalog_view,
+    application_is_rigid,
+    function_target,
+    function_source_index,
+    result_binding,
+    require_callable,
+    reserve_callable,
+}
+import .closures using { closure_source, reserve_closure }
+import .handoff using { WorkerSite, dispatch_input, worker_requests, worker_sites }
+import .initializers using Initializers;
+import semantic.observation.field_names using { FieldReview, capture_field_reads }
+import .inputs using { InputSubject, Inputs, tracked_values }
+import .instance using {
+    classify,
+    close_instance_stops,
+    reserve_objects,
+    reserve_roots,
+    references,
+    selected_references,
+    static_values
+}
+import .model using {
+    bound_instance,
+    loaded_constant,
+    CheckedProgramView,
+    CheckedExpression,
+    AnalysisError,
+    AnalysisFailure,
+    AnalysisIssue,
+    AnalysisPurpose,
+    BodyObservation,
+    ReportContext,
+    ReportIssue,
+    CheckedFunction,
+    CheckedTest,
+    TestID,
+    CheckedFunctionBody,
+    CheckedStaticRoot,
+    CallableID,
+    ApplicationDemand,
+    CallableApplication,
+    CallTarget,
+    FunctionID,
+    PreparationID,
+    ConstructionRequest,
+    ContractDemand,
+    contract_ready,
+    EnumCodeDemand,
+    StaticRootRequest,
+    StaticExpression,
+    StaticRootID,
+    SourceOccurrence,
+    StaticPurpose,
+    StaticValues,
+    ValueID,
+}
+import .preparations using { JobOwner, PreparationJobs, body_input, root_input }
+import .product using {
+    ProductAnalysis,
+    completed_analysis,
+    present_warnings,
+    program_entry,
+    program_view,
+    publish_sources,
+    reusable_execution,
+    require_realized
+}
+import .resolution using complete_type_request;
+import .reuse using {
+    ArchiveInterfaces,
+    InterfacePlan,
+    LayoutRestoration,
+    defer_inputs,
+    disambiguate_candidates,
+    group_member,
+    imported_inputs_current,
+    mark_republished_modules,
+    plan_reuse,
+    qualified_modules,
+}
+import .signature using { callable_infers_result, complete_signature, validate_result_visibility }
+import .test using inspect_test;
+import .visibility using check_constants;
+import .work using { consume_observation, retain_observation }
+import evaluation.execution.constant using { constant_cache, resume_constant, start_constant }
+import evaluation.execution.machine using {
+    ConstantCheckpoint,
+    ConstantCompletion,
+    InstanceRequest,
+    PreparationCheckpoint,
+    PreparationRequest,
+    PreparationResume,
+    advance,
+    resume_instance,
+    start_test,
+    start_validation,
+    abort_execution,
+}
+import evaluation.execution.memo using ScalarCalls;
+import evaluation.execution.model using {
+    ConstantRequest,
+    ProgramView,
+    Transfer,
+    append_execution_issue,
+    append_report_issues,
+    check_construction,
+    const_block_transfer,
+    unavailable_error
+}
+import evaluation.execution.report using describe_root_assertion;
+import evaluation.execution.stack using { Machine, idle, machine, pop_value, truncate_values }
+import evaluation.native.model using {
+    ExecutionInput,
+    ExecutionLimits,
+    bounded_limits,
+    limit_value,
+    limited_input
+}
+import evaluation.value.freeze using { FreezeError, Frozen, FrozenView, }
+import evaluation.value.initializers using freeze_values;
+import evaluation.value.storage using { ObjectID, truth, value_row }
+import frontend.parsing.tree using { ExprID, SyntaxFile }
+import project.model using ParsedModule;
+import project.publication using ModuleNames;
+import semantic.body.context using {
+    ClosureObservation,
+    SuspendedRegion,
+    QueryTarget,
+    query_span,
+    BodyInput,
+    body_state,
+    closure_fact,
+    member_query,
+    syntax_view
+}
+import semantic.body.preparation using { BodyPreparation, PreparationStep, begin, }
+import semantic.body.realization using { BodyValidation, admission_suffices, realize_native }
+import semantic.callable.application using { grows_recursive_failures, open_failure_arguments }
+import semantic.callable.check using inspect_function;
+import semantic.callable.contracts using {
+    callable_state,
+    contract,
+    definition_source,
+    failure_stable,
+    has_static_parameters,
+}
+import semantic.callable.formation using {
+    declared_result,
+    form_callable_head,
+    function_application
+}
+import semantic.callable.instances using loaded_object;
+import semantic.callable.product using {
+    stable_flow,
+    SourceContracts,
+    SourceProduct,
+    admitted_preparation,
+    declaration_product,
+    preflight_tests,
+    independent_failure_argument,
+    prepare_implementation,
+    prepare_product,
+    missing_static_value,
+}
+import semantic.callable.solve using ContractWork;
+import semantic.constant.capability using { validate_constants, validate_initializer }
+import semantic.constant.delivery using { Delivery, watch }
+import semantic.constant.initialization using {
+    check_annotation,
+    check_module_root,
+    infer_root_type,
+    inspect_module_initializer,
+    module_type_input,
+    resolve_root_type,
+    resolve_module_root_types,
+}
+import semantic.constant.partial using decide;
+import semantic.constant.roots using { const_block_context, is_const_block, lookup_root }
+import semantic.failure.graph using intern_failures;
+import semantic.observation.extents using checked_extents;
+import semantic.observation.observe using observe_constants;
+import semantic.observation.values using {
+    ConstantReview,
+    constant_preview,
+    constant_sites,
+    review_byte_limit
+}
+import semantic.product.archive.capture using capture_definitions;
+import semantic.product.archive.model using {
+    DefinitionArchive,
+    InterfaceReuse,
+    DefinitionWork,
+    ImportedInterface,
+    LayoutDemand,
+    ProductDependency,
+}
+import semantic.product.archive.pack using { append_calls, archived_calls }
+import semantic.product.archive.partitions using {
+    ArchivedCandidates,
+    collect_candidates,
+    empty_candidates
+}
+import semantic.product.archive.preparation using PreparationBodies;
+import semantic.product.archive.restore using {
+    InterfaceRestoration,
+    RootRestoration,
+    bind_archived_callable
+}
+import semantic.product.archive.storage using { ArchiveSource, read_archive }
+import semantic.product.codec.binary using ProductError;
+import semantic.product.fingerprint.execution using register_scalar_loop;
+import semantic.product.proof.binding using { BoundObservations, InterfaceProof, ProofScope }
+import semantic.product.proof.evidence using { StructuralEvidence, EvidenceSnapshot }
+import semantic.product.proof.inputs using InputChecks;
+import semantic.product.reference.identity using Identities;
+import semantic.product.reference.roots using root_key;
+import semantic.type.binding using { bind_callable_uses, bind_module_body_uses, bind_root_uses }
+import semantic.type.canonical using { TypeID, TypeKind }
+import semantic.type.codes using {
+    EnumCodeTable,
+    enum_code_form,
+    enum_codes_pending,
+    require_function_case_codes,
+}
+import semantic.type.completion using complete_nominal_layouts;
+import semantic.type.formation using form_type;
+import semantic.type.forms using { FailureDemand, FailureRef, ObservedExtent, Validation, TypeRef, }
+import semantic.type.graph using parameter_dependent;
+import semantic.type.obligations using ApplicationObligations;
+import semantic.type.query using { TypeQueries, type_model }
+import semantic.type.values using complete_nominal_values;
+import source.text using { CompileError, Span, position }
+import std::collections using { HashMap, HashSet, Lookup }
+import std::compiler.timing using { begin_phase, end_phase }
+
+private struct RejectedInstance {
+    id: FunctionID,
+    exit: Transfer,
+    reports: Vector<ReportIssue>,
+}
+
+// Construction owns both mutable products. Execution borrows the current tables
+// only while advancing; an instance request never retains those borrows.
+private struct Session {
+    products: (Catalog, Machine),
+    structural_evidence: StructuralEvidence,
+    initializers: Initializers,
+    captures: CapturedBindings,
+    jobs: PreparationJobs,
+    limits: ExecutionLimits,
+    test_modules: Vector<usize>,
+    runtime_tests: bool,
+    issues: Vector<AnalysisIssue>,
+    rejected_instances: Vector<RejectedInstance>,
+    contracts: SourceContracts,
+    active_roots: Vector<ConstantRequest>,
+    active_signatures: Vector<CallableID>,
+    // Only a failed editor request can revisit a rejected inferred result.
+    rejected_signatures: Vector<(CallableID, AnalysisError)>,
+    active_application_failures: Vector<CallableID>,
+    // Only fresh applications with unresolved failures need their derivation.
+    // Their callers may already have left the active stack when the next key is formed.
+    failure_parents: HashMap<usize, usize>,
+    active_contracts: Vector<(CallableID, ContractDemand)>,
+    active_types: Vector<StaticRootID>,
+    // During unwinding a cycle has one cause shared by every waiting type.
+    rejected_types: Vector<(StaticRootID, AnalysisError)>,
+    admission: bool,
+    validated: usize,
+    proven: HashSet<usize>,
+    delivery: Delivery,
+    drafts: Vector<FunctionID>,
+    interfaces: ArchiveInterfaces,
+    archived: ArchivedCandidates,
+    identities: Identities,
+    preparation_bodies: Lookup<PreparationBodies>,
+    retained_modules: Vector<bool>,
+    checked_late: usize,
+    revalidated_late: usize,
+    shared_late: usize,
+    closure_observation: ClosureObservation,
+}
+
+private const fn program(session: Session) -> ProgramView => {
+    sources: session.products.0.output.sources,
+    callables: session.products.0.output.callables,
+    declarations: session.products.0.output.declarations,
+    types: session.products.0.output.types,
+    type_contents: session.products.0.output.type_contents,
+    type_parameters: session.products.0.output.type_forms.parameters,
+    functions: session.products.0.output.functions,
+    tests: session.products.0.output.tests,
+    preparations: session.jobs.values(),
+    records: session.products.0.output.records,
+    enums: session.products.0.output.enums,
+    pending_enum_codes: session.products.0.pending_enum_codes,
+    constants: .Initializers(session.initializers.definitions()),
+    instance_arguments: session.products.0.output.instances.view(),
+};
+
+private const fn job_location(
+    modules: [ParsedModule],
+    session: Session,
+    owner: JobOwner
+) -> ( usize, Span ) =>
+    match owner {
+        .Function(id) => {
+            let callable = session.products.0.output.functions[id.index].callable;
+            let source = definition_source(
+                session.products.0.output.declarations,
+                session.products.0.callables[callable.index].definition
+            );
+            (source.source, source.span)
+        },
+        .Root(id) => root_location(modules, session, id),
+        .Test(_, source, declaration) => (source, modules[source].syntax.tests[declaration].span),
+    };
+
+private const fn execution_catalog(session: Session) -> CatalogView {
+    var catalog = catalog_view(session.products.0);
+    if !session.admission => catalog.preparing = session.contracts.products;
+    return catalog;
+}
+
+private const fn job_input(
+    modules: [ParsedModule],
+    session: Session,
+    owner: JobOwner,
+    purpose: StaticPurpose
+) -> BodyInput =>
+    body_input(
+        modules,
+        execution_catalog(session),
+        static_values(session.products.1),
+        session.initializers,
+        owner,
+        purpose
+    );
+
+private const fn retain_job(
+    modules: [ParsedModule],
+    &session: Session,
+    owner: JobOwner,
+    &&preparation: BodyPreparation
+) -> usize {
+    let (source, span) = job_location(modules, session, owner);
+    let construction: Lookup<Inputs> = match owner {
+        .Function(id) if !session.admission => {
+            let callable = session.products.0.output.functions[id.index].callable;
+            if declaration_product(catalog_view(session.products.0), callable) {
+                let inputs = session.contracts.products[callable.index].inputs.copy();
+                .Found(&&inputs)
+            } else { .Missing }
+        },
+        _ => .Missing,
+    };
+    return session.jobs.retain_body(owner, source, span, &&preparation, &&construction);
+}
+
+private const fn commit_job(&session: Session, owner: JobOwner) {
+    assert(session.admission, "only final admission can commit a working product");
+    session.jobs.commit(owner);
+}
+
+private const fn header_input(
+    modules: [ParsedModule],
+    session: Session,
+    index: usize
+) -> BodyInput =>
+    job_input(modules, session, session.jobs.owner(session.jobs.header_owner(index)), .Value);
+
+private const fn bind_requested_instance(
+    modules: [ParsedModule],
+    &session: Session,
+    request: InstanceRequest
+) -> void throw AnalysisError + Transfer {
+    let callable = ensure_canonical(
+        modules,
+        &session,
+        request.callable,
+        execution_demand(session)
+    )?;
+    let arguments = FrozenView::of(request.arguments);
+    let instance = reserve_objects(
+        &session.products,
+        callable,
+        arguments,
+        request.source,
+        request.span
+    )?;
+    complete_function(modules, &session, instance)?;
+    if request.dispatch {
+        assert(arguments.roots().length() == 1, "one static dispatch operand");
+        match arguments.values()[arguments.roots()[0].index].kind {
+            .Callable(.Function(target)) => {
+                let worker = bound_instance(program_view(session.products.0.output), target);
+                while {
+                    let missing = worker_requests(
+                        session.initializers,
+                        session.products.0.roots,
+                        program_view(session.products.0.output),
+                        static_values(session.products.1),
+                        [
+                            {
+                                worker: worker,
+                                parameter: .Found(
+                                    session.products.0.output.instances.view()[instance.index][0]
+                                ),
+                                source: request.source,
+                                span: request.span
+                            }
+                        ]
+                    )?;
+                    if missing.is_empty() => break;
+                    for id in missing {
+                        complete_function(modules, &session, id)?;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if session.products.1.scalar_calls.active() {
+        register_scalar_loop(
+            modules,
+            catalog_view(session.products.0),
+            session.contracts.products[callable.index],
+            instance,
+            &session.products.1.scalar_calls
+        );
+    }
+    resume_instance(program(session), &session.products.1, instance);
+}
+
+private const fn require_static_execution(session: Session) throw Transfer {
+    match session.limits.steps {
+        .Limited(0) => match session.products.0.observation_budget {
+            .Bounded(work) => throw unavailable_error(
+                work.source,
+                work.span,
+                "this observation needs static execution"
+            ),
+            .Unbounded => {},
+        },
+        _ => {},
+    }
+}
+
+private const fn run_preparation(
+    modules: [ParsedModule],
+    &session: Session,
+    id: PreparationID
+) -> void throw AnalysisError + Transfer {
+    require_static_execution(session)?;
+    let index = id.index;
+    let phase = session.jobs.header_phase(index);
+    match phase {
+        .Running(checkpoint) => {
+            try {
+                while {
+                    match checkpoint.run(program(session), &session.products.1)? {
+                        .Yield(_, yielded) => {
+                            session.captures.receive(
+                                &session.jobs,
+                                &session.products,
+                                id,
+                                yielded
+                            )?;
+                            return;
+                        },
+                        .Prepared(_) => {
+                            session.jobs.complete_header(id);
+                            return;
+                        },
+                        .NeedConstant(request) => {
+                            evaluate_root(modules, &session, request.id, request.purpose)?;
+                            resume_constant(&session.products.1, request)?;
+                        },
+                        .NeedContract(callable) => {
+                            ensure_canonical(
+                                modules,
+                                &session,
+                                callable,
+                                execution_demand(session)
+                            )?;
+                        },
+                        .NeedEnumCode(request) => complete_enum_codes(
+                            modules,
+                            &session,
+                            {
+                                enumeration: request.enumeration,
+                                module: request.source,
+                                span: request.span,
+                            }
+                        )?,
+                        .BindInstance(request) => bind_requested_instance(
+                            modules,
+                            &session,
+                            request
+                        )?,
+                        .Completed | .Paused | .Waiting => assert(
+                            false,
+                            "a preparation completes at its own exit"
+                        ),
+                    }
+                }
+            } catch {
+                AnalysisError(error) => checkpoint.abort(
+                    program(session),
+                    &session.products.1,
+                    .Error(error)
+                )?,
+                Transfer(exit) => checkpoint.abort(program(session), &session.products.1, exit)?,
+            }
+        },
+        _ => assert(false, "preparation advances its retained execution checkpoint"),
+    }
+}
+
+private const fn prepare_header(
+    modules: [ParsedModule],
+    &session: Session,
+    index: usize
+) -> void throw AnalysisError + Transfer {
+    while {
+        try {
+            let body = session.jobs.prepare_header(
+                index,
+                header_input(modules, session, index),
+                execution_demand(session)
+            )?;
+            let id = session.jobs.publish_header(index, &&body, session.admission);
+            let request = PreparationRequest {
+                id: id,
+                target: session.jobs.header_target(index),
+                purpose: .Value,
+                limits: session.limits
+            };
+            let checkpoint = PreparationCheckpoint::start(
+                program(session),
+                &session.products.1,
+                request
+            )?;
+            session.jobs.start_header(index, checkpoint);
+            run_preparation(modules, &session, id)?;
+            return;
+        } catch {
+            CompileError(error) => throw AnalysisError {
+                module: session.jobs.header_source(index),
+                error: error
+            },
+            ConstructionRequest(request) => satisfy_request(modules, &session, request)?,
+        }
+    }
+}
+
+private const fn admit_job_headers(
+    modules: [ParsedModule],
+    &session: Session,
+    owner: usize
+) -> void throw AnalysisError + Transfer {
+    if !session.admission => return;
+    var ordinal = 0usize;
+    while ordinal < session.jobs.header_count(owner) {
+        let index = session.jobs.header(owner, ordinal);
+        if !session.jobs.needs_admission(index) {
+            ordinal += 1;
+            continue;
+        }
+        try {
+            if !session.jobs.header_admitted(index) {
+                let body = session.jobs.form_header(
+                    index,
+                    header_input(modules, session, index),
+                    .Closed
+                )?;
+                session.jobs.admit_header(index, &&body);
+            }
+            session.jobs.commit_header(index);
+            ordinal += 1;
+        } catch {
+            CompileError(error) => throw AnalysisError {
+                module: session.jobs.header_source(index),
+                error: error
+            },
+            ConstructionRequest(request) => satisfy_request(modules, &session, request)?,
+        }
+    }
+}
+
+private const fn abort_job_headers(&session: Session, owner: usize, exit: Transfer) {
+    let checkpoints = session.jobs.active_checkpoints(owner);
+    PreparationCheckpoint::abort_all(program(session), &session.products.1, checkpoints, exit);
+}
+
+// Release the construction input before processing a yielded prerequisite.
+private const fn next_job(
+    modules: [ParsedModule],
+    &session: Session,
+    index: usize,
+    purpose: StaticPurpose
+) -> PreparationStep throw CompileError + ConstructionRequest {
+    let input = job_input(modules, session, session.jobs.owner(index), purpose);
+    return session.jobs.next_body(index, input, session.admission)?;
+}
+
+private const fn prepare_job(
+    modules: [ParsedModule],
+    &session: Session,
+    index: usize,
+    purpose: StaticPurpose
+) -> void throw AnalysisError + Transfer {
+    match session.jobs.phase(index) {
+        .Committed => return,
+        .Ready => {
+            admit_job_headers(modules, &session, index)?;
+            return;
+        },
+        .Active => {
+            let (source, span) = session.jobs.location(index);
+            throw AnalysisError {
+                module: source,
+                error: {
+                    span: span,
+                    message: "static body preparation depends on itself",
+                    ...
+                }
+            };
+        },
+        .Pending => {},
+    }
+    session.jobs.set_phase(index, .Active);
+    let first_report = session.products.1.state.reports.length();
+    try {
+        while {
+            try {
+                match next_job(modules, &session, index, purpose)? {
+                    .Complete => {
+                        session.jobs.set_phase(index, .Ready);
+                        break;
+                    },
+                    .Header(header, expansion) => {
+                        let retained = session.jobs.retain_header(
+                            index,
+                            job_input(modules, session, session.jobs.owner(index), .Value),
+                            header,
+                            expansion
+                        );
+                        prepare_header(modules, &session, retained)?;
+                    },
+                    .Resume(id, decision) => {
+                        let header = id.index;
+                        assert(
+                            session.jobs.header_owner(header) == index,
+                            "a job resumes its own header"
+                        );
+                        let resumed = match decision {
+                            .Finish => PreparationResume::Finish,
+                            .Next => PreparationResume::Next,
+                            .Stop => PreparationResume::Stop,
+                        };
+                        let phase = session.jobs.header_phase(header);
+                        match phase {
+                            .Running(checkpoint) => checkpoint.resume(
+                                program(session),
+                                &session.products.1,
+                                resumed
+                            )?,
+                            _ => assert(false, "a header resumes its retained checkpoint"),
+                        }
+                        run_preparation(modules, &session, id)?;
+                    },
+                }
+            } catch {
+                CompileError(error) => {
+                    let input = job_input(modules, session, session.jobs.owner(index), purpose);
+                    throw AnalysisError {
+                        module: input.module,
+                        error: error
+                    };
+                },
+                ConstructionRequest(request) => satisfy_request(modules, &session, request)?,
+            }
+        }
+        admit_job_headers(modules, &session, index)?;
+    } catch {
+        AnalysisError(error) => {
+            abort_job_headers(&session, index, .Error(error));
+            session.jobs.set_phase(index, .Pending);
+            rethrow;
+        },
+        Transfer(exit) => {
+            let note = session.jobs.block_note(index);
+            abort_job_headers(&session, index, exit);
+            session.jobs.set_phase(index, .Pending);
+            if note.is_empty() => rethrow;
+            let origin: ReportContext = match session.jobs.owner(index) {
+                .Test(_, source, ordinal) => {
+                    let declaration = addressof(modules[source].syntax.tests[ordinal]);
+                    .Test({
+                        source: source,
+                        name: declaration->name,
+                        span: declaration->span
+                    })
+                },
+                _ => .None,
+            };
+            describe_root_assertion(
+                &session.products.1.state.reports,
+                first_report,
+                exit,
+                note,
+                origin
+            );
+            throw const_block_transfer(exit, note);
+        },
+    }
+}
+
+// The borrowed realization context ends before its owned product is published.
+private const fn form_root(
+    modules: [ParsedModule],
+    &session: Session,
+    source: usize,
+    job: usize,
+    key: SourceOccurrence,
+    purpose: StaticPurpose,
+    demand: FailureDemand
+) -> CheckedStaticRoot<TypeID, Vector<TypeID>> throw CompileError + ConstructionRequest {
+    let sources = session.initializers.attachments();
+    let input = root_input(
+        modules,
+        execution_catalog(session),
+        static_values(session.products.1),
+        key,
+        sources[source].request.context,
+        purpose
+    );
+    return session.jobs.form_root(job, input, sources[source].request.root, demand)?;
+}
+
+private const fn retain_root(&session: Session, &&request: StaticRootRequest) -> StaticRootID {
+    let id = session.products.0.roots.register_root(request.key);
+    if id.index == session.products.0.root_types.length() {
+        session.products.0.root_types.push(.Unresolved);
+    }
+    session.initializers.attach(id, &&request);
+    return id;
+}
+
+private const fn publish_root(
+    &session: Session,
+    id: StaticRootID,
+    &&root: CheckedStaticRoot<TypeID, Vector<TypeID>>
+) {
+    session.products.0.root_types[id.index] = .Resolved(root.value_type);
+    session.initializers.publish(id, &&root);
+}
+
+private const fn declaration_cycle(
+    session: Session,
+    callable: CallableID,
+    message: str
+) -> AnalysisError {
+    let location = definition_source(
+        session.products.0.output.declarations,
+        session.products.0.callables[callable.index].definition
+    );
+    return {
+        module: location.source,
+        error: {
+            span: location.span,
+            message: message,
+            ...
+        },
+    };
+}
+
+private const fn ensure_signature(
+    modules: [ParsedModule],
+    &session: Session,
+    callable: CallableID
+) throw AnalysisError + Transfer {
+    match callable_state(session.products.0.callables, callable) {
+        .HeadReady | .Prepared | .FailuresOnly | .FailureSolved | .Closed => return,
+        _ => {},
+    }
+    let declaration = session.products.0.callables[callable.index].definition;
+    let signature_source = definition_source(session.products.0.output.declarations, declaration);
+    let infer = callable_infers_result(modules, catalog_view(session.products.0), callable);
+    if infer && completion_only(session) => observation_limited(session)?;
+    if infer {
+        for (blocked, cause) in session.rejected_signatures {
+            if blocked.index == callable.index => throw cause;
+        }
+    }
+    let end = if infer { signature_source.span.end } else { signature_source.signature_span.end };
+    observation_work(&session, end as usize - signature_source.signature_span.start as usize)?;
+    for active in session.active_signatures {
+        if active.index == callable.index => throw declaration_cycle(
+            session,
+            callable,
+            if infer {
+                "function result inference forms a cycle; add an explicit '-> T' result type"
+            } else {
+                "callable signature dependencies form a cycle"
+            }
+        );
+    }
+    session.active_signatures.push(callable);
+    try {
+        while {
+            try {
+                complete_signature(
+                    modules,
+                    &session.products.0,
+                    callable,
+                    static_values(session.products.1),
+                    infer,
+                    &session.closure_observation
+                )?;
+                break;
+            } catch {
+                ConstructionRequest(request) => satisfy_request(modules, &session, request)?,
+            }
+        }
+    } catch {
+        AnalysisError(error) => {
+            session.active_signatures.pop();
+            if session.products.1.shared_budget
+                && infer
+                && error.module == signature_source.source
+                && error.error.span.start >= signature_source.signature_span.end
+                && error.error.span.end <= signature_source.span.end
+            {
+                session.rejected_signatures.push((callable, error));
+            }
+            rethrow;
+        },
+        Transfer(_) => {
+            session.active_signatures.pop();
+            rethrow;
+        },
+    }
+    session.active_signatures.pop();
+}
+
+// Try the document's own bodies before following the workspace call graph.
+// Successful products belong to the normal solver. Leave unresolved demands
+// for its existing construction order, including static execution.
+private const fn prepare_document(
+    modules: [ParsedModule],
+    &session: Session,
+    source: usize,
+    &next: usize,
+    stage: ReviewStage
+) throw AnalysisError + Transfer {
+    while next < session.products.0.function_sources.length() {
+        let callable = session.products.0.function_sources[next].callable;
+        next += 1;
+        let definition = session.products.0.callables[callable.index].definition;
+        if definition_source(session.products.0.output.declarations, definition).source != source =>
+            continue;
+        if stage == .Signatures {
+            ensure_signature(modules, &session, callable)?;
+            continue;
+        }
+        try {
+            prepare_product(
+                modules,
+                &session.products.0,
+                &session.contracts,
+                callable,
+                static_values(session.products.1)
+            )?;
+        } catch {
+            ConstructionRequest(.ObservationLimited) => observation_limited(session)?,
+            ConstructionRequest(_) => continue,
+        }
+    }
+}
+
+private const fn ensure_contract(
+    modules: [ParsedModule],
+    &session: Session,
+    callable: CallableID,
+    demand: ContractDemand
+) throw AnalysisError + Transfer {
+    ensure_signature(modules, &session, callable)?;
+    if contract_ready(callable_state(session.products.0.callables, callable), demand) => return;
+    for (active, goal) in session.active_contracts {
+        if active.index == callable.index && goal == demand => throw declaration_cycle(
+            session,
+            callable,
+            match demand {
+                .Summary => "callable summary depends on its own type construction",
+                .Failures => "callable failure solution depends on its own constant construction",
+                .Admission => "callable contract depends on its own constant construction",
+            }
+        );
+    }
+    session.active_contracts.push((callable, demand));
+    var work = ContractWork::new(callable);
+    try {
+        while {
+            try {
+                work.solve(
+                    modules,
+                    &session.products.0,
+                    &session.contracts,
+                    demand,
+                    static_values(session.products.1)
+                )?;
+                break;
+            } catch {
+                ConstructionRequest(request) => satisfy_request(modules, &session, request)?,
+            }
+        }
+    } catch {
+        AnalysisError(_) | Transfer(_) => {
+            session.active_contracts.pop();
+            rethrow;
+        },
+    }
+    session.active_contracts.pop();
+}
+
+private const fn execution_demand(session: Session) -> FailureDemand =>
+    if session.admission { .Closed } else { .Current };
+
+private const fn ensure_canonical(
+    modules: [ParsedModule],
+    &session: Session,
+    callable: CallableID,
+    demand: FailureDemand
+) -> CallableID throw AnalysisError + Transfer {
+    ensure_contract(
+        modules,
+        &session,
+        callable,
+        if demand == .Closed { .Admission } else { .Summary }
+    )?;
+    while {
+        try {
+            return form_callable_head(
+                modules,
+                &session.products.0,
+                callable,
+                demand,
+                static_values(session.products.1)
+            )?;
+        } catch {
+            ConstructionRequest(request) => satisfy_request(modules, &session, request)?,
+        }
+    }
+}
+
+private const fn root_location(
+    modules: [ParsedModule],
+    session: Session,
+    id: StaticRootID
+) -> ( usize, Span ) =>
+    match session.products.0.roots.view().sources[id.index].key.site {
+        .Expression(expression) => (
+            expression.source,
+            modules[expression.source].syntax.expressions[expression.initializer.index].span
+        ),
+        .Parameter(definition, _) => {
+            let source = definition_source(session.products.0.output.declarations, definition);
+            (source.source, source.span)
+        },
+        .Binding(_) => session.captures.location(id),
+    };
+
+// The temporary query ports end with construction, before Session adopts the
+// owned recipe. Only stable read evidence crosses this boundary.
+private const fn module_root_product(
+    modules: [ParsedModule],
+    catalog: Catalog,
+    id: StaticRootID,
+    values: StaticValues,
+    key: SourceOccurrence
+) -> StaticRootRequest throw AnalysisError + ConstructionRequest {
+    var inputs = Inputs::new();
+    let snapshot = catalog_view(catalog);
+    let reads = inputs.port(modules, addressof(snapshot), addressof(values));
+    var suspended: Vector<SuspendedRegion> = [];
+    let root = check_module_root(modules, catalog, id, tracked_values(values, reads), &suspended)?;
+    inputs.finish_observed(snapshot, values);
+    return {
+        key: key,
+        root: &&root,
+        suspended: &&suspended,
+        context: {
+            lexical: .Module,
+            enclosing: {}
+        },
+        inputs: &&inputs,
+    };
+}
+
+private const fn ensure_definition(
+    modules: [ParsedModule],
+    &session: Session,
+    id: StaticRootID,
+    purpose: StaticPurpose
+) -> void throw AnalysisError + Transfer {
+    if session.initializers.has_definition(id) => return;
+    let key = session.products.0.roots.view().sources[id.index].key;
+    match key.site {
+        .Binding(_) | .Parameter(_, _) => assert(
+            false,
+            "materialized roots are read from the value cache"
+        ),
+        .Expression(_) => {},
+    }
+    match key.site {
+        .Expression(source) => bind_root_uses(modules, &session.products.0, source, .Initializer)?,
+        _ => {},
+    }
+    while {
+        try {
+            let attached = session.initializers.attachments().length();
+            let source = session.initializers.attachment_index(id);
+            if source == attached {
+                match key.environment {
+                    .Module => {},
+                    _ => assert(
+                        false,
+                        "non-module roots arrive with their typed construction product"
+                    ),
+                }
+                let request = module_root_product(
+                    modules,
+                    session.products.0,
+                    id,
+                    static_values(session.products.1),
+                    key
+                )?;
+                let registered = retain_root(&session, &&request);
+                assert(registered.index == id.index, "module roots retain their source identity");
+            }
+            var job = session.jobs.index(.Root(id));
+            if job == session.jobs.body_count() {
+                let preparation = begin(
+                    job_input(modules, session, .Root(id), purpose),
+                    session.initializers.attachments()[source].request.root.body,
+                    session.initializers.attachments()[source].request.suspended
+                );
+                job = retain_job(modules, &session, .Root(id), &&preparation);
+            }
+            prepare_job(modules, &session, job, purpose)?;
+            let root = form_root(modules, &session, source, job, key, purpose, .Current)?;
+            publish_root(&session, id, &&root);
+            return;
+        } catch {
+            CompileError(error) => {
+                let location = root_location(modules, session, id);
+                throw AnalysisError {
+                    module: location.0,
+                    error: error
+                };
+            },
+            ConstructionRequest(dependency) => satisfy_request(modules, &session, dependency)?,
+        }
+    }
+}
+
+private const fn evaluate_root(
+    modules: [ParsedModule],
+    &session: Session,
+    id: StaticRootID,
+    purpose: StaticPurpose
+) throw AnalysisError + Transfer => evaluate_request(modules, &session, id, purpose, false)?;
+
+private const fn evaluate_request(
+    modules: [ParsedModule],
+    &session: Session,
+    id: StaticRootID,
+    purpose: StaticPurpose,
+    ordered: bool
+) -> void throw AnalysisError + Transfer {
+    match constant_cache(&session.products.1, id, purpose)? {
+        .Found(_) => return,
+        .Missing => {},
+    }
+    require_static_execution(session)?;
+    for active in session.active_roots {
+        if active.id.index == id.index && active.purpose == purpose {
+            let location = root_location(modules, session, id);
+            throw AnalysisError {
+                module: location.0,
+                error: {
+                    span: location.1,
+                    message: "constant dependencies form a cycle",
+                    ...
+                }
+            };
+        }
+    }
+    let location = root_location(modules, session, id);
+    let (note, report_context) = const_block_context(
+        modules,
+        session.products.0.roots.view().sources[id.index].key
+    );
+    let request = ConstantRequest {
+        id: id,
+        source: location.0,
+        span: location.1,
+        purpose: purpose,
+        report_context: report_context,
+    };
+    session.active_roots.push(request);
+    let first_report = session.products.1.state.reports.length();
+    let checkpoint = ConstantCheckpoint::capture(session.products.1, request);
+    let outer = session.products.1.state.preparing;
+    session.products.1.state.preparing = session.products.0.roots.view().sources[id.index].key.environment;
+    let completion: ConstantCompletion = try {
+        ensure_definition(modules, &session, id, purpose)?;
+        let index = session.initializers.definition_index(id);
+        validate_initializer(
+            session.products.0.output.callables,
+            session.products.0.output.functions,
+            static_values(session.products.1),
+            session.initializers.definitions()[index].root
+        )?;
+        if purpose == .Value && !session.products.0.output.type_forms.blocks.is_empty() => watch(
+            session.products.0.output.type_forms,
+            &session.products.1.state,
+            request.source,
+            request.span
+        );
+        start_constant(&session.products.1, request, session.limits);
+        session.products.1.state.ordered_output = ordered;
+        run_root(modules, &session)?;
+        .Completed
+    } catch {
+        AnalysisError(error) => .Failed(.Error(error)),
+        Transfer(exit) => {
+            describe_root_assertion(
+                &session.products.1.state.reports,
+                first_report,
+                exit,
+                note,
+                report_context
+            );
+            .Failed(if note.is_empty() { exit } else { const_block_transfer(exit, note) })
+        },
+    };
+    session.products.1.state.preparing = outer;
+    session.active_roots.pop();
+    checkpoint.finish(program(session), &session.products.1, completion)?;
+    match report_context {
+        .Test(_) => {
+            append_report_issues(
+                &session.issues,
+                session.products.1.state.reports.slice(
+                    first_report,
+                    session.products.1.state.reports.length()
+                )
+            );
+            session.products.1.state.reports.truncate(first_report);
+        },
+        .None => {},
+    }
+}
+
+private const fn run_root(
+    modules: [ParsedModule],
+    &session: Session
+) -> void throw AnalysisError + Transfer {
+    while {
+        match advance(program(session), &session.products.1)? {
+            .Completed => return,
+            .NeedConstant(request) => {
+                evaluate_root(modules, &session, request.id, request.purpose)?;
+                resume_constant(&session.products.1, request)?;
+            },
+            .NeedContract(callable) => {
+                ensure_canonical(modules, &session, callable, execution_demand(session))?;
+            },
+            .NeedEnumCode(request) => complete_enum_codes(
+                modules,
+                &session,
+                {
+                    enumeration: request.enumeration,
+                    module: request.source,
+                    span: request.span,
+                }
+            )?,
+            .BindInstance(request) => {
+                bind_requested_instance(modules, &session, request)?;
+            },
+            .Paused | .Waiting | .Yield(_, _) | .Prepared(_) => assert(
+                false,
+                "an execution root does not own a preparation decision"
+            ),
+        }
+    }
+}
+
+private const fn enum_initializer(
+    modules: [ParsedModule],
+    &session: Session,
+    source: usize,
+    initializer: ExprID,
+    underlying: TypeID
+) -> u64 throw AnalysisError + Transfer {
+    let id = session.products.0.roots.register_root({
+        environment: .Module,
+        site: .Expression({
+            source: source,
+            initializer: initializer,
+            annotation: .Inferred
+        }),
+        expansion: [],
+    });
+    if id.index == session.products.0.root_types.length() =>
+        session.products.0.root_types.push(.Resolved(underlying));
+    evaluate_root(modules, &session, id, .Value)?;
+    let values = static_values(session.products.1);
+    let object = loaded_object(values, id);
+    return match value_row(values.objects, object.index)[0].kind {
+        .Integer(bits) => bits,
+        _ => {
+            assert(false, "checked enum case initializers produce an underlying integer");
+        },
+    };
+}
+
+private const fn complete_enum_codes(
+    modules: [ParsedModule],
+    &session: Session,
+    request: EnumCodeDemand
+) throw AnalysisError + Transfer {
+    let index = request.enumeration;
+    if !enum_codes_pending(session.products.0.pending_enum_codes, index) => return;
+    for active in session.products.0.active_enum_codes {
+        if active == index => throw AnalysisError {
+            module: request.module,
+            error: {
+                span: request.span,
+                message: "constant dependencies form a cycle",
+                ...
+            },
+        };
+    }
+    let form = enum_code_form(catalog_view(session.products.0), index);
+    session.products.0.active_enum_codes.push(index);
+    let values = try {
+        var table = EnumCodeTable::new(form.info, form.cases.length());
+        for item in form.cases {
+            match item.initializer {
+                .Value(initializer) => {
+                    let code = enum_initializer(
+                        modules,
+                        &session,
+                        form.source,
+                        initializer,
+                        form.underlying
+                    )?;
+                    table.append(code, item.name_span)?;
+                },
+                .None => table.append_implicit(item.name_span)?,
+            }
+        }
+        table.finish()
+    } catch {
+        CompileError(error) => {
+            session.products.0.active_enum_codes.pop();
+            throw AnalysisError {
+                module: form.source,
+                error: error
+            };
+        },
+        AnalysisError(_) | Transfer(_) => {
+            session.products.0.active_enum_codes.pop();
+            rethrow;
+        },
+    };
+    session.products.0.active_enum_codes.pop();
+    session.products.0.output.enums[index].profile = .Numeric({
+        underlying: form.underlying,
+        values: &&values,
+    });
+    session.products.0.pending_enum_codes[index] = false;
+}
+
+private enum ReviewStage {
+    Closed,
+    Signatures,
+    Document,
+    Types,
+    Values,
+    Completed,
+}
+
+// A dependency can replay the same refusal through several callers. Keep
+// its original site and rule, independently of the diagnostic wording.
+private const fn record_review(
+    &session: Session,
+    &seen: HashSet<(usize, u32, u32, usize)>,
+    exit: Transfer
+) -> bool {
+    for report in session.products.1.state.reports {
+        let key = (report.source, report.span.start, report.span.end, 0usize);
+        if seen.insert(&&key) => session.issues.push(.Report(report));
+    }
+    session.products.1.state.reports.clear();
+    match exit {
+        .Error(issue) => {
+            let key = (
+                issue.module,
+                issue.error.span.start,
+                issue.error.span.end,
+                2usize + issue.error.code as usize
+            );
+            if seen.insert(&&key) => session.issues.push(.Source(issue));
+        },
+        .Unavailable(issue) => {
+            let key = (issue.source, issue.span.start, issue.span.end, 1usize);
+            if seen.insert(&&key) => append_execution_issue(&session.issues, exit);
+        },
+        .Assertion => {},
+        _ => {
+            append_execution_issue(&session.issues, exit);
+            return false;
+        },
+    }
+    return idle(session.products.1)
+        && session.active_roots.is_empty()
+        && session.active_types.is_empty()
+        && session.active_contracts.is_empty()
+        && session.active_signatures.is_empty()
+        && session.active_application_failures.is_empty();
+}
+
+private const document_issue_limit = 32usize;
+
+// Resume after the failed declaration, retaining the checked prefix. A failed
+// product never publishes a body. Its explicit head remains usable. A caller
+// asking for a failed inference receives the original cause, once per site.
+private const fn resume_document(
+    modules: [ParsedModule],
+    &session: Session,
+    source: usize,
+    &seen: HashSet<(usize, u32, u32, usize)>,
+    stage: ReviewStage,
+    cursor: usize,
+    &review: ConstantReview
+) -> bool {
+    // Both passes spend one allowance, including heads reached on demand.
+    match session.products.0.observation_budget {
+        .Unbounded => { session.products.0.observation_budget = .Bounded({
+                source: source,
+                span: {},
+                remaining: limit_value(session.limits.steps)
+            }); },
+        .Bounded(_) => {},
+    }
+    var next = cursor;
+    while next < session.products.0.function_sources.length() {
+        if seen.length() >= document_issue_limit {
+            review.limited = true;
+            return false;
+        }
+        try {
+            prepare_document(modules, &session, source, &next, stage)?;
+        } catch {
+            AnalysisError(error) => {
+                if !record_review(&session, &seen, .Error(error)) => return false;
+            },
+            Transfer(exit) => {
+                if !record_review(&session, &seen, exit) => return false;
+            },
+        }
+    }
+    return true;
+}
+
+// Only the editor consumes individual facts. A failed assembly never becomes
+// a program. Stop requesting work on interruption, but retain completed roots.
+private const fn observe_independent(
+    modules: [ParsedModule],
+    &session: Session,
+    source: usize,
+    &review: ConstantReview,
+    first: Transfer,
+    stage: ReviewStage,
+    cursor: usize
+) {
+    var seen = HashSet<(usize, u32, u32, usize)>::new();
+    var ready = record_review(&session, &seen, first);
+    let targets = observe_constants(modules, catalog_view(session.products.0), source, review.work);
+    let selected = constant_sites(targets, session.products.0.output.declarations);
+    if stage == .Completed && selected.is_empty() => return;
+    review.partial = stage != .Document || !selected.is_empty();
+    if ready && stage == .Signatures {
+        ready = resume_document(modules, &session, source, &seen, .Signatures, cursor, &review);
+    }
+    for index in 0..selected.length() {
+        if !ready || stage == .Completed || stage == .Document || index >= review.limit => break;
+        let site = selected[index];
+        try {
+            evaluate_root(modules, &session, site.root, .Value)?;
+        } catch {
+            AnalysisError(error) => { ready = record_review(&session, &seen, .Error(error)); },
+            Transfer(exit) => { ready = record_review(&session, &seen, exit); },
+        }
+    }
+    // A type request can fail before the normal surface pass. Never show a
+    // value derived from an invalid exported or narrower declaration.
+    if stage == .Types || stage == .Signatures {
+        try {
+            check_constants(modules, session.products.0, true)?;
+        } catch {
+            AnalysisError(error) => {
+                record_review(&session, &seen, .Error(error));
+                return;
+            },
+        }
+    }
+    if ready && stage != .Completed {
+        let next = if stage == .Document { cursor } else { 0usize };
+        resume_document(modules, &session, source, &seen, .Document, next, &review);
+    }
+    var roots: Vector<ObjectID> = [];
+    var sites: Vector<(usize, Span)> = [];
+    for site in selected {
+        if roots.length() == review.limit => break;
+        match loaded_constant(session.products.1.state.loaded, site.root, .Value) {
+            .Found(value) => {
+                roots.push(value);
+                sites.push((site.source, site.span));
+            },
+            _ => {},
+        }
+    }
+    if roots.is_empty() => return;
+    try {
+        let frozen = Frozen::freeze(session.products.1.state.result.memory, roots)?;
+        let model = type_model(catalog_view(session.products.0), static_values(session.products.1));
+        for index in 0..sites.length() {
+            let text = constant_preview(model, FrozenView::of(frozen), index);
+            if !text.is_empty() => review.rows.push((sites[index].0, sites[index].1, &&text));
+        }
+    } catch {
+        FreezeError(_) => {},
+    }
+}
+
+private const fn complete_module_values(
+    modules: [ParsedModule],
+    &session: Session,
+    module_roots: usize
+) throw AnalysisError + Transfer {
+    var next = 0usize;
+    if !session.products.0.pending_enum_codes.is_empty() {
+        var origin_rows = HashMap<(usize, usize), usize>::new();
+        for index in 0..session.products.0.pending_enum_codes.length() {
+            if !session.products.0.pending_enum_codes[index] => continue;
+            let declaration = session.products.0.output.enums[index].declaration;
+            let origin = definition_source(session.products.0.output.declarations, declaration);
+            let key = (origin.source, origin.span.start as usize);
+            let row = index;
+            origin_rows.insert(&&key, &&row);
+        }
+        // Named constants and enum declarations complete in declaration order
+        // unless a dependency already requested their values. Blocks follow them.
+        for module in 0..modules.length() {
+            for item in modules[module].syntax.enums {
+                let row = origin_rows.find((module, item.span.start as usize));
+                if row == nullptr => continue;
+                let index = *row;
+                while next < module_roots {
+                    let key = session.products.0.roots.view().sources[next].key;
+                    if is_const_block(modules, key) => break;
+                    let (source, span) = root_location(modules, session, { index: next });
+                    if source > module || (source == module && span.start > item.span.start) =>
+                        break;
+                    evaluate_root(modules, &session, { index: next }, .Value)?;
+                    next += 1;
+                }
+                complete_enum_codes(
+                    modules,
+                    &session,
+                    {
+                        enumeration: index,
+                        module: module,
+                        span: item.span,
+                    }
+                )?;
+            }
+        }
+        for pending in session.products.0.pending_enum_codes {
+            assert(!pending, "module construction completes every declared numeric enum");
+        }
+        session.products.0.pending_enum_codes.clear();
+    }
+    for index in next..module_roots {
+        evaluate_root(modules, &session, { index: index }, .Value)?;
+    }
+}
+
+private const fn reject_instance(
+    &session: Session,
+    id: FunctionID,
+    exit: Transfer,
+    report_start: usize
+) {
+    session.rejected_instances.push({
+        id: id,
+        exit: exit,
+        reports: Vector<ReportIssue>::from_slice(
+            session.products.1.state.reports.slice(
+                report_start,
+                session.products.1.state.reports.length()
+            )
+        ),
+    });
+}
+
+private const fn complete_function(
+    modules: [ParsedModule],
+    &session: Session,
+    id: FunctionID
+) -> void throw AnalysisError + Transfer {
+    match session.products.0.output.functions[id.index].body {
+        .Reserved => {},
+        _ => return,
+    }
+    for rejected in session.rejected_instances {
+        if rejected.id.index == id.index {
+            for report in rejected.reports {
+                session.products.1.state.reports.push(report);
+            }
+            throw rejected.exit;
+        }
+    }
+    let report_start = session.products.1.state.reports.length();
+    try {
+        construct_function(modules, &session, id)?;
+    } catch {
+        AnalysisError(error) => {
+            let exit = Transfer::Error(error);
+            reject_instance(&session, id, exit, report_start);
+            throw exit;
+        },
+        Transfer(exit) => {
+            reject_instance(&session, id, exit, report_start);
+            throw exit;
+        },
+    }
+}
+
+private const fn require_implementation(
+    modules: [ParsedModule],
+    &session: Session,
+    id: FunctionID,
+    callable: CallableID
+) -> bool throw AnalysisError + Transfer {
+    match session.contracts.products[callable.index].implementation {
+        .Reserved => {},
+        _ => return false,
+    }
+    let job = session.jobs.index(.Function(id));
+    if job < session.jobs.body_count() {
+        // Binding may complete other work. Check the draft against the resulting
+        // observations before deciding whether to reconstruct its source.
+        bind_deferred_proof(modules, &session, callable)?;
+        match session.jobs.current_construction(
+            job,
+            modules,
+            catalog_view(session.products.0),
+            static_values(session.products.1)
+        ) {
+            .Found(inputs) if admitted_preparation(&session.contracts, callable, inputs) =>
+                return false,
+            _ => {},
+        }
+    } else if restore_instance_preparation(modules, &session, id) => return true;
+    while {
+        try {
+            prepare_implementation(
+                modules,
+                &session.products.0,
+                &session.contracts,
+                callable,
+                static_values(session.products.1)
+            )?;
+            return false;
+        } catch {
+            ConstructionRequest(request) => satisfy_request(modules, &session, request)?,
+        }
+    }
+}
+
+private const fn new_function_preparation(
+    modules: [ParsedModule],
+    session: Session,
+    id: FunctionID
+) -> BodyPreparation throw ConstructionRequest {
+    let callable = session.products.0.output.functions[id.index].callable;
+    let input = job_input(modules, session, .Function(id), .Value);
+    let product = addressof(session.contracts.products[callable.index]);
+    return match product->implementation {
+        .Source(body) => {
+            var preparation = begin(input, body, product->suspended);
+            if session.admission {
+                preparation.preserves_access = true;
+            } else {
+                match missing_static_value(*product, input.values) {
+                    .Found(_) => { preparation.refreshable_coverage = true; },
+                    .Missing => {},
+                }
+            }
+            &&preparation
+        },
+        .Native(_) | .Provided(_) | .Reserved => {
+            assert(false, "a source preparation has a checked source body");
+        },
+    };
+}
+
+private const fn prepare_function(
+    modules: [ParsedModule],
+    &session: Session,
+    id: FunctionID
+) -> void throw AnalysisError + Transfer + ConstructionRequest {
+    let callable = session.products.0.output.functions[id.index].callable;
+    let existing = session.jobs.index(.Function(id));
+    if existing < session.jobs.body_count() {
+        prepare_job(modules, &session, existing, .Value)?;
+        if session.admission && session.jobs.has_provisional_coverage(existing) {
+            match session.contracts.products[callable.index].implementation {
+                .Source(body) => {
+                    let input = job_input(modules, session, .Function(id), .Value);
+                    try {
+                        session.jobs.refresh_coverage(existing, input, body)?;
+                    } catch {
+                        CompileError(error) => throw AnalysisError {
+                            module: input.module,
+                            error: error
+                        },
+                    }
+                },
+                _ => {},
+            }
+        }
+        return;
+    }
+    match session.contracts.products[callable.index].implementation {
+        .Source(_) => {
+            let preparation = new_function_preparation(modules, session, id)?;
+            let index = retain_job(modules, &session, .Function(id), &&preparation);
+            prepare_job(modules, &session, index, .Value)?;
+        },
+        .Native(_) | .Provided(_) => {},
+        .Reserved => assert(false, "an executable source has a constructed implementation"),
+    }
+}
+
+private const fn realize_function_body(
+    modules: [ParsedModule],
+    &session: Session,
+    id: FunctionID,
+    &validation: BodyValidation
+) -> CheckedFunctionBody<TypeID, Vector<TypeID>> throw CompileError + ConstructionRequest {
+    let callable = session.products.0.output.functions[id.index].callable;
+    let definition = session.products.0.callables[callable.index].definition;
+    let location = definition_source(session.products.0.output.declarations, definition);
+    let input = job_input(modules, session, .Function(id), .Value);
+    let demand = execution_demand(session);
+    let job = session.jobs.index(.Function(id));
+    return if job < session.jobs.body_count() {
+        assert(session.jobs.phase(job) == .Ready, "executable realization consumes a ready job");
+        .Source(
+            session.jobs.form_body(
+                job,
+                input,
+                session.contracts.products[callable.index].delivery,
+                demand,
+                &validation
+            )?
+        )
+    } else {
+        match session.contracts.products[callable.index].implementation {
+            .Native(native) => {
+                var state = body_state(session.admission);
+                .Native(realize_native(input, native, demand, location.span, &state)?)
+            },
+            .Source(_) | .Provided(_) | .Reserved => {
+                assert(false, "source preparation completes before executable realization");
+            },
+        }
+    };
+}
+
+private const fn restore_instance_preparation(
+    modules: [ParsedModule],
+    &session: Session,
+    id: FunctionID
+) -> bool {
+    let callable = session.products.0.output.functions[id.index].callable;
+    let restored = match session.preparation_bodies {
+        .Found(&bodies) => bodies.restore_instance(
+            &session.identities,
+            &session.archived,
+            modules,
+            &session.products.0,
+            static_values(session.products.1),
+            session.contracts.observations,
+            session.contracts.products[callable.index],
+            id
+        ),
+        .Missing => nullptr,
+    };
+    if restored == nullptr => return false;
+    let input = job_input(modules, session, .Function(id), .Value);
+    let preparation = begin(input, *restored, []);
+    retain_job(modules, &session, .Function(id), &&preparation);
+    return true;
+}
+
+// The instance closure can publish the application before its executable
+// body is needed. A provisional application expires with its draft.
+private const fn ensure_application(
+    modules: [ParsedModule],
+    &session: Session,
+    id: FunctionID
+) throw CompileError + ConstructionRequest {
+    match session.products.0.output.functions[id.index].application {
+        .Module(_) | .Type(_, _) if session.admission => return,
+        _ => {},
+    }
+    let callable = session.products.0.output.functions[id.index].callable;
+    let application = function_application(
+        modules,
+        session.products.0,
+        callable,
+        static_values(session.products.1)
+    )?;
+    session.products.0.output.functions[id.index].application = &&application;
+}
+
+private const fn construct_function(
+    modules: [ParsedModule],
+    &session: Session,
+    id: FunctionID
+) -> void throw AnalysisError + Transfer {
+    let callable = session.products.0.output.functions[id.index].callable;
+    let definition = session.products.0.callables[callable.index].definition;
+    ensure_contract(
+        modules,
+        &session,
+        callable,
+        if session.admission { .Admission } else { .Summary }
+    )?;
+    require_implementation(modules, &session, id, callable)?;
+    let location = definition_source(session.products.0.output.declarations, definition);
+    var validation = BodyValidation {
+        stable_flow: session.admission
+            && stable_flow(session.contracts.products[callable.index].inputs),
+        ...
+    };
+    while {
+        try {
+            prepare_function(modules, &session, id)?;
+            let body = realize_function_body(modules, &session, id, &validation)?;
+            ensure_application(modules, &session, id)?;
+            require_function_case_codes(catalog_view(session.products.0), body, location.source)?;
+            let execution = ensure_canonical(
+                modules,
+                &session,
+                callable,
+                execution_demand(session)
+            )?;
+            assert(
+                execution.index == callable.index,
+                "an executable slot retains its normalized callable identity"
+            );
+            // Reservation owns the parameter mapping. Resolve the slot again
+            // after canonicalization, which may have grown the function table.
+            session.products.0.output.functions[id.index].body = &&body;
+            if session.admission => commit_job(&session, .Function(id));
+            else => session.drafts.push(id);
+            return;
+        } catch {
+            CompileError(error) => throw AnalysisError {
+                module: location.source,
+                error: error
+            },
+            ConstructionRequest(dependency) => {
+                // Interning a structural type only extends the canonical table.
+                // Other requests can change the body's flow, contracts or static inputs.
+                match dependency {
+                    .Type(_) => {},
+                    _ => { validation = {}; },
+                }
+                satisfy_request(modules, &session, dependency)?;
+            },
+        }
+    }
+}
+
+private const fn active_application_failure(session: Session, dependency: CallableID) -> bool {
+    for callable in session.active_application_failures {
+        if callable.index == dependency.index => return true;
+    }
+    for (callable, _) in session.active_contracts {
+        if callable.index == dependency.index => return true;
+    }
+    return false;
+}
+
+private const fn stabilize_application_failure(
+    modules: [ParsedModule],
+    &session: Session,
+    dependency: CallableID
+) throw AnalysisError + Transfer {
+    if failure_stable(session.products.0.callables, dependency)
+        || active_application_failure(session, dependency) =>
+        return;
+    session.active_application_failures.push(dependency);
+    try {
+        while {
+            try {
+                prepare_product(
+                    modules,
+                    &session.products.0,
+                    &session.contracts,
+                    dependency,
+                    static_values(session.products.1)
+                )?;
+                if independent_failure_argument(
+                    catalog_view(session.products.0),
+                    &session.contracts,
+                    dependency,
+                    static_values(session.products.1)
+                ) =>
+                    ensure_contract(modules, &session, dependency, .Failures)?;
+                break;
+            } catch {
+                ConstructionRequest(request) => satisfy_request(modules, &session, request)?,
+            }
+        }
+    } catch {
+        AnalysisError(_) | Transfer(_) => {
+            session.active_application_failures.pop();
+            rethrow;
+        },
+    }
+    session.active_application_failures.pop();
+}
+
+// Substitution preserves the source callable ID even when the target has
+// new type arguments. Locate that use only when a signature needs evidence.
+private const fn derived_site(
+    session: Session,
+    parent: CallableID,
+    source: CallableID
+) -> (usize, Span) {
+    let catalog = catalog_view(session.products.0);
+    let definition = catalog.callables[parent.index].definition;
+    let original = declared_callable(catalog, definition);
+    let origin = definition_source(catalog.declarations, definition);
+    match session.contracts.products[original.index].implementation {
+        .Source(body) => {
+            for expression in body.expressions {
+                match expression.kind {
+                    .Call(.Source(id), _)
+                        | .FunctionValue(.Source(id))
+                        | .ClosureView(.Source(id), _, _) if id.index == source.index =>
+                        return (origin.source, expression.span),
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    return (origin.source, origin.span);
+}
+
+private const fn reserve_application(
+    modules: [ParsedModule],
+    &session: Session,
+    application: CallableApplication,
+    demand: ApplicationDemand
+) throw AnalysisError + Transfer {
+    match demand {
+        .Predicate(module, span) => {
+            if completion_only(session) => observation_limited(session)?;
+            match application.arguments[0] {
+                .Type(argument) => {
+                    let key = predicate_key(application.definition, argument);
+                    if !session.products.0.requested.insert(&&key) => return;
+                    session.products.0.output.type_forms.checks.push({
+                        definition: application.definition,
+                        predicate: true,
+                        argument: argument,
+                        module: module,
+                        span: span,
+                        site: .Explicit
+                    });
+                },
+                _ => assert(false),
+            }
+            return;
+        },
+        _ => {},
+    }
+    var track_parent = false;
+    let failures = open_failure_arguments(catalog_view(session.products.0), application.arguments);
+    if !failures.is_empty() {
+        if completion_only(session) => observation_limited(session)?;
+        for dependency in failures {
+            stabilize_application_failure(modules, &session, dependency)?;
+        }
+        let catalog = catalog_view(session.products.0);
+        let remaining = open_failure_arguments(catalog, application.arguments);
+        if !remaining.is_empty() {
+            // Only a genuinely new, unresolved application can grow the graph.
+            try {
+                require_callable(catalog, application, .Identity)?;
+                return;
+            } catch {
+                ConstructionRequest(_) => {},
+            }
+            match demand {
+                .Derived(parent, _) if grows_recursive_failures(
+                    catalog,
+                    session.failure_parents,
+                    parent,
+                    application.definition,
+                    remaining
+                ) => throw declaration_cycle(
+                    session,
+                    parent,
+                    "recursive failure substitution grows a conditional effect expression"
+                ),
+                _ => {},
+            }
+            let candidates = session.products.0.callables_by_definition[application.definition.index].length();
+            if !session.products.0.work.charge(candidates + 1) {
+                let site = definition_source(
+                    session.products.0.output.declarations,
+                    application.definition
+                );
+                throw Transfer::Interrupted({
+                    source: site.source,
+                    span: site.span,
+                    limit: .Construction,
+                });
+            }
+            track_parent = true;
+        }
+    }
+    let first = session.products.0.output.type_forms.checks.length();
+    let selected = reserve_callable(&session.products.0, application);
+    let end = session.products.0.output.type_forms.checks.length();
+    if end > first {
+        match demand {
+            .Identity => return,
+            _ => {},
+        }
+        let (module, span) = match demand {
+            .Signature(module, span) => (module, span),
+            .Derived(parent, source) => derived_site(session, parent, source),
+            _ => assert(false),
+        };
+        // Consume this application's own requests before allowing its body.
+        // New dependencies created while validating retain their own owner.
+        for _ in first..end {
+            var task = session.products.0.output.type_forms.checks.remove(first);
+            task.module = module;
+            task.span = span;
+            validate_requirement(modules, &session, task)?;
+        }
+    }
+    match demand {
+        .Signature(_, _) => {
+            if failures.is_empty() {
+                match session.products.0.observation_budget {
+                    .Unbounded => ensure_signature(modules, &session, selected)?,
+                    .Bounded(_) => {},
+                }
+            }
+        },
+        .Derived(parent, _) if track_parent => {
+            let child = selected.index;
+            let caller = parent.index;
+            session.failure_parents.insert(&&child, &&caller);
+        },
+        _ => {},
+    }
+}
+
+// All typed construction suspends into this owner. A retry sees the same
+// catalog, value cache, occurrence identities and resource grants.
+private const fn satisfy_request(
+    modules: [ParsedModule],
+    &session: Session,
+    dependency: ConstructionRequest
+) -> void throw AnalysisError + Transfer {
+    observation_work(&session, 1)?;
+    if completion_only(session) {
+        // A member query may form types and explicitly declared signatures.
+        // Any further source body or user-value demand leaves the answer open.
+        match dependency {
+            .Closure(_)
+                | .Callable(_, _)
+                | .Signature(_)
+                | .Type(_)
+                | .TypeQuery(_)
+                | .Bound(_)
+                | .Nominal(_)
+                | .SourceNominal(_)
+                | .Failures(_)
+                | .Work(_) => {},
+            _ => observation_limited(session)?,
+        }
+    }
+    match dependency {
+        .Closure(request) => reserve_closure(&session.products.0, request),
+        .StaticBinding(source, span, _) => throw AnalysisError {
+            module: source,
+            error: {
+                span: span,
+                message: "type requires an unavailable static binding",
+                ...
+            }
+        },
+        .Observed(_) => assert(false, "a body query owns its observation result"),
+        .ObservationLimited => match session.products.0.observation_budget {
+            .Unbounded => assert(
+                false,
+                "ordinary construction cannot exhaust an observation budget"
+            ),
+            .Bounded(work) => throw Transfer::Interrupted({
+                source: work.source,
+                span: work.span,
+                limit: .Construction,
+            }),
+        },
+        .Callable(application, demand) => reserve_application(
+            modules,
+            &session,
+            application,
+            demand
+        )?,
+        .Canonical(callable, demand) => {
+            ensure_canonical(modules, &session, callable, demand)?;
+        },
+        .Signature(callable) => ensure_signature(modules, &session, callable)?,
+        .Contract(callable, demand) => ensure_contract(modules, &session, callable, demand)?,
+        .InterfaceInputs(callable) => bind_deferred_proof(modules, &session, callable)?,
+        .EnumCodes(request) => complete_enum_codes(modules, &session, request)?,
+        .Failures(requested) => {
+            let set = requested;
+            intern_failures(&session.products.0.output.type_forms, &&set);
+        },
+        .RootType(id) => {
+            for (blocked, error) in session.rejected_types {
+                if blocked.index == id.index => throw error;
+            }
+            match session.products.0.roots.view().sources[id.index].key.site {
+                .Expression(source) => bind_root_uses(
+                    modules,
+                    &session.products.0,
+                    source,
+                    .Initializer
+                )?,
+                _ => {},
+            }
+            for active in session.active_types {
+                if active.index == id.index {
+                    let location = root_location(modules, session, id);
+                    throw AnalysisError {
+                        module: location.0,
+                        error: {
+                            span: location.1,
+                            message: "constant type dependencies form a cycle",
+                            ...
+                        },
+                    };
+                }
+            }
+            session.active_types.push(id);
+            try {
+                while {
+                    try {
+                        resolve_root_type(
+                            modules,
+                            &session.products.0,
+                            id,
+                            static_values(session.products.1)
+                        )?;
+                        break;
+                    } catch {
+                        ConstructionRequest(request) => satisfy_request(
+                            modules,
+                            &session,
+                            request
+                        )?,
+                    }
+                }
+            } catch {
+                AnalysisError(error) => {
+                    if session.products.1.shared_budget => session.rejected_types.push((id, error));
+                    session.active_types.pop();
+                    rethrow;
+                },
+                Transfer(_) => {
+                    session.active_types.pop();
+                    rethrow;
+                },
+            }
+            session.active_types.pop();
+        },
+        .Type(_) | .TypeQuery(_) | .Bound(_) | .Nominal(_) | .SourceNominal(_) => {
+            while {
+                try {
+                    let handled = complete_type_request(
+                        modules,
+                        &session.products.0,
+                        dependency,
+                        static_values(session.products.1)
+                    )?;
+                    assert(handled, "a type request is completed by type formation");
+                    break;
+                } catch {
+                    ConstructionRequest(request) => satisfy_request(modules, &session, request)?,
+                }
+            }
+        },
+        .Value(request) => {
+            let id = match request.source {
+                .Registered(key) => match lookup_root(session.products.0.roots.view(), key) {
+                    .Found(id) => id,
+                    .Missing => {
+                        assert(false, "a value demand names a registered root");
+                    },
+                },
+                .Defined(requested) | .Ordered(requested) => {
+                    let product = requested;
+                    retain_root(&session, &&product)
+                },
+            };
+            evaluate_request(
+                modules,
+                &session,
+                id,
+                request.purpose,
+                match request.source {
+                    .Ordered(_) => true,
+                    _ => false
+                }
+            )?;
+        },
+        .Instance(request) => {
+            let callable = ensure_canonical(
+                modules,
+                &session,
+                request.callable,
+                execution_demand(session)
+            )?;
+            let id = reserve_roots(&session.products, callable, request.arguments)?;
+            let binding = result_binding(catalog_view(session.products.0), callable);
+            if binding != .Shared {
+                let definition = session.products.0.callables[callable.index].definition;
+                let site = definition_source(session.products.0.output.declarations, definition);
+                if binding == .Inferred => require_implementation(modules, &session, id, callable)?;
+                while {
+                    try {
+                        let result = if binding == .Declared {
+                            declared_result(
+                                job_input(modules, session, .Function(id), .Value),
+                                callable,
+                                modules[site.source]
+                            )?
+                        } else {
+                            prepare_function(modules, &session, id)?;
+                            let job = session.jobs.index(.Function(id));
+                            session.jobs.inferred_result(
+                                job,
+                                job_input(modules, session, .Function(id), .Value),
+                                site.span
+                            )?
+                        };
+                        validate_result_visibility(
+                            modules,
+                            session.products.0,
+                            callable,
+                            .Concrete(result)
+                        )?;
+                        session.products.0.output.functions[id.index].instance_result = .Found(
+                            result
+                        );
+                        break;
+                    } catch {
+                        CompileError(error) => throw AnalysisError {
+                            module: site.source,
+                            error: error
+                        },
+                        ConstructionRequest(next) => satisfy_request(modules, &session, next)?,
+                    }
+                }
+            }
+        },
+        .Work(work) => {
+            if !session.products.0.work.approve(work) {
+                let location = match work.key.site {
+                    .Expression(source) => (
+                        source.source,
+                        modules[source.source].syntax.expressions[source.initializer.index].span
+                    ),
+                    .Parameter(definition, _) => {
+                        let source = definition_source(
+                            session.products.0.output.declarations,
+                            definition
+                        );
+                        (source.source, source.span)
+                    },
+                    .Binding(binding) => session.jobs.binding_location(
+                        work.key.environment,
+                        binding,
+                        session.products.0.roots.view()
+                    ),
+                };
+                throw Transfer::Interrupted({
+                    source: location.0,
+                    span: location.1,
+                    limit: .Construction
+                });
+            }
+        },
+    }
+}
+
+private const fn new_test_preparation(
+    modules: [ParsedModule],
+    session: Session,
+    id: TestID,
+    source: usize,
+    declaration: usize
+) -> BodyPreparation throw CompileError + ConstructionRequest {
+    var state = body_state(true);
+    inspect_test(
+        catalog_view(session.products.0),
+        {
+            syntax: syntax_view(modules[source].syntax, modules[source].source.bytes),
+            tests: modules[source].syntax.tests,
+            source: source,
+            declaration: declaration,
+            environment: .Test(id),
+            values: static_values(session.products.1),
+        },
+        &state
+    )?;
+    return begin(
+        job_input(modules, session, .Test(id, source, declaration), .Value),
+        state.output,
+        state.suspended
+    );
+}
+
+private const fn test_product(
+    modules: [ParsedModule],
+    &session: Session,
+    id: TestID,
+    source: usize,
+    declaration: usize
+) -> CheckedTest throw CompileError + ConstructionRequest {
+    let input = job_input(modules, session, .Test(id, source, declaration), .Value);
+    let job = session.jobs.index(.Test(id, source, declaration));
+    assert(
+        job < session.jobs.body_count() && session.jobs.phase(job) == .Ready,
+        "a test is realized after its typed preparation completes"
+    );
+    var validation = BodyValidation {};
+    let body = session.jobs.form_body(job, input, .Missing, .Closed, &validation)?;
+    return {
+        origin: {
+            source: source,
+            name: modules[source].syntax.tests[declaration].name,
+            span: modules[source].syntax.tests[declaration].span,
+        },
+        stage: modules[source].syntax.tests[declaration].stage,
+        asynchronous: modules[source].syntax.tests[declaration].asynchronous,
+        body: &&body,
+    };
+}
+
+private const fn validate_test_job(
+    modules: [ParsedModule],
+    &session: Session,
+    index: usize,
+    id: TestID,
+    source: usize,
+    declaration: usize
+) -> void throw CompileError + ConstructionRequest {
+    let input = job_input(modules, session, .Test(id, source, declaration), .Value);
+    session.jobs.validate_test(index, input, modules[source].syntax.tests[declaration].span)?;
+}
+
+private const fn complete_test(
+    modules: [ParsedModule],
+    &session: Session,
+    source: usize,
+    declaration: usize
+) -> TestID throw AnalysisError + Transfer {
+    let id = TestID { index: session.products.0.output.tests.length() };
+    while {
+        try {
+            var job = session.jobs.index(.Test(id, source, declaration));
+            if job == session.jobs.body_count() {
+                let preparation = new_test_preparation(modules, session, id, source, declaration)?;
+                job = retain_job(modules, &session, .Test(id, source, declaration), &&preparation);
+            }
+            prepare_job(modules, &session, job, .Value)?;
+            validate_test_job(modules, &session, job, id, source, declaration)?;
+            let product = test_product(modules, &session, id, source, declaration)?;
+            session.products.0.output.tests.push(&&product);
+            commit_job(&session, .Test(id, source, declaration));
+            return id;
+        } catch {
+            CompileError(error) => throw AnalysisError {
+                module: source,
+                error: error
+            },
+            ConstructionRequest(dependency) => satisfy_request(modules, &session, dependency)?,
+        }
+    }
+}
+
+private const fn close_test(&session: Session, exit: Transfer) {
+    try {
+        abort_execution(program(session), &session.products.1, exit)?;
+    } catch {
+        Transfer(stopped) => {
+            append_report_issues(&session.issues, session.products.1.state.reports);
+            session.products.1.state.reports.clear();
+            append_execution_issue(&session.issues, stopped);
+        },
+    }
+}
+
+private const fn evaluate_test(modules: [ParsedModule], &session: Session, id: TestID) {
+    try {
+        start_test(program(session), &session.products.1, id, session.limits)?;
+        run_root(modules, &session)?;
+    } catch {
+        AnalysisError(error) => close_test(&session, .Error(error)),
+        Transfer(exit) => close_test(&session, exit),
+    }
+    append_report_issues(&session.issues, session.products.1.state.reports);
+    session.products.1.state.reports.clear();
+}
+
+private const fn seal(&session: Session) {
+    assert(
+        idle(session.products.1),
+        "publication follows completed execution and preparation checkpoints"
+    );
+    session.jobs.finish();
+    for root in session.products.0.roots.view().sources {
+        assert(root.admitted, "publication requires every static root's final admission");
+    }
+    require_realized(session.products.0.output);
+}
+
+private const fn condition_failure(
+    modules: [ParsedModule],
+    module: usize,
+    span: Span,
+    report: ReportIssue
+) -> AnalysisError {
+    let location = position(modules[report.source].source.bytes, report.span.start as usize);
+    let note = match report.message {
+        .Absent => String {},
+        .Present(message) => f": {message}",
+    };
+    return {
+        module: module,
+        error: {
+            span: span,
+            message: f"type condition failed: {report.condition}",
+            help: f"assertion at {modules[report.source].source.path}:{location.line}:{location.column}{note}",
+            ...
+        }
+    };
+}
+
+private const fn validate(
+    modules: [ParsedModule],
+    &session: Session,
+    application: CallableApplication,
+    module: usize,
+    span: Span,
+    predicate: bool,
+    callable: CallableID
+) throw AnalysisError + Transfer {
+    if session.proven.contains(callable.index) => return;
+    let execution = ensure_canonical(modules, &session, callable, .Closed)?;
+    var valid = false;
+    match session.products.0.output.callables[execution.index].product {
+        .Ready(product) if product.failures.is_empty() => {
+            match session.products.0.output.types[product.result.index].kind {
+                .Builtin(.Void) => { valid = !predicate; },
+                .Builtin(.Bool) => { valid = predicate; },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    if !valid => throw AnalysisError {
+        module: module,
+        error: {
+            span: span,
+            message: "invalid static constraint result or failure set",
+            ...
+        }
+    };
+    let id = reserve_roots(&session.products, execution, [])?;
+    complete_function(modules, &session, id)?;
+    let mark = session.products.1.state.reports.length();
+    let base = session.products.1.tasks[session.products.1.current].values.length();
+    start_validation(&session.products.1, id, module, span, session.limits);
+    try {
+        run_root(modules, &session)?;
+    } catch {
+        Transfer(exit) => {
+            if session.products.1.state.reports.length() > mark {
+                let report = session.products.1.state.reports.remove(mark);
+                throw condition_failure(modules, module, span, report);
+            }
+            rethrow;
+        },
+    }
+    if predicate {
+        let result = pop_value(&session.products.1);
+        if !truth(session.products.1.state.result.memory, result.object) {
+            let name = session.products.0.output.declarations[application.definition.index].name;
+            throw AnalysisError {
+                module: module,
+                error: {
+                    span: span,
+                    message: f"type argument does not satisfy {name}",
+                    ...
+                }
+            };
+        }
+    }
+    truncate_values(&session.products.1, base);
+    let key = callable.index;
+    session.proven.insert(&&key);
+}
+
+private const fn discharge(
+    modules: [ParsedModule],
+    &session: Session
+) throw AnalysisError + Transfer {
+    while session.validated < session.products.0.output.type_forms.checks.length() {
+        let task = session.products.0.output.type_forms.checks[session.validated];
+        session.validated += 1;
+        validate_requirement(modules, &session, task)?;
+    }
+}
+
+private const fn validate_requirement(
+    modules: [ParsedModule],
+    &session: Session,
+    task: Validation
+) throw AnalysisError + Transfer {
+    let application = if task.predicate {
+        CallableApplication {
+            definition: task.definition,
+            owner: .Module,
+            arguments: [.Type(task.argument)]
+        }
+    } else {
+        CallableApplication {
+            definition: task.definition,
+            owner: .Type(task.argument),
+            arguments: []
+        }
+    };
+    if parameter_dependent(catalog_view(session.products.0).type_forms, task.argument) {
+        if task.predicate {
+            match task.site {
+                .Conditional(_) => return,
+                _ => {},
+            }
+        }
+        let id = reserve_callable(&session.products.0, application);
+        ensure_contract(modules, &session, id, .Admission)?;
+        match decide(
+            catalog_view(session.products.0),
+            static_values(session.products.1),
+            program(session),
+            session.contracts,
+            id,
+            task.predicate,
+            session.limits
+        )? {
+            .Known(false) if task.predicate => {
+                let name = session.products.0.output.declarations[task.definition.index].name;
+                throw AnalysisError {
+                    module: task.module,
+                    error: {
+                        span: task.span,
+                        message: f"type argument does not satisfy {name}",
+                        ...
+                    }
+                };
+            },
+            .Failed(report) => throw condition_failure(modules, task.module, task.span, report),
+            _ => {},
+        }
+        return;
+    }
+    let callable = reserve_callable(&session.products.0, application);
+    // Body preparation can itself execute static initializers. They inherit
+    // the same permissions and output destination as the enclosing check.
+    let previous = session.products.1.state.validation;
+    session.products.1.state.validation = if task.predicate { .Predicate } else { .Block };
+    try {
+        validate(modules, &session, application, task.module, task.span, task.predicate, callable)?;
+    } catch {
+        AnalysisError(_) | Transfer(_) => {
+            session.products.1.state.validation = previous;
+            rethrow;
+        },
+    }
+    session.products.1.state.validation = previous;
+    if !task.predicate {
+        session.delivery.record(callable, task, &session.products.1.state.block_output);
+    }
+}
+
+private const fn reserve_default_instances(
+    modules: [ParsedModule],
+    &session: Session
+) throw AnalysisError + Transfer {
+    for index in 0..session.products.0.function_sources.length() {
+        let callable = session.products.0.function_sources[index].callable;
+        if application_is_rigid(catalog_view(session.products.0), callable) => continue;
+        let execution = ensure_canonical(modules, &session, callable, .Closed)?;
+        if !has_static_parameters(
+            contract(session.products.0.output.callables, execution).parameters
+        ) {
+            reserve_roots(&session.products, execution, [])?;
+        }
+    }
+}
+
+// Retained callers contribute the same cross-module references as materialized bodies.
+private const fn record_call(&session: Session, caller: usize, source: usize, target: FunctionID) {
+    let callable = session.products.0.output.functions[target.index].callable;
+    let definition = session.products.0.callables[callable.index].definition;
+    match session.products.0.output.declarations[definition.index].origin {
+        .Source(owner) => {
+            session.products.0.output.functions[caller].calls.push(target);
+            let function = addressof(&session.products.0.output.functions[target.index]);
+            function->readers = match function->readers {
+                .None | .Evaluation => if owner.source == source { .Local(1) } else { .One(
+                        source
+                    ) },
+                .Local(count) if owner.source == source => .Local(count + 1),
+                .One(previous) if previous == source => .One(source),
+                _ => .Shared,
+            };
+        },
+        _ => {},
+    }
+}
+
+// The same selected calls drive instance closure and export admission.
+// A retained implementation may have finished preparation without being lowered.
+private const fn selected_calls(
+    session: Session,
+    id: FunctionID
+) -> (Vector<CallTarget>, Vector<StaticRootID>, Vector<FunctionID>) {
+    let function = addressof(session.products.0.output.functions[id.index]);
+    let product = addressof(session.contracts.products[function->callable.index]);
+    if product->demands.preparation {
+        match function->body {
+            .Reserved => return session.jobs.selected(session.jobs.index(.Function(id))),
+            _ => {},
+        }
+    }
+    if !session.products.0.output.instances.view()[id.index].is_empty() {
+        match function->body {
+            .Source(body) => return references(body),
+            _ => {},
+        }
+    }
+    return selected_references(*function, *product);
+}
+
+// One builder drains the append-only instance arena after final admission.
+// Completed contracts and selected calls remain fixed; later stages append work
+// rather than replaying the graph. A realized body alone is not this completion.
+private class InstanceClosure {
+    next: usize,
+
+    const fn new() -> InstanceClosure => { next: 0 };
+
+    const fn complete(
+        &self,
+        modules: [ParsedModule],
+        &session: Session
+    ) throw AnalysisError + Transfer {
+        assert(session.admission, "instance closure follows final contract admission");
+        let first = self.next;
+        while {
+            let index = self.next;
+            if index == session.products.0.output.functions.length() {
+                admit_roots(modules, &session)?;
+                if index == session.products.0.output.functions.length() => break;
+            }
+            let callable = session.products.0.output.functions[index].callable;
+            match session.products.0.output.declarations[session.products.0.callables[callable.index].definition.index].origin {
+                .Provided => {
+                    self.next += 1;
+                    continue;
+                },
+                .Source(_) => {},
+            }
+            ensure_contract(modules, &session, callable, .Admission)?;
+            let staged = session.contracts.products[callable.index].demands.preparation;
+            let definition = session.products.0.callables[callable.index].definition;
+            let location = definition_source(session.products.0.output.declarations, definition);
+            let native = match closure_source(catalog_view(session.products.0), definition) {
+                .Found(_) => false,
+                .Missing => {
+                    let source_index = function_source_index(
+                        catalog_view(session.products.0),
+                        callable
+                    );
+                    let source = session.products.0.function_sources[source_index].declaration;
+                    match modules[location.source].syntax.functions[source].body {
+                        .Native(_) => true,
+                        .Source(_) => false,
+                    }
+                },
+            };
+            // Native target/link metadata belongs to the executable ABI, even when
+            // the corresponding C++ implementation unit is retained unchanged.
+            let id = FunctionID { index: index };
+            if staged || native {
+                let restored = !native
+                    && match session.products.0.output.functions[index].body {
+                        .Reserved => require_implementation(modules, &session, id, callable)?,
+                        _ => false,
+                    };
+                if restored {
+                    let job = session.jobs.index(.Function(id));
+                    prepare_job(modules, &session, job, .Value)?;
+                    session.jobs.retain_selected(job);
+                } else => complete_function(modules, &session, id)?;
+                let job = session.jobs.index(.Function(id));
+                if job < session.jobs.body_count() && session.jobs.header_count(job) != 0 {
+                    // Current control decisions may require a different access or failure proof.
+                    complete_function(modules, &session, id)?;
+                    session.products.0.output.functions[index].selections = session.jobs.selections(
+                        job
+                    );
+                }
+            }
+            if !staged && !session.products.0.output.instances.view()[index].is_empty() {
+                complete_function(modules, &session, id)?;
+            }
+            var selected = selected_calls(session, id);
+            for kernel in selected.2 {
+                selected.1.push(dispatch_input(session.products.0.output.instances.view(), kernel));
+            }
+            // A frozen function value has no native pool slot. Only a reader
+            // can deliver that callable to the product.
+            if !selected.1.is_empty() {
+                let values = static_values(session.products.1);
+                for root in selected.1 {
+                    let object = loaded_object(values, root);
+                    match value_row(values.objects, object.index)[0].kind {
+                        .Callable(.Function(target)) => selected.0.push(target),
+                        _ => {},
+                    }
+                }
+            }
+            let (calls, constant_reads, evaluated) = &&selected;
+            if !evaluated.is_empty() => complete_function(modules, &session, id)?;
+            // The evaluator executes these bodies. An ordinary reader in either
+            // traversal order still requires the same instance in native code.
+            for target in evaluated {
+                let function = addressof(&session.products.0.output.functions[target.index]);
+                match function->readers {
+                    .None => { function->readers = .Evaluation; },
+                    _ => {},
+                }
+            }
+            session.products.0.output.functions[index].constant_reads = &&constant_reads;
+            for target in calls {
+                match target {
+                    .Instance(instance) => record_call(&session, index, location.source, instance),
+                    .Source(callee) => {
+                        ensure_contract(modules, &session, callee, .Admission)?;
+                        if application_is_rigid(catalog_view(session.products.0), callee) =>
+                            continue;
+                        let execution = ensure_canonical(modules, &session, callee, .Closed)?;
+                        if has_static_parameters(
+                            contract(session.products.0.output.callables, execution).parameters
+                        ) =>
+                            continue;
+                        let id = reserve_roots(&session.products, execution, [])?;
+                        record_call(&session, index, location.source, id);
+                    },
+                }
+            }
+            while {
+                try {
+                    ensure_application(modules, &session, { index: index })?;
+                    break;
+                } catch {
+                    CompileError(error) => throw AnalysisError {
+                        module: location.source,
+                        error: error
+                    },
+                    ConstructionRequest(request) => satisfy_request(modules, &session, request)?,
+                }
+            }
+            self.next += 1;
+        }
+        close_instance_stops(&session.products.0.output, first);
+    }
+
+    const fn require_complete(self, functions: [CheckedFunction]) {
+        assert(self.next == functions.length(), "publication drains every execution demand");
+    }
+}
+
+// Direct completion is a property of completed contracts and selected calls.
+// Proving it does not request ordinary source implementations or layout products.
+private const fn cpp_direct_completion(
+    modules: [ParsedModule],
+    &session: Session,
+    entry: FunctionID
+) -> bool throw AnalysisError + Transfer {
+    var seen: Vector<bool> = [];
+    for _ in session.products.0.output.functions {
+        seen.push(false);
+    }
+    var pending: Vector<FunctionID> = [entry];
+    while !pending.is_empty() {
+        let id = pending.pop();
+        if seen[id.index] => continue;
+        seen[id.index] = true;
+        if !cpp_direct_call(session.products.0.output, id) => return false;
+        let (calls, _, evaluated) = selected_calls(session, id);
+        for target in evaluated {
+            pending.push(target);
+        }
+        for target in calls {
+            match target {
+                .Instance(instance) => pending.push(instance),
+                .Source(callee) => {
+                    let execution = ensure_canonical(modules, &session, callee, .Closed)?;
+                    match function_target(catalog_view(session.products.0), execution) {
+                        .Instance(next) => pending.push(next),
+                        .Source(_) => return false,
+                    }
+                },
+            }
+        }
+    }
+    return true;
+}
+
+private const fn freeze_constants(modules: [ParsedModule], &session: Session) throw AnalysisError {
+    let constants = try {
+        freeze_values(session.products.1.state, session.products.0.roots.view().sources.length())?
+    } catch {
+        FreezeError(error) => {
+            let location = root_location(modules, session, { index: error.root });
+            throw AnalysisError {
+                module: location.0,
+                error: {
+                    span: location.1,
+                    message: error.message,
+                    ...
+                }
+            };
+        },
+    };
+    session.products.0.output.constants = &&constants;
+    // Source occurrences and materialized instance arguments retain their
+    // identity in this session. Publish names once; values above are a fresh
+    // snapshot and must not inherit this identity product's lifetime.
+    let published = session.products.0.output.frozen_roots.length();
+    let count = session.products.0.roots.view().sources.length();
+    assert(published <= count, "root identity publication retains its source prefix");
+    for index in published..count {
+        let (source, span) = root_location(modules, session, { index: index });
+        let occurrence = session.products.0.roots.view().sources[index].key;
+        let key = root_key(
+            modules,
+            catalog_view(session.products.0),
+            static_values(session.products.1),
+            session.products.0.output.tests,
+            occurrence,
+            source
+        );
+        session.products.0.output.frozen_roots.push({
+            span: span,
+            key: &&key,
+            source: source,
+            materialized: false,
+        });
+    }
+    // A later demand may promote a type-only result without changing its identity.
+    for index in 0..count {
+        match session.products.1.state.loaded[index] {
+            .Value(_) => {session.products.0.output.frozen_roots[index].materialized = !is_const_block(
+                    modules,
+                    session.products.0.roots.view().sources[index].key
+                );},
+            _ => {},
+        }
+    }
+}
+
+private const fn publish_cpp_exports(
+    modules: [ParsedModule],
+    &session: Session
+) throw AnalysisError + Transfer {
+    for index in 0..session.products.0.cpp_exports.length() {
+        let source = session.products.0.cpp_exports[index];
+        let callable = ensure_canonical(modules, &session, source, .Closed)?;
+        let definition = session.products.0.output.callables[callable.index].definition;
+        let location = definition_source(session.products.0.output.declarations, definition);
+        let diagnostic = AnalysisError {
+            module: location.source,
+            error: {
+                span: location.signature_span,
+                message: "export(cpp) requires a supported owned value ABI",
+                ...
+            },
+        };
+        let id = match function_target(catalog_view(session.products.0), callable) {
+            .Instance(value) => value,
+            .Source(_) => throw diagnostic,
+        };
+        if !cpp_direct_completion(modules, &session, id)? => throw diagnostic;
+        admit_cpp_export(&session.products.0.output, id, diagnostic)?;
+    }
+}
+
+private const fn failure(session: Session) -> AnalysisFailure {
+    var issues = session.issues;
+    append_report_issues(&issues, session.products.1.state.reports);
+    return {
+        issues: &&issues,
+        output: session.products.1.state.result.output,
+    };
+}
+
+private const fn complete_surfaces(
+    modules: [ParsedModule],
+    &session: Session,
+    &stage: ReviewStage
+) throw AnalysisError + Transfer {
+    var obligations = ApplicationObligations::new();
+    var next_layout = 0usize;
+    while {
+        try {
+            stage = .Closed;
+            complete_nominal_values(
+                modules,
+                &session.products.0,
+                static_values(session.products.1),
+                &obligations
+            )?;
+            complete_nominal_layouts(
+                modules,
+                &session.products.0,
+                static_values(session.products.1),
+                &next_layout
+            )?;
+            stage = .Types;
+            resolve_module_root_types(
+                modules,
+                &session.products.0,
+                static_values(session.products.1)
+            )?;
+            stage = .Closed;
+            check_constants(modules, session.products.0, false)?;
+            preflight_tests(
+                modules,
+                &session.products.0,
+                static_values(session.products.1),
+                session.test_modules
+            )?;
+            return;
+        } catch {
+            ConstructionRequest(request) => satisfy_request(modules, &session, request)?,
+        }
+    }
+}
+
+// Current execution snapshots and final admission consume the same typed root.
+private const fn admit_roots(
+    modules: [ParsedModule],
+    &session: Session
+) throw AnalysisError + Transfer {
+    var index = 0usize;
+    while index < session.initializers.attachments().length() {
+        let id = session.initializers.attachments()[index].id;
+        if session.products.0.roots.view().sources[id.index].admitted {
+            index += 1;
+            continue;
+        }
+        let key = session.products.0.roots.view().sources[id.index].key;
+        try {
+            let job = session.jobs.index(.Root(id));
+            assert(
+                job < session.jobs.body_count(),
+                "root admission retains its prepared source product"
+            );
+            prepare_job(modules, &session, job, .Value)?;
+            let root = form_root(modules, &session, index, job, key, .Value, .Closed)?;
+            validate_initializer(
+                session.products.0.output.callables,
+                session.products.0.output.functions,
+                static_values(session.products.1),
+                root
+            )?;
+            publish_root(&session, id, &&root);
+            session.products.0.roots.admit_root(id);
+            commit_job(&session, .Root(id));
+            index += 1;
+        } catch {
+            CompileError(error) => {
+                let location = root_location(modules, session, id);
+                throw AnalysisError {
+                    module: location.0,
+                    error: error
+                };
+            },
+            ConstructionRequest(request) => {
+                satisfy_request(modules, &session, request)?;
+                index = 0;
+            },
+        }
+    }
+}
+
+private const fn observation_remaining(session: Session) -> usize =>
+    match session.products.0.observation_budget {
+        .Unbounded => ~0usize,
+        .Bounded(work) => work.remaining,
+    };
+
+private const fn completion_only(session: Session) -> bool =>
+    match session.closure_observation.target {
+        .Found(.Completion(_, _)) => true,
+        _ => false,
+    };
+
+private const fn observation_work(&session: Session, units: usize) throw Transfer {
+    if !consume_observation(&session.products.0.observation_budget, units) =>
+        observation_limited(session)?;
+}
+
+private const fn observation_limited(session: Session) throw Transfer {
+    match session.products.0.observation_budget {
+        .Unbounded => assert(false, "ordinary construction has no observation work budget"),
+        .Bounded(work) => throw .Interrupted({
+            source: work.source,
+            span: work.span,
+            limit: .Construction,
+        }),
+    }
+}
+
+// Display a literal's source spelling only after the corresponding typed
+// expression is known. Calls and conversions can never enter this preview.
+private const fn observation_literal(
+    expressions: [CheckedExpression<TypeRef, Vector<FailureRef>>],
+    root: ValueID,
+    depth: usize
+) -> Span {
+    if depth == 4 || expressions[root.index].span.end - expressions[root.index].span.start > 512 =>
+        return {};
+    match expressions[root.index].kind {
+        .Text(_) | .Boolean(_) | .Integer(_) | .Character(_) | .Floating(_) => {},
+        .Array(items) | .Tuple(items) if items.length() <= 12 => {
+            for item in items {
+                let child = observation_literal(expressions, item, depth + 1);
+                if child.start == child.end => return {};
+            }
+        },
+        _ => return {},
+    }
+    return expressions[root.index].span;
+}
+
+// Prefer a written type. Inference may read signatures under the same
+// completion budget, but cannot run an initializer or request a user body.
+private const fn completion_root_type(
+    modules: [ParsedModule],
+    &session: Session,
+    id: StaticRootID
+) -> TypeID throw AnalysisError + Transfer {
+    let source = match session.products.0.roots.view().sources[id.index].key.site {
+        .Expression(source) => source,
+        _ => {
+            observation_limited(session)?;
+            assert(false);
+        },
+    };
+    let (span, infer) = match source.annotation {
+        .Explicit(type) => (modules[source.source].syntax.types[type.index].span, false),
+        .Inferred => (
+            modules[source.source].syntax.expressions[source.initializer.index].span,
+            true
+        ),
+    };
+    observation_work(&session, (span.end - span.start) as usize)?;
+    bind_root_uses(
+        modules,
+        &session.products.0,
+        source,
+        if infer { .Initializer } else { .Annotation }
+    )?;
+    while {
+        try {
+            if infer => return infer_root_type(
+                modules,
+                catalog_view(session.products.0),
+                source,
+                static_values(session.products.1)
+            )?;
+            let input = module_type_input(
+                modules,
+                catalog_view(session.products.0),
+                source.source,
+                static_values(session.products.1)
+            );
+            var state = body_state(false);
+            match check_annotation(input, source.annotation, &state)? {
+                .Type(type) => return form_type(input, type, .Layout, .Current, span, &state)?,
+                .Infer => assert(false),
+            }
+        } catch {
+            CompileError(error) => throw AnalysisError {
+                module: source.source,
+                error: error
+            },
+            ConstructionRequest(request) => satisfy_request(modules, &session, request)?,
+        }
+    }
+}
+
+enum ObservedBodySource {
+    Function(FunctionSource),
+    Initializer(StaticExpression, Span),
+    Test(usize),
+}
+
+// A source probe uses the normal semantic coordinator and retains its settled
+// owner long enough to describe the observed types or declaration.
+const fn observe_body_source(
+    modules: [ParsedModule],
+    &&catalog: Catalog,
+    module: usize,
+    source: ObservedBodySource,
+    target: QueryTarget,
+    end: usize,
+    budget: usize
+) -> Lookup<((Catalog, Machine), BodyObservation, usize)> throw Transfer {
+    let start = match source {
+        .Function(function) => modules[module].syntax.functions[function.declaration].span.start,
+        .Test(ordinal) => modules[module].syntax.tests[ordinal].span.start,
+        .Initializer(_, bound) => bound.start,
+    } as usize;
+    let span = query_span(target);
+    var session = Session {
+        proven: HashSet<usize>::new(),
+        delivery: Delivery::new(),
+        products: (&&catalog, machine(limited_input(budget, .Empty), .Static)),
+        structural_evidence: StructuralEvidence::new(),
+        captures: CapturedBindings::new(),
+        interfaces: ArchiveInterfaces::new(),
+        archived: empty_candidates(),
+        identities: Identities::new([]),
+        initializers: Initializers::new(),
+        jobs: PreparationJobs::new(),
+        failure_parents: HashMap<usize, usize>::new(),
+        contracts: {
+            constructed: .Missing,
+            observations: BoundObservations::new(),
+            ...
+        },
+        limits: bounded_limits(budget),
+        closure_observation: {
+            source: module,
+            target: .Found(target),
+            ...
+        },
+        admission: false,
+        ...
+    };
+    session.products.0.observation_budget = .Bounded({
+        source: module,
+        span: span,
+        remaining: budget
+    });
+
+    let restricted = match source {
+        .Test(_) | .Initializer(_, _) => true,
+        .Function(_) => completion_only(session),
+    };
+    if restricted {
+        // Inspecting these roots forms types without executing user code.
+        session.limits.steps = .Limited(0);
+        session.products.1.state.remaining = .Limited(0);
+    }
+
+    try {
+        observation_work(&session, end - start)?;
+        match source {
+            .Function(function) => {
+                ensure_signature(modules, &session, function.callable)?;
+                bind_callable_uses(modules, &session.products.0, function.callable, end)?;
+            },
+            .Initializer(initializer, _) =>
+                bind_root_uses(modules, &session.products.0, initializer, .Initializer)?,
+            .Test(ordinal) => bind_module_body_uses(
+                modules,
+                &session.products.0,
+                module,
+                modules[module].syntax.tests[ordinal].body
+            )?,
+        }
+
+        while {
+            let remaining = observation_remaining(session);
+            match session.closure_observation.result {
+                .Found(value) => {
+                    let result = closure_fact(value);
+                    return .Found(((&&session).products, &&result, remaining));
+                },
+                .Missing => {},
+            }
+            var state = body_state(false);
+            state.query = match target {
+                .Members(_, wanted) =>
+                    member_query(remaining, wanted, session.closure_observation.members),
+                _ => .Requested(target, remaining),
+            };
+
+            var constant = Lookup<BodyObservation>::Missing;
+            try {
+                let catalog = catalog_view(session.products.0);
+                let syntax = syntax_view(modules[module].syntax, modules[module].source.bytes);
+                let values = static_values(session.products.1);
+                match source {
+                    .Function(function) => inspect_function(
+                        catalog,
+                        {
+                            syntax: syntax,
+                            functions: modules[module].syntax.functions,
+                            source: function,
+                            environment: .Callable(function.callable),
+                            values: values,
+                        },
+                        &state
+                    )?,
+                    .Initializer(initializer, _) => {
+                        let root = inspect_module_initializer(
+                            module_type_input(modules, catalog, module, values),
+                            initializer,
+                            &state
+                        )?;
+                        match target {
+                            .Binding(name) if name.end <= syntax.expressions[initializer.initializer.index].span.start => {
+                                let type = state.output.expressions[root.index].value_type;
+                                let literal = observation_literal(
+                                    state.output.expressions,
+                                    root,
+                                    0
+                                );
+                                constant = .Found(.Constant(type, literal));
+                            },
+                            .Binding(_) | .Completion(_, _) | .Member(_) | .Members(_, _) => {},
+                        }
+                    },
+                    .Test(ordinal) => inspect_test(
+                        catalog,
+                        {
+                            syntax: syntax,
+                            tests: modules[module].syntax.tests,
+                            source: module,
+                            declaration: ordinal,
+                            environment: .Module,
+                            values: values,
+                        },
+                        &state
+                    )?,
+                }
+            } catch {
+                CompileError(_) => {
+                    match state.query {
+                        .Collecting(_, _) => {},
+                        _ => return .Missing,
+                    }
+                },
+                ConstructionRequest(request) => {
+                    retain_observation(&session.products.0.observation_budget, state.query);
+                    match request {
+                        .Observed(value) => {
+                            let remaining = observation_remaining(session);
+                            return .Found(((&&session).products, value, remaining));
+                        },
+                        .RootType(id) => match target {
+                            .Completion(_, declarations) => {
+                                assert(declarations != nullptr);
+                                let type = completion_root_type(modules, &session, id)?;
+                                let key = id.index;
+                                declarations->insert(&&key, &&type);
+                            },
+                            _ => satisfy_request(modules, &session, request)?,
+                        },
+                        .ObservationLimited => throw .Interrupted({
+                            source: module,
+                            span: span,
+                            limit: .Construction,
+                        }),
+                        _ => satisfy_request(modules, &session, request)?,
+                    }
+                    continue;
+                },
+            }
+            match (&&state).query {
+                .Collecting(left, collected) => return .Found(
+                    ((&&session).products, .Members(collected.hits), left)
+                ),
+                _ => {},
+            }
+            match constant {
+                .Found(result) => return .Found(((&&session).products, result, remaining)),
+                .Missing => return .Missing,
+            }
+        }
+    } catch {
+        AnalysisError(_) => {
+            match target {
+                .Members(_, _) => {
+                    let left = observation_remaining(session);
+                    return .Found(((&&session).products, .Members([]), left));
+                },
+                _ => return .Missing,
+            }
+        },
+    }
+}
+
+private const fn current_inputs(
+    modules: [ParsedModule],
+    &session: Session,
+    checks: InputChecks,
+    members: [CallableID]
+) -> bool throw AnalysisError + Transfer {
+    let reads = checks.pending;
+    if reads.is_empty() => return true;
+    for input in reads {
+        match input.read.subject {
+            .Callable(callable, facet) => {
+                if facet == .Signature => ensure_signature(modules, &session, callable)?;
+                // A recursive group supplies its own fixed point.
+                if (facet == .Failures || facet == .Access) && group_member(members, callable) =>
+                    continue;
+                if facet == .Failures || facet == .Access =>
+                    ensure_contract(modules, &session, callable, .Admission)?;
+            },
+            .Static(root, purpose) => match input.expected {
+                .Known(_, _) => evaluate_root(modules, &session, root, purpose)?,
+                .Missing => {},
+            },
+            _ => {},
+        }
+    }
+    let evidence = EvidenceSnapshot::sharing(
+        modules,
+        catalog_view(session.products.0),
+        static_values(session.products.1),
+        &session.structural_evidence
+    );
+    return session.interfaces.inputs_current(
+        catalog_view(session.products.0),
+        evidence,
+        &session.contracts.observations,
+        checks,
+        members
+    );
+}
+
+private const fn prepare_product_root(
+    modules: [ParsedModule],
+    &session: Session,
+    candidate: usize,
+    slot: usize,
+    &active: Vector<usize>
+) -> bool throw AnalysisError + Transfer {
+    if active.contains(slot) => return false;
+    active.push(slot);
+    let ready = try {
+        var input = RootRestoration::begin(
+            session.archived,
+            candidate,
+            slot,
+            modules,
+            catalog_view(session.products.0),
+            session.identities
+        )?;
+        var valid = false;
+        while {
+            try {
+                var checked = false;
+                match input.advance(
+                    &session.archived,
+                    candidate,
+                    modules,
+                    &session.products.0,
+                    &session.identities,
+                    &session.contracts.observations
+                )? {
+                    .Checks(checks) => {
+                        if !current_inputs(modules, &session, checks, [])? => break;
+                        checked = true;
+                    },
+                    .Ready => {},
+                }
+                if checked {
+                    input.accept(session.contracts.observations);
+                    continue;
+                }
+                let request = input.request(
+                    &session.archived,
+                    candidate,
+                    modules,
+                    &session.products.0,
+                    &session.identities,
+                    session.contracts.observations
+                )?;
+                if !current_inputs(
+                    modules,
+                    &session,
+                    {
+                        pending: request.inputs.view(),
+                        uses: [],
+                        shared: 0
+                    },
+                    []
+                )? =>
+                    break;
+                let id = retain_root(&session, &&request);
+                // Registration follows validation of the root's own inputs.
+                // It remains a valid current root even if its consumer changes.
+                ensure_definition(modules, &session, id, .TypeDependency)?;
+                valid = true;
+                break;
+            } catch {
+                ProductDependency(dependency) => {
+                    if !prepare_product_root(
+                        modules,
+                        &session,
+                        candidate,
+                        dependency.root,
+                        &active
+                    )? =>
+                        break;
+                },
+                ConstructionRequest(request) => satisfy_request(modules, &session, request)?,
+            }
+        }
+        valid
+    } catch {
+        ProductError(_) => false,
+    };
+    active.pop();
+    return ready;
+}
+
+private const fn import_candidate(
+    modules: [ParsedModule],
+    &session: Session,
+    candidate: usize,
+    callable: CallableID,
+    members: [CallableID],
+    &work: DefinitionWork,
+    verify: bool
+) -> Lookup<ImportedInterface> throw AnalysisError + Transfer {
+    try {
+        var input = InterfaceRestoration::start(
+            session.archived,
+            candidate,
+            callable,
+            catalog_view(session.products.0),
+            session.identities,
+            verify
+        )?;
+        var compared = false;
+        while {
+            try {
+                var checked = false;
+                match input.advance(
+                    &session.archived,
+                    candidate,
+                    modules,
+                    &session.products.0,
+                    &session.identities,
+                    &session.contracts.observations
+                )? {
+                    .Checks(checks) => {
+                        if !compared && !checks.pending.is_empty() {
+                            compared = true;
+                            work.revalidated_interfaces += 1;
+                        }
+                        work.checked_observations += checks.pending.length();
+                        work.shared_observations += checks.shared;
+                        if !current_inputs(modules, &session, checks, members)? => return .Missing;
+                        checked = true;
+                    },
+                    .Ready => {},
+                }
+                if checked {
+                    input.accept(session.contracts.observations);
+                    continue;
+                }
+                var result = input.contract(
+                    &session.archived,
+                    candidate,
+                    callable,
+                    modules,
+                    &session.products.0,
+                    &session.identities
+                )?;
+                result.inputs = input.take_inputs();
+                return .Found(&&result);
+            } catch {
+                ProductDependency(dependency) => {
+                    var active: Vector<usize> = [];
+                    if !prepare_product_root(
+                        modules,
+                        &session,
+                        candidate,
+                        dependency.root,
+                        &active
+                    )? =>
+                        return .Missing;
+                },
+                ConstructionRequest(request) => {
+                    satisfy_request(modules, &session, request)?;
+                },
+            }
+        }
+    } catch {
+        ProductError(_) => return .Missing,
+    }
+}
+
+private const fn restore_group(
+    modules: [ParsedModule],
+    &session: Session,
+    bound: [Lookup<CallableID>],
+    selected: [bool],
+    indices: [usize],
+    &work: DefinitionWork,
+    verify: bool
+) -> bool throw AnalysisError + Transfer {
+    let members = session.interfaces.group_members(
+        catalog_view(session.products.0),
+        bound,
+        selected,
+        indices
+    );
+    if members.is_empty() => return false;
+    for index in indices {
+        for edge in 0..session.archived.headers[index].producers.length() {
+            let producer = session.archived.headers[index].producers[edge];
+            match bound[producer] {
+                .Missing => return false,
+                .Found(callable) => {
+                    if !group_member(members, callable) =>
+                        ensure_contract(modules, &session, callable, .Admission)?;
+                },
+            }
+        }
+    }
+    var imported: Vector<ImportedInterface> = [];
+    for offset in 0..indices.length() {
+        let index = indices[offset];
+        if verify {
+            work.checked_interfaces += 1;
+        }
+        match import_candidate(modules, &session, index, members[offset], members, &work, verify)? {
+            .Missing => return false,
+            .Found(definition) => imported.push(definition),
+        }
+    }
+    // Resolving an input can close members of this group from source. Their
+    // consumers already hold evidence for those published contracts.
+    for callable in members {
+        if callable_state(session.products.0.callables, callable) == .Closed => return false;
+    }
+    if verify {
+        let evidence = EvidenceSnapshot::sharing(
+            modules,
+            catalog_view(session.products.0),
+            static_values(session.products.1),
+            &session.structural_evidence
+        );
+        if !imported_inputs_current(evidence, session.contracts.observations, imported, members) =>
+            return false;
+    }
+    session.interfaces.publish_group(
+        modules,
+        &session.products.0,
+        &session.contracts,
+        session.archived.headers,
+        indices,
+        &&imported,
+        &work,
+        verify
+    );
+    return true;
+}
+
+private const fn admit_archive_group(
+    modules: [ParsedModule],
+    &session: Session,
+    bound: [Lookup<CallableID>],
+    plan: InterfacePlan,
+    group: usize,
+    &work: DefinitionWork,
+    &published: Vector<bool>,
+    reuse: InterfaceReuse
+) throw AnalysisError + Transfer {
+    let indices: [usize] = plan.groups.members[group];
+    let verify = !defer_inputs(
+        indices,
+        session.archived.headers,
+        published,
+        reuse,
+        plan.module_slots
+    );
+    let before = work.revalidated_interfaces;
+    let accepted = restore_group(modules, &session, bound, plan.selected, indices, &work, verify)?;
+    if work.revalidated_interfaces != before {
+        work.revalidated_groups += 1;
+    } else if accepted {
+        work.settled_groups += 1;
+    }
+    for index in indices {
+        if accepted {
+            published[index] = true;
+        } else if plan.selected[index] {
+            match bound[index] {
+                .Found(callable) => session.interfaces.reject(callable),
+                .Missing => {},
+            }
+        }
+    }
+}
+
+private const fn bind_candidate(
+    modules: [ParsedModule],
+    &session: Session,
+    candidate: usize,
+) -> Lookup<CallableID> throw AnalysisError + Transfer {
+    try {
+        while {
+            try {
+                return .Found(
+                    bind_archived_callable(
+                        &session.archived,
+                        candidate,
+                        modules,
+                        &session.products.0,
+                        &session.identities
+                    )?
+                );
+            } catch {
+                ProductDependency(dependency) => {
+                    var active: Vector<usize> = [];
+                    if !prepare_product_root(
+                        modules,
+                        &session,
+                        candidate,
+                        dependency.root,
+                        &active
+                    )? =>
+                        return .Missing;
+                },
+                ConstructionRequest(request) => satisfy_request(modules, &session, request)?,
+            }
+        }
+    } catch {
+        ProductError(_) => return .Missing,
+    }
+}
+
+private const fn restore_definitions(
+    modules: [ParsedModule],
+    &session: Session,
+    archive: DefinitionArchive,
+    reuse: InterfaceReuse
+) -> DefinitionWork throw AnalysisError + Transfer {
+    if archive.bytes.is_empty() => return {};
+    try {
+        // Nested construction can demand an already published interface before
+        // the remaining groups are admitted. Both paths bind into this graph.
+        session.archived = collect_candidates(archive, reuse.enabled)?;
+        session.contracts.observations.reserve_archive(session.archived.observations.length());
+        let work = restore_interfaces(modules, &session, reuse)?;
+        if !reuse.enabled => session.archived = empty_candidates();
+        return work;
+    } catch {
+        ProductError(_) => return {},
+    }
+}
+
+private const fn bind_deferred_proof(
+    modules: [ParsedModule],
+    &session: Session,
+    callable: CallableID
+) -> void throw AnalysisError + Transfer {
+    var index = 0usize;
+    match session.contracts.products[callable.index].interface_proof {
+        .Deferred(slot) => { index = slot; },
+        _ => return,
+    }
+    let loaded: Lookup<(ProofScope, InterfaceRestoration)> = try {
+        .Found(
+            InterfaceRestoration::deferred(
+                &session.identities,
+                modules,
+                &session.archived,
+                &session.products.0,
+                &session.contracts.observations,
+                index,
+                callable
+            )?
+        )
+    } catch {
+        ProductError(_) | ProductDependency(_) | ConstructionRequest(_) => .Missing,
+    };
+    match loaded {
+        .Found((scope, input)) => {
+            var pending = input;
+            session.checked_late += 1;
+            var current = false;
+            var compared = false;
+            while {
+                match pending.pending() {
+                    .Ready => {
+                        current = true;
+                        break;
+                    },
+                    .Checks(checks) => {
+                        if !compared && !checks.pending.is_empty() {
+                            compared = true;
+                            session.revalidated_late += 1;
+                        }
+                        if !current_inputs(modules, &session, checks, [])? => break;
+                    },
+                }
+                pending.accept(session.contracts.observations);
+            }
+            if current {
+                let proof = pending.take_inputs();
+                session.contracts.products[callable.index].interface_proof = .Imported({
+                    inputs: &&proof,
+                    scope: scope,
+                    candidate: index,
+                });
+                session.shared_late += 1;
+                return;
+            }
+        },
+        .Missing => {},
+    }
+    let declaration = session.products.0.callables[callable.index].definition;
+    let origin = definition_source(session.products.0.output.declarations, declaration);
+    throw AnalysisError {
+        module: origin.source,
+        error: {
+            span: origin.span,
+            message: "retained interface evidence could not be restored",
+            ...
+        },
+    };
+}
+
+private const fn restore_interfaces(
+    modules: [ParsedModule],
+    &session: Session,
+    reuse: InterfaceReuse
+) -> DefinitionWork throw AnalysisError + Transfer {
+    var work = DefinitionWork {};
+    session.identities.extend(session.products.0.output.declarations);
+    let plan = plan_reuse(
+        modules,
+        session.products.0,
+        session.archived,
+        session.identities,
+        reuse,
+        &work
+    );
+    var bound: Vector<Lookup<CallableID>> = [];
+    for index in 0..plan.candidates.length() {
+        bound.push(
+            match plan.candidates[index] {
+                .Missing => .Missing,
+                .Source(callable) => .Found(callable),
+                .Application => bind_candidate(modules, &session, index)?,
+            }
+        );
+    }
+    disambiguate_candidates(&bound, session.products.0.callables.length());
+    session.interfaces.select(session.products.0.callables.length(), bound, plan.selected);
+    var published: Vector<bool> = [];
+    for _ in session.archived.headers {
+        published.push(false);
+    }
+    var deferred: Vector<usize> = [];
+    var group = plan.groups.members.length();
+    while group > 0 {
+        group -= 1;
+        var ready = true;
+        for index in plan.groups.members[group] {
+            if !plan.selected[index] => continue;
+            for producer in session.archived.headers[index].producers {
+                if plan.groups.positions[producer] != group && !published[producer] =>
+                    ready = false;
+            }
+        }
+        if !ready {
+            deferred.push(group);
+            continue;
+        }
+        admit_archive_group(modules, &session, bound, plan, group, &work, &published, reuse)?;
+    }
+    // A changed producer has no admissible old graph. Restore independent
+    // interfaces before constructing its current contract for an old consumer;
+    // otherwise that construction needlessly rechecks their source proofs.
+    // Deferred groups keep dependency order and the same atomic admission.
+    for group in deferred {
+        admit_archive_group(modules, &session, bound, plan, group, &work, &published, reuse)?;
+    }
+    session.retained_modules = qualified_modules(&&plan, session.archived, published);
+    if reuse.enabled {
+        session.preparation_bodies = .Found(PreparationBodies::new());
+    }
+    return work;
+}
+
+// Speculative restoration cannot select the user-facing diagnostic. A fresh
+// assembly can repeat a failed attempt while its compile-time effects are empty.
+struct RetryWithoutArchive {}
+
+private const fn may_retry(
+    session: Session,
+    prior: DefinitionArchive,
+    reuse: InterfaceReuse
+) -> bool =>
+    reuse.enabled && !prior.bytes.is_empty() && reusable_execution(session.products.1.state);
+
+// A diagnostic reader has no consumer for executable operations. Retain
+// the normal realization path whenever admission left an open obligation.
+private const fn admitted_instance(
+    modules: [ParsedModule],
+    session: Session,
+    id: FunctionID
+) -> bool {
+    let callable = session.products.0.output.functions[id.index].callable;
+    let product = addressof(session.contracts.products[callable.index]);
+    // Substituted bodies and staged instances can acquire additional obligations.
+    if product->demands.preparation
+        || !declaration_product(catalog_view(session.products.0), callable) =>
+        return false;
+    // An imported interface has no record of which static arguments its
+    // caller bound. Materialize such calls to recover the actual worker.
+    match product->interface_proof {
+        .Imported(_) => {
+            for callee in product->summary.callees {
+                match session.products.0.callables[callee.index].product {
+                    .Ready(head) if !has_static_parameters(head.parameters) => {},
+                    _ => return false,
+                }
+            }
+            return true;
+        },
+        _ => {},
+    }
+    return match product->delivery {
+        .Found(proof) if stable_flow(product->inputs) => match product->implementation {
+            .Source(body) => admission_suffices(
+                job_input(modules, session, .Function(id), .Value),
+                body,
+                proof
+            ),
+            _ => false,
+        },
+        _ => false,
+    };
+}
+
+enum BodyDemand {
+    All,
+    Diagnostics,
+    Modules([usize], [usize]),
+}
+
+class AnalysisAssembly {
+    session: Session,
+    source_head: ptr<ParsedModule>,
+    layouts: Vector<LayoutDemand>,
+    entry: EntryDeclaration,
+    publish_definitions: bool,
+    partitioned: bool,
+    progress: DefinitionWork,
+    instances: InstanceClosure,
+
+    const fn begin(
+        modules: [ParsedModule],
+        &&catalog: Catalog,
+        &&contracts: SourceContracts,
+        entry: EntryDeclaration,
+        input: ExecutionInput,
+        purpose: AnalysisPurpose,
+        prior: DefinitionArchive,
+        publish_definitions: bool,
+        reuse: InterfaceReuse,
+        &&archive: ArchiveSource,
+        focus: Lookup<usize>,
+        review: ptr<&ConstantReview>,
+    ) -> AnalysisAssembly throw AnalysisError + AnalysisFailure + RetryWithoutArchive {
+        let module_count = catalog.roots.view().module_count;
+        var test_modules: Vector<usize> = [];
+        if purpose == .Tests {
+            for index in 0..modules.length() {
+                if modules[index].test_owned => test_modules.push(index);
+            }
+        }
+        var session = Session {
+            proven: HashSet<usize>::new(),
+            delivery: Delivery::new(),
+            products: (&&catalog, machine(input, .Static)),
+            structural_evidence: StructuralEvidence::new(),
+            interfaces: ArchiveInterfaces::new(),
+            archived: empty_candidates(),
+            identities: Identities::new([]),
+            initializers: Initializers::new(),
+            jobs: PreparationJobs::new(),
+            failure_parents: HashMap<usize, usize>::new(),
+            captures: CapturedBindings::new(),
+            limits: input.static_limits,
+            test_modules: &&test_modules,
+            runtime_tests: purpose == .Tests,
+            contracts: &&contracts,
+            admission: false,
+            ...
+        };
+        // The recipe graph only grows during this pass. No mutable table
+        // escapes into the published assembly or its parallel consumers.
+        var queries = TypeQueries {};
+        session.products.0.queries = addressof(&queries);
+        session.products.0.local_evidence = !publish_definitions && archive.directory.is_empty();
+        // Pure analysis has no native executor, including in static tests.
+        session.contracts.native_workers = match input.native {
+            .Linked(_) => true,
+            .Empty => false,
+        };
+        if publish_definitions => session.contracts.constructed = .Found(HashSet<usize>::new());
+        if publish_definitions && reuse.enabled {
+            session.products.1.scalar_calls = ScalarCalls::start(archived_calls(prior.bytes));
+        }
+        let editor = match (input.native, focus) {
+            (.Empty, .Found(_)) => review != nullptr,
+            _ => false,
+        };
+        session.products.1.shared_budget = editor;
+        var stage = ReviewStage::Closed;
+        var cursor = 0usize;
+        var phase = "Declarations";
+        var detail: str = "";
+        begin_phase(phase);
+        var stopped: Transfer = {};
+        try {
+            for index in 0..session.products.0.function_sources.length() {
+                try {
+                    ensure_signature(
+                        modules,
+                        &session,
+                        session.products.0.function_sources[index].callable
+                    )?;
+                } catch {
+                    AnalysisError(_) => {
+                        if !session.rejected_signatures.is_empty() {
+                            stage = .Signatures;
+                            cursor = index + 1;
+                        }
+                        rethrow;
+                    },
+                }
+            }
+            complete_surfaces(modules, &session, &stage)?;
+            end_phase(phase);
+            phase = "Static values and contracts";
+            begin_phase(phase);
+            detail = "Module constants";
+            begin_phase(detail);
+            stage = .Values;
+            complete_module_values(modules, &session, module_count)?;
+            stage = .Completed;
+            session.admission = true;
+            for id in session.drafts {
+                session.products.0.output.functions[id.index].application = .Unformed;
+                session.products.0.output.functions[id.index].body = .Reserved;
+            }
+            end_phase(detail);
+            discharge(modules, &session)?;
+            var work = if publish_definitions
+                && !prior.bytes.is_empty()
+                && reusable_execution(session.products.1.state)
+            {
+                detail = "Restore checked interfaces";
+                begin_phase(detail);
+                let restored = restore_definitions(modules, &session, prior, reuse)?;
+                end_phase(detail);
+                &&restored
+            } else { DefinitionWork {} };
+            detail = "Function contracts";
+            begin_phase(detail);
+            match focus {
+                .Found(source) => {
+                    stage = .Document;
+                    prepare_document(modules, &session, source, &cursor, stage)?;
+                    stage = .Completed;
+                    // Diagnose the open file before touching any binary pack.
+                    if !archive.directory.is_empty()
+                        && reusable_execution(session.products.1.state)
+                    {
+                        let saved = read_archive(&&archive, 64 * 1024 * 1024);
+                        restore_definitions(modules, &session, saved, {})?;
+                    }
+                },
+                .Missing => {},
+            }
+            for index in 0..session.products.0.function_sources.length() {
+                ensure_contract(
+                    modules,
+                    &session,
+                    session.products.0.function_sources[index].callable,
+                    .Admission
+                )?;
+            }
+            end_phase(detail);
+            discharge(modules, &session)?;
+            detail = "Static body completion";
+            begin_phase(detail);
+            // Static execution already requested these bodies. Finalize their
+            // prepared work even when their native modules are retained.
+            for index in 0..session.drafts.length() {
+                let id = session.drafts[index];
+                complete_function(modules, &session, id)?;
+            }
+            session.drafts.clear();
+            end_phase(detail);
+            detail = "Default instances";
+            begin_phase(detail);
+            reserve_default_instances(modules, &session)?;
+            end_phase(detail);
+            for source in 0..modules.length() {
+                let selected = session.runtime_tests && modules[source].test_owned;
+                let owns_blocks = purpose == .Production && modules[source].explicit_root;
+                if !selected && !owns_blocks => continue;
+                for declaration in 0..modules[source].syntax.tests.length() {
+                    if !selected
+                        && !modules[source].syntax.tests[declaration].contains_const_block =>
+                        continue;
+                    let id = complete_test(modules, &session, source, declaration)?;
+                    if session.products.0.output.tests[id.index].stage == .Static =>
+                        evaluate_test(modules, &session, id);
+                }
+            }
+            end_phase(phase);
+            if !session.issues.is_empty() => throw failure(session);
+            phase = "Body materialization";
+            begin_phase(phase);
+            var instances = InstanceClosure::new();
+            instances.complete(modules, &session)?;
+            discharge(modules, &session)?;
+            publish_cpp_exports(modules, &session)?;
+            publish_sources(&session.products.0.output, modules);
+            publish_cpp_interfaces(&session.products.0.output)?;
+            session.products.0.output.entry = program_entry(
+                catalog_view(session.products.0),
+                entry
+            );
+            freeze_constants(modules, &session)?;
+            classify(&session.products.0.output, modules, session.runtime_tests);
+            session.delivery.publish(
+                session.products.0.output,
+                session.contracts,
+                session.products.1.state.branches,
+                &session.products.1.state.result.output
+            );
+            session.products.0.queries = nullptr;
+            end_phase(phase);
+            return {
+                session: &&session,
+                source_head: if modules.is_empty() { nullptr } else { addressof(modules[0]) },
+                layouts: [],
+                entry: entry,
+                publish_definitions: publish_definitions,
+                partitioned: reuse.enabled,
+                progress: &&work,
+                instances: &&instances,
+            };
+        } catch {
+            AnalysisError(error) => { stopped = .Error(error); },
+            Transfer(exit) => { stopped = exit; },
+        }
+        end_phase(detail);
+        end_phase(phase);
+        match stopped {
+            .Error(_) if may_retry(session, prior, reuse) => throw RetryWithoutArchive {},
+            _ => {},
+        }
+        match focus {
+            .Found(source) if stage != .Closed
+                && review != nullptr
+                && editor
+                && modules[source].source.bytes.length() <= review_byte_limit
+                && idle(session.products.1) =>
+                observe_independent(modules, &session, source, &*review, stopped, stage, cursor),
+            _ => {
+                append_report_issues(&session.issues, session.products.1.state.reports);
+                session.products.1.state.reports.clear();
+                append_execution_issue(&session.issues, stopped);
+            },
+        }
+        throw failure(session);
+    }
+
+    const fn reusable_modules(self) -> Vector<bool> =>
+        self.session.interfaces.reusable_modules(
+            catalog_view(self.session.products.0),
+            self.layouts,
+            self.session.products.0.output.sources.length()
+        );
+
+    const fn observed_extents(
+        self,
+        syntax: SyntaxFile,
+        source: usize,
+        work: usize
+    ) -> Vector<ObservedExtent> =>
+        checked_extents(
+            syntax,
+            source,
+            self.binding_catalog(),
+            static_values(self.session.products.1),
+            self.session.initializers,
+            work
+        );
+
+    const fn observed_fields(self, modules: [ParsedModule], work: usize, &review: FieldReview) {
+        if !capture_field_reads(
+            self.view(),
+            modules,
+            self.session.initializers,
+            self.session.jobs.values(),
+            work,
+            &review
+        ) =>
+            review.limited = true;
+    }
+
+    const fn source_products(self) -> [SourceProduct] => self.session.contracts.products;
+
+    const fn binding_catalog(self) -> CatalogView => catalog_view(self.session.products.0);
+
+    const fn view(self) -> CheckedProgramView {
+        var view = program_view(self.session.products.0.output);
+        if !self.session.runtime_tests => view.tests = [];
+        return view;
+    }
+
+    const fn restore_layouts(
+        &self,
+        modules: [ParsedModule],
+        archive: DefinitionArchive,
+        keys: [String]
+    ) -> void throw AnalysisFailure {
+        assert(keys.length() == self.session.products.0.output.functions.length());
+        if archive.bytes.is_empty() => return;
+        self.session.identities.extend(self.session.products.0.output.declarations);
+        var restoration = LayoutRestoration::new(keys, self.layouts);
+        // A rejected import can still have completed a construction request.
+        var requested = false;
+        try {
+            while {
+                try {
+                    restoration.advance(
+                        modules,
+                        &self.session.products.0,
+                        archive,
+                        &self.session.identities,
+                        self.session.interfaces,
+                        self.partitioned,
+                        &self.layouts,
+                        &self.progress
+                    )?;
+                    break;
+                } catch {
+                    ConstructionRequest(request) => {
+                        satisfy_request(modules, &self.session, request)?;
+                        requested = true;
+                    },
+                }
+            }
+            if requested || restoration.has_imports() {
+                self.instances.complete(modules, &self.session)?;
+                classify(&self.session.products.0.output, modules, self.session.runtime_tests);
+                freeze_constants(modules, &self.session)?;
+            }
+        } catch {
+            AnalysisError(error) => {
+                self.session.issues.push(.Source(error));
+                throw failure(self.session);
+            },
+            Transfer(exit) => {
+                append_execution_issue(&self.session.issues, exit);
+                throw failure(self.session);
+            },
+        }
+    }
+
+    // A realized body supplies its new roots, including an empty set.
+    const fn append_retained_layouts(&self, &roots: Vector<LayoutDemand>) {
+        while !self.layouts.is_empty() {
+            let root = self.layouts.pop();
+            match self.session.products.0.output.functions[root.function.index].body {
+                .Reserved => roots.push(&&root),
+                _ => {},
+            }
+        }
+    }
+
+    const fn admit_workers(
+        &self,
+        modules: [ParsedModule],
+        retained: [WorkerSite]
+    ) -> Vector<WorkerSite> throw AnalysisFailure {
+        try {
+            while {
+                var current = worker_sites(self.view(), self.binding_catalog().scopes)?;
+                let discovered = current.length();
+                current.append(retained);
+                let missing = worker_requests(
+                    self.session.initializers,
+                    self.session.products.0.roots,
+                    self.view(),
+                    static_values(self.session.products.1),
+                    current
+                )?;
+                if missing.is_empty() =>
+                    return Vector<WorkerSite>::from_slice(current.slice(0, discovered));
+                for id in missing {
+                    complete_function(modules, &self.session, id)?;
+                }
+                self.instances.complete(modules, &self.session)?;
+                classify(&self.session.products.0.output, modules, self.session.runtime_tests);
+                freeze_constants(modules, &self.session)?;
+            }
+        } catch {
+            AnalysisError(error) => self.session.issues.push(.Source(error)),
+            Transfer(exit) => append_execution_issue(&self.session.issues, exit),
+        }
+        throw failure(self.session);
+    }
+
+    const fn materialize(
+        &self,
+        modules: [ParsedModule],
+        demand: BodyDemand
+    ) -> void throw AnalysisFailure {
+        begin_phase("Body materialization");
+        var queries = TypeQueries {};
+        self.session.products.0.queries = addressof(&queries);
+        let failed = try {
+            // Only incremental products restrict the source set. The instance
+            // arena can grow while completing a body, so retain its order.
+            var selected: Vector<bool> = [];
+            var placements: [usize] = [];
+            var diagnostics = false;
+            match demand {
+                .All => {},
+                .Diagnostics => { diagnostics = true; },
+                .Modules(sources, destinations) => {
+                    placements = destinations;
+                    selected.reserve(modules.length());
+                    for _ in modules {
+                        selected.push(false);
+                    }
+                    for source in sources {
+                        selected[source] = true;
+                    }
+                },
+            }
+            var index = 0usize;
+            while {
+                if index == self.session.products.0.output.functions.length() {
+                    self.instances.complete(modules, &self.session)?;
+                    classify(&self.session.products.0.output, modules, self.session.runtime_tests);
+                    if index == self.session.products.0.output.functions.length() => break;
+                }
+                let id = FunctionID { index: index };
+                index += 1;
+                match self.session.products.0.output.functions[id.index].body {
+                    .Reserved => {},
+                    _ => continue,
+                }
+                let callable = self.session.products.0.output.functions[id.index].callable;
+                let definition = self.session.products.0.callables[callable.index].definition;
+                match self.session.products.0.output.declarations[definition.index].origin {
+                    .Source(owner) if selected.is_empty()
+                        || selected[owner.source]
+                        || (id.index < placements.length()
+                            && placements[id.index] < selected.length()
+                            && selected[placements[id.index]]) => {
+                        if diagnostics && admitted_instance(modules, self.session, id) => continue;
+                        complete_function(modules, &self.session, id)?;
+                    },
+                    _ => {},
+                }
+            }
+            freeze_constants(modules, &self.session)?;
+            false
+        } catch {
+            AnalysisError(error) => {
+                self.session.issues.push(.Source(error));
+                true
+            },
+            Transfer(exit) => {
+                append_execution_issue(&self.session.issues, exit);
+                true
+            },
+        };
+        self.session.products.0.queries = nullptr;
+        end_phase("Body materialization");
+        if failed => throw failure(self.session);
+    }
+
+    const fn finish(&&self, modules: [ParsedModule]) -> ProductAnalysis throw AnalysisFailure =>
+        self.finish_names(ModuleNames::unverified(modules), [])?;
+
+    // An execution that already has a source-matched archive consumes the
+    // checked program without capturing another copy of its interface graph.
+    const fn finish_for_execution(
+        &&self,
+        modules: [ParsedModule]
+    ) -> ProductAnalysis throw AnalysisFailure {
+        var product = self.finish_checked(ModuleNames::unverified(modules), [], false, true)?;
+        present_warnings(&product.analysis, modules);
+        return product;
+    }
+
+    const fn finish_names(
+        &&self,
+        names: ModuleNames,
+        layouts: [LayoutDemand]
+    ) -> ProductAnalysis throw AnalysisFailure {
+        var product = self.finish_observing(names, layouts)?;
+        present_warnings(&product.analysis, names.modules());
+        return product;
+    }
+
+    const fn finish_observing(
+        &&self,
+        names: ModuleNames,
+        layouts: [LayoutDemand]
+    ) -> ProductAnalysis throw AnalysisFailure {
+        let publish_definitions = self.publish_definitions;
+        let whole_program = !self.partitioned;
+        return self.finish_checked(names, layouts, publish_definitions, whole_program)?;
+    }
+
+    private const fn finish_checked(
+        &&self,
+        names: ModuleNames,
+        layouts: [LayoutDemand],
+        publish_definitions: bool,
+        whole_program: bool
+    ) -> ProductAnalysis throw AnalysisFailure {
+        let modules = names.modules();
+        self.instances.require_complete(self.session.products.0.output.functions);
+        let entry = self.entry;
+        let partitioned = self.partitioned;
+        var work = self.progress;
+        var assembly = &&self;
+        var phase = "Validation";
+
+        begin_phase(phase);
+        try {
+            seal(&assembly.session);
+            validate_constants(
+                assembly.session.products.0.output.declarations,
+                assembly.session.products.0.output.callables,
+                assembly.session.products.0.output.functions
+            )?;
+            if !assembly.session.issues.is_empty() => throw failure(assembly.session);
+            let location = match entry {
+                .Absent => (0usize, Span {}),
+                .Present(definition) | .Implicit(definition) => {
+                    let source = definition_source(
+                        assembly.session.products.0.output.declarations,
+                        definition
+                    );
+                    (source.source, source.span)
+                },
+            };
+            check_construction(location.0, location.1, assembly.session.products.1.state)?;
+            if whole_program {
+                assembly.admit_workers(modules, [])?;
+            }
+            end_phase(phase);
+            phase = "Publication";
+            begin_phase(phase);
+
+            if publish_definitions {
+                match assembly.session.contracts.constructed {
+                    .Found(checked) => { work.checked = checked.length(); },
+                    .Missing => {},
+                }
+                for source in assembly.session.products.0.function_sources {
+                    let index = source.callable.index;
+                    match assembly.session.contracts.products[index].implementation {
+                        .Reserved => {},
+                        _ => { work.implementations += 1; },
+                    }
+                }
+            }
+            var definitions = if publish_definitions
+                && reusable_execution(assembly.session.products.1.state)
+            {
+                try {
+                    if partitioned {
+                        mark_republished_modules(
+                            catalog_view(assembly.session.products.0),
+                            assembly.session.contracts,
+                            modules.length(),
+                            &assembly.session.retained_modules
+                        );
+                        for index in 0..assembly.session.contracts.products.length() {
+                            match assembly.session.contracts.products[index].interface_proof {
+                                .Deferred(_) => {},
+                                _ => continue,
+                            }
+                            let declaration = assembly.session.products.0.callables[index].definition;
+                            let origin = definition_source(
+                                assembly.session.products.0.output.declarations,
+                                declaration
+                            );
+                            if !assembly.session.retained_modules[origin.source] =>
+                                bind_deferred_proof(modules, &assembly.session, { index: index })?;
+                        }
+                    }
+                    let catalog = addressof(assembly.session.products.0.modules);
+                    // The retained-mask positions belong to the rows bound at
+                    // assembly. Unrelated or unverified rows use their own set.
+                    let retained_index = if names.is_ordered()
+                        && !modules.is_empty()
+                        && modules.length() == catalog->length()
+                        && addressof(modules[0]) == assembly.source_head
+                    {
+                        catalog
+                    } else { nullptr };
+                    capture_definitions(
+                        names,
+                        retained_index,
+                        catalog_view(assembly.session.products.0),
+                        assembly.session.contracts,
+                        assembly.session.initializers.attachments(),
+                        static_values(assembly.session.products.1),
+                        assembly.session.preparation_bodies,
+                        layouts,
+                        partitioned,
+                        assembly.session.retained_modules,
+                        assembly.session.archived,
+                        &assembly.session.structural_evidence,
+                        &work
+                    )?
+                } catch {
+                    ProductError(error) => {
+                        work.rejected.push(f"archive: {error.message}");
+                        DefinitionArchive {}
+                    },
+                }
+            } else { DefinitionArchive {} };
+
+            if !definitions.bytes.is_empty() {
+                append_calls(&definitions, assembly.session.products.1.scalar_calls.publication());
+            }
+            work.rebound_inputs = assembly.session.contracts.expanded_proofs;
+            work.restored_instance_preparations = match assembly.session.preparation_bodies {
+                .Found(bodies) => bodies.restored_count(),
+                .Missing => 0,
+            };
+            work.checked_interfaces += assembly.session.checked_late;
+            work.revalidated_interfaces += assembly.session.revalidated_late;
+            work.shared_proofs += assembly.session.shared_late;
+            if !assembly.session.runtime_tests => assembly.session.products.0.output.tests.clear();
+
+            let (catalog, execution) = (&&assembly).session.products;
+            let state = (&&execution).state;
+            let product = ProductAnalysis {
+                analysis: completed_analysis(&&catalog, &&state, modules),
+                definitions: &&definitions,
+                work: &&work,
+            };
+            end_phase(phase);
+            return product;
+        } catch {
+            AnalysisError(error) => {
+                end_phase(phase);
+                append_report_issues(
+                    &assembly.session.issues,
+                    assembly.session.products.1.state.reports
+                );
+                assembly.session.products.1.state.reports.clear();
+                assembly.session.issues.push(.Source(error));
+                throw failure(assembly.session);
+            },
+            Transfer(exit) => {
+                end_phase(phase);
+                append_report_issues(
+                    &assembly.session.issues,
+                    assembly.session.products.1.state.reports
+                );
+                assembly.session.products.1.state.reports.clear();
+                append_execution_issue(&assembly.session.issues, exit);
+                throw failure(assembly.session);
+            },
+        }
+    }
+}

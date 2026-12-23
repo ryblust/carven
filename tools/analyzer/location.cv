@@ -1,0 +1,254 @@
+import project.model using Compilation;
+import source.text using { SourceInfo, Span, position, position_in, source_info }
+import std::json using { JSONValue, JSONValueError }
+import std::utf using { UTF8Error, validate_utf8 }
+
+struct LocationLimit {}
+
+private struct CachedSource {
+    source: usize,
+    valid: bool,
+    info: SourceInfo,
+}
+
+private const fn charge(&remaining: usize, units: usize) throw LocationLimit {
+    if units > remaining => throw LocationLimit {};
+    remaining -= units;
+}
+
+private const fn scalar_bytes(value: u32) -> usize {
+    if value < 0x80 => return 1;
+    if value < 0x800 => return 2;
+    if value < 0x10000 => return 3;
+    return 4;
+}
+
+private const fn point(
+    bytes: [u8],
+    info: SourceInfo,
+    offset: usize
+) -> JSONValue throw JSONValueError {
+    if offset > bytes.length() => return JSONValue::null();
+    var line = position_in(info, offset).line - 1;
+    var units = 0usize;
+    // SourceInfo's byte lines end after the entire CRLF. LSP observes the next
+    // line after CR as well, including an issue ending in the middle of CRLF.
+    if offset != 0 && offset < bytes.length() && bytes[offset - 1] == 13 && bytes[offset] == 10 {
+        line = position_in(info, offset + 1).line - 1;
+    } else {
+        var byte = info.line_starts[line];
+        let tail = str::from_utf8_unchecked(bytes.slice(byte, bytes.length()));
+        for scalar in tail.chars {
+            if byte == offset => break;
+            let value = scalar as u32;
+            byte += scalar_bytes(value);
+            if byte > offset => return JSONValue::null();
+            units += if value > 0xffff { 2 } else { 1 };
+        }
+        if byte != offset => return JSONValue::null();
+    }
+    var result = JSONValue::object();
+    result.set("line", JSONValue::unsigned_integer(line as u64))?;
+    result.set("character", JSONValue::unsigned_integer(units as u64))?;
+    return result;
+}
+
+const fn indexed_range(
+    bytes: [u8],
+    info: SourceInfo,
+    span: Span
+) -> JSONValue throw JSONValueError {
+    if span.start > span.end || span.end as usize > bytes.length() => return JSONValue::null();
+    let first = point(bytes, info, span.start as usize)?;
+    let last = point(bytes, info, span.end as usize)?;
+    if first.kind() == .Null || last.kind() == .Null => return JSONValue::null();
+    var result = JSONValue::object();
+    result.set("start", &&first)?;
+    result.set("end", &&last)?;
+    return result;
+}
+
+// One encoding request owns this cache and its unchanged prepared project.
+// Source indices are private to that owner; no source bytes or compiler state
+// are borrowed into a retained editor product.
+class Locations {
+    sources: Vector<CachedSource>,
+    remaining: usize,
+
+    // Admission units count a cached row, owned source-name bytes and line-start
+    // entries. They are not a measurement of allocator capacity or process RSS.
+    const fn new(index_units: usize) -> Locations => {
+        sources: [],
+        remaining: index_units
+    };
+
+    private const fn ensure(&self, project: Compilation, path: str) -> usize throw LocationLimit {
+        for index in 0..self.sources.length() {
+            if project.modules[self.sources[index].source].source.path == path => return index;
+        }
+        for source in 0..project.modules.length() {
+            if project.modules[source].source.path != path => continue;
+            var remaining = self.remaining;
+            charge(&remaining, 1)?;
+            var valid = true;
+            try {
+                validate_utf8(project.modules[source].source.bytes)?;
+            } catch {
+                UTF8Error(_) => { valid = false; },
+            }
+            var info = SourceInfo {};
+            if valid {
+                charge(&remaining, project.modules[source].source.path.byte_length())?;
+                charge(&remaining, project.modules[source].name.byte_length())?;
+                // The existing source-position rule counts lines without first
+                // allocating an index; SourceInfo builds that same index once.
+                let lines = position(
+                    project.modules[source].source.bytes,
+                    project.modules[source].source.bytes.length()
+                ).line;
+                charge(&remaining, lines)?;
+                info = source_info(
+                    project.modules[source].source.path,
+                    project.modules[source].source.bytes,
+                    project.modules[source].name
+                );
+            }
+            self.remaining = remaining;
+            let index = self.sources.length();
+            self.sources.push({
+                source: source,
+                valid: valid,
+                info: &&info
+            });
+            return index;
+        }
+        return self.sources.length();
+    }
+
+    const fn range(
+        &self,
+        project: Compilation,
+        path: str,
+        span: Span
+    ) -> JSONValue throw JSONValueError + LocationLimit {
+        let selected = self.ensure(project, path)?;
+        if selected == self.sources.length() || !self.sources[selected].valid =>
+            return JSONValue::null();
+        return indexed_range(
+            project.modules[self.sources[selected].source].source.bytes,
+            self.sources[selected].info,
+            span
+        )?;
+    }
+}
+
+test "Analyzer: definition locations preserve UTF16 columns and source line endings" {
+    let text = "😀 a\r\né value";
+    let project = Compilation {
+        modules: [
+            {
+                name: "main",
+                source: {
+                    path: "/main.cv",
+                    bytes: Vector<u8>::from_slice(text.bytes)
+                },
+                ...
+            }
+        ],
+        ...
+    };
+    var locations = Locations::new(1000);
+    try {
+        let value = locations.range(
+            project,
+            "/main.cv",
+            {
+                start: 11,
+                end: 16
+            }
+        )?;
+        check(value.get("start")?.get_u64("line")? == 1);
+        check(value.get("start")?.get_u64("character")? == 2);
+        check(value.get("end")?.get_u64("character")? == 7);
+        let emoji = locations.range(
+            project,
+            "/main.cv",
+            {
+                start: 0,
+                end: 4
+            }
+        )?;
+        check(emoji.get("end")?.get_u64("character")? == 2);
+        let newline = locations.range(
+            project,
+            "/main.cv",
+            {
+                start: 6,
+                end: 7
+            }
+        )?;
+        check(newline.get("start")?.get_u64("line")? == 0);
+        check(newline.get("end")?.get_u64("line")? == 1);
+        check(newline.get("end")?.get_u64("character")? == 0);
+        check(
+            locations.range(
+                project,
+                "/main.cv",
+                {
+                    start: 1,
+                    end: 4
+                }
+            )?.kind() == .Null
+        );
+    } catch {
+        JSONValueError(_) => fail("a valid source location must have an LSP range"),
+        LocationLimit(_) => fail("the source position index must fit its admitted budget"),
+    }
+}
+
+test "Analyzer: unavailable source positions and resource limits remain distinct" {
+    let project = Compilation {
+        modules: [
+            {
+                name: "main",
+                source: {
+                    path: "/main.cv",
+                    bytes: [0xff]
+                },
+                ...
+            }
+        ],
+        ...
+    };
+    var locations = Locations::new(1);
+    try {
+        check(
+            locations.range(
+                project,
+                "/main.cv",
+                {
+                    start: 0,
+                    end: 1
+                }
+            )?.kind() == .Null
+        );
+    } catch {
+        JSONValueError(_) => fail("invalid source bytes retain unavailable position information"),
+        LocationLimit(_) => fail("the invalid-source row fits the admitted index budget"),
+    }
+    var exhausted = Locations::new(0);
+    try {
+        exhausted.range(
+            project,
+            "/main.cv",
+            {
+                start: 0,
+                end: 1
+            }
+        )?;
+        fail("a location index must obey its resource budget");
+    } catch {
+        JSONValueError(_) => fail("resource limits are not JSON errors"),
+        LocationLimit(_) => {},
+    }
+}

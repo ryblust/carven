@@ -1,0 +1,349 @@
+import .analysis using { analyze_project, source_project }
+import .host using validate_host;
+import .report using { CompilationFailure, compilation_failure, require_entry }
+import backend.product.artifact using { Artifact, ArtifactText, EmissionKind, RuntimeContext }
+import backend.product.module using Emission;
+import backend.product.nominal using LayoutError;
+import backend.target.layout using layout_demands;
+import evaluation.native.model using limited_input;
+import output.capture using CapturedOutput;
+import output.diagnostic using plain_text;
+import project.model using { Compilation, ModuleError, ParsedModule }
+import project.prepare using prepare_sources;
+import project.publication using { ModuleNames, PublishedProject }
+import semantic.product.archive.model using { DefinitionArchive, DefinitionWork, LayoutDemand }
+import semantic.program.model using { AnalysisError, AnalysisFailure }
+import semantic.program.product using Analysis;
+import semantic.program.session using AnalysisAssembly;
+import source.text using SourceSnapshot;
+import std::collections using HashSet;
+import std::compiler using NominalLayout;
+import std::compiler.timing using { begin_phase, end_phase }
+import std::core using swap;
+import std::utf using starts_with;
+
+struct ModuleGeneration {
+    emission: Emission,
+    output: CapturedOutput,
+    runtime_test_count: usize,
+    cacheable: bool,
+    explicit_includes: bool,
+    definitions: DefinitionArchive,
+    work: DefinitionWork,
+}
+
+private const fn runtime_context(module: ParsedModule) -> RuntimeContext {
+    if !module.syntax.cpp_source_fragments.is_empty() => return .Shared;
+    // Bundled Standard providers supply their own native dependencies.
+    if starts_with(module.name, "crafts.carven.std.") => return .Generated;
+    for expression in module.syntax.expressions {
+        match expression.kind {
+            .Path(path) if path.global => return .Shared,
+            _ => {},
+        }
+    }
+    for type in module.syntax.types {
+        match type.kind {
+            .Named(path) if path.global => return .Shared,
+            _ => {},
+        }
+    }
+    // A closed selection binds its own names. The authored headers still
+    // participate in layout and include planning, in their original order.
+    for header in module.syntax.headers {
+        match header.selection {
+            .Explicit(_) => {},
+            .Open(_) | .None => return .Local,
+        }
+    }
+    for function in module.syntax.functions {
+        match function.body {
+            .Native(_) => return .Local,
+            _ => {},
+        }
+    }
+    return .Generated;
+}
+
+const fn module_contexts(project: Compilation) -> Vector<RuntimeContext> {
+    var paths = HashSet<String>::with_capacity(project.modules.length());
+    var contexts = Vector<RuntimeContext>::with_capacity(project.modules.length());
+    for module in project.modules {
+        let path = module.source.path;
+        contexts.push(if paths.insert(&&path) { runtime_context(module) } else { .Shared });
+    }
+    return contexts;
+}
+
+const fn compile_modules(
+    &&input: AnalysisAssembly,
+    published: PublishedProject,
+    declarations: [String],
+    kind: EmissionKind,
+    native_roots: bool,
+    needs_entry: bool,
+    local_craft: bool,
+    owners: [NominalLayout],
+    selected: [usize],
+    retained: [Artifact],
+    persistent: bool,
+    contexts: [RuntimeContext],
+    placements: [usize],
+    native_owner_paths: [String],
+    const hosted: fn(str) -> bool
+) -> ModuleGeneration throw CompilationFailure + LayoutError {
+    let project = published.view();
+    assert(project != nullptr);
+    var assembly = &&input;
+    var roots: Vector<LayoutDemand> = if persistent { layout_demands(assembly.view()) } else { [] };
+    if persistent => assembly.append_retained_layouts(&roots);
+    let completed = try {
+        assembly.finish_names(ModuleNames::published(published), roots)?
+    } catch {
+        AnalysisFailure(failure) => throw compilation_failure(
+            *project,
+            failure,
+            CapturedOutput::new()
+        ),
+        AnalysisError(error) => throw compilation_failure(
+            *project,
+            {
+                issues: [.Source(error)],
+                output: CapturedOutput::new(),
+            },
+            CapturedOutput::new()
+        ),
+    };
+    end_phase("Semantic analysis");
+    begin_phase("C++ generation");
+    let definitions = completed.definitions;
+    let work = completed.work;
+    let result = (&&completed).analysis;
+    try {
+        validate_host(result.program.view(), hosted)?;
+    } catch {
+        AnalysisError(error) => throw compilation_failure(
+            *project,
+            {
+                issues: [.Source(error)],
+                output: result.output
+            },
+            CapturedOutput::new()
+        ),
+    }
+    if needs_entry && result.program.view().cpp_source_fragments.is_empty() =>
+        require_entry(*project, result)?;
+    var runtime_test_count = 0usize;
+    for scenario in result.program.view().tests {
+        if scenario.stage == .Runtime => runtime_test_count += 1;
+    }
+    // Runtime tests run after linking. Here only the observable work of
+    // compile-time evaluation can require producing the same inputs again.
+    let cacheable = result.cacheable;
+    let output = result.output;
+    let program = (&&result).program;
+    // Contexts describe the complete source set even when only one body is emitted.
+    var explicit_includes = !native_roots && local_craft;
+    for context in contexts {
+        if context != .Generated => explicit_includes = false;
+    }
+    let emission = Emission::prepare(
+        &&program,
+        {
+            declarations: declarations,
+            bodies: roots,
+            placements: placements
+        },
+        kind,
+        native_roots,
+        local_craft,
+        contexts,
+        owners,
+        selected,
+        retained,
+        native_owner_paths
+    )?;
+    return {
+        emission: &&emission,
+        output: &&output,
+        runtime_test_count: runtime_test_count,
+        cacheable: cacheable,
+        explicit_includes: explicit_includes,
+        definitions: &&definitions,
+        work: &&work,
+    };
+}
+
+private const fn compile_project_files(
+    project: Compilation
+) -> Vector<ArtifactText> throw CompilationFailure {
+    let result = analyze_project(project, limited_input(1000000, .Empty), .Production)?;
+    return try {
+        preview_project_files(project, &&result, [])?
+    } catch {
+        LayoutError(error) => fail(error.message),
+    };
+}
+
+// In-memory clients select the source files to display after checking their project.
+const fn preview_project_files(
+    project: Compilation,
+    &&result: Analysis,
+    roots: [String]
+) -> Vector<ArtifactText> throw LayoutError {
+    let contexts = module_contexts(project);
+    var selected = Vector<usize>::with_capacity(contexts.length());
+    for index in 0..contexts.length() {
+        selected.push(index);
+    }
+    let emission = Emission::prepare(
+        (&&result).program,
+        {
+            declarations: [],
+            bodies: [],
+            placements: []
+        },
+        .Program,
+        false,
+        true,
+        contexts,
+        [],
+        selected,
+        [],
+        []
+    )?;
+    return emission.preview(roots);
+}
+
+private const sample_source = r"""
+    fn main() {
+        var result = twice(20);
+        if result == 40 {
+            result = result + 2;
+        } else {
+            result = 0;
+        }
+        println(f"{result:04}");
+    }
+
+    fn twice(value: i32) -> i32 =>
+        if value < 0 {
+            match value { _ => value * 2, }
+        } else {
+            match value {
+                _ => { if value == 0 { 0 } else { value * 2 } },
+            }
+        };
+    """;
+
+private const fn compile_sample() -> Vector<ArtifactText> {
+    try {
+        return compile_project_files(source_project(sample_source.bytes)?)?;
+    } catch {
+        CompilationFailure(failure) => {
+            assert(!failure.issues.is_empty(), "sample compilation failure requires a diagnostic");
+            match failure.issues[0] {
+                .Source(error) | .Interrupted(error, _) | .Unavailable(error, _) => assert(
+                    false,
+                    error.message
+                ),
+                .Diagnostic(message) => assert(false, plain_text(message)),
+                .Report(report) => match report.message {
+                    .Present(message) => assert(false, message),
+                    .Absent => assert(false, report.condition),
+                },
+            }
+        },
+    }
+}
+
+private const fn same_files(left: [ArtifactText], right: [ArtifactText]) -> bool {
+    if left.is_empty() || left.length() != right.length() => return false;
+    for index in 0..left.length() {
+        if left[index].path != right[index].path || left[index].text != right[index].text =>
+            return false;
+    }
+    return true;
+}
+
+test "Generation: constant and runtime compilation produce the same complete program" {
+    const sample_cpp = compile_sample();
+    check(same_files(compile_sample(), sample_cpp));
+}
+
+private const fn unexpected_source_failure(failure: CompilationFailure) -> Vector<ArtifactText> {
+    assert(!failure.issues.is_empty(), "source compilation failure requires a diagnostic");
+    match failure.issues[0] {
+        .Source(error) => {
+            assert(false, error.message);
+        },
+        .Interrupted(_, _) | .Unavailable(_, _) | .Diagnostic(_) => fail(
+            "a source-error test stopped before its diagnosis"
+        ),
+        .Report(_) => fail("a source-error test produced an execution report"),
+    }
+}
+
+private const fn compile_module_sample(sources: [SourceSnapshot]) -> Vector<ArtifactText> {
+    try {
+        return compile_project_files(prepare_sources(sources, "src/main.cv")?)?;
+    } catch {
+        ModuleError(error) => {
+            assert(false, error.message);
+        },
+
+        CompilationFailure(failure) => return unexpected_source_failure(failure),
+    }
+}
+
+private const fn compile_recursive_modules(reverse: bool) -> Vector<ArtifactText> {
+    var sources: Vector<SourceSnapshot> = [
+        SourceSnapshot {
+            path: "src/main.cv",
+            bytes: Vector<u8>::from_slice(
+                r"""
+            import frontend.even using { is_even as even, answer }
+            fn main() {
+                println(even(answer()));
+            }
+            """.bytes
+            )
+        },
+        SourceSnapshot {
+            path: "src/frontend/even.cv",
+            bytes: Vector<u8>::from_slice(
+                r"""
+            import .odd using is_odd as odd;
+            fn is_even(value: i32) -> bool {
+                if value == 0 { return true; }
+                return odd(value - 1);
+            }
+            fn answer() -> i32 => 42;
+            """.bytes
+            )
+        },
+        SourceSnapshot {
+            path: "frontend/odd.cv",
+            bytes: Vector<u8>::from_slice(
+                r"""
+            import .even using is_even as even;
+            fn is_odd(value: i32) -> bool {
+                if value == 0 { return false; }
+                return even(value - 1);
+            }
+            fn answer() -> i32 => 7;
+            """.bytes
+            )
+        },
+    ];
+    if reverse {
+        swap(&sources[0], &sources[2]);
+    }
+
+    return compile_module_sample(sources);
+}
+
+test "Generation: recursive module compilation is independent of input order" {
+    let expected = compile_recursive_modules(false);
+    check(same_files(compile_recursive_modules(true), expected));
+}

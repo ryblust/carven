@@ -1,0 +1,66 @@
+import examples.registry.catalog using { register, UnknownKey }
+import std::meta using { CaseInfo, construct }
+import "lifetime.hpp" using codegen_fixture as probe;
+
+private enum Message {
+    Pair(probe::Tracked, probe::Tracked, i32),
+    Work(probe::Tracked, i32)
+}
+
+private struct Invalid {}
+
+private const fn tag(entry: CaseInfo) -> u8 =>
+    match entry.name {
+        "Work" => 0x29,
+        "Pair" => 0x73,
+        _ => { assert(false, "missing message tag"); },
+    };
+
+private const messages = register<Message, u8>(tag);
+
+private fn validate(n: i32) -> i32 throw Invalid {
+    // Moved-from temporaries are still alive while the last payload is checked.
+    assert((probe::live_count() as i32) > 0);
+    if n < 0 => throw Invalid {};
+    return n;
+}
+
+private fn decode(key: u8, n: i32) -> Message throw UnknownKey + Invalid {
+    const for entry in messages {
+        if key != entry.key => continue;
+        const if entry.payload_count == 2 {
+            return construct<Message>(entry.index, (probe::make(1), validate(n)?));
+        } else {
+            return construct<Message>(entry.index, (probe::make(1), probe::make(2), validate(n)?));
+        }
+    }
+    throw UnknownKey {};
+}
+
+private fn main() {
+    for key in [0u8, 0x29u8, 0x73u8] {
+        for n in [-1, 1, -1, 7] {
+            probe::begin_trace();
+            try {
+                let value = decode(key, n)?;
+                assert(n >= 0);
+                assert((probe::live_count() as i32) == if key == 0x29 { 1 } else { 2 });
+            } catch {
+                UnknownKey(_) => assert(key == 0),
+                Invalid(_) => {
+                    assert(key != 0 && n < 0);
+                    assert((probe::live_count() as i32) == 0);
+                },
+            }
+            assert((probe::live_count() as i32) == 0);
+            // The trace records only positive owners. Physical field order is immaterial.
+            let trace = probe::end_trace() as i32;
+            match key {
+                0 => assert(trace == 0),
+                0x29 => assert(trace == 1),
+                _ => assert(trace == 12 || trace == 21),
+            }
+        }
+    }
+    println("registry cleanup verified");
+}

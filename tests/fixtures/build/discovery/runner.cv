@@ -1,0 +1,34 @@
+import std::fs using { FileError, read_text, status }
+import std::process using { ProcessError, executable, run }
+import std::testing using { CaseReportError, run_cases }
+import <cstdlib>;
+
+private import(cpp) fn exit(code: i32) -> void = ::std::exit;
+
+private fn main(args) throw FileError + ProcessError + CaseReportError {
+    if args[0] == "nested" {
+        if run_cases(["must not publish from a grandchild"])? => exit(97);
+        println("nested");
+        return;
+    }
+    assert(args[0] == "named");
+    let mode = if status(args[1])? == .File { read_text(args[1])? } else { "named" };
+    if mode == "named" && args.length() == 2 {
+        let status = run(executable()?, ["nested"])?;
+        if status != 0 => exit(status);
+    }
+    let names: Vector<String> = match mode {
+        "empty" => [],
+        "blank" => [""],
+        "duplicate" => ["same", "same"],
+        _ => ["z", "a space 我"],
+    };
+    if run_cases(names)? {
+        println(f"listed {mode}");
+        if mode == "discovery-error" => exit(7);
+        return;
+    }
+    assert(args.length() == 3, "a named invocation needs its case argument");
+    println(mode, args[2]);
+    if mode == "case-error" && args[2] == "z" => exit(9);
+}

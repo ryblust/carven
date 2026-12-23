@@ -1,0 +1,4 @@
+import .plan using plan;
+import std::build using project;
+
+project(plan())?;

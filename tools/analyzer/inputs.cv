@@ -1,0 +1,153 @@
+import evaluation.value.storage using ObjectID;
+import semantic.callable.contracts using function_contract;
+import semantic.program.identity using { insert_unique_key, static_payload, type_identity }
+import semantic.program.model using { CheckedBody, CheckedFunction, CheckedProgramView }
+import semantic.program.structure using {
+    atom,
+    body_layout_roots,
+    finish,
+    frozen_children,
+    frozen_node
+}
+import semantic.type.canonical using TypeID;
+import std::collections using { ByteDigest, HashSet }
+import std::meta using active_case;
+
+// This table belongs to one checked entry. Never compare arena indices
+// between snapshots or execute a constant again to obtain its value.
+class CheckedInputs {
+    remaining: usize,
+    objects: Vector<String>,
+
+    const fn new(work: usize) -> CheckedInputs => {
+        remaining: work,
+        ...
+    };
+
+    private const fn charge(&self, count: usize) -> bool {
+        if count > self.remaining => return false;
+        self.remaining -= count;
+        return true;
+    }
+
+    private const fn observe(&self, program: CheckedProgramView, id: ObjectID) -> bool {
+        if !self.objects[id.index].is_empty() => return true;
+        let values = program.constants.values();
+        let children = frozen_children(values, id);
+        if !self.charge(1 + children.length()) => return false;
+        for child in children {
+            if !self.observe(program, child) => return false;
+        }
+        var state = ByteDigest::new();
+        atom(&state, type_identity(program, values[id.index].value_type));
+        match values[id.index].kind {
+            .Callable(_) => atom(&state, static_payload(program, id)),
+            _ => frozen_node(&state, program, values[id.index], self.objects),
+        }
+        for child in children {
+            atom(&state, self.objects[child.index]);
+        }
+        self.objects[id.index] = finish(state);
+        return true;
+    }
+
+    const fn capture(
+        &self,
+        program: CheckedProgramView,
+        function: CheckedFunction,
+        body: CheckedBody<TypeID, Vector<TypeID>>,
+        &constants: String,
+        &layouts: String
+    ) -> bool {
+        if !self.charge(
+            body.expressions.length() + function.constant_reads.length() + function.selections.length()
+        ) =>
+            return false;
+        var values = ByteDigest::new();
+        // A folded static branch may leave no runtime read at all.
+        for selection in function.selections {
+            atom(&values, f"{selection}");
+        }
+        atom(&values, "roots");
+        for root in function.constant_reads {
+            if !program.frozen_roots[root.index].materialized => return false;
+            if self.objects.is_empty() {
+                if !self.charge(program.constants.values().length()) => return false;
+                for _ in program.constants.values() {
+                    self.objects.push("");
+                }
+            }
+            let id = program.constants.roots()[root.index];
+            if !self.observe(program, id) => return false;
+            atom(&values, self.objects[id.index]);
+        }
+        constants = finish(values);
+
+        let contract = function_contract(program.callables, function);
+        var roots = body_layout_roots(body);
+        for parameter in contract.parameters {
+            roots.push(parameter.value_type);
+        }
+        roots.push(contract.result);
+        roots.append(contract.failures);
+        var seen = HashSet<usize>::new();
+        var shapes: Vector<String> = [];
+        var next = 0usize;
+        while next < roots.length() {
+            let type = roots[next];
+            next += 1;
+            let index = type.index;
+            if !seen.insert(&&index) => continue;
+            if !self.charge(1) => return false;
+            var shape = ByteDigest::new();
+            match program.types[type.index].kind {
+                .Record(id) => {
+                    let record = addressof(program.records[id]);
+                    atom(&shape, active_case(record->kind).name);
+                    if !self.charge(record->fields.length()) => return false;
+                    for field in record->fields {
+                        atom(&shape, field.name);
+                        atom(&shape, type_identity(program, field.value_type));
+                        roots.push(field.value_type);
+                    }
+                },
+                .Enum(id) => {
+                    let enumeration = addressof(program.enums[id]);
+                    if !self.charge(enumeration->cases.length()) => return false;
+                    match enumeration->profile {
+                        .Numeric(profile) => {
+                            atom(&shape, type_identity(program, profile.underlying));
+                            for bits in profile.values {
+                                atom(&shape, f"{bits}");
+                            }
+                        },
+                        .Payload => atom(&shape, "payload"),
+                    }
+                    for item in enumeration->cases {
+                        atom(&shape, item.name);
+                        atom(&shape, f"{item.payload.length()}");
+                        for value in item.payload {
+                            atom(&shape, type_identity(program, value));
+                            roots.push(value);
+                        }
+                    }
+                },
+                .Tuple(items) => roots.append(items),
+                .Array(item, _) => roots.push(item),
+                .Range(item) | .Vector(item) | .Slice(item) => {
+                    roots.push(item);
+                    continue;
+                },
+                _ => continue,
+            }
+            atom(&shape, type_identity(program, type));
+            insert_unique_key(&shapes, finish(shape));
+        }
+        var schema = ByteDigest::new();
+        for shape in shapes {
+            atom(&schema, shape);
+        }
+        layouts = finish(schema);
+        return true;
+    }
+}

@@ -1,0 +1,103 @@
+import .admit using SourceBodyView;
+import .uses using { UseSite, value_consumers }
+import semantic.program.model using {
+    CheckedBinding,
+    CheckedOptionalValue,
+    CheckedProgramView,
+    CheckedStatement,
+    ValueID
+}
+import semantic.type.canonical using TypeID;
+
+private const fn immutable_operation(
+    program: CheckedProgramView,
+    binding: CheckedBinding<TypeID>
+) -> bool {
+    match binding.origin {
+        .Local(false) => {},
+        _ => return false,
+    }
+    return match program.types[binding.value_type.index].kind {
+        .Operation(_, _) => true,
+        _ => false,
+    };
+}
+
+private const fn has_candidate(program: CheckedProgramView, body: SourceBodyView) -> bool {
+    for binding in body.bindings {
+        if immutable_operation(program, binding) => return true;
+    }
+    return false;
+}
+
+private const fn consumer(
+    body: SourceBodyView,
+    sites: [UseSite],
+    local: UseSite,
+    region: usize,
+    binding: usize
+) -> CheckedOptionalValue {
+    var cursor = ValueID {};
+    match local {
+        .Operand(id) => { cursor = id; },
+        _ => return .Absent,
+    }
+    match sites[cursor.index] {
+        .Operand(id) => { cursor = id; },
+        _ => return .Absent,
+    }
+    match body.expressions[cursor.index].kind {
+        .Take(_) => {},
+        _ => return .Absent,
+    }
+    match sites[cursor.index] {
+        .Operand(id) => { cursor = id; },
+        _ => return .Absent,
+    }
+    match body.expressions[cursor.index].kind {
+        .Await(_) => {},
+        _ => return .Absent,
+    }
+    let awaited = cursor;
+    while {
+        match sites[cursor.index] {
+            .Operand(parent) => { cursor = parent; },
+            .Statement(owner, index) if owner == region && index > binding => return .Present(
+                awaited
+            ),
+            _ => return .Absent,
+        }
+    }
+}
+
+// The caller supplies only transparent async bodies (no hidden native name uses).
+const fn stored_awaits(
+    program: CheckedProgramView,
+    body: SourceBodyView
+) -> Vector<CheckedOptionalValue> {
+    if !has_candidate(program, body) => return [];
+    var locals = Vector<UseSite>::with_capacity(body.bindings.length());
+    var awaits = Vector<CheckedOptionalValue>::with_capacity(body.bindings.length());
+    for _ in body.bindings {
+        locals.push(.Unused);
+        awaits.push(.Absent);
+    }
+    let sites = value_consumers(program, body, &locals);
+    for region in 0..body.regions.length() {
+        let statements: [CheckedStatement] = body.regions[region].statements;
+        for index in 0..statements.length() {
+            match statements[index].kind {
+                .Bind(target, _) if immutable_operation(program, body.bindings[target.holder]) => {
+                    match body.patterns[target.pattern.index].kind {
+                        .Binding(local) if local == target.holder => {
+                            awaits[local] = consumer(body, sites, locals[local], region, index);
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    return awaits;
+}

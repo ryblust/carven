@@ -1,0 +1,421 @@
+import .atoms using {
+    read_bool,
+    read_failures,
+    read_type_ref,
+    read_usize,
+    write_bool,
+    write_failures,
+    write_type_ref,
+    write_usize
+}
+import .binary using ProductError;
+import .body using {
+    read_exit_set,
+    read_optional_value,
+    read_statements,
+    read_value_id,
+    write_exit_set,
+    write_optional_value,
+    write_statements,
+    write_value_id
+}
+import .patterns using { read_pattern_id, write_pattern_id }
+import .tags using { control_role_tags, read_tag, write_tag }
+import semantic.product.reference.context using { Decoder, Encoder, read_span, write_span }
+import semantic.program.model using {
+    CatchID,
+    CheckedCatchAlternative,
+    CheckedCatchAlternativeKind,
+    CheckedCatchArm,
+    CheckedControl,
+    CheckedControlKind,
+    CheckedIfBranch,
+    CheckedMatchArm,
+    CheckedOptionalRegion,
+    CheckedRegion,
+    CheckedTry,
+    ControlID,
+    CoveredArm,
+    CoveredArmKind,
+    RegionID
+}
+import semantic.type.forms using { FailureRef, TypeRef }
+
+const fn write_control_id(&encoder: Encoder, value: ControlID) =>
+    write_usize(&encoder, value.index);
+
+const fn read_control_id(&decoder: Decoder) -> ControlID throw ProductError => {
+    index: read_usize(&decoder)?,
+};
+
+const fn write_controls(
+    &encoder: Encoder,
+    value: Vector<CheckedControl<TypeRef,Vector<FailureRef>>>
+) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_control(&encoder, item);
+    }
+}
+
+const fn read_controls(
+    &decoder: Decoder
+) -> Vector<CheckedControl<TypeRef,Vector<FailureRef>>> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<CheckedControl<TypeRef,Vector<FailureRef>>> = [];
+    for _ in 0..count {
+        values.push(read_control(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_control(
+    &encoder: Encoder,
+    value: CheckedControl<TypeRef,Vector<FailureRef>>
+) {
+    write_tag(&encoder, value.role);
+    write_control_kind(&encoder, value.kind);
+    write_span(&encoder, value.span);
+    write_exit_set(&encoder, value.exits);
+    write_bool(&encoder, value.needs_preparation);
+    // Preserve the previous bool encoding for bodies without warnings.
+    let flags = (if value.enumerates_cases { 1u8 } else { 0u8 })
+    | (if value.awaits_type { 8u8 } else { 0u8 })
+    | (if value.covered_arms.is_empty() { 0u8 } else { 4u8 });
+    encoder.output.byte(flags);
+    if !value.covered_arms.is_empty() {
+        encoder.output.count(value.covered_arms.length());
+        for arm in value.covered_arms {
+            let catch_arm = match arm.kind {
+                .Match => false,
+                .Catch => true,
+            };
+            write_usize(&encoder, arm.ordinal);
+            write_bool(&encoder, catch_arm);
+            write_span(&encoder, arm.span);
+        }
+    }
+}
+
+private const fn read_control(
+    &decoder: Decoder
+) -> CheckedControl<TypeRef,Vector<FailureRef>> throw ProductError {
+    let role = read_tag(&decoder, control_role_tags)?;
+    let kind = read_control_kind(&decoder)?;
+    let span = read_span(&decoder)?;
+    let exits = read_exit_set(&decoder)?;
+    let needs_preparation = read_bool(&decoder)?;
+    let flags = decoder.input.byte()?;
+    if (flags & 247u8) > 5u8 => throw ProductError { message: "invalid control product flags" };
+    var covered_arms: Vector<CoveredArm> = [];
+    if (flags & 6u8) != 0 {
+        let count = decoder.input.sequence()?;
+        for index in 0..count {
+            // An older prepared body can replay diagnostics without source arm indices.
+            let ordinal = if (flags & 4u8) != 0 { read_usize(&decoder)? } else { index };
+            let arm_kind = if read_bool(&decoder)? { CoveredArmKind::Catch } else {
+                CoveredArmKind::Match
+            };
+            covered_arms.push({
+                ordinal: ordinal,
+                kind: arm_kind,
+                span: read_span(&decoder)?
+            });
+        }
+    }
+    return {
+        role: role,
+        kind: &&kind,
+        span: span,
+        exits: exits,
+        needs_preparation: needs_preparation,
+        awaits_type: (flags & 8u8) != 0,
+        enumerates_cases: (flags & 1u8) != 0,
+        covered_arms: &&covered_arms,
+    };
+}
+
+private const fn write_control_kind(
+    &encoder: Encoder,
+    value: CheckedControlKind<TypeRef,Vector<FailureRef>>
+) {
+    match value {
+        .If(item0, item1) => {
+            encoder.output.byte(0);
+            write_if_branchs(&encoder, item0);
+            write_optional_region(&encoder, item1);
+        },
+        .Match(item0, item1) => {
+            encoder.output.byte(1);
+            write_value_id(&encoder, item0);
+            write_match_arms(&encoder, item1);
+        },
+        .Try(item0) => {
+            encoder.output.byte(2);
+            write_try(&encoder, item0);
+        },
+        .Region(item0) => {
+            encoder.output.byte(3);
+            write_region_id(&encoder, item0);
+        },
+    }
+}
+
+private const fn read_control_kind(
+    &decoder: Decoder
+) -> CheckedControlKind<TypeRef,Vector<FailureRef>> throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .If(read_if_branchs(&decoder)?, read_optional_region(&decoder)?),
+        1 => .Match(read_value_id(&decoder)?, read_match_arms(&decoder)?),
+        2 => .Try(read_try(&decoder)?),
+        3 => .Region(read_region_id(&decoder)?),
+        _ => { throw ProductError { message: "invalid CheckedControlKind product tag" }; },
+    };
+}
+
+private const fn write_if_branchs(&encoder: Encoder, value: Vector<CheckedIfBranch>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_if_branch(&encoder, item);
+    }
+}
+
+private const fn read_if_branchs(&decoder: Decoder) -> Vector<CheckedIfBranch> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<CheckedIfBranch> = [];
+    for _ in 0..count {
+        values.push(read_if_branch(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_if_branch(&encoder: Encoder, value: CheckedIfBranch) {
+    write_value_id(&encoder, value.condition);
+    write_region_id(&encoder, value.body);
+}
+
+private const fn read_if_branch(&decoder: Decoder) -> CheckedIfBranch throw ProductError => {
+    condition: read_value_id(&decoder)?,
+    body: read_region_id(&decoder)?,
+};
+
+const fn write_region_id(&encoder: Encoder, value: RegionID) => write_usize(&encoder, value.index);
+
+const fn read_region_id(&decoder: Decoder) -> RegionID throw ProductError => {
+    index: read_usize(&decoder)?,
+};
+
+private const fn write_optional_region(&encoder: Encoder, value: CheckedOptionalRegion) {
+    match value {
+        .Absent => {
+            encoder.output.byte(0);
+        },
+        .Present(item0) => {
+            encoder.output.byte(1);
+            write_region_id(&encoder, item0);
+        },
+    }
+}
+
+private const fn read_optional_region(
+    &decoder: Decoder
+) -> CheckedOptionalRegion throw ProductError {
+    let tag = decoder.input.byte()?;
+    return match tag {
+        0 => .Absent,
+        1 => .Present(read_region_id(&decoder)?),
+        _ => { throw ProductError { message: "invalid CheckedOptionalRegion product tag" }; },
+    };
+}
+
+private const fn write_match_arms(&encoder: Encoder, value: Vector<CheckedMatchArm>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_match_arm(&encoder, item);
+    }
+}
+
+private const fn read_match_arms(&decoder: Decoder) -> Vector<CheckedMatchArm> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<CheckedMatchArm> = [];
+    for _ in 0..count {
+        values.push(read_match_arm(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_match_arm(&encoder: Encoder, value: CheckedMatchArm) {
+    write_pattern_id(&encoder, value.pattern);
+    write_optional_value(&encoder, value.guard);
+    write_region_id(&encoder, value.body);
+}
+
+private const fn read_match_arm(&decoder: Decoder) -> CheckedMatchArm throw ProductError => {
+    pattern: read_pattern_id(&decoder)?,
+    guard: read_optional_value(&decoder)?,
+    body: read_region_id(&decoder)?,
+};
+
+private const fn write_try(&encoder: Encoder, value: CheckedTry<TypeRef,Vector<FailureRef>>) {
+    write_region_id(&encoder, value.body);
+    write_failures(&encoder, value.failures);
+    write_catch_arms(&encoder, value.arms);
+    write_failures(&encoder, value.remaining);
+}
+
+private const fn read_try(
+    &decoder: Decoder
+) -> CheckedTry<TypeRef,Vector<FailureRef>> throw ProductError => {
+    body: read_region_id(&decoder)?,
+    failures: read_failures(&decoder)?,
+    arms: read_catch_arms(&decoder)?,
+    remaining: read_failures(&decoder)?,
+};
+
+private const fn write_catch_arms(
+    &encoder: Encoder,
+    value: Vector<CheckedCatchArm<TypeRef, Vector<FailureRef>>>
+) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_catch_arm(&encoder, item);
+    }
+}
+
+private const fn read_catch_arms(
+    &decoder: Decoder
+) -> Vector<CheckedCatchArm<TypeRef, Vector<FailureRef>>> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<CheckedCatchArm<TypeRef, Vector<FailureRef>>> = [];
+    for _ in 0..count {
+        values.push(read_catch_arm(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_catch_arm(
+    &encoder: Encoder,
+    value: CheckedCatchArm<TypeRef, Vector<FailureRef>>
+) {
+    write_catch_id(&encoder, value.id);
+    write_failures(&encoder, value.accepted);
+    write_catch_alternatives(&encoder, value.alternatives);
+    write_optional_value(&encoder, value.guard);
+    write_region_id(&encoder, value.body);
+}
+
+private const fn read_catch_arm(
+    &decoder: Decoder
+) -> CheckedCatchArm<TypeRef, Vector<FailureRef>> throw ProductError => {
+    id: read_catch_id(&decoder)?,
+    accepted: read_failures(&decoder)?,
+    alternatives: read_catch_alternatives(&decoder)?,
+    guard: read_optional_value(&decoder)?,
+    body: read_region_id(&decoder)?,
+};
+
+const fn write_catch_id(&encoder: Encoder, value: CatchID) => write_usize(&encoder, value.index);
+
+const fn read_catch_id(&decoder: Decoder) -> CatchID throw ProductError => {
+    index: read_usize(&decoder)?,
+};
+
+private const fn write_catch_alternatives(
+    &encoder: Encoder,
+    value: Vector<CheckedCatchAlternative<TypeRef>>
+) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_catch_alternative(&encoder, item);
+    }
+}
+
+private const fn read_catch_alternatives(
+    &decoder: Decoder
+) -> Vector<CheckedCatchAlternative<TypeRef>> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<CheckedCatchAlternative<TypeRef>> = [];
+    for _ in 0..count {
+        values.push(read_catch_alternative(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_catch_alternative(
+    &encoder: Encoder,
+    value: CheckedCatchAlternative<TypeRef>
+) {
+    write_span(&encoder, value.span);
+    match value.kind {
+        .Wildcard => {
+            encoder.output.byte(0);
+        },
+        .Typed(item0, item1) => {
+            encoder.output.byte(1);
+            write_type_ref(&encoder, item0);
+            write_pattern_id(&encoder, item1);
+        },
+    }
+}
+
+private const fn read_catch_alternative(
+    &decoder: Decoder
+) -> CheckedCatchAlternative<TypeRef> throw ProductError {
+    let span = read_span(&decoder)?;
+    let kind: CheckedCatchAlternativeKind<TypeRef> = match decoder.input.byte()? {
+        0 => .Wildcard,
+        1 => .Typed(read_type_ref(&decoder)?, read_pattern_id(&decoder)?),
+        _ => { throw ProductError { message: "invalid CheckedCatchAlternative product tag" }; },
+    };
+    return {
+        span: span,
+        kind: kind
+    };
+}
+
+const fn write_regions(&encoder: Encoder, value: Vector<CheckedRegion>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_region(&encoder, item);
+    }
+}
+
+const fn read_regions(&decoder: Decoder) -> Vector<CheckedRegion> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<CheckedRegion> = [];
+    for _ in 0..count {
+        values.push(read_region(&decoder)?);
+    }
+    return values;
+}
+
+private const fn write_region(&encoder: Encoder, value: CheckedRegion) {
+    write_statements(&encoder, value.statements);
+    write_optional_value(&encoder, value.result);
+    write_exit_set(&encoder, value.exits);
+    write_span(&encoder, value.unreachable);
+}
+
+private const fn read_region(&decoder: Decoder) -> CheckedRegion throw ProductError => {
+    statements: read_statements(&decoder)?,
+    result: read_optional_value(&decoder)?,
+    exits: read_exit_set(&decoder)?,
+    unreachable: read_span(&decoder)?,
+};
+
+const fn write_region_ids(&encoder: Encoder, value: Vector<RegionID>) {
+    encoder.output.count(value.length());
+    for item in value {
+        write_region_id(&encoder, item);
+    }
+}
+
+const fn read_region_ids(&decoder: Decoder) -> Vector<RegionID> throw ProductError {
+    let count = decoder.input.sequence()?;
+    var values: Vector<RegionID> = [];
+    for _ in 0..count {
+        values.push(read_region_id(&decoder)?);
+    }
+    return values;
+}

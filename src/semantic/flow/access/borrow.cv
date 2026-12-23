@@ -1,0 +1,979 @@
+import .exit using { FlowExit, Local }
+import .path using { pointer_boundary, projected_type, ProjectionType, prefix }
+import .place using {
+    ProtectionMode,
+    ContainedReference,
+    PlaceOrigin,
+    PlaceRoot,
+    is_local_root,
+    merge_origins,
+    merge_mapped_references,
+    merge_reference_sources,
+    merge_references,
+    origin_contains,
+    origins_overlap,
+    same_origin,
+    store_references,
+    project_origins,
+    project_references,
+    reference_sources,
+    references_at,
+    same_root,
+}
+import .region using retained_before;
+import .state using {
+    AccessState,
+    ValueFact,
+    local_id_index,
+    may_contain,
+    origin_local_index,
+    scope_index,
+    snapshot,
+}
+import .summary using { merge_mutation, merge_returned_borrows, merge_writes }
+import .terminal using { retain_read, storage_parameter }
+import .value using cpp_operands;
+import semantic.program.access using {
+    AliasRelation,
+    BorrowRetention,
+    BorrowMapping,
+    InputID,
+    InputView,
+    own_input,
+    MutationKind,
+    PlaceProjection,
+}
+import semantic.program.closures using closure_write_field;
+import semantic.program.inputs using read_root_type;
+import semantic.program.model using { ValueID }
+import semantic.type.forms using TypeRef;
+import semantic.type.query using { TypeModel, is_builtin, shape }
+import source.text using { CompileError, Span, compile_error }
+
+private const fn normalize_path(
+    model: TypeModel,
+    root: ProjectionType,
+    path: [PlaceProjection]
+) -> Vector<PlaceProjection> => Vector<PlaceProjection>::from_slice(prefix(model, root, path));
+
+private const fn origin_type(state: AccessState, origin: PlaceOrigin) -> ProjectionType {
+    match origin.root {
+        .ParameterReferent(index) | .ParameterHold(index) => return .Known(
+            state.parameters[index].value_type
+        ),
+        .Temporary(value) | .Frozen(value) => return .Known(
+            state.output.expressions[value.index].value_type
+        ),
+        .Constant(root) => return match read_root_type(state.catalog, root) {
+            .Resolved(type) => .Known(.Concrete(type)),
+            .Unresolved | .Resolving => .Unknown,
+        },
+        .Local(id) => {
+            let index = local_id_index(state, id);
+            if index < state.locals.length() => return .Known(state.output.bindings[id].value_type);
+        },
+    }
+    return .Unknown;
+}
+
+const fn normalize_references(
+    state: AccessState,
+    holder: TypeRef,
+    references: [ContainedReference]
+) -> Vector<ContainedReference> {
+    var result: Vector<ContainedReference> = [];
+    for reference in references {
+        let destination = normalize_path(state.model, .Known(holder), reference.destination);
+        let path = normalize_path(
+            state.model,
+            origin_type(state, reference.source),
+            reference.source.path
+        );
+        let mapping = if destination.length() < reference.destination.length()
+            || path.length() < reference.source.path.length()
+        {
+            BorrowMapping::Whole
+        } else {
+            reference.mapping
+        };
+        merge_references(
+            &result,
+            [
+                {
+                    destination: &&destination,
+                    source: {
+                        root: reference.source.root,
+                        path: &&path
+                    },
+                    mapping: mapping,
+                }
+            ]
+        );
+    }
+    return result;
+}
+
+private const fn normalize_input(state: AccessState, source: InputView) -> InputView => {
+    parameter: source.parameter,
+    kind: source.kind,
+    // Storage names the formal's own place. Contents/Holds paths select the
+    // formal value's contained relationships, not an inferred backing type.
+    // Both selectors start at the declared parameter type; their kind stays
+    // intact for the existing caller substitution.
+    path: prefix(state.model, .Known(state.parameters[source.parameter].value_type), source.path),
+};
+
+const fn normalize_origins(state: AccessState, origins: [PlaceOrigin]) -> Vector<PlaceOrigin> {
+    var result: Vector<PlaceOrigin> = [];
+    for source in origins {
+        merge_origins(
+            &result,
+            [
+                {
+                    root: source.root,
+                    path: normalize_path(state.model, origin_type(state, source), source.path)
+                }
+            ]
+        );
+    }
+    return result;
+}
+
+const fn contains_element(path: [PlaceProjection]) -> bool {
+    for projection in path {
+        match projection {
+            .Element => return true,
+            _ => {},
+        }
+    }
+    return false;
+}
+
+const fn check_failure_scope(
+    &state: AccessState,
+    flow: [FlowExit],
+    count: usize
+) throw CompileError {
+    if !state.admission => return;
+    for exit in flow {
+        match exit.kind {
+            .Failure(_, borrows, span) => {
+                for reference in borrows {
+                    match reference.source.root {
+                        .Constant(_)
+                            | .Frozen(_)
+                            | .ParameterReferent(_)
+                            | .ParameterHold(_) => continue,
+                        .Temporary(value) => {
+                            if retained_before(state, value, count) => continue;
+                        },
+                        _ => {},
+                    }
+                    match input_reference(&state, exit.locals, reference.source) {
+                        .Present(_) => continue,
+                        .Absent => {},
+                    }
+                    var local = exit.locals.length();
+                    for index in 0..exit.locals.length() {
+                        if is_local_root(reference.source.root, exit.locals[index].id) =>
+                            local = index;
+                    }
+                    if local >= count => throw compile_error(
+                        span,
+                        "a failure payload cannot outlive the backing destroyed by this scope"
+                    );
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+const fn include_temporary(&values: Vector<ValueID>, value: ValueID) {
+    for previous in values {
+        if previous.index == value.index => return;
+    }
+    values.push(value);
+}
+
+private const fn collect_temporary(&values: Vector<ValueID>, root: PlaceRoot) {
+    match root {
+        .Temporary(value) => include_temporary(&values, value),
+        _ => {},
+    }
+}
+
+const fn temporary_backings(fact: ValueFact) -> Vector<ValueID> {
+    var values: Vector<ValueID> = [];
+    for place in fact.places {
+        collect_temporary(&values, place.root);
+    }
+    for reference in fact.borrows {
+        collect_temporary(&values, reference.source.root);
+    }
+    for reference in fact.holds {
+        collect_temporary(&values, reference.source.root);
+    }
+    return values;
+}
+
+const fn protect_origins(&state: AccessState, origins: [PlaceOrigin], mode: ProtectionMode) {
+    for origin in origins {
+        state.protections.push({
+            origin: origin,
+            mode: mode
+        });
+    }
+}
+
+// A selected Write-capture place can carry its external backing as a
+// whole loan when its contents are not available in the local table.
+private const fn selects_backing(fact: ValueFact, reference: ContainedReference) -> bool {
+    if !reference.destination.is_empty() => return false;
+    for place in fact.places {
+        if same_origin(place, reference.source) => return true;
+    }
+    return false;
+}
+
+const fn protect_views(&state: AccessState, value: ValueID) {
+    let type = state.output.expressions[value.index].value_type;
+    for reference in state.facts[value.index].borrows {
+        let mode = if capture_storage_loan(state, type, reference.destination)
+            || selects_backing(state.facts[value.index], reference)
+        {
+            ProtectionMode::Selected
+        } else {
+            ProtectionMode::Read
+        };
+        state.protections.push({
+            origin: reference.source,
+            mode: mode
+        });
+    }
+}
+
+const fn protect_references(
+    &state: AccessState,
+    references: [ContainedReference],
+    mode: ProtectionMode
+) {
+    for reference in references {
+        state.protections.push({
+            origin: reference.source,
+            mode: mode
+        });
+    }
+}
+
+const fn protect_carriers(&state: AccessState, value: ValueID) -> void {
+    match state.output.expressions[value.index].kind {
+        .Cpp(values) => match cpp_operands(state, value) {
+            .Query(true, _) => {
+                let base = values[0];
+                if state.facts[base.index].has_place =>
+                    protect_origins(&state, state.facts[base.index].places, .Structural);
+                protect_carriers(&state, base);
+            },
+            .Query(false, _) => {},
+            .Absent => assert(false, "a delegated operation retains its query operands"),
+        },
+        .Field(base, _) => {
+            // Inline fields keep their slots on assignment to the parent.
+            let protection = match shape(
+                state.model,
+                state.output.expressions[base.index].value_type
+            ) {
+                .Record(_, .Struct, _) | .Tuple(_) => ProtectionMode::Consume,
+                _ => .Structural,
+            };
+            if state.facts[base.index].has_place =>
+                protect_origins(&state, state.facts[base.index].places, protection);
+            protect_carriers(&state, base);
+        },
+        .Index(base, _) => {
+            match shape(state.model, state.output.expressions[base.index].value_type) {
+                .Vector(_) => {
+                    if state.facts[base.index].has_place =>
+                        protect_origins(&state, state.facts[base.index].places, .Structural);
+                },
+                .Array(_, _) => {
+                    if state.facts[base.index].has_place =>
+                        protect_origins(&state, state.facts[base.index].places, .Consume);
+                },
+                .Slice(_) => protect_views(&state, base),
+                _ => {},
+            }
+            protect_carriers(&state, base);
+        },
+        _ => {},
+    }
+}
+
+const fn restore_protection(&state: AccessState, count: usize) => state.protections.truncate(count);
+
+// Each operand is selected once before the operation executes. Carriers added by
+// this selection protect addresses across later operands, not against the same
+// operation's effects. Outer carriers, iterations and actual borrows stay active.
+const fn finish_operand_selection(&state: AccessState, start: usize) {
+    var index = start;
+    while index < state.protections.length() {
+        if state.protections[index].mode == .Structural {
+            state.protections.remove(index);
+        } else {
+            index += 1;
+        }
+    }
+}
+
+// Indexing, array patterns and range bindings select the same element storage.
+// A Slice descriptor is a snapshot; its selected element is still a real place.
+const fn element_fact(
+    &state: AccessState,
+    origin: ValueFact,
+    source: TypeRef,
+    result: TypeRef,
+    projection: PlaceProjection
+) -> ValueFact {
+    if is_builtin(state.model, source, .StrCharsView) => return ValueFact {};
+    var fact = origin;
+    let places = match shape(state.model, source) {
+        .Slice(_) => {
+            fact.has_place = true;
+            fact.writable = false;
+            reference_sources(origin.borrows)
+        },
+        _ => origin.places,
+    };
+    fact.places = project_origins(places, projection);
+    fact.borrows = project_references(origin.borrows, projection);
+    fact.holds = project_references(origin.holds, projection);
+    if !may_contain(&state, result, .View) && !may_contain(&state, result, .Operation) =>
+        fact.borrows.clear();
+    return fact;
+}
+
+// A view holds the selected object's place. Rebinding its contents is allowed;
+// taking it or destroying an enclosing owner while the view lives is not.
+const fn retain_callable_storage(
+    &state: AccessState,
+    view: ValueID,
+    value: ValueID,
+    &fact: ValueFact
+) throw CompileError {
+    if !may_contain(&state, state.output.expressions[view.index].value_type, .View) => return;
+    let backing = state.facts[value.index];
+    if backing.has_place {
+        if state.admission && backing.places.is_empty() => throw compile_error(
+            state.output.expressions[value.index].span,
+            "an indirect target cannot establish a Carven callable borrow"
+        );
+        merge_reference_sources(&fact.holds, backing.places);
+    } else {
+        // A temporary has no local binding tracking its captures during the call.
+        merge_mapped_references(&fact.borrows, backing.borrows, [], .Whole);
+        merge_mapped_references(&fact.holds, backing.holds, [], .Whole);
+        merge_reference_sources(
+            &fact.holds,
+            [
+                {
+                    root: .Temporary(value),
+                    ...
+                }
+            ]
+        );
+    }
+}
+
+const fn borrowed_fact(
+    &state: AccessState,
+    value: ValueID,
+    span: Span
+) -> ValueFact throw CompileError {
+    var fact = state.facts[value.index];
+    let value_type = state.output.expressions[value.index].value_type;
+    if snapshot(&state, value_type) && may_contain(&state, value_type, .View) {
+        fact.has_place = false;
+        fact.writable = false;
+        fact.places.clear();
+        return fact;
+    }
+    if !fact.has_place {
+        match shape(state.model, state.output.expressions[value.index].value_type) {
+            .Vector(_)
+                | .Array(_, _)
+                | .Record(_, _, _)
+                | .Tuple(_)
+                | .Enum(_)
+                | .Builtin(.String) => merge_reference_sources(
+                &fact.borrows,
+                [
+                    {
+                        root: .Temporary(value),
+                        path: []
+                    }
+                ]
+            ),
+            _ => {},
+        }
+    }
+    if fact.has_place {
+        merge_reference_sources(&fact.borrows, fact.places);
+    } else if fact.borrows.is_empty() {
+        match state.output.expressions[value.index].kind {
+            .Text(_) => {},
+            _ => throw compile_error(
+                span,
+                "a borrowed view requires stable local, parameter, or literal backing"
+            ),
+        }
+    }
+    fact.has_place = false;
+    fact.writable = false;
+    fact.places.clear();
+    return fact;
+}
+
+enum InputOrigin {
+    Absent,
+    Present(InputView),
+}
+
+const fn input_reference(&state: AccessState, locals: [Local], origin: PlaceOrigin) -> InputOrigin {
+    match origin.root {
+        .ParameterReferent(index) => return .Present({
+            parameter: index,
+            kind: .Contents,
+            path: origin.path,
+        }),
+        .ParameterHold(index) => return .Present({
+            parameter: index,
+            kind: .Holds,
+            path: origin.path,
+        }),
+        _ => {},
+    }
+    let index = storage_parameter(state, locals, origin);
+    if index == state.parameters.length()
+        || state.parameters[index].access == .Take
+        || (state.parameters[index].access == .Read
+            && snapshot(&state, state.parameters[index].value_type)) =>
+        return .Absent;
+    return .Present({
+        parameter: index,
+        kind: .Storage,
+        path: origin.path
+    });
+}
+
+// A fresh summary contains only normalized paths for this parameter model.
+// An exact hit therefore needs no type walk. Widening still uses the original path.
+const fn conflict_input(
+    &state: AccessState,
+    input: InputView,
+    original: [PlaceProjection],
+    const prepared: bool
+) -> (InputID, bool) {
+    const if !prepared {
+        match state.products.summary.conflicts.find(input) {
+            .Found(id) => return (id, contains_element(original)),
+            .Missing => {},
+        }
+    }
+    let selected = const if prepared { input } else { normalize_input(state, input) };
+    let widened = selected.path.length() < original.length() || contains_element(original);
+    return (state.products.summary.conflicts.intern(selected), widened);
+}
+
+const fn check_alias(
+    &state: AccessState,
+    target: PlaceOrigin,
+    borrowed: PlaceOrigin,
+    relation: AliasRelation,
+    span: Span
+) -> void throw CompileError =>
+    check_alias_with(&state, target, borrowed, relation, span, InputOrigin::Absent, false)?;
+
+private const fn check_alias_with(
+    &state: AccessState,
+    target: PlaceOrigin,
+    borrowed: PlaceOrigin,
+    relation: AliasRelation,
+    span: Span,
+    prepared: InputOrigin,
+    const known: bool
+) -> void throw CompileError {
+    if same_root(target.root, borrowed.root) {
+        if state.immediate {
+            let overlaps = match relation {
+                .Overlap => origins_overlap(target, borrowed),
+                .Ancestor => origin_contains(target, borrowed),
+                .StrictAncestor =>
+                    target.path.length() < borrowed.path.length()
+                    && origin_contains(target, borrowed),
+            };
+            if overlaps => throw CompileError {
+                code: if relation == .Overlap { .BorrowConflict } else { .StorageInvalidation },
+                span: span,
+                message: if relation == .Overlap {
+                    "cannot modify storage while its contents are borrowed"
+                } else {
+                    "cannot invalidate selected storage or active iteration"
+                },
+                ...
+            };
+        }
+        return;
+    }
+    if !state.summarize => return;
+    // Distinct external roots need a caller obligation instead of an independence guess.
+    let candidate = const if known { prepared } else { input_reference(
+            &state,
+            state.locals,
+            target
+        ) };
+    match candidate {
+        .Absent => {},
+        .Present(target_input) => match input_reference(&state, state.locals, borrowed) {
+            .Absent => {},
+            .Present(borrow_input) => {
+                let (first, a) = conflict_input(&state, target_input, target.path, known);
+                let (second, b) = conflict_input(&state, borrow_input, borrowed.path, false);
+                state.products.summary.conflicts.join(
+                    first,
+                    second,
+                    if a || b { .Overlap } else { relation }
+                );
+            },
+        },
+    }
+}
+
+const fn check_write_access(&state: AccessState, value: ValueID, span: Span) throw CompileError {
+    if !state.facts[value.index].has_place || !state.facts[value.index].writable {
+        throw CompileError {
+            code: .WriteRequired,
+            span: span,
+            message: "mutation requires a writable local place",
+            ...
+        };
+    }
+    for target in state.facts[value.index].places {
+        for protected in state.protections {
+            if protected.mode == .Stable =>
+                check_alias(&state, target, protected.origin, .Overlap, span)?;
+        }
+    }
+}
+
+private const fn record_mutation(
+    &state: AccessState,
+    target: PlaceOrigin,
+    kind: MutationKind
+) -> InputOrigin {
+    match input_reference(&state, state.locals, target) {
+        .Present(input) => {
+            let normalized = normalize_input(state, input);
+            let mutation = if normalized.path.length() < input.path.length() {
+                MutationKind::Structural
+            } else {
+                kind
+            };
+            merge_mutation(&state.products.summary.mutations, normalized, mutation);
+            return .Present(normalized);
+        },
+        .Absent => return .Absent,
+    }
+}
+
+private const fn capture_storage_loan(
+    state: AccessState,
+    type: TypeRef,
+    destination: [PlaceProjection]
+) -> bool {
+    var current = type;
+    for projection in destination {
+        match projection {
+            .Field(field) if closure_write_field(state.catalog, current, field) => return true,
+            _ => {},
+        }
+        match projected_type(state.model, current, projection) {
+            .Known(type) => { current = type; },
+            .Unknown => return false,
+        }
+    }
+    return false;
+}
+
+// The holder is a binding of this body, even if the loan arrived through
+// a call or a control-flow join. Its declaration need not be the last store.
+const fn with_borrow_holder(state: AccessState, id: usize, issue: CompileError) -> CompileError {
+    let binding = state.output.bindings[id];
+    if issue.code != .BorrowConflict
+        || binding.name.is_empty()
+        || binding.span.start >= binding.span.end =>
+        return issue;
+    var result = issue;
+    result.related.push({
+        role: "borrow_holder",
+        span: binding.span,
+        message: f"binding '{binding.name}' holds the borrow"
+    });
+    return result;
+}
+
+const fn mutate_origin(
+    &state: AccessState,
+    target: PlaceOrigin,
+    kind: MutationKind,
+    span: Span
+) throw CompileError {
+    let prepared = if !state.summarize { InputOrigin::Absent } else { record_mutation(
+            &state,
+            target,
+            kind
+        ) };
+    // With an uncertain path, only a mutation of an input can
+    // impose an alias obligation on the caller during summary inference.
+    if !state.immediate {
+        match prepared {
+            .Absent => return,
+            .Present(_) => {},
+        }
+    }
+    for protected in state.protections {
+        if protected.mode == .Read
+            || protected.mode == .Stable
+            || ((protected.mode == .Structural || protected.mode == .Selected)
+                && kind == .Structural)
+        {
+            check_alias_with(
+                &state,
+                target,
+                protected.origin,
+                match protected.mode {
+                    .Structural => .Ancestor,
+                    .Selected => .StrictAncestor,
+                    _ => .Overlap,
+                },
+                span,
+                prepared,
+                true
+            )?;
+        }
+    }
+    for local in state.locals {
+        for reference in local.borrows {
+            let relation = if capture_storage_loan(
+                state,
+                state.output.bindings[local.id].value_type,
+                reference.destination
+            ) { AliasRelation::StrictAncestor } else { .Overlap };
+            try {
+                check_alias_with(&state, target, reference.source, relation, span, prepared, true)?;
+            } catch {
+                CompileError(issue) => throw with_borrow_holder(state, local.id, issue),
+            }
+        }
+        if kind == .Structural {
+            for reference in local.holds {
+                check_alias_with(
+                    &state,
+                    target,
+                    reference.source,
+                    .StrictAncestor,
+                    span,
+                    prepared,
+                    true
+                )?;
+            }
+        }
+    }
+}
+
+const fn check_mutation(
+    &state: AccessState,
+    value: ValueID,
+    kind: MutationKind,
+    span: Span
+) throw CompileError {
+    check_write_access(&state, value, span)?;
+    for origin in state.facts[value.index].places {
+        mutate_origin(&state, origin, kind, span)?;
+    }
+}
+
+private const fn record_returned_references(
+    &state: AccessState,
+    references: [ContainedReference],
+    value_type: TypeRef,
+    retention: BorrowRetention
+) {
+    for reference in references {
+        match input_reference(&state, state.locals, reference.source) {
+            .Present(source) => {
+                if source.kind == .Storage && state.parameters[source.parameter].access == .Read =>
+                    retain_read(&state, source.parameter);
+                let destination = normalize_path(
+                    state.model,
+                    .Known(value_type),
+                    reference.destination
+                );
+                let normalized = normalize_input(state, source);
+                let mapping = if destination.length() < reference.destination.length()
+                    || normalized.path.length() < source.path.length()
+                {
+                    BorrowMapping::Whole
+                } else {
+                    reference.mapping
+                };
+                merge_returned_borrows(
+                    &state.products.summary.returned_borrows,
+                    [
+                        {
+                            destination: &&destination,
+                            source: own_input(normalized),
+                            mapping: mapping,
+                            retention: retention,
+                        }
+                    ]
+                );
+            },
+            .Absent => {},
+        }
+    }
+}
+
+const fn check_return(
+    &state: AccessState,
+    fact: ValueFact,
+    value_type: TypeRef,
+    span: Span
+) throw CompileError {
+    if state.summarize {
+        record_returned_references(&state, fact.borrows, value_type, .Contents);
+        record_returned_references(&state, fact.holds, value_type, .Storage);
+    }
+    if !state.admission => return;
+    for reference in fact.borrows {
+        match reference.source.root {
+            .Constant(_) | .Frozen(_) => continue,
+            _ => {},
+        }
+        match input_reference(&state, state.locals, reference.source) {
+            .Present(_) => {},
+            .Absent => throw CompileError {
+                code: .EscapingView,
+                span: span,
+                message: "a returned view cannot outlive its backing",
+                ...
+            },
+        }
+    }
+    for reference in fact.holds {
+        match reference.source.root {
+            .Constant(_) | .Frozen(_) => continue,
+            _ => {},
+        }
+        match input_reference(&state, state.locals, reference.source) {
+            .Present(_) => {},
+            .Absent => throw compile_error(
+                span,
+                "a returned operation cannot outlive its retained holder"
+            ),
+        }
+    }
+}
+
+private const fn check_store(
+    state: AccessState,
+    holder: usize,
+    origins: [ContainedReference],
+    span: Span
+) throw CompileError {
+    if !state.admission => return;
+    let target = local_id_index(state, holder);
+    for reference in origins {
+        match reference.source.root {
+            .Constant(_) | .Frozen(_) | .ParameterReferent(_) | .ParameterHold(_) => continue,
+            .Temporary(value) => {
+                var retained = false;
+                for owner in state.retained {
+                    if owner.value.index == value.index && target >= owner.local_count =>
+                        retained = true;
+                }
+                if retained => continue;
+            },
+            _ => {},
+        }
+        let source = origin_local_index(state, reference.source);
+        if source == state.locals.length() || target == state.locals.length() {
+            throw compile_error(
+                span,
+                "a stored view requires live backing that outlives its holder"
+            );
+        } else {
+            let source_scope = scope_index(state, state.locals[source].scope);
+            let target_scope = scope_index(state, state.locals[target].scope);
+            if source == target
+                || source_scope == state.scopes.length()
+                || target_scope == state.scopes.length()
+                || source_scope > target_scope
+            {
+                throw compile_error(
+                    span,
+                    "a stored view requires independent backing that outlives its holder"
+                );
+            }
+        }
+    }
+}
+
+private const fn record_write_source(
+    &state: AccessState,
+    target: InputView,
+    origin: PlaceOrigin,
+    retention: BorrowRetention,
+    span: Span
+) -> void throw CompileError {
+    match origin.root {
+        .Constant(_) | .Frozen(_) => return,
+        _ => {},
+    }
+    match input_reference(&state, state.locals, origin) {
+        .Present(source) => {
+            if !state.summarize => return;
+            merge_writes(
+                &state.products.summary.writes,
+                [
+                    {
+                        target: own_input(normalize_input(state, target)),
+                        source: own_input(normalize_input(state, source)),
+                        retention: retention,
+                    }
+                ]
+            );
+        },
+        .Absent => {
+            if state.admission => throw compile_error(
+                span,
+                "a Write parameter cannot retain local or temporary backing"
+            );
+        },
+    }
+}
+
+// Outward stores publish input-relative facts, never body-local binding IDs.
+// Only a unique, precise destination kills the previous references. An element
+// projection can represent several runtime indices, so keep both possibilities.
+const fn update_references(
+    &state: AccessState,
+    destination: ValueID,
+    borrows: [ContainedReference],
+    holds: [ContainedReference],
+    overwrite: bool
+) {
+    let places: [PlaceOrigin] = state.facts[destination.index].places;
+    for origin in places {
+        let holder = origin_local_index(state, origin);
+        if holder == state.locals.length() => continue;
+        let replace = overwrite && places.length() == 1 && !contains_element(origin.path);
+        store_references(&state.locals[holder].borrows, origin.path, borrows, replace);
+        store_references(&state.locals[holder].holds, origin.path, holds, replace);
+    }
+}
+
+const fn record_store(
+    &state: AccessState,
+    target: PlaceOrigin,
+    origins: [ContainedReference],
+    retention: BorrowRetention,
+    span: Span
+) -> void throw CompileError {
+    if origins.is_empty() => return;
+    match target.root {
+        .ParameterReferent(index) => {
+            let boundary = pointer_boundary(
+                state.model,
+                state.parameters[index].value_type,
+                target.path
+            );
+            for reference in origins {
+                var path = if boundary == ~0usize {
+                    target.path
+                } else {
+                    var captured = Vector<PlaceProjection>::from_slice(
+                        target.path.slice(0, boundary)
+                    );
+                    captured.push(.Element);
+                    captured.append(target.path.slice(boundary, target.path.length()));
+                    &&captured
+                };
+                path.append(reference.destination);
+                record_write_source(
+                    &state,
+                    {
+                        parameter: index,
+                        kind: .Contents,
+                        path: path
+                    },
+                    reference.source,
+                    retention,
+                    span
+                )?;
+            }
+            return;
+        },
+        _ => {},
+    }
+    let local = origin_local_index(state, target);
+    assert(local < state.locals.length(), "a stored view has a live holder");
+    match state.output.bindings[state.locals[local].id].origin {
+        .Parameter(index) if state.parameters[index].access == .Write => {
+            for reference in origins {
+                var path = target.path;
+                path.append(reference.destination);
+                record_write_source(
+                    &state,
+                    {
+                        parameter: index,
+                        kind: .Storage,
+                        path: path
+                    },
+                    reference.source,
+                    retention,
+                    span
+                )?;
+            }
+        },
+        _ => check_store(state, state.locals[local].id, origins, span)?,
+    }
+}
+
+const fn current_storage_borrows(
+    state: AccessState,
+    places: [PlaceOrigin],
+    retained: [ContainedReference]
+) -> Vector<ContainedReference> {
+    var origins = Vector<ContainedReference>::from_slice(retained);
+    for place in places {
+        let local = origin_local_index(state, place);
+        if local < state.locals.length() =>
+            merge_references(&origins, references_at(state.locals[local].borrows, place.path));
+    }
+    return origins;
+}
+
+const fn current_storage_holds(
+    state: AccessState,
+    places: [PlaceOrigin],
+    retained: [ContainedReference]
+) -> Vector<ContainedReference> {
+    var origins = Vector<ContainedReference>::from_slice(retained);
+    for place in places {
+        let local = origin_local_index(state, place);
+        if local < state.locals.length() =>
+            merge_references(&origins, references_at(state.locals[local].holds, place.path));
+    }
+    return origins;
+}

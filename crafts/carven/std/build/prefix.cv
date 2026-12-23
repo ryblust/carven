@@ -1,0 +1,515 @@
+import .artifacts using { claim_closed_storage, digest_name }
+import .fingerprint using { Signatures, file_fingerprint, fingerprint, signature_key }
+import .objects using {
+    ObjectFile,
+    current_dependencies,
+    decode_dependencies,
+    object_dependencies,
+    prefix_file,
+    publish_object
+}
+import .platform using { cached_text, canonical, directory, execute, run_timed, write_text }
+import .progress using Progress;
+import std::ascii using is_alphanumeric;
+import std::build using BuildError;
+import std::collections using { HashSet, Lookup }
+import std::compiler using PrecompiledHeader;
+import std::fs using {
+    FileError,
+    FileLock,
+    FileReader,
+    filename,
+    join,
+    link_status,
+    single_link_path,
+    parent,
+    remove,
+    status,
+    write_text_atomic,
+    write_text_new
+}
+import std::utf using starts_with;
+
+private const fn begins(path: str, expected: str) -> bool =>
+    try {
+        let reader = FileReader::open(path)?;
+        let matched = match reader.read(expected.byte_length())? {
+            .End => false,
+            .Data(bytes) =>
+                bytes.length() == expected.byte_length()
+                && str::from_utf8_unchecked(bytes) == expected,
+        };
+        reader.close()?;
+        matched
+    } catch {
+        FileError(_) => false,
+    };
+
+private const fn unshadowed(owner: str, include: str) -> bool =>
+    try {
+        status(join(parent(owner), include))? == .Missing
+    } catch {
+        FileError(_) => false,
+    };
+
+private const fn uses_prefix(generated: str, types: str, header: str) -> bool =>
+    begins(join(generated, types), f"#pragma once\n#include <{header}>\n");
+
+// The producer selects candidates. For quoted includes Clang searches the
+// including file's directory before the group's first -I. The Runtime include
+// uses angles and resolves through the generated root directly.
+const fn prefix_plan(
+    hint: PrecompiledHeader,
+    output: str
+) -> Lookup<PrecompiledHeader> throw BuildError {
+    let generated = canonical(output)?;
+    let prefix = f"{generated}/";
+    if !starts_with(hint.header, prefix) => return .Missing;
+    let header = str::from_utf8_unchecked(
+        hint.header.bytes.slice(prefix.byte_length(), hint.header.byte_length())
+    );
+    let public = "carven/types.hpp";
+    let internal = "carven/private/types.hpp";
+    let uses_public = uses_prefix(generated, public, header);
+    let uses_internal = uses_prefix(generated, internal, header);
+    var selected = HashSet<String>::with_capacity(hint.units.length());
+    for path in hint.units.values() {
+        if (uses_public && begins(path, f"#include \"{public}\"\n") && unshadowed(path, public))
+            || (uses_internal
+                && begins(path, f"#include \"{internal}\"\n")
+                && unshadowed(path, internal))
+        {
+            let owned = path;
+            selected.insert(&&owned);
+        }
+    }
+    if selected.is_empty() => return .Missing;
+    return .Found({
+        header: hint.header,
+        units: &&selected,
+        sdk_includes: hint.sdk_includes,
+        explicit_includes: hint.explicit_includes,
+    });
+}
+
+const fn sdk_spelling(name: str) -> bool {
+    if !starts_with(name, "carven/") => return false;
+    let bytes = name.bytes;
+    var start = 0usize;
+    for index in 0..=bytes.length() {
+        if index == bytes.length() || bytes[index] == 0x2f {
+            if index == start => return false;
+            let part = str::from_utf8_unchecked(bytes.slice(start, index));
+            if part == "." || part == ".." => return false;
+            start = index + 1;
+        } else {
+            let byte = bytes[index];
+            let identifier = is_alphanumeric(byte) || byte == 0x5f;
+            if !identifier && byte != 0x2d && byte != 0x2e => return false;
+        }
+    }
+    return true;
+}
+
+const fn guarded_sdk_header(sdk: str, name: str) -> bool =>
+    try {
+        let file = canonical(join(sdk, name))?;
+        // The product adapter still includes these headers after the PCH is loaded.
+        starts_with(file, f"{sdk}/")
+        && (begins(file, "#pragma once\n") || begins(file, "#pragma once\r\n"))
+    } catch {
+        BuildError(_) => false
+    };
+
+// The built-in adapter enters the SDK first. A generated file at the same
+// include spelling takes precedence, so keep the original product prefix there.
+const fn sdk_prefix(
+    hint: PrecompiledHeader,
+    generated: str,
+    includes: [String],
+    cache: str,
+    publish: bool,
+    immutable: bool
+) -> String throw BuildError {
+    if includes.is_empty() || hint.sdk_includes.is_empty() => return "";
+    let entry = join(generated, "entry");
+
+    var text: String = "#pragma once\n";
+    for name in hint.sdk_includes {
+        if !sdk_spelling(name) => return "";
+        text.append_format(f"#include <{name}>\n");
+    }
+    if !begins(hint.header, text) || (immutable && cached_text(hint.header) != text) => return "";
+    let sdk = canonical(includes[0])?;
+    for name in hint.sdk_includes {
+        if !unshadowed(entry, name) || !guarded_sdk_header(sdk, name) => return "";
+    }
+
+    let root = join(cache, "headers");
+    let path = join(root, f"{fingerprint([], [text])}.hpp");
+    if cached_text(path) != text {
+        if !publish => return "";
+        directory(root)?;
+        try {
+            write_text_new(path, text)?;
+        } catch {
+            FileError(_) => return "",
+        }
+        if cached_text(path) != text => return "";
+    }
+    return canonical(path)?;
+}
+
+const fn shared_arguments(arguments: [String], generated: str) -> Vector<String> throw BuildError {
+    let relative = f"-I{generated}";
+    let absolute = f"-I{canonical(generated)?}";
+    var result: Vector<String> = [];
+    for argument in arguments {
+        if argument != relative && argument != absolute => result.push(argument);
+    }
+    return result;
+}
+
+struct SharedPrefix {
+    header: String,
+    arguments: Vector<String>,
+    root: String,
+    identity: String,
+    publish: bool,
+    immutable: bool,
+}
+
+// Compare preprocessing with the same physical source and ordered options.
+// Macro definitions and line markers are part of the result. A header lookup
+// affected by the product's generated root must keep its product-local prefix.
+private const fn scan(
+    header: String,
+    arguments: [String],
+    identity: str,
+    root: str,
+    flag: str,
+    publish: bool
+) -> String throw BuildError {
+    let output = join(root, "prefix.ii");
+    let dependencies = join(root, "prefix-scan.d");
+    var command = Vector<String>::from_slice(arguments);
+    command.append(
+        [
+            "-E",
+            "-dD",
+            "-Wno-pragma-once-outside-header",
+            flag,
+            "-MF",
+            dependencies,
+            "-MT",
+            "object",
+            "-x",
+            "c++",
+            header,
+            "-o",
+            output,
+        ]
+    );
+    let action = ObjectFile {
+        source: header,
+        path: output,
+        dependency_file: dependencies,
+        state_file: join(root, "prefix-scan.state"),
+        command: &&command,
+        ...
+    };
+    var before = Signatures::new();
+    var paths: Vector<String> = [];
+    if current_dependencies(action, identity, &before, &paths) != 0 {
+        return action.path;
+    }
+    if !publish => return "";
+    directory(root)?;
+    write_text(action.state_file, "")?;
+    if execute(action.command, "")? != 0 => return "";
+    paths = object_dependencies(action);
+    var after = Signatures::new();
+    publish_object(action, identity, &after, &paths)?;
+    return action.path;
+}
+
+private const fn rewrite_includes(
+    header: str,
+    options: [String],
+    output: str
+) -> bool throw BuildError {
+    var command = Vector<String>::from_slice(options);
+    command.append(
+        [
+            "-E",
+            "-frewrite-includes",
+            "-Wno-pragma-once-outside-header",
+            "-x",
+            "c++",
+            header,
+            "-o",
+            output
+        ]
+    );
+    return execute(command, "")? == 0;
+}
+
+// Expanded tokens omit condition evaluations that can change the state carried
+// into the consuming unit. Compare Clang's include rewrites as well. Keep only
+// the verdict for these two current scan receipts after the comparison.
+private const fn same_prefix(
+    shared: SharedPrefix,
+    arguments: [String],
+    role: str,
+    common: str
+) -> bool {
+    let root = parent(role);
+    let cache = parent(common);
+    let role_deps = join(root, "prefix-scan.d");
+    let shared_deps = join(cache, "prefix-scan.d");
+    let inputs: [String; 6] = [
+        role,
+        common,
+        role_deps,
+        shared_deps,
+        join(root, "prefix-scan.state"),
+        join(cache, "prefix-scan.state")
+    ];
+    let version: [String; 1] = ["prefix-conditions-v1"];
+    let stamp = signature_key(inputs, version);
+    if stamp.is_empty() => return false;
+    let verdict = join(root, "prefix-conditions.state");
+    let saved = cached_text(verdict);
+    if saved == stamp => return true;
+    let mismatch = f"mismatch\n{stamp}";
+    if saved == mismatch => return false;
+    let local_trace = join(root, "role-conditions.ii");
+    let shared_trace = join(root, "shared-conditions.ii");
+    let comparison = try {
+        if cached_text(role_deps) != cached_text(shared_deps) { 1 }
+        else {
+            let tokens = execute(["/usr/bin/cmp", "-s", role, common], "")?;
+            if tokens != 0 { tokens }
+            else if rewrite_includes(shared.header, arguments, local_trace)?
+                && rewrite_includes(shared.header, shared.arguments, shared_trace)?
+            {
+                execute(["/usr/bin/cmp", "-s", local_trace, shared_trace], "")?
+            } else { -1 }
+        }
+    } catch {
+        BuildError(_) => -1,
+    };
+    return try {
+        remove(local_trace)?;
+        remove(shared_trace)?;
+        if (comparison == 0 || comparison == 1) && signature_key(inputs, version) == stamp {
+            write_text_atomic(verdict, if comparison == 0 { stamp } else { mismatch })?;
+            comparison == 0
+        } else { false }
+    } catch {
+        FileError(_) => false,
+    };
+}
+
+// The first accepted producer keeps its PCH and its actual compiler receipt.
+// The digest only indexes that producer. New search environments compare their
+// independently accepted bytes before handing the same path to their consumers.
+private const fn producer_record(path: String, header: String, &observed: Signatures) -> String {
+    let variant = parent(path);
+    let owner = filename(parent(variant));
+    let version = filename(variant);
+    if !digest_name(owner, "", "", 32) || !digest_name(version, "", "", 32) => return "";
+    let stamp = observed.key(
+        [path, join(variant, "runtime-prefix.d"), join(variant, "runtime-prefix.state")],
+        [header]
+    );
+    return if stamp.is_empty() { "" } else { f"{owner}{version}{stamp}" };
+}
+
+private const fn accepted_path(
+    shared: SharedPrefix,
+    reference: String,
+    &observed: Signatures
+) -> String {
+    if observed.frames([reference]).is_empty() => return "";
+    let text = cached_text(reference);
+    if text.byte_length() <= 64
+        || (text.bytes[32] & 0xc0) == 0x80
+        || (text.bytes[64] & 0xc0) == 0x80 =>
+        return "";
+    let owner = str::from_utf8_unchecked(text.bytes.slice(0, 32));
+    let version = str::from_utf8_unchecked(text.bytes.slice(32, 64));
+    if !digest_name(owner, "", "", 32) || !digest_name(version, "", "", 32) => return "";
+    let path = join(join(join(shared.root, owner), version), "runtime-prefix.pch");
+    let direct = join(join(join(parent(parent(reference)), owner), version), "runtime-prefix.pch");
+    if single_link_path(direct) != direct => return "";
+    return if producer_record(path, shared.header, &observed) == text { path } else { "" };
+}
+
+private const fn byte_stamp(
+    signed: String,
+    accepted: String,
+    reference: String,
+    &observed: Signatures
+) -> String =>
+    observed.key([signed, join(parent(signed), "runtime-prefix.state"), accepted, reference], []);
+
+// Add the equality proof and both producer receipts to the caller's watched set.
+const fn current_prefix_bytes(
+    shared: SharedPrefix,
+    signed: String,
+    &observed: Signatures
+) -> String {
+    let receipt = join(parent(signed), "prefix-bytes.state");
+    if observed.frames([receipt]).is_empty() => return "";
+    let saved = cached_text(receipt);
+    if saved.byte_length() <= 32 || (saved.bytes[32] & 0xc0) == 0x80 => return "";
+    let key = str::from_utf8_unchecked(saved.bytes.slice(0, 32));
+    if !digest_name(key, "", "", 32) => return "";
+    let reference = try {
+        join(join(canonical(shared.root)?, "accepted"), f"{key}.ref")
+    } catch {
+        BuildError(_) => "",
+    };
+    if reference.is_empty() => return "";
+    let path = accepted_path(shared, reference, &observed);
+    if path.is_empty() => return "";
+    let stamp = byte_stamp(signed, path, reference, &observed);
+    return if !stamp.is_empty() && saved == f"{key}{stamp}" { path } else { "" };
+}
+
+private const fn physical_prefix(signed: String, shared: SharedPrefix) -> String {
+    try {
+        let root = join(canonical(shared.root)?, "accepted");
+        if !claim_closed_storage(root) => return signed;
+        var seen = Signatures::new();
+        let existing = current_prefix_bytes(shared, signed, &seen);
+        if !existing.is_empty() => return existing;
+        let before = producer_record(signed, shared.header, &seen);
+        if before.is_empty() => return signed;
+        let key = file_fingerprint(signed);
+        if key.is_empty() => return signed;
+        let reference = join(root, f"{key}.ref");
+        if link_status(reference)? == .Missing => write_text_new(reference, before)?;
+        var selected = Signatures::new();
+        let path = accepted_path(shared, reference, &selected);
+        if path.is_empty() => return signed;
+        let stamp = byte_stamp(signed, path, reference, &selected);
+        if stamp.is_empty()
+            || (path != signed && execute(["/usr/bin/cmp", "-s", signed, path], "")? != 0) =>
+            return signed;
+        var after = Signatures::new();
+        if producer_record(signed, shared.header, &after) != before
+            || accepted_path(shared, reference, &after) != path
+            || byte_stamp(signed, path, reference, &after) != stamp =>
+            return signed;
+        write_text_atomic(join(parent(signed), "prefix-bytes.state"), f"{key}{stamp}")?;
+        return path;
+    } catch {
+        BuildError(_) | FileError(_) => return signed,
+    }
+}
+
+const fn share_prefix(
+    shared: SharedPrefix,
+    arguments: [String],
+    identity: str,
+    root: str,
+    flag: str,
+    progress: Progress,
+    &signed: String
+) -> String throw BuildError {
+    if shared.header.is_empty() => return "";
+    var key = shared.arguments;
+    key.append([shared.header, shared.identity, flag]);
+    let cache = join(shared.root, fingerprint([], key));
+    // Hold the shared scan lease only during prefix preparation. Published
+    // PCH variants keep distinct paths while earlier clients are compiling.
+    let lease: Lookup<FileLock> = if shared.immutable {
+        directory(cache)?;
+        try {
+            FileLock::acquire(join(cache, ".lock"), true, false)?
+        } catch {
+            FileError(_) => .Missing,
+        }
+    } else { .Missing };
+    if shared.immutable {
+        match lease {
+            .Missing => return "",
+            .Found(_) => {},
+        }
+    }
+    let common = scan(
+        shared.header,
+        shared.arguments,
+        shared.identity,
+        cache,
+        flag,
+        shared.publish
+    )?;
+    if common.is_empty() => return "";
+    let actual = scan(shared.header, arguments, identity, root, flag, true)?;
+    if actual.is_empty() || !same_prefix(shared, arguments, actual, common) => return "";
+    var variant = cache;
+    if shared.immutable {
+        let files = decode_dependencies(cached_text(join(cache, "prefix-scan.d")));
+        let stamp = signature_key(files, []);
+        if files.is_empty() || stamp.is_empty() => return "";
+        variant = join(cache, fingerprint([], [stamp]));
+    }
+    if shared.publish {
+        signed = ensure_prefix(
+            shared.header,
+            shared.arguments,
+            shared.identity,
+            variant,
+            flag,
+            shared.immutable,
+            progress
+        )?;
+        if signed.is_empty() => return "";
+        return if shared.immutable { physical_prefix(signed, shared) } else { signed };
+    }
+    let action = prefix_file(shared.header, shared.arguments, cache, flag);
+    var before = Signatures::new();
+    var paths: Vector<String> = [];
+    if current_dependencies(action, shared.identity, &before, &paths) == 0 => return "";
+    signed = action.path;
+    return signed;
+}
+
+const fn ensure_prefix(
+    header: String,
+    arguments: [String],
+    identity: str,
+    root: str,
+    flag: str,
+    immutable: bool,
+    progress: Progress
+) -> String throw BuildError {
+    directory(root)?;
+    let action = prefix_file(header, arguments, root, flag);
+    var before = Signatures::new();
+    var paths: Vector<String> = [];
+    if current_dependencies(action, identity, &before, &paths) == 0 {
+        // A past consumer may still be reading this variant. An incomplete
+        // or damaged variant must fall back without replacing its files.
+        if immutable {
+            let empty = try {
+                link_status(action.path)? == .Missing
+                && link_status(action.dependency_file)? == .Missing
+                && link_status(action.state_file)? == .Missing
+            } catch {
+                FileError(_) => false,
+            };
+            if !empty => return "";
+        }
+        write_text(action.state_file, "")?;
+        progress.stage("Precompiling");
+        run_timed("Precompile C++ headers", action.command)?;
+        paths = object_dependencies(action);
+        var after = Signatures::new();
+        publish_object(action, identity, &after, &paths)?;
+    }
+    return action.path;
+}

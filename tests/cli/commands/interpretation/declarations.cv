@@ -1,3 +1,0 @@
-fn unused() {
-    println("must not run");
-}

@@ -1,3 +1,5 @@
+import std::simd using { mask32, u8x16, u8x32 }
+
 // Lookup4-style adjacent-byte classification. Each bit denotes a constraint;
 // intersecting the three nibble tables selects the applicable constraints.
 // Algorithm reference: simdutf/src/generic/utf8_validation/utf8_lookup4_algorithm.h.
@@ -61,18 +63,41 @@ private const current_high = classification_table(2);
 
 // previous is zero at a scalar boundary, or the preceding validated full block.
 // An unfinished suffix is allowed; the next block or scalar tail checks it.
-const fn invalid_utf8_block(previous: u8x32, current: u8x32) -> mask32 {
+private const fn invalid_utf8_block(previous: u8x32, current: u8x32) -> mask32 {
     let prev1 = previous.extract(current, 31);
     let prev2 = previous.extract(current, 30);
     let prev3 = previous.extract(current, 29);
     let adjacent = previous_high.lookup(prev1.shift_right(4))
-        & previous_low.lookup(prev1 & 15)
-        & current_high.lookup(current.shift_right(4));
+    & previous_low.lookup(prev1 & 15)
+    & current_high.lookup(current.shift_right(4));
     let required = ((prev2 >= 0xe0) ^ (prev3 >= 0xf0)).select(
         u8x32::splat(two_continuations),
         u8x32::splat(0)
     );
-    // Reject forbidden leads immediately, including the last byte of a feed.
-    // Adjacent-pair rules alone could defer their rejection until the next byte.
-    return ((adjacent ^ required) != 0) | ((current & 0xfe) == 0xc0) | (current >= 0xf5);
+    return (adjacent ^ required) != 0;
+}
+
+// Start at a scalar boundary. Check the final lead when restoring the DFA:
+// adjacent-byte constraints can only reject C0/C1 and F5..FF on their successor.
+const fn scan_blocks(bytes: [u8], start: usize) -> usize {
+    var index = start;
+    var previous = u8x32::splat(0);
+    while bytes.length() - index >= 32 {
+        let current = u8x32::load(bytes, index);
+        let ascii = !((previous | current) >= 0x80).any();
+        if !ascii && invalid_utf8_block(previous, current).any() => break;
+        previous = current;
+        index += 32;
+        if !ascii => continue;
+        // Skipped blocks are all ASCII. The preceding ASCII block is still
+        // equivalent for the boundary checks when non-ASCII input resumes.
+        while bytes.length() - index >= 128 {
+            let window = bytes.slice(index, index + 128);
+            let first = u8x32::load(window, 0) | u8x32::load(window, 32);
+            let second = u8x32::load(window, 64) | u8x32::load(window, 96);
+            if ((first | second) >= 0x80).any() => break;
+            index += 128;
+        }
+    }
+    return index;
 }

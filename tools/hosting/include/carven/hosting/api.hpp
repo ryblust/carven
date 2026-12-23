@@ -112,6 +112,10 @@ struct HostLimits final {
     std::size_t steps;
     std::size_t byte_work;
     std::size_t aggregate_work;
+    std::size_t value_bytes;
+    std::size_t value_elements;
+    std::size_t value_depth;
+    std::size_t call_depth;
 };
 
 struct HostOutput final {
@@ -154,6 +158,8 @@ struct HostNativeType final {
         HostLimits&,
         std::size_t
     ) noexcept;
+    bool (*alive)(const HostObjectRef&) noexcept;
+    std::size_t (*work)(const HostObjectRef&) noexcept;
 };
 
 enum class HostCppOperationKind { Function, Method, Field, Conversion };
@@ -231,6 +237,7 @@ private:
         void (*cancel)(void*, std::uint64_t) noexcept;
         carven::runtime::hosting::detail::Binding native;
         std::optional<HostServiceEffects> static_effects;
+        HostTypedCall vm_call = nullptr;
     };
 
     explicit HostServiceBinding(State state) noexcept;
@@ -349,7 +356,7 @@ private:
         std::expected<std::unique_ptr<HostCall>, HostError> (*prepare)(
             std::span<const HostValue>,
             const HostCallContract&,
-            HostLimits
+            HostCallContext&
         ) noexcept;
     };
 
@@ -485,6 +492,17 @@ private:
     friend class HostSession;
 };
 
+struct HostCodeState;
+
+// Retains only the selected code, including entries inherited by partial reloads.
+// The host owns application state, pending requests and compensation for effects.
+class HostCodeSnapshot final {
+private:
+    explicit HostCodeSnapshot(std::shared_ptr<const HostCodeState> code) noexcept;
+    std::shared_ptr<const HostCodeState> code;
+    friend class HostSession;
+};
+
 // Session/task/object/subscription controls are serialized by the host. Provider
 // and output callbacks must not reenter them. Request completion and event post
 // are thread-safe and never resume source inline.
@@ -510,15 +528,24 @@ public:
         HostSourceResolver dependencies = {.context = nullptr, .resolve = nullptr}
     ) noexcept -> std::expected<HostSession, HostError>;
 
-    // Replaces registered entries with matching non-private source functions.
-    // Omitted or private declarations leave the existing implementation in place.
-    // All candidates are checked before publication. Admitted calls keep their code.
-    auto reload(std::string_view text) noexcept -> std::expected<void, HostError>;
+    // Names in required must be visible in this candidate. Missing or private
+    // optional compiled entries retain their current implementation. All matching
+    // compiled signatures are checked before publication. Admitted calls keep their code.
+    auto reload(
+        std::string_view text,
+        std::span<const std::string_view> required = {}
+    ) noexcept -> std::expected<void, HostError>;
     auto reload(
         std::span<const HostSource> batch,
-        HostSourceResolver dependencies = {.context = nullptr, .resolve = nullptr}
+        HostSourceResolver dependencies = {.context = nullptr, .resolve = nullptr},
+        std::span<const std::string_view> required = {}
     ) noexcept -> std::expected<void, HostError>;
-    // Borrow ends on successful reload or close.
+    // Restoring in the same open session does not load sources or replay effects.
+    // As for reload, only future admissions see the change.
+    auto snapshot_code() const noexcept -> std::expected<HostCodeSnapshot, HostError>;
+    auto restore(const HostCodeSnapshot& snapshot) noexcept -> std::expected<void, HostError>;
+
+    // Borrow ends on successful reload, restore or close.
     auto diagnostics() const noexcept -> std::string_view;
     HostSession(const HostSession&) = delete;
     HostSession(HostSession&&) noexcept;
@@ -546,5 +573,14 @@ public:
 
 private:
     explicit HostSession(std::unique_ptr<HostSessionState> state) noexcept;
+    auto publish(
+        std::shared_ptr<const HostProgramState> program,
+        std::span<const std::string_view> required
+    ) noexcept -> std::expected<void, HostError>;
+    auto enqueue_named(
+        std::string_view name,
+        std::span<const HostValue> arguments,
+        const std::shared_ptr<HostTaskState>& task
+    ) noexcept -> std::expected<void, HostError>;
     std::unique_ptr<HostSessionState> state;
 };

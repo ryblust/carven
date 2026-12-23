@@ -1,0 +1,512 @@
+import .discovery using { Discovery, ModuleRequest, provided_source }
+import .model using {
+    Compilation,
+    ModuleError,
+    ModuleSyntaxError,
+    ParsedModule,
+    RecoveredModule,
+    module_error,
+    project_error
+}
+import .path using { anchor_header, module_name, normalized_path, write_module_name }
+import frontend.lexing.concrete using ConcreteTokens;
+import frontend.lexing.scan using { LexedSource, lex, lex_concrete }
+import frontend.parsing.parse using { parse, parse_recovering, parse_syntax_errors }
+import frontend.parsing.tree using SyntaxFile;
+import source.excerpt using excerpt;
+import source.text using { CompileError, SourceSnapshot, position }
+import std::collections using HashMap;
+import std::compiler.timing using { begin_phase, end_phase }
+
+private const fn resolve_headers(path: str, &syntax: SyntaxFile) {
+    for index in 0..syntax.headers.length() {
+        var resolved = String {};
+        match syntax.headers[index].path {
+            .Angle(_) => continue,
+            .Quoted(relative) => { resolved = anchor_header(path, relative); },
+        }
+        syntax.headers[index].path = .Quoted(&&resolved);
+    }
+}
+
+private const syntax_error_limit = 8usize;
+
+private const fn includes_syntax_error(errors: [ModuleSyntaxError], start: u32) -> bool {
+    for issue in errors {
+        if issue.span.start == start => return true;
+    }
+    return false;
+}
+
+private const fn syntax_failure(
+    source: SourceSnapshot,
+    tokens: LexedSource,
+    first: CompileError
+) -> ModuleError {
+    var result = module_error(source, first);
+    for error in parse_syntax_errors(source.bytes, tokens, syntax_error_limit) {
+        if result.additional_syntax_errors.length() == syntax_error_limit - 1 => break;
+        if error.span.start == first.span.start
+            || includes_syntax_error(result.additional_syntax_errors, error.span.start) =>
+            continue;
+        result.additional_syntax_errors.push({
+            code: error.code,
+            span: error.span,
+            position: position(source.bytes, error.span.start as usize),
+            message: error.message,
+            help: error.help,
+            excerpt: excerpt(source.bytes, error.span),
+        });
+    }
+    return result;
+}
+
+// One file owns all syntax IDs and source bytes; parsing never discovers files.
+const fn parse_module_input(
+    name: str,
+    &&source: SourceSnapshot,
+    concrete: ptr<&ConcreteTokens>
+) -> ParsedModule throw ModuleError {
+    if concrete != nullptr => *concrete = ConcreteTokens {};
+    begin_phase("Lexing");
+    let tokens = try {
+        if concrete != nullptr { lex_concrete(source.bytes, false, &concrete->trivia)? }
+        else { lex(source.bytes)? }
+    } catch {
+        CompileError(error) => {
+            end_phase("Lexing");
+            throw module_error(source, error);
+        },
+    };
+    end_phase("Lexing");
+    begin_phase("Parsing");
+    try {
+        var syntax = parse(source.bytes, tokens)?;
+        resolve_headers(source.path, &syntax);
+        end_phase("Parsing");
+        if concrete != nullptr => concrete->tokens = (&&tokens).tokens;
+        return {
+            name: name,
+            source: &&source,
+            syntax: &&syntax,
+            ...
+        };
+    } catch {
+        CompileError(error) => {
+            let failure = syntax_failure(source, tokens, error);
+            end_phase("Parsing");
+            throw failure;
+        },
+    }
+}
+
+const fn parse_module(name: str, &&source: SourceSnapshot) -> ParsedModule throw ModuleError =>
+    parse_module_input(name, &&source, nullptr)?;
+
+const fn recover_lexed_module(
+    name: str,
+    &&source: SourceSnapshot,
+    tokens: LexedSource
+) -> RecoveredModule {
+    var issues: Vector<ModuleError> = [];
+    let recovered = parse_recovering(source.bytes, tokens);
+    for issue in recovered.issues {
+        issues.push(module_error(source, issue));
+    }
+    var syntax = (&&recovered).syntax;
+    resolve_headers(source.path, &syntax);
+    return {
+        module: {
+            name: name,
+            source: &&source,
+            syntax: &&syntax,
+            ...
+        },
+        issues: &&issues,
+    };
+}
+
+const fn parse_module_recovering(name: str, &&source: SourceSnapshot) -> RecoveredModule {
+    try {
+        let tokens = lex(source.bytes)?;
+        return recover_lexed_module(name, &&source, tokens);
+    } catch {
+        CompileError(error) => {
+            let issue = module_error(source, error);
+            return {
+                module: {
+                    name: name,
+                    source: &&source,
+                    ...
+                },
+                issues: [issue],
+            };
+        },
+    }
+}
+
+const test "Modules: module preparation anchors quoted headers at their source directory" {
+    let source = SourceSnapshot {
+        path: "src/vendor/bridge.cv",
+        bytes: Vector<u8>::from_slice(
+            "import \"detail/io.hpp\" using vendor::api as native; import <vector>; fn main() {}".bytes
+        ),
+    };
+    try {
+        let module = parse_module("vendor.bridge", &&source)?;
+        check(
+            match module.syntax.headers[0].path {
+                .Quoted(path) => path == "src/vendor/detail/io.hpp",
+                _ => false,
+            }
+        );
+        check(
+            match module.syntax.headers[1].path {
+                .Angle(path) => path == "vector",
+                _ => false,
+            }
+        );
+        check(
+            match module.syntax.headers[0].selection {
+                .Explicit(names) =>
+                    names.length() == 1
+                    && names[0].local_name == "native"
+                    && names[0].path.global
+                    && names[0].path.parts[0].name == "vendor",
+                _ => false,
+            }
+        );
+    } catch {
+        ModuleError(failure) => fail(failure.message),
+    }
+}
+
+private enum Candidate {
+    Unique(usize),
+    Ambiguous,
+}
+
+// Validate paths eagerly, but diagnose collisions only when a name is requested.
+private const fn inventory(
+    sources: [SourceSnapshot]
+) -> HashMap<String, Candidate> throw ModuleError {
+    var names = HashMap<String, Candidate>::with_capacity(sources.length());
+    for index in 0..sources.length() {
+        var name = String {};
+        write_module_name(sources[index].path, &name)?;
+        let found = names.find_mut(name);
+        if found == nullptr {
+            let candidate = Candidate::Unique(index);
+            names.insert(&&name, &&candidate);
+        } else {
+            *found = .Ambiguous;
+        }
+    }
+    return names;
+}
+
+private const fn snapshot(
+    sources: [SourceSnapshot],
+    names: HashMap<String, Candidate>,
+    request: ModuleRequest
+) -> SourceSnapshot throw ModuleError {
+    if !request.source_required => return provided_source(request.name);
+    let found = names.find(request.name);
+    if found == nullptr =>
+        throw project_error(request.name, f"cannot find source for module '{request.name}'");
+    match *found {
+        .Unique(index) => return sources[index],
+        .Ambiguous => throw project_error(
+            request.name,
+            f"multiple sources define module '{request.name}'"
+        ),
+    }
+}
+
+// Snapshots have one physical entry. Only dependencies can be skipped in a partial project.
+private const fn collect_sources(
+    sources: [SourceSnapshot],
+    path: str,
+    physical: str,
+    const recovering: bool,
+    &issues: Vector<ModuleError>
+) -> Compilation throw ModuleError {
+    let entry = module_name(path)?;
+    let names = inventory(sources)?;
+    var discovery = Discovery::new(entry);
+    while {
+        let step = const if recovering { discovery.next_observation()? } else { discovery.next()? };
+        match step {
+            .Complete => return discovery.finish(),
+            .Load(request) => {
+                var source = SourceSnapshot {};
+                try {
+                    source = snapshot(sources, names, request)?;
+                } catch {
+                    ModuleError(error) => {
+                        let issue = discovery.attach(request, error);
+                        const if recovering {
+                            match request.origin {
+                                .Entry => throw issue,
+                                .Dependency(_, _) => {
+                                    issues.push(&&issue);
+                                    continue;
+                                },
+                            }
+                        } else {
+                            throw issue;
+                        }
+                    },
+                }
+
+                let module = const if recovering {
+                    if request.source_required => source.path = normalized_path(source.path)?;
+                    match request.origin {
+                        .Entry if source.path != physical =>
+                            throw project_error(path, "the observed document was not supplied"),
+                        _ => {},
+                    }
+                    let recovered = parse_module_recovering(request.name, &&source);
+                    issues.append(recovered.issues);
+                    (&&recovered).module
+                } else {
+                    match request.origin {
+                        .Entry if normalized_path(source.path)? != physical =>
+                            throw project_error(path, "the entry source was not provided"),
+                        _ => {},
+                    }
+                    parse_module(request.name, &&source)?
+                };
+                discovery.supply(&&module);
+            },
+        }
+    }
+}
+
+const fn prepare_sources(
+    sources: [SourceSnapshot],
+    entry_path: str
+) -> Compilation throw ModuleError {
+    var issues: Vector<ModuleError> = [];
+    return collect_sources(sources, entry_path, normalized_path(entry_path)?, false, &issues)?;
+}
+
+const fn recover_sources(
+    sources: [SourceSnapshot],
+    document_path: str,
+    &issues: Vector<ModuleError>
+) -> (Compilation, String) throw ModuleError {
+    let physical = normalized_path(document_path)?;
+    let project = collect_sources(sources, document_path, physical, true, &issues)?;
+    return (&&project, &&physical);
+}
+
+const test "Modules: an entry selects its physical snapshot while imports select logical modules" {
+    let sources: Vector<SourceSnapshot> = [
+        {
+            path: "main.cv",
+            bytes: Vector<u8>::from_slice("fn main() {}".bytes)
+        }
+    ];
+    try {
+        let project = prepare_sources(sources, "./src/../main.cv")?;
+        check(project.modules[0].source.path == "main.cv");
+    } catch {
+        ModuleError(error) => fail(error.message),
+    }
+    try {
+        prepare_sources(sources, "src/main.cv")?;
+        fail("a different physical source replaced the requested entry");
+    } catch {
+        ModuleError(error) => {
+            check(error.path == "src/main.cv");
+            match error.location {
+                .Path => {},
+                .Source(_, _) => fail("an absent entry has no source snapshot"),
+            }
+        },
+    }
+}
+
+const test "Modules: source discovery ignores unrequested damaged files and follows cycles" {
+    try {
+        let project = prepare_sources(
+            [
+                {
+                    path: "src/main.cv",
+                    bytes: Vector<u8>::from_slice("import helper using answer; fn main() {}".bytes),
+                },
+                {
+                    path: "helper.cv",
+                    bytes: Vector<u8>::from_slice(
+                        "import main using main; fn answer() -> i32 => 42;".bytes
+                    ),
+                },
+                {
+                    path: "unused.cv",
+                    bytes: Vector<u8>::from_slice("this is damaged source".bytes),
+                },
+                {
+                    path: "src/unused.cv",
+                    bytes: []
+                },
+            ],
+            "src/main.cv"
+        )?;
+        var found_entry = false;
+        var found_helper = false;
+        for module in project.modules {
+            if module.name == "main" => found_entry = true;
+            else if module.name == "helper" => found_helper = true;
+            else => fail("unrequested source entered the compilation");
+        }
+        check(found_entry && found_helper);
+    } catch {
+        ModuleError(error) => fail(error.message),
+    }
+}
+
+const test "Modules: source discovery attributes a missing dependency to its importing file" {
+    try {
+        prepare_sources(
+            [
+                {
+                    path: "src/main.cv",
+                    bytes: Vector<u8>::from_slice(
+                        "import missing using answer; fn main() {}".bytes
+                    ),
+                }
+            ],
+            "src/main.cv"
+        )?;
+        fail("missing source was accepted");
+    } catch {
+        ModuleError(error) => {
+            check(error.path == "src/main.cv");
+            match error.location {
+                .Source(span, _) => check(span.end > span.start),
+                .Path => fail("a missing import lost its source location"),
+            }
+        },
+    }
+}
+
+const test "Modules: source discovery loads ordinary core declarations through one source module" {
+    try {
+        let project = prepare_sources(
+            [
+                {
+                    path: "src/main.cv",
+                    bytes: Vector<u8>::from_slice(
+                        "import std::core using String; import helper using answer; fn main() {}".bytes
+                    ),
+                },
+                {
+                    path: "helper.cv",
+                    bytes: Vector<u8>::from_slice(
+                        "import std::core using Extra; fn answer() {}".bytes
+                    ),
+                },
+                {
+                    path: "crafts/carven/std/core.cv",
+                    bytes: Vector<u8>::from_slice(
+                        "import std::extra using value; export struct Extra {}".bytes
+                    ),
+                },
+                {
+                    path: "crafts/carven/std/extra.cv",
+                    bytes: Vector<u8>::from_slice("export fn value() {}".bytes),
+                },
+            ],
+            "src/main.cv"
+        )?;
+        var found_source = false;
+        var found_extra = false;
+        for module in project.modules {
+            if module.name == "crafts.carven.std.core" {
+                found_source = module.source.path == "crafts/carven/std/core.cv";
+            }
+            if module.name == "crafts.carven.std.extra" => found_extra = true;
+        }
+        var core_edge = false;
+        var source_edge = false;
+        for edge in project.dependencies {
+            if edge.imported != "crafts.carven.std.core" => continue;
+            if edge.importer == "main" => core_edge = !edge.source_required;
+            if edge.importer == "helper" => source_edge = edge.source_required;
+            check(edge.span.end > edge.span.start);
+        }
+        check(found_source && found_extra && core_edge && source_edge);
+    } catch {
+        ModuleError(error) => fail(error.message),
+    }
+}
+
+test "Modules: provided imports and user methods need no source from the SDK" {
+    let source = r"""
+        import std::core using i32 as Count;
+        import std::meta using meta;
+        import std::simd using *;
+
+        class X {
+            n: Count,
+            const fn new(n: Count) -> X => X { n: n };
+            const fn contains(self, n: Count) -> bool => self.n == n;
+            const fn index_of(self, n: Count) -> Count => self.n - n;
+        }
+
+        fn main() {
+            assert(X::new(5).contains(5));
+            assert(X::new(5).index_of(4) == 1);
+        }
+        """;
+    try {
+        prepare_sources(
+            [
+                {
+                    path: "src/main.cv",
+                    bytes: Vector<u8>::from_slice(source.bytes)
+                }
+            ],
+            "src/main.cv"
+        )?;
+    } catch {
+        ModuleError(error) => fail(error.message),
+    }
+}
+
+test "Modules: receiver methods depend only on source types in their contracts" {
+    let methods = r"""
+        fn sample(&values: Vector<i32>, low: i32, high: i32) {
+            values.truncate(2);
+            let tail = values.pop();
+            assert(values.contains(tail.min(high).max(low).clamp(low, high)));
+        }
+        """;
+    let lookup = "fn position(xs: [i32]) { let found = xs.index_of(1); }";
+    try {
+        var files: Vector<SourceSnapshot> = [
+            {
+                path: "main.cv",
+                bytes: Vector<u8>::from_slice(methods.bytes)
+            }
+        ];
+        let plain = prepare_sources(files, "main.cv")?;
+        check(plain.dependencies.is_empty());
+        files[0].bytes.append(lookup.bytes);
+        files.push({
+            path: "crafts/carven/std/collections.cv",
+            bytes: Vector<u8>::from_slice("export enum Lookup<T> { Missing, Found(T) }".bytes)
+        });
+        let project = prepare_sources(files, "main.cv")?;
+        require(project.dependencies.length() == 1);
+        let dependency = project.dependencies[0];
+        check(dependency.imported == "crafts.carven.std.collections" && dependency.source_required);
+        var issues: Vector<ModuleError> = [];
+        let (observed, _) = recover_sources(files, "main.cv", &issues)?;
+        require(issues.is_empty() && observed.dependencies.length() == 1);
+        check(observed.dependencies[0].imported == dependency.imported);
+    } catch {
+        ModuleError(error) => fail(error.message),
+    }
+}

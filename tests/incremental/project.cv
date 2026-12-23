@@ -1,0 +1,185 @@
+import tests.support.product using { ProductError, read_product }
+import std::fs using {
+    FileError,
+    copy_file_if_different,
+    create_directories,
+    filename,
+    files,
+    join,
+    parent,
+    read_text,
+    rename_new,
+    write_text
+}
+import std::json using JSONValueError;
+import std::process using { ProcessError, run, run_with }
+import std::utf using { TextSplit, contains, ends_with, find }
+
+struct VerificationError {
+    message: String
+}
+
+// Keep captures beside the project so they cannot affect native header lookup.
+fn fixture_project(directory: str, name: str) -> String throw FileError {
+    let work = join(directory, f"{name}/project");
+    create_directories(work)?;
+    copy_file_if_different("tests/fixtures/incremental/build.cv", join(work, "build.cv"))?;
+    return work;
+}
+
+fn expect(condition: bool, message: str) throw VerificationError {
+    if !condition => throw VerificationError { message: message };
+}
+
+const fn split_marker(text: str, marker: str) -> TextSplit {
+    assert(!marker.is_empty(), "a verification marker must contain text");
+    return match find(text, marker) {
+        .Found(start) => {
+            found: true,
+            before: str::from_utf8_unchecked(text.bytes.slice(0, start)),
+            after: str::from_utf8_unchecked(
+                text.bytes.slice(start + marker.byte_length(), text.byte_length())
+            ),
+        },
+        .Missing => {
+            found: false,
+            before: text,
+            after: ""
+        },
+    };
+}
+
+fn build(
+    compiler: str,
+    work: str,
+    name: str,
+    succeeds: bool
+) throw FileError + ProcessError + VerificationError {
+    let logs = parent(work);
+    let diagnostic = join(logs, f"{name}.error.log");
+    let result = run_with(
+        compiler,
+        ["build"],
+        {
+            directory: work,
+            stdout: join(logs, f"{name}.log"),
+            stderr: diagnostic,
+        }
+    )?;
+    if (result == 0) != succeeds => throw VerificationError {
+        message: f"unexpected incremental build result for {name}: {read_text(diagnostic)?}",
+    };
+}
+
+fn execute(work: str, expected: str) throw FileError + ProcessError + VerificationError {
+    let output = join(parent(work), "execution.log");
+    expect(
+        run_with(
+            join(work, "build/debug/bin/app"),
+            [],
+            {
+                stdout: output,
+                ...
+            }
+        )? == 0,
+        "incremental executable failed"
+    )?;
+    expect(read_text(output)? == expected, "incremental executable retained stale semantics")?;
+}
+
+fn variant(
+    compiler: str,
+    work: str,
+    file: str,
+    source: str,
+    expected: str,
+    label: str
+) throw FileError + ProcessError + VerificationError {
+    let path = join(work, file);
+    let original = read_text(path)?;
+    write_text(path, source)?;
+    build(compiler, work, label, true)?;
+    execute(work, expected)?;
+    write_text(path, original)?;
+}
+
+fn module_object(work: str, module: str) -> String throw FileError + VerificationError {
+    let root = join(work, "build/debug/state/app/objects");
+    for path in files({
+        root: root,
+        ...
+    })? {
+        if ends_with(path, ".state") && contains(read_text(path)?, f"/modules/{module}.cpp") {
+            let name = filename(path);
+            let key = str::from_utf8_unchecked(name.bytes.slice(0, name.byte_length() - 6));
+            return join(work, f"build/debug/objects/app/{key}.o");
+        }
+    }
+    throw VerificationError { message: f"missing native object for module {module}" };
+}
+
+private fn native_units(directory: str) -> String throw FileError + VerificationError =>
+    try {
+        read_product(join(directory, "manifest.json"))?.get("native_units")?.to_json()?
+    } catch {
+        ProductError(error) => throw VerificationError { message: error.message },
+        JSONValueError(_) => throw VerificationError {
+            message: f"invalid native units in {directory}"
+        },
+    };
+
+private fn compare_generated(
+    incremental: str,
+    cold: str
+) throw FileError + ProcessError + VerificationError {
+    expect(
+        run("/usr/bin/diff", ["-qr", "-x", "manifest.json", incremental, cold])? == 0,
+        "generated files diverged between incremental and cold generation"
+    )?;
+}
+
+// Pure Carven fixtures already exercised the incremental executable. Compare
+// every emitted file and the ordered native inputs against a clean translation.
+fn compare_translation(
+    compiler: str,
+    work: str,
+    label: str,
+    expected: str
+) throw FileError + ProcessError + VerificationError {
+    let fresh = join(parent(work), f"{label}-translation");
+    expect(
+        run_with(
+            compiler,
+            ["compile", "main.cv", "-o", fresh],
+            {
+                directory: work,
+                ...
+            }
+        )? == 0,
+        f"independent translation failed for {label}"
+    )?;
+    let generated = join(work, "build/debug/generated/app");
+    compare_generated(generated, fresh)?;
+    // Restored units can have a different link order. In that case the
+    // incremental execution alone does not establish the cold result.
+    if native_units(generated)? != native_units(fresh)? =>
+        compare_cold(compiler, work, label, expected)?;
+}
+
+// Native discovery and cross-unit linkage need an independent build and run.
+fn compare_cold(
+    compiler: str,
+    work: str,
+    label: str,
+    expected: str
+) throw FileError + ProcessError + VerificationError {
+    let current = join(work, "build");
+    let saved = join(parent(work), f"{label}-incremental-build");
+    expect(rename_new(current, saved)?, "cannot retain the incremental build")?;
+    build(compiler, work, f"{label}-cold", true)?;
+    execute(work, expected)?;
+    compare_generated(join(saved, "debug/generated/app"), join(current, "debug/generated/app"))?;
+    let cold = join(parent(work), f"{label}-cold-build");
+    expect(rename_new(current, cold)?, "cannot retain the cold build")?;
+    expect(rename_new(saved, current)?, "cannot restore the incremental build")?;
+}

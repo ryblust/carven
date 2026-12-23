@@ -1,0 +1,111 @@
+import .token using Token;
+import source.text using { CompileError, Span, byte_span }
+
+struct IndexRange {
+    start: usize,
+    end: usize,
+}
+
+// Ordinary token errors belong to parsing the corresponding hole.
+enum HoleLexemes {
+    Tokens(IndexRange),
+    Error(usize),
+}
+
+struct PartSequence {
+    body: Span,
+    holes: IndexRange,
+    count: usize,
+}
+
+// Hole records follow source order. The next index skips holes nested in an
+// expression or format specification before continuing with the enclosing text.
+struct InterpolationHole {
+    span: Span,
+    lexemes: HoleLexemes,
+    specification_start: usize,
+    specification_count: usize,
+    next: usize,
+}
+
+// A nonempty specification starts after the colon marked by the expression's End token.
+const fn specification_parts(hole: InterpolationHole, tokens: [Token]) -> PartSequence => {
+    body: byte_span(tokens.last().span.start as usize + 1, hole.span.end as usize - 1),
+    holes: {
+        start: hole.specification_start,
+        end: hole.next
+    },
+    count: hole.specification_count,
+};
+
+enum ScannedPart {
+    End,
+    Text(Span),
+    Hole(usize),
+}
+
+struct PartCursor {
+    remaining: Span,
+    holes: [InterpolationHole],
+    position: usize,
+    end: usize,
+}
+
+const fn part_cursor(sequence: PartSequence, holes: [InterpolationHole]) -> PartCursor => {
+    remaining: sequence.body,
+    holes: holes,
+    position: sequence.holes.start,
+    end: sequence.holes.end,
+};
+
+const fn next_part(&cursor: PartCursor) -> ScannedPart {
+    if cursor.position == cursor.end {
+        let text = cursor.remaining;
+        if text.start == text.end => return .End;
+        cursor.remaining.start = text.end;
+        return .Text(text);
+    }
+    let index = cursor.position;
+    let hole = cursor.holes[index];
+    if cursor.remaining.start < hole.span.start {
+        let start = cursor.remaining.start as usize;
+        cursor.remaining.start = hole.span.start;
+        return .Text(byte_span(start, hole.span.start as usize));
+    }
+    cursor.remaining.start = hole.span.end;
+    cursor.position = hole.next;
+    return .Hole(index);
+}
+
+struct InterpolationLiteral {
+    start: usize,
+    multiline: bool,
+    parts: PartSequence,
+}
+
+struct InterpolationView {
+    literals: [InterpolationLiteral],
+    holes: [InterpolationHole],
+    tokens: [Token],
+    errors: [CompileError],
+}
+
+struct InterpolationData {
+    literals: Vector<InterpolationLiteral>,
+    holes: Vector<InterpolationHole>,
+    tokens: Vector<Token>,
+    errors: Vector<CompileError>,
+}
+
+const fn interpolation_view(data: InterpolationData) -> InterpolationView => {
+    literals: data.literals,
+    holes: data.holes,
+    tokens: data.tokens,
+    errors: data.errors,
+};
+
+struct InterpolationScan {
+    data: InterpolationData,
+    // Nested holes publish their own ranges while keeping the parent's prefix here.
+    pending_tokens: Vector<Token>,
+}

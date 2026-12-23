@@ -1,0 +1,287 @@
+import .decorations using { needs_member, occurrence_at, provided_alias }
+import .protocol using { Outbox, ProtocolError, range }
+import source.text using span_text;
+import tools.workspace.observation using Observation;
+import tools.workspace.project using standalone_project;
+import tools.workspace.query using query_spelling;
+import tools.workspace.state using { Document, Workspace }
+import tools.workspace.uri using contains_path;
+import std::collections using HashSet;
+import std::json using { JSONValue, JSONParseError, JSONValueError }
+import std::utf using ends_with;
+
+const fn local_references(
+    observation: Observation,
+    document: Document,
+    offset: usize,
+    include_declaration: bool
+) -> JSONValue throw JSONValueError + ProtocolError {
+    var result = JSONValue::array();
+    let index = occurrence_at(observation, offset);
+    if index == observation.occurrences.length() => return result;
+    var binding = observation.descriptions.length();
+    match observation.occurrences[index].description {
+        .Found(row) => { binding = row; },
+        .Missing => return result,
+    }
+    let description = observation.descriptions[binding];
+    var declaration = observation.occurrences[index].span;
+    match description.target {
+        .Source(path, site) if description.form == .Binding
+            && path == document.path => { declaration = site; },
+        .Provided(_, _) => {
+            let alias = provided_alias(observation, document, index);
+            if alias == observation.occurrences.length() => return result;
+            declaration = observation.occurrences[alias].span;
+        },
+        _ => return result,
+    }
+    let name = span_text(document.text.bytes, declaration);
+    for occurrence in observation.occurrences {
+        if occurrence.description != .Found(binding) => continue;
+        let site = occurrence.span;
+        if !include_declaration && site.start == declaration.start && site.end == declaration.end =>
+            continue;
+        if description.form == .Provided && span_text(document.text.bytes, site) != name =>
+            continue;
+        var location = JSONValue::object();
+        location.set("uri", JSONValue::string(document.uri))?;
+        location.set(
+            "range",
+            range(document.text, document.lines, site.start as usize, site.end as usize)?
+        )?;
+        result.push(&&location)?;
+    }
+    return result;
+}
+
+const fn needs_project_references(observation: Observation, offset: usize) -> bool {
+    if observation.state == .Limited => return false;
+    let at = occurrence_at(observation, offset);
+    if at == observation.occurrences.length() => return needs_member(observation, offset);
+    match observation.occurrences[at].description {
+        .Found(row) if observation.descriptions[row].form == .Declaration => {
+            match observation.descriptions[row].target {
+                .Source(_, _) => return true,
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+private const fn target_scope(
+    targets: [JSONValue],
+    name: str
+) -> HashSet<String> throw JSONValueError {
+    var seen = HashSet<String>::new();
+    var pending: Vector<String> = [name];
+    while !pending.is_empty() {
+        let selected = pending.pop();
+        let key = selected;
+        if !seen.insert(&&key) => continue;
+        for target in targets {
+            if target.get_str("name")? != selected => continue;
+            for dependency in target.elements_at("dependencies")? {
+                pending.push(dependency.as_string()?);
+            }
+            break;
+        }
+    }
+    return seen;
+}
+
+private const fn project_roots(model: JSONValue, name: str) -> JSONValue throw JSONValueError {
+    let targets = model.elements_at("targets")?;
+    let scope = target_scope(targets, name)?;
+    var seen = HashSet<String>::new();
+    var roots = JSONValue::array();
+    for target in targets {
+        if !name.is_empty() && !scope.contains(target.get_str("name")?) => continue;
+        for group in ["sources", "test_sources"] {
+            if !target.has(group)? => continue;
+            for input in target.elements_at(group)? {
+                let path = input.as_string()?;
+                if !ends_with(path, ".cv") => continue;
+                let key = path;
+                if seen.insert(&&key) => roots.push(JSONValue::string(path))?;
+            }
+        }
+    }
+    return roots;
+}
+
+const fn references_request(
+    workspace: Workspace,
+    path: str,
+    root: str,
+    sdk: str,
+    configuration: JSONValue,
+    offset: usize,
+    include_declaration: bool
+) -> JSONValue throw JSONValueError {
+    var query = JSONValue::object();
+    query.set("kind", JSONValue::string(query_spelling(.References)))?;
+    query.set("offset", JSONValue::unsigned_integer(offset as u64))?;
+    query.set("include_declaration", JSONValue::boolean(include_declaration))?;
+    var request = workspace.analysis_request(path, root, sdk, configuration, &&query)?;
+    var scoped = request.get("query")?;
+    var roots = JSONValue::array();
+    // A folder without build.cv is recorded for watches, but has no declared targets.
+    match workspace.project(path) {
+        .Declared(project) if !project.model.has("declared")?
+            || project.model.get_bool("declared")? => {
+            roots = project_roots(project.model, configuration.get_str("target")?)?;
+        },
+        _ => {
+            scoped.set("standalone", JSONValue::boolean(true))?;
+            for overlay in request.elements_at("overlays")? {
+                let file = overlay.get_str("path")?;
+                if file == path || !contains_path(root, file) || !ends_with(file, ".cv") =>
+                    continue;
+                match workspace.project(file) {
+                    .Declared(other) if other.root != root => continue,
+                    _ => roots.push(JSONValue::string(file))?,
+                }
+            }
+        },
+    }
+    scoped.set("roots", &&roots)?;
+    request.set("query", &&scoped)?;
+    return request;
+}
+
+// LSP references are an array. Keep the known sites and report scope at the
+// protocol boundary without showing a dialog or changing the response shape.
+const fn report_reference_scope(&outbox: Outbox, result: JSONValue) throw JSONValueError {
+    let state = result.get_str("state")?;
+    if state == "complete" => return;
+    let native = result.get_bool("native_callers_excluded")?;
+    var detail = String {};
+    if state == "limited" {
+        detail.append("Reference search reached the analysis budget.");
+    } else if !result.get_bool("source_complete")? {
+        detail.append("Reference search has incomplete Carven source coverage.");
+    }
+    if native {
+        if !detail.is_empty() => detail.append(" ");
+        detail.append("Reference search excludes native callers.");
+    }
+    var params = JSONValue::object();
+    params.set("type", JSONValue::integer(2))?;
+    params.set("message", JSONValue::string(detail))?;
+    var notification = JSONValue::object();
+    notification.set("jsonrpc", JSONValue::string("2.0"))?;
+    notification.set("method", JSONValue::string("window/logMessage"))?;
+    notification.set("params", &&params)?;
+    outbox.send(notification)?;
+}
+
+test "LSP: provided aliases keep separate local references for one descriptor" {
+    let document = Document {
+        text: "meta tag alt tag alt tag tag",
+        ...
+    };
+    var facts = Observation {
+        descriptions: [
+            {
+                form: .Provided,
+                target: .Provided("std::meta", "meta"),
+                ...
+            },
+            {
+                form: .Binding,
+                target: .Source(
+                    "",
+                    {
+                        start: 25,
+                        end: 28
+                    }
+                ),
+                ...
+            }
+        ],
+        ...
+    };
+    for i in 0..7usize {
+        let start = if i == 0 { 0usize } else { 4 * i + 1 };
+        facts.occurrences.push({
+            span: {
+                start: start as u32,
+                end: (4 * i + 4) as u32
+            },
+            modifiers: if i == 1 || i == 2 { 1u64 } else { 0u64 },
+            description: .Found(if i == 6 { 1usize } else { 0usize }),
+            ...
+        });
+    }
+    try {
+        for offset in [5usize, 13usize, 21usize] {
+            let all = local_references(facts, document, offset, true)?;
+            check(all.elements()?.length() == 3);
+            let uses = local_references(facts, document, offset, false)?;
+            require(uses.elements()?.length() == 2);
+            check(uses.elements()?[0].get("range")?.get("start")?.get_u64("character")? == 13);
+            check(uses.elements()?[1].get("range")?.get("start")?.get_u64("character")? == 21);
+        }
+        check(local_references(facts, document, 0, true)?.elements()?.is_empty());
+        check(local_references(facts, document, 9, true)?.elements()?.length() == 2);
+    } catch {
+        ProtocolError(_) | JSONValueError(_) => fail("expected local reference locations"),
+    }
+}
+
+test "LSP: an undeclared folder keeps open sibling roots without claiming project coverage" {
+    try {
+        var workspace = Workspace::new({
+            input_bytes: 4096,
+            retained_bytes: 16384,
+            work: 10000,
+        });
+        for path in ["/refs/provider.cv", "/refs/caller.cv", "/refs/sub/main.cv", "/other.cv"] {
+            require(
+                workspace.update(
+                    {
+                        uri: f"file://{path}",
+                        path: path,
+                        version: 1,
+                        ...
+                    },
+                    0
+                ) == .Changed
+            );
+        }
+        let nested = standalone_project("/refs/sub")?.get("project")?;
+        require(workspace.set_project("/refs/sub", nested, {})?);
+        var config = JSONValue::object();
+        config.set("target", JSONValue::string(""))?;
+        for step in 0..3 {
+            if step == 1 {
+                let model = standalone_project("/refs")?.get("project")?;
+                require(workspace.set_project("/refs", model, {})?);
+            } else if step == 2 {
+                let model = JSONValue::parse(
+                    r#"{"targets":[{"name":"demo","sources":["entry.cv"]}]}"#
+                )?;
+                require(workspace.set_project("/refs", model, {})?);
+            }
+            let request = references_request(
+                workspace,
+                "/refs/provider.cv",
+                "/refs",
+                "",
+                config,
+                3,
+                false
+            )?;
+            let query = request.get("query")?;
+            let roots = query.elements_at("roots")?;
+            require(roots.length() == 1);
+            check(roots[0].as_str()? == if step == 2 { "entry.cv" } else { "/refs/caller.cv" });
+            check(query.has("standalone")? == (step != 2));
+        }
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => fail("invalid reference request"),
+    }
+}

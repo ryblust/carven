@@ -1,0 +1,203 @@
+struct Packet {
+    lanes: [i32; 2],
+    active: bool,
+}
+
+enum Event {
+    Empty,
+    Sample(Packet),
+}
+
+struct Tagged {
+    name: String,
+    tag: i32,
+}
+
+fn marker(value: i32) -> i32 {
+    println(value);
+    return value;
+}
+
+fn pair() -> [i32; 2] {
+    println("array");
+    return [5, 6];
+}
+
+fn next() -> Event {
+    println("subject");
+    return .Sample(Packet {
+        lanes: [3, 4],
+        active: true
+    });
+}
+
+fn array_slice(values: [i32; 3]) -> [i32] => values.slice();
+
+fn total(values: [i32]) -> i32 => values[0] + values[1] + values[2];
+
+fn first_text(values: [String]) -> str {
+    for text in values {
+        return text.as_str();
+    }
+    return "empty";
+}
+
+fn copied_text() -> String {
+    let values: Vector<String> = ["copied owner"];
+    for text in values {
+        return text;
+    }
+    return String {};
+}
+
+fn update_index(&calls: usize) -> usize {
+    ++calls;
+    return 0;
+}
+
+const fn repeated_count() -> usize => 3;
+
+const repeat_count = repeated_count();
+
+const fn repeat_value(&calls: i32) -> i32 {
+    calls += 1;
+    return calls;
+}
+
+fn repeated_total(values: [i32; repeat_count]) -> i32 => values[0] + values[1] + values[2];
+
+fn local_repeated_total() -> i32 {
+    const count = 2usize;
+    let values: [i32; count] = [4; count];
+    return values[0] + values[1];
+}
+
+private fn selected(seed: i32, index: usize) -> i32 {
+    var items: Vector<i32> = [];
+    items.push(seed);
+    items.push(2);
+    items.push(3);
+    let view = items.slice(0, items.length());
+    return items[0] + view[index];
+}
+
+private fn main() {
+    assert(selected(7, 1) == 9);
+    var values: [i32; 3] = [1, 2, 3];
+    values[1] += 5;
+    println(values[0], values[1], values[2]);
+    println(total(array_slice(values)));
+    println(values.slice(1, 3).length());
+    let empty: [i32; 0] = [];
+    println(empty.length(), empty.is_empty());
+
+    let ordered: [i32; 2] = [marker(7), marker(8)];
+    println(ordered[0], ordered[1]);
+    println(pair()[1]);
+
+    println(
+        match next() {
+            .Sample({ active: true, lanes: [first, second] }) if first > 0 => first * 10 + second,
+            .Sample(_) => 0,
+            .Empty => -1,
+        }
+    );
+    match values {
+        [first, _, _] => {
+            values[0] = 99;
+            println(first);
+        },
+    }
+    println(values[0]);
+    let signed_index = 1i8;
+    let wide_index = 2u64;
+    println(values[signed_index], values[wide_index]);
+
+    var total = 0;
+    for value in values {
+        total += value;
+    }
+    println(total);
+    for value in values.slice(1, 3) {
+        println(value);
+    }
+    let owners: Vector<String> = ["first", "second"];
+    for text in owners {
+        println(text.as_str());
+    }
+    println(first_text(owners), copied_text());
+
+    var mutable: Vector<i32> = [1, 2];
+    for value in mutable {
+        mutable[0] = 3;
+        println(value);
+    }
+    println(mutable[0]);
+
+    var names: Vector<String> = ["start"];
+    for _ in names {
+        names[0].append("!");
+    }
+    println(names[0]);
+
+    var tagged: Vector<Tagged> = [
+        Tagged {
+            name: "name",
+            tag: 0
+        }
+    ];
+    tagged[0].name.append(
+        match true {
+            _ => {
+                tagged[0].tag = 7;
+                "!"
+            },
+        }
+    );
+    println(tagged[0].name, tagged[0].tag);
+
+    var calls = 0usize;
+    var updates: [i8; 1] = [127];
+    ++updates[update_index(&calls)];
+    println(updates[0], calls);
+    --updates[update_index(&calls)];
+    println(updates[0], calls);
+    var byte = 0u8;
+    --byte;
+    ++tagged[0].tag;
+    --tagged[0].tag;
+    println(byte, tagged[0].tag);
+
+    var repeated_calls = 0;
+    let repeated: [i32; repeat_count] = [repeat_value(&repeated_calls); repeat_count];
+    let skipped = [repeat_value(&repeated_calls); 0];
+    let retained = "retained" as String;
+    let not_taken = [&&retained; 0];
+    println(repeated[0], repeated[1], repeated[2], repeated_calls, skipped.length());
+    println(repeated_total(repeated), local_repeated_total(), retained, not_taken.length());
+    let nested = [[repeat_value(&repeated_calls); 2]; 2];
+    println(nested[0][0], nested[0][1], nested[1][0], nested[1][1], repeated_calls);
+
+    let (extracted, (number, ())) = tuple_source();
+    var writable = &&extracted;
+    writable.push(number);
+    println(writable[0], writable[1], writable[2]);
+
+    var (counter, (increment, ())) = (10, (2, ()));
+    counter += increment;
+    increment += 1;
+    println(counter, increment);
+
+    let (single,) = (7,);
+    let () = ();
+    println(single);
+
+    const (fill, (width, ())) = (9, (3usize, ()));
+    let projected: [i32; width] = [fill; width];
+    println(projected.length(), projected[0], projected[2]);
+}
+
+fn tuple_source() -> (Vector<i32>, (i32, void)) {
+    println("tuple");
+    return ([4, 5], (6, ()));
+}

@@ -1,0 +1,70 @@
+import .parallel.kernel using dispatch;
+import <carven/runtime/parallel/map.hpp>;
+
+// `slots` must be positive and includes the caller. Results and failures follow input order.
+// Workers release all borrows before the call returns, even on failure.
+export const fn map<T, R, throw Work>(
+    items: [T],
+    const work: fn(T) -> R throw Work,
+    slots: usize
+) -> Vector<R> throw Work {
+    assert(slots > 0, "positive slot budget");
+    return dispatch(borrowed(items, work, slots))?;
+}
+
+private const fn borrowed<T, R, throw Work>(
+    items: [T],
+    const work: fn(T) -> R throw Work,
+    slots: usize
+) -> Vector<R> throw Work {
+    var results = Vector<R>::with_capacity(items.length());
+    for item in items {
+        results.push(work(item)?);
+    }
+    return results;
+}
+
+export struct MapOptions {
+    // Counts the caller as one slot. Use 1 for sequential execution. Zero triggers an assertion.
+    slots: usize,
+    // Zero disables extra reads. Positive values require `prepare` to return `(input, bytes)`.
+    // The initial batch and the input that crosses the threshold can exceed this budget.
+    prefetch_bytes: usize,
+}
+
+// `prepare` runs on the caller in input order and may run ahead of a failure.
+// Return `T` to transfer an input or `(T, usize)` to count its bytes until the result is collected.
+export fn map_prepared<K, P, T, R, throw Load, throw Work>(
+    items: [K],
+    prepare: fn(K) -> P throw Load,
+    const work: fn(&&T) -> R throw Work,
+    options: MapOptions
+) -> Vector<R> throw Load + Work {
+    assert(options.slots > 0, "positive slot budget");
+    const if prepare is fn(K) -> T throw Load {
+        assert(options.prefetch_bytes == 0, "prefetch requires prepare to return (input, bytes)");
+    }
+    return dispatch(prepared(items, prepare, work, options.slots, options.prefetch_bytes))?;
+}
+
+private fn prepared<K, P, T, R, throw Load, throw Work>(
+    items: [K],
+    prepare: fn(K) -> P throw Load,
+    const work: fn(&&T) -> R throw Work,
+    slots: usize,
+    prefetch_bytes: usize
+) -> Vector<R> throw Load + Work {
+    var results = Vector<R>::with_capacity(items.length());
+    for key in items {
+        let prepared = prepare(key)?;
+        // If the worker accepts the complete pair, it is ordinary data.
+        let input: T = const if prepare is fn(K) -> T throw Load {
+            &&prepared
+        } else {
+            let (item, _): (T, usize) = &&prepared;
+            &&item
+        };
+        results.push(work(&&input)?);
+    }
+    return results;
+}

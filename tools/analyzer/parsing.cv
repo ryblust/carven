@@ -1,0 +1,136 @@
+import project.model using { ParsedModule, RecoveredModule }
+import project.prepare using parse_module_recovering;
+import source.text using SourceSnapshot;
+import std::simd.bytes using equal_bytes;
+
+const parse_cache_budget: usize = 8 * 1024 * 1024;
+
+private const source_limit: usize = 64 * 1024;
+private const module_limit = 128usize;
+
+struct ParseCounts {
+    parsed: usize,
+    reused: usize,
+}
+
+private struct Entry {
+    module: ParsedModule,
+    bytes: usize,
+}
+
+// Charge owned input and an allowance for syntax nodes and their backing storage.
+private const fn entry_bytes(module: ParsedModule) -> usize =>
+    module.source.bytes.length() * 64 + module.name.byte_length() + module.source.path.byte_length() + 512;
+
+class ParseCache {
+    entries: Vector<Entry>,
+    retained: usize,
+    limit: usize,
+    counts: ParseCounts,
+
+    const fn new(limit: usize) -> ParseCache => {
+        limit: limit,
+        ...
+    };
+
+    const fn measure(self) -> ParseCounts => self.counts;
+
+    private const fn take(&self, name: str, source: SourceSnapshot, &module: ParsedModule) -> bool {
+        for index in 0..self.entries.length() {
+            let saved = addressof(self.entries[index].module);
+            if saved->source.path.as_str() != source.path.as_str()
+                || saved->name.as_str() != name =>
+                continue;
+            let matches = equal_bytes(saved->source.bytes, source.bytes);
+            let entry = self.entries.remove(index);
+            self.retained -= entry.bytes;
+            if !matches => break;
+            module = (&&entry).module;
+            module.explicit_root = false;
+            module.test_owned = false;
+            return true;
+        }
+        return false;
+    }
+
+    const fn recover(
+        &self,
+        name: str,
+        &&source: SourceSnapshot,
+        physical: bool
+    ) -> RecoveredModule {
+        if physical {
+            var module = ParsedModule {};
+            if self.take(name, source, &module) {
+                self.counts.reused += 1;
+                return {
+                    module: &&module,
+                    ...
+                };
+            }
+            self.counts.parsed += 1;
+        }
+        return parse_module_recovering(name, &&source);
+    }
+
+    const fn remember(&self, &&module: ParsedModule) {
+        if self.limit == 0 || module.source.bytes.length() > source_limit => return;
+        let bytes = entry_bytes(module);
+        if bytes > self.limit => return;
+        while self.entries.length() >= module_limit || self.retained > self.limit - bytes {
+            let removed = self.entries.remove(0);
+            self.retained -= removed.bytes;
+        }
+        self.entries.push({
+            module: &&module,
+            bytes: bytes
+        });
+        self.retained += bytes;
+    }
+}
+
+private const fn source(path: str, text: str) -> SourceSnapshot => {
+    path: path,
+    bytes: Vector<u8>::from_slice(text.bytes),
+};
+
+const test "Analyzer: parse reuse follows module identity, physical path and actual bytes" {
+    var cache = ParseCache::new(parse_cache_budget);
+    let parsed = cache.recover("main", source("/project/main.cv", "fn main() {}"), true);
+    let cached = (&&parsed).module;
+    cache.remember(&&cached);
+    var same = cache.recover("main", source("/project/main.cv", "fn main() {}"), true);
+    check(cache.measure().parsed == 1 && cache.measure().reused == 1);
+    same.module.explicit_root = true;
+    same.module.test_owned = true;
+    let retained = (&&same).module;
+    cache.remember(&&retained);
+    let unrelated = cache.recover("project.main", source("/project/main.cv", "fn main() {}"), true);
+    check(unrelated.module.name == "project.main");
+    let moved = cache.recover("main", source("/other/main.cv", "fn main() {}"), true);
+    check(moved.module.source.path == "/other/main.cv");
+    let restored = cache.recover("main", source("/project/main.cv", "fn main() {}"), true);
+    check(!restored.module.explicit_root && !restored.module.test_owned);
+    let refreshed = (&&restored).module;
+    cache.remember(&&refreshed);
+    let changed = cache.recover("main", source("/project/main.cv", "fn next() {}"), true);
+    check(changed.module.syntax.functions[0].name == "next");
+    check(cache.measure().parsed == 4 && cache.measure().reused == 2);
+}
+
+const test "Analyzer: the parse cache drops entries to respect its byte budget" {
+    let initial = parse_module_recovering("empty", source("/project/a.cv", "{}"));
+    var cache = ParseCache::new(entry_bytes(initial.module));
+    cache.remember((&&initial).module);
+    let next = cache.recover("empty", source("/project/b.cv", "{}"), true);
+    cache.remember((&&next).module);
+    cache.recover("empty", source("/project/b.cv", "{}"), true);
+    cache.recover("empty", source("/project/a.cv", "{}"), true);
+    check(cache.measure().parsed == 2 && cache.measure().reused == 1);
+    var disabled = ParseCache::new(0);
+    let module = disabled.recover("empty", source("/project/b.cv", "{}"), true);
+    let retained = (&&module).module;
+    disabled.remember(&&retained);
+    disabled.recover("empty", source("/project/b.cv", "{}"), true);
+    check(disabled.measure().parsed == 2 && disabled.measure().reused == 0);
+}

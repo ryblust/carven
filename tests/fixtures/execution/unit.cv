@@ -1,0 +1,54 @@
+struct Done {
+    unit: void,
+    count: i32,
+}
+
+enum Event {
+    Unit(void),
+}
+
+const saved: (void, i32) = ((), 7);
+const units: Vector<void> = [(), ()];
+const empty = Done {};
+
+const fn finish(&calls: i32) {
+    calls += 1;
+}
+
+const fn observe(value: void) -> bool => value == ();
+
+const fn reset(&value: void) {
+    value = ();
+}
+
+private fn main() {
+    var calls = 0;
+    var completed = finish(&calls);
+    reset(&completed);
+    let pair = (finish(&calls), calls);
+    let values = [(), finish(&calls)];
+    let array: [void; 2] = [(), finish(&calls)];
+    let done = Done {
+        unit: finish(&calls),
+        count: calls
+    };
+    let event = Event::Unit(finish(&calls));
+
+    println(completed, observe(completed), pair.0, pair.1, calls);
+    println(values.length(), array[0], done.unit, done.count);
+    println(saved.0, saved.1, units[1], empty.unit, empty.count);
+    println(
+        match event {
+            .Unit(value) => value == (),
+        }
+    );
+    println(
+        match completed {
+            () => true,
+        }
+    );
+    for value in array {
+        print(value);
+    }
+    println();
+}

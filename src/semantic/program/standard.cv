@@ -1,0 +1,386 @@
+import .model using ReportKind;
+import frontend.parsing.tree using { Import, Visibility }
+import output.capture using PrintMode;
+import semantic.type.canonical using {
+    AsyncBuiltin,
+    BuiltinType,
+    Intrinsic,
+    ProvidedFunction,
+    builtin_name,
+    builtin_types,
+    integer_info,
+}
+import std::collections using { Lookup, StaticIndex }
+import std::simd using { f32x4, f32x8, mask16, mask32, mask4, mask8, u8x16, u8x32 }
+import std::utf using starts_with;
+
+const meta_module: str = "crafts.carven.std.meta";
+const time_module: str = "crafts.carven.std.time";
+const collections_module: str = "crafts.carven.std.collections";
+private const core_module: str = "crafts.carven.std.core";
+private const number_parse_error: str = "NumberParseError";
+
+enum FactoryOwner {
+    Vector,
+    Builtin(BuiltinType),
+}
+
+enum FactoryParameter {
+    None,
+    Capacity,
+    Elements,
+    Text,
+    CodePoint,
+    Bytes,
+}
+
+const fn factory_parameter_name(parameter: FactoryParameter) -> str =>
+    match parameter {
+        .None => "",
+        .Capacity => "capacity",
+        .Elements => "values",
+        .Text => "text",
+        .CodePoint => "value",
+        .Bytes => "bytes",
+    };
+
+const fn factory_parameter(parameter: FactoryParameter, element: str) -> String {
+    let type: String = match parameter {
+        .None => "",
+        .Capacity => "usize",
+        .Elements => f"[{element}]",
+        .Text => "str",
+        .CodePoint => "u32",
+        .Bytes => "[u8]",
+    };
+    if type.is_empty() => return "";
+    return f"{factory_parameter_name(parameter)}: {type}";
+}
+
+enum FactoryOperation {
+    Intrinsic(Intrinsic),
+    SourceFunction(str),
+}
+
+struct Factory {
+    name: str,
+    parameter: FactoryParameter,
+    operation: FactoryOperation,
+    module: str,
+    failure: str,
+}
+
+private const fn factory(
+    name: str,
+    operation: Intrinsic,
+    parameter: FactoryParameter
+) -> Factory => {
+    name: name,
+    operation: .Intrinsic(operation),
+    parameter: parameter,
+    ...
+};
+
+private const fn numeric_parser(operation: Intrinsic) -> Factory => {
+    name: "parse",
+    parameter: .Text,
+    operation: .Intrinsic(operation),
+    module: core_module,
+    failure: number_parse_error,
+};
+
+private const integer_parsers: [Factory] = [numeric_parser(.IntegerParse)];
+private const float_parsers: [Factory] = [numeric_parser(.FloatParse)];
+
+private const vector_factories: [Factory] = [
+    factory("new", .VectorNew, .None),
+    factory("with_capacity", .VectorWithCapacity, .Capacity),
+    factory("from_slice", .VectorFromSlice, .Elements),
+];
+
+private const char_factories: [Factory] = [
+    {
+        name: "from_u32",
+        parameter: .CodePoint,
+        operation: .Intrinsic(.CharFromU32),
+        module: "crafts.carven.std.utf",
+        failure: "UnicodeScalarError",
+    },
+    factory("from_u32_unchecked", .CharFromU32Unchecked, .CodePoint),
+];
+
+private const checked_view = Factory {
+    name: "from_utf8",
+    parameter: .Bytes,
+    operation: .SourceFunction("from_utf8"),
+    module: "crafts.carven.std.utf",
+    failure: "UTF8Error",
+};
+private const unchecked_view = factory("from_utf8_unchecked", .StrFromUtf8Unchecked, .Bytes);
+
+private const text_factories: [Factory] = [checked_view, unchecked_view];
+
+// Both byte factories produce a view. The owner's expected type selects
+// the ordinary str -> String conversion on success.
+private const owned_text_factories: [Factory] = [
+    factory("new", .StringNew, .None),
+    factory("from_str", .StringFromStr, .Text),
+    checked_view,
+    unchecked_view,
+];
+
+const fn factories(owner: FactoryOwner) -> [Factory] =>
+    match owner {
+        .Vector => vector_factories,
+        .Builtin(.String) => owned_text_factories,
+        .Builtin(.Char) => char_factories,
+        .Builtin(.Str) => text_factories,
+        .Builtin(.F32 | .F64) => float_parsers,
+        .Builtin(kind) if integer_info(kind).width != 0 => integer_parsers,
+        _ => [],
+    };
+
+const fn associated_factory(owner: FactoryOwner, name: str) -> Lookup<Factory> {
+    for item in factories(owner) {
+        if item.name == name => return .Found(item);
+    }
+    return .Missing;
+}
+
+enum ProvidedKind {
+    Function(ProvidedFunction),
+    Type(BuiltinType),
+    Vector,
+    Range,
+    Operation,
+    AddressOf,
+    Swap,
+    Meta,
+    ActiveCase,
+    MetaField,
+    MetaConstruct,
+    Supports,
+    Dispatch,
+    Async(AsyncBuiltin),
+    Print(PrintMode),
+    Report(ReportKind),
+}
+
+// A complete module needs no source to enumerate its wildcard exports.
+// Named selections use the same declaration index in both kinds of module.
+struct StandardModule {
+    name: str,
+    complete: bool,
+}
+
+private const async_exports = StandardModule { "crafts.carven.std.async", true };
+private const simd_exports = StandardModule { "crafts.carven.std.simd", true };
+private const meta_exports = StandardModule { meta_module, false };
+private const core_exports = StandardModule { core_module, false };
+private const time_exports = StandardModule { time_module, false };
+private const io_exports = StandardModule { "crafts.carven.std.io", false };
+private const collections_exports = StandardModule { collections_module, false };
+private const testing_exports = StandardModule { "crafts.carven.std.testing", false };
+
+private const clock_exports = StandardModule { "crafts.carven.std.time.clock", true };
+private const input_exports = StandardModule { "crafts.carven.std.io.input", true };
+private const kernel_exports = StandardModule { "crafts.carven.std.parallel.kernel", true };
+
+struct StandardExport {
+    module: StandardModule,
+    name: str,
+    kind: ProvidedKind,
+    default_available: bool,
+    visibility: Visibility,
+}
+
+private const fn type_export(module: StandardModule, kind: BuiltinType) -> StandardExport => {
+    module,
+    builtin_name(kind),
+    .Type(kind),
+    module.name == core_module,
+    .Export
+};
+
+private const fixed_exports: [StandardExport] = [
+    { async_exports, "cancel", .Async(.Cancel), false, .Export },
+    { async_exports, "cancel_requested", .Function(.CancelRequested), false, .Export },
+    { async_exports, "cancel_point", .Function(.CancelPoint), false, .Export },
+    { async_exports, "yield_once", .Function(.YieldOnce), false, .Export },
+    { async_exports, "checkpoint", .Function(.Checkpoint), false, .Export },
+    { clock_exports, "monotonic_now", .Function(.MonotonicNow), false, .Craft },
+    { clock_exports, "wait_until", .Function(.WaitUntil), false, .Craft },
+    { async_exports, "wait_ready", .Async(.WaitReady), false, .Export },
+    { async_exports, "close", .Async(.Close), false, .Export },
+    { async_exports, "when_all", .Async(.WhenAll), false, .Export },
+    { async_exports, "when_any", .Async(.WhenAny), false, .Export },
+    { async_exports, "first_successful", .Async(.FirstSuccessful), false, .Export },
+    { time_exports, "timeout", .Async(.Timeout), false, .Export },
+    type_export(core_exports, .F32),
+    type_export(core_exports, .F64),
+    { input_exports, "read_input", .Function(.ReadInput), false, .Craft },
+    { meta_exports, "meta", .Meta, false, .Export },
+    { meta_exports, "active_case", .ActiveCase, false, .Export },
+    { meta_exports, "field", .MetaField, false, .Export },
+    { meta_exports, "supports", .Supports, false, .Export },
+    { meta_exports, "construct", .MetaConstruct, false, .Export },
+    { async_exports, "Operation", .Operation, false, .Export },
+    { core_exports, "addressof", .AddressOf, true, .Export },
+    { core_exports, "swap", .Swap, false, .Export },
+    type_export(core_exports, .Bool),
+    type_export(core_exports, .Char),
+    type_export(core_exports, .Void),
+    type_export(core_exports, .Str),
+    type_export(core_exports, .String),
+    type_export(simd_exports, .U8x16),
+    type_export(simd_exports, .Mask16),
+    type_export(simd_exports, .U8x32),
+    type_export(simd_exports, .Mask32),
+    type_export(simd_exports, .F32x4),
+    type_export(simd_exports, .F32x8),
+    type_export(simd_exports, .Mask4),
+    type_export(simd_exports, .Mask8),
+    { core_exports, "Vector", .Vector, true, .Export },
+    { core_exports, "Range", .Range, true, .Export },
+    {
+        io_exports,
+        "print",
+        .Print({
+            stream: .Standard,
+            newline: false
+        }),
+        true,
+        .Export
+    },
+    {
+        io_exports,
+        "println",
+        .Print({
+            stream: .Standard,
+            newline: true
+        }),
+        true,
+        .Export
+    },
+    {
+        io_exports,
+        "eprint",
+        .Print({
+            stream: .Error,
+            newline: false
+        }),
+        true,
+        .Export
+    },
+    {
+        io_exports,
+        "eprintln",
+        .Print({
+            stream: .Error,
+            newline: true
+        }),
+        true,
+        .Export
+    },
+    { core_exports, "assert", .Report(.Assert), true, .Export },
+    { testing_exports, "check", .Report(.Check), true, .Export },
+    { testing_exports, "require", .Report(.Require), true, .Export },
+    { testing_exports, "fail", .Report(.Fail), true, .Export },
+    { kernel_exports, "dispatch", .Dispatch, false, .Craft },
+];
+
+// Keep source declaration order independent of the catalog and archive.
+// Integer spellings follow the named operations in their existing order.
+private const fn export_size() -> usize {
+    var count = 0usize;
+    for entry in fixed_exports {
+        match entry.kind {
+            .Type(_) => {},
+            _ => { count += 1; },
+        }
+    }
+    for info in builtin_types() {
+        if !info.name.is_empty() => count += 1;
+    }
+    return count;
+}
+
+private const export_count = export_size();
+
+private const fn make_exports() -> [StandardExport; export_count] {
+    var values = [fixed_exports[0]; export_count];
+    for index in 0..fixed_exports.length() {
+        values[index] = fixed_exports[index];
+    }
+    var next = fixed_exports.length();
+    for info in builtin_types() {
+        if info.width == 0 => continue;
+        values[next] = type_export(core_exports, info.kind);
+        next += 1;
+    }
+    assert(next == export_count, "each named builtin must have a declaration");
+    return values;
+}
+
+private const exports: [StandardExport] = make_exports();
+
+const fn standard_exports() -> [StandardExport] => exports;
+
+private const fn export_keys() -> [(str, str); export_count] {
+    var keys: [(str, str); export_count] = {};
+    for index in 0..exports.length() {
+        let entry = exports[index];
+        assert(!entry.name.is_empty(), "internal types have no source declaration");
+        assert(!entry.default_available || entry.visibility == .Export);
+        keys[index] = (entry.module.name, entry.name);
+    }
+    return keys;
+}
+
+private const export_index = StaticIndex<(str, str)>::new(export_keys());
+
+const fn standard_export(module: str, name: str) -> Lookup<StandardExport> =>
+    match export_index.find((module, name)) {
+        .Found(index) => .Found(exports[index]),
+        .Missing => .Missing,
+    };
+
+const fn async_builtin_description(builtin: AsyncBuiltin) -> str =>
+    match builtin {
+        .WhenAll =>
+            "Accepts owned cold operations. Returns a cold operation whose success value is an argument-ordered tuple, or `void` for no inputs. Its failure set is the union of the input failures.",
+        .WhenAny =>
+            "Accepts one or more owned cold operations with the same success type. Selects the first terminal operation. On success, returns its argument index and value. Its failure set is the union of the input failures.",
+        .FirstSuccessful =>
+            "Accepts one or more owned cold operations with the same success type. On the first success, returns the operation's argument index and value. Its failure set is the union of the input failures.",
+        .Timeout =>
+            "Accepts an owned cold operation and a `Duration`. Returns a cold operation with the same success type and the original failures plus `Timeout` and `TimeRangeError`.",
+        .WaitReady =>
+            "Requires a direct `await` with one or more distinct named children of the current activation. Returns `(usize, bool)`, the ready child's argument index and whether it was cancelled.",
+        .Close =>
+            "Requires a direct `await` with one named child of the current activation. Closes that child and returns `void`.",
+        .Cancel =>
+            "Synchronously requests cancellation of one named child of the current activation. Returns `void` without consuming the child or releasing its borrows.",
+    };
+
+const fn provided_import(name: str, imported: Import) -> bool {
+    if !starts_with(name, "crafts.carven.") => return false;
+    if !imported.wildcard && !imported.selections.is_empty() {
+        for selection in imported.selections {
+            match standard_export(name, selection.name) {
+                .Found(_) => {},
+                _ => return complete_module(name),
+            }
+        }
+        return true;
+    }
+    return complete_module(name);
+}
+
+// A missing selection in a complete export set is a binding error.
+private const fn complete_module(name: str) -> bool {
+    for entry in exports {
+        if entry.module.name == name => return entry.module.complete;
+    }
+    return false;
+}

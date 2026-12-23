@@ -1,0 +1,256 @@
+import .clang_trace using { pch_consumers, process_cost }
+import .workspace using discard_output;
+import runner.process using Digests;
+import runner.support using {
+    BenchmarkError,
+    elapsed_ns,
+    executable,
+    launch_logged,
+    native_driver,
+    read_evidence
+}
+import runner.workspace using new_report;
+import std::compiler.installation using { ToolchainLayoutError, root }
+import std::fs using {
+    FileError,
+    canonical,
+    copy_file_if_different,
+    create_directories,
+    join,
+    parent,
+    read_text,
+    status,
+    write_text,
+}
+import std::json using { JSONValue, JSONValueError }
+import std::process using operating_system;
+import std::time using TimePoint;
+import std::utf using starts_with;
+
+private const program_arguments: [String] = ["path with spaces", "", "--release", "--", "雪"];
+private const expected_stdout = "alternate app\n[path with spaces]\n[]\n[--release]\n[--]\n[雪]\n";
+
+private fn plan(source: str, pch: bool) -> String =>
+    f"""
+    import std::build using project;
+    project({{
+        profile: .Debug,
+        targets: [{{
+            name: "program",
+            sources: ["{source}"],
+            options: {{ settings: [.PCH({pch})], ... }},
+            ...
+        }}],
+        ...
+    }})?;
+    """;
+
+private fn validate(work: str, trial: str) throw FileError + BenchmarkError {
+    let binary = join(work, "build/debug/bin/program");
+    let log = join(trial, "execution.log");
+    if launch_logged(binary, program_arguments, work, log)? != 0
+        || read_text(log)? != expected_stdout =>
+        throw BenchmarkError::Failed(f"application output changed; see {log}");
+}
+
+private fn normalized_plan(
+    compiler: str,
+    work: str,
+    trial: str,
+    pch: bool
+) -> String throw FileError + BenchmarkError + JSONValueError {
+    let query = join(trial, "query.json");
+    if launch_logged(compiler, ["query", "build.cv", "--debug"], work, query)? != 0 =>
+        throw BenchmarkError::Failed(f"plan query failed; see {query}.stderr");
+    var response = read_evidence(query)?;
+    var declared = response.get("project")?;
+    var targets = declared.get("targets")?;
+    if declared.get_str("profile")? != "Debug" || targets.elements()?.length() != 1 =>
+        throw BenchmarkError::Failed(f"unexpected Debug plan; see {query}");
+    var target = targets.at(0)?;
+    var native = target.get("native_settings")?;
+    if target.get_str("name")? != "program"
+        || native.get_bool("pch")? != pch
+        || native.erase("pch")? != 1 =>
+        throw BenchmarkError::Failed(f"unexpected PCH plan; see {query}");
+    target.set("native_settings", &&native)?;
+    targets.set_at(0, &&target)?;
+    declared.set("targets", &&targets)?;
+    response.set("project", &&declared)?;
+    return response.to_json()?;
+}
+
+private fn measure(
+    compiler: str,
+    work: str,
+    trial: str,
+    pch: bool
+) -> JSONValue throw FileError + BenchmarkError + JSONValueError {
+    let log = join(trial, "cold.log");
+    let cache = join(parent(work), "native-cache");
+    let build = join(work, "build");
+    if status(build)? != .Missing || status(cache)? != .Missing => throw BenchmarkError::Failed(
+        f"the PCH benchmark requires empty build and cache outputs: {work}"
+    );
+    var sample = JSONValue::object();
+    create_directories(cache)?;
+    let stats = join(trial, "cold-clang.csv");
+    let commands = join(trial, "cold-clang-options.log");
+    write_text(stats, "")?;
+    let args: Vector<String> = [
+        "CARVEN_BUILD_JOBS=1",
+        f"XDG_CACHE_HOME={cache}",
+        "CC_PRINT_PROC_STAT=1",
+        f"CC_PRINT_PROC_STAT_FILE={stats}",
+        "CC_PRINT_OPTIONS=1",
+        f"CC_PRINT_OPTIONS_FILE={commands}",
+        compiler,
+        "build",
+        "--debug",
+        "-j",
+        "1",
+        "program",
+    ];
+    let started = TimePoint::now();
+    let exit_status = launch_logged("/usr/bin/env", args, work, log)?;
+    let elapsed = elapsed_ns(started, trial)?;
+    sample.set("wall_ns", JSONValue::integer(elapsed))?;
+    sample.set("exit_status", JSONValue::integer(exit_status as i64))?;
+    if exit_status != 0 => throw BenchmarkError::Failed(f"build failed; see {log}.stderr");
+    process_cost(trial, "cold")?;
+    let cpu = read_evidence(join(trial, "cold-cpu.json"))?;
+    let manifest = join(build, "debug/generated/program/manifest.json");
+    let declared = read_evidence(manifest)?;
+    let consumers = pch_consumers(read_text(commands)?);
+    let prefix_count = cpu.get("pch")?.get_u64("actions")?;
+    if cpu.get("objects")?.get_u64("actions")? == 0
+        || (pch && (prefix_count == 0 || consumers == 0))
+        || (!pch && (prefix_count != 0 || consumers != 0)) =>
+        throw BenchmarkError::Failed(f"the requested PCH mode was not observed; see {stats}");
+    sample.set("native", &&cpu)?;
+    sample.set(
+        "manifest_native_units",
+        JSONValue::unsigned_integer(declared.elements_at("native_units")?.length() as u64)
+    )?;
+    sample.set("pch_consumers", JSONValue::unsigned_integer(consumers))?;
+    let digests = Digests::new(trial)?;
+    sample.set(
+        "executable_sha256",
+        JSONValue::string(digests.sha(join(build, "debug/bin/program"))?)
+    )?;
+    validate(work, trial)?;
+    copy_file_if_different(manifest, join(trial, "native-manifest.json"))?;
+    for output in [build, cache] {
+        discard_output(output)?;
+    }
+    return sample;
+}
+
+fn run_script_pch(project: str, args: [String]) throw FileError + BenchmarkError {
+    var selected = String {};
+    var reverse = false;
+    var check = false;
+    for argument in args {
+        if argument == "--help" || argument == "-h" {
+            println("carven interpret run.cv -- script-pch [COMPILER] [--reverse] [--check]");
+            println(
+                "Pair cold Debug builds of a document validator and an argument printer on macOS with xclang."
+            );
+            println(
+                "ABBA by default, BAAB with --reverse. Use --check to inspect plans without compiling."
+            );
+            return;
+        }
+        if argument == "--reverse" => reverse = true;
+        else if argument == "--check" => check = true;
+        else if selected.is_empty() && !starts_with(argument, "-") => selected = argument;
+        else => throw BenchmarkError::Usage;
+    }
+    if operating_system() != .MacOS && !check =>
+        throw BenchmarkError::Failed("script-pch measurements require macOS with xclang");
+
+    let compiler = canonical(executable(if selected.is_empty() { "carven" } else { selected })?)?;
+    let fixture = join(parent(project), "tests/fixtures/build/arguments");
+    let report = new_report(project, "script-pch")?;
+    let output = join(report, if check { "queries.json" } else { "comparison.json" });
+    try {
+        var result = JSONValue::object();
+        let digests = Digests::new(report)?;
+        let native = native_driver(compiler)?;
+        let cxx_identity = digests.identity(
+            native,
+            ["--version"],
+            join(report, "cxx-version.txt")
+        )?;
+        let sdk = try {
+            root(compiler)?
+        } catch {
+            ToolchainLayoutError(error) => throw BenchmarkError::SDK(error),
+        };
+        result.set(
+            "compiler",
+            digests.identity(compiler, ["--version"], join(report, "compiler-version.txt"))?
+        )?;
+        result.set("cxx", &&cxx_identity)?;
+        result.set("sdk", JSONValue::string(sdk))?;
+        if !check => result.set(
+            "sdk_crafts_sha256",
+            JSONValue::string(digests.tree(join(sdk, "crafts/carven"))?)
+        )?;
+
+        var samples = JSONValue::array();
+        for size in ["document", "small"] {
+            let large = size == "document";
+            let source = if large { "document.cv" } else { "alternate_app.cv" };
+            let work = join(report, f"{size}/project");
+            create_directories(work)?;
+            let inputs: String = if large { join(project, "compiler/fixtures") } else { fixture };
+            copy_file_if_different(join(inputs, source), join(work, source))?;
+            let source_id = digests.sha(join(work, source))?;
+            let scenario = parent(work);
+            let pch_order: Vector<bool> = if check { [false, true] } else {
+                [reverse, !reverse, !reverse, reverse]
+            };
+            var expected_plan = String {};
+            var without_prefix: Vector<String> = [];
+            var with_prefix: Vector<String> = [];
+            for index in 0..pch_order.length() {
+                let pch = pch_order[index];
+                let trial = join(scenario, f"sample-{index + 1}");
+                create_directories(trial)?;
+                let configuration = plan(source, pch);
+                write_text(join(work, "build.cv"), configuration)?;
+                write_text(join(trial, "build.cv"), configuration)?;
+                var sample = JSONValue::object();
+                if check {
+                    let observed = normalized_plan(compiler, work, trial, pch)?;
+                    if index == 0 => expected_plan = observed;
+                    else if observed != expected_plan =>
+                        throw BenchmarkError::Failed(f"plans differ beyond PCH; see {scenario}");
+                } else {
+                    sample = measure(compiler, work, trial, pch)?;
+                    let ms = sample.get_i64("wall_ns")? / 1000000;
+                    let consumers = sample.get_u64("pch_consumers")?;
+                    let summary = f"{ms} ms ({consumers} PCH consumers)";
+                    if pch => with_prefix.push(summary);
+                    else => without_prefix.push(summary);
+                }
+                sample.set("size", JSONValue::string(size))?;
+                sample.set("pch_enabled", JSONValue::boolean(pch))?;
+                sample.set("trial", JSONValue::string(trial))?;
+                sample.set("source_sha256", JSONValue::string(source_id))?;
+                samples.push(&&sample)?;
+            }
+            if check => println(f"{size} plans match apart from PCH");
+            else => println(
+                f"{size}  PCH off {without_prefix[0]}, {without_prefix[1]} -> on {with_prefix[0]}, {with_prefix[1]}"
+            );
+        }
+        result.set("jobs", JSONValue::unsigned_integer(1))?;
+        result.set("samples", &&samples)?;
+        write_text(output, result.to_json()?)?;
+    } catch {
+        JSONValueError(error) => throw BenchmarkError::Evidence(output, error),
+    }
+    println(f"Results: {output}");
+}

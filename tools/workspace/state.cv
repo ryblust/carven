@@ -1,0 +1,1394 @@
+import .observation using {
+    ConstantPreview,
+    Observation,
+    extent_evidence_budget,
+    observation,
+    preserve_observation
+}
+import .position using { anchor_bytes, anchor_limit, line_starts }
+import .project using {
+    FileChange,
+    ProjectDependencies,
+    affects_project,
+    combined_dependencies,
+    dependency_bytes,
+    document_sdk
+}
+import .query using { parse_query_kind, query_spelling }
+import .uri using contains_path;
+import semantic.observation.model using ObservationQuery;
+import std::collections using { HashMap, Lookup }
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+
+struct WorkspaceLimits {
+    input_bytes: usize,
+    retained_bytes: usize,
+    work: usize,
+}
+
+struct Document {
+    uri: String,
+    path: String,
+    text: String,
+    version: i64,
+    lines: Vector<usize>,
+    diagnostics_snapshot: u64,
+    diagnostic_overlays: Lookup<Vector<String>>,
+    diagnostic_bytes: usize,
+    previews: Vector<ConstantPreview>,
+    preview_bytes: usize,
+    array_extents: String,
+}
+
+struct DocumentIdentity {
+    uri: String,
+    path: String,
+    version: i64,
+}
+
+private const fn discard_previews(&document: Document) -> usize {
+    let bytes = document.preview_bytes;
+    document.preview_bytes = 0;
+    document.previews = [];
+    return bytes;
+}
+
+private const fn discard_facts(&document: Document) -> usize {
+    let bytes = document.array_extents.byte_length() + discard_previews(&document);
+    document.array_extents = "";
+    return bytes;
+}
+
+// Replacing an optional witness may reclaim its old charge but never evicts another document.
+private const fn retain_extents(
+    &document: Document,
+    &&evidence: String,
+    available: usize,
+    &retained: usize
+) {
+    let bytes = evidence.byte_length();
+    let used = retained - document.array_extents.byte_length();
+    if bytes == 0
+        || bytes > extent_evidence_budget
+        || used > available
+        || bytes > available - used =>
+        return;
+    document.array_extents = &&evidence;
+    retained = used + bytes;
+}
+
+enum DocumentState {
+    Open(Document),
+    Limited(DocumentIdentity),
+}
+
+struct Project {
+    root: String,
+    model: JSONValue,
+}
+
+enum ProjectSelection {
+    Standalone,
+    Declared(Project),
+}
+
+private struct StoredProject {
+    value: Project,
+    watch: ProjectDependencies,
+    bytes: usize,
+}
+
+struct StoredObservation {
+    snapshot: u64,
+    path: String,
+    value: Observation,
+    bytes: usize,
+}
+
+enum UpdateResult {
+    Changed,
+    Unchanged,
+    Limited
+}
+
+enum WorkspaceState {
+    Ready,
+    Conflict,
+    Limited,
+    Resync
+}
+
+// Budget for each retained String and its heap allocation overhead.
+private const overlay_entry_bytes: usize = 64;
+
+private const fn identity(document: DocumentState) -> DocumentIdentity =>
+    match document {
+        .Open(value) => {
+            uri: value.uri,
+            path: value.path,
+            version: value.version
+        },
+        .Limited(value) => value,
+    };
+
+private const fn document_bytes(document: DocumentState) -> usize =>
+    match document {
+        .Open(value) =>
+            value.uri.byte_length() + value.path.byte_length() + value.text.byte_length()
+            + value.lines.length() * anchor_bytes + value.diagnostic_bytes + value.preview_bytes + value.array_extents.byte_length(),
+        .Limited(value) => value.uri.byte_length() + value.path.byte_length(),
+    };
+
+// Current input and owned observations outlive individual worker transactions.
+// No compiler state or borrowed semantic product enters this store.
+class Workspace {
+    documents: Vector<DocumentState>,
+    projects: Vector<StoredProject>,
+    observations: Vector<StoredObservation>,
+    revision: u64,
+    retained: usize,
+    limits: WorkspaceLimits,
+    state: WorkspaceState,
+
+    const fn new(limits: WorkspaceLimits) -> Workspace => {
+        revision: 1,
+        limits: limits,
+        state: .Ready,
+        ...
+    };
+
+    const fn snapshot(self) -> u64 => self.revision;
+    const fn budget(self) -> WorkspaceLimits => self.limits;
+    const fn readiness(self) -> WorkspaceState => self.state;
+
+    const fn document(self, uri: str) -> [DocumentState] {
+        for index in 0..self.documents.length() {
+            if identity(self.documents[index]).uri == uri =>
+                return self.documents.slice(index, index + 1);
+        }
+        return [];
+    }
+
+    const fn open_paths(self) -> Vector<String> {
+        var result: Vector<String> = [];
+        for state in self.documents {
+            match state {
+                .Open(document) => result.push(document.path),
+                .Limited(_) => {},
+            }
+        }
+        return result;
+    }
+
+    const fn newer(self, uri: str, version: i64) -> bool {
+        let current = self.document(uri);
+        return current.is_empty() || version > identity(current[0]).version;
+    }
+
+    const fn pending_diagnostics(self) -> Lookup<DocumentIdentity> {
+        if self.state != .Ready || self.documents.is_empty() => return .Missing;
+        // Opening or editing a document puts it last. Check this version
+        // before older pending work, then resume their existing order.
+        let latest = self.documents.length() - 1;
+        match self.documents[latest] {
+            .Open(open) if open.diagnostics_snapshot != self.revision =>
+                return .Found(identity(self.documents[latest])),
+            _ => {},
+        }
+        for document in self.documents.slice(0, latest) {
+            match document {
+                .Open(open) if open.diagnostics_snapshot != self.revision =>
+                    return .Found(identity(document)),
+                _ => {},
+            }
+        }
+        return .Missing;
+    }
+
+    const fn complete_diagnostics(
+        &self,
+        selected: DocumentIdentity,
+        snapshot: u64,
+        &&proof: Lookup<Vector<String>>,
+        reserved: usize
+    ) -> bool {
+        if self.revision != snapshot => return false;
+        var bytes = 0usize;
+        match proof {
+            .Found(inputs) if inputs.contains(selected.path) => {
+                for input in inputs {
+                    bytes += input.byte_length() + overlay_entry_bytes;
+                }
+            },
+            _ => {},
+        }
+        let limit = self.limits.retained_bytes;
+        if bytes != 0 && reserved <= limit => self.release_facts(limit - reserved, bytes, 0);
+        for index in 0..self.documents.length() {
+            match self.documents[index] {
+                .Open(&document) if document.uri == selected.uri
+                    && document.path == selected.path
+                    && document.version == selected.version => {
+                    document.diagnostics_snapshot = snapshot;
+                    self.retained -= document.diagnostic_bytes + discard_previews(&document);
+                    document.diagnostic_bytes = 0;
+                    document.diagnostic_overlays = .Missing;
+                    if bytes != 0
+                        && reserved <= limit
+                        && self.retained <= limit - reserved
+                        && bytes <= limit - reserved - self.retained
+                    {
+                        document.diagnostic_overlays = &&proof;
+                        document.diagnostic_bytes = bytes;
+                        self.retained += bytes;
+                    }
+                    return true;
+                },
+                _ => {},
+            }
+        }
+        return false;
+    }
+
+    const fn retain_facts(
+        &self,
+        selected: DocumentIdentity,
+        snapshot: u64,
+        &&rows: Vector<ConstantPreview>,
+        bytes: usize,
+        &&extents: String,
+        reserved: usize
+    ) {
+        let limit = self.limits.retained_bytes;
+        if self.revision != snapshot || reserved > limit => return;
+        let available = limit - reserved;
+        for index in 0..self.documents.length() {
+            match self.documents[index] {
+                .Open(&document) if document.uri == selected.uri
+                    && document.path == selected.path
+                    && document.version == selected.version
+                    && document.diagnostics_snapshot == snapshot => {
+                    // The current snapshot identifies its own values. Only
+                    // overlay evidence lets us carry facts across revisions.
+                    if !rows.is_empty()
+                        && document.preview_bytes == 0
+                        && self.retained <= available
+                        && bytes <= available - self.retained
+                    {
+                        document.previews = &&rows;
+                        document.preview_bytes = bytes;
+                        self.retained += bytes;
+                    }
+                    match document.diagnostic_overlays {
+                        .Found(_) => {
+                            retain_extents(&document, &&extents, available, &self.retained);
+                        },
+                        .Missing => {},
+                    }
+                    return;
+                },
+                _ => {},
+            }
+        }
+    }
+
+    const fn array_extents(self, path: str) -> str {
+        for state in self.documents {
+            match state {
+                .Open(document) if document.path == path && !document.array_extents.is_empty() =>
+                    return document.array_extents.as_str(),
+                _ => {},
+            }
+        }
+        return "";
+    }
+
+    const fn fits(self, bytes: usize, reserved: usize) -> bool =>
+        reserved <= self.limits.retained_bytes
+        && self.retained <= self.limits.retained_bytes - reserved
+        && bytes <= self.limits.retained_bytes - reserved - self.retained;
+
+    private const fn refresh_state(&self) {
+        if self.state == .Resync => return;
+        var paths = HashMap<String, usize>::new();
+        var limited = false;
+        var conflict = false;
+        for index in 0..self.documents.length() {
+            match self.documents[index] {
+                .Limited(_) => {
+                    limited = true;
+                },
+                .Open(document) => {
+                    let first = paths.find(document.path);
+                    if first == nullptr {
+                        let key = document.path;
+                        let value = index;
+                        paths.insert(&&key, &&value);
+                    } else {
+                        match self.documents[*first] {
+                            .Open(previous) if previous.text != document.text => {
+                                conflict = true;
+                            },
+                            _ => {},
+                        }
+                    }
+                },
+            }
+        }
+        self.state = if limited {
+            WorkspaceState::Limited
+        } else if conflict {
+            WorkspaceState::Conflict
+        } else {
+            WorkspaceState::Ready
+        };
+    }
+
+    // Position indices are optional. Reclaim them before admission could
+    // displace a document or observation that the unindexed workspace accepts.
+    private const fn release_positions(&self, available: usize, bytes: usize, replaced: usize) {
+        if bytes > available || self.retained - replaced <= available - bytes => return;
+        for index in 0..self.documents.length() {
+            match self.documents[index] {
+                .Open(&document) if !document.lines.is_empty() => {
+                    self.retained -= document.lines.length() * anchor_bytes;
+                    document.lines = [];
+                },
+                _ => {},
+            }
+            if self.retained - replaced <= available - bytes => break;
+        }
+    }
+
+    private const fn drop_diagnostic_evidence(&self, index: usize) {
+        match self.documents[index] {
+            .Open(&document) => {
+                self.retained -= document.diagnostic_bytes + discard_facts(&document);
+                document.diagnostic_bytes = 0;
+                document.diagnostic_overlays = .Missing;
+            },
+            _ => {},
+        }
+    }
+
+    private const fn clear_facts(&self) {
+        for index in 0..self.documents.length() {
+            match self.documents[index] {
+                .Open(&document) if document.preview_bytes != 0
+                    || !document.array_extents.is_empty() => {
+                    self.retained -= discard_facts(&document);
+                },
+                _ => {},
+            }
+        }
+    }
+
+    private const fn release_facts(&self, available: usize, bytes: usize, replaced: usize) {
+        if bytes <= available && self.retained - replaced > available - bytes => self.clear_facts();
+    }
+
+    private const fn release_diagnostic_evidence(
+        &self,
+        available: usize,
+        bytes: usize,
+        replaced: usize
+    ) {
+        if bytes > available => return;
+        self.release_facts(available, bytes, replaced);
+        for index in 0..self.documents.length() {
+            if self.retained - replaced <= available - bytes => break;
+            self.drop_diagnostic_evidence(index);
+        }
+    }
+
+    private const fn reserve(
+        &self,
+        bytes: usize,
+        reserved: usize,
+        keep: str,
+        replaced: usize
+    ) -> bool {
+        if reserved > self.limits.retained_bytes => return false;
+        let available = self.limits.retained_bytes - reserved;
+        self.release_diagnostic_evidence(available, bytes, replaced);
+        self.release_positions(available, bytes, replaced);
+        while !self.observations.is_empty()
+            && (self.retained - replaced > available
+                || bytes > available - (self.retained - replaced))
+        {
+            var selected = self.observations.length();
+            for index in 0..self.observations.length() {
+                if self.observations[index].path != keep {
+                    selected = index;
+                    break;
+                }
+            }
+            if selected == self.observations.length() => break;
+            self.retained -= self.observations[selected].bytes;
+            self.observations.remove(selected);
+        }
+        return self.retained - replaced <= available
+            && bytes <= available - (self.retained - replaced);
+    }
+
+    const fn admit(&self, bytes: usize, reserved: usize, keep: str) -> bool =>
+        self.reserve(bytes, reserved, keep, 0);
+
+    private const fn project_index(self, path: str) -> usize {
+        var selected = self.projects.length();
+        for index in 0..self.projects.length() {
+            if !contains_path(self.projects[index].value.root, path) => continue;
+            if selected == self.projects.length()
+                || self.projects[index].value.root.byte_length()
+                > self.projects[selected].value.root.byte_length()
+            {
+                selected = index;
+            }
+        }
+        return selected;
+    }
+
+    const fn project(self, path: str) -> ProjectSelection {
+        let index = self.project_index(path);
+        if index == self.projects.length() => return .Standalone;
+        return .Declared(self.projects[index].value);
+    }
+
+    const fn project_available(self, path: str) -> bool {
+        let index = self.project_index(path);
+        return index == self.projects.length() || self.projects[index].value.model.kind() != .Null;
+    }
+
+    const fn project_affected(self, root: str, change: FileChange) -> bool {
+        for stored in self.projects {
+            if stored.value.root == root => return affects_project(stored.watch, root, change);
+        }
+        return affects_project({}, root, change);
+    }
+
+    const fn project_watch(self, root: str) -> ProjectDependencies {
+        for stored in self.projects {
+            if stored.value.root == root => return stored.watch;
+        }
+        return {};
+    }
+
+    private const fn invalidate(&self) {
+        self.invalidate_observations();
+        self.invalidate_diagnostics("");
+    }
+
+    private const fn invalidate_observations(&self) {
+        self.revision += 1;
+        for item in self.observations {
+            self.retained -= item.bytes;
+        }
+        self.observations.clear();
+    }
+
+    private const fn invalidate_diagnostics(&self, changed_overlay: str) {
+        for index in 0..self.documents.length() {
+            match self.documents[index] {
+                .Open(&document) if !changed_overlay.is_empty()
+                    && document.path != changed_overlay
+                    && document.diagnostics_snapshot == self.revision - 1 => {
+                    match document.diagnostic_overlays {
+                        .Found(inputs) if !inputs.contains(changed_overlay) => {
+                            document.diagnostics_snapshot = self.revision;
+                            continue;
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+            self.drop_diagnostic_evidence(index);
+        }
+    }
+
+    const fn changed_files(&self) => self.invalidate();
+
+    const fn forget_project(&self, root: str) {
+        for index in 0..self.projects.length() {
+            if self.projects[index].value.root != root => continue;
+            self.retained -= self.projects[index].bytes;
+            self.projects.remove(index);
+            self.invalidate();
+            return;
+        }
+    }
+
+    const fn set_project(
+        &self,
+        root: String,
+        model: JSONValue,
+        watch: ProjectDependencies
+    ) -> bool throw JSONValueError {
+        self.invalidate();
+        var previous = self.projects.length();
+        for index in 0..self.projects.length() {
+            if self.projects[index].value.root == root {
+                previous = index;
+                break;
+            }
+        }
+        let known = previous != self.projects.length();
+        let failed = model.kind() == .Null;
+        var current_model = if known
+            && failed
+        { self.projects[previous].value.model } else { model };
+        var current_watch = if known && (failed || !watch.complete) {
+            combined_dependencies(self.projects[previous].watch, watch)
+        } else { watch };
+        var bytes = root.byte_length() + current_model.to_json()?.byte_length()
+        + dependency_bytes(current_watch);
+        let replaced = if known { self.projects[previous].bytes } else { 0usize };
+        let accepted = self.reserve(bytes, 0, "", replaced);
+        if !accepted {
+            if known => return false;
+            current_model = JSONValue::null();
+            current_watch = {};
+            bytes = root.byte_length() + current_model.to_json()?.byte_length();
+            if !self.reserve(bytes, 0, "", 0) => return false;
+        }
+        if known {
+            self.retained -= replaced;
+            self.projects.remove(previous);
+        }
+        self.retained += bytes;
+        self.projects.push({
+            value: {
+                root: root,
+                model: current_model
+            },
+            watch: current_watch,
+            bytes: bytes,
+        });
+        return accepted;
+    }
+
+    const fn update(&self, &&document: Document, reserved: usize) -> UpdateResult =>
+        self.update_document(&&document, reserved, false);
+
+    const fn edit(&self, &&document: Document, reserved: usize) -> UpdateResult =>
+        self.update_document(&&document, reserved, true);
+
+    private const fn update_document(
+        &self,
+        &&document: Document,
+        reserved: usize,
+        replacing: bool
+    ) -> UpdateResult {
+        if self.state == .Resync => return .Limited;
+        var previous = self.documents.length();
+        var changed_overlay = String {};
+        for index in 0..self.documents.length() {
+            let current = identity(self.documents[index]);
+            if current.uri != document.uri => continue;
+            if document.version <= current.version => return .Unchanged;
+            previous = index;
+            if replacing && self.state == .Ready && current.path == document.path =>
+                changed_overlay = document.path;
+            break;
+        }
+        self.invalidate_observations();
+        if changed_overlay.is_empty() => self.invalidate_diagnostics("");
+        var extents = String {};
+        if previous != self.documents.length() {
+            self.retained -= document_bytes(self.documents[previous]);
+            let prior = self.documents.remove(previous);
+            match prior {
+                .Open(old) if !changed_overlay.is_empty() => { extents = old.array_extents; },
+                _ => {},
+            }
+        }
+
+        let available = if reserved <= self.limits.retained_bytes {
+            self.limits.retained_bytes - reserved
+        } else {
+            0usize
+        };
+        let bytes = document.uri.byte_length()
+        + document.path.byte_length()
+        + document.text.byte_length();
+        let identity = DocumentIdentity {
+            uri: document.uri,
+            path: document.path,
+            version: document.version,
+        };
+        if bytes <= self.limits.input_bytes {
+            self.release_diagnostic_evidence(available, bytes, 0);
+            self.release_positions(available, bytes, 0);
+            if self.retained <= available && bytes <= available - self.retained {
+                let remaining = (available - self.retained - bytes) / anchor_bytes;
+                let limit = remaining.min(anchor_limit);
+                var current = &&document;
+                current.lines = line_starts(current.text, limit);
+                current.diagnostics_snapshot = 0;
+                current.diagnostic_overlays = .Missing;
+                current.diagnostic_bytes = 0;
+                current.preview_bytes = 0;
+                current.previews = [];
+                current.array_extents = "";
+                self.retained += bytes + current.lines.length() * anchor_bytes;
+                self.documents.push(.Open(&&current));
+                self.refresh_state();
+                if !changed_overlay.is_empty() => self.invalidate_diagnostics(
+                    if self.state == .Ready { changed_overlay } else { "" }
+                );
+                if self.state == .Ready && !extents.is_empty() {
+                    // The analyzer rechecks every input and the cursor edit before reading these rows.
+                    match self.documents.last() {
+                        .Open(&updated) => retain_extents(
+                            &updated,
+                            &&extents,
+                            available,
+                            &self.retained
+                        ),
+                        _ => {},
+                    }
+                }
+                return .Changed;
+            }
+        }
+        if !changed_overlay.is_empty() => self.invalidate_diagnostics("");
+        // Keep the rejected version distinct from a closed or valid document;
+        // no query may accidentally consume the superseded text.
+        let metadata_bytes = identity.uri.byte_length() + identity.path.byte_length();
+        self.release_positions(available, metadata_bytes, 0);
+        if self.retained <= available && metadata_bytes <= available - self.retained {
+            self.retained += metadata_bytes;
+            self.documents.push(.Limited(identity));
+            self.refresh_state();
+        } else => self.state = .Resync;
+        return .Limited;
+    }
+
+    const fn close(&self, uri: str) {
+        for index in 0..self.documents.length() {
+            if identity(self.documents[index]).uri != uri => continue;
+            self.retained -= document_bytes(self.documents[index]);
+            self.documents.remove(index);
+            self.invalidate();
+            self.refresh_state();
+            return;
+        }
+    }
+
+    const fn cached(self, path: str) -> [StoredObservation] {
+        for index in 0..self.observations.length() {
+            if self.observations[index].snapshot == self.revision
+                && self.observations[index].path == path =>
+                return self.observations.slice(index, index + 1);
+        }
+        return [];
+    }
+
+    const fn retain(
+        &self,
+        snapshot: u64,
+        path: String,
+        &&value: Observation,
+        reserved: usize
+    ) -> bool throw JSONValueError {
+        if snapshot != self.revision => return false;
+        var combined = &&value;
+        var replaced_bytes = 0usize;
+        for index in 0..self.observations.length() {
+            if self.observations[index].path != path => continue;
+            if self.observations[index].snapshot == snapshot =>
+                preserve_observation(&combined, self.observations[index].value)?;
+            replaced_bytes = self.observations[index].bytes;
+            break;
+        }
+        let bytes = combined.wire_bytes + path.byte_length();
+        if !self.reserve(bytes, reserved, path, replaced_bytes) => return false;
+        for index in 0..self.observations.length() {
+            if self.observations[index].path != path => continue;
+            self.retained -= self.observations[index].bytes;
+            self.observations.remove(index);
+            break;
+        }
+        self.retained += bytes;
+        self.observations.push({
+            snapshot: snapshot,
+            path: path,
+            value: &&combined,
+            bytes: bytes,
+        });
+        return true;
+    }
+
+    const fn observation_request(
+        self,
+        path: str,
+        root: str,
+        sdk: str,
+        configuration: JSONValue,
+        query: ObservationQuery
+    ) -> JSONValue throw JSONValueError {
+        var requested = JSONValue::object();
+        match query {
+            .Bindings => requested.set("kind", JSONValue::string(query_spelling(.Bindings)))?,
+            .TypeAt(offset) => {
+                requested.set("kind", JSONValue::string(query_spelling(.Type)))?;
+                requested.set("offset", JSONValue::unsigned_integer(offset as u64))?;
+            },
+        }
+        return self.analysis_request(path, root, sdk, configuration, &&requested)?;
+    }
+
+    const fn diagnostic_request(
+        self,
+        path: str,
+        root: str,
+        sdk: str,
+        configuration: JSONValue
+    ) -> JSONValue throw JSONValueError {
+        var query = JSONValue::object();
+        query.set("kind", JSONValue::string(query_spelling(.Diagnostics)))?;
+        return self.analysis_request(path, root, sdk, configuration, &&query)?;
+    }
+
+    const fn analysis_request(
+        self,
+        path: str,
+        root: str,
+        sdk: str,
+        configuration: JSONValue,
+        &&query: JSONValue
+    ) -> JSONValue throw JSONValueError {
+        assert(self.state == .Ready, "a worker snapshot has complete unambiguous editor input");
+        var overlays = JSONValue::array();
+        let editing = match parse_query_kind(query.get_str("kind")?) {
+            .PrepareRename | .Rename => true,
+            _ => false,
+        };
+        for state in self.documents {
+            match state {
+                .Open(document) => {
+                    if editing && !contains_path(root, document.path) => continue;
+                    var item = JSONValue::object();
+                    if editing => item.set("uri", JSONValue::string(document.uri))?;
+                    item.set("path", JSONValue::string(document.path))?;
+                    item.set("text", JSONValue::string(document.text))?;
+                    item.set("version", JSONValue::integer(document.version))?;
+                    overlays.push(&&item)?;
+                },
+                _ => {},
+            }
+        }
+        var request = JSONValue::object();
+        request.set("snapshot", JSONValue::unsigned_integer(self.revision))?;
+        request.set("root", JSONValue::string(root))?;
+        request.set("sdk", JSONValue::string(document_sdk(root, sdk, path)))?;
+        request.set("path", JSONValue::string(path))?;
+        let selected = configuration;
+        request.set("configuration", &&selected)?;
+        request.set("query", &&query)?;
+        request.set("overlays", &&overlays)?;
+        request.set("input_bytes", JSONValue::unsigned_integer(self.limits.input_bytes as u64))?;
+        request.set("work", JSONValue::unsigned_integer(self.limits.work as u64))?;
+        return request;
+    }
+}
+
+test "Workspace: workspace rejects stale edits and stale worker products" {
+    var workspace = Workspace::new({
+        input_bytes: 4096,
+        retained_bytes: 8192,
+        work: 1000,
+    });
+    check(
+        workspace.update(
+            {
+                uri: "file:///project/main.cv",
+                path: "/project/main.cv",
+                text: "fn main() {}",
+                version: 1,
+                ...
+            },
+            0
+        ) == .Changed
+    );
+    let old = workspace.snapshot();
+    check(
+        workspace.update(
+            {
+                uri: "file:///project/main.cv",
+                path: "/project/main.cv",
+                text: "fn main() { println(42); }",
+                version: 2,
+                ...
+            },
+            0
+        ) == .Changed
+    );
+    check(
+        workspace.update(
+            {
+                uri: "file:///project/main.cv",
+                path: "/project/main.cv",
+                text: "stale",
+                version: 1,
+                ...
+            },
+            0
+        ) == .Unchanged
+    );
+    try {
+        check(
+            !workspace.retain(
+                old,
+                "/project/main.cv",
+                {
+                    state: .Complete,
+                    ...
+                },
+                0
+            )?
+        );
+        check(workspace.cached("/project/main.cv").is_empty());
+        match workspace.document("file:///project/main.cv")[0] {
+            .Open(document) => {
+                check(document.version == 2);
+                check(document.text == "fn main() { println(42); }");
+            },
+            _ => fail("the current document must be retained"),
+        }
+    } catch {
+        JSONValueError(_) => fail("valid observation could not be retained"),
+    }
+}
+
+test "Workspace: workspace reports alias conflicts and rejects input without serving old text" {
+    var workspace = Workspace::new({
+        input_bytes: 80,
+        retained_bytes: 1024,
+        work: 100,
+    });
+    check(
+        workspace.update(
+            {
+                uri: "file:///project/main.cv",
+                path: "/project/main.cv",
+                text: "fn main() {}",
+                version: 1,
+                ...
+            },
+            0
+        ) == .Changed
+    );
+    check(
+        workspace.update(
+            {
+                uri: "file:///project/./main.cv",
+                path: "/project/main.cv",
+                text: "fn main() { println(1); }",
+                version: 1,
+                ...
+            },
+            0
+        ) == .Changed
+    );
+    check(workspace.readiness() == .Conflict);
+    workspace.close("file:///project/./main.cv");
+    check(workspace.readiness() == .Ready);
+    check(
+        workspace.update(
+            {
+                uri: "file:///project/main.cv",
+                path: "/project/main.cv",
+                text: "a changed document whose contents exceed the configured per-document input allowance",
+                version: 2,
+                ...
+            },
+            0
+        ) == .Limited
+    );
+    check(
+        match workspace.document("file:///project/main.cv")[0] {
+            .Limited(_) => true,
+            _ => false
+        }
+    );
+}
+
+test "Workspace: diagnostics belong to the exact open version and snapshot" {
+    var workspace = Workspace::new({
+        input_bytes: 4096,
+        retained_bytes: 8192,
+        work: 1000,
+    });
+    let uri = "file:///project/main.cv";
+    let path = "/project/main.cv";
+    workspace.update(
+        {
+            uri: uri,
+            path: path,
+            text: "fn old() {}",
+            version: 1,
+            ...
+        },
+        0
+    );
+    let original = workspace.snapshot();
+    let older = DocumentIdentity {
+        uri: uri,
+        path: path,
+        version: 1
+    };
+    workspace.update(
+        {
+            uri: uri,
+            path: path,
+            text: "fn next() {}",
+            version: 2,
+            ...
+        },
+        0
+    );
+    let current = workspace.snapshot();
+    check(!workspace.complete_diagnostics(older, original, .Missing, 0));
+    check(!workspace.complete_diagnostics(older, current, .Missing, 0));
+    match workspace.pending_diagnostics() {
+        .Found(selected) => {
+            check(selected.version == 2);
+            require(workspace.complete_diagnostics(selected, current, .Missing, 0));
+        },
+        .Missing => fail("the latest version must be eligible for diagnostics"),
+    }
+    check(
+        match workspace.pending_diagnostics() {
+            .Missing => true,
+            _ => false
+        }
+    );
+    workspace.changed_files();
+    match workspace.pending_diagnostics() {
+        .Found(selected) => check(selected.version == 2),
+        .Missing => fail("dependency changes must invalidate a completed document"),
+    }
+    workspace.close(uri);
+    check(
+        match workspace.pending_diagnostics() {
+            .Missing => true,
+            _ => false
+        }
+    );
+}
+
+test "Workspace: a newly edited document receives diagnostics before older pending files" {
+    var workspace = Workspace::new({
+        input_bytes: 4096,
+        retained_bytes: 8192,
+        work: 1000,
+    });
+    for name in ["first", "edited", "last"] {
+        let path = f"/project/{name}.cv";
+        workspace.update(
+            {
+                uri: f"file://{path}",
+                path: path,
+                text: "fn sample() {}",
+                version: 1,
+                ...
+            },
+            0
+        );
+    }
+    let edited = "/project/edited.cv";
+    workspace.edit(
+        {
+            uri: f"file://{edited}",
+            path: edited,
+            text: "fn sample() { let value: i32 = \"text\"; }",
+            version: 2,
+            ...
+        },
+        0
+    );
+
+    let pending: [(str, i64); 3] = [(edited, 2), ("/project/first.cv", 1), ("/project/last.cv", 1)];
+    for (path, version) in pending {
+        match workspace.pending_diagnostics() {
+            .Found(document) => {
+                check(document.path == path && document.version == version);
+                require(
+                    workspace.complete_diagnostics(document, workspace.snapshot(), .Missing, 0)
+                );
+            },
+            .Missing => fail("the remaining open documents must still be checked"),
+        }
+    }
+    match workspace.pending_diagnostics() {
+        .Missing => {},
+        .Found(_) => fail("a completed document must not be retried without an edit"),
+    }
+}
+
+private const fn checked_diagnostics(
+    &workspace: Workspace,
+    importer: str,
+    dependency: str,
+    related: bool,
+    reserved: usize
+) -> Vector<String> {
+    var paths: Vector<String> = [];
+    while {
+        match workspace.pending_diagnostics() {
+            .Missing => break,
+            .Found(current) => {
+                var inputs: Vector<String> = [current.path];
+                if related && current.path == importer => inputs.push(dependency);
+                require(
+                    workspace.complete_diagnostics(
+                        current,
+                        workspace.snapshot(),
+                        .Found(&&inputs),
+                        reserved
+                    )
+                );
+                paths.push(current.path);
+            },
+        }
+    }
+    return paths;
+}
+
+test "Workspace: checked values and array evidence follow their actual open inputs" {
+    var workspace = Workspace::new({
+        input_bytes: 4096,
+        retained_bytes: 8192,
+        work: 1000,
+    });
+    let main = "/project/main.cv";
+    let provider = "/project/provider.cv";
+    let other = "/project/other.cv";
+    for path in [main, provider, other] {
+        workspace.update(
+            {
+                uri: f"file://{path}",
+                path: path,
+                version: 1,
+                text: "fn main() {}",
+                ...
+            },
+            0
+        );
+    }
+    let selected = DocumentIdentity {
+        uri: f"file://{main}",
+        path: main,
+        version: 1
+    };
+    for phase in 0usize..4 {
+        workspace.changed_files();
+        check(checked_diagnostics(&workspace, main, provider, true, 0).length() == 3);
+        let revision = workspace.snapshot();
+        if phase == 3 => require(workspace.complete_diagnostics(selected, revision, .Missing, 0));
+        let rows: Vector<ConstantPreview> = [
+            {
+                path: main,
+                name: {
+                    start: 6,
+                    end: 12
+                },
+                value: "42",
+            }
+        ];
+        let evidence: String = "checked extents";
+        workspace.retain_facts(selected, revision, &&rows, 128, &&evidence, 0);
+        if phase == 3 {
+            match workspace.document(selected.uri)[0] {
+                .Open(document) => {
+                    check(document.previews.length() == 1);
+                    check(document.array_extents.is_empty());
+                },
+                _ => fail("the current document must still be open"),
+            }
+        }
+        if phase != 2 {
+            let path = if phase == 1 { provider } else { other };
+            workspace.edit(
+                {
+                    uri: f"file://{path}",
+                    path: path,
+                    version: if phase == 3 { 3 } else { 2 },
+                    text: "fn changed() {}",
+                    ...
+                },
+                0
+            );
+        } else {
+            // Optional rows yield before input admission.
+            require(workspace.admit(7900, 0, ""));
+        }
+        match workspace.document(selected.uri)[0] {
+            .Open(document) if phase == 0 => {
+                require(document.previews.length() == 1);
+                check(document.previews[0].value == "42");
+                check(document.array_extents == "checked extents");
+                check(document.diagnostics_snapshot == workspace.snapshot());
+            },
+            .Open(document) => {
+                check(document.previews.is_empty() && document.array_extents.is_empty());
+            },
+            _ => fail("source remains open when optional facts are withdrawn"),
+        }
+    }
+}
+
+test "Workspace: only diagnostics with unaffected overlay evidence survive an edit" {
+    var workspace = Workspace::new({
+        input_bytes: 4096,
+        retained_bytes: 8192,
+        work: 1000,
+    });
+    let main = "/project/main.cv";
+    let helper = "/project/helper.cv";
+    let uri = "file:///project/helper.cv";
+    workspace.update(
+        {
+            uri: "file:///project/main.cv",
+            path: main,
+            text: "fn main() {}",
+            version: 1,
+            ...
+        },
+        0
+    );
+    workspace.update(
+        {
+            uri: uri,
+            path: helper,
+            text: "fn helper() {}",
+            version: 1,
+            ...
+        },
+        0
+    );
+    check(checked_diagnostics(&workspace, main, helper, false, 0).length() == 2);
+    workspace.edit(
+        {
+            uri: uri,
+            path: helper,
+            text: "fn unrelated() {}",
+            version: 2,
+            ...
+        },
+        0
+    );
+    let unaffected = checked_diagnostics(&workspace, main, helper, false, 0);
+    require(unaffected.length() == 1);
+    check(unaffected[0] == helper);
+
+    workspace.changed_files();
+    check(checked_diagnostics(&workspace, main, helper, true, 0).length() == 2);
+    workspace.edit(
+        {
+            uri: uri,
+            path: helper,
+            text: "fn helper() {}",
+            version: 3,
+            ...
+        },
+        0
+    );
+    check(checked_diagnostics(&workspace, main, helper, true, 0).length() == 2);
+    workspace.close(uri);
+    check(checked_diagnostics(&workspace, main, helper, false, 0).length() == 1);
+    workspace.update(
+        {
+            uri: uri,
+            path: helper,
+            text: "fn helper() {}",
+            version: 4,
+            ...
+        },
+        0
+    );
+    check(checked_diagnostics(&workspace, main, helper, false, 8192).length() == 2);
+    workspace.edit(
+        {
+            uri: uri,
+            path: helper,
+            text: "fn new_helper() {}",
+            version: 5,
+            ...
+        },
+        0
+    );
+    check(checked_diagnostics(&workspace, main, helper, false, 0).length() == 2);
+}
+
+test "Workspace: a type query cannot evict the bindings it is enriching" {
+    var workspace = Workspace::new({
+        input_bytes: 4096,
+        retained_bytes: 8192,
+        work: 1000,
+    });
+    let path: String = "/project/main.cv";
+    var source = String {};
+    for _ in 0..32 {
+        source.append("\n");
+    }
+    workspace.update(
+        {
+            uri: "file:///project/main.cv",
+            path: path,
+            text: &&source,
+            version: 1,
+            ...
+        },
+        0
+    );
+    try {
+        var wire = JSONValue::parse(
+            r#"{"state":"complete","occurrences":[],"descriptions":[{"identity":{"kind":"source","path":"/project/main.cv","start":0,"end":1},"declaration":"let a","documentation":"","module":"main","form":"binding","value_type":{"state":"known","text":"T\""}}]}"#
+        )?;
+        let known = observation(wire)?;
+        let expected_bytes = known.wire_bytes;
+        require(workspace.retain(workspace.snapshot(), path, &&known, 0)?);
+        var descriptions = wire.get("descriptions")?;
+        var description = descriptions.at(0)?;
+        description.set("value_type", JSONValue::parse(r#"{"state":"unrequested"}"#)?)?;
+        descriptions.set_at(0, &&description)?;
+        wire.set("descriptions", &&descriptions)?;
+        let partial = observation(wire)?;
+        require(workspace.retain(workspace.snapshot(), path, &&partial, 0)?);
+        match workspace.document("file:///project/main.cv")[0] {
+            .Open(document) => check(document.lines.length() == 1),
+            .Limited(_) => fail("the document must fit with a position index"),
+        }
+        check(!workspace.admit(workspace.budget().retained_bytes, 0, path));
+        match workspace.document("file:///project/main.cv")[0] {
+            .Open(document) => check(document.lines.is_empty()),
+            .Limited(_) => fail("reclaiming a position index must preserve the document"),
+        }
+        let cached = workspace.cached(path);
+        require(cached.length() == 1);
+        check(cached[0].value.descriptions[0].value_type == .Known("T\""));
+        check(cached[0].value.wire_bytes == expected_bytes);
+    } catch {
+        JSONParseError(_) => fail("the observation fixture must be valid JSON"),
+        JSONValueError(_) => fail(
+            "a valid binding product must remain available under type-query pressure"
+        ),
+    }
+}
+
+test "Workspace: member queries retain positive and negative facts within one snapshot" {
+    let path: String = "/project/main.cv";
+    try {
+        let first = JSONValue::parse(
+            r"""
+            {"state":"partial","occurrences":[
+                {"start":20,"end":22,"kind":7,"modifiers":0,"description":0,
+                 "target":{"uri":"file:///project/first.cv","range":{"start":{"line":10,"character":3},"end":{"line":10,"character":5}}}}
+             ],"descriptions":[
+                {"identity":{"kind":"source","path":"/project/first.cv","start":10,"end":12},
+                 "declaration":"first: i32","documentation":"a \"quoted\" field","module":"first",
+                 "form":"declaration","value_type":{"state":"unrequested"}}
+             ],"member_sites":[
+                {"start":9,"end":11}, {"start":20,"end":22,"queried":true},
+                {"start":30,"end":35,"method":true,"queried":true}
+             ]}
+            """
+        )?;
+        var second = JSONValue::parse(
+            r"""
+            {"state":"partial","occurrences":[
+                {"start":9,"end":11,"kind":7,"modifiers":0,"description":0,"target":null}
+             ],"descriptions":[
+                {"identity":{"kind":"provided","module":"second","name":"other"},
+                 "declaration":"other: i32","documentation":"","module":"second",
+                 "form":"provided","value_type":{"state":"unrequested"}}
+             ],"member_sites":[
+                {"start":9,"end":11,"queried":true}, {"start":20,"end":22},
+                {"start":30,"end":35,"method":true}
+             ]}
+            """
+        )?;
+        var description_rows = second.get("descriptions")?;
+        for index in 1usize..10usize {
+            var row = description_rows.at(0)?;
+            var identity = row.get("identity")?;
+            identity.set("name", JSONValue::string(f"other{index}"))?;
+            row.set("identity", &&identity)?;
+            description_rows.push(&&row)?;
+        }
+        second.set("descriptions", &&description_rows)?;
+        var expected = second;
+        var rows = second.get("occurrences")?;
+        var first_field = first.get("occurrences")?.at(0)?;
+        first_field.set("description", JSONValue::integer(10))?;
+        rows.push(&&first_field)?;
+        expected.set("occurrences", &&rows)?;
+        var descriptions = second.get("descriptions")?;
+        let first_description = first.get("descriptions")?.at(0)?;
+        descriptions.push(&&first_description)?;
+        expected.set("descriptions", &&descriptions)?;
+        var sites = second.get("member_sites")?;
+        for index in 1usize..3usize {
+            var site = sites.at(index)?;
+            site.set("queried", JSONValue::boolean(true))?;
+            sites.set_at(index, &&site)?;
+        }
+        expected.set("member_sites", &&sites)?;
+        let expected_bytes = expected.to_json()?.byte_length();
+        var workspace = Workspace::new({
+            input_bytes: 4096,
+            retained_bytes: expected_bytes + path.byte_length(),
+            work: 1000,
+        });
+        let snapshot = workspace.snapshot();
+        require(workspace.retain(snapshot, path, observation(first)?, 0)?);
+        check(!workspace.retain(snapshot, path, observation(second)?, 1)?);
+        require(workspace.cached(path).length() == 1);
+        check(workspace.cached(path)[0].value.occurrences[0].span.start == 20);
+
+        require(workspace.retain(snapshot, path, observation(second)?, 0)?);
+        let cached = workspace.cached(path)[0].value;
+        require(cached.occurrences.length() == 2 && cached.descriptions.length() == 11);
+        check(cached.wire_bytes == expected_bytes);
+        check(cached.occurrences[0].span.end < cached.occurrences[1].span.start);
+        check(cached.occurrences[1].description == .Found(10));
+        check(cached.descriptions[10].documentation == "a \"quoted\" field");
+        match cached.occurrences[1].location {
+            .Found(location) => check(location.start.line == 10 && location.end.character == 5),
+            .Missing => fail("the retained member must preserve its definition location"),
+        }
+        check(cached.member_sites[1].queried);
+        check(cached.member_sites[2].queried && cached.member_sites[2].method);
+
+        require(workspace.retain(snapshot, path, observation(second)?, 0)?);
+        check(workspace.cached(path)[0].value.wire_bytes == expected_bytes);
+
+        var conflict = second;
+        var roles = conflict.get("occurrences")?;
+        roles.push(
+            JSONValue::parse(
+                r#"{"start":19,"end":21,"kind":6,"modifiers":0,"description":null,"target":null}"#
+            )?
+        )?;
+        conflict.set("occurrences", &&roles)?;
+        require(workspace.retain(snapshot, path, observation(conflict)?, 0)?);
+        let latest = workspace.cached(path)[0].value;
+        require(latest.occurrences.length() == 2);
+        check(latest.occurrences[1].span.start == 19);
+        check(!latest.member_sites[1].queried && latest.member_sites[2].queried);
+
+        workspace.changed_files();
+        check(workspace.cached(path).is_empty());
+        check(!workspace.retain(snapshot, path, observation(first)?, 0)?);
+        require(workspace.retain(workspace.snapshot(), path, observation(second)?, 0)?);
+        let refreshed = workspace.cached(path)[0].value;
+        check(refreshed.occurrences.length() == 1);
+        check(!refreshed.member_sites[1].queried && !refreshed.member_sites[2].queried);
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => fail(
+            "the member observation fixture must round trip"
+        ),
+    }
+}

@@ -1,0 +1,60 @@
+import evaluation.execution.model using { Input, State, Transfer, transfer_error }
+import evaluation.value.storage using {
+    ObjectID,
+    ValueView,
+    value_view,
+    value_byte_at,
+    value_byte_backing,
+    value_byte_range,
+    value_length,
+    sequence_alive,
+}
+import source.text using Span;
+import std::utf using { UTF8Error, decode_utf8_prefix }
+
+// A graph-backed view needs at most one scalar's bytes, never a gathered String.
+const fn next_character(
+    input: Input,
+    value: ObjectID,
+    offset: usize,
+    span: Span,
+    state: State
+) -> ( char, usize ) throw Transfer {
+    if !sequence_alive(state.result.memory, value) =>
+        throw transfer_error(input.source, span, "text backing is no longer alive");
+    return try {
+        character_at(value_view(state.result.memory.values), value, offset)?
+    } catch {
+        UTF8Error(_) => throw transfer_error(
+            input.source,
+            span,
+            "character iteration requires valid UTF-8"
+        ),
+    };
+}
+
+const fn character_at(
+    values: ValueView,
+    value: ObjectID,
+    offset: usize
+) -> (char, usize) throw UTF8Error {
+    let remaining = value_length(values, value) - offset;
+    assert(remaining != 0, "character traversal stops before reading its end");
+    let count = remaining.min(4);
+    let decoded = if value_byte_backing(values, value) {
+        decode_utf8_prefix(value_byte_range(values, value).slice(offset, offset + count))?
+    } else {
+        var bytes: [u8; 4] = [0; 4];
+        for index in 0..count {
+            bytes[index] = value_byte_at(values, value, offset + index);
+        }
+        decode_utf8_prefix(bytes.slice(0, count))?
+    }
+    ;
+    return match decoded {
+        .Scalar(value, width) => (value, width),
+        .End => {
+            assert(false, "a nonempty valid UTF-8 prefix contains a scalar");
+        },
+    };
+}

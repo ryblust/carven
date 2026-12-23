@@ -1,0 +1,800 @@
+import .body using { BodyOwner, input, owner_location, region, root_region }
+import .constant using reject_constant;
+import .dispatch using advance_one;
+import .loop using { begin_for, next_iteration }
+import .model using {
+    ConstantRequest,
+    ExecutionRequest,
+    EnumCodeRequest,
+    ProgramView,
+    binding_address,
+    require_retained_value,
+    State,
+    Transfer,
+    admit_construction,
+    check_construction,
+    check_depth,
+    construction_exceeded,
+    construction_interruption,
+    transfer_error,
+    selected
+}
+import .stack using {
+    frame_bindings,
+    enter_activation,
+    PreparationDecision,
+    Work,
+    Machine,
+    push,
+    pop_value,
+    push_value,
+    truncate_values,
+    enter_root,
+    execution_depth,
+    idle,
+    restore_root,
+    close_activation,
+    trim_frame,
+}
+import .task using { abandon_children, enqueue, finish_child, select_ready }
+import .unwind using { unwind, unwind_task }
+import .wait using { cancel_native, poll_native, stop_if_stalled, wait_native }
+import evaluation.native.model using ExecutionLimits;
+import evaluation.native.pending using { advance_pending, complete_pending }
+import evaluation.value.freeze using { FreezeError, Frozen, freeze_work }
+import evaluation.value.storage using { Address, ObjectID, temporary_mark }
+import semantic.callable.equations using canonical_equation;
+import semantic.program.model using {
+    CheckedOptionalRegion,
+    CallableID,
+    FunctionID,
+    PreparationID,
+    PreparationTarget,
+    RegionID,
+    StaticPurpose,
+    TestID,
+    loaded_constant,
+}
+import source.text using Span;
+import std::collections using Lookup;
+
+struct InstanceRequest {
+    dispatch: bool,
+    source: usize,
+    span: Span,
+    callable: CallableID,
+    arguments: Frozen,
+}
+
+enum ConstantCompletion {
+    Completed,
+    Failed(Transfer),
+}
+
+// Captured before definition construction, which may execute nested roots.
+// The work stack still owns budget and context restoration.
+class ConstantCheckpoint {
+    request: ConstantRequest,
+    first_report: usize,
+    pending_base: usize,
+
+    const fn capture(machine: Machine, request: ConstantRequest) -> ConstantCheckpoint => {
+        request: request,
+        first_report: machine.state.reports.length(),
+        pending_base: machine.tasks[machine.current].pending.length(),
+    };
+
+    const fn finish(
+        &&self,
+        program: ProgramView,
+        &machine: Machine,
+        completion: ConstantCompletion
+    ) -> void throw Transfer {
+        match completion {
+            .Completed => {
+                // The cache owns the root. Only its delivered stack alias is discarded.
+                pop_value(&machine);
+            },
+            .Failed(exit) => {
+                reject_constant(&machine, self.request, exit, self.first_report);
+                if machine.tasks[machine.current].pending.length() > self.pending_base =>
+                    abort_execution(program, &machine, exit)?;
+                throw exit;
+            },
+        }
+    }
+}
+
+struct PreparationCapture {
+    binding: usize,
+    value: Address,
+}
+
+struct PreparationRequest {
+    id: PreparationID,
+    target: PreparationTarget,
+    purpose: StaticPurpose,
+    limits: ExecutionLimits,
+}
+
+// The coordinator keeps an execution handle, never a work-stack position.
+// RootCheckpoint remains responsible for budget and context restoration.
+class PreparationCheckpoint {
+    id: PreparationID,
+    pending_base: usize,
+
+    const fn start(
+        program: ProgramView,
+        &machine: Machine,
+        request: PreparationRequest
+    ) -> PreparationCheckpoint throw Transfer {
+        let checkpoint = PreparationCheckpoint {
+            id: request.id,
+            pending_base: machine.tasks[machine.current].pending.length(),
+        };
+        start_preparation(program, &machine, request)?;
+        return checkpoint;
+    }
+
+    private const fn is_active(self, machine: Machine) -> bool {
+        if machine.tasks[machine.current].pending.length() <= self.pending_base + 1 => return false;
+        return match machine.tasks[machine.current].pending[self.pending_base + 1].kind {
+            .PreparationExit(id, _) => id.index == self.id.index,
+            _ => false,
+        };
+    }
+
+    const fn run(self, program: ProgramView, &machine: Machine) -> Progress throw Transfer {
+        assert(self.is_active(machine), "preparation advances its active checkpoint");
+        let progress = advance(program, &machine)?;
+        match progress {
+            .Yield(id, _) | .Prepared(id) => assert(
+                id.index == self.id.index,
+                "the innermost preparation advances first"
+            ),
+            .BindInstance(_) | .NeedConstant(_) | .NeedEnumCode(_) | .NeedContract(_) => {},
+            .Completed | .Paused | .Waiting => assert(
+                false,
+                "a preparation completes at its own exit"
+            ),
+        }
+        return progress;
+    }
+
+    const fn resume(
+        self,
+        program: ProgramView,
+        &machine: Machine,
+        decision: PreparationResume
+    ) -> void throw Transfer {
+        assert(self.is_active(machine), "preparation resumes its active checkpoint");
+        resume_preparation(program, &machine, self.id, decision)?;
+    }
+
+    const fn abort(
+        self,
+        program: ProgramView,
+        &machine: Machine,
+        exit: Transfer
+    ) -> void throw Transfer {
+        if self.is_active(machine) => abort_execution(program, &machine, exit)?;
+        throw exit;
+    }
+
+    const fn abort_all(
+        program: ProgramView,
+        &machine: Machine,
+        checkpoints: [PreparationCheckpoint],
+        exit: Transfer
+    ) {
+        while {
+            var selected = checkpoints.length();
+            var base = 0usize;
+            for index in 0..checkpoints.length() {
+                if checkpoints[index].is_active(machine)
+                    && (selected == checkpoints.length() || checkpoints[index].pending_base > base)
+                {
+                    selected = index;
+                    base = checkpoints[index].pending_base;
+                }
+            }
+            if selected == checkpoints.length() => return;
+            try {
+                checkpoints[selected].abort(program, &machine, exit)?;
+            } catch {
+                Transfer(_) => {},
+            }
+            assert(
+                !checkpoints[selected].is_active(machine),
+                "a failed preparation unwinds through its own checkpoint"
+            );
+        }
+    }
+}
+
+enum PreparationYield {
+    Selected(CheckedOptionalRegion, Vector<PreparationCapture>),
+    Item(usize, RegionID, Vector<PreparationCapture>),
+}
+
+enum PreparationResume {
+    Finish,
+    Next,
+    Stop,
+}
+
+enum Progress {
+    NeedContract(CallableID),
+    Completed,
+    Paused,
+    Waiting,
+    BindInstance(InstanceRequest),
+    NeedConstant(ConstantRequest),
+    NeedEnumCode(EnumCodeRequest),
+    Yield(PreparationID, PreparationYield),
+    Prepared(PreparationID),
+}
+
+// Dispatch can close or switch the active frame. Capture its stable identity
+// before executing the work and resolve a diagnostic span only on interruption.
+private enum WorkSite {
+    Source(usize, Span),
+    Owner(BodyOwner),
+}
+
+private const fn work_site(machine: Machine, work: Work) -> WorkSite =>
+    match work.kind {
+        .Invoke(invocation) | .Cold(invocation, _) => .Source(invocation.source, invocation.span),
+        .AwaitInstance(waiting) => .Source(waiting.source, waiting.span),
+        .ResumeYield(source, span, _) => .Source(source, span),
+        .ActivateChild(waiting) | .CompleteNative(waiting) | .AwaitNative(waiting) =>
+            .Source(waiting.source, waiting.span),
+        .SelectGroup(group) => .Source(group.source, group.span),
+        .Constant(request)
+            | .AwaitConstant(request)
+            | .BeginConstant(request)
+            | .RootExit(request, _, _, _) => .Source(request.source, request.span),
+        .Ensure(owner, _) => .Owner(owner),
+        .RootCheckpoint(_) => {
+            assert(false, "root checkpoints restore their completed execution budget");
+        },
+        _ => .Owner(machine.tasks[machine.current].activations[work.activation].owner),
+    };
+
+private const fn interrupted_work(site: Lookup<WorkSite>, state: State) -> bool =>
+    construction_exceeded(state)
+    && match site {
+        .Found(_) => true,
+        .Missing => false,
+    };
+
+private const fn work_interruption(program: ProgramView, site: WorkSite) -> Transfer {
+    let (source, span) = match site {
+        .Source(source, span) => (source, span),
+        .Owner(owner) => owner_location(program, owner),
+    };
+    return construction_interruption(source, span);
+}
+
+// Signature checks may interrupt a caller suspended on an instance.
+// Return to its work stack and budget after exactly one validation result.
+const fn start_validation(
+    &machine: Machine,
+    function: FunctionID,
+    source: usize,
+    span: Span,
+    limits: ExecutionLimits
+) {
+    let previous = enter_root(&machine, limits);
+    push(&machine, machine.tasks[machine.current].activations.length(), .RootCheckpoint(previous));
+    machine.state.report_context = .None;
+    machine.state.stage = .Static;
+    machine.state.purpose = .Value;
+    start_call(&machine, function, [], source, span);
+}
+
+const fn start_call(
+    &machine: Machine,
+    function: FunctionID,
+    arguments: [ObjectID],
+    source: usize,
+    span: Span
+) {
+    let base = machine.tasks[machine.current].values.length();
+    for value in arguments {
+        push_value(&machine, value);
+    }
+    push(
+        &machine,
+        machine.tasks[machine.current].activations.length(),
+        .Invoke({
+            target: function,
+            base: base,
+            source: source,
+            span: span,
+            mode: .Execute
+        })
+    );
+}
+
+const fn start_test(
+    program: ProgramView,
+    &machine: Machine,
+    id: TestID,
+    limits: ExecutionLimits
+) -> void throw Transfer {
+    assert(idle(machine), "a test starts after the previous execution root has closed");
+    let origin = program.tests[id.index].origin;
+    check_depth(origin.source, origin.span, execution_depth(machine))?;
+    let previous = enter_root(&machine, limits);
+    machine.state.purpose = .Value;
+    machine.state.stage = match program.tests[id.index].stage {
+        .Static => .Static,
+        .Runtime => .Interpreted,
+    };
+    machine.state.report_context = .Test(origin);
+    let activation = enter_activation(&machine.tasks[machine.current], .Test(id), .Execute);
+    push(&machine, activation, .TestExit(machine.tasks[machine.current].values.length(), previous));
+    push(&machine, activation, .Region(root_region(program, .Test(id)), .Value));
+    push(&machine, activation, .Ensure(.Test(id), 0));
+}
+
+private const fn start_preparation(
+    program: ProgramView,
+    &machine: Machine,
+    request: PreparationRequest
+) -> void throw Transfer {
+    let id = request.id;
+    check_depth(
+        program.preparations[id.index].source,
+        program.preparations[id.index].span,
+        execution_depth(machine)
+    )?;
+    let previous = enter_root(&machine, request.limits);
+    push(&machine, machine.tasks[machine.current].activations.length(), .RootCheckpoint(previous));
+    machine.state.stage = .Static;
+    machine.state.purpose = request.purpose;
+    machine.state.report_context = .None;
+    let activation = enter_activation(
+        &machine.tasks[machine.current],
+        .Preparation(id),
+        .Select(request.target)
+    );
+    push(
+        &machine,
+        activation,
+        .PreparationExit(id, machine.tasks[machine.current].values.length())
+    );
+    push(&machine, activation, .TemporaryScope(temporary_mark(machine.state.result.memory)));
+    match request.target {
+        .Control(control) => push(&machine, activation, .Control(control)),
+        .For(region, statement) => {
+            let source = input(program, .Preparation(id));
+            begin_for(source, &machine, activation, region, statement);
+        },
+    }
+    push(&machine, activation, .Ensure(.Preparation(id), 0));
+}
+
+private const fn resume_preparation(
+    program: ProgramView,
+    &machine: Machine,
+    id: PreparationID,
+    resume: PreparationResume
+) -> void throw Transfer {
+    let work = machine.tasks[machine.current].pending.pop();
+    match work.kind {
+        .AwaitPreparationDecision(waiting, decision) => {
+            assert(waiting.index == id.index, "preparation decisions resume in stack order");
+            match decision {
+                .Selected(_, _) => assert(
+                    resume == .Finish,
+                    "a selection finishes after its yield"
+                ),
+                .Item(iteration) => {
+                    assert(resume != .Finish, "a traversal resumes with Next or Stop");
+                    trim_frame(&machine, work.activation, iteration.count);
+                    if resume == .Next
+                        && !(iteration.range
+                                && iteration.inclusive
+                                && iteration.next == iteration.end)
+                    {
+                        var next = iteration;
+                        next_iteration(&next, program);
+                        push(&machine, work.activation, .For(&&next));
+                    }
+                },
+            }
+        },
+        _ => assert(false, "preparation completion resumes its retained decision"),
+    }
+}
+
+private const fn preparation_captures(
+    program: ProgramView,
+    machine: Machine,
+    activation: usize,
+    start: usize
+) -> Vector<PreparationCapture> {
+    let source = input(program, machine.tasks[machine.current].activations[activation].owner);
+    var captures: Vector<PreparationCapture> = [];
+    let bindings = frame_bindings(machine.tasks[machine.current], activation);
+    for index in start..bindings.length() {
+        let binding = bindings[index];
+        if source.bindings[binding.local].name.is_empty() => continue;
+        captures.push({
+            binding: binding.local,
+            value: binding_address(binding)
+        });
+    }
+    return captures;
+}
+
+private const fn preparation_progress(
+    program: ProgramView,
+    machine: Machine,
+    activation: usize,
+    id: PreparationID,
+    decision: PreparationDecision
+) -> Progress {
+    let yielded = match decision {
+        .Selected(region, start) => PreparationYield::Selected(
+            region,
+            preparation_captures(program, machine, activation, start)
+        ),
+        .Item(iteration) => {
+            let source = input(
+                program,
+                machine.tasks[machine.current].activations[activation].owner
+            );
+            let body = match source.regions[iteration.region_id.index].statements[
+                iteration.statement
+            ].kind {
+                .For(loop) => loop.body,
+                _ => {
+                    assert(false, "a preparation item retains its original for statement");
+                },
+            };
+            PreparationYield::Item(
+                iteration.index,
+                body,
+                preparation_captures(program, machine, activation, iteration.count)
+            )
+        },
+    };
+    return .Yield(id, &&yielded);
+}
+
+// Construction can fail outside the machine while an execution root is paused.
+const fn abort_execution(
+    program: ProgramView,
+    &machine: Machine,
+    exit: Transfer
+) -> void throw Transfer {
+    unwind(program, &machine, exit)?;
+}
+
+private const fn instance_request(
+    program: ProgramView,
+    machine: Machine,
+    callable: CallableID
+) -> Progress throw Transfer {
+    var roots: Vector<ObjectID> = [];
+    var dispatch = false;
+    var source = 0usize;
+    var span = Span {};
+    match machine.tasks[machine.current].pending.last().kind {
+        .AwaitInstance(waiting) => {
+            dispatch = waiting.dispatch;
+            source = waiting.source;
+            span = waiting.span;
+            match waiting.target {
+                .Source(_) => {
+                    let signature = canonical_equation(program.callables, callable);
+                    for index in 0..signature.parameters.length() {
+                        if signature.parameters[index].stage == .Static {
+                            roots.push(
+                                selected(
+                                    waiting.source,
+                                    waiting.span,
+                                    machine.state.result.memory,
+                                    machine.tasks[machine.current].values[waiting.base + index]
+                                )?
+                            );
+                        }
+                    }
+                },
+                .Instance(id) => {
+                    for root in program.instance_arguments[id.index] {
+                        match loaded_constant(machine.state.loaded, root, .Value) {
+                            .Found(value) => roots.push(value),
+                            .Missing => assert(
+                                false,
+                                "reserved instance arguments are already complete"
+                            ),
+                        }
+                    }
+                },
+            }
+        },
+        _ => assert(false, "instance requests retain their call arguments"),
+    }
+    try {
+        admit_construction(
+            source,
+            span,
+            freeze_work(machine.state.result.memory, roots),
+            machine.state
+        )?;
+        for root in roots {
+            require_retained_value(program, machine.state.result.memory, root, source, span)?;
+        }
+        let arguments = Frozen::freeze(machine.state.result.memory, roots)?;
+        if machine.state.stage == .Static {
+            for arg in arguments.roots() {
+                match arguments.values()[arg.index].kind {
+                    .Callable(.Function(target)) => {
+                        let selected_target = match target {
+                            .Source(id) => id,
+                            .Instance(id) => program.functions[id.index].callable,
+                        };
+                        if !canonical_equation(program.callables, selected_target).constant =>
+                            throw transfer_error(
+                                source,
+                                span,
+                                "static function argument requires a const fn for compile-time execution"
+                            );
+                    },
+                    _ => {},
+                }
+            }
+        }
+        return .BindInstance({
+            dispatch: dispatch,
+            source: source,
+            span: span,
+            callable: callable,
+            arguments: &&arguments
+        });
+    } catch {
+        FreezeError(error) => throw transfer_error(source, span, error.message),
+    }
+}
+
+const fn resume_instance(program: ProgramView, &machine: Machine, instance: FunctionID) {
+    let work = machine.tasks[machine.current].pending.pop();
+    match work.kind {
+        .AwaitInstance(waiting) => {
+            match waiting.target {
+                .Source(callable) => {
+                    assert(
+                        program.functions[instance.index].callable.index == callable.index,
+                        "an instance belongs to the requested declaration"
+                    );
+                    let signature = canonical_equation(program.callables, callable);
+                    var runtime = 0usize;
+                    for index in 0..signature.parameters.length() {
+                        if signature.parameters[index].stage == .Runtime {
+                            let value = machine.tasks[machine.current].values[waiting.base + index];
+                            machine.tasks[machine.current].values[waiting.base + runtime] = value;
+                            runtime += 1;
+                        }
+                    }
+                    truncate_values(&machine, waiting.base + runtime);
+                },
+                .Instance(id) => assert(
+                    instance.index == id.index,
+                    "a reserved executable resumes its original instance"
+                ),
+            }
+            push(
+                &machine,
+                work.activation,
+                .Invoke({
+                    target: instance,
+                    base: waiting.base,
+                    source: waiting.source,
+                    span: waiting.span,
+                    mode: waiting.mode
+                })
+            );
+        },
+        _ => assert(false, "instance selection resumes the innermost retained source call"),
+    }
+}
+
+// Returned requests own their frozen argument graph. No source-table borrow
+// crosses this boundary, so the coordinator can finish bodies before resuming.
+const fn advance(program: ProgramView, &machine: Machine) -> Progress throw Transfer {
+    if !machine.scalar_calls.active() => return drive(program, &machine, false, 0)?;
+    // The witness belongs to this synchronous drive. An eligible leaf cannot
+    // suspend, call out or switch tasks before its return.
+    var peak = 0usize;
+    machine.state.construction_peak = addressof(&peak);
+    try {
+        let progress = drive(program, &machine, false, 0)?;
+        machine.state.construction_peak = nullptr;
+        return progress;
+    } catch {
+        Transfer(_) => {
+            machine.state.construction_peak = nullptr;
+            rethrow;
+        },
+    }
+}
+
+const fn advance_slice(
+    program: ProgramView,
+    &machine: Machine,
+    quantum: usize
+) -> Progress throw Transfer => drive(program, &machine, true, quantum)?;
+
+private const fn wait_for_progress(machine: Machine) {
+    let ready = wait_native(machine, false, 0);
+    // With several providers, one bounded wait may expire before any is ready.
+    assert(
+        ready || machine.native_waits.length() > 1,
+        "blocked execution requires a readiness source"
+    );
+}
+
+// Pause before taking ownership of a continuation. The slice keeps the
+// original scopes, work list and execution limits.
+private const fn drive(
+    program: ProgramView,
+    &machine: Machine,
+    const bounded: bool,
+    quantum: usize
+) -> Progress throw Transfer {
+    var remaining = quantum;
+    while true {
+        match machine.stopping {
+            .None => {},
+            .Stop(_) => {
+                let exit = match machine.stopping {
+                    .Stop(reason) => reason,
+                    .None => {
+                        assert(false, "a stopping execution retains its reason");
+                    },
+                };
+                match cancel_native(&machine, if bounded { remaining } else { 128usize }) {
+                    .Waiting => {
+                        const if bounded {
+                            return .Waiting;
+                        }
+                        wait_for_progress(machine);
+                        continue;
+                    },
+                    .Runnable => {
+                        const if bounded {
+                            return .Paused;
+                        }
+                        continue;
+                    },
+                    .Finished => {
+                        machine.stopping = .None;
+                        abandon_children(&machine);
+                        unwind(program, &machine, exit)?;
+                    },
+                }
+            },
+        }
+        match machine.tasks[machine.current].status {
+            .Running => {},
+            _ => {
+                // Poll at dispatch boundaries so a yielding source task cannot starve a due timer.
+                if !machine.native_waits.is_empty() => poll_native(&machine);
+                if !select_ready(&machine) {
+                    if stop_if_stalled(&machine) => continue;
+                    const if bounded {
+                        return .Waiting;
+                    }
+                    wait_for_progress(machine);
+                    continue;
+                }
+            },
+        }
+        if machine.tasks[machine.current].pending.is_empty() {
+            if machine.current == 0 => return .Completed;
+            let result = pop_value(&machine);
+            finish_child(&machine, .Returned(result));
+            continue;
+        }
+        const if bounded {
+            if remaining == 0 => return .Paused;
+            remaining -= 1;
+        }
+        let work = machine.tasks[machine.current].pending.pop();
+        var origin: Lookup<WorkSite> = .Missing;
+        try {
+            match work.kind {
+                .AwaitNative(waiting) => {
+                    match advance_pending(waiting, machine.state) {
+                        .Finished => {
+                            let value = complete_pending(
+                                program,
+                                waiting,
+                                &machine.state,
+                                machine.tasks[machine.current].cancelled
+                            )?;
+                            push_value(&machine, value);
+                        },
+                        .Runnable => {
+                            machine.tasks[machine.current].pending.push(work);
+                            enqueue(&machine, machine.current);
+                        },
+                        .Waiting => {
+                            machine.tasks[machine.current].pending.push(work);
+                            machine.tasks[machine.current].status = .Native;
+                            machine.native_waits.push(machine.current);
+                        },
+                    }
+                },
+                .CompleteNative(waiting) => {
+                    let value = complete_pending(
+                        program,
+                        waiting,
+                        &machine.state,
+                        machine.tasks[machine.current].cancelled
+                    )?;
+                    push_value(&machine, value);
+                },
+                .RootCheckpoint(previous) => {
+                    restore_root(&machine, previous);
+                    return .Completed;
+                },
+                .AwaitPreparationDecision(id, decision) => {
+                    machine.tasks[machine.current].pending.push(work);
+                    let (source, span) = owner_location(program, .Preparation(id));
+                    check_construction(source, span, machine.state)?;
+                    return preparation_progress(program, machine, work.activation, id, decision);
+                },
+                .PreparationExit(id, base) => {
+                    // Retain the exit until its final resource check succeeds so
+                    // every exceptional path closes this activation normally.
+                    machine.tasks[machine.current].pending.push(work);
+                    let (source, span) = owner_location(program, .Preparation(id));
+                    check_construction(source, span, machine.state)?;
+                    machine.tasks[machine.current].pending.pop();
+                    close_activation(&machine, work.activation, base);
+                    let checkpoint = machine.tasks[machine.current].pending.pop();
+                    match checkpoint.kind {
+                        .RootCheckpoint(previous) => restore_root(&machine, previous),
+                        _ => assert(false, "a preparation closes only its own root checkpoint"),
+                    }
+                    return .Prepared(id);
+                },
+                _ => {
+                    origin = .Found(work_site(machine, work));
+                    if !construction_exceeded(machine.state) =>
+                        advance_one(program, &machine, work, bounded)?;
+                },
+            }
+        } catch {
+            // A dispatch that exhausted its budget delivers the interruption
+            // at its original site, even when the step also exited or suspended.
+            Transfer(_) | ExecutionRequest(_) if interrupted_work(origin, machine.state) => {},
+            Transfer(exit) => {
+                unwind_task(program, &machine, exit)?;
+                continue;
+            },
+            ExecutionRequest(.Instance(callable)) => {
+                try {
+                    return instance_request(program, machine, callable)?;
+                } catch {
+                    Transfer(exit) => unwind_task(program, &machine, exit)?,
+                }
+                continue;
+            },
+            ExecutionRequest(.Constant(request)) => return .NeedConstant(request),
+            ExecutionRequest(.Contract(callable)) => return .NeedContract(callable),
+            ExecutionRequest(.EnumCode(request)) => return .NeedEnumCode(request),
+        }
+        match origin {
+            .Found(site) if construction_exceeded(machine.state) =>
+                unwind_task(program, &machine, work_interruption(program, site))?,
+            _ => {},
+        }
+    }
+    return .Completed;
+}

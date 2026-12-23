@@ -1,0 +1,29 @@
+import std::build using { BuildTarget, project }
+
+private const fn workload(name: str) -> BuildTarget => {
+    name: f"bench-{name}",
+    sources: [f"{name}/carven/main.cv"],
+    options: {
+        settings: [.LTO(.Off), .PCH(false)],
+        ...
+    },
+    disabled: true,
+    ...
+};
+
+project({
+    targets: [
+        {
+            name: "carven-bench",
+            sources: ["run.cv"],
+            ...
+        },
+        workload("simd"),
+        workload("async"),
+        workload("json"),
+        workload("control"),
+        workload("callable"),
+        workload("text"),
+    ],
+    ...
+})?;

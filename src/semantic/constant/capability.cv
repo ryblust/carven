@@ -1,0 +1,561 @@
+import evaluation.value.storage using value_row;
+import semantic.callable.contracts using { function_contract, function_source }
+import semantic.flow.control.condition using known_boolean;
+import semantic.program.inputs using ReadPort;
+import semantic.program.model using {
+    AnalysisError,
+    const_call_error,
+    CallTarget,
+    CallableHead,
+    CheckedBinding,
+    CheckedBody,
+    CheckedControl,
+    CheckedExpression,
+    CheckedFunction,
+    CheckedOptionalValue,
+    CheckedPattern,
+    CheckedPatternID,
+    CheckedRegion,
+    CheckedStatement,
+    CheckedStaticRoot,
+    ControlID,
+    Declaration,
+    ParameterContract,
+    StaticValues,
+    loaded_constant,
+    RegionID,
+    ValueID,
+    callable_source,
+    immutable_source,
+}
+import semantic.type.canonical using TypeID;
+import source.text using Span;
+import std::collections using Lookup;
+
+private struct Input<T, F> {
+    values: StaticValues,
+    parameters: [ParameterContract<T>],
+    source: usize,
+    callables: [CallableHead<T, F>],
+    functions: [CheckedFunction],
+    bindings: [CheckedBinding<T>],
+    expressions: [CheckedExpression<T, Vector<F>>],
+    patterns: [CheckedPattern<T>],
+    controls: [CheckedControl<T, Vector<F>>],
+    regions: [CheckedRegion],
+}
+
+private const fn body_input<T, F>(
+    callables: [CallableHead<T, F>],
+    functions: [CheckedFunction],
+    source: usize,
+    body: CheckedBody<T, Vector<F>>,
+    parameters: [ParameterContract<T>]
+) -> Input<T, F> => {
+    values: {
+        inputs:ReadPort::none(),
+        ...
+    },
+    parameters: parameters,
+    source: source,
+    callables: callables,
+    functions: functions,
+    bindings: body.bindings,
+    expressions: body.expressions,
+    patterns: body.patterns,
+    controls: body.controls,
+    regions: body.regions,
+};
+
+private const fn known_callable<T, F>(input: Input<T, F>, value: ValueID) -> Lookup<CallTarget> {
+    let selected = callable_source(
+        input.bindings,
+        input.patterns,
+        input.regions,
+        input.expressions,
+        value
+    );
+    match input.expressions[selected.index].kind {
+        .FunctionValue(target) | .ClosureView(target, _, _) => return .Found(target),
+        .Constant(reference) if reference.projection.is_empty() => {
+            match loaded_constant(input.values.loaded, reference.root, .TypeDependency) {
+                .Found(obj) => { match value_row(input.values.objects, obj.index)[0].kind {
+                        .Callable(.Function(target)) => return .Found(target),
+                        _ => return .Missing,
+                    } },
+                _ => return .Missing,
+            }
+        },
+        _ => return .Missing,
+    }
+}
+
+private const fn conditional<T, F>(input: Input<T, F>, target: ValueID) -> bool {
+    let origin = immutable_source(
+        input.bindings,
+        input.patterns,
+        input.regions,
+        input.expressions,
+        target
+    );
+    if input.expressions[origin.index].static_operand => return true;
+    return match input.expressions[origin.index].kind {
+        .Local(binding) => match input.bindings[binding].origin {
+            .Parameter(index) =>
+                index < input.parameters.length() && input.parameters[index].stage == .Static,
+            _ => false,
+        },
+        _ => false,
+    };
+}
+
+// Reject a fixed runtime-only target even in an uncalled declaration.
+// If selection is still open, the evaluator checks the selected identity.
+private const fn runtime_result<T, F>(input: Input<T, F>, body: RegionID) -> bool =>
+    match input.regions[body.index].result {
+        .Present(value) => runtime_argument(input, value),
+        .Absent => false,
+    };
+
+private const fn runtime_argument<T, F>(input: Input<T, F>, value: ValueID) -> bool {
+    match input.expressions[value.index].kind {
+        .Freeze(frozen) => return runtime_argument(input, frozen.value),
+        .CallableWiden(inner) => return runtime_argument(input, inner),
+        .Control(control) => { match input.controls[control.index].kind {
+                .Region(body) => return runtime_result(input, body),
+                .If(branches, otherwise) => {
+                    for branch in branches {
+                        match known_boolean(input.expressions, branch.condition, input.values) {
+                            .True => return runtime_result(input, branch.body),
+                            .False => {},
+                            .Unknown => {
+                                if !runtime_result(input, branch.body) => return false;
+                            },
+                        }
+                    }
+                    return match otherwise {
+                        .Present(body) => runtime_result(input, body),
+                        .Absent => false,
+                    };
+                },
+                .Match(_, arms) => {
+                    for arm in arms {
+                        if !runtime_result(input, arm.body) => return false;
+                    }
+                    return !arms.is_empty();
+                },
+                .Try(attempt) => {
+                    for arm in attempt.arms {
+                        if !runtime_result(input, arm.body) => return false;
+                    }
+                    return runtime_result(input, attempt.body);
+                },
+            } },
+        _ => {},
+    }
+    return match known_callable(input, value) {
+        .Found(target) => !constant_callable(input.callables, input.functions, target),
+        .Missing => false,
+    };
+}
+
+private const fn constant_callable<T, F>(
+    callables: [CallableHead<T, F>],
+    functions: [CheckedFunction],
+    target: CallTarget
+) -> bool {
+    let callable = match target {
+        .Source(callable) => callable,
+        .Instance(function) => functions[function.index].callable,
+    };
+    return match callables[callable.index].product {
+        .Ready(signature) => signature.constant,
+        .Unavailable | .Resolving => {
+            assert(false, "capability validation requires a formed callable head");
+        },
+    };
+}
+
+private const fn require_constant<T, F>(
+    input: Input<T, F>,
+    target: CallTarget,
+    span: Span
+) -> void throw AnalysisError {
+    if !constant_callable(input.callables, input.functions, target) => throw AnalysisError {
+        module: input.source,
+        error: const_call_error(span),
+    };
+}
+
+private const fn values<T, F>(input: Input<T, F>, operands: [ValueID]) -> bool throw AnalysisError {
+    for operand in operands {
+        if !expression(input, operand)? => return false;
+    }
+    return true;
+}
+
+private const fn optional<T, F>(
+    input: Input<T, F>,
+    value: CheckedOptionalValue
+) -> bool throw AnalysisError =>
+    match value {
+        .Absent => true,
+        .Present(id) => expression(input, id)?,
+    };
+
+private struct PatternCompletion {
+    accepted: bool,
+    rejected: bool,
+}
+
+private const fn pattern<T, F>(
+    input: Input<T, F>,
+    id: CheckedPatternID,
+    static_inputs: bool
+) -> PatternCompletion throw AnalysisError {
+    var result = PatternCompletion {
+        accepted: true,
+        ...
+    };
+    match input.patterns[id.index].kind {
+        .Range(lower, upper, _) => {
+            let lower_normal = optional(input, lower)?;
+            let upper_normal = if lower_normal || static_inputs {
+                optional(input, upper)?
+            } else {
+                false
+            };
+            result.accepted = static_inputs || (lower_normal && upper_normal);
+            result.rejected = result.accepted;
+        },
+        .Product(fields) => {
+            for field in fields {
+                if !result.accepted => break;
+                let child = pattern(input, field.pattern, static_inputs)?;
+                result.accepted = child.accepted;
+                result.rejected = result.rejected || child.rejected;
+            }
+        },
+        .EnumCase(_, fields) => {
+            result.rejected = true;
+            for field in fields {
+                if !result.accepted => break;
+                let child = pattern(input, field, static_inputs)?;
+                result.accepted = child.accepted;
+                result.rejected = result.rejected || child.rejected;
+            }
+        },
+        .Or(alternatives) => {
+            result.accepted = false;
+            result.rejected = true;
+            for alternative in alternatives {
+                if !result.rejected => break;
+                let child = pattern(input, alternative, static_inputs)?;
+                result.accepted = result.accepted || child.accepted;
+                result.rejected = child.rejected;
+            }
+        },
+        .Wildcard | .Binding(_) => {},
+        .Integer(_) | .Floating(_) | .Boolean(_) | .Character(_) | .Text(_) => {
+            result.rejected = true;
+        },
+    }
+    return result;
+}
+
+private const fn control<T, F>(input: Input<T, F>, id: ControlID) -> void throw AnalysisError {
+    let static_inputs = input.controls[id.index].needs_preparation;
+    match input.controls[id.index].kind {
+        .If(branches, otherwise) => {
+            for branch in branches {
+                let normal = expression(input, branch.condition)?;
+                if !normal && !static_inputs => return;
+                region(input, branch.body)?;
+            }
+            match otherwise {
+                .Absent => {},
+                .Present(body) => region(input, body)?,
+            }
+        },
+        .Match(subject, arms) => {
+            let normal = expression(input, subject)?;
+            if !normal && !static_inputs => return;
+            var remaining = true;
+            for arm in arms {
+                if !remaining => break;
+                let outcomes = pattern(input, arm.pattern, static_inputs)?;
+                var guard_normal = false;
+                if outcomes.accepted {
+                    guard_normal = optional(input, arm.guard)? || static_inputs;
+                    if guard_normal => region(input, arm.body)?;
+                }
+                remaining = outcomes.rejected;
+                match arm.guard {
+                    .Absent => {},
+                    .Present(_) => {
+                        remaining = remaining || (outcomes.accepted && guard_normal);
+                    },
+                }
+            }
+        },
+        .Try(attempt) => {
+            region(input, attempt.body)?;
+            if !input.regions[attempt.body.index].exits.failed => return;
+            for arm in attempt.arms {
+                var accepted = false;
+                for alternative in arm.alternatives {
+                    match alternative.kind {
+                        .Wildcard => {
+                            accepted = true;
+                        },
+                        .Typed(_, selected) => {
+                            let outcomes = pattern(input, selected, false)?;
+                            accepted = accepted || outcomes.accepted;
+                        },
+                    }
+                }
+                if accepted && optional(input, arm.guard)? => region(input, arm.body)?;
+            }
+        },
+        .Region(body) => region(input, body)?,
+    }
+}
+
+private const fn expression<T, F>(input: Input<T, F>, id: ValueID) -> bool throw AnalysisError {
+    match input.expressions[id.index].kind {
+        .Default
+            | .Null
+            | .Integer(_)
+            | .Floating(_)
+            | .Text(_)
+            | .Character(_)
+            | .Boolean(_)
+            | .Local(_)
+            | .FunctionValue(_)
+            | .Constant(_)
+            | .Metadata(.Type(_))
+            | .Child(_) => {},
+        .Report(report) => {
+            if !optional(input, report.condition)? => return false;
+            optional(input, report.message)?;
+        },
+        .Invoke(target, arguments) => {
+            if !expression(input, target)? => return false;
+            for argument in arguments {
+                if !expression(input, argument.value)? => return false;
+            }
+            if !conditional(input, target) {
+                match known_callable(input, target) {
+                    .Found(callable) =>
+                        require_constant(input, callable, input.expressions[id.index].span)?,
+                    .Missing => throw AnalysisError {
+                        module: input.source,
+                        error: {
+                            code: .UnprovenConstCall,
+                            span: input.expressions[id.index].span,
+                            message: "cannot prove compile-time capability of indirect call target",
+                            ...
+                        }
+                    },
+                }
+            }
+        },
+        .ClosureView(_, value, _) | .CallableWiden(value) => { expression(input, value)?; },
+        .Call(target, arguments) => {
+            if !values(input, arguments)? => return false;
+            if !input.expressions[id.index].static_operand =>
+                require_constant(input, target, input.expressions[id.index].span)?;
+            match target {
+                .Source(callable) => match input.callables[callable.index].product {
+                    .Ready(signature) => {
+                        for i in 0..arguments.length() {
+                            if signature.parameters[i].stage != .Static => continue;
+                            if runtime_argument(input, arguments[i]) => throw AnalysisError {
+                                module: input.source,
+                                error: {
+                                    code: .ConstCallRequired,
+                                    span: input.expressions[arguments[i].index].span,
+                                    message: f"static function argument {i + 1} requires a const fn for compile-time execution",
+                                    ...
+                                }
+                            };
+                        }
+                    },
+                    _ => {},
+                },
+                _ => {},
+            }
+        },
+        .Format(form) => {
+            if !optional(input, form.receiver)? => return false;
+            values(input, form.arguments)?;
+        },
+        .Print(arguments, _)
+            | .Compose(_, arguments)
+            | .EnumCase(_, arguments)
+            | .Tuple(arguments)
+            | .VectorLiteral(arguments)
+            | .Array(arguments)
+            | .Intrinsic(_, arguments)
+            | .Cpp(arguments) => {
+            values(input, arguments)?;
+        },
+        .Unary(_, operand)
+            | .Metadata(.Value(operand))
+            | .AddressOf(operand)
+            | .Dereference(operand)
+            | .Field(operand, _)
+            | .Index(operand, .First)
+            | .Index(operand, .Last)
+            | .Cast(operand, _)
+            | .Propagate(operand)
+            | .Await(operand)
+            | .Take(operand) => {
+            expression(input, operand)?;
+        },
+        .Freeze(frozen) => {
+            expression(input, frozen.value)?;
+        },
+        .Binary(_, first, second) | .Range(first, second, _) | .Index(first, .At(second)) => {
+            if !expression(input, first)? => return false;
+            // Ordinary short circuit conditions do not discharge a const promise.
+            expression(input, second)?;
+        },
+        .Timeout(timeout) => {
+            if !expression(input, timeout.operation)? => return false;
+            expression(input, timeout.duration)?;
+        },
+        .Construct(initializers) => {
+            for initializer in initializers {
+                if !expression(input, initializer.value)? => return false;
+            }
+        },
+        .Control(id) => control(input, id)?,
+    }
+    return input.expressions[id.index].exits.normal;
+}
+
+private const fn statement<T, F>(
+    input: Input<T, F>,
+    source: CheckedStatement
+) -> bool throw AnalysisError =>
+    match source.kind {
+        .Bind(target, value) => {
+            if expression(input, value)? {
+                pattern(input, target.pattern, false)?.accepted
+            } else {
+                false
+            }
+        },
+        .StartChild(_, value) => expression(input, value)?,
+        .RestoreOwner(_, value) | .Expression(value) => expression(input, value)?,
+        .Assign(target, _, value) => {
+            if expression(input, target)? {
+                expression(input, value)?
+            } else {
+                false
+            }
+        },
+        .Return(value) | .Throw(value) => {
+            expression(input, value)?;
+            false
+        },
+        .ReturnVoid | .Rethrow(_) | .Break | .Continue => false,
+        .Control(id) => {
+            control(input, id)?;
+            input.controls[id.index].exits.normal
+        },
+        .While(condition, body, steps) => {
+            if optional(input, condition)? {
+                region(input, body)?;
+                let exits = input.regions[body.index].exits;
+                if exits.normal || exits.continued {
+                    match steps {
+                        .Present(id) => region(input, id)?,
+                        .Absent => {},
+                    }
+                }
+                match condition {
+                    .Present(_) => true,
+                    .Absent => input.regions[body.index].exits.broken,
+                }
+            } else {
+                false
+            }
+        },
+        .For(form) => {
+            let normal = expression(input, form.iterable)?;
+            if normal || form.needs_preparation {
+                region(input, form.body)?;
+                true
+            } else {
+                false
+            }
+        },
+        .ExpandedLoop(bodies) => {
+            var next = true;
+            var normal = false;
+            for body in bodies {
+                if !next => break;
+                region(input, body)?;
+                let exits = input.regions[body.index].exits;
+                normal = normal || exits.broken;
+                next = exits.normal || exits.continued;
+            }
+            normal || next
+        },
+    };
+
+private const fn region<T, F>(input: Input<T, F>, id: RegionID) -> void throw AnalysisError {
+    for source in input.regions[id.index].statements {
+        if !statement(input, source)? => return;
+    }
+    optional(input, input.regions[id.index].result)?;
+}
+
+const fn validate_source<T, F>(
+    callables: [CallableHead<T, F>],
+    functions: [CheckedFunction],
+    source: usize,
+    body: CheckedBody<T, Vector<F>>,
+    parameters: [ParameterContract<T>]
+) -> void throw AnalysisError {
+    region(body_input(callables, functions, source, body, parameters), body.region)?;
+}
+
+// A const declaration is a capability promise independent of whether it is called.
+// Execution support and native provider availability remain execution-time concerns.
+const fn validate_constants(
+    declarations: [Declaration],
+    callables: [CallableHead<TypeID, TypeID>],
+    functions: [CheckedFunction]
+) -> void throw AnalysisError {
+    for index in 0..functions.length() {
+        let signature = function_contract(callables, functions[index]);
+        if !signature.constant => continue;
+        match functions[index].body {
+            // The completed interface above includes the declaration's const
+            // capability proof even when this compilation has not needed its body.
+            .Reserved => {},
+            .Native(_) | .Provided(_) => {},
+            .Source(body) => validate_source(
+                callables,
+                functions,
+                function_source(declarations, callables, functions[index]).source,
+                body,
+                signature.parameters
+            )?,
+        }
+    }
+}
+
+const fn validate_initializer(
+    callables: [CallableHead<TypeID, TypeID>],
+    functions: [CheckedFunction],
+    values: StaticValues,
+    root: CheckedStaticRoot<TypeID, Vector<TypeID>>
+) -> void throw AnalysisError {
+    var input = body_input(callables, functions, root.source, root.body, []);
+    input.values = values;
+    region(input, root.body.region)?;
+}

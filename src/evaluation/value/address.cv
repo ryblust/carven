@@ -1,0 +1,428 @@
+import .storage using {
+    Address,
+    BytePlace,
+    Memory,
+    ObjectID,
+    PointerValue,
+    address_alive,
+    attach_byte,
+    element,
+    own_storage,
+    release_storage,
+    store,
+    storage_address,
+    value_text_equal,
+    value_view,
+    object_parent,
+    object_row,
+    object_type,
+}
+import semantic.program.model using CheckedRecord;
+import semantic.type.canonical using { Type, TypeID, is_c_string_name, same_type }
+import std::collections using Lookup;
+
+struct AddressError {
+    message: String,
+}
+
+private const fn address_error(message: str) -> AddressError => { message: message };
+
+const fn pointer(memory: Memory, object: ObjectID) -> PointerValue =>
+    match object_row(memory, object.index)[0].kind {
+        .Pointer(value) => value,
+        _ => {
+            assert(false, "checked pointer operand retains an address");
+        },
+    };
+
+private const fn retained_text(types: [Type], memory: Memory, source: ObjectID) -> bool =>
+    match types[object_type(memory, source.index).index].kind {
+        .Builtin(.Str) => true,
+        _ => false,
+    };
+
+const fn take_address(
+    types: [Type],
+    &memory: Memory,
+    object: ObjectID
+) -> PointerValue throw AddressError {
+    let address = storage_address(memory, object);
+    if !address_alive(memory, address) =>
+        throw address_error("addressed storage is no longer alive");
+    return match object_parent(memory, object.index) {
+        // A literal's bytes remain available after the expression that selected them.
+        .Bytes(place) => {
+            if retained_text(types, memory, place.source) => own_storage(&memory, place.source);
+            .Address(address, .Found(place))
+        },
+        _ => .Address(address, .Missing),
+    };
+}
+
+private const fn standard_layout(types: [Type], records: [CheckedRecord], id: TypeID) -> bool =>
+    match types[id.index].kind {
+        .Pointer(_, _) => true,
+        .CppNamed(name) => is_c_string_name(name),
+        .Builtin(kind) => match kind {
+            .Bool
+                | .Char
+                | .F32
+                | .F64
+                | .I8
+                | .I16
+                | .I32
+                | .I64
+                | .U8
+                | .U16
+                | .U32
+                | .U64
+                | .Usize
+                | .Isize =>
+                true,
+            _ => false,
+        },
+        .Record(record) => {
+            var established = records[record].kind == .Struct;
+            for field in records[record].fields {
+                if !standard_layout(types, records, field.value_type) => established = false;
+            }
+            established
+        },
+        _ => false,
+    };
+
+private const fn same_first_address(
+    types: [Type],
+    records: [CheckedRecord],
+    memory: Memory,
+    owner: ObjectID,
+    index: usize
+) -> bool =>
+    index == 0
+    && match types[object_type(memory, owner.index).index].kind {
+        .Record(_) => standard_layout(types, records, object_type(memory, owner.index)),
+        _ => false,
+    };
+
+private const fn canonical_address(
+    types: [Type],
+    records: [CheckedRecord],
+    memory: Memory,
+    object: ObjectID
+) -> ObjectID {
+    var current = object;
+    while true {
+        match object_parent(memory, current.index) {
+            .Child(owner, index) => {
+                if !same_first_address(types, records, memory, owner, index) => return current;
+                current = owner;
+            },
+            _ => return current,
+        }
+    }
+    return current;
+}
+
+private const fn ancestors(memory: Memory, object: ObjectID) -> Vector<ObjectID> {
+    var result: Vector<ObjectID> = [];
+    var current = object;
+    while true {
+        result.push(current);
+        match object_parent(memory, current.index) {
+            .Child(owner, _) => { current = owner; },
+            _ => break,
+        }
+    }
+    return result;
+}
+
+private const fn disjoint_children(type: Type) -> bool =>
+    match type.kind {
+        .Record(_) | .Array(_, _) | .Vector(_) => true,
+        _ => false,
+    };
+
+// The selected slot has already been normalized through any trailing first fields.
+// A later nonzero field can distinguish it even when an earlier first field could overlap.
+private const fn established_projection(
+    types: [Type],
+    memory: Memory,
+    chain: [ObjectID],
+    depth: usize
+) -> bool {
+    if depth == 0 => return true;
+    match object_parent(memory, chain[0].index) {
+        .Child(_, index) if index != 0 => {},
+        _ => return false,
+    }
+    for index in 0..depth {
+        let parent = chain[index + 1];
+        if !disjoint_children(types[object_type(memory, parent.index).index]) => return false;
+    }
+    return true;
+}
+
+// The path identifies source projections whose native address relations are established.
+// The interpreter's allocation order for child slots is private to the VM.
+struct AddressKey {
+    root: ObjectID,
+    path: Vector<usize>,
+}
+
+const fn address_key(
+    types: [Type],
+    records: [CheckedRecord],
+    memory: Memory,
+    address: Address
+) -> Lookup<AddressKey> {
+    if !address_alive(memory, address) => return .Missing;
+    let selected = canonical_address(types, records, memory, address.object);
+    match object_parent(memory, selected.index) {
+        .Root => return .Found({
+            root: selected,
+            ...
+        }),
+        .Bytes(_) => return .Missing,
+        _ => {},
+    }
+    let chain = ancestors(memory, selected);
+    let last = chain.length() - 1;
+    let root = chain[last];
+    match object_parent(memory, root.index) {
+        .Root => {},
+        _ => return .Missing,
+    }
+    if !established_projection(types, memory, chain.slice(), last) => return .Missing;
+    var path = Vector<usize>::with_capacity(last);
+    for depth in 0..last {
+        match object_parent(memory, chain[last - depth - 1].index) {
+            .Child(_, index) => path.push(index),
+            _ => return .Missing,
+        }
+    }
+    return .Found({
+        root: root,
+        path: &&path
+    });
+}
+
+const fn same_address(
+    types: [Type],
+    records: [CheckedRecord],
+    memory: Memory,
+    left: Address,
+    left_byte: Lookup<BytePlace>,
+    right: Address,
+    right_byte: Lookup<BytePlace>
+) -> bool throw AddressError {
+    if left.object.index == right.object.index && left.generation == right.generation =>
+        return true;
+    // Byte projections can have different ObjectIDs and still name the same address.
+    // This relation remains known even when their backing has ended its lifetime.
+    match (left_byte, right_byte) {
+        (.Found(first), .Found(second)) if first.source.index == second.source.index
+            && first.generation == second.generation
+            && first.offset == second.offset =>
+            return true,
+        _ => {},
+    }
+    if !address_alive(memory, left) || !address_alive(memory, right) =>
+        throw address_error("pointer address relation is unavailable after storage lifetime ended");
+    match (left_byte, right_byte) {
+        (.Found(first), .Found(second)) => {
+            if first.source.index == second.source.index => return false;
+            let first_retained = retained_text(types, memory, first.source);
+            let second_retained = retained_text(types, memory, second.source);
+            if !first_retained && !second_retained => return false;
+            if first_retained
+                && second_retained
+                && value_text_equal(
+                    value_view(memory.values),
+                    first.source,
+                    value_view(memory.values),
+                    second.source
+                ) =>
+                return first.offset == second.offset;
+            throw address_error("pointer address relation depends on unestablished layout");
+        },
+        (.Found(_), _) | (_, .Found(_)) =>
+            throw address_error("pointer address relation depends on unestablished layout"),
+        _ => {},
+    }
+    let first = canonical_address(types, records, memory, left.object);
+    let second = canonical_address(types, records, memory, right.object);
+    if first.index == second.index => return true;
+    let first_path = ancestors(memory, first);
+    let second_path = ancestors(memory, second);
+    if first_path.last().index != second_path.last().index {
+        return false;
+    }
+
+    var first_depth = first_path.length();
+    var second_depth = second_path.length();
+    while first_depth != 0
+        && second_depth != 0
+        && first_path[first_depth - 1].index == second_path[second_depth - 1].index
+    {
+        first_depth -= 1;
+        second_depth -= 1;
+    }
+    let distinct = if first_depth != 0 && second_depth != 0 {
+        let parent = first_path[first_depth];
+        disjoint_children(types[object_type(memory, parent.index).index])
+    } else if first_depth != 0 {
+        established_projection(types, memory, first_path.slice(), first_depth)
+    } else {
+        established_projection(types, memory, second_path.slice(), second_depth)
+    };
+    if distinct => return false;
+    throw address_error("pointer address relation depends on unestablished layout");
+}
+
+const fn equal_pointers(
+    types: [Type],
+    records: [CheckedRecord],
+    memory: Memory,
+    left: PointerValue,
+    right: PointerValue
+) -> bool throw AddressError =>
+    match (left, right) {
+        (.Null, .Null) => true,
+        (.Null, _) | (_, .Null) => false,
+        (.Address(first, first_byte), .Address(second, second_byte)) =>
+            same_address(types, records, memory, first, first_byte, second, second_byte)?,
+    };
+
+const fn dereference(
+    types: [Type],
+    records: [CheckedRecord],
+    memory: Memory,
+    value: PointerValue,
+    requested: TypeID
+) -> ObjectID throw AddressError {
+    let selected = match value {
+        .Null => throw address_error("cannot dereference a null pointer"),
+        .Address(address, _) => address,
+    };
+    if !address_alive(memory, selected) =>
+        throw address_error("pointer target storage is no longer alive");
+    if same_type(object_type(memory, selected.object.index), requested) => return selected.object;
+    var current = canonical_address(types, records, memory, selected.object);
+    while true {
+        if same_type(object_type(memory, current.index), requested) => return current;
+        match types[object_type(memory, current.index).index].kind {
+            .Record(record) if !records[record].fields.is_empty()
+                && standard_layout(types, records, object_type(memory, current.index)) => {
+                current = element(memory, current, 0);
+            },
+            _ => break,
+        }
+    }
+    throw address_error("pointer address does not select a live object of the requested type");
+}
+
+private const fn observe_element(values: [i32], index: usize, expected: i32) {
+    let selected = addressof(values[index]);
+    check(*selected == expected);
+}
+
+private const fn observed_vector() -> Vector<i32> {
+    let values: Vector<i32> = [17, 23];
+    observe_element(values.slice(), 0, 17);
+    return values;
+}
+
+private const fn observed_product() -> (Vector<i32>,) {
+    let values = observed_vector();
+    let owner = (&&values,);
+    observe_element(owner.0.slice(), 1, 23);
+    return owner;
+}
+
+const test "Storage: completed observations permit owner transfer and replacement" {
+    let original = observed_product();
+    observe_element(original.0.slice(), 0, 17);
+    let moved = &&original;
+    let selected = addressof(moved.0[1]);
+    check(*selected == 23);
+    check(moved.0[0] == 17);
+
+    var replaced: (Vector<i32>,) = ([3, 5],);
+    observe_element(replaced.0.slice(), 0, 3);
+    let header = addressof(replaced.0);
+    replaced = (observed_vector(),);
+    check(header == addressof(replaced.0));
+    let fresh = addressof(replaced.0[1]);
+    check(*fresh == 23);
+}
+
+test "Storage: expired byte projections preserve known equality across row reuse" {
+    let types: Vector<Type> = [{ kind: .Builtin(.String) }];
+    var memory = Memory {};
+    let backing = store(
+        &memory,
+        {
+            kind: .Text("ab"),
+            ...
+        }
+    );
+    let first = store(
+        &memory,
+        {
+            kind: .Integer(97),
+            ...
+        }
+    );
+    let alias = store(
+        &memory,
+        {
+            kind: .Integer(97),
+            ...
+        }
+    );
+    let other = store(
+        &memory,
+        {
+            kind: .Integer(98),
+            ...
+        }
+    );
+    attach_byte(&memory, backing, 0, first);
+    attach_byte(&memory, backing, 0, alias);
+    attach_byte(&memory, backing, 1, other);
+    try {
+        let left = take_address(types, &memory, first)?;
+        let right = take_address(types, &memory, alias)?;
+        let distinct = take_address(types, &memory, other)?;
+        check(equal_pointers(types, [], memory, left, right)?);
+        check(!equal_pointers(types, [], memory, left, distinct)?);
+        release_storage(&memory, storage_address(memory, first));
+        release_storage(&memory, storage_address(memory, alias));
+        release_storage(&memory, storage_address(memory, backing));
+        store(
+            &memory,
+            {
+                kind: .Text("new"),
+                ...
+            }
+        );
+        check(equal_pointers(types, [], memory, left, right)?);
+        let unknown = try {
+            equal_pointers(types, [], memory, left, distinct)?;
+            false
+        } catch {
+            AddressError(error) =>
+                error.message == "pointer address relation is unavailable after storage lifetime ended",
+        };
+        check(unknown);
+        let rejected = try {
+            dereference(types, [], memory, left, { index: 0 })?;
+            false
+        } catch {
+            AddressError(error) => error.message == "pointer target storage is no longer alive",
+        };
+        check(rejected);
+    } catch {
+        AddressError(error) => fail(error.message),
+    }
+}

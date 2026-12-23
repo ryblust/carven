@@ -1,0 +1,536 @@
+import project.model using ModuleError;
+import project.prepare using prepare_sources;
+import source.text using { CompileError, SourceErrorCode, span_text }
+import tests.support.analysis using {
+    expect_program_issue,
+    expect_rejection_at,
+    expect_rejection_on,
+    check_tests,
+    check_modules,
+    expect_rejection,
+    rejection,
+    expect_source_error
+}
+import std::utf using contains;
+
+test "Operations: lexical children preserve typed observation and close retained backing" {
+    let source = r"""
+        import std::async using { cancel as request, close as settle, wait_ready as ready }
+        enum Error { Failed }
+        async fn update(&value: i32) -> i32 throw Error {
+            value += 1;
+            if value < 0 => throw .Failed;
+            return value;
+        }
+        async fn main() throw Error {
+            var value = 1;
+            async let first = update(&value);
+            async let second = update(&value);
+            let (index, cancelled) = await ready(first, second);
+            if index == 0 {
+                let selected = await first?;
+                await settle(first);
+                request(second);
+                await settle(second);
+            } else {
+                await settle(first);
+                let selected = await second?;
+                await settle(second);
+            }
+            let finished = &&value;
+            var next = finished;
+            async let last = update(&next);
+            request(last);
+            (request)((last));
+            await ((settle)(last));
+        }
+        """;
+    try {
+        check_tests(source.bytes)?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Operations: provided clock and cancellation factories share ordinary operation contracts" {
+    let main = r"""
+        import std::async using { Operation, cancel_point as checkpoint }
+        import std::time using { instant, waiting }
+        async fn main() {
+            let deadline = instant();
+            let pending: Operation<void> = waiting(deadline);
+            await checkpoint();
+            await pending;
+        }
+        """;
+    let time = r"""
+        import .time.clock using { monotonic_now as instant_ns, wait_until }
+        import std::async using Operation;
+        export const fn instant() -> i64 => instant_ns();
+        export const fn waiting(deadline: i64) -> Operation<void> => wait_until(deadline);
+        """;
+    try {
+        let project = prepare_sources(
+            [
+                {
+                    path: "main.cv",
+                    bytes: Vector<u8>::from_slice(main.bytes)
+                },
+                {
+                    path: "crafts/carven/std/time.cv",
+                    bytes: Vector<u8>::from_slice(time.bytes)
+                },
+            ],
+            "main.cv"
+        )?;
+        check_modules(project)?;
+    } catch {
+        ModuleError(error) => fail(error.message),
+    }
+}
+
+test "Operations: cancellation queries require an imported direct zero-argument call" {
+    let imported = "import std::async using cancel_requested as requested; ";
+    expect_rejection_on(
+        f"{imported}async fn main() {{ await requested(); }}",
+        .OperationRequired,
+        "await requested()"
+    );
+    try {
+        check_tests(f"{imported}fn main() {{ requested(); }}".bytes)?;
+        check_tests(
+            "import std::async using cancel_requested; fn main() { cancel_requested(); }".bytes
+        )?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+    for call in ["requested(true)", "requested<bool>()"] {
+        let source = f"{imported}fn main() {{ {call}; }}";
+        let error = rejection(source);
+        check(span_text(source.bytes, error.span) == call, error.message);
+    }
+    let prefix = f"{imported}fn main() {{ let callable = ";
+    expect_rejection_at(
+        f"{prefix}requested; }}",
+        .DirectCallRequired,
+        prefix.byte_length(),
+        prefix.byte_length() + "requested".byte_length()
+    );
+    let missing = "fn main() { cancel_requested(); }";
+    let error = rejection(missing);
+    check(span_text(missing.bytes, error.span) == "cancel_requested", error.message);
+}
+
+test "Operations: cold composition requires compatible owned inputs and retains their backing" {
+    let declarations = r"""
+        import std::async using { cancel, first_successful, when_all, when_any }
+        async fn number() -> i32 => 1;
+        async fn flag() -> bool => true;
+        async fn touch(&value: i32) { value += 1; }
+        """;
+    try {
+        let valid = f"{declarations}async fn main() {{ await when_all(number(), flag()); }}";
+        check_tests(valid.bytes)?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+    for (body, reason) in [
+        ("async fn main() { await when_any(); }", "at least one operation"),
+        ("async fn main() { await first_successful(number(), flag()); }", "common success type"),
+        ("async fn main() { await when_all(1); }", "must be cold operations"),
+        ("async fn main() { let stored = number(); await when_all(stored); }", "explicit Take"),
+    ] {
+        expect_source_error(f"{declarations}{body}", reason);
+    }
+    let prefix = f"{declarations}async fn main() {{ ";
+    expect_program_issue(
+        .UseAfterTake,
+        f"{prefix}let stored = number(); await when_all(&&stored, &&",
+        "stored",
+        "); }"
+    );
+    expect_program_issue(
+        .InvalidChildUse,
+        f"{prefix}async let child = number(); await when_all(&&",
+        "child",
+        "); }"
+    );
+    expect_program_issue(.DirectCallRequired, f"{prefix}let callable = ", "when_all", "; }");
+    expect_program_issue(
+        .StorageInvalidation,
+        f"{prefix}var n = 0; let stored = when_all(touch(&n)); let moved = &&",
+        "n",
+        "; await stored; }"
+    );
+    expect_program_issue(
+        .StorageInvalidation,
+        f"{prefix}var n = 0; async let child = when_all(touch(&n)); cancel(child); let moved = &&",
+        "n",
+        "; }"
+    );
+}
+
+test "Operations: a return before a child starts cannot discharge a later return" {
+    let source = "import std::async using cancel; async fn leaf() -> i32 => 1; async fn run(skip: bool, early: bool) { if skip { return; } async let child = leaf();";
+    let tail = "} async fn main() { await run(false, true); }";
+    expect_rejection_at(f"{source} return; {tail}", .UnobservedChild, 131, 136);
+    expect_rejection_at(
+        f"{source} if early {{ return; }} cancel(child); {tail}",
+        .UnobservedChild,
+        131,
+        136
+    );
+    try {
+        check_tests(f"{source} cancel(child); return; {tail}".bytes)?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Operations: lexical child access follows consumption and closure on every normal path" {
+    let declarations = "import std::async using { cancel, close, wait_ready } async fn leaf() -> i32 => 1; ";
+    let valid = r"""
+        async fn main() {
+            async let child = leaf();
+            async let other = leaf();
+            let ready = await wait_ready(child, other);
+            cancel(child);
+            await close(other);
+        }
+        """;
+    try {
+        check_tests(f"{declarations}{valid}".bytes)?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+
+    // Split at the offending operation so equal spellings on earlier paths
+    // cannot satisfy the expected range.
+    for (before, site, after, expected) in [
+        ("async fn main() { async let ", "child", " = leaf(); }", SourceErrorCode::UnobservedChild),
+        ("async fn main() { let child = leaf(); cancel(", "child", "); }", .InvalidChild),
+        (
+            "async fn main() { async let child = leaf(); ",
+            "cancel()",
+            "; await close(child); }",
+            .ChildArity
+        ),
+        (
+            "async fn main() { async let child = leaf(); ",
+            "cancel(child, child)",
+            "; await close(child); }",
+            .ChildArity
+        ),
+        (
+            "async fn main() { async let child = leaf(); ",
+            "cancel<i32>(child)",
+            "; await close(child); }",
+            .UnexpectedTypeArguments
+        ),
+        (
+            "async fn main() { async let child = leaf(); ",
+            "await cancel(child)",
+            "; await close(child); }",
+            .OperationRequired
+        ),
+        (
+            "async fn main() { async let child = leaf(); let callable = ",
+            "cancel",
+            "; await close(child); }",
+            .DirectCallRequired
+        ),
+        (
+            "async fn main() { async let child = leaf(); println(await child); ",
+            "cancel(child)",
+            "; }",
+            .ConsumedChild
+        ),
+        ("async fn main() { ", "async", " let (child,) = leaf(); }", .ChildNameRequired),
+        (
+            "async fn main() { async let child = leaf(); let alias = ",
+            "child",
+            "; cancel(child); }",
+            .InvalidChildUse
+        ),
+        (
+            "async fn main() { async let child = leaf(); println(await child); println(",
+            "await child",
+            "); }",
+            .ConsumedChild
+        ),
+        (
+            "async fn main() { async let child = leaf(); println(await child); let ready = ",
+            "await wait_ready(child)",
+            "; }",
+            .ConsumedChild
+        ),
+        (
+            "async fn main() { async let child = leaf(); let ready = ",
+            "await wait_ready(child, child)",
+            "; cancel(child); }",
+            .DuplicateChild
+        ),
+        (
+            "async fn main() { async let child = leaf(); let ready = ",
+            "await wait_ready(child, other)",
+            "; cancel(child); }",
+            .InvalidChild
+        ),
+        (
+            "async fn main() { async let child = leaf(); let pending = ",
+            "close(child)",
+            "; }",
+            .DirectAwaitRequired
+        ),
+        (
+            "async fn run(condition: bool) { async let ",
+            "child",
+            " = leaf(); if condition { cancel(child); } } async fn main() { await run(false); }",
+            .UnobservedChild
+        ),
+        (
+            "async fn main() { async let child = leaf(); if true { println(await child); } println(",
+            "await child",
+            "); }",
+            .ConsumedChild
+        ),
+    ] {
+        let source = f"{declarations}{before}{site}{after}";
+        let start = declarations.byte_length() + before.byte_length();
+        let end = start + site.byte_length();
+        expect_rejection_at(source, expected, start, end);
+    }
+    expect_rejection_at(
+        r"""
+        import std::async using cancel;
+        async fn borrow(&value: i32) {}
+        async fn main() {
+            var value = 1;
+            async let child = borrow(&value);
+            cancel(child);
+            let moved = &&value;
+        }
+        """,
+        .StorageInvalidation,
+        176,
+        181
+    );
+}
+
+test "Operations: child cancellation shares the static boundary of other child controls" {
+    let declarations = r"""
+        import std::async using cancel;
+        async fn leaf() -> i32 => 1;
+        async fn main() {
+            async let child = leaf();
+        """;
+    let runtime = f"{declarations}let value = if true {{ cancel(child); 1 }} else {{ cancel(child); 2 }}; println(value); }}";
+    try {
+        check_tests(runtime.bytes)?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+
+    expect_rejection(
+        f"{declarations}const value = if true {{ cancel(child); 1 }} else {{ cancel(child); 2 }}; cancel(child); }}"
+    );
+}
+
+test "Operations: synchronous cancellation preserves loop pointer facts" {
+    let start = r"""
+        import std::async using { cancel, close, wait_ready }
+        async fn leaf() -> i32 => 7;
+        async fn main() {
+            let one = 1;
+            var pointer: ptr<i32> = addressof(one);
+            let alias = addressof(&pointer);
+            var result = 0;
+            async let child = leaf();
+            if pointer != nullptr {
+                for i in 0..3 {
+                    result += *pointer;
+        """;
+    let finish = r"""
+                }
+            }
+            await close(child);
+            assert(result == 3);
+        }
+        """;
+    let synchronous = f"{start}cancel(child);{finish}";
+    try {
+        check_tests(synchronous.bytes)?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+    let suspending = f"{start}await wait_ready(child);{finish}";
+    try {
+        check_tests(suspending.bytes)?;
+        fail("a child wait must invalidate the exposed pointer proof at the loop header");
+    } catch {
+        CompileError(error) => check(
+            error.message == "pointer dereference requires a proven non-null value"
+        ),
+    }
+}
+
+test "Operations: cold owner contracts use declaration identity and solved failure sets" {
+    try {
+        check_tests(
+            r"""
+            import std::async using { Operation as Pending }
+            struct Operation { value: i32 }
+            struct First { code: i32 }
+            enum Second { Failed }
+            import(cpp) fn create() -> Pending<i32, throw First + Second>;
+            import(cpp) fn empty() -> Pending<void, throw ()>;
+            fn relay(&&value: Pending<i32, throw Second + First>)
+                -> Pending<i32, throw First + Second> => value;
+            fn discard(&&value: Pending<void>) {}
+            struct Slot { pending: Pending<void> }
+            fn relay_slot(&&value: Slot) -> Slot => value;
+            fn main() {
+                let value = create();
+                let relayed = relay(&&value);
+                let unit = empty();
+                let slot = Slot { pending: &&unit };
+                let moved = relay_slot(&&slot);
+                let ordinary = Operation { value: 7 };
+                println(ordinary.value);
+            }
+            """.bytes
+        )?;
+    } catch {
+        CompileError(error) => fail(error.message),
+    }
+}
+
+test "Operations: cold owners preserve typed arguments and move-only storage contracts" {
+    expect_rejection_at(
+        "import std::async using Operation; import(cpp) fn create() -> Operation<i32>; fn discard(&&value: Operation<i32>) {} fn main() { let value = create(); discard(&&value); discard(&&value); }",
+        .UseAfterTake,
+        179,
+        184
+    );
+    for source in [
+        "fn use(value: Operation<i32>) {} fn main() {}",
+        "import std::async using Operation; fn use(value: Operation<throw ()>) {} fn main() {}",
+        "import std::async using Operation; fn use(value: Operation<i32, bool>) {} fn main() {}",
+        "import std::async using Operation; fn use(value: Operation<i32, throw i32>) {} fn main() {}",
+        "import std::async using Operation; struct Error {} fn use(value: Operation<i32, throw Error + Error>) {} fn main() {}",
+        "import std::async using Operation; fn use(value: Operation<Operation<i32>>) {} fn main() {}",
+        "import std::async using Operation; struct Slot { pending: Operation<void> } import(cpp) fn create() -> Operation<Slot>; fn main() {}",
+        "import std::async using Operation; struct Error { pending: Operation<i32> } fn use(value: Operation<i32, throw Error>) {} fn main() {}",
+        "fn use(value: Vector<throw ()>) {} fn main() {}",
+        "fn use(value: ::native::Value<throw ()>) {} fn main() {}",
+        "fn main() { ::native::call<throw ()>(); }",
+        "import std::async using Operation; import(cpp) fn create() -> Operation<i32>; fn main() { let value = create(); let copied = value; }",
+        "import std::async using Operation; import(cpp) fn create() -> Operation<i32>; struct Slot { pending: Operation<i32> } fn main() { let value = create(); let slot = Slot { pending: &&value }; let copied = slot; }",
+        "import std::async using Operation; fn main() { let value = Operation<i32> {}; }",
+        "import std::async using Operation; import(cpp) fn create() -> Operation<i32>; fn main() { create(); }",
+        "import std::async using Operation; import(cpp) const fn create() -> Operation<i32>; const value = create(); fn main() {}",
+    ] {
+        expect_rejection(source);
+    }
+}
+
+test "Operations: cold owners retain holder storage until transfer or scope exit" {
+    let prefix = r"""
+        import std::async using Operation;
+        import <vendor.hpp> using vendor as native;
+        fn consume(&&pending: Operation<i32>) {}
+        """;
+    for body in [
+        "fn main() { var holder: native::Holder = native::make(); let pending: Operation<i32> = native::read(holder); consume(&&pending); let moved = &&holder; }",
+        "fn main() { var count = 1; let pending: Operation<i32> = native::write(&count); count = 2; consume(&&pending); let moved = &&count; }",
+        "fn main() { var holder: native::Holder = native::make(); if true { let pending: Operation<i32> = native::read(holder); } let moved = &&holder; }",
+        "struct Box { pending: Operation<i32> } fn consume_box(&&value: Box) {} fn main() { var value = 1; let box: Box = native::make_box<Box>(&value); value = 2; consume_box(&&box); let moved = &&value; }",
+        "import(cpp) async fn pending(holder: native::Holder) -> i32; fn forward(const tag: i32, holder: native::Holder) -> Operation<i32> => pending(holder); fn relay(holder: native::Holder) -> Operation<i32> => forward(0, holder); fn main() { let holder: native::Holder = native::make(); let operation = relay(holder); consume(&&operation); }",
+    ] {
+        try {
+            check_tests(f"{prefix}\n{body}".bytes)?;
+        } catch {
+            CompileError(error) => fail(error.message),
+        }
+    }
+    expect_rejection_at(
+        f"{prefix}\nfn main() {{ var holder: native::Holder = native::make(); let pending: Operation<i32> = native::read(holder); let moved = &&holder; consume(&&pending); }}",
+        .StorageInvalidation,
+        243,
+        249
+    );
+    expect_rejection_at(
+        f"{prefix}\nfn main() {{ var count = 1; let pending: Operation<i32> = native::write(&count); let moved = &&count; consume(&&pending); }}",
+        .StorageInvalidation,
+        214,
+        219
+    );
+    for body in [
+        "fn leak() -> Operation<i32> { let holder: native::Holder = native::make(); return native::read(holder); } fn main() {}",
+        "struct Box { pending: Operation<i32> } fn leak() -> Box { var local = 1; return native::make_box<Box>(&local); } fn main() {}",
+        "import(cpp) async fn pending(holder: native::Holder) -> i32; fn forward(const tag: i32, holder: native::Holder) -> Operation<i32> => pending(holder); fn leak() -> Operation<i32> { let holder: native::Holder = native::make(); return forward(0, holder); } fn main() {}",
+    ] {
+        expect_rejection(f"{prefix}\n{body}");
+    }
+}
+
+test "Operations: provided selections respect visibility and a complete module reports missing names" {
+    expect_source_error(
+        "import std::time.clock using monotonic_now; fn main() {}",
+        "craft-internal"
+    );
+    expect_source_error(
+        "import std::io.input using *; fn main() { read_input(); }",
+        "unknown function"
+    );
+    expect_source_error("import std::simd using absent; fn main() {}", "not declared");
+}
+
+test "Operations: dispatch follows its import through a second module and only checks marked calls" {
+    let library = r"""
+        import .parallel.kernel using dispatch as apply;
+        private const fn kernel(items: [i32], const work: fn(i32) -> i32, slots: usize) -> Vector<i32> {
+            return [work(items[0])];
+        }
+        export const fn invoke(items: [i32], const work: fn(i32) -> i32) -> Vector<i32> {
+            return apply(kernel(items, work, 1));
+        }
+        export const fn serial(items: [i32], const work: fn(i32) -> i32) -> Vector<i32> {
+            return kernel(items, work, 1);
+        }
+        """;
+    let comparators = r"""
+        const fn compare(n: i32, const less: fn(i32, i32) -> bool) -> i32 =>
+            if less(n, 2) { n } else { 2 };
+        const fn earlier(a: i32, b: i32) -> bool { println(a); return a < b; }
+        const fn indirect(n: i32) -> i32 => compare(n, earlier);
+        const fn noisy(n: i32) -> i32 { println(n); return n; }
+        """;
+    for (operation, worker) in [("serial", "noisy"), ("invoke", "noisy"), ("invoke", "indirect")] {
+        let main = f"import std::jobs using {operation}; {comparators} fn main() {{let values={operation}([1],{worker});}}";
+        try {
+            let project = prepare_sources(
+                [
+                    {
+                        path: "main.cv",
+                        bytes: Vector<u8>::from_slice(main.bytes)
+                    },
+                    {
+                        path: "crafts/carven/std/jobs.cv",
+                        bytes: Vector<u8>::from_slice(library.bytes)
+                    },
+                ],
+                "main.cv"
+            )?;
+            check_modules(project)?;
+            check(operation == "serial");
+        } catch {
+            ModuleError(error) => {
+                check(operation == "invoke");
+                check(contains(error.message, "external execution effect"), error.message);
+                if worker == "indirect" =>
+                    check(contains(error.message, "earlier:"), error.message);
+            },
+        }
+    }
+}

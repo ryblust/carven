@@ -1,0 +1,496 @@
+import .project using { VerificationError, build, compare_cold, execute, expect, module_object }
+import tests.support.fixtures using embedded_byte;
+import std::fs using {
+    FileError,
+    create_directories,
+    files,
+    join,
+    read_text,
+    remove,
+    signature,
+    status,
+    symlink_new,
+    write_text
+}
+import std::process using { ProcessError, RunOptions, run, run_with }
+import std::utf using contains;
+
+fn verify_native_inventory(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = join(directory, "native_inventory/project");
+    let headers = join(work, "SDKs/MacOSX.sdk/usr/include");
+    create_directories(headers)?;
+    let external = join(directory, "native_inventory/external");
+    create_directories(external)?;
+    write_text(
+        join(external, "declared.hpp"),
+        r"""
+        #define JOIN(a,b) a ## b
+        #define PROBE(path) JOIN(__has_, include)(path)
+        #if PROBE("bonus.json")
+        #define BONUS 1
+        #else
+        #define BONUS 0
+        #endif
+        """
+    )?;
+    write_text(
+        join(work, "build.cv"),
+        r"""
+        import std::build using project;
+        project({
+            targets: [{
+                name: "app",
+                sources: ["main.cv", "observe.cpp"],
+                headers: ["../external/declared.hpp"],
+                ...
+            }],
+            ...
+        })?;
+        """
+    )?;
+    write_text(join(work, "keeper.cv"), "fn keep() -> i32 => 40;\n")?;
+    write_text(join(work, "spare.cv"), "fn spare() -> i32 => 1;\n")?;
+    write_text(join(work, "observe.hpp"), "namespace inventory_probe { int observe(); }\n")?;
+    write_text(
+        join(headers, "observe.data"),
+        r"""
+        #pragma GCC system_header
+        #if __has_include("../../../../build/debug/generated/app/modules/spare.cpp")
+        #define OBSERVED 10
+        #else
+        #define OBSERVED 0
+        #endif
+        """
+    )?;
+    write_text(
+        join(work, "observe.cpp"),
+        "#include \"observe.hpp\"\n#include \"../external/declared.hpp\"\n#include \"SDKs/MacOSX.sdk/usr/include/observe.data\"\nint inventory_probe::observe() { return OBSERVED + BONUS; }\n"
+    )?;
+    let main = join(work, "main.cv");
+    let imports = "import keeper using keep;\nimport \"observe.hpp\";\nimport(cpp) fn observe() -> i32 = ::inventory_probe::observe;\n";
+    write_text(
+        main,
+        f"import spare using spare;\n{imports}fn main() {{ println(keep() + spare() + observe()); }}\n"
+    )?;
+    build(compiler, work, "native-inventory-present", true)?;
+    execute(work, "51\n")?;
+    let spare = join(work, "build/debug/generated/app/modules/spare.cpp");
+    expect(status(spare)? == .File, "the native probe must see a generated source")?;
+    let executable = join(work, "build/debug/bin/app");
+    let original = signature(executable)?;
+
+    write_text(main, f"{imports}fn main() {{ println(keep() + observe()); }}\n")?;
+    build(compiler, work, "native-inventory-removed", true)?;
+    execute(work, "40\n")?;
+    expect(status(spare)? == .Missing, "the unselected generated source remains visible")?;
+    expect(signature(executable)? != original, "removing a selected probe did not relink")?;
+    let changed = signature(executable)?;
+    build(compiler, work, "native-inventory-unchanged", true)?;
+    expect(signature(executable)? == changed, "the unchanged lookup rebuilt the executable")?;
+    compare_cold(compiler, work, "native-inventory-removed", "40\n")?;
+    let keeper = module_object(work, "keeper")?;
+    let before = signature(keeper)?;
+    let bonus = join(external, "bonus.json");
+    write_text(bonus, "")?;
+    build(compiler, work, "external-probe-present", true)?;
+    execute(work, "41\n")?;
+    expect(signature(keeper)? == before, "the native provider's lookup rebuilt the keeper")?;
+    remove(bonus)?;
+    build(compiler, work, "external-probe-removed", true)?;
+    execute(work, "40\n")?;
+
+    // The implementation still compiles, but cannot satisfy the imported symbol.
+    let provider = join(work, "observe.cpp");
+    let delivered = signature(executable)?;
+    write_text(provider, "static_assert(true);\n")?;
+    build(compiler, work, "missing-native-symbol", false)?;
+    expect(signature(executable)? == delivered, "a failed link replaced the previous program")?;
+    execute(work, "40\n")?;
+    write_text(provider, "namespace inventory_probe { int observe() { return 2; } }\n")?;
+    build(compiler, work, "restored-native-symbol", true)?;
+    execute(work, "42\n")?;
+}
+
+// The same generated module reads the same native header in both products.
+// A file existence query can still change its value without an include.
+private fn verify_role_lookup(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let work = join(directory, "role-lookup/project");
+    create_directories(work)?;
+    write_text(
+        join(work, "build.cv"),
+        r"""
+        import std::build using project;
+        project({
+            profile: .Release,
+            targets: [{
+                name: "app",
+                sources: ["main.cv", "anchor.cpp"],
+                profiles: { release: [.PCH(true), .LTO(.Thin), .WarningsAsErrors(true)], ... },
+                ...
+            }],
+            ...
+        })?;
+        """
+    )?;
+    write_text(join(work, "anchor.cpp"), "static_assert(true);\n")?;
+    write_text(
+        join(work, "main.cv"),
+        r"""
+        import value using number;
+        fn main() { assert(number() == 41); }
+        test "test entry is visible" { check(number() == 42); }
+        """
+    )?;
+    write_text(
+        join(work, "value.cv"),
+        r"""
+        import "native.hpp";
+        import(cpp) fn read_value() -> i32 = ::sample::read_value;
+        fn number() -> i32 => read_value();
+        """
+    )?;
+    write_text(
+        join(work, "native.hpp"),
+        r"""
+        #pragma once
+        #include <cstdint>
+        #define JOIN(a, b) a##b
+        namespace sample {
+        inline auto read_value() noexcept -> std::int32_t {
+        #if JOIN(__has_, include)(<carven/test-entry.cpp>)
+            return 42;
+        #else
+            return 41;
+        #endif
+        }
+        }
+        """
+    )?;
+    build(compiler, work, "ordinary", true)?;
+    let options = RunOptions {
+        directory: work,
+        ...
+    };
+    let app = join(work, "build/release/bin/app");
+    expect(run_with(app, [], options)? == 0, "ordinary product observed a test entry")?;
+    expect(
+        run_with(compiler, ["test", "--release", "app"], options)? == 0,
+        "test product reused the ordinary file lookup"
+    )?;
+}
+
+fn verify_prefix_conditions(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    verify_role_lookup(compiler, directory)?;
+    let work = join(directory, "prefix-conditions/project");
+    let output = join(work, "out");
+    create_directories(join(work, "early"))?;
+    create_directories(output)?;
+    write_text(
+        join(work, "main.cv"),
+        r"""
+        import "native.hpp";
+        import(cpp) fn counter() -> i32 = ::sample::counter;
+        private fn main() { println(counter()); }
+        """
+    )?;
+    write_text(
+        join(work, "native.hpp"),
+        r"""
+        #pragma once
+        #include <cstdint>
+        namespace sample { inline auto counter() noexcept -> std::int32_t { return __COUNTER__; } }
+        """
+    )?;
+    // Both searches can name the same file in the depfile. Only the target
+    // can also find it through its generated include root.
+    let header = join(output, "release/generated/app/carven/types.hpp");
+    write_text(
+        join(work, "early/cstdint"),
+        f"""
+        #pragma once
+        #include_next <cstdint>
+        #if __has_include("{header}")
+        #endif
+        #if __has_include(<carven/types.hpp>)
+        #if __COUNTER__
+        #endif
+        #endif
+        """
+    )?;
+    let plan = r"""
+        project({
+            build_directory: canonical("out")?,
+            profile: .Release,
+            targets: [{
+                name: "app",
+                sources: ["main.cv"],
+                options: { settings: [.PCH(enabled)], native: { include_dirs: ["early"], ... }, ... },
+                ...
+            }],
+            ...
+        })?;
+        """;
+    let result = join(work, "result.txt");
+    var plain = String {};
+    for enabled in [false, true] {
+        write_text(
+            join(work, "build.cv"),
+            f"import std::build using project;\nimport std::fs using canonical;\nconst enabled = {enabled};\n{plan}"
+        )?;
+        build(compiler, work, f"conditions-{enabled}", true)?;
+        expect(
+            run_with(
+                join(output, "release/bin/app"),
+                [],
+                {
+                    stdout: result,
+                    ...
+                }
+            )? == 0,
+            "prefix condition consumer failed"
+        )?;
+        let observed = read_text(result)?;
+        if enabled {
+            expect(observed == plain, "PCH changed the state delivered to the consumer")?;
+        } else {
+            plain = observed;
+        }
+    }
+}
+
+fn verify_compile_inputs(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let home = join(directory, "native_compile_inputs");
+    let work = join(home, "project");
+    let asset = join(home, "asset.raw");
+    create_directories(work)?;
+    write_text(
+        join(work, "build.cv"),
+        r"""
+        import std::build using project;
+        project({
+            targets: [
+                {
+                    name: "app",
+                    sources: ["read.cpp"],
+                    profiles: { release: [.LTO(.Thin)], ... },
+                    options: {
+                        native: { compile_inputs: ["../asset.raw"], ... },
+                        ...
+                    },
+                    ...
+                },
+                { name: "other", sources: ["other.cpp"], ... },
+            ],
+            ...
+        })?;
+        """
+    )?;
+    write_text(
+        join(work, "read.cpp"),
+        embedded_byte(
+            "../asset.raw",
+            r"""
+            #include <cstdio>
+            int main() { std::putchar(fixture_byte); std::putchar('\n'); }
+            """
+        )
+    )?;
+    write_text(join(work, "other.cpp"), "int main() {}\n")?;
+    write_text(asset, "A")?;
+    let timestamp: [String; 3] = ["-t", "202001010000", asset];
+    expect(run("/usr/bin/touch", timestamp)? == 0, "cannot set compile input mtime")?;
+    build(compiler, work, "asset-initial", true)?;
+    execute(work, "A\n")?;
+    verify_thin_compile_input(compiler, work, "asset-thin-initial", "A\n")?;
+    let object = single_native_object(work, "other")?;
+    let unrelated = signature(object)?;
+    write_text(asset, "B")?;
+    expect(run("/usr/bin/touch", timestamp)? == 0, "cannot restore compile input mtime")?;
+    build(compiler, work, "asset-edited", true)?;
+    execute(work, "B\n")?;
+    verify_thin_compile_input(compiler, work, "asset-thin-edited", "B\n")?;
+    expect(signature(object)? == unrelated, "an unrelated native object was rebuilt")?;
+
+    remove(asset)?;
+    build(compiler, work, "asset-missing", false)?;
+    let error = read_text(join(home, "asset-missing.error.log"))?;
+    expect(
+        contains(error, "native compile input") && contains(error, "asset.raw"),
+        "a missing native input escaped the build declaration"
+    )?;
+    write_text(asset, "A")?;
+    build(compiler, work, "asset-restored", true)?;
+    execute(work, "A\n")?;
+}
+
+private fn verify_thin_compile_input(
+    compiler: str,
+    work: str,
+    label: str,
+    expected: str
+) throw FileError + ProcessError + VerificationError {
+    let diagnostic = join(work, f"../{label}.error.log");
+    let result = run_with(
+        compiler,
+        ["build", "app", "--release"],
+        {
+            directory: work,
+            stdout: join(work, f"../{label}.log"),
+            stderr: diagnostic,
+            ...
+        }
+    )?;
+    expect(result == 0, f"ThinLTO compile input build failed: {read_text(diagnostic)?}")?;
+    let output = join(work, f"../{label}.out");
+    expect(
+        run_with(
+            join(work, "build/release/bin/app"),
+            [],
+            {
+                stdout: output,
+                ...
+            }
+        )? == 0,
+        "ThinLTO compile input executable failed"
+    )?;
+    expect(read_text(output)? == expected, "ThinLTO reused a stale assembler input")?;
+}
+
+private fn single_native_object(
+    work: str,
+    target: str
+) -> String throw FileError + VerificationError {
+    let objects = files({
+        root: join(work, f"build/debug/objects/{target}"),
+        ...
+    })?;
+    expect(objects.length() == 1, f"expected one native object for {target}")?;
+    return objects[0];
+}
+
+fn verify_directory_aliases(
+    compiler: str,
+    directory: str
+) throw FileError + ProcessError + VerificationError {
+    let home = join(directory, "native_aliases");
+    let work = join(home, "project");
+    let route = join(work, "route");
+    let first = join(work, "choices/first/answer.json");
+    let second = join(work, "choices/second/answer.json");
+    let optional = join(work, "choices/second/optional.hpp");
+    let fallback = join(work, "fallback/choice/answer.json");
+    let outside = join(home, "external/answer.json");
+    for path in ["search", "choices/first", "choices/second", "fallback/choice"] {
+        create_directories(join(work, path))?;
+    }
+    create_directories(join(home, "external"))?;
+    write_text(fallback, "#define ANSWER 40\n")?;
+    write_text(second, "#define ANSWER 42\n")?;
+    write_text(outside, "#define ANSWER 43\n")?;
+    write_text(
+        join(work, "build.cv"),
+        r"""
+        import std::build using project;
+        project({
+            targets: [{
+                name: "app",
+                sources: ["observe.cpp"],
+                options: { native: { include_dirs: ["search", "fallback"], ... }, ... },
+                ...
+            }],
+            ...
+        })?;
+        """
+    )?;
+    write_text(
+        join(work, "observe.cpp"),
+        r"""
+        #include <cstdio>
+        #include <choice/answer.json>
+        #if __has_include(<choice/optional.hpp>)
+        #include <choice/optional.hpp>
+        #else
+        #define BONUS 0
+        #endif
+        #if __has_include(<choice/build/alias-probe.hpp>)
+        #include <choice/build/alias-probe.hpp>
+        #endif
+        int main() { std::printf("%d\n", ANSWER + BONUS); }
+        """
+    )?;
+    build(compiler, work, "alias-unlinked", true)?;
+    execute(work, "40\n")?;
+    expect(symlink_new("choices/first", route)?, "cannot create the directory alias")?;
+    expect(symlink_new("../route", join(work, "search/choice"))?, "cannot create the alias chain")?;
+    expect(symlink_new("choices/second", join(work, "unrelated"))?, "cannot add unrelated alias")?;
+    build(compiler, work, "alias-linked", true)?;
+    execute(work, "40\n")?;
+    let binary = join(work, "build/debug/bin/app");
+    let object = single_native_object(work, "app")?;
+    let linked = (signature(binary)?, signature(object)?);
+    build(compiler, work, "alias-warm", true)?;
+    expect(
+        (signature(binary)?, signature(object)?) == linked,
+        "unchanged in-tree directory aliases forced a native rebuild"
+    )?;
+
+    write_text(first, "#define ANSWER 41\n")?;
+    build(compiler, work, "alias-shadow", true)?;
+    execute(work, "41\n")?;
+    remove(first)?;
+    build(compiler, work, "alias-shadow-removed", true)?;
+    execute(work, "40\n")?;
+    remove(route)?;
+    expect(symlink_new("choices/second", route)?, "cannot retarget the directory alias")?;
+    build(compiler, work, "alias-retarget", true)?;
+    execute(work, "42\n")?;
+
+    write_text(optional, "#error newly visible directory alias input\n")?;
+    build(compiler, work, "alias-visible-error", false)?;
+    expect(
+        contains(
+            read_text(join(home, "alias-visible-error.error.log"))?,
+            "newly visible directory alias input"
+        ),
+        "the native builder missed a newly visible lookup through a directory alias"
+    )?;
+    write_text(optional, "#define BONUS 5\n")?;
+    build(compiler, work, "alias-recovered", true)?;
+    execute(work, "47\n")?;
+
+    remove(route)?;
+    expect(symlink_new(".", route)?, "cannot link to the build directory's ancestor")?;
+    build(compiler, work, "alias-excluded-absent", true)?;
+    execute(work, "40\n")?;
+    let excluded = join(work, "build/alias-probe.hpp");
+    write_text(excluded, "#error excluded output visible through a directory alias\n")?;
+    build(compiler, work, "alias-excluded-present", false)?;
+    expect(
+        contains(
+            read_text(join(home, "alias-excluded-present.error.log"))?,
+            "excluded output visible through a directory alias"
+        ),
+        "an old native object hid a newly visible excluded output"
+    )?;
+    remove(excluded)?;
+
+    remove(route)?;
+    expect(symlink_new("../external", route)?, "cannot retarget the alias outside the project")?;
+    build(compiler, work, "alias-external", true)?;
+    execute(work, "43\n")?;
+    write_text(outside, "#define ANSWER 44\n")?;
+    build(compiler, work, "alias-external-changed", true)?;
+    execute(work, "44\n")?;
+}

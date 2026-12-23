@@ -1,0 +1,43 @@
+private struct SliceItem {
+    code: i32
+}
+private struct TupleItem {
+    code: i32
+}
+private struct ArrayItem {
+    code: i32
+}
+private struct CallbackItem {
+    code: i32
+}
+private struct PointerItem {
+    code: i32
+}
+private struct Hidden {
+    local: i32
+}
+
+private import(cpp) fn from_slice(items: [SliceItem]) -> i32;
+private import(cpp) fn from_tuple(items: (TupleItem, i32)) -> i32;
+private import(cpp) fn recursive_tuples() -> bool;
+private import(cpp) fn from_array(items: [ArrayItem; 1]) -> i32;
+private import(cpp) fn from_callback(get: fn() -> CallbackItem) -> i32;
+private import(cpp) fn from_pointer(item: ptr<PointerItem>) -> i32;
+
+private fn make_callback() -> CallbackItem => { code: 17 };
+
+private fn main() {
+    let slice: [SliceItem; 1] = [{ code: 3 }];
+    let pair: (TupleItem, i32) = ({ code: 5 }, 7);
+    let array: [ArrayItem; 1] = [{ code: 11 }];
+    let pointed = PointerItem { code: 13 };
+    let hidden = Hidden { local: 19 };
+    assert(from_slice(slice) == 3);
+    assert(from_tuple(pair) == 12);
+    assert(recursive_tuples());
+    assert(from_array(array) == 11);
+    assert(from_callback(make_callback) == 17);
+    assert(from_pointer(addressof(pointed)) == 13);
+    assert(hidden.local == 19);
+    println("nested fields verified");
+}

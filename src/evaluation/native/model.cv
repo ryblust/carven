@@ -1,0 +1,75 @@
+import std::collections using Lookup;
+import "value.hpp" using carven::evaluation::native;
+
+// Empty is a source value; pure execution does not initialize a native catalog.
+enum NativeHost {
+    Empty,
+    Linked(native::Catalog),
+}
+
+enum InputChannel {
+    Unopened,
+    Open(native::InputQueue),
+}
+
+enum ExecutionLimit {
+    Unlimited,
+    Limited(usize),
+}
+
+struct ExecutionLimits {
+    steps: ExecutionLimit,
+    construction: ExecutionLimit,
+}
+
+struct ExecutionInput {
+    static_limits: ExecutionLimits,
+    runtime_limits: ExecutionLimits,
+    native: NativeHost,
+    trace: bool,
+    live_output: bool,
+    script_diagnostics: bool,
+}
+
+const fn bounded_limits(amount: usize) -> ExecutionLimits => {
+    steps: .Limited(amount),
+    construction: .Limited(amount),
+};
+
+const fn limit_value(limit: ExecutionLimit) -> usize =>
+    match limit {
+        .Unlimited => ~0usize,
+        .Limited(amount) => amount,
+    };
+
+const fn limited_input(amount: usize, host: NativeHost) -> ExecutionInput => {
+    static_limits: bounded_limits(amount),
+    runtime_limits: bounded_limits(amount),
+    native: host,
+    ...
+};
+
+// Scripts and static roots use the same execution model with different limits.
+const fn execution_input(static_budget: usize, host: NativeHost) -> ExecutionInput => {
+    static_limits: bounded_limits(static_budget),
+    runtime_limits: {
+        steps: .Unlimited,
+        construction: .Unlimited
+    },
+    native: host,
+    ...
+};
+
+const fn standard_input(static_budget: usize) -> ExecutionInput =>
+    execution_input(static_budget, .Linked(native::standard_catalog()));
+
+const fn interpret_input(max_steps: Lookup<usize>, trace: bool) -> ExecutionInput {
+    var input = standard_input(1000000);
+    match max_steps {
+        .Found(steps) => { input.runtime_limits.steps = .Limited(steps); },
+        .Missing => {},
+    }
+    input.trace = trace;
+    input.live_output = true;
+    return input;
+}

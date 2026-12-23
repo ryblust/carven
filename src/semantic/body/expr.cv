@@ -1,0 +1,1611 @@
+import .binary using {
+    binary_operand_context,
+    binary_operation,
+    binary_type,
+    native_comparison_operand,
+    normalize_simd_operand
+}
+import .branches using checked_definition;
+import .call using source_argument;
+import semantic.constant.request using check_static_index;
+import .closure using { check_lambda, pending_lambda }
+import .context using {
+    observe_source_member,
+    observe_contextual_completion,
+    observe_receiver_completion,
+    observe_receiver_facts,
+    observe_member_fact,
+    query_step,
+    BodyInput,
+    BodyState,
+    failure_refs,
+    CaughtFailure,
+    ValueFact,
+    append_value,
+    take_value,
+    local_stage,
+    local_id_index,
+    require_resolved,
+    storage_fact
+}
+import .control using { check_const_block, check_control, defer_conversion }
+import .conversion using {
+    coerce,
+    explicit_type,
+    observe_discriminant,
+    pointer_conversion,
+    value_conversion
+}
+import .cpp using { CppArguments, cpp_arguments, cpp_operation, observe_cpp_member }
+import .draft using { Component, attempt, checkpoint, rollback }
+import .format using { FormatPart, SpecificationPart, floating_format, parse_specification }
+import .integer using {
+    duration_unit,
+    exact_float,
+    literal_integer_info,
+    parse_duration,
+    parse_integer
+}
+import .invoke using { invoke, path_value }
+import .name using { associated_value, KnownRecord, known_record, projection, spelling_error }
+import .real using parse_floating;
+import .receiver using text_projection;
+import .sequence using { repeat_value, sequence_value, tuple_value, expand_sequence }
+import .suspend using check_await;
+import frontend.parsing.tree using {
+    ExprID,
+    Expression,
+    InterpolationPart,
+    PathPart,
+    SourceStage,
+    initializer_name
+}
+import semantic.callable.equations using require_preparation;
+import semantic.constant.initialization using check_annotation;
+import semantic.reflection.metadata using { OpenFields, open_fields }
+import semantic.constant.roots using const_block_note;
+import semantic.flow.control.reflow using generic_propagation;
+import semantic.program.catalog using {
+    CatalogView,
+    builtin,
+    require_type,
+    source_slot,
+    application_is_rigid
+}
+import semantic.program.model using {
+    SequencePosition,
+    CheckedFormat,
+    CheckedInitializer,
+    CheckedOptionalValue,
+    ExpansionStep,
+    ConstructionRequest,
+    ValueID
+}
+import semantic.program.resolution using {
+    require_cpp_identifier,
+    lookup_operation,
+    standard_nominal
+}
+import semantic.program.standard using time_module;
+import semantic.type.canonical using {
+    BuiltinType,
+    Intrinsic,
+    UnaryOperation,
+    c_string_name,
+    integer_info,
+    is_comparison
+}
+import semantic.type.codes using require_enum_codes;
+import semantic.type.enumeration using numeric_enum;
+import semantic.type.display using type_mismatch;
+import semantic.type.forms using TypeRef;
+import semantic.type.identity using require_bound;
+import semantic.type.proof using { prove, prove_default_value }
+import semantic.type.query using {
+    is_c_string,
+    ExpectedType,
+    body_type_model,
+    shape,
+    is_builtin,
+    integer,
+    numeric,
+    floating,
+    is_cpp,
+    cpp_type_name,
+    prove_same_type,
+    simd_type_layout,
+    field_type,
+    field_name,
+    find_field,
+    provided_type,
+    query_model,
+    representation_allowed,
+}
+import source.text using { CompileError, Span, add_context, trailing_name_span, compile_error }
+import std::collections using Lookup;
+import std::core using NumberParseError;
+
+const fn source_builtin(catalog: CatalogView, kind: BuiltinType) -> TypeRef =>
+    .Concrete(builtin(catalog, kind));
+
+const fn duration_type(
+    input: BodyInput,
+    span: Span
+) -> TypeRef throw CompileError + ConstructionRequest {
+    let duration = standard_nominal(input, [], time_module, "Duration", span)?;
+    let model = body_type_model(input);
+    match shape(model, duration) {
+        .Record(_, .Struct, 1) if field_name(model, duration, 0) == "nanoseconds"
+            && is_builtin(model, field_type(model, duration, 0), .I64) => {},
+        _ => throw compile_error(
+            span,
+            "the standard Duration must contain one i64 nanoseconds field"
+        ),
+    }
+    return duration;
+}
+
+private const fn literal(
+    input: BodyInput,
+    &state: BodyState,
+    text: str,
+    expected: ExpectedType,
+    span: Span
+) -> ValueID throw CompileError + ConstructionRequest {
+    let unit = duration_unit(text);
+    if unit.scale != 0 {
+        let ticks = parse_duration(text, unit, span)?;
+        let duration = duration_type(input, span)?;
+        let value = append_value(
+            &state,
+            .Integer(ticks),
+            source_builtin(input.catalog, .I64),
+            span,
+            {}
+        );
+        let field = CheckedInitializer { 0, value };
+        return append_value(&state, .Construct([field]), duration, span, {});
+    }
+    let target = match expected {
+        .Type(type) => match shape(body_type_model(input), type) {
+            .Builtin(kind) => kind,
+            _ => BuiltinType::Void,
+        },
+        .Infer => BuiltinType::Void,
+    };
+    if (target == .F32 || target == .F64) && literal_integer_info(text, .Void).width == 0 {
+        return append_value(
+            &state,
+            .Floating(exact_float(text, target, span)?),
+            source_builtin(input.catalog, target),
+            span,
+            {}
+        );
+    }
+    let default_kind = if integer_info(target).width != 0 { target } else { BuiltinType::I32 };
+    let literal = parse_integer(text, default_kind, span)?;
+    return append_value(
+        &state,
+        .Integer(literal.bits),
+        source_builtin(input.catalog, literal.kind),
+        span,
+        ValueFact {}
+    );
+}
+
+private const fn floating_literal(
+    input: BodyInput,
+    &state: BodyState,
+    text: str,
+    expected: ExpectedType,
+    span: Span
+) -> ValueID throw CompileError {
+    let default_kind = match expected {
+        .Type(type) if is_builtin(body_type_model(input), type, .F32) => BuiltinType::F32,
+        _ => .F64,
+    };
+    let parsed = parse_floating(text, default_kind, span)?;
+    return append_value(
+        &state,
+        .Floating(parsed.bits),
+        source_builtin(input.catalog, parsed.kind),
+        span,
+        {}
+    );
+}
+
+private const fn format_argument(
+    input: BodyInput,
+    source: ExprID,
+    specification: bool,
+    &state: BodyState,
+    &builder: CheckedFormat
+) -> Lookup<usize> throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    let span = input.syntax.expressions[source.index].span;
+    if source_argument(input, source)?.access != .Read =>
+        throw compile_error(span, "interpolation arguments require Read access");
+    var value = ValueID {};
+    match component(input, source, &state, .Infer)? {
+        .Found(selected) => { value = selected; },
+        .Missing(_) => return .Missing,
+    }
+    let value_type = state.output.expressions[value.index].value_type;
+    let supported = match shape(model, value_type) {
+        .CppNamed | .CppQuery => !specification,
+        .Pointer(target, _) => !specification && is_builtin(model, target, .Void),
+        .Builtin(kind) =>
+            integer_info(kind).width != 0
+            || (!specification
+                && (kind == .F64
+                    || kind == .F32
+                    || kind == .Bool
+                    || kind == .Char
+                    || kind == .Void
+                    || kind == .Str
+                    || kind == .String)),
+        _ => false,
+    };
+    if !supported => throw compile_error(
+        span,
+        if specification {
+            "a dynamic format argument requires an integer"
+        } else {
+            "interpolation requires a supported scalar or text value"
+        }
+    );
+    let index = builder.arguments.length();
+    builder.arguments.push(value);
+    return .Found(index);
+}
+
+private const fn format_parts(
+    input: BodyInput,
+    parts: [InterpolationPart],
+    &state: BodyState,
+    &builder: CheckedFormat
+) throw CompileError + ConstructionRequest {
+    for part in parts {
+        match part.kind {
+            .Text(text) => builder.parts.push(.Text(text)),
+            .Hole(source, options) => {
+                let argument = format_argument(input, source, false, &state, &builder)?;
+                var specification = Vector<SpecificationPart>::with_capacity(options.length());
+                for option in options {
+                    match option.kind {
+                        .Text(text) => specification.push(.Text(text)),
+                        .Hole(value, nested) => {
+                            if !nested.is_empty() => throw compile_error(
+                                option.span,
+                                "a dynamic format argument cannot have its own format specification"
+                            );
+                            match format_argument(input, value, true, &state, &builder)? {
+                                .Found(slot) => specification.push(.Argument(slot)),
+                                .Missing => {},
+                            }
+                        },
+                    }
+                }
+                if specification.length() != options.length() => continue;
+                var slot = 0usize;
+                match argument {
+                    .Found(index) => { slot = index; },
+                    .Missing => continue,
+                }
+                let parsed = parse_specification(specification, part.span)?;
+                if floating(
+                    body_type_model(input),
+                    state.output.expressions[builder.arguments[slot].index].value_type
+                )
+                    && !floating_format(parsed) =>
+                    throw compile_error(part.span, "unsupported floating format specification");
+                builder.parts.push(.Field(slot, parsed));
+            },
+        }
+    }
+}
+
+const fn interpolation(
+    input: BodyInput,
+    parts: [InterpolationPart],
+    receiver: CheckedOptionalValue,
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    var builder = CheckedFormat {
+        receiver: receiver,
+        parts: Vector<FormatPart>::with_capacity(parts.length()),
+        arguments: Vector<ValueID>::with_capacity(parts.length()),
+    };
+    format_parts(input, parts, &state, &builder)?;
+    if builder.parts.length() != parts.length() =>
+        throw ConstructionRequest::StaticBinding(input.module, span, []);
+    let result = match receiver {
+        .Absent => BuiltinType::String,
+        .Present(_) => .Void,
+    };
+    return append_value(
+        &state,
+        .Format(&&builder),
+        source_builtin(input.catalog, result),
+        span,
+        ValueFact {}
+    );
+}
+
+private const fn context_from_right(input: BodyInput, left: ExprID, right: ExprID) -> bool {
+    match input.syntax.expressions[ungrouped(input, left).index].kind {
+        .Null => return true,
+        _ => {},
+    }
+    let first = input.syntax.expressions[left.index].numeric;
+    if first == .Fixed => return false;
+    let second = input.syntax.expressions[right.index].numeric;
+    return second == .Fixed || (first == .Integer && second == .Floating);
+}
+
+const fn ungrouped(input: BodyInput, source: ExprID) -> ExprID {
+    var id = source;
+    while {
+        match input.syntax.expressions[id.index].kind {
+            .Group(inner) => { id = inner; },
+            _ => return id,
+        }
+    }
+}
+
+const fn contextual_literal(input: BodyInput, source: ExprID) -> bool =>
+    match input.syntax.expressions[source.index].kind {
+        .Group(inner) => contextual_literal(input, inner),
+        .Construct(.Inferred, _, _) | .PositionalConstruct(.Inferred, _) | .Case(_) => true,
+        .Call(callee, _) | .Pipeline(callee, _) =>
+            match input.syntax.expressions[callee.index].kind {
+                .Case(_) => true,
+                _ => false,
+            },
+        _ => false,
+    };
+
+// A missing predecessor may supply a destination. Do not invent one
+// from a later literal or reject a value that requires that destination.
+const fn needs_destination(input: BodyInput, source: ExprID) -> bool =>
+    match input.syntax.expressions[ungrouped(input, source).index].kind {
+        .Null | .Lambda(_) => true,
+        .Elements(items) => items.is_empty(),
+        _ => contextual_literal(input, source),
+    };
+
+// Without a destination we can still check the independent children. In
+// particular a missing extent must not choose a type for the first element.
+const fn independent(
+    input: BodyInput,
+    id: ExprID,
+    &state: BodyState
+) throw CompileError + ConstructionRequest {
+    let source = ungrouped(input, id);
+    match input.syntax.expressions[source.index].kind {
+        .Tuple(items) | .Elements(items) | .PositionalConstruct(.Inferred, items) => {
+            for item in items {
+                independent(input, item, &state)?;
+            }
+        },
+        .Construct(.Inferred, fields, _) => {
+            for field in fields {
+                independent(input, field.value, &state)?;
+            }
+        },
+        .Null | .Case(_) => {},
+        .Lambda(lambda) => pending_lambda(input, source, lambda, &state)?,
+        .Call(_, args) | .Pipeline(_, args) if contextual_literal(input, source) => {
+            for argument in args {
+                independent(input, source_argument(input, argument)?.expression, &state)?;
+            }
+        },
+        .Call(_, _) | .Pipeline(_, _) | .Propagate(_) => {
+            // Only this call lacks a destination. Its own arguments still
+            // have to supply independent evidence at their usual depth.
+            let previous = state.demand;
+            state.demand = .Destination(state.depth + 1);
+            let operand = component(input, source, &state, .Infer)?;
+            state.demand = previous;
+            if previous == .Outward && state.loop_depth == 0 && local_stage(input) == .Runtime {
+                match operand {
+                    .Found(value) if !state.facts[value.index].failures.is_empty() =>
+                        state.covered.push({
+                            references: failure_refs(state.facts[value.index].failures),
+                            check: .Outward,
+                            span: input.syntax.expressions[source.index].span,
+                        }),
+                    _ => {},
+                }
+            }
+        },
+        _ => { component(input, source, &state, .Infer)?; },
+    }
+}
+
+// These checked scalar operations have no execution beyond their inputs.
+// Leave calls and control flow in the original initializer.
+private const fn bound_scalar(state: BodyState, id: ValueID) -> bool =>
+    match state.output.expressions[id.index].kind {
+        .Integer(_) | .Local(_) | .Constant(_) => true,
+        .Unary(_, inner) | .Cast(inner, _) => bound_scalar(state, inner),
+        .Binary(_, left, right) => bound_scalar(state, left) && bound_scalar(state, right),
+        _ => false,
+    };
+
+// Only checked operations can preserve the declaration and ordinal. Do not
+// substitute an argument on the basis of a name or a matching result type.
+private const fn checked_row(
+    input: BodyInput,
+    &state: BodyState,
+    source: ExprID,
+    value: ValueID
+) -> Lookup<KnownRecord> throw CompileError + ConstructionRequest {
+    var cursor = value;
+    var syntax = ungrouped(input, source);
+    let model = body_type_model(input);
+    while {
+        let expr = addressof(state.output.expressions[cursor.index]);
+        match expr->kind {
+            .Local(id) => {
+                let index = local_id_index(state, id);
+                if index < state.locals.length() => return projection(state.locals[index]);
+                return .Missing;
+            },
+            .Index(table, .At(key)) => {
+                var view = OpenFields {};
+                match open_fields(input, state, table) {
+                    .Found(fields) => {view=fields;},
+                    .Missing => return .Missing,
+                };
+                if !bound_scalar(state, key) => return .Missing;
+                var n = 0usize;
+                match input.syntax.expressions[syntax.index].kind {
+                    .Index(_, subscript) => {
+                        n = check_static_index(input, subscript, "reflection field index", &state)?;
+                    },
+                    _ => return .Missing,
+                }
+                if n >= view.count =>
+                    throw compile_error(expr->span, "field index outside reflected fields");
+                return .Found({
+                    type: expr->value_type,
+                    slot:view.index_slot,
+                    value:n
+                });
+            },
+            .Call(.Source(id), args) if args.length() == 1 => {
+                let i = source_slot(input.catalog, id);
+                if i >= input.catalog.function_sources.length() => return .Missing;
+                let source = input.catalog.function_sources[i];
+                let head = require_preparation(input.catalog.callables, source.callable)?;
+                input.catalog.inputs.read(.Callable(source.callable, .Definition), .Require);
+                if !source.forwards
+                    || !head.constant
+                    || head.asynchronous
+                    || head.parameters.length() != 1
+                    || head.parameters[0].stage != .Runtime
+                    || head.parameters[0].access != .Read =>
+                    return .Missing;
+                match input.syntax.expressions[syntax.index].kind {
+                    .Call(_, operands) if operands.length() == 1 => {
+                        syntax = ungrouped(input, source_argument(input, operands[0])?.expression);
+                    },
+                    _ => return .Missing,
+                }
+                cursor = args[0];
+            },
+            _ => return .Missing,
+        }
+    }
+}
+
+const fn known_row(
+    input: BodyInput,
+    &state: BodyState,
+    base: ExprID,
+    span: Span
+) -> Lookup<KnownRecord> throw CompileError + ConstructionRequest {
+    match input.environment {
+        .Callable(_) => {},
+        _ if !input.expansion.is_empty() => {},
+        _ => return .Missing,
+    }
+    match input.syntax.expressions[ungrouped(input, base).index].kind {
+        .Path(path) if !path.global
+            && path.parts.length() == 1
+            && path.parts[0].arguments.is_empty() =>
+            return known_record(input, state, path.parts[0].name, span)?,
+        _ if state.probing => return .Missing,
+        .Index(_, _) => {},
+        .Call(_, arguments) if arguments.length() == 1 => {},
+        _ => return .Missing,
+    }
+    if input.expansion.is_empty() {
+        match input.environment {
+            .Callable(id) if application_is_rigid(input.catalog, id) => {},
+            _ => return .Missing,
+        }
+    }
+    let mark = checkpoint(state);
+    state.probing = true;
+    var checked = false;
+    try {
+        let value = construct_static_expression(input, base, &state, .Infer)?;
+        checked = true;
+        let row = checked_row(input, &state, base, value)?;
+        state.probing = false;
+        rollback(&state, mark);
+        return row;
+    } catch {
+        CompileError(_) => {
+            state.probing = false;
+            rollback(&state, mark);
+            if checked => rethrow;
+            return .Missing;
+        },
+        ConstructionRequest(_) => {
+            state.probing = false;
+            rollback(&state, mark);
+            rethrow;
+        },
+    }
+}
+
+private const fn field_value(
+    expected: ExpectedType,
+    input: BodyInput,
+    base: ExprID,
+    part: PathPart,
+    span: Span,
+    &state: BodyState
+) -> ValueID throw CompileError + ConstructionRequest {
+    if !part.arguments.is_empty() =>
+        throw compile_error(span, "field values do not accept type arguments");
+    let model = body_type_model(input);
+    let name = part.name;
+    let row = known_row(input, &state, base, span)?;
+    var value = ValueID {};
+    let owner = match row {
+        .Found(info) => {
+            if name.is_empty() =>
+                observe_receiver_facts(input, &state, part.span, info.type, false, false)?;
+            info.type
+        },
+        .Missing => {
+            value = check_expression(input, base, &state, .Infer)?;
+            if name.is_empty() => observe_receiver_completion(input, &state, part.span, value)?;
+            state.output.expressions[value.index].value_type
+        },
+    };
+    return match text_projection(name) {
+        _ if is_cpp(model, owner) => {
+            require_cpp_identifier(name, span)?;
+            observe_cpp_member(state, part.span, owner, false)?;
+            cpp_operation(
+                input,
+                {
+                    operation: .Member(name),
+                    span: span
+                },
+                {
+                    values: [value],
+                    operands: [
+                        {
+                            value_type: owner,
+                            access: .Read
+                        }
+                    ]
+                },
+                &state
+            )?
+        },
+        .Found(operation) if is_builtin(model, owner, .String)
+            || is_builtin(model, owner, .Str) => {
+            let result = if operation == .StringChars {
+                source_builtin(input.catalog, .StrCharsView)
+            } else {
+                require_bound(input.catalog.type_forms, .Slice(source_builtin(input.catalog, .U8)))?
+            };
+            observe_member_fact(&state, part.span, .Projection(.Found(operation), owner, result))?;
+            append_value(&state, .Intrinsic(operation, [value]), result, span, ValueFact {})
+        },
+        _ => {
+            let members = query_model(model);
+            let (field, value_type) = match shape(members, owner) {
+                .Record(definition, _, count) => {
+                    let selected = match find_field(model, owner, name) {
+                        .Found(field) => field,
+                        .Missing => {
+                            let operation = lookup_operation(
+                                input.catalog,
+                                input.module,
+                                input.lexical,
+                                .Receiver(definition),
+                                name,
+                                span
+                            )?;
+                            if operation.index != input.catalog.declarations.length() =>
+                                throw compile_error(span, "a receiver operation requires a call");
+                            var candidates: Vector<String> = [];
+                            if representation_allowed(members, input.lexical, owner) {
+                                for index in 0..count {
+                                    candidates.push(field_name(members, owner, index));
+                                }
+                            }
+                            throw spelling_error(part.span, "record field", name, candidates);
+                        },
+                    };
+                    if !representation_allowed(members, input.lexical, owner) =>
+                        throw compile_error(
+                            span,
+                            "class representation is only accessible in its defining class"
+                        );
+                    observe_source_member(
+                        &state,
+                        part.span,
+                        .Field(definition, selected.0, false)
+                    )?;
+                    selected
+                },
+                .Tuple(count) => {
+                    let field = try {
+                        usize::parse(name)?
+                    } catch {
+                        NumberParseError(_) => throw compile_error(
+                            span,
+                            "tuple fields must be numeric positions"
+                        ),
+                    };
+                    if field >= count =>
+                        throw compile_error(span, "tuple field is outside its element count");
+                    let type = field_type(model, owner, field);
+                    observe_member_fact(&state, part.span, .Projection(.Missing, owner, type))?;
+                    (field, type)
+                },
+                _ => throw compile_error(
+                    span,
+                    "field selection requires an ordinary record or tuple"
+                ),
+            };
+            match row {
+                .Found(info) if field == info.slot =>
+                    append_value(&state, .Integer(info.value as u64), value_type, span, {}),
+                .Found(_) => {
+                    match expected {
+                        .Type(t) if value_conversion(model, value_type, t) == .Unavailable =>
+                            throw type_mismatch(span, model, t, value_type),
+                        _ => {},
+                    }
+                    throw ConstructionRequest::StaticBinding(input.module, span, []);
+                },
+                .Missing => {
+                    let fact = storage_fact(state, value);
+                    append_value(&state, .Field(value, field), value_type, span, fact)
+                },
+            }
+        },
+    };
+}
+
+// These wrappers pass both a known destination and a pending one through
+// to their only operand. Arguments of a nested call keep their own context.
+private const fn forward_destination(
+    input: BodyInput,
+    id: ExprID,
+    &state: BodyState,
+    expected: ExpectedType,
+    allow_pointer_narrowing: bool
+) -> ValueID throw CompileError + ConstructionRequest {
+    if state.demand == .Destination(state.depth) => state.demand = .Destination(state.depth + 1);
+    return construct_expression(input, id, &state, expected, allow_pointer_narrowing)?;
+}
+
+private const fn checked_cast(
+    input: BodyInput,
+    &state: BodyState,
+    value: ValueID,
+    value_type: TypeRef,
+    span: Span
+) -> ValueID throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    let actual = state.output.expressions[value.index].value_type;
+    if is_c_string(model, actual) {
+        match shape(model, value_type) {
+            .Pointer(element_type, .Write) if is_builtin(model, element_type, .Void) =>
+                throw compile_error(
+                    span,
+                    "a read-only C string cannot be erased as a writable pointer"
+                ),
+            _ => {},
+        }
+    }
+    // Preserve the type of a successful cast for its enclosing expression.
+    // The selection will check the operation with concrete operands.
+    if defer_conversion(input, state, actual, value_type) {
+        state.demand = .Incomplete;
+        state.construction = .CheckOnly;
+        return append_value(&state, .Cast(value, .Explicit), value_type, span, {});
+    }
+    return if prove_same_type(model, actual, value_type) == .Yes {
+        append_value(&state, .Cast(value, .Explicit), value_type, span, ValueFact {})
+    } else if prove_same_type(model, actual, value_type) == .Pending
+        && !is_cpp(model, actual)
+        && !is_cpp(model, value_type)
+    {
+        state.output.constraints.push({
+            site: .Expression(value),
+            expected: value_type,
+            span: span,
+            inherited: false,
+        });
+        append_value(&state, .Cast(value, .Explicit), value_type, span, ValueFact {})
+    } else if value_conversion(model, actual, value_type) == .Native {
+        append_value(&state, .Cast(value, .Explicit), value_type, span, ValueFact {})
+    } else if floating(model, actual) && integer(model, value_type) {
+        append_value(&state, .Cast(value, .FloatToInteger), value_type, span, ValueFact {})
+    } else if pointer_conversion(model, actual, value_type, true)
+        || (integer(model, actual) && numeric(model, value_type))
+        || (integer(model, actual) && is_builtin(model, value_type, .Bool))
+        || (is_builtin(model, actual, .Bool) && integer(model, value_type))
+        || (is_builtin(model, actual, .F32) && is_builtin(model, value_type, .F64))
+        || (is_builtin(model, actual, .Char) && is_builtin(model, value_type, .U32))
+    {
+        append_value(&state, .Cast(value, .Explicit), value_type, span, ValueFact {})
+    } else if numeric_enum(model, actual) && integer(model, value_type) {
+        require_enum_codes(input.catalog, actual, input.module, span)?;
+        observe_discriminant(input, state, value);
+        append_value(&state, .Cast(value, .Explicit), value_type, span, ValueFact {})
+    } else {
+        coerce(input, &state, value, .Type(value_type), span)?
+    };
+}
+
+private const fn expression_value(
+    input: BodyInput,
+    id: ExprID,
+    &state: BodyState,
+    expected: ExpectedType,
+    allow_pointer_narrowing: bool
+) -> ValueID throw CompileError + ConstructionRequest {
+    query_step(&state)?;
+    let model = body_type_model(input);
+    let span = input.syntax.expressions[id.index].span;
+    let none = ExpectedType::Infer;
+    if state.depth >= 64 =>
+        throw compile_error(span, "expression nesting exceeds the supported limit");
+    let checked = match input.syntax.expressions[id.index].kind {
+        .Null => {
+            let type = explicit_type(expected, span)?;
+            match shape(model, type) {
+                .Pointer(_, _) => {},
+                _ => throw compile_error(span, "nullptr requires a pointer type context")
+            }
+            append_value(&state, .Null, type, span, ValueFact {})
+        },
+        .Integer(text) => literal(input, &state, text, expected, span)?,
+        .Floating(text) => floating_literal(input, &state, text, expected, span)?,
+        .Text(text) => append_value(
+            &state,
+            .Text(text),
+            source_builtin(input.catalog, .Str),
+            span,
+            ValueFact {}
+        ),
+        .CString(text) => append_value(
+            &state,
+            .Text(text),
+            .Concrete(require_type(input.catalog, .CppNamed(c_string_name()))?),
+            span,
+            ValueFact {}
+        ),
+        .Interpolation(parts) => interpolation(input, parts, .Absent, span, &state)?,
+        .Character(value) => append_value(
+            &state,
+            .Character(value),
+            source_builtin(input.catalog, .Char),
+            span,
+            ValueFact {}
+        ),
+        .Boolean(value) => append_value(
+            &state,
+            .Boolean(value),
+            source_builtin(input.catalog, .Bool),
+            span,
+            ValueFact {}
+        ),
+        .Path(path) => path_value(input, id, path, span, expected, &state)?,
+        .Group(inner) => forward_destination(
+            input,
+            inner,
+            &state,
+            expected,
+            allow_pointer_narrowing
+        )?,
+        .Range(begin_source, end_source, inclusive) => {
+            var context = ExpectedType::Infer;
+            match expected {
+                .Type(type) => match shape(model, type) {
+                    .Range(element) => { context = .Type(element); },
+                    _ => {}
+                },
+                .Infer => {}
+            }
+            let reverse = match context {
+                .Infer => context_from_right(input, begin_source, end_source),
+                .Type(_) => false,
+            };
+            let (first, last) = if reverse { (end_source, begin_source) } else { (
+                    begin_source,
+                    end_source
+                ) };
+            var head = ValueID {};
+            match component(input, first, &state, context)? {
+                .Found(value) => { head = value; },
+                .Missing(_) => {
+                    independent(input, last, &state)?;
+                    throw ConstructionRequest::StaticBinding(input.module, span, []);
+                },
+            }
+            let tail = check_expression(
+                input,
+                last,
+                &state,
+                .Type(state.output.expressions[head.index].value_type)
+            )?;
+            let (begin, end) = if reverse { (tail, head) } else { (head, tail) };
+            let element = state.output.expressions[begin.index].value_type;
+            if !integer(model, element)
+                || prove_same_type(model, element, state.output.expressions[end.index].value_type)
+                == .No =>
+                throw compile_error(
+                    span,
+                    "range bounds require one compatible builtin integer type"
+                );
+            let value_type = provided_type(model, .Range, [.Type(element)])?;
+            append_value(&state, .Range(begin, end, inclusive), value_type, span, ValueFact {})
+        },
+        .Call(_, _) | .Pipeline(_, _) => invoke(input, id, &state, expected)?,
+        .Lambda(lambda) => check_lambda(input, id, lambda, span, &state, expected)?,
+        .Await(operand) => check_await(input, operand, span, &state)?,
+        .Case(name) => {
+            if name.is_empty() => observe_contextual_completion(
+                input,
+                &state,
+                trailing_name_span(span, name),
+                expected
+            )?;
+            associated_value(input, explicit_type(expected, span)?, name, span, &state)?
+        },
+        .ConstBlock(block) => try {
+            check_const_block(input, block.body, span, &state)?
+        } catch {
+            CompileError(error) => {
+                var diagnosed = error;
+                add_context(&diagnosed, const_block_note(block.label));
+                throw diagnosed;
+            },
+        },
+        .If(_) | .Match(_) | .Try(_) => {
+            let selected = check_control(
+                input,
+                id,
+                &state,
+                expected,
+                .Value,
+                allow_pointer_narrowing
+            )?;
+            append_value(&state, .Control(selected.id), selected.value_type, span, selected.fact)
+        },
+        .Propagate(operand) => {
+            let value = forward_destination(
+                input,
+                operand,
+                &state,
+                expected,
+                allow_pointer_narrowing
+            )?;
+            if !generic_propagation(input, state.output, value)? =>
+                state.output.failure_constraints.push({
+                    value: value,
+                    requirement: .Nonempty,
+                    span: span,
+                    inherited: false,
+                });
+            let fact = storage_fact(state, value);
+            append_value(
+                &state,
+                .Propagate(value),
+                state.output.expressions[value.index].value_type,
+                span,
+                fact
+            )
+        },
+        .ForValue(form, item) => expand_sequence(input, form, item, span, &state, expected)?,
+        .Tuple(elements) => tuple_value(input, elements, span, &state, expected)?,
+        .Field(base, part) => field_value(expected, input, base, part, span, &state)?,
+        .Index(base, source_index) => {
+            let owner_value = component(input, base, &state, none)?;
+            let index = check_expression(input, source_index, &state, none)?;
+            let value = match owner_value {
+                .Found(value) => value,
+                .Missing(_) => throw ConstructionRequest::StaticBinding(input.module, span, []),
+            };
+            let owner = state.output.expressions[value.index].value_type;
+            let key = state.output.expressions[index.index].value_type;
+            if is_cpp(model, owner) {
+                require_resolved(&state, index, input.syntax.expressions[source_index.index].span);
+                cpp_operation(
+                    input,
+                    {
+                        operation: .Index,
+                        span: span
+                    },
+                    {
+                        values: [value, index],
+                        operands: [
+                            {
+                                value_type: owner,
+                                access: if storage_fact(
+                                    state,
+                                    value
+                                ).writable { .Write } else { .Read }
+                            },
+                            {
+                                value_type: key,
+                                access: .Read
+                            },
+                        ],
+                    },
+                    &state
+                )?
+            } else {
+                if !integer(model, key) => throw compile_error(
+                    input.syntax.expressions[source_index.index].span,
+                    "an index requires an integer"
+                );
+                sequence_projection(input, &state, value, .At(index), span)?
+            }
+        },
+        .Construct(owner, initializers, defaults) => {
+            let selected_annotation = check_annotation(input, owner, &state)?;
+            let context = match selected_annotation {
+                .Infer => expected,
+                .Type(_) => selected_annotation
+            };
+            let value_type = explicit_type(context, span)?;
+            let constructed = match shape(model, value_type) {
+                .CppNamed => {
+                    match owner {
+                        .Inferred => throw compile_error(
+                            span,
+                            "native construction requires an explicit type"
+                        ),
+                        .Explicit(_) => {},
+                    }
+                    if !initializers.is_empty() || defaults => throw compile_error(
+                        span,
+                        "C++ construction requires positional initializers"
+                    );
+                    cpp_operation(
+                        input,
+                        {
+                            operation: .Construct(cpp_type_name(model, value_type)),
+                            span: span
+                        },
+                        CppArguments {},
+                        &state
+                    )?
+                },
+                // An empty struct initializer has a single default-value proof.
+                // Keep it intact for evaluation, dependencies and native emission.
+                .Record(_, .Struct, _) if initializers.is_empty()
+                    && prove_default_value(model, value_type) == .Yes =>
+                    append_value(&state, .Default, value_type, span, ValueFact {}),
+                .Record(definition, record_kind, count) => {
+                    if !representation_allowed(model, input.lexical, value_type) =>
+                        throw compile_error(
+                            span,
+                            "class representation is only accessible in its defining class"
+                        );
+                    if record_kind == .Class
+                        && count != 0
+                        && initializers.is_empty()
+                        && !defaults =>
+                        throw compile_error(span, "class values do not have an implicit default");
+                    var fields: Vector<CheckedInitializer> = [];
+                    var selected: Vector<bool> = [];
+                    for _ in 0..count {
+                        selected.push(false);
+                    }
+                    for initializer in initializers {
+                        var field = count;
+                        for index in 0..count {
+                            if field_name(model, value_type, index)
+                            == initializer.name =>
+                                field = index;
+                        }
+                        if field == selected.length() =>
+                            throw compile_error(initializer.span, "unknown initializer field");
+                        if selected[field] =>
+                            throw compile_error(initializer.span, "duplicate initializer field");
+                        observe_source_member(
+                            &state,
+                            initializer_name(initializer),
+                            .Field(definition, field, false)
+                        )?;
+                        selected[field] = true;
+                        match component(
+                            input,
+                            initializer.value,
+                            &state,
+                            .Type(field_type(model, value_type, field))
+                        )? {
+                            .Found(value) => fields.push({
+                                field: field,
+                                value: value
+                            }),
+                            .Missing(_) => {},
+                        }
+                    }
+
+                    for index in 0..selected.length() {
+                        if !selected[index] {
+                            if !initializers.is_empty() && !defaults => throw compile_error(
+                                span,
+                                "a nonempty record initializer must name every field"
+                            );
+                            let selected_type = field_type(model, value_type, index);
+                            if prove_default_value(model, selected_type) == .No =>
+                                throw compile_error(
+                                    span,
+                                    "omitted field does not have a supported default value"
+                                );
+                            let value = append_value(
+                                &state,
+                                .Default,
+                                selected_type,
+                                span,
+                                ValueFact {}
+                            );
+                            fields.push({
+                                field: index,
+                                value: value
+                            });
+                        }
+                    }
+                    if fields.length() != count =>
+                        throw ConstructionRequest::StaticBinding(input.module, span, []);
+                    append_value(&state, .Construct(&&fields), value_type, span, {})
+                },
+                _ => {
+                    if !initializers.is_empty() || defaults => throw compile_error(
+                        span,
+                        "this type does not accept named initializer fields"
+                    );
+                    // A type selection can refine this parameter, never an
+                    // unrelated generic or an independently invalid field.
+                    match (prove_default_value(model, value_type), value_type) {
+                        (.Yes, _) => {},
+                        (.Pending, _) => {},
+                        _ => throw compile_error(
+                            span,
+                            "this type does not have a supported default value"
+                        ),
+                    }
+                    append_value(&state, .Default, value_type, span, ValueFact {})
+                },
+            };
+            constructed
+        },
+        .PositionalConstruct(owner, sources) => {
+            let context = match owner {
+                .Inferred => expected,
+                .Explicit(_) => check_annotation(input, owner, &state)?,
+            };
+            let value_type = explicit_type(context, span)?;
+            match shape(model, value_type) {
+                .CppNamed => {
+                    match owner {
+                        .Inferred => throw compile_error(
+                            span,
+                            "native construction requires an explicit type"
+                        ),
+                        .Explicit(_) => {},
+                    }
+                    cpp_operation(
+                        input,
+                        {
+                            operation: .Construct(cpp_type_name(model, value_type)),
+                            span: span
+                        },
+                        cpp_arguments(input, sources, &state)?,
+                        &state
+                    )?
+                },
+                .Record(_, _, count) => {
+                    if !representation_allowed(model, input.lexical, value_type) =>
+                        throw compile_error(
+                            span,
+                            "class representation is only accessible in its defining class"
+                        );
+                    if sources.length() != count => throw compile_error(
+                        span,
+                        "positional initializer count differs from record fields"
+                    );
+                    var fields = Vector<CheckedInitializer>::with_capacity(count);
+                    for field in 0..count {
+                        match component(
+                            input,
+                            sources[field],
+                            &state,
+                            .Type(field_type(model, value_type, field))
+                        )? {
+                            .Found(value) => fields.push({
+                                field: field,
+                                value: value
+                            }),
+                            .Missing(_) => {},
+                        }
+                    }
+                    if fields.length() != count =>
+                        throw ConstructionRequest::StaticBinding(input.module, span, []);
+                    append_value(&state, .Construct(&&fields), value_type, span, ValueFact {})
+                },
+                _ => throw compile_error(span, "positional initializers require a record type"),
+            }
+        },
+        .Elements(elements) => sequence_value(input, elements, span, &state, expected)?,
+        .Repeat(element, count) => repeat_value(input, id, element, count, &state, expected)?,
+        .Cast(source, target) => {
+            let value_type = explicit_type(
+                check_annotation(input, .Explicit(target), &state)?,
+                span
+            )?;
+            let context = match input.syntax.expressions[ungrouped(input, source).index].kind {
+                .Null => ExpectedType::Type(value_type),
+                _ => none,
+            };
+            // Only the discarded definition check can lack this operand.
+            // Retain the known destination until the incomplete region rolls back.
+            match component(input, source, &state, context)? {
+                .Missing(_) => {
+                    state.demand = .Incomplete;
+                    append_value(&state, .Default, value_type, span, {})
+                },
+                .Found(value) => {
+                    checked_cast(input, &state, value, value_type, span)?
+                },
+            }
+        },
+        .Unary(operation, operand) => {
+            if operation == .AndAnd {
+                check_take_operand(input, operand, &state, expected, allow_pointer_narrowing)?
+            } else if operation == .Star {
+                let value = check_expression(input, operand, &state, none)?;
+                require_resolved(&state, value, span);
+                let pointer = state.output.expressions[value.index].value_type;
+                let target = match shape(model, pointer) {
+                    .Pointer(target, access) => {
+                        if is_builtin(model, target, .Void) =>
+                            throw compile_error(span, "a void pointer cannot be dereferenced");
+                        (target, access)
+                    },
+                    _ => throw compile_error(span, "dereference requires a pointer"),
+                };
+                append_value(
+                    &state,
+                    .Dereference(value),
+                    target.0,
+                    span,
+                    {
+                        has_place: true,
+                        writable: target.1 == .Write,
+                        ...
+                    }
+                )
+            } else {
+                if operation == .Ampersand => throw compile_error(
+                    span,
+                    "Write access markers are only supported on call arguments"
+                );
+                let inner = if operation == .Minus { ungrouped(input, operand) } else { operand };
+                match input.syntax.expressions[inner.index].kind {
+                    .Floating(text) if operation == .Minus && inner.index == operand.index =>
+                        floating_literal(input, &state, f"-{text}", expected, span)?,
+                    .Integer(text) if operation == .Minus =>
+                        literal(input, &state, f"-{text}", expected, span)?,
+                    _ => {
+                        let operand_expected = if operation == .Bang {
+                            ExpectedType::Type(source_builtin(input.catalog, .Bool))
+                        } else {
+                            expected
+                        };
+                        let value = construct_expression(
+                            input,
+                            operand,
+                            &state,
+                            operand_expected,
+                            false
+                        )?;
+                        let value_type = state.output.expressions[value.index].value_type;
+                        var selected = UnaryOperation::Negate;
+                        if operation == .Bang {
+                            if !is_builtin(model, value_type, .Bool) =>
+                                throw compile_error(span, "logical negation requires bool");
+                            selected = .Not;
+                        } else if operation == .Tilde {
+                            if !integer(model, value_type)
+                                && match simd_type_layout(model, value_type) {
+                                    .Absent => true,
+                                    .Present(layout) =>
+                                        layout.element != .U8
+                                        && !is_builtin(model, value_type, layout.mask)
+                                } =>
+                                throw compile_error(
+                                    span,
+                                    "bitwise negation requires an integer, a byte vector, or a mask"
+                                );
+                            selected = .BitNot;
+                        } else if !numeric(model, value_type)
+                            && match simd_type_layout(model, value_type) {
+                                .Present(layout) =>
+                                    layout.element != .F32
+                                    || !is_builtin(model, value_type, layout.vector),
+                                .Absent => true,
+                            } =>
+                            throw compile_error(
+                                span,
+                                "arithmetic negation requires a numeric value"
+                            );
+                        append_value(
+                            &state,
+                            .Unary(selected, value),
+                            value_type,
+                            span,
+                            ValueFact {}
+                        )
+                    },
+                }
+            }
+        },
+        .Binary(operation, left_source, right_source) => {
+            let selected = binary_operation(operation);
+            let comparison = is_comparison(selected);
+            var operand_expected = none;
+            match expected {
+                .Type(type) if numeric(model, type) => { operand_expected = expected; },
+                _ => {}
+            }
+            if selected == .And || selected == .Or {
+                operand_expected = .Type(source_builtin(input.catalog, .Bool));
+            }
+            var left = ValueID {};
+            var right = ValueID {};
+            var missing = false;
+            let reversed = context_from_right(input, left_source, right_source);
+            for index in 0usize..2 {
+                let is_left = if reversed { index != 0 } else { index == 0 };
+                let source = if is_left { left_source } else { right_source };
+                var context = operand_expected;
+                if missing {
+                    if selected == .And || selected == .Or {
+                        check_expression(input, source, &state, context)?;
+                    } else {
+                        independent(input, source, &state)?;
+                    }
+                    break;
+                }
+                if index != 0 {
+                    let other = state.output.expressions[
+                        if is_left { right.index } else { left.index }
+                    ].value_type;
+                    context = if comparison && native_comparison_operand(model, other) {
+                        .Infer
+                    } else {
+                        binary_operand_context(model, other)
+                    };
+                    if !reversed {
+                        match shape(model, other) {
+                            .Pointer(_, _) => match input.syntax.expressions[
+                                ungrouped(input, source).index
+                            ].kind {
+                                .Null
+                                    | .Construct(.Inferred, _, _)
+                                    | .PositionalConstruct(.Inferred, _) => {},
+                                _ => { context = none; },
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+                var value = ValueID {};
+                match attempt(input, source, &state, context, operand_value)? {
+                    .Found(id) => { value = id; },
+                    .Missing(_) => {
+                        missing = true;
+                        continue;
+                    },
+                }
+                match context {
+                    .Type(target) => {
+                        let actual = state.output.expressions[value.index].value_type;
+                        if !(comparison && native_comparison_operand(model, actual))
+                            && value_conversion(model, actual, target) == .Native =>
+                            value = coerce(input, &state, value, context, span)?;
+                    },
+                    .Infer => {},
+                }
+                if is_left {
+                    left = value;
+                } else {
+                    right = value;
+                }
+            }
+            if missing => throw ConstructionRequest::StaticBinding(input.module, span, []);
+            left = normalize_simd_operand(
+                input,
+                left,
+                state.output.expressions[right.index].value_type,
+                &state,
+                span
+            )?;
+            right = normalize_simd_operand(
+                input,
+                right,
+                state.output.expressions[left.index].value_type,
+                &state,
+                span
+            )?;
+            let left_type = state.output.expressions[left.index].value_type;
+            if (selected == .Equal || selected == .NotEqual)
+                && prove_same_type(
+                    model,
+                    left_type,
+                    state.output.expressions[right.index].value_type
+                ) == .Yes
+                && (prove(model, left_type, .Equality) == .Pending
+                    || (state.demand != .None
+                        && !state.selectors.is_empty()
+                        && checked_definition(input))) =>
+                throw ConstructionRequest::StaticBinding(input.module, span, []);
+            let result = binary_type(
+                model,
+                selected,
+                left_type,
+                state.output.expressions[right.index].value_type,
+                span
+            )?;
+            append_value(&state, .Binary(selected, left, right), result, span, ValueFact {})
+        },
+    };
+    return checked;
+}
+
+const fn check_take_operand(
+    input: BodyInput,
+    id: ExprID,
+    &state: BodyState,
+    expected: ExpectedType,
+    allow_pointer_narrowing: bool
+) -> ValueID throw CompileError + ConstructionRequest {
+    let value = construct_expression(input, id, &state, expected, allow_pointer_narrowing)?;
+    let span = input.syntax.expressions[id.index].span;
+    return take_value(&state, value, span)?;
+}
+
+// Context guides construction. A value consumer enforces its destination with
+// coerce; operations validate the actual types produced here.
+const fn construct_expression(
+    input: BodyInput,
+    id: ExprID,
+    &state: BodyState,
+    expected: ExpectedType,
+    allow_pointer_narrowing: bool
+) -> ValueID throw CompileError + ConstructionRequest {
+    state.depth += 1;
+    let value = expression_value(input, id, &state, expected, allow_pointer_narrowing)?;
+    state.depth -= 1;
+    if !state.output.expressions[value.index].exits.normal
+        && is_builtin(
+            body_type_model(input),
+            state.output.expressions[value.index].value_type,
+            .Void
+        )
+    {
+        match expected {
+            .Infer => {},
+            .Type(type) => { state.output.expressions[value.index].value_type = type; },
+        }
+    }
+    return value;
+}
+
+const fn sequence_projection(
+    input: BodyInput,
+    &state: BodyState,
+    value: ValueID,
+    position: SequencePosition,
+    span: Span
+) -> ValueID throw CompileError + ConstructionRequest {
+    let model = body_type_model(input);
+    let owner = state.output.expressions[value.index].value_type;
+    var fact = storage_fact(state, value);
+    let element = match shape(model, owner) {
+        .Vector(element) | .Array(element, _) => element,
+        .Slice(element) => {
+            fact.has_place = true;
+            fact.writable = false;
+            element
+        },
+        _ => throw compile_error(span, "indexing requires an array, Vector or slice"),
+    };
+    if !state.probing
+        && match open_fields(input, state, value) {
+            .Found(_) => true,
+            .Missing => false,
+        } =>
+        throw ConstructionRequest::StaticBinding(input.module, span, []);
+    return append_value(&state, .Index(value, position), element, span, fact);
+}
+
+const fn check_expression(
+    input: BodyInput,
+    id: ExprID,
+    &state: BodyState,
+    expected: ExpectedType
+) -> ValueID throw CompileError + ConstructionRequest {
+    let allow_pointer_narrowing = match expected {
+        .Infer => false,
+        .Type(_) => true,
+    };
+    let value = construct_expression(input, id, &state, expected, allow_pointer_narrowing)?;
+    return coerce(input, &state, value, expected, input.syntax.expressions[id.index].span)?;
+}
+
+const fn component(
+    input: BodyInput,
+    source: ExprID,
+    &state: BodyState,
+    expected: ExpectedType
+) -> Component throw CompileError + ConstructionRequest =>
+    attempt(input, source, &state, expected, check_expression)?;
+
+private const fn operand_value(
+    input: BodyInput,
+    source: ExprID,
+    &state: BodyState,
+    expected: ExpectedType
+) -> ValueID throw CompileError + ConstructionRequest =>
+    construct_expression(input, source, &state, expected, false)?;
+
+private const fn restore_static_context(
+    &state: BodyState,
+    loop_depth: usize,
+    static_boundary: usize,
+    &boundaries: Vector<usize>,
+    &handlers: Vector<CaughtFailure>
+) {
+    state.loop_depth = loop_depth;
+    state.static_boundary = static_boundary;
+    state.value_boundaries.clear();
+    state.handlers.clear();
+    while !boundaries.is_empty() {
+        let boundary = boundaries.pop();
+        state.value_boundaries.push(boundary);
+    }
+    while !handlers.is_empty() {
+        let handler = handlers.pop();
+        state.handlers.push(&&handler);
+    }
+}
+
+// A selector owns its failure boundary without requiring its subject or source
+// to freeze. The coordinator executes this checked subtree in the same machine.
+const fn construct_static_expression(
+    input: BodyInput,
+    id: ExprID,
+    &state: BodyState,
+    expected: ExpectedType
+) -> ValueID throw CompileError + ConstructionRequest {
+    let static_input = BodyInput {
+        syntax: input.syntax,
+        catalog: input.catalog,
+        module: input.module,
+        lexical: input.lexical,
+        environment: input.environment,
+        expansion: input.expansion,
+        purpose: input.purpose,
+        values: input.values,
+        return_target: .Static,
+        await_allowed: true,
+        failures: [],
+        enclosing: input.enclosing,
+    };
+    let loop_depth = state.loop_depth;
+    var boundaries: Vector<usize> = [];
+    var handlers: Vector<CaughtFailure> = [];
+    while !state.value_boundaries.is_empty() {
+        let boundary = state.value_boundaries.pop();
+        boundaries.push(boundary);
+    }
+    while !state.handlers.is_empty() {
+        let handler = state.handlers.pop();
+        handlers.push(&&handler);
+    }
+    state.loop_depth = 0;
+    let boundary = state.static_boundary;
+    // A block nested in static execution shares the executing locals.
+    // Its own selectors and constant declarations still require frozen inputs.
+    match input.syntax.expressions[id.index].kind {
+        .ConstBlock(_) if local_stage(input) == .Static => {},
+        _ => { state.static_boundary = state.locals.length(); },
+    }
+
+    try {
+        let value = check_expression(static_input, id, &state, expected)?;
+        let span = input.syntax.expressions[id.index].span;
+        require_resolved(&state, value, span);
+        restore_static_context(&state, loop_depth, boundary, &boundaries, &handlers);
+        return value;
+    } catch {
+        CompileError(_) => {
+            restore_static_context(&state, loop_depth, boundary, &boundaries, &handlers);
+            rethrow;
+        },
+        ConstructionRequest(_) => {
+            restore_static_context(&state, loop_depth, boundary, &boundaries, &handlers);
+            rethrow;
+        },
+    }
+}
+
+const fn check_static_expression(
+    input: BodyInput,
+    id: ExprID,
+    &state: BodyState,
+    expected: ExpectedType
+) -> ValueID throw CompileError + ConstructionRequest {
+    let first = state.suspended.length();
+    let value = construct_static_expression(input, id, &state, expected)?;
+    // A projected expression has no continuation table. If this initializer
+    // suspended, keep its lexical scope until the instance owns the root.
+    if state.suspended.length() > first {
+        state.suspended.push({
+            site: value.index,
+            point: .Initializer,
+            destination: .Value(expected, false, input.syntax.expressions[id.index].span),
+            frames: [
+                {
+                    locals: state.locals,
+                    ...
+                }
+            ],
+            ...
+        });
+    }
+    let note = match input.syntax.expressions[id.index].kind {
+        .ConstBlock(block) => const_block_note(block.label),
+        _ => String {},
+    };
+    return append_value(
+        &state,
+        .Freeze({
+            value: value,
+            source: {
+                source: input.module,
+                initializer: id,
+                annotation: .Inferred,
+            },
+            expansion: Vector<ExpansionStep>::from_slice(input.expansion),
+            block_note: &&note,
+        }),
+        state.output.expressions[value.index].value_type,
+        input.syntax.expressions[id.index].span,
+        {
+            has_place: true,
+            ...
+        }
+    );
+}

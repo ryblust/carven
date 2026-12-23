@@ -1,0 +1,110 @@
+import std::json using { JSONParseError, JSONValue, JSONValueError }
+
+const test "JSON edits preserve array snapshots and erase all duplicate keys" {
+    try {
+        var document = JSONValue::parse(r#"{"items":[1E400,null],"old":1,"old":2}"#)?;
+        var items = document.get("items")?;
+        let snapshot = items;
+        items.set_at(0, JSONValue::string("你好😀"))?;
+        items.push(JSONValue::integer(42))?;
+        items.remove_at(1)?;
+        check(snapshot.length()? == 2 && snapshot.at(0)?.number_text()? == "1E400");
+        document.set("items", &&items)?;
+        check(document.erase("old")? == 2);
+        check(document.to_json()? == r#"{"items":["你好😀",42]}"#);
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => fail("valid edits must preserve the document"),
+    }
+}
+
+test "JSON values: numeric construction and conversion preserve their one spelling" {
+    try {
+        let signed = JSONValue::integer(-9223372036854775808i64);
+        let unsigned = JSONValue::unsigned_integer(18446744073709551615u64);
+        check(signed.kind() == .Number);
+        check(signed.number_text()? == "-9223372036854775808");
+        check(signed.as_i64()? == -9223372036854775808i64);
+        check(unsigned.number_text()? == "18446744073709551615");
+        check(unsigned.as_u64()? == 18446744073709551615u64);
+        let real = JSONValue::real(1.25)?;
+        check(real.number_text()? == "1.25");
+        check(real.as_f64()? == 1.25);
+        let exact = JSONValue::number("1E400")?;
+        check(exact.number_text()? == "1E400");
+        check(exact.to_json()? == "1E400");
+        let negative_zero = JSONValue::number("-0")?;
+        check(negative_zero.number_text()? == "-0");
+        check(negative_zero.as_i64()? == 0);
+        let decimal = JSONValue::number("1.00e+02")?;
+        check(decimal.number_text()? == "1.00e+02");
+        check(decimal.as_f64()? == 100.0);
+        check(decimal.number_text()? == "1.00e+02");
+    } catch {
+        JSONParseError(_) => fail("valid numeric spelling must construct"),
+        JSONValueError(_) => fail("representable conversions must succeed"),
+    }
+}
+
+test "JSON values: unrepresentable numeric conversions and nonfinite construction fail" {
+    try {
+        for input in ["1E400", "9223372036854775808", "1.5", "1e2"] {
+            let value = JSONValue::number(input)?;
+            try {
+                value.as_i64()?;
+                fail("expected an out-of-range or non-integral spelling");
+            } catch {
+                JSONValueError(error) => check(error == .NumberConversion),
+            }
+            check(value.number_text()? == input);
+        }
+        try {
+            JSONValue::number("-1")?.as_u64()?;
+            fail("negative integers are outside the unsigned range");
+        } catch {
+            JSONValueError(error) => check(error == .NumberConversion),
+        }
+        try {
+            JSONValue::number("1E400")?.as_f64()?;
+            fail("expected a floating-point overflow");
+        } catch {
+            JSONValueError(error) => check(error == .NumberConversion),
+        }
+        for value in [1.0f64 / 0.0, -1.0f64 / 0.0, 0.0f64 / 0.0] {
+            try {
+                JSONValue::real(value)?;
+                fail("JSON cannot represent a nonfinite number");
+            } catch {
+                JSONValueError(error) => check(error == .NumberConversion),
+            }
+        }
+    } catch {
+        JSONParseError(_) => fail("number grammar must accept conversion failures"),
+        JSONValueError(_) => fail("reading valid numeric spelling must succeed"),
+    }
+}
+
+test "JSON: writing checks the container depth of constructed values" {
+    try {
+        var nested = JSONValue::null();
+        for _ in 0..64 {
+            var parent = JSONValue::array();
+            parent.push(&&nested)?;
+            nested = &&parent;
+        }
+        JSONValue::validate(nested.to_json()?)?;
+        var parent = JSONValue::array();
+        parent.push(&&nested)?;
+        var rejected = false;
+        try {
+            let _ = parent.to_json()?;
+        } catch {
+            JSONValueError(error) => {
+                check(error == .DepthLimit);
+                rejected = true;
+            },
+        }
+        check(rejected);
+    } catch {
+        JSONParseError(_) | JSONValueError(_) => fail("64 containers must be writable"),
+    }
+}
