@@ -12,7 +12,7 @@ import std::fs using {
     write_text
 }
 import std::json using JSONValueError;
-import std::process using operating_system;
+import std::process using { image_identity, operating_system }
 import std::utf using { contains, lines }
 
 struct ExtensionFailure {
@@ -252,18 +252,28 @@ private fn verify_production_effect(
     let generated = join(work, "build/debug/generated");
     let base = join(generated, "ordinary/manifest.json");
     let ordinary = read_product(base)?;
+    let reusable = !image_identity().is_empty();
     let (digest, abi) = try {
-        let owned = ordinary.elements_at("owned_implementations")?;
-        expect(
-            owned.length() == 1 && owned[0].get_str("source")? == owner,
-            "private scalar backing lost its ordinary owner"
-        )?;
-        let backing = join(generated, join("ordinary", owned[0].get_str("unit")?));
-        expect(
-            contains(read_text(backing)?, "cv_constant_root"),
-            "the owner fixture lost its scalar backing"
-        )?;
-        (ordinary.get_string("reuse_digest")?, owned[0].get_string("abi")?)
+        expect(ordinary.get_bool("cacheable")? == reusable, "unexpected ordinary cache policy")?;
+        if reusable {
+            let owned = ordinary.elements_at("owned_implementations")?;
+            expect(
+                owned.length() == 1 && owned[0].get_str("source")? == owner,
+                "private scalar backing lost its ordinary owner"
+            )?;
+            let backing = join(generated, join("ordinary", owned[0].get_str("unit")?));
+            expect(
+                contains(read_text(backing)?, "cv_constant_root"),
+                "the owner fixture lost its scalar backing"
+            )?;
+            (ordinary.get_string("reuse_digest")?, owned[0].get_string("abi")?)
+        } else {
+            expect(
+                !ordinary.has("reuse_digest")? && !ordinary.has("owned_implementations")?,
+                "a compiler without an image identity offered an implementation"
+            )?;
+            (String {}, String {})
+        }
     } catch {
         JSONValueError(error) => throw product_shape(base, error),
     };
@@ -276,16 +286,25 @@ private fn verify_production_effect(
         let manifest = join(generated, "consumer.test/manifest.json");
         let product = read_product(manifest)?;
         try {
-            let provided = product.elements_at("provided_implementations")?;
             expect(
-                !product.get_bool("cacheable")?
-                && !product.has("reuse_digest")?
-                && provided.length() == 1
-                && provided[0].get_str("source")? == owner
-                && provided[0].get_str("digest")? == digest
-                && provided[0].get_str("abi")? == abi,
-                "fresh effectful compilation must bind the signed implementation"
+                !product.get_bool("cacheable")? && !product.has("reuse_digest")?,
+                "effectful test compilation must run each time"
             )?;
+            if reusable {
+                let provided = product.elements_at("provided_implementations")?;
+                expect(
+                    provided.length() == 1
+                    && provided[0].get_str("source")? == owner
+                    && provided[0].get_str("digest")? == digest
+                    && provided[0].get_str("abi")? == abi,
+                    "fresh effectful compilation must bind the signed implementation"
+                )?;
+            } else {
+                expect(
+                    !product.has("provided_implementations")?,
+                    "effectful compilation reused an unsigned implementation"
+                )?;
+            }
         } catch {
             JSONValueError(error) => throw product_shape(manifest, error),
         }

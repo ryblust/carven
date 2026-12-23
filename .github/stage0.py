@@ -52,9 +52,11 @@ def build_seed(root, compiler, archive):
             ["xcrun", "--show-sdk-path"], text=True
         ).strip()
     suffix = ".exe" if os.name == "nt" else ""
+    # The unoptimized seed runs the interpreter before the Release compiler exists.
+    link = ["-Wl,--stack,33554432"] if os.name == "nt" else []
     compiler.parent.mkdir()
     subprocess.run([root / "xclang/bin" / ("clang++" + suffix), "@build.rsp",
-                    "-o", compiler], cwd=root, check=True)
+                    *link, "-o", compiler], cwd=root, check=True)
 
 
 def prepare(directory, host, target):

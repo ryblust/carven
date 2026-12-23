@@ -116,6 +116,7 @@ class DependencyPackages {
 
     const fn decode(&self, text: str) -> Vector<String> {
         let bytes = text.bytes;
+        let windows = operating_system() == .Windows;
         var offset = find_from(bytes, 0, one_of([0x3a]));
         if offset == bytes.length() => return [];
         offset += 1;
@@ -143,6 +144,16 @@ class DependencyPackages {
                         offset += 2;
                     } else {
                         self.remember(bytes, &run);
+                        // Clang uses native Windows separators alongside Make escapes.
+                        if windows {
+                            match bytes[offset] {
+                                0x20 | 0x09 | 0x23 => {},
+                                _ => {
+                                    token.push('/');
+                                    continue;
+                                },
+                            }
+                        }
                         let escaped_end = find_from(bytes, offset + 1, dependency_stops);
                         token.append(str::from_utf8_unchecked(bytes.slice(offset, escaped_end)));
                         offset = escaped_end;
